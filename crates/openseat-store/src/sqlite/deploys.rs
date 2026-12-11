@@ -55,7 +55,7 @@ fn bundle_from(row: &SqliteRow) -> StoreResult<Bundle> {
     })
 }
 
-fn deployment_from(row: &SqliteRow) -> StoreResult<Deployment> {
+pub(super) fn deployment_from(row: &SqliteRow) -> StoreResult<Deployment> {
     Ok(Deployment {
         id: parsed(row, "id")?,
         created_at: get(row, "created_at")?,
@@ -252,16 +252,34 @@ async fn prove_in(
 /// The notification of a deployment's end (C14): written, in the
 /// transaction of the end, for a deployment that succeeded or failed and
 /// that the space's notification wants.
-async fn notify_in(
+pub(super) async fn notify_in(
     tx: &mut sqlx::SqliteConnection,
     stored: &Deployment,
     facts: &NotifyFacts,
+    once: bool,
 ) -> StoreResult<Vec<(SpaceId, NotifyCap)>> {
     if !matches!(
         stored.state,
         DeploymentState::Succeeded | DeploymentState::Failed
     ) {
         return Ok(Vec::new());
+    }
+    // An end that a sweep wrote is told by whoever writes its log: once,
+    // whatever row is already waiting for it.
+    if once {
+        let waiting: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM notify_outbox
+             WHERE space_id = ? AND event = 'deployment.ended' AND instr(payload, ?) > 0
+             LIMIT 1",
+        )
+        .bind(stored.space_id.to_string())
+        .bind(format!("\"id\":\"{}\"", stored.id))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_error)?;
+        if waiting.is_some() {
+            return Ok(Vec::new());
+        }
     }
     // The number of the version the deployment made, kept with the body.
     let version: Option<i64> = match stored.version_id {
@@ -806,7 +824,7 @@ impl SqliteStore {
         if let Some(proves) = proves {
             prove_in(&mut tx, deployment, proves).await?;
         }
-        let notify_dropped = notify_in(&mut tx, &stored, notify).await?;
+        let notify_dropped = notify_in(&mut tx, &stored, notify, false).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(DeploymentEnd {
             deployment: stored,

@@ -17,25 +17,26 @@
 //! second copy by `X-OpenSeat-Delivery`.
 
 use crate::{Deployer, PrimaryAddress};
+use futures_util::future::BoxFuture;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use hmac::{Hmac, Mac};
 use openseat_secrets::{notify_secret_binding, notify_url_binding};
 use openseat_store::StoreResult;
 use openseat_store::model::{
-    Deployment, DeploymentState, DueNotify, Millis, NotifyCaps, NotifyFacts, NotifyRow, NotifyTold,
-    NotifyWait, Proves, SpaceNotify,
+    Deployment, DeploymentState, DueNotify, Millis, NotifyCaps, NotifyFacts, NotifyLane, NotifyRow,
+    NotifyTold, NotifyWait, Proves, SpaceNotify,
 };
 use openseat_store::repo::Store;
 use openseat_types::api::Timestamp;
 use openseat_types::api::hooks::{NOTIFY_SECRET_PREFIX, NotifyCap, NotifyOn, NotifySettings};
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{SpaceId, UserId};
+use openseat_types::id::{DeploymentId, SpaceId, UserId};
 use openseat_types::ports::{NotifyAnswer, NotifyPost, NotifyPoster};
 use serde_json::json;
 use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::sync::Semaphore;
 
 /// Calls at once for the Hub (C16).
 pub const CALLS_AT_ONCE: usize = 4;
@@ -49,8 +50,16 @@ pub const GIVE_UP_AFTER: Millis = 24 * 60 * 60 * 1000;
 /// What the outcome of a row given up for its age is called.
 pub const EXPIRED: &str = "expired";
 
+/// The shortest wait that a `Retry-After` can ask for: a receiver that
+/// says `0` does not make the Hub call it again at the next look.
+const MINUTE: Millis = 60_000;
+
 /// The longest `Retry-After` that is honoured (C15).
 const LONGEST_RETRY_AFTER: u64 = 2 * 60 * 60;
+
+/// Rows one visit to a space sends at most, so that one space with many
+/// rows does not hold a place for the whole look.
+const ROWS_PER_VISIT: usize = 10;
 
 /// A call ends after this long, so that a send is started only when it can
 /// end within the lease.
@@ -141,7 +150,7 @@ fn judge(answer: NotifyAnswer) -> (String, Then) {
                 Then::Retry {
                     wait: retry_after
                         .filter(|seconds| *seconds <= LONGEST_RETRY_AFTER)
-                        .map(|seconds| Millis::try_from(seconds).unwrap_or(0) * 1000),
+                        .map(|seconds| (Millis::try_from(seconds).unwrap_or(0) * 1000).max(MINUTE)),
                 },
             ),
             300..=399 => ("redirect".to_owned(), Then::GiveUp),
@@ -244,6 +253,35 @@ impl<S: Store + 'static> Deployer<S> {
         self.notify_dropped(last.space_id, &ended.notify_dropped)
             .await;
         Ok(())
+    }
+
+    /// Writes the notification of the end of deployment `id`, which a sweep
+    /// of the database wrote (a member declared gone, a succession at a
+    /// join) and which so wrote no row (C14): the unattended case that
+    /// reporting deployments is for. Called by the writer of the owed end,
+    /// once per deployment; a row that waits for it already is not
+    /// written again.
+    pub(crate) async fn notify_swept_end(&self, id: DeploymentId) {
+        let row = match self.inner.store.deployment(id).await {
+            Ok(Some(row)) => row,
+            _ => return,
+        };
+        let Some(facts) = self
+            .notify_facts(
+                row.space_id,
+                matches!(
+                    row.state,
+                    DeploymentState::Succeeded | DeploymentState::Failed
+                ),
+            )
+            .await
+        else {
+            return;
+        };
+        match self.inner.store.enqueue_deployment_notify(id, &facts).await {
+            Ok(dropped) => self.notify_dropped(row.space_id, &dropped).await,
+            Err(e) => tracing::warn!(deployment = %id, "a notification could not be written: {e}"),
+        }
     }
 
     /// Records `notify.dropped`, once per space and clock hour, for rows
@@ -370,45 +408,62 @@ impl<S: Store + 'static> Deployer<S> {
             report.given_up += u32::try_from(count).unwrap_or(u32::MAX);
             self.notify_failed(space, count, EXPIRED).await;
         }
-        let due = store.due_notify_spaces(self.now(), SPACES).await?;
-        // Proven spaces first; each kind longest waiting first, as the
-        // store lists them.
-        let (proven, failing): (Vec<DueNotify>, Vec<DueNotify>) = due
-            .into_iter()
-            .partition(|space| space.delivered_once && space.failures == 0);
-        let total = Semaphore::new(CALLS_AT_ONCE);
-        let failing_lane = Semaphore::new(FAILING_CALLS);
-        let proven_work = proven.into_iter().map(|due| (due, false));
-        let failing_work = failing.into_iter().map(|due| (due, true));
-        let work = proven_work.chain(failing_work).map(|(due, in_failing_lane)| {
-            let (parts, total, lane) = (&parts, &total, &failing_lane);
-            async move {
-                // The lane is taken before the call's place among the
-                // four, so that a failing space never holds more than two.
-                let _lane = if in_failing_lane {
-                    match lane.acquire().await {
-                        Ok(permit) => Some(permit),
-                        Err(_) => return NotifyReport::default(),
-                    }
+        // Two queries, one for each lane, so that a crowd of failing spaces
+        // cannot fill the page and hide the proven ones, nor the other way
+        // round; each lane is in the order of its oldest waiting row.
+        let now = self.now();
+        let mut proven = store
+            .due_notify_spaces(now, Some(NotifyLane::Proven), SPACES)
+            .await?
+            .into_iter();
+        let mut failing = store
+            .due_notify_spaces(now, Some(NotifyLane::Failing), SPACES)
+            .await?
+            .into_iter();
+        // The calls under way: at most four, of which at most two go to
+        // failing spaces. A free place goes to a failing space first while
+        // the lane has room, so that a never-delivered space is not left
+        // behind a steady load of proven ones, and then to a proven one.
+        let mut going: FuturesUnordered<BoxFuture<'_, (bool, NotifyReport)>> =
+            FuturesUnordered::new();
+        let mut failing_going = 0;
+        let mut more_proven = true;
+        loop {
+            while going.len() < CALLS_AT_ONCE && self.now() < until && self.may_start() {
+                let next = if failing_going < FAILING_CALLS
+                    && let Some(due) = failing.next()
+                {
+                    Some((due, true))
+                } else if more_proven {
+                    let due = proven.next();
+                    more_proven = due.is_some();
+                    due.map(|due| (due, false))
                 } else {
                     None
                 };
-                let Ok(_place) = total.acquire().await else {
-                    return NotifyReport::default();
+                let Some((due, in_failing_lane)) = next else {
+                    break;
                 };
-                if self.now() >= until {
-                    return NotifyReport::default();
-                }
-                match self.send_space(parts, &due, until).await {
-                    Ok(report) => report,
-                    Err(e) => {
-                        tracing::warn!(space = %due.space_id, "a notification could not be sent: {e}");
-                        NotifyReport::default()
-                    }
-                }
+                failing_going += usize::from(in_failing_lane);
+                let parts = &parts;
+                going.push(Box::pin(async move {
+                    let report = match self.send_space(parts, &due, until).await {
+                        Ok(report) => report,
+                        Err(e) => {
+                            tracing::warn!(
+                                space = %due.space_id,
+                                "a notification could not be sent: {e}"
+                            );
+                            NotifyReport::default()
+                        }
+                    };
+                    (in_failing_lane, report)
+                }));
             }
-        });
-        for one in futures_util::future::join_all(work).await {
+            let Some((in_failing_lane, one)) = going.next().await else {
+                break;
+            };
+            failing_going -= usize::from(in_failing_lane);
             report.add(one);
         }
         Ok(report)
@@ -426,7 +481,7 @@ impl<S: Store + 'static> Deployer<S> {
         let space = due.space_id;
         let mut report = NotifyReport::default();
         let mut failures = due.failures;
-        loop {
+        for _ in 0..ROWS_PER_VISIT {
             // The notification is read before each row: a changed address
             // receives what waits, and a suspended one nothing.
             let Some(notify) = store.notify(space).await? else {
@@ -485,6 +540,7 @@ impl<S: Store + 'static> Deployer<S> {
                 }
             }
         }
+        Ok(report)
     }
 
     /// The space's notification as the API shows it: the host only.
@@ -610,6 +666,11 @@ impl<S: Store + 'static> Deployer<S> {
                 row.secret_ciphertext = secret_ciphertext;
                 row.on = on;
                 row.set_by = Some(actor);
+                // The owner is the one the space has now. A later change of
+                // owner suspends the row in the change's own transaction; the
+                // code that makes such a change must then call
+                // `notify_owner_changed` (nothing calls it yet: spaces have
+                // no ownership transfer).
                 row.owner_id = space.owner_id;
                 row.suspended = None;
                 row.updated_at = now;
@@ -760,7 +821,7 @@ fn not_set() -> Error {
 
 fn suspended_error() -> Error {
     Error::new(
-        ErrorCode::NotifyNotSet,
+        ErrorCode::NotifySuspended,
         "this space's notification is suspended because its owner changed. The new owner sets \
          an address again with `openseat notify --url <address>`, which makes a new secret, or \
          clears it",

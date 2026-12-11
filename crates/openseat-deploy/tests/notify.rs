@@ -813,3 +813,63 @@ async fn failing_spaces_take_turns_longest_waiting_first_and_none_is_starved() {
     }
     assert_eq!(seen.len(), spaces.len());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steady_proven_load_does_not_starve_a_failing_space_and_proven_ones_go_oldest_first() {
+    let n = with_notifications(NotifyCaps::STANDARD).await;
+    let hub = &n.hub;
+    let proven = spaces_at(&n, 12, "good").await;
+    // Each has delivered once.
+    for (space, _) in &proven {
+        end_run(hub, space.id, failing()).await;
+    }
+    hub.deployer.tick_notifier().await.unwrap();
+    for (space, _) in &proven {
+        assert!(
+            hub.store
+                .notify(space.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .delivered_once
+        );
+    }
+    n.poster.calls.lock().unwrap().clear();
+    // A space whose receiver never answered.
+    let dead = spaces_at(&n, 1, "never").await;
+    let (dead_space, dead_url) = &dead[0];
+    n.poster.answer_for(dead_url, NotifyAnswer::Timeout);
+    // Oldest waiting row first: the proven spaces end in reverse order, the
+    // failing one last of all.
+    for (space, _) in proven.iter().rev() {
+        end_run(hub, space.id, failing()).await;
+        hub.clock.advance(Duration::from_secs(1));
+    }
+    end_run(hub, dead_space.id, failing()).await;
+    // Every call takes three seconds of the look's ten.
+    *n.poster.slow.lock().unwrap() = Some((hub.clock.clone(), Duration::from_secs(3)));
+    let report = hub.deployer.tick_notifier().await.unwrap();
+    assert!(report.sent < 13, "{report:?}");
+    // The failing space was called in this look, though proven ones fill it.
+    assert_eq!(n.poster.calls_to(dead_url).len(), 1);
+    // The proven spaces called are the ones that waited longest, in order.
+    let called: Vec<String> = n
+        .poster
+        .calls()
+        .into_iter()
+        .map(|c| c.url)
+        .filter(|u| u != dead_url)
+        .collect();
+    let expected: Vec<String> = proven
+        .iter()
+        .rev()
+        .map(|(_, u)| u.clone())
+        .take(called.len())
+        .collect();
+    assert!(!called.is_empty());
+    let mut sorted_called = called.clone();
+    sorted_called.sort();
+    let mut sorted_expected = expected.clone();
+    sorted_expected.sort();
+    assert_eq!(sorted_called, sorted_expected, "{called:?}");
+}

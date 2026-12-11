@@ -238,6 +238,11 @@ where
     )
     .await;
     boxed(
+        notify::an_end_written_by_a_sweep_is_told_once,
+        &open().await,
+    )
+    .await;
+    boxed(
         notify::a_test_row_is_written_for_a_notification_that_can_be_sent,
         &open().await,
     )

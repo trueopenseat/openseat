@@ -2597,6 +2597,12 @@ HTTP 404. Fault: caller.
 
 The space has no notification. The space's owner sets one with `openseat notify`.
 
+### `notify.suspended`
+
+HTTP 409. Fault: caller.
+
+The space's notification is suspended because its owner changed. Rotating its secret or sending a test is refused; the new owner sets an address again with `openseat notify --url <address>`, which makes a new secret and lifts the suspension, or clears it.
+
 ### `notify.address_invalid`
 
 HTTP 400. Fault: caller.

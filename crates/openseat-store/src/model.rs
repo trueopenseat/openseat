@@ -2463,6 +2463,15 @@ pub struct NotifyEnqueued {
     pub dropped: Vec<(SpaceId, NotifyCap)>,
 }
 
+/// Which spaces a look takes (C29): the two lanes of the sender.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyLane {
+    /// The receiver answered `2xx` once and the space has no failure since.
+    Proven,
+    /// Every other space, one that never delivered included.
+    Failing,
+}
+
 /// A space that has outbox rows and is due (C15, C16).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DueNotify {

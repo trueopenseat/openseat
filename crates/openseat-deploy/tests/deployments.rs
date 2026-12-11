@@ -578,6 +578,69 @@ async fn a_deployment_that_the_next_start_s_join_ended_gets_its_log_s_end_and_it
     assert_eq!(next.deployer.logs().read(begun.id, 0), log);
 }
 
+/// The end that the next start's join wrote in the database tells the
+/// space's notification once: the join wrote no row, and the writer of
+/// the owed end does, whichever of the writers of ends gets there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deployment_that_the_next_start_s_join_ended_tells_the_notification_once() {
+    use openseat_store::repo::NotifyRepo;
+    let hub = Hub::new().await;
+    hub.notifications_on();
+    let (space, _first) = deployed(&hub, "sales").await;
+    hub.notify_always(space.id).await;
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    hub.until_state(begun.id, DeploymentState::Restoring).await;
+    let rows_before = hub.store.notify_rows(space.id).await.unwrap().len();
+
+    let mut config = config();
+    let earlier = config.node_id.clone();
+    config.node_id = "node-1-again".into();
+    let ended = join_succeeding(&hub, &config.node_id, &earlier).await;
+    let next = Hub::on(hub.host.clone(), config);
+    next.notifications_on();
+    assert_eq!(next.deployer.write_ends(&ended).await, vec![begun.id]);
+    let rows = hub.store.notify_rows(space.id).await.unwrap();
+    assert_eq!(rows.len(), rows_before + 1, "{rows:?}");
+    assert_eq!(rows.last().unwrap().event, "deployment.ended");
+    // Asking again, as a recovery or another writer does, adds none.
+    assert_eq!(next.deployer.write_ends(&ended).await, vec![]);
+    next.deployer.recover().await.unwrap();
+    assert_eq!(
+        hub.store.notify_rows(space.id).await.unwrap().len(),
+        rows_before + 1
+    );
+}
+
+/// A cancel of a deployment that no task of this process drives ends it as
+/// interrupted, and that end tells the space's notification too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cancel_of_a_deployment_no_task_drives_writes_a_notification_row() {
+    use openseat_store::repo::NotifyRepo;
+    let hub = Hub::new().await;
+    hub.notifications_on();
+    let (space, _first) = deployed(&hub, "sales").await;
+    hub.notify_always(space.id).await;
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_V2)).await;
+    hub.until_state(begun.id, DeploymentState::Restoring).await;
+    let before = hub.store.notify_rows(space.id).await.unwrap().len();
+    // Another process: it has no task for the deployment.
+    let mut config = config();
+    config.node_id = "node-1-other".into();
+    let other = Hub::on(hub.host.clone(), config);
+    other.notifications_on();
+    let row = other.deployer.cancel_deployment(begun.id).await.unwrap();
+    assert_eq!(row.state, DeploymentState::Failed);
+    let rows = hub.store.notify_rows(space.id).await.unwrap();
+    assert_eq!(rows.len(), before + 1, "{rows:?}");
+    assert_eq!(rows.last().unwrap().event, "deployment.ended");
+    hub.backend.hold_prepare(false);
+    hub.deployer.wait_deployment(begun.id).await.unwrap();
+}
+
 /// [C121(1)] The end of a cut deployment does not depend on one start's
 /// memory. A start joins, which ends the deployment in the database, and
 /// is then refused or killed before its recovery: what its join answered

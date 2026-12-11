@@ -206,6 +206,25 @@ pub async fn call(store: &PgStore, owner: &User, method: &str) -> bool {
                     .unwrap(),
             );
         }
+        "enqueue_deployment_notify" => {
+            store.record(false);
+            let d = fx::deployment(&files, owner);
+            store.lock_space(&d).await.unwrap();
+            store
+                .put_notify(&notify::notify_of(&sp, owner), 0, NotifyWait::Keep)
+                .await
+                .unwrap();
+            let mut done = d.clone();
+            done.state = openseat_store::model::DeploymentState::Failed;
+            store.update_deployment(&done, d.state).await.unwrap();
+            store.record(true);
+            ignore(
+                store
+                    .enqueue_deployment_notify(d.id, &notify_facts())
+                    .await
+                    .unwrap(),
+            );
+        }
         "end_deployment" | "end_deployment_proving" => {
             store.record(false);
             let d = fx::deployment(&files, owner);

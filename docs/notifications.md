@@ -53,8 +53,9 @@ a collaborator may read. The command needs the `deploy` scope of a token.
 *   **Every deployment** that succeeds or fails calls, including those that a
     followed source made and those that rebuilt an environment. A cancelled
     one does not. A deployment that a restart of the Hub found interrupted
-    calls too; one that the cleaning after a node was declared gone ends does
-    not.
+    calls too, and so does one that the cleaning after a node was declared
+    gone, or a newer deployment at its join, ends: the writer of that end
+    adds the call, once.
 *   A notification and mail are independent: a space may have both.
 
 ### When the owner changes
@@ -63,7 +64,11 @@ Changing a space's owner suspends its notification: its waiting calls are
 deleted, nothing more is written, and `openseat notify` shows
 `suspended: owner_changed`. The new owner sets an address again, which makes a
 new secret and lifts the suspension, or clears it. Nothing else lifts it, and
-that includes a rotation. `notify.suspended` is recorded.
+that includes a rotation. `notify.suspended` is recorded. Rotating or testing
+a suspended notification answers `409` `notify.suspended`; showing and
+clearing it still work. A change of owner must call
+`Deployer::notify_owner_changed` once it is written, for the event; this Hub
+has no change of owner yet, so nothing calls it.
 
 ## What the call is
 
@@ -131,7 +136,7 @@ call. Calls of one space arrive oldest first, one at a time.
 *   Any answer `2xx` is delivered. `429`, `5xx`, no connection, a refused TLS
     handshake and no answer within ten seconds leave the call to be tried
     again: the space waits 1 minute, then 5, then 30, then 2 hours between
-    tries, or as long as a `Retry-After` says when it is at most 2 hours. While
+    tries, or as long as a `Retry-After` says (at least 1 minute, at most 2 hours). While
     the space waits, only its oldest call is tried at each step.
 *   Any other answer, a `3xx` too, gives the call up at once: no redirect is
     followed, since following one is how a public name reaches an internal
@@ -140,15 +145,21 @@ call. Calls of one space arrive oldest first, one at a time.
     wait. `openseat notify` shows the last outcome and when it was, and how
     many calls were given up and dropped since the notification was set.
 *   Ten seconds for the whole call; the answer's body is not read.
-*   At most four calls at once for the whole Hub. Two of the four are always
-    for spaces that are *proven*: their receiver answered `2xx` at least once
-    and the last tries did not fail. Every other space shares the other two,
-    the one that waited longest first. One receiver that never answers
-    therefore costs the Hub one call of ten seconds per retry step.
+*   At most four calls at once for the whole Hub, each space one at a time.
+    Spaces are taken by their oldest waiting call, the one that waited longest
+    first. A space is *proven* when its receiver answered `2xx` at least once
+    and the last tries did not fail; every other space is *failing*. Up to two
+    of the four places go to failing spaces, so one that never answers never
+    holds all four, and a failing space does not wait behind every proven one.
+    One receiver that never answers therefore costs the Hub at most two calls
+    of ten seconds per retry step.
 *   A space holds at most 100 waiting calls, and 10 once its last call was
     given up with nothing delivered since; the spaces of one owner hold 1,000
     together and the Hub 10,000. The oldest call is dropped to make room, so the
     newest end is kept. `notify.dropped` says so, once per space and hour.
+
+`notifications.allow_hosts` is checked again when a call is made: a stored
+address whose host is no longer listed is given up as `address_refused`.
 
 ### Events
 
@@ -158,8 +169,8 @@ call. Calls of one space arrive oldest first, one at a time.
 | `notify.secret_rotated` | The signing secret was replaced: the person. |
 | `notify.cleared` | The notification was removed: the person. |
 | `notify.suspended` | The space's owner changed: the earlier and the new owner. |
-| `notify.failed` | Calls were given up, once per space and hour: how many and the last cause: a status code, `redirect`, `connect`, `timeout`, `tls`, `address_refused`, or `expired` for a call given up for its age. Never the address. |
-| `notify.dropped` | Calls were dropped to make room, once per space and hour: how many and the cap, `space`, `dead_space`, `owner` or `hub`. |
+| `notify.failed` | Calls were given up, once per space and hour: how many at that first report (later ones in the hour are in the count `openseat notify` shows) and the last cause: a status code, `redirect`, `connect`, `timeout`, `tls`, `address_refused`, or `expired` for a call given up for its age. Never the address. |
+| `notify.dropped` | Calls were dropped to make room, once per space and hour: how many at that first report and the cap, `space`, `dead_space`, `owner` or `hub`. |
 
 ## For operators
 
@@ -204,8 +215,8 @@ loop of a space that starts itself: sixty runs an hour at most per hook, and
 
 | Request | Who | Answer |
 | --- | --- | --- |
-| `GET /api/v1/spaces/{name}/notify` | collaborator, scope `read` | `host`, `on`, `set_by`, `revision`, `suspended`, `last_outcome`, `last_outcome_at`, `given_up`, `dropped`; `404` `notify.not_set`. |
+| `GET /api/v1/spaces/{name}/notify` | collaborator, scope `read` | `host`, `on`, `set_by`, `revision`, `suspended`, `last_outcome`, `last_outcome_at`, `given_up`, `dropped`; `last_outcome` is `delivered`, a status code, `redirect`, `connect`, `timeout`, `tls`, `address_refused` or `expired`; `404` `notify.not_set`. |
 | `PUT /api/v1/spaces/{name}/notify` | owner, scope `deploy` | `If-Match` with the `revision` read, `0` when none is set; `{url, on}`; the settings and, when the secret is new, `secret`, once. `409` `conflict.revision` for a stale revision, `400` `notify.address_invalid`, `notify.host_not_allowed` or `notify.address_refused`. |
-| `POST /api/v1/spaces/{name}/notify/rotate` | owner, scope `deploy` | The settings and the new `secret`, once. |
-| `POST /api/v1/spaces/{name}/notify/test` | owner, scope `deploy` | `202`; one call of the kind `test` is queued. |
+| `POST /api/v1/spaces/{name}/notify/rotate` | owner, scope `deploy` | The settings and the new `secret`, once. `404` `notify.not_set`; `409` `notify.suspended`. |
+| `POST /api/v1/spaces/{name}/notify/test` | owner, scope `deploy` | `202`; one call of the kind `test` is queued. `404` `notify.not_set`; `409` `notify.suspended`. |
 | `DELETE /api/v1/spaces/{name}/notify` | owner, scope `deploy` | `204`; the waiting calls are deleted. |

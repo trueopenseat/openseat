@@ -41,6 +41,7 @@ impl Notifications {
     pub fn poster(&self) -> Arc<dyn NotifyPoster> {
         Arc::new(HubPoster {
             outbound: self.outbound.clone(),
+            allow_hosts: self.allow_hosts.clone(),
         })
     }
 
@@ -110,6 +111,23 @@ fn lower(hosts: &[String]) -> Vec<String> {
 
 struct HubPoster {
     outbound: Arc<Outbound>,
+    allow_hosts: Vec<String>,
+}
+
+impl HubPoster {
+    /// Whether `notifications.allow_hosts` lets this address be called now:
+    /// an address stored before the list was narrowed is not called.
+    fn host_allowed(&self, url: &Url) -> bool {
+        if self.allow_hosts.is_empty() {
+            return true;
+        }
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let host = host.to_ascii_lowercase();
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        self.allow_hosts.iter().any(|h| h == bare)
+    }
 }
 
 impl NotifyPoster for HubPoster {
@@ -118,6 +136,9 @@ impl NotifyPoster for HubPoster {
             let Ok(url) = Url::parse(&post.url) else {
                 return NotifyAnswer::AddressRefused;
             };
+            if !self.host_allowed(&url) {
+                return NotifyAnswer::AddressRefused;
+            }
             match self
                 .outbound
                 .post_json(&url, &post.headers, post.body.clone())
@@ -133,5 +154,47 @@ impl NotifyPoster for HubPoster {
                 Err(PostError::Tls(_)) => NotifyAnswer::Tls,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_integrations::http::OutboundConfig;
+
+    fn poster(allow_hosts: &[&str]) -> HubPoster {
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::ring::default_provider(),
+        );
+        let outbound = Outbound::new(&OutboundConfig {
+            allow_private_hosts: Vec::new(),
+            private_hosts_key: Some("notifications.allow_private_hosts".to_owned()),
+            proxy: None,
+            extra_roots: None,
+        })
+        .unwrap();
+        HubPoster {
+            outbound: Arc::new(outbound),
+            allow_hosts: allow_hosts.iter().map(|h| (*h).to_owned()).collect(),
+        }
+    }
+
+    fn post(url: &str) -> NotifyPost {
+        NotifyPost {
+            url: url.to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_address_whose_host_is_no_longer_listed_is_refused() {
+        let poster = poster(&["hooks.example.com"]);
+        let answer = poster.post(&post("https://old.example.com/hook")).await;
+        assert!(matches!(answer, NotifyAnswer::AddressRefused), "{answer:?}");
+        assert!(poster.host_allowed(&Url::parse("https://Hooks.Example.com/x").unwrap()));
+        assert!(!poster.host_allowed(&Url::parse("https://hooks.example.com.evil.test/").unwrap()));
+        // No list: every host passes this check (the others still apply).
+        assert!(self::poster(&[]).host_allowed(&Url::parse("https://any.example.org/").unwrap()));
     }
 }

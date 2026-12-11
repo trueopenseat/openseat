@@ -205,7 +205,7 @@ fn post_error(e: reqwest::Error) -> PostError {
     }
 }
 
-/// How a download ended, when it did not./// How a download ended, when it did not.
+/// How a download ended, when it did not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DownloadError {
     /// The service says there is no such archive.
@@ -286,11 +286,15 @@ impl std::fmt::Debug for Outbound {
 
 impl Outbound {
     pub fn new(config: &OutboundConfig) -> Result<Outbound, String> {
-        let mut allowed: BTreeSet<String> = config
+        let allowed: BTreeSet<String> = config
             .allow_private_hosts
             .iter()
             .map(|h| h.to_ascii_lowercase())
             .collect();
+        // What the connector may reach: the hosts the operator listed, and the
+        // proxy itself. The proxy host is not a listed target: a notification
+        // or integration address naming it is judged like any other.
+        let mut reach = allowed.clone();
         let proxy = match &config.proxy {
             Some(url) => {
                 // The proxy itself is the operator's choice, wherever it is.
@@ -298,7 +302,7 @@ impl Outbound {
                     .ok()
                     .and_then(|u| u.host_str().map(str::to_owned))
                 {
-                    allowed.insert(host.to_ascii_lowercase());
+                    reach.insert(host.to_ascii_lowercase());
                 }
                 Some(
                     reqwest::Proxy::all(url)
@@ -308,6 +312,7 @@ impl Outbound {
             None => None,
         };
         let allowed = Arc::new(allowed);
+        let reach = Arc::new(reach);
         let key: Arc<str> = Arc::from(
             config
                 .private_hosts_key
@@ -325,7 +330,7 @@ impl Outbound {
                 .connect_timeout(CALL_TIMEOUT)
                 .https_only(true)
                 .dns_resolver(Arc::new(Guard {
-                    allowed: Arc::clone(&allowed),
+                    allowed: Arc::clone(&reach),
                     key: Arc::clone(&key),
                 }))
                 .user_agent(concat!("openseat-hub/", env!("CARGO_PKG_VERSION")));
@@ -803,6 +808,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CallError::Unreachable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn the_proxy_host_is_not_a_listed_target() {
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::ring::default_provider(),
+        );
+        let out = Outbound::new(&OutboundConfig {
+            allow_private_hosts: Vec::new(),
+            private_hosts_key: None,
+            proxy: Some("http://10.9.8.7:3128".to_owned()),
+            extra_roots: None,
+        })
+        .unwrap();
+        assert!(!out.private_allowed("10.9.8.7"));
+        let url = Url::parse("https://10.9.8.7/hook").unwrap();
+        assert!(matches!(out.check(&url).await, Err(CallError::Refused(_))));
     }
 
     fn notifying(allow: &[&str]) -> Outbound {

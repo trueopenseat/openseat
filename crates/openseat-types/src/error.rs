@@ -184,6 +184,7 @@ codes! {
     HookNotCreator => "hook.not_creator", Some(403), Caller;
     NotifyDisabled => "notify.disabled", Some(409), Operator;
     NotifyNotSet => "notify.not_set", Some(404), Caller;
+    NotifySuspended => "notify.suspended", Some(409), Caller;
     NotifyAddressInvalid => "notify.address_invalid", Some(400), Caller;
     NotifyAddressRefused => "notify.address_refused", Some(400), Caller;
     NotifyHostNotAllowed => "notify.host_not_allowed", Some(400), Caller;

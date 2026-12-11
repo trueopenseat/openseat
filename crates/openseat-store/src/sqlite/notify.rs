@@ -402,6 +402,24 @@ impl NotifyRepo for SqliteStore {
         Ok(enqueued)
     }
 
+    async fn enqueue_deployment_notify(
+        &self,
+        deployment: openseat_types::id::DeploymentId,
+        facts: &NotifyFacts,
+    ) -> StoreResult<Vec<(SpaceId, NotifyCap)>> {
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let stored = fetch_opt(
+            sqlx::query("SELECT * FROM deployments WHERE id = ?").bind(deployment.to_string()),
+            &mut *tx,
+            super::deploys::deployment_from,
+        )
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        let dropped = super::deploys::notify_in(&mut tx, &stored, facts, true).await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(dropped)
+    }
+
     async fn tell_notify(
         &self,
         space: SpaceId,
@@ -440,16 +458,25 @@ impl NotifyRepo for SqliteStore {
         .await
     }
 
-    async fn due_notify_spaces(&self, now: Millis, limit: u32) -> StoreResult<Vec<DueNotify>> {
+    async fn due_notify_spaces(
+        &self,
+        now: Millis,
+        lane: Option<crate::model::NotifyLane>,
+        limit: u32,
+    ) -> StoreResult<Vec<DueNotify>> {
         fetch_list(
             sqlx::query(
                 "SELECT n.space_id, n.delivered_once, n.failures, n.next_attempt_at
                  FROM space_notify n
-                 WHERE n.suspended IS NULL AND n.next_attempt_at <= ?
+                 WHERE n.suspended IS NULL AND n.next_attempt_at <= ?1
                    AND EXISTS (SELECT 1 FROM notify_outbox o WHERE o.space_id = n.space_id)
-                 ORDER BY n.next_attempt_at, n.space_id LIMIT ?",
+                   AND (?2 IS NULL OR (n.delivered_once = 1 AND n.failures = 0) = ?2)
+                 ORDER BY (SELECT MIN(o.created_at) FROM notify_outbox o
+                           WHERE o.space_id = n.space_id), n.space_id
+                 LIMIT ?3",
             )
             .bind(now)
+            .bind(lane.map(|l| i64::from(l == crate::model::NotifyLane::Proven)))
             .bind(i64::from(limit)),
             &self.readers,
             |row| {

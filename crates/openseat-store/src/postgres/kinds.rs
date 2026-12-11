@@ -342,6 +342,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("update_deployment", Kind::R, Guard::None),
     // The end of a deployment and its notification row (webhooks, C14).
     ("end_deployment", Kind::R, Guard::None),
+    ("enqueue_deployment_notify", Kind::R, Guard::None),
     (
         "end_deployment_proving",
         Kind::O,

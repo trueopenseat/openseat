@@ -1084,9 +1084,10 @@ forward! {
         fn clear_notify(space: SpaceId, expected: Option<i64>) -> StoreResult<bool>;
         fn enqueue_notify(space: SpaceId, event: &str, payload: &str, now: Millis, caps: &NotifyCaps) -> StoreResult<NotifyEnqueued>;
         fn enqueue_notify_test(space: SpaceId, facts: &NotifyFacts, now: Millis) -> StoreResult<NotifyEnqueued>;
+        fn enqueue_deployment_notify(deployment: DeploymentId, facts: &NotifyFacts) -> StoreResult<Vec<(SpaceId, openseat_types::api::hooks::NotifyCap)>>;
         fn tell_notify(space: SpaceId, told: NotifyTold, now: Millis) -> StoreResult<bool>;
         fn notify_rows(space: SpaceId) -> StoreResult<Vec<NotifyRow>>;
-        fn due_notify_spaces(now: Millis, limit: u32) -> StoreResult<Vec<DueNotify>>;
+        fn due_notify_spaces(now: Millis, lane: Option<crate::model::NotifyLane>, limit: u32) -> StoreResult<Vec<DueNotify>>;
         fn notify_delivered(space: SpaceId, revision: i64, row: DeliveryId, outcome: &str, now: Millis) -> StoreResult<bool>;
         fn notify_retry(space: SpaceId, revision: i64, row: DeliveryId, next_attempt_at: Millis, outcome: &str, now: Millis) -> StoreResult<bool>;
         fn notify_give_up(space: SpaceId, revision: i64, row: DeliveryId, next_attempt_at: Millis, outcome: &str, now: Millis) -> StoreResult<bool>;

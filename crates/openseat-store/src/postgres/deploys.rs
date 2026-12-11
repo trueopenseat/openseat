@@ -63,7 +63,7 @@ fn bundle_from(row: &PgRow) -> StoreResult<Bundle> {
     })
 }
 
-fn deployment_from(row: &PgRow) -> StoreResult<Deployment> {
+pub(super) fn deployment_from(row: &PgRow) -> StoreResult<Deployment> {
     Ok(Deployment {
         id: parsed(row, "id")?,
         created_at: get(row, "created_at")?,
@@ -204,16 +204,35 @@ async fn prove_in(
 /// transaction of the end, for a deployment that succeeded or failed and
 /// that the space's notification wants. The caps are counted without a
 /// lock of the space, as the mail outbox's are (webhooks, §10).
-async fn notify_in(
+pub(super) async fn notify_in(
     tx: &mut Tx<'_>,
     stored: &Deployment,
     facts: &NotifyFacts,
+    once: bool,
 ) -> TxResult<Vec<(SpaceId, NotifyCap)>> {
     if !matches!(
         stored.state,
         DeploymentState::Succeeded | DeploymentState::Failed
     ) {
         return Ok(Vec::new());
+    }
+    // An end that a sweep wrote is told by whoever writes its log: once,
+    // whatever row is already waiting for it.
+    if once {
+        let waiting = tx
+            .optional(
+                sql("SELECT 1 AS one FROM notify_outbox
+                     WHERE space_id = $1 AND event = 'deployment.ended'
+                       AND position($2 in payload) > 0
+                     LIMIT 1")
+                .bind(stored.space_id.to_string())
+                .bind(format!("\"id\":\"{}\"", stored.id)),
+                |row| get::<i32, _>(row, "one"),
+            )
+            .await?;
+        if waiting.is_some() {
+            return Ok(Vec::new());
+        }
     }
     // The number of the version the deployment made, kept with the body.
     let version: Option<i64> = match stored.version_id {
@@ -594,7 +613,7 @@ impl DeploymentRepo for PgStore {
     ) -> StoreResult<DeploymentEnd> {
         with_retry!(self, "end_deployment", |tx| {
             let end = end_row(tx, deployment, expected).await?;
-            let notify_dropped = notify_in(tx, &end, notify).await?;
+            let notify_dropped = notify_in(tx, &end, notify, false).await?;
             Ok(End::Commit(DeploymentEnd {
                 deployment: end,
                 notify_dropped,
@@ -616,7 +635,7 @@ impl DeploymentRepo for PgStore {
                 .await?;
             let end = end_row(tx, deployment, expected).await?;
             prove_in(tx, deployment, proves).await?;
-            let notify_dropped = notify_in(tx, &end, notify).await?;
+            let notify_dropped = notify_in(tx, &end, notify, false).await?;
             Ok(End::Commit(DeploymentEnd {
                 deployment: end,
                 notify_dropped,

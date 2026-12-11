@@ -91,14 +91,15 @@ pub fn notify(ctx: &Ctx, args: NotifyArgs) -> Result<()> {
     }
     if let Some(url) = args.url {
         // The revision read goes with the change; none is set yet: `0`.
-        let revision = match client.get::<NotifySettings>(&here) {
-            Ok(current) => current.revision,
-            Err(Failure::Api(e)) if e.code == ErrorCode::NotifyNotSet => 0,
+        // Without `--on`, a row that exists keeps the `on` it has.
+        let (revision, current_on) = match client.get::<NotifySettings>(&here) {
+            Ok(current) => (current.revision, Some(current.on)),
+            Err(Failure::Api(e)) if e.code == ErrorCode::NotifyNotSet => (0, None),
             Err(e) => return Err(e),
         };
         let body = SetNotify {
             url,
-            on: args.on.unwrap_or(NotifyOn::Failure),
+            on: args.on.or(current_on).unwrap_or(NotifyOn::Failure),
         };
         let shown: NotifySettings = client.call(
             Method::Put,

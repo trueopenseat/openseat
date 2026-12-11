@@ -1803,6 +1803,7 @@ const WRITE_METHODS: &[&str] = &[
     "update_deployment",
     "update_deployment_proving",
     "end_deployment",
+    "enqueue_deployment_notify",
     "end_deployment_proving",
     "insert_change",
     "update_change",

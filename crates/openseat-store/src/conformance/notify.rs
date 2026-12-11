@@ -294,10 +294,17 @@ pub async fn rows_are_delivered_retried_and_given_up<S: Store>(store: &S) {
             .unwrap();
     }
     // Every space with a row is due, the ones waiting longest first.
-    let due = store.due_notify_spaces(T0 + 10, 10).await.unwrap();
+    let due = store.due_notify_spaces(T0 + 10, None, 10).await.unwrap();
     assert_eq!(due.iter().map(|d| d.space_id).collect::<Vec<_>>().len(), 2);
     assert!(due.iter().all(|d| !d.delivered_once && d.failures == 0));
-    assert_eq!(store.due_notify_spaces(T0 + 10, 1).await.unwrap().len(), 1);
+    assert_eq!(
+        store
+            .due_notify_spaces(T0 + 10, None, 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     // A retry makes the space wait, by space and not by row.
     let rows = store.notify_rows(a.id).await.unwrap();
@@ -315,9 +322,12 @@ pub async fn rows_are_delivered_retried_and_given_up<S: Store>(store: &S) {
     assert_eq!(waiting.last_outcome.as_deref(), Some("timeout"));
     assert_eq!(waiting.last_outcome_at, Some(T0 + 11));
     assert_eq!(store.notify_rows(a.id).await.unwrap()[0].attempts, 1);
-    let due = store.due_notify_spaces(T0 + 20, 10).await.unwrap();
+    let due = store.due_notify_spaces(T0 + 20, None, 10).await.unwrap();
     assert_eq!(due.iter().map(|d| d.space_id).collect::<Vec<_>>(), [b.id]);
-    let due = store.due_notify_spaces(T0 + 60_000, 10).await.unwrap();
+    let due = store
+        .due_notify_spaces(T0 + 60_000, None, 10)
+        .await
+        .unwrap();
     assert_eq!(due.len(), 2);
 
     // A delivery deletes its row, once, and proves the space.
@@ -337,8 +347,31 @@ pub async fn rows_are_delivered_retried_and_given_up<S: Store>(store: &S) {
     assert!(proven.delivered_once && !proven.dead);
     assert_eq!((proven.failures, proven.next_attempt_at), (0, 0));
     assert_eq!(store.notify_rows(a.id).await.unwrap().len(), 1);
-    let due = store.due_notify_spaces(T0 + 20, 10).await.unwrap();
+    let due = store.due_notify_spaces(T0 + 20, None, 10).await.unwrap();
     assert!(due.iter().any(|d| d.space_id == a.id && d.delivered_once));
+    // The two lanes are taken apart, each by the age of its oldest waiting
+    // row (`a` waits since T0 + 2, `b` since T0 + 3), and each limited alone.
+    use crate::model::NotifyLane;
+    let ids =
+        |due: Vec<crate::model::DueNotify>| due.iter().map(|d| d.space_id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(store.due_notify_spaces(T0 + 20, None, 10).await.unwrap()),
+        [a.id, b.id]
+    );
+    assert_eq!(
+        ids(store
+            .due_notify_spaces(T0 + 20, Some(NotifyLane::Proven), 10)
+            .await
+            .unwrap()),
+        [a.id]
+    );
+    assert_eq!(
+        ids(store
+            .due_notify_spaces(T0 + 20, Some(NotifyLane::Failing), 10)
+            .await
+            .unwrap()),
+        [b.id]
+    );
 
     // A row given up is deleted, counted, and the space is dead; a row of
     // another space is not touched by it.
@@ -363,7 +396,7 @@ pub async fn rows_are_delivered_retried_and_given_up<S: Store>(store: &S) {
     // No row, no call: a space without rows is not due.
     assert!(
         !store
-            .due_notify_spaces(T0 + 1_000_000, 10)
+            .due_notify_spaces(T0 + 1_000_000, None, 10)
             .await
             .unwrap()
             .iter()
@@ -441,7 +474,7 @@ pub async fn a_change_of_owner_suspends_the_notification<S: Store>(store: &S) {
     assert!(!out.written);
     assert!(
         !store
-            .due_notify_spaces(T0 + 10_000, 10)
+            .due_notify_spaces(T0 + 10_000, None, 10)
             .await
             .unwrap()
             .iter()
@@ -1297,4 +1330,46 @@ pub async fn an_event_is_told_once_under_many_callers<S: Store + Clone + 'static
         }
     }
     assert_eq!(told, 1, "one caller in the hour is told, whichever node");
+}
+
+/// An end that a sweep of the database wrote (a member declared gone, a
+/// succession at a join) wrote no row; the writer of its log asks for it,
+/// once.
+pub async fn an_end_written_by_a_sweep_is_told_once<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let report = space("report", &ada);
+    store.insert_space(&report).await.unwrap();
+    let files = bundle(&report, "sha256:aaaa");
+    store.insert_bundle(&files).await.unwrap();
+    store
+        .put_notify(&notify_of(&report, &ada), 0, NotifyWait::Keep)
+        .await
+        .unwrap();
+    let pending = deployment(&files, &ada);
+    store.lock_space(&pending).await.unwrap();
+    let mut failed = pending.clone();
+    failed.state = DeploymentState::Failed;
+    failed.error_code = Some(ErrorCode::DeployInterrupted);
+    failed.updated_at = T0 + 10;
+    failed.finished_at = Some(T0 + 10);
+    store
+        .update_deployment(&failed, DeploymentState::Queued)
+        .await
+        .unwrap();
+    assert!(store.notify_rows(report.id).await.unwrap().is_empty());
+    store
+        .enqueue_deployment_notify(pending.id, &facts(NotifyCaps::STANDARD))
+        .await
+        .unwrap();
+    store
+        .enqueue_deployment_notify(pending.id, &facts(NotifyCaps::STANDARD))
+        .await
+        .unwrap();
+    let rows = store.notify_rows(report.id).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        body_of(&rows[0]).deployment.unwrap().id,
+        pending.id.to_string()
+    );
 }

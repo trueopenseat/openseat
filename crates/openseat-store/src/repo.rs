@@ -2782,6 +2782,16 @@ pub trait NotifyRepo: Send + Sync {
         facts: &NotifyFacts,
         now: Millis,
     ) -> impl Future<Output = StoreResult<NotifyEnqueued>> + Send;
+    /// Writes the notification of the end of `deployment`, as stored, when
+    /// it succeeded or failed and the space's notification wants it, unless
+    /// a row waits for it already: for an end that a sweep of the database
+    /// wrote (a member declared gone, a succession at a join), which wrote
+    /// no row. Returns the rows dropped to make room.
+    fn enqueue_deployment_notify(
+        &self,
+        deployment: openseat_types::id::DeploymentId,
+        facts: &NotifyFacts,
+    ) -> impl Future<Output = StoreResult<Vec<(SpaceId, openseat_types::api::hooks::NotifyCap)>>> + Send;
     /// Says that the event `told` is recorded for `space` in the clock hour
     /// of `now`: one conditional update, so that of any number of callers,
     /// on any node, one is told `true` per space, event and hour. `false`
@@ -2798,11 +2808,13 @@ pub trait NotifyRepo: Send + Sync {
         space: SpaceId,
     ) -> impl Future<Output = StoreResult<Vec<NotifyRow>>> + Send;
     /// The spaces that have rows, are not suspended and whose
-    /// `next_attempt_at` is at or before `now`, longest waiting first, at
-    /// most `limit`.
+    /// `next_attempt_at` is at or before `now`, the one whose oldest waiting
+    /// row is oldest first, at most `limit`; only the spaces of `lane`, or
+    /// of both when it is `None`.
     fn due_notify_spaces(
         &self,
         now: Millis,
+        lane: Option<crate::model::NotifyLane>,
         limit: u32,
     ) -> impl Future<Output = StoreResult<Vec<DueNotify>>> + Send;
     /// The three records of a send (`notify_delivered`, `notify_retry`,

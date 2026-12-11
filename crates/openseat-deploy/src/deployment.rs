@@ -3523,7 +3523,10 @@ impl<S: Store + 'static> Deployer<S> {
         let mut written = Vec::new();
         for end in ended {
             match self.write_end(end.id, Some(end.was), None, false).await {
-                Ok(true) => written.push(end.id),
+                Ok(true) => {
+                    written.push(end.id);
+                    self.notify_swept_end(end.id).await;
+                }
                 Ok(false) => {}
                 Err(e) => tracing::warn!(
                     deployment = %end.id,
@@ -3558,7 +3561,10 @@ impl<S: Store + 'static> Deployer<S> {
         let mut written = Vec::new();
         for id in open {
             match self.write_end(id, None, Some(earlier), false).await {
-                Ok(true) => written.push(id),
+                Ok(true) => {
+                    written.push(id);
+                    self.notify_swept_end(id).await;
+                }
                 Ok(false) => {}
                 Err(e) => tracing::warn!(
                     deployment = %id,
@@ -3630,7 +3636,10 @@ impl<S: Store + 'static> Deployer<S> {
         let mut all = true;
         for row in rows {
             match self.write_end(row.id, None, None, true).await {
-                Ok(true) => written.push(row.id),
+                Ok(true) => {
+                    written.push(row.id);
+                    self.notify_swept_end(row.id).await;
+                }
                 Ok(false) => {}
                 Err(e) => {
                     all = false;
