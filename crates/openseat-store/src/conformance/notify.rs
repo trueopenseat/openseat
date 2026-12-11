@@ -1372,4 +1372,62 @@ pub async fn an_end_written_by_a_sweep_is_told_once<S: Store>(store: &S) {
         body_of(&rows[0]).deployment.unwrap().id,
         pending.id.to_string()
     );
+    // The row is delivered and gone: a replay of the end tells nothing.
+    let revision = store.notify(report.id).await.unwrap().unwrap().revision;
+    assert!(
+        store
+            .notify_delivered(report.id, revision, rows[0].id, "200", T0 + 20)
+            .await
+            .unwrap()
+    );
+    store
+        .enqueue_deployment_notify(pending.id, &facts(NotifyCaps::STANDARD))
+        .await
+        .unwrap();
+    assert!(store.notify_rows(report.id).await.unwrap().is_empty());
+
+    // An end that the task stored with its row is not told again by the
+    // writer of its log, delivered or not.
+    let second = deployment(&files, &ada);
+    store.lock_space(&second).await.unwrap();
+    let mut ended = second.clone();
+    ended.state = DeploymentState::Failed;
+    ended.error_code = Some(ErrorCode::DeployBundleRejected);
+    ended.updated_at = T0 + 30;
+    ended.finished_at = Some(T0 + 30);
+    store
+        .end_deployment(
+            &ended,
+            DeploymentState::Queued,
+            &facts(NotifyCaps::STANDARD),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 1);
+    store
+        .enqueue_deployment_notify(second.id, &facts(NotifyCaps::STANDARD))
+        .await
+        .unwrap();
+    assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 1);
+
+    // Two writers of one sweep's end at once write one row.
+    let third = deployment(&files, &ada);
+    store.lock_space(&third).await.unwrap();
+    let mut gone = third.clone();
+    gone.state = DeploymentState::Failed;
+    gone.error_code = Some(ErrorCode::DeployInterrupted);
+    gone.updated_at = T0 + 40;
+    gone.finished_at = Some(T0 + 40);
+    store
+        .update_deployment(&gone, DeploymentState::Queued)
+        .await
+        .unwrap();
+    let told = facts(NotifyCaps::STANDARD);
+    let (a, b) = tokio::join!(
+        store.enqueue_deployment_notify(third.id, &told),
+        store.enqueue_deployment_notify(third.id, &told)
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(store.notify_rows(report.id).await.unwrap().len(), 2);
 }

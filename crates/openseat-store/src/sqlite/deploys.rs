@@ -264,22 +264,21 @@ pub(super) async fn notify_in(
     ) {
         return Ok(Vec::new());
     }
-    // An end that a sweep wrote is told by whoever writes its log: once,
-    // whatever row is already waiting for it.
-    if once {
-        let waiting: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM notify_outbox
-             WHERE space_id = ? AND event = 'deployment.ended' AND instr(payload, ?) > 0
-             LIMIT 1",
-        )
-        .bind(stored.space_id.to_string())
-        .bind(format!("\"id\":\"{}\"", stored.id))
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_error)?;
-        if waiting.is_some() {
-            return Ok(Vec::new());
-        }
+    // The end is marked as told, in this transaction. A sweep's end is told
+    // by whoever writes its log, and only if no one marked it before: the one
+    // conditional statement says so, whoever else is writing the same end.
+    let marked = execute(
+        sqlx::query(if once {
+            "UPDATE deployments SET notify_written = 1 WHERE id = ? AND notify_written = 0"
+        } else {
+            "UPDATE deployments SET notify_written = 1 WHERE id = ?"
+        })
+        .bind(stored.id.to_string()),
+        &mut *tx,
+    )
+    .await?;
+    if once && marked == 0 {
+        return Ok(Vec::new());
     }
     // The number of the version the deployment made, kept with the body.
     let version: Option<i64> = match stored.version_id {

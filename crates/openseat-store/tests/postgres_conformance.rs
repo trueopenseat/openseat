@@ -947,6 +947,19 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
+fn migration_32_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!(
+        "../migrations/sqlite/0032_deployment_told.sql"
+    ));
+    let postgres = statements(include_str!(
+        "../migrations/postgres/0032_deployment_told.sql"
+    ));
+    assert_eq!(sqlite.len(), 2, "{sqlite:#?}");
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+}
+
+#[test]
 fn migration_31_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0031_hooks.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0031_hooks.sql"));
@@ -1055,7 +1068,9 @@ fn migration_18_is_sqlite_s_translated() {
 /// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DROP TABLE notify_outbox;
+const UNDO_20: &str = "ALTER TABLE deployments DROP COLUMN notify_written;
+    DELETE FROM schema_migrations WHERE number = 32;
+    DROP TABLE notify_outbox;
     DROP TABLE space_notify;
     ALTER TABLE sources DROP COLUMN early_polled_at;
     ALTER TABLE sources DROP COLUMN poll_requested_at;
@@ -1092,7 +1107,9 @@ const UNDO_20: &str = "DROP TABLE notify_outbox;
 /// Undoes migrations 25, 24, 23, 22, 21, 20, 19 and 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE notify_outbox;
+const UNDO_18: &str = "ALTER TABLE deployments DROP COLUMN notify_written;
+    DELETE FROM schema_migrations WHERE number = 32;
+    DROP TABLE notify_outbox;
     DROP TABLE space_notify;
     ALTER TABLE sources DROP COLUMN early_polled_at;
     ALTER TABLE sources DROP COLUMN poll_requested_at;
@@ -1172,7 +1189,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
             .unwrap();
     assert_eq!(
         applied,
-        [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31]
+        [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32]
     );
     assert_eq!(
         store.space(space.id).await.unwrap().unwrap().name,

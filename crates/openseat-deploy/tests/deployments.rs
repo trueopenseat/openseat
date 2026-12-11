@@ -1939,6 +1939,49 @@ async fn a_result_the_task_s_log_did_not_take_is_written_at_the_next_start_witho
     );
 }
 
+/// An end that the task stored, with its notification row, is not told a
+/// second time by the writer that adds the result its log refused, even
+/// when the first row was delivered and is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_end_the_task_stored_is_not_told_again_when_its_log_result_is_written_later() {
+    use openseat_store::repo::NotifyRepo;
+    let hub = Hub::new().await;
+    hub.notifications_on();
+    let space = hub.space("sales").await;
+    hub.notify_always(space.id).await;
+    hub.backend.hold_prepare(true);
+    let project = project("sales", "");
+    let begun = hub.begin(space.id, &fastapi_files(&project, MAIN_PY)).await;
+    hub.until("the build to be held", || async {
+        hub.backend.prepares_begun() > 0
+    })
+    .await;
+    hub.deployer
+        .logs()
+        .open(begun.id)
+        .await
+        .unwrap()
+        .refuse_after(0);
+    hub.backend.hold_prepare(false);
+    let ended = hub.finish(begun.id).await;
+    assert_eq!(ended.state, DeploymentState::Succeeded);
+    let rows = hub.store.notify_rows(space.id).await.unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    // Delivered: the row is gone.
+    let revision = hub.store.notify(space.id).await.unwrap().unwrap().revision;
+    assert!(
+        hub.store
+            .notify_delivered(space.id, revision, rows[0].id, "200", 1)
+            .await
+            .unwrap()
+    );
+    let next = Hub::on(hub.host.clone(), config());
+    next.notifications_on();
+    assert_eq!(next.deployer.recover().await.unwrap().ends, vec![begun.id]);
+    assert!(log_ends_with_result(&next, begun.id));
+    assert!(hub.store.notify_rows(space.id).await.unwrap().is_empty());
+}
+
 /// [C135(4)] The note of a result the log did not take is removed with its
 /// log, and a write of a note that fails leaves no temporary file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

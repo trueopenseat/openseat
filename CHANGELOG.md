@@ -20,7 +20,7 @@ See the status and the known limitations in the [README](./README.md).
   id for dropping a second copy. The signing secret (`oshn_...`) is shown
   once. See [docs/notifications.md](./docs/notifications.md).
 - A deployment ended by the cleaning after a node was declared gone, or by a
-  newer deployment at its join, calls once. Spaces are served by their oldest
+  newer deployment at its join, calls once (migration 32 marks each deployment whose end was told). Spaces are served by their oldest
   waiting call, and up to two of four places go to failing spaces. An address
   whose host left `notifications.allow_hosts` is given up at send time.
   `Retry-After` waits at least a minute. Rotate and test of a suspended
