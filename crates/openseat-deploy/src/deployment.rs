@@ -2842,7 +2842,13 @@ impl<S: Store + 'static> Deployer<S> {
     ) -> Result<Version> {
         let inner = &self.inner;
         let space_id = run.row.space_id;
-        let first = inner.store.list_versions(space_id).await?.is_empty();
+        // A version stored early, for the holder's run, is not an earlier one.
+        let first = inner
+            .store
+            .list_versions(space_id)
+            .await?
+            .iter()
+            .all(|v| v.id == started.version_id);
         let definition = inner
             .registry
             .get(&run.content_type)
