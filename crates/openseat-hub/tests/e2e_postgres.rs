@@ -334,10 +334,14 @@ fn a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_a
     };
     let db = fresh(server);
     let mut first = named(hub_on(&db, server.port, ""), "a");
-    first.start();
+    // The administrator is made before the Hub starts: `init-admin` is
+    // refused while one runs.
+    let token = cfg!(feature = "cluster-preview").then(|| admin(&mut first));
+    if token.is_none() {
+        first.start();
+    }
     let mut second = named(hub_on(&db, server.port, ""), "b");
-    if cfg!(feature = "cluster-preview") {
-        let token = admin(&mut first);
+    if let Some(token) = token {
         confirm_several_nodes(&first, &token);
         let mut second = beside(second, &first);
         second.start();
