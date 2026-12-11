@@ -976,6 +976,16 @@ impl Membership {
     /// this member's row and in its memory (C159). The row is written
     /// first, and the memory follows only when it was: a write that fails
     /// leaves both as they were, and the reload says so.
+    ///
+    /// The fingerprint is made here from the files on disk, which are read
+    /// again: the loaded definitions do not carry the one they were made
+    /// from, so a file changed between the load and this call would be
+    /// recorded as loaded. The window is short and the next reload
+    /// corrects it.
+    ///
+    /// The membership's lock is held only to copy out the store and the
+    /// member's id: the write retries for up to five seconds, and the
+    /// heartbeats must not wait for it.
     pub async fn record_content_types(&self, config: &HubConfig) -> Result<(), Refusal> {
         if self.kind != DatabaseKind::Postgres {
             return Ok(());
@@ -992,28 +1002,31 @@ impl Membership {
             all.insert(crate::likeness::CONTENT_TYPES.to_owned(), own);
             all
         };
-        let hold = self.hold.lock().await;
-        let Some(hold) = hold.as_ref() else {
+        let held = {
+            let hold = self.hold.lock().await;
+            hold.as_ref().map(|hold| (hold.store(), hold.id().clone()))
+        };
+        let Some((store, id)) = held else {
             return Err(Refusal::new(
                 ErrorCode::StorageDatabaseUnavailable,
                 "the Hub is no member of its database's cluster any more",
             ));
         };
-        let store = hold.store();
-        match write_fingerprints(|| store.record_member_fingerprints(hold.id(), &all)).await {
+        match write_fingerprints(|| store.record_member_fingerprints(&id, &all)).await {
             Ok(true) => {
                 *locked(&self.fingerprints) = all;
                 Ok(())
             }
             Ok(false) => Err(Refusal::new(
                 ErrorCode::StorageDatabaseUnavailable,
-                "this node's row ended before the fingerprint of the definitions was recorded",
+                "the definitions are in use, but this node's row ended before their \
+                 fingerprint was recorded",
             )),
             Err(e) => Err(Refusal::new(
                 ErrorCode::StorageDatabaseUnavailable,
                 format!(
-                    "the definitions were loaded, but their fingerprint could not be recorded \
-                     ({}); reload again",
+                    "the definitions were loaded and are in use, but their fingerprint could \
+                     not be recorded ({}); reload again",
                     openseat_store::repo::composed_cause(&e.to_string())
                 ),
             )),

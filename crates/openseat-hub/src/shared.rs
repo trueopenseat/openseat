@@ -48,7 +48,7 @@ use openseat_store::model::{Beat, Member, MemberState, Millis, NodeId};
 use openseat_store::repo::MemberRepo;
 use openseat_store::{DatabaseKind, HubStore, lease_clock};
 use openseat_types::ErrorCode;
-use openseat_types::id::VersionId;
+use openseat_types::id::{SpaceId, VersionId};
 use openseat_types::paths::Layout;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -238,6 +238,11 @@ pub struct Published {
     /// must be exact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<SpacePublished>,
+    /// The spaces the node has a spec of (C160(2)): the store compares a
+    /// claim for a space's minimum with the active members that publish
+    /// the space here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub specs: Vec<SpaceId>,
     /// Whether the node can still start instances within its host
     /// limits.
     #[serde(default)]
@@ -287,6 +292,9 @@ impl Published {
                     .collect(),
                 _ => Vec::new(),
             },
+            specs: part("specs")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
             can_start: part("can_start")
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default(),
@@ -306,8 +314,10 @@ impl Published {
     }
 
     /// The published value as it is stored with a heartbeat: at most
-    /// 256 KB. A node with more to say leaves its spaces out; what it can
-    /// start and what it cannot start stay.
+    /// 256 KB. A node with more to say leaves its `specs` out first, which
+    /// only spreads a minimum less well, and its spaces next if the value
+    /// is still too large; what it can start and what it cannot start
+    /// stay.
     pub fn text(&self) -> String {
         let write = |published: &Published| {
             serde_json::to_string(published).unwrap_or_else(|_| "{}".to_owned())
@@ -316,8 +326,16 @@ impl Published {
         if text.len() <= PUBLISHED_MAX_BYTES {
             return text;
         }
+        let without_specs = write(&Published {
+            specs: Vec::new(),
+            ..self.clone()
+        });
+        if without_specs.len() <= PUBLISHED_MAX_BYTES {
+            return without_specs;
+        }
         write(&Published {
             spaces: Vec::new(),
+            specs: Vec::new(),
             ..self.clone()
         })
     }
@@ -1971,9 +1989,47 @@ mod tests {
         );
     }
 
+    /// [C160(2)] The spaces a node has a spec of are published under
+    /// `specs`, the name the store reads.
+    #[test]
+    fn the_specs_a_node_has_are_published_under_the_name_the_store_reads() {
+        let space = SpaceId::new();
+        let published = Published {
+            specs: vec![space],
+            ..Published::default()
+        };
+        let text = published.text();
+        assert_eq!(Published::read(Some(&text)), published);
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["specs"], serde_json::json!([space.to_string()]));
+    }
+
+    /// [C160(2)] A value over the cap because of `specs` loses `specs`
+    /// and keeps the spaces, which `spare_once` and `admin nodes` read.
+    #[test]
+    fn a_published_value_over_the_cap_because_of_specs_keeps_its_spaces() {
+        let space = SpaceId::new();
+        let published = Published {
+            spaces: vec![SpacePublished {
+                space,
+                versions: vec![(VersionId::new(), 1)],
+                free_slots: 2,
+            }],
+            specs: (0..15_000).map(|_| SpaceId::new()).collect(),
+            can_start: true,
+            ..Published::default()
+        };
+        assert!(serde_json::to_string(&published).unwrap().len() > PUBLISHED_MAX_BYTES);
+        let text = published.text();
+        assert!(text.len() <= PUBLISHED_MAX_BYTES, "{} bytes", text.len());
+        let read = Published::read(Some(&text));
+        assert!(read.specs.is_empty());
+        assert_eq!(read.spaces, published.spaces);
+        assert!(read.can_start);
+    }
+
     #[test]
     fn a_published_value_of_more_than_256_kb_leaves_its_spaces_out() {
-        use openseat_types::id::SpaceId;
         let space = SpaceId::new();
         let version = VersionId::new();
         let spaces = |n: usize| {

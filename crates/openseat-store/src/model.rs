@@ -2205,6 +2205,10 @@ pub struct PlaceClaim {
     pub reason: ClaimReason,
     /// The user whose own instance it is.
     pub user: Option<UserId>,
+    /// For [`ClaimReason::Minimum`]: how long the claiming node has been
+    /// told, by its poll and without a break, that the space is below its
+    /// minimum, in milliseconds (C160(2)). Other reasons ignore it.
+    pub short_for_ms: u64,
 }
 
 /// One row of `placement_entries`: the instances `owner` has of

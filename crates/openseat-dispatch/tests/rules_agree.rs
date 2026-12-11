@@ -61,6 +61,7 @@ async fn agree(limits: PlaceLimits, seed: u64, steps: usize) {
                 ][usize::try_from(next(4)).unwrap()];
                 let asked = store
                     .claim_place(&PlaceClaim {
+                        short_for_ms: 0,
                         node: member.id.clone(),
                         space: space.id,
                         version,

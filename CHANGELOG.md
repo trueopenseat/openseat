@@ -427,6 +427,13 @@ See the status and the known limitations in the [README](./README.md).
   records its files only after they are loaded; a first page waits only for a
   claim that is in flight and asks the space once more after the wait; the
   wait for a run follows the run's row also where the node may not start work.
+- The fourth fix round (C160): a minimum is spread one place per node. While a
+  space has been below its minimum for less than 30 seconds (counted by the
+  node's own looks), a claim for the minimum by a node that holds more of the
+  space's instances than an active, not draining member that has its spec is
+  refused, in the store and on both databases; after that any node may claim.
+  Nodes publish the spaces they have a spec of (`specs`). A start or a join is
+  still compared with the oldest active member, as C159 meant (C160(1)).
 
 ### Dashboard D2b: the sessions page (order 034, DB-32)
 

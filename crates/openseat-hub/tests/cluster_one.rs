@@ -767,7 +767,25 @@ fn thirty_browsers_reach_the_holder_by_their_second_request_and_stay() {
                         statuses.last().unwrap().text()
                     );
                     let began = Instant::now();
-                    while page_through(&mut browser, token, "/").status != 200 {
+                    loop {
+                        let reply = page_through(&mut browser, token, "/");
+                        if reply.status == 200 {
+                            break;
+                        }
+                        // Each try while the holder starts is at the holder
+                        // and is not sent on.
+                        assert_ne!(
+                            reply.status, 307,
+                            "burst browser {number} was sent on while it waited for the holder: {}",
+                            reply.text()
+                        );
+                        assert_eq!(
+                            balancer.node_of(&browser),
+                            Some(held_index),
+                            "burst browser {number} left the holder while it waited: {} {}",
+                            reply.status,
+                            reply.text()
+                        );
                         assert!(
                             began.elapsed() < Duration::from_secs(60),
                             "burst browser {number}: no answer from the holder"
