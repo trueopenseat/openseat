@@ -22,6 +22,11 @@ pub const LOGS: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/logs");
 /// id is the event's id.
 pub const EVENTS: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/events");
 
+/// `GET /events`. `admin`, scope `admin`. Query [`HubEventsQuery`]. Answers
+/// `200` with a page of [`HubEvent`], oldest first: the events of every
+/// space and the Hub's own. It cannot be followed.
+pub const HUB_EVENTS: Route = Route::new(Method::Get, "/api/v1/events");
+
 /// The event type of a followed log line.
 pub const LINE_EVENT: &str = "line";
 
@@ -119,6 +124,43 @@ impl EventsQuery {
             .opt("after", self.after.as_ref())
             .finish()
     }
+}
+
+/// The filters of `GET /events`: those of a space's events, but for
+/// `follow`, which the server-wide log does not take.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubEventsQuery {
+    /// Only events at or after this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+impl HubEventsQuery {
+    pub fn to_query(&self) -> String {
+        QueryBuilder::new()
+            .opt("since", self.since.as_ref())
+            .opt("limit", self.limit.as_ref())
+            .opt("after", self.after.as_ref())
+            .finish()
+    }
+}
+
+/// One recorded event of the Hub: a [`SpaceEvent`] with the name of the
+/// space it concerns, if it concerns one that still exists.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HubEvent {
+    pub id: EventId,
+    pub at: Timestamp,
+    pub kind: String,
+    pub reason: Option<ErrorCode>,
+    pub actor: Option<String>,
+    pub space: Option<String>,
+    pub detail: serde_json::Value,
 }
 
 /// One recorded transition of a space. The address a request came from is

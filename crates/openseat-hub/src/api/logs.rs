@@ -9,9 +9,12 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use openseat_exec::InstanceRef;
 use openseat_exec::logs::{instance_log, tail_start};
-use openseat_types::api::logs::{EventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent};
+use openseat_types::api::logs::{
+    EventsQuery, HubEvent, HubEventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent,
+};
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, MAX_LIMIT, Page, Timestamp, page_limit};
+use openseat_store::repo::SpaceRepo;
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, InstanceId, SpaceId, UserId};
 use openseat_types::shared::files;
@@ -224,6 +227,67 @@ impl EventView {
             detail: event.detail,
         }
     }
+}
+
+/// `GET /events`: the events of every space and the Hub's own, for an
+/// administrator, with the filters of a space's events but `follow`.
+pub async fn hub_events(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Query(query): Query<HubEventsQuery>,
+) -> ApiResult<Response> {
+    caller.require_admin()?;
+    let after = query
+        .after
+        .as_deref()
+        .map(|id| {
+            id.parse::<EventId>()
+                .map_err(|_| invalid("`after` is not the id of an event of this list."))
+        })
+        .transpose()?;
+    let since = query.since.map(Timestamp::as_millis);
+    let limit = page_limit(query.limit);
+    // Events on their way to the database are written first.
+    app.events.flush().await;
+    let mut rows = app
+        .store
+        .list_all_events_after(after, since, limit + 1)
+        .await?;
+    let more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next = if more {
+        rows.last().map(|e| e.id.to_string())
+    } else {
+        None
+    };
+    let mut view = EventView {
+        names: HashMap::new(),
+    };
+    let mut spaces: HashMap<SpaceId, Option<String>> = HashMap::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let space = match row.space_id {
+            Some(id) => {
+                if !spaces.contains_key(&id) {
+                    let name = app.store.space(id).await?.map(|s| s.name.to_string());
+                    spaces.insert(id, name);
+                }
+                spaces.get(&id).cloned().flatten()
+            }
+            None => None,
+        };
+        let event = view.out(&app, row).await;
+        items.push(HubEvent {
+            id: event.id,
+            at: event.at,
+            kind: event.kind,
+            reason: event.reason,
+            actor: event.actor,
+            space,
+            detail: event.detail,
+        });
+    }
+    Ok(ok(&Page { items, next }))
 }
 
 pub async fn events(

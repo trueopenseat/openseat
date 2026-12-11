@@ -1182,7 +1182,8 @@ fn fresh_body(secret: &str, state: &str, password: &str) -> String {
 /// The reads an administrator's token is refused without a fresh sign-in:
 /// every route the table lists as an administrator's read that has no
 /// further need of an object.
-const ADMIN_READS: [&str; 5] = [
+const ADMIN_READS: [&str; 6] = [
+    "/api/v1/events",
     "/api/v1/users",
     "/api/v1/users/admin",
     "/api/v1/groups",
