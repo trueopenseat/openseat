@@ -303,6 +303,7 @@ pub const TABLES: &[TableSpec] = &[
             col("trigger", Text, false),
             col("foreign_bundle_id", Text, false),
             col("keep_settings", Flag, false),
+            col("notify_written", Integer, false),
         ],
     },
     TableSpec {
