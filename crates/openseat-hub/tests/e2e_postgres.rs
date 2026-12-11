@@ -536,7 +536,9 @@ fn schema_version(db: &TestDatabase) -> i64 {
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
-        "DROP TABLE notify_outbox;
+        "ALTER TABLE deployments DROP COLUMN notify_written;
+         DELETE FROM schema_migrations WHERE number = 32;
+         DROP TABLE notify_outbox;
          DROP TABLE space_notify;
          ALTER TABLE sources DROP COLUMN early_polled_at;
          ALTER TABLE sources DROP COLUMN poll_requested_at;
