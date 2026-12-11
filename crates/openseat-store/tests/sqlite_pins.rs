@@ -162,8 +162,16 @@ const PINS: &[(&str, usize, &str)] = &[
         0,
         "970f37a21bbc9d1c75b19bf9e66bf1612864f4249eced7f61198d2d8a6b06eae",
     ),
-    ("migrations/sqlite/0031_hooks.sql", 0, "e228c6f04af3b9464948b7a8699c773092db1667e819f39ea635bac5eb0aea9c"),
-    ("migrations/sqlite/0032_deployment_told.sql", 0, "c274021b8bff3a81c0d74ae912f9c5aa2d3a0e0639d05806b82f906281d950ce"),
+    (
+        "migrations/sqlite/0031_hooks.sql",
+        0,
+        "e228c6f04af3b9464948b7a8699c773092db1667e819f39ea635bac5eb0aea9c",
+    ),
+    (
+        "migrations/sqlite/0032_deployment_told.sql",
+        0,
+        "c274021b8bff3a81c0d74ae912f9c5aa2d3a0e0639d05806b82f906281d950ce",
+    ),
     (
         "src/sqlite/accounts.rs",
         62,
