@@ -932,6 +932,8 @@ forward! {
         fn join_member_ending(member: &NewMember, rule: &JoinRule) -> StoreResult<(Joined, Vec<EndedDeployment>)>;
         fn record_member_fingerprints(id: &NodeId, fingerprints: &BTreeMap<String, String>) -> StoreResult<bool>;
         fn activate_member(id: &NodeId) -> StoreResult<MemberActivated>;
+        fn confirmation() -> StoreResult<Option<Millis>>;
+        fn confirm_several_nodes(by: UserId) -> StoreResult<bool>;
         fn unseen_members() -> StoreResult<Vec<Member>>;
         fn witness_member(joining: &NodeId, by: &NodeId) -> StoreResult<bool>;
         fn beat(id: &NodeId, published: Option<&str>) -> StoreResult<Beaten>;
@@ -1195,5 +1197,8 @@ forward! {
         fn wanted_of(spaces: &[SpaceId]) -> StoreResult<Vec<(SpaceId, i64)>>;
         fn placement_of(space: SpaceId) -> StoreResult<Option<PlacementRow>>;
         fn bound_instance(space: SpaceId, user: UserId) -> StoreResult<Option<NodeId>>;
+        fn hold_space(space: SpaceId, node: &NodeId) -> StoreResult<Option<NodeId>>;
+        fn free_space(space: SpaceId, node: &NodeId) -> StoreResult<bool>;
+        fn holder_of(space: SpaceId) -> StoreResult<Option<NodeId>>;
     }
 }

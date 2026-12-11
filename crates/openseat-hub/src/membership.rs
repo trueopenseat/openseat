@@ -593,7 +593,7 @@ pub struct Membership {
     name: String,
     platform: String,
     /// What this node records for the likeness of §6 (piece 5.2b3).
-    fingerprints: BTreeMap<String, String>,
+    fingerprints: Mutex<BTreeMap<String, String>>,
     node_timeout: Duration,
     wait: Duration,
     lock: RuntimeLock,
@@ -748,7 +748,7 @@ impl Membership {
             base: store.clone(),
             name: facts.name,
             platform: facts.platform,
-            fingerprints,
+            fingerprints: Mutex::new(fingerprints),
             node_timeout,
             wait,
             lock: facts.lock,
@@ -890,10 +890,133 @@ impl Membership {
                 reference.name
             );
         }
-        let found = crate::likeness::differences(&self.fingerprints, &reference.fingerprints);
+        let found =
+            crate::likeness::differences(&locked(&self.fingerprints), &reference.fingerprints);
         match crate::likeness::mismatch_text(&found, &reference.name) {
             Some(text) => Err(Refusal::new(ErrorCode::NodeMismatch, text)),
             None => Ok(()),
+        }
+    }
+
+    /// The fingerprint of the definitions on disk now, or `None` where
+    /// the keys give none.
+    async fn content_types_now(&self, config: &HubConfig) -> Result<Option<String>, Refusal> {
+        let config = config.clone();
+        crate::shared::once(move || -> Result<Option<String>, String> {
+            let keys = openseat_secrets::Keys::load(&config.server.keys_dir)
+                .map_err(|e| format!("the keys cannot be read: {e}"))?;
+            Ok(crate::likeness::content_types_fingerprint(&config, &keys))
+        })
+        .await
+        .map_err(|_| "the keys directory did not answer".to_owned())
+        .and_then(|found| found)
+        .map_err(|why| Refusal::new(ErrorCode::StorageDatabaseUnavailable, why))
+    }
+
+    /// A `content-types reload` (C158(1), C159): the definitions on disk
+    /// now are compared with what the other active members recorded. The
+    /// reload may go on when the new fingerprint equals that of at least
+    /// one of them, or when none other records one (a node that is alone),
+    /// or when the operator says `first`: the first node of a rolling
+    /// change has no other that has the new files. Otherwise it is refused
+    /// with `node.mismatch`. Whether `first` was needed is the answer.
+    /// Nothing is recorded here: the node records what it has once the
+    /// definitions are loaded ([`Membership::record_content_types`]).
+    /// Nothing is compared on SQLite. A member that crashed and is still
+    /// `active` counts until it is declared gone.
+    pub async fn content_types_alike(
+        &self,
+        config: &HubConfig,
+        first: bool,
+    ) -> Result<bool, Refusal> {
+        if self.kind != DatabaseKind::Postgres {
+            return Ok(false);
+        }
+        let Some(own) = self.content_types_now(config).await? else {
+            return Ok(false);
+        };
+        let (id, _) = self.own_row().await?;
+        let rows = self.base.members().await.map_err(|e| {
+            Refusal::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                format!("the members could not be read to compare the definitions: {e}"),
+            )
+        })?;
+        let theirs: Vec<(&str, &String)> = rows
+            .iter()
+            .map(|(member, _)| member)
+            .filter(|member| member.state == MemberState::Active && member.id != id)
+            .filter_map(|member| {
+                member
+                    .fingerprints
+                    .get(crate::likeness::CONTENT_TYPES)
+                    .map(|recorded| (member.name.as_str(), recorded))
+            })
+            .collect();
+        if theirs.is_empty() || theirs.iter().any(|(_, recorded)| **recorded == own) {
+            return Ok(false);
+        }
+        if first {
+            return Ok(true);
+        }
+        let names: Vec<String> = theirs.iter().map(|(name, _)| format!("`{name}`")).collect();
+        Err(Refusal::new(
+            ErrorCode::NodeMismatch,
+            format!(
+                "the content type definitions here are not like those of any other active node \
+                 (`{}`: {}). Definition files must be identical on every node: change them on \
+                 every node, reload on one node with `--first`, then reload on each of the others",
+                crate::likeness::CONTENT_TYPES,
+                names.join(", ")
+            ),
+        ))
+    }
+
+    /// Records the fingerprint of the definitions that are loaded now, in
+    /// this member's row and in its memory (C159). The row is written
+    /// first, and the memory follows only when it was: a write that fails
+    /// leaves both as they were, and the reload says so.
+    pub async fn record_content_types(&self, config: &HubConfig) -> Result<(), Refusal> {
+        if self.kind != DatabaseKind::Postgres {
+            return Ok(());
+        }
+        let Some(own) = self.content_types_now(config).await? else {
+            return Ok(());
+        };
+        let all = {
+            let mine = locked(&self.fingerprints);
+            if mine.get(crate::likeness::CONTENT_TYPES) == Some(&own) {
+                return Ok(());
+            }
+            let mut all = mine.clone();
+            all.insert(crate::likeness::CONTENT_TYPES.to_owned(), own);
+            all
+        };
+        let hold = self.hold.lock().await;
+        let Some(hold) = hold.as_ref() else {
+            return Err(Refusal::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                "the Hub is no member of its database's cluster any more",
+            ));
+        };
+        let store = hold.store();
+        match write_fingerprints(|| store.record_member_fingerprints(hold.id(), &all)).await {
+            Ok(true) => {
+                *locked(&self.fingerprints) = all;
+                Ok(())
+            }
+            Ok(false) => Err(Refusal::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                "this node's row ended before the fingerprint of the definitions was recorded",
+            )),
+            Err(e) => Err(Refusal::new(
+                ErrorCode::StorageDatabaseUnavailable,
+                format!(
+                    "the definitions were loaded, but their fingerprint could not be recorded \
+                     ({}); reload again",
+                    openseat_store::repo::composed_cause(&e.to_string())
+                ),
+            )),
         }
     }
 
@@ -1009,6 +1132,7 @@ impl Membership {
         let started = tokio::time::Instant::now();
         let mut said = false;
         let mut said_unanswered = false;
+        let mut said_unconfirmed = false;
         let mut warned: Option<std::time::Instant> = None;
         loop {
             let answer = {
@@ -1022,6 +1146,7 @@ impl Membership {
             let waited_for = match answer {
                 Ok(MemberActivated::Yes) => {
                     self.shared.set_not_seen(false);
+                    self.shared.set_unconfirmed(false);
                     self.state.send_replace(MemberState::Active);
                     self.shown.send_replace(MemberState::Active);
                     let id = self.id();
@@ -1034,7 +1159,26 @@ impl Membership {
                     }
                     return Ok(());
                 }
+                Ok(MemberActivated::Unconfirmed) => {
+                    // The second node of the installation waits for the
+                    // one confirmation of C98, with the node asked
+                    // again each second (C112(7)).
+                    if !said_unconfirmed {
+                        tracing::warn!(
+                            node = %self.name,
+                            "{}",
+                            crate::shared::unconfirmed_text()
+                        );
+                        said_unconfirmed = true;
+                    }
+                    self.shared.set_unconfirmed(true);
+                    Refusal::new(
+                        ErrorCode::NodeUnconfirmed,
+                        "an administrator to confirm that the installation's spaces may run on                          several nodes (`openseat admin nodes confirm --yes`)",
+                    )
+                }
                 Ok(MemberActivated::NotSeen) => {
+                    self.shared.set_unconfirmed(false);
                     if !said {
                         tracing::info!(
                             node = %self.name,
@@ -1385,12 +1529,13 @@ impl Membership {
             (steps.cancel)(&earlier);
         }
         // Step 2: a new member row, and a new handle.
+        let mine = locked(&self.fingerprints).clone();
         let joined = join_as(
             &self.base,
             Own {
                 name: &self.name,
                 platform: &self.platform,
-                fingerprints: &self.fingerprints,
+                fingerprints: &mine,
             },
             &self.mark,
             self.node_timeout,

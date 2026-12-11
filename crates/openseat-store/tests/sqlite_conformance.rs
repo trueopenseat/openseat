@@ -605,7 +605,7 @@ const UNDO_17: [&str; 12] = [
 /// goes. Then the twenty-first (5.2a1), which every database has after
 /// the twentieth: the members' tables go. Then the twentieth
 /// (5.1-C2): the installation's id goes.
-const UNDO_20: [&str; 37] = [
+const UNDO_20: [&str; 40] = [
     "ALTER TABLE deployments DROP COLUMN notify_written",
     "DELETE FROM schema_migrations WHERE number = 32",
     "DROP TABLE notify_outbox",
@@ -615,6 +615,9 @@ const UNDO_20: [&str; 37] = [
     "ALTER TABLE runs DROP COLUMN hook_id",
     "DROP TABLE space_hooks",
     "DELETE FROM schema_migrations WHERE number = 31",
+    "ALTER TABLE installation DROP COLUMN confirmed_by",
+    "ALTER TABLE installation DROP COLUMN confirmed_at",
+    "DELETE FROM schema_migrations WHERE number = 30",
     "ALTER TABLE changes DROP COLUMN note",
     "DELETE FROM schema_migrations WHERE number = 29",
     "DROP TABLE review_proofs",
@@ -975,7 +978,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
         applied,
         [
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 31, 32
+            25, 26, 27, 28, 29, 30, 31, 32
         ]
     );
     let broken = sqlx::query("PRAGMA foreign_key_check")

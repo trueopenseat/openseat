@@ -608,7 +608,7 @@ fn a_response_loses_what_must_not_leave_and_gains_the_hub_s_headers() {
         ("content-security-policy", "default-src 'self'"),
     ]);
     let route = "__Host-openseat_route=r1; HttpOnly; Secure; SameSite=Lax; Path=/".to_owned();
-    response_headers(&mut map, "req-9", std::slice::from_ref(&route), false);
+    response_headers(&mut map, "req-9", std::slice::from_ref(&route), false, None);
     let cookies: Vec<&str> = map
         .get_all("set-cookie")
         .iter()
@@ -641,7 +641,7 @@ fn a_websocket_response_keeps_its_upgrade_headers() {
         ("upgrade", "websocket"),
         ("sec-websocket-accept", "abc"),
     ]);
-    response_headers(&mut map, "req-9", &[], true);
+    response_headers(&mut map, "req-9", &[], true, None);
     assert_eq!(get(&map, "connection"), Some("Upgrade"));
     assert_eq!(get(&map, "upgrade"), Some("websocket"));
     assert_eq!(get(&map, "sec-websocket-accept"), Some("abc"));
@@ -760,7 +760,7 @@ fn under_a_path_prefix_an_application_s_cookies_stay_inside_the_prefix() {
         ("content-type", "text/html"),
     ]);
     assert!(!confine_to_prefix(&mut map, "/s/sales"));
-    response_headers(&mut map, "req-9", &[], false);
+    response_headers(&mut map, "req-9", &[], false, None);
     let cookies: Vec<&str> = map
         .get_all("set-cookie")
         .iter()

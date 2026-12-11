@@ -351,6 +351,59 @@ See the status and the known limitations in the [README](./README.md).
   helper's peer check is unchanged. The pages that tell operators to run
   `check` say so.
 
+### Piece 5.2c3 of stage 5: a space on one node
+
+- New setting `capacity.nodes` (`"any"` or `"one"`, also under `defaults`).
+  A space on `"one"` has a holder among the members, written by its first
+  claim or run and named from the most instances when the setting changes;
+  every instance and run of it is on the holder. Another node answers
+  `node.space_elsewhere`, stops what it still runs of the space, and sends a
+  browser (`subdomain` mode, a page `GET`) to the holder with the cookie
+  `cluster.balancer_cookie` (no domain, `Secure`, `HttpOnly`,
+  `SameSite=Lax`, address taken from the routed host); a second arrival
+  with the short loop cookie `openseat_elsewhere` gets `503`. Every other
+  case is `503` with the holder in `X-Openseat-Held-By`. The proxy removes
+  an application's `Set-Cookie` of the balancer cookie in both content modes.
+- New key `cluster.balancer_cookie`, compared between nodes. A deployment's
+  run goes to the holder. `check` warns of such a space in a path mode with
+  several members.
+- The second member of an installation stays `joining` with
+  `node.unconfirmed` until `openseat admin nodes confirm --yes` (API
+  `GET`/`POST /api/v1/admin/nodes/confirmation`). Migration `confirm`.
+- A node that has no spec of a space the database says is active asks for
+  it and makes a request wait.
+- The Lows of C155 and C144 that were left: a shrinking give-back count at
+  the old number, a user's instance without a place keeps its row in the
+  comparison, versions of a deleted space leave the list of those a node
+  cannot start, an integration attached while it is deleted, the kinds
+  table, `spare_slots` counts a starting instance, the published value is
+  read part by part, and the instance count of `admin nodes` needs a fresh
+  heartbeat.
+- The fix round of the review (C157): a run of a deployment or rollback
+  that another node queued is taken by the holder of the space only, and the
+  node that asked follows the run's row; whether a space is limited to one
+  node is decided alike on every node (`defaults.capacity.nodes` and the
+  `nodes` of the operator's content types are compared at joining); a claim
+  that does not ask for one node never clears a holder; a draining member is
+  never named holder and counts for the confirmation of a second node while
+  it runs instances; `check` counts `defaults.capacity.nodes = "one"`; a
+  succession locks the placement rows of the spaces it moves first. The
+  documents say that a gone holder is not cleared until 5.2d3/5.2e1.
+- The second fix round (C158): a node that has no recent answer for a one-node
+  space holds the first page request for the claim's answer (a second at
+  most), so that a browser reaches the holder by its second request; the
+  operator's content type definitions are compared as the name and a digest
+  of each file's text, and `content-types reload` is refused where the other
+  active nodes record others; a draining member takes no run of a one-node
+  space that has no holder; the confirmation of a second node counts a
+  draining member that runs only users' own instances.
+- The third fix round (C159): a `content-types reload` goes through where at
+  least one other active node has the same definition files, or where the
+  operator passes `--first` (the event `content_types.reload_first`); a node
+  records its files only after they are loaded; a first page waits only for a
+  claim that is in flight and asks the space once more after the wait; the
+  wait for a run follows the run's row also where the node may not start work.
+
 ### Dashboard D2b: the sessions page (order 034, DB-32)
 
 - `/auth/account/sessions` lists the user's own browser sessions: when each

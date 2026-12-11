@@ -588,7 +588,11 @@ mod on_postgres {
                 space: space.id,
                 version: VersionId::new(),
                 wanted: 0,
-                limits: PlaceLimits { max: 4, min: 1 },
+                limits: PlaceLimits {
+                    max: 4,
+                    min: 1,
+                    one: false,
+                },
                 reason: ClaimReason::Demand,
                 user: Some(owner.id),
             };

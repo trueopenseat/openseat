@@ -111,12 +111,28 @@ enum AdminCommand {
     /// The nodes of the cluster: each start of a node's Hub that is not
     /// ended, and those that ended within a day. An installation with one
     /// node lists that node.
-    Nodes,
+    Nodes {
+        #[command(subcommand)]
+        command: Option<NodesCommand>,
+    },
     /// Show a rebuild, or cancel it after the deployment under way.
     Rebuilds {
         id: RebuildId,
         #[arg(long)]
         cancel: bool,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum NodesCommand {
+    /// Confirm, once for the installation, that its spaces may run on
+    /// several nodes at once. Without `--yes` it lists the spaces that
+    /// have data and set no `capacity.nodes`, and changes nothing. A
+    /// second node of the installation stays `joining` until this is done.
+    Confirm {
+        /// Record the confirmation.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -1029,6 +1045,53 @@ fn images(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// `admin nodes confirm [--yes]` (stage 5, C98).
+fn confirm_nodes(ctx: &Ctx, yes: bool) -> Result<()> {
+    let client = ctx.client()?;
+    let before = client.confirmation()?;
+    if let Some(at) = before.confirmed_at {
+        ctx.out.emit(&before, || {
+            println!("Already confirmed ({at}); nothing is asked again.");
+        });
+        return Ok(());
+    }
+    if !yes {
+        ctx.out.emit(&before, || {
+            if before.spaces.is_empty() {
+                println!("No space has data and leaves `capacity.nodes` unset.");
+            } else {
+                println!(
+                    "These spaces have data and set no `capacity.nodes`. With a second node they \
+                     run on several nodes at once; an application that keeps a database file in \
+                     its data is destroyed by that. Set `capacity.nodes = \"one\"` for such a \
+                     space first."
+                );
+                let rows: Vec<Vec<String>> = before
+                    .spaces
+                    .iter()
+                    .map(|space| {
+                        vec![
+                            output::clean(&space.name),
+                            space
+                                .backend
+                                .as_deref()
+                                .map_or_else(|| "-".to_owned(), output::clean),
+                        ]
+                    })
+                    .collect();
+                table(&["SPACE", "BACKEND"], &rows);
+            }
+            println!("Nothing was changed. `openseat admin nodes confirm --yes` records the confirmation.");
+        });
+        return Ok(());
+    }
+    let after = client.confirm_nodes()?;
+    ctx.out.emit(&after, || {
+        println!("Confirmed: the installation's spaces may run on several nodes.");
+    });
+    Ok(())
+}
+
 /// `admin nodes` (stage 5, piece 5.2a2).
 fn nodes(ctx: &Ctx) -> Result<()> {
     let client = ctx.client()?;
@@ -1383,7 +1446,10 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
             no_wait,
         ),
         AdminCommand::Images => images(ctx),
-        AdminCommand::Nodes => nodes(ctx),
+        AdminCommand::Nodes { command: None } => nodes(ctx),
+        AdminCommand::Nodes {
+            command: Some(NodesCommand::Confirm { yes }),
+        } => confirm_nodes(ctx, yes),
         AdminCommand::Rebuilds { id, cancel } => show_rebuild(ctx, id, cancel),
         AdminCommand::Tokens { command } => {
             let client = ctx.client()?;

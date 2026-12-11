@@ -606,6 +606,18 @@ SQL
         # The release's own schema version, to be seen again below.
         schema_before=$(pg_sql -c 'SELECT max(number) FROM openseat.schema_migrations')
         pg_sql <<'SQL' || fail "the schema could not be put back to migration 20"
+ALTER TABLE openseat.installation DROP COLUMN confirmed_by;
+ALTER TABLE openseat.installation DROP COLUMN confirmed_at;
+DELETE FROM openseat.schema_migrations WHERE number = 30;
+ALTER TABLE openseat.changes DROP COLUMN note;
+DELETE FROM openseat.schema_migrations WHERE number = 29;
+DROP TABLE openseat.review_proofs;
+DELETE FROM openseat.schema_migrations WHERE number = 28;
+DROP TABLE openseat.reviews;
+DELETE FROM openseat.schema_migrations WHERE number = 27;
+DROP TABLE openseat.dashboard_tokens;
+DROP TABLE openseat.dashboard_codes;
+DELETE FROM openseat.schema_migrations WHERE number = 26;
 DELETE FROM openseat.schema_migrations WHERE number = 25;
 DROP TABLE openseat.bound_instances;
 DROP TABLE openseat.placement_entries;
@@ -622,8 +634,8 @@ SQL
         since=$(date '+%Y-%m-%d %H:%M:%S')
         sudo systemctl start openseat-hub.service
         wait_for 60 "the Hub answers on the schema it migrated" hub_answers
-        [ "$(pg_sql -c 'SELECT count(*) FROM openseat.schema_migrations WHERE number IN (21, 22, 23, 25)')" = 4 ] ||
-            fail "the Hub did not migrate the schema of the release before as far as 23 and 25"
+        [ "$(pg_sql -c 'SELECT count(*) FROM openseat.schema_migrations WHERE number IN (21, 22, 23, 25, 26)')" = 5 ] ||
+            fail "the Hub did not migrate the schema of the release before as far as 23, 25 and 26"
         [ "$(pg_sql -c 'SELECT max(number) FROM openseat.schema_migrations')" = "$schema_before" ] ||
             fail "the schema the Hub migrated to is not the release's own version"
         first_start=$(sudo journalctl --no-pager --unit=openseat-hub.service --since="$since")

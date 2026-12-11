@@ -860,10 +860,19 @@ impl<S: Store + 'static> Deployer<S> {
     /// the space has a deployment or a change under way, or a giving in
     /// flight (C149(4)).
     pub async fn converge(&self, space: SpaceId) {
-        let Ok(space_row) = self.space(space).await else {
-            return;
+        let space_row = match self.space(space).await {
+            Ok(row) => row,
+            Err(e) => {
+                // A space that is gone has no version this node cannot
+                // start (C144 L3); another error says nothing.
+                if e.code == ErrorCode::RequestNotFound {
+                    locked(&self.inner.unavailable).retain(|_, of| *of != space);
+                }
+                return;
+            }
         };
         let Some(version_id) = space_row.active_version_id else {
+            locked(&self.inner.unavailable).retain(|_, of| *of != space);
             return;
         };
         let version = match self.inner.store.version(version_id).await {

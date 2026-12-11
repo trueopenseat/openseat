@@ -157,6 +157,26 @@ async fn raise_spaces_in(tx: &mut Tx<'_>, spaces: &[String]) -> TxResult<()> {
     Ok(())
 }
 
+/// The spaces that got the integration attached between the first read of
+/// them and the lock of its row (C144 L4, `attached` was read before the
+/// lock): they are locked now, in the order of their ids, and their
+/// numbers are raised with the others. The row of the integration is
+/// locked, so no further attachment can come. A deadlock with an
+/// attachment that holds the space and waits for the integration is
+/// retried by the caller. A transaction whose guard a test took out locks
+/// nothing and finds none.
+async fn attached_late(
+    tx: &mut Tx<'_>,
+    integration: &str,
+    earlier: &[String],
+) -> TxResult<Vec<String>> {
+    let now = attached_spaces(tx, integration).await?;
+    Ok(now
+        .into_iter()
+        .filter(|space| !earlier.contains(space))
+        .collect())
+}
+
 impl IntegrationRepo for PgStore {
     async fn insert_integration(&self, i: &Integration) -> StoreResult<()> {
         let endpoints = i.endpoints.as_ref().map(to_json);
@@ -258,8 +278,11 @@ impl IntegrationRepo for PgStore {
                 .await?;
             }
             // An integration changed: the numbers of the spaces that
-            // have it attached move with the write.
+            // have it attached move with the write, those attached
+            // since the first read included.
             raise_spaces_in(tx, &attached).await?;
+            let late = attached_late(tx, &i.id.to_string(), &attached).await?;
+            raise_spaces_in(tx, &late).await?;
             Ok(End::Commit(written))
         })
     }
@@ -273,6 +296,7 @@ impl IntegrationRepo for PgStore {
             let attached = attached_spaces(tx, &id).await?;
             tx.guard_row(sql(LOCK_INTEGRATION_TO_DELETE).bind(&id))
                 .await?;
+            let late = attached_late(tx, &id, &attached).await?;
             let connections = tx
                 .all(
                     sql("SELECT * FROM connections WHERE integration_id = $1 ORDER BY id")
@@ -290,8 +314,11 @@ impl IntegrationRepo for PgStore {
                 tx.execute(sql(text).bind(&id)).await?;
             }
             // An integration deleted: the numbers of the spaces that had
-            // it attached move with the write that detached them.
+            // it attached move with the write that detached them. The
+            // spaces that got it attached after the first read are found
+            // before the rows go (C144 L4).
             raise_spaces_in(tx, &attached).await?;
+            raise_spaces_in(tx, &late).await?;
             Ok(End::Commit(connections))
         })
     }

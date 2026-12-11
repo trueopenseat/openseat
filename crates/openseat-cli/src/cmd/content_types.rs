@@ -32,8 +32,17 @@ enum ContentTypesCommand {
         project: Option<PathBuf>,
     },
     /// Load the operator's definitions again, without a restart. Running
-    /// spaces are not touched. Needs the `admin` role.
-    Reload,
+    /// spaces are not touched. Needs the `admin` role. In a cluster the
+    /// definitions are the same on every node: a reload is refused where no
+    /// other active node has the same files, unless `--first` is given on
+    /// the first node of a change.
+    Reload {
+        /// The first node of a rolling change of the definitions: go on
+        /// although no other node has these files yet. Recorded as the
+        /// event `content_types.reload_first`.
+        #[arg(long)]
+        first: bool,
+    },
 }
 
 fn check(ctx: &Ctx, file: &std::path::Path, project: Option<&std::path::Path>) -> Result<()> {
@@ -130,10 +139,13 @@ fn check(ctx: &Ctx, file: &std::path::Path, project: Option<&std::path::Path>) -
     Ok(())
 }
 
-fn reload(ctx: &Ctx) -> Result<()> {
-    let response: ReloadResponse = ctx
-        .client()?
-        .call_empty(Method::Post, content_types::RELOAD.path)?;
+fn reload(ctx: &Ctx, first: bool) -> Result<()> {
+    let path = if first {
+        format!("{}?first=true", content_types::RELOAD.path)
+    } else {
+        content_types::RELOAD.path.to_owned()
+    };
+    let response: ReloadResponse = ctx.client()?.call_empty(Method::Post, &path)?;
     let skipped = response
         .items
         .iter()
@@ -180,7 +192,7 @@ fn reload(ctx: &Ctx) -> Result<()> {
 pub fn run(ctx: &Ctx, args: ContentTypesArgs) -> Result<()> {
     match args.command {
         ContentTypesCommand::Check { file, project } => check(ctx, &file, project.as_deref()),
-        ContentTypesCommand::Reload => reload(ctx),
+        ContentTypesCommand::Reload { first } => reload(ctx, first),
         ContentTypesCommand::List => {
             let list: ContentTypeList = ctx.client()?.get(content_types::LIST.path)?;
             ctx.out.emit(&list, || {

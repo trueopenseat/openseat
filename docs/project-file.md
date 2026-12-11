@@ -112,6 +112,7 @@ The R types take `r = "4.3"` in the same way.
 | `request_timeout` | duration | `"5m"` | The longest one request may take. |
 | `health_failures` | integer | `3` | This many failed health checks in a row mark an instance as failed. At least 1. |
 | `stop_grace` | duration | `"10s"` | The time between asking an instance to stop and killing it. |
+| `nodes` | `"any"` or `"one"` | `"any"` | With several nodes on one PostgreSQL database: `"any"` lets every node run instances and runs of the space; `"one"` keeps them on one node, the holder. Set it on a space that cannot share its data between nodes. Accepted, and doing nothing, with one node. A change to `"one"` is made within about two minutes. See [cluster.md](./cluster.md#a-space-on-one-node). May also be set under `[defaults]`. |
 | `max_lifetime` | duration | unset | An instance older than this is drained and replaced. Unset means no limit. |
 | `assignment` | `"pack"` or `"spread"` | `"pack"` | How a new session picks an instance. `pack` fills the busiest instance that has a free slot. `spread` uses the emptiest. |
 

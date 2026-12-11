@@ -113,7 +113,16 @@ async fn agree(limits: PlaceLimits, seed: u64, steps: usize) {
 async fn the_in_memory_places_decide_as_the_store_does() {
     for (max, min) in [(3, 0), (3, 2), (1, 1), (4, 4)] {
         for seed in 1..=3 {
-            agree(PlaceLimits { max, min }, seed, 300).await;
+            agree(
+                PlaceLimits {
+                    max,
+                    min,
+                    one: false,
+                },
+                seed,
+                300,
+            )
+            .await;
         }
     }
 }

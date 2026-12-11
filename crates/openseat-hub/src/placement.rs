@@ -48,6 +48,10 @@ impl StorePlacement {
 }
 
 impl Placement for StorePlacement {
+    fn name_of<'a>(&'a self, node: NodeId) -> PortFuture<'a, Result<Option<String>>> {
+        Box::pin(async move { Ok(self.store.member(&node).await?.map(|member| member.name)) })
+    }
+
     fn claim<'a>(
         &'a self,
         space: SpaceId,

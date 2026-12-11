@@ -17,7 +17,7 @@ use crate::model::{
 use crate::model::{DeploymentState, EndedDeployment};
 use crate::repo::{MemberRepo, StoreError, StoreResult};
 use openseat_types::ErrorCode;
-use openseat_types::id::{DeploymentId, EventId};
+use openseat_types::id::{DeploymentId, EventId, UserId};
 use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteRow;
 use std::collections::BTreeMap;
@@ -124,8 +124,27 @@ const UNFINISHED_OF: &str = "SELECT 1 AS named
 
 const STATE_OF: &str = "SELECT state, seen_by FROM nodes WHERE id = ?1";
 
+/// A member that is active, or that drains and still runs instances
+/// (C157, C158(4)): the confirmation of a second node counts both, and
+/// users' own instances are instances.
+/// The clause on `bound_instances` is defensive: a user's own instance
+/// has a placement entry too, and a row without one (an instance that runs
+/// without a place) is counted all the same.
 const OTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
-    WHERE state = 'active' AND id <> ?1 LIMIT 1";
+    WHERE id <> ?1
+      AND (state = 'active'
+           OR (state = 'draining'
+               AND (EXISTS (SELECT 1 FROM placement_entries e
+                            WHERE e.owner_kind = 'node' AND e.owner_id = nodes.id
+                              AND e.count > 0)
+                    OR EXISTS (SELECT 1 FROM bound_instances b
+                               WHERE b.node_id = nodes.id))))
+    LIMIT 1";
+
+const CONFIRMED: &str = "SELECT confirmed_at FROM installation LIMIT 1";
+
+const CONFIRM: &str = "UPDATE installation
+    SET confirmed_at = ?1, confirmed_by = ?2 WHERE confirmed_at IS NULL";
 
 const ACTIVATE: &str = "UPDATE nodes SET state = 'active' WHERE id = ?1 AND state = 'joining'";
 
@@ -716,15 +735,26 @@ impl MemberRepo for SqliteStore {
             MemberState::Active | MemberState::Draining => return Ok(MemberActivated::Yes),
             MemberState::Gone | MemberState::Left => return Ok(MemberActivated::Ended),
         }
-        if seen_by.is_none()
-            && fetch_opt(
-                q(OTHER_ACTIVE).bind(id.as_str().to_owned()),
-                &mut *tx,
-                found,
-            )
+        let other_active = fetch_opt(
+            q(OTHER_ACTIVE).bind(id.as_str().to_owned()),
+            &mut *tx,
+            found,
+        )
+        .await?
+        .is_some();
+        // The second member of an installation waits for the one
+        // confirmation (C98).
+        if other_active
+            && fetch_opt(q(CONFIRMED), &mut *tx, |row| {
+                get::<Option<i64>>(row, "confirmed_at")
+            })
             .await?
-            .is_some()
+            .flatten()
+            .is_none()
         {
+            return Ok(MemberActivated::Unconfirmed);
+        }
+        if seen_by.is_none() && other_active {
             return Ok(MemberActivated::NotSeen);
         }
         let changed = execute(q(ACTIVATE).bind(id.as_str().to_owned()), &mut *tx).await?;
@@ -734,6 +764,19 @@ impl MemberRepo for SqliteStore {
         } else {
             MemberActivated::Ended
         })
+    }
+
+    async fn confirmation(&self) -> StoreResult<Option<Millis>> {
+        Ok(fetch_opt(q(CONFIRMED), &self.readers, |row| {
+            get::<Option<i64>>(row, "confirmed_at")
+        })
+        .await?
+        .flatten())
+    }
+
+    async fn confirm_several_nodes(&self, by: UserId) -> StoreResult<bool> {
+        let now = now_ms();
+        Ok(execute(q(CONFIRM).bind(now).bind(by.to_string()), &self.writer).await? > 0)
     }
 
     async fn unseen_members(&self) -> StoreResult<Vec<Member>> {
@@ -915,5 +958,60 @@ impl MemberRepo for SqliteStore {
 
     async fn database_now(&self) -> StoreResult<Millis> {
         Ok(now_ms())
+    }
+}
+
+#[cfg(test)]
+mod other_active_tests {
+    use super::OTHER_ACTIVE;
+    use sqlx::Connection;
+
+    /// [C159] The statement counts a draining member that has a row of a
+    /// user's own instance and no placement entry, and not one that has
+    /// neither.
+    #[tokio::test]
+    async fn a_draining_member_with_a_bound_instance_and_no_entry_is_counted() {
+        let mut conn = sqlx::SqliteConnection::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        for statement in [
+            "CREATE TABLE nodes (id TEXT, state TEXT)",
+            "CREATE TABLE placement_entries (owner_kind TEXT, owner_id TEXT, count INTEGER)",
+            "CREATE TABLE bound_instances (space_id TEXT, user_id TEXT, node_id TEXT)",
+            "INSERT INTO nodes VALUES ('me', 'joining'), ('other', 'draining')",
+        ] {
+            sqlx::query(statement).execute(&mut conn).await.unwrap();
+        }
+        async fn count(conn: &mut sqlx::SqliteConnection) -> bool {
+            sqlx::query_scalar::<_, i64>(OTHER_ACTIVE)
+                .bind("me")
+                .fetch_optional(conn)
+                .await
+                .unwrap()
+                .is_some()
+        }
+        assert!(
+            !count(&mut conn).await,
+            "a draining member that runs nothing"
+        );
+        sqlx::query("INSERT INTO bound_instances VALUES ('s', 'u', 'other')")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(count(&mut conn).await, "a draining member with a bound row");
+        sqlx::query("DELETE FROM bound_instances")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO placement_entries VALUES ('user', 'other', 1)")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(!count(&mut conn).await, "an entry of another owner kind");
+        sqlx::query("UPDATE placement_entries SET owner_kind = 'node'")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert!(count(&mut conn).await, "an entry of the node");
     }
 }

@@ -77,6 +77,8 @@ impl SpaceCore {
         self.name = Some(spec.space_name.clone());
         self.spec_placed(&spec, None);
         self.current = Some(spec);
+        // What the last claim said of the holder is of the earlier spec.
+        self.held_by = None;
         self.generation += 1;
         self.refused = None;
         self.end_backoff("spec_changed");

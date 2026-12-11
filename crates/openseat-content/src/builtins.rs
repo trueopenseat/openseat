@@ -36,6 +36,7 @@ pub(crate) const CAPACITY_SETTINGS: &[&str] = &[
     "stop_grace",
     "max_lifetime",
     "assignment",
+    "nodes",
 ];
 
 /// The `[session]` settings a type may give a default for.
@@ -729,6 +730,7 @@ mod tests {
             stop_grace: "1s".parse().ok(),
             max_lifetime: "1s".parse().ok(),
             assignment: Some(openseat_types::settings::Assignment::Pack),
+            nodes: Some(openseat_types::settings::Nodes::Any),
         })
         .unwrap();
         let mut fields: Vec<&str> = all

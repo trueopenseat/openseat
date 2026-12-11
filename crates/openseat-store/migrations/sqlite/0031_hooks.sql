@@ -1,10 +1,8 @@
 -- Migration 31: the hooks of a space and its notification (webhooks, W1;
 -- design `webhooks.md`, §10).
 --
--- Number 30 is taken by another piece that is not merged yet; the numbers
--- only have to rise, so this one is 31. The PostgreSQL twin of this file has
--- the same number and is its translation (the test
--- `migration_31_is_sqlite_s_translated`).
+-- The PostgreSQL twin of this file has the same number and is its
+-- translation (the test `migration_31_is_sqlite_s_translated`).
 --
 -- By the rules for migrations that run beside serving members (C105): new
 -- tables and their indexes, and columns that are nullable or have a

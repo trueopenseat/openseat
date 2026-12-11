@@ -262,9 +262,47 @@ pub enum PublishedStorage {
 impl Published {
     /// What `text` publishes; nothing known for a text that is absent or
     /// cannot be read.
+    ///
+    /// Each part is read by itself: one that does not parse, as a later
+    /// form of it would not, is left out and does not take the others with
+    /// it (C144 L8). Of the spaces, each one that parses is kept.
     pub fn read(text: Option<&str>) -> Published {
-        text.and_then(|text| serde_json::from_str(text).ok())
-            .unwrap_or_default()
+        let Some(serde_json::Value::Object(fields)) =
+            text.and_then(|text| serde_json::from_str(text).ok())
+        else {
+            return Published::default();
+        };
+        let part = |name: &str| fields.get(name).cloned();
+        Published {
+            storage: part("storage")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
+            warnings: part("warnings")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
+            spaces: match part("spaces") {
+                Some(serde_json::Value::Array(items)) => items
+                    .into_iter()
+                    .filter_map(|v| serde_json::from_value(v).ok())
+                    .collect(),
+                _ => Vec::new(),
+            },
+            can_start: part("can_start")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
+            unavailable: part("unavailable")
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether `text` is of a node that publishes what it runs: it names
+    /// whether the node can start instances, which every such node does.
+    pub fn publishes_spaces(text: &str) -> bool {
+        matches!(
+            serde_json::from_str::<serde_json::Value>(text),
+            Ok(serde_json::Value::Object(fields)) if fields.contains_key("can_start")
+        )
     }
 
     /// The published value as it is stored with a heartbeat: at most
@@ -698,6 +736,8 @@ pub struct Shared {
     /// Set while a joining node waits to be seen for longer than
     /// [`NOT_SEEN_AFTER`].
     not_seen: AtomicBool,
+    /// Whether the node waits for the confirmation of C98.
+    unconfirmed: AtomicBool,
     /// One more than the time on [`lease_clock`], in ms, of the last
     /// look that found another active member whose directory answers; 0
     /// before any.
@@ -760,6 +800,7 @@ impl Shared {
             layout,
             warnings: Mutex::new(Vec::new()),
             not_seen: AtomicBool::new(false),
+            unconfirmed: AtomicBool::new(false),
             another_at: AtomicU64::new(0),
             was_stuck: AtomicBool::new(false),
             unanswered: AtomicBool::new(false),
@@ -833,6 +874,9 @@ impl Shared {
         if self.not_seen.load(Ordering::SeqCst) {
             warnings.push(not_seen_text());
         }
+        if self.unconfirmed.load(Ordering::SeqCst) {
+            warnings.push(unconfirmed_text());
+        }
         warnings
     }
 
@@ -849,6 +893,11 @@ impl Shared {
     /// [`NOT_SEEN_AFTER`].
     pub fn set_not_seen(&self, not_seen: bool) {
         self.not_seen.store(not_seen, Ordering::SeqCst);
+    }
+
+    /// Says whether this node waits for the confirmation of C98.
+    pub fn set_unconfirmed(&self, unconfirmed: bool) {
+        self.unconfirmed.store(unconfirmed, Ordering::SeqCst);
     }
 
     /// What the node publishes with its next heartbeat. Reads memory
@@ -916,6 +965,14 @@ impl Drop for Shared {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// What a second node says while nobody has confirmed (C98).
+pub fn unconfirmed_text() -> String {
+    format!(
+        "this node is the second of the installation and stays `joining`: an administrator has          not yet confirmed that its spaces may run on several nodes. Run `openseat admin nodes          confirm` on a node that serves, read the spaces it lists, and run it again with `--yes`          ({})",
+        ErrorCode::NodeUnconfirmed.as_str()
+    )
 }
 
 /// What a joining node says while no member has seen it.
@@ -1732,6 +1789,34 @@ mod tests {
     use super::*;
     use openseat_store::model::{HostMark, Release};
     use std::collections::BTreeMap;
+
+    /// [C144 L8] A part of the published value that does not parse is left
+    /// out; the others are kept.
+    #[test]
+    fn a_part_that_does_not_parse_does_not_take_the_others_with_it() {
+        let space = openseat_types::id::SpaceId::new();
+        let version = openseat_types::id::VersionId::new();
+        let text = serde_json::json!({
+            "storage": "answers",
+            "can_start": true,
+            "warnings": ["w"],
+            "unavailable": "not a list",
+            "spaces": [
+                {"space": space, "versions": [[version, 2]], "free_slots": 3},
+                {"space": 7, "future": true},
+            ],
+        })
+        .to_string();
+        let read = Published::read(Some(&text));
+        assert_eq!(read.storage, PublishedStorage::Answers);
+        assert!(read.can_start);
+        assert_eq!(read.warnings, vec!["w".to_owned()]);
+        assert!(read.unavailable.is_empty());
+        assert_eq!(read.spaces.len(), 1);
+        assert_eq!(read.spaces[0].free_slots, 3);
+        assert_eq!(Published::read(Some("[1]")), Published::default());
+        assert_eq!(Published::read(None), Published::default());
+    }
 
     fn member(name: &str, state: MemberState, proof: &str) -> Member {
         Member {

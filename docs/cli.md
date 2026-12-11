@@ -551,6 +551,17 @@ the Hub. Needs the `admin` role. Prints one line per file: `loaded`,
 the definition loaded from it before in use. Ends with status 1 when a file
 was skipped. Running spaces are not touched.
 
+With several nodes the definition files are the same on every node, and a
+reload is refused with `node.mismatch` where no other active node has the
+same files. `--first` is for the first node of a rolling change (see
+[cluster.md](./cluster.md#nodes-must-be-alike)): it goes on although no other
+node has these files yet, and the Hub records the event
+`content_types.reload_first`.
+
+| Option | Meaning |
+| --- | --- |
+| `--first` | Reload on the first node of a rolling change of the definitions in a cluster. |
+
 ### `openseat tokens`
 
 Your own tokens.
