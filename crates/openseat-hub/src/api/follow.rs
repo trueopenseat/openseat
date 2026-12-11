@@ -89,25 +89,25 @@ impl Drop for FollowSlot {
 }
 
 /// Completes when the token no longer authenticates, or its user may no
-/// longer read the space as a collaborator. A database that does not
+/// longer read the space in the role the stream was opened for. A database that does not
 /// answer ends the stream too: nothing can be vouched for, and the client
 /// connects again.
-async fn until_revoked(app: Arc<App>, again: Again, space: SpaceId) {
+async fn until_revoked(app: Arc<App>, again: Again, space: SpaceId, role: Role) {
     let every = recheck_interval(&app);
     loop {
         tokio::time::sleep(every).await;
         let Ok(p) = again.run(&app).await else {
             return;
         };
-        let allowed = space_by_id_for(&app, &p, space, Role::Collaborator, Needed::Read, "space");
+        let allowed = space_by_id_for(&app, &p, space, role, Needed::Read, "space");
         if allowed.await.is_err() {
             return;
         }
     }
 }
 
-/// A followed stream about `space` for `caller`, who was found to be a
-/// collaborator of it with the `read` scope. Refuses when the caller
+/// A followed stream about `space` for `caller`, who was found to have
+/// `role` in it with the `read` scope. Refuses when the caller
 /// follows too many streams already. The stream ends when `produce`
 /// returns, when the client goes away, or when the caller's credential or
 /// access no longer holds.
@@ -115,6 +115,7 @@ pub fn stream<F, Fut>(
     app: &Arc<App>,
     caller: &Caller,
     space: SpaceId,
+    role: Role,
     produce: F,
 ) -> ApiResult<Response>
 where
@@ -122,7 +123,7 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let slot = app.follows.open(caller.user_id())?;
-    let stop = until_revoked(Arc::clone(app), caller.again_later(), space);
+    let stop = until_revoked(Arc::clone(app), caller.again_later(), space, role);
     Ok(sse::stream_until(stop, slot, produce))
 }
 

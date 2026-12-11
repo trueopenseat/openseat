@@ -620,6 +620,23 @@ pub struct Granted {
     pub rules: Vec<AccessRule>,
 }
 
+/// Whether the caller is a collaborator or an owner of the space, as
+/// [`grant`] decides it: the dashboard's token of an administrator with no
+/// fresh sign-in has no more than the access the administrator's own account
+/// has (DB-25 (3)), so the role alone makes them no collaborator here.
+pub fn acts_as_collaborator(app: &App, p: &Principal, granted: &Granted) -> bool {
+    let subject = p.subject();
+    let subject = if p.is_dashboard()
+        && rules::may_administer(&subject)
+        && !p.has_fresh_dashboard_sign_in(app.now())
+    {
+        rules::without_admin_role(&subject)
+    } else {
+        subject
+    };
+    rules::may_deploy(&subject, &SpaceAccess::of(&granted.space, &granted.rules))
+}
+
 async fn grant(
     app: &App,
     p: &Principal,

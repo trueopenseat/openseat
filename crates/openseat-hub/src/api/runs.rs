@@ -184,7 +184,8 @@ pub async fn list(
     Path(name): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Read).await?;
+    let full = sees_in_full(&app, &caller, &granted);
     let limit = page_limit(query.limit);
     let before = match &query.after {
         Some(after) => Some(
@@ -208,19 +209,55 @@ pub async fn list(
     };
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
-        items.push(run_out(&app, row, &granted.space.name).await?);
+        if !full && belongs_to_a_deployment(&row) {
+            continue;
+        }
+        let mut run = run_out(&app, row, &granted.space.name).await?;
+        if !full {
+            for_viewer(&mut run);
+        }
+        items.push(run);
     }
     Ok(ok(&Page { items, next }))
 }
 
-/// The run with this id, if the caller may see its space.
+/// Whether the caller sees a run in full (DB-36): a collaborator or an
+/// owner of the space. A viewer reads the run without the values it was
+/// given, without the words about the backend or the node, and not at all
+/// the runs of deployments and rollbacks, which belong to the deployments.
+fn sees_in_full(app: &App, caller: &Caller, granted: &super::Granted) -> bool {
+    super::acts_as_collaborator(app, &caller.p, granted)
+}
+
+/// What a viewer is not shown of a run's end.
+const NEUTRAL: &str = "The run did not end as expected. A collaborator of the space can say why.";
+
+fn viewer_message(reason: Option<ErrorCode>, message: Option<String>) -> Option<String> {
+    match (reason, message) {
+        (Some(code), Some(_)) if !code.as_str().starts_with("run.") => Some(NEUTRAL.to_owned()),
+        (_, message) => message,
+    }
+}
+
+fn belongs_to_a_deployment(run: &model::Run) -> bool {
+    matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+}
+
+/// A run as a viewer sees it.
+fn for_viewer(run: &mut Run) {
+    run.params = None;
+    run.message = viewer_message(run.reason, run.message.take());
+}
+
+/// The run with this id, if the caller has the role in its space.
 async fn find(
     app: &App,
     caller: &Caller,
     id: &str,
+    role: Role,
     scope: Needed,
-) -> ApiResult<(model::Run, SpaceName)> {
-    find_for(app, caller, id, |_| scope).await
+) -> ApiResult<(model::Run, super::Granted)> {
+    find_for(app, caller, id, role, |_| scope).await
 }
 
 /// As [`find`], with a scope that depends on the run.
@@ -228,23 +265,16 @@ async fn find_for(
     app: &App,
     caller: &Caller,
     id: &str,
+    role: Role,
     scope: impl FnOnce(&model::Run) -> Needed,
-) -> ApiResult<(model::Run, SpaceName)> {
+) -> ApiResult<(model::Run, super::Granted)> {
     let what = "run with this id";
     let id: RunId = id.parse().map_err(|_| not_found(what))?;
     let Some(run) = app.store.run(id).await? else {
         return Err(not_found(what));
     };
-    let granted = space_by_id_for(
-        app,
-        &caller.p,
-        run.space_id,
-        Role::Collaborator,
-        scope(&run),
-        what,
-    )
-    .await?;
-    Ok((run, granted.space.name))
+    let granted = space_by_id_for(app, &caller.p, run.space_id, role, scope(&run), what).await?;
+    Ok((run, granted))
 }
 
 pub async fn get(
@@ -252,8 +282,16 @@ pub async fn get(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (run, space) = find(&app, &caller, &id, Needed::Read).await?;
-    Ok(ok(&run_out(&app, run, &space).await?))
+    let (run, granted) = find(&app, &caller, &id, Role::Viewer, Needed::Read).await?;
+    let full = sees_in_full(&app, &caller, &granted);
+    if !full && belongs_to_a_deployment(&run) {
+        return Err(not_found("run with this id"));
+    }
+    let mut out = run_out(&app, run, &granted.space.name).await?;
+    if !full {
+        for_viewer(&mut out);
+    }
+    Ok(ok(&out))
 }
 
 pub async fn cancel(
@@ -264,22 +302,24 @@ pub async fn cancel(
     // The run of a deployment or a rollback is a step of it: to end it is
     // to make the deployment fail, which takes the scope a deployment
     // takes. A token that may only start and cancel runs may not.
-    let (run, space) = find_for(&app, &caller, &id, |run| match run.trigger {
-        // `Unknown` is never stored; were one met, it takes the strongest
-        // scope rather than the weakest.
-        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => Needed::Deploy,
-        RunTrigger::Api
-        | RunTrigger::Retry
-        | RunTrigger::SelfAccess
-        | RunTrigger::Schedule
-        | RunTrigger::Refresh => Needed::Run,
+    let (run, granted) = find_for(&app, &caller, &id, Role::Collaborator, |run| {
+        match run.trigger {
+            // `Unknown` is never stored; were one met, it takes the
+            // strongest scope rather than the weakest.
+            RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => Needed::Deploy,
+            RunTrigger::Api
+            | RunTrigger::Retry
+            | RunTrigger::SelfAccess
+            | RunTrigger::Schedule
+            | RunTrigger::Refresh => Needed::Run,
+        }
     })
     .await?;
     let run = app
         .deployer
         .cancel_run(run.id, Some(caller.user_id()))
         .await?;
-    Ok(accepted(&run_out(&app, run, &space).await?))
+    Ok(accepted(&run_out(&app, run, &granted.space.name).await?))
 }
 
 /// `GET /spaces/{name}/outputs`: the outputs the space keeps, of the
@@ -414,12 +454,16 @@ impl LogReader {
     }
 }
 
-fn result_of(run: &model::Run) -> RunLogEvent {
+fn result_of(run: &model::Run, full: bool) -> RunLogEvent {
     RunLogEvent::Result(RunResultEvent {
         state: run.state,
         reason: run.reason,
         exit_code: run.exit_code,
-        message: run.message.clone(),
+        message: if full {
+            run.message.clone()
+        } else {
+            viewer_message(run.reason, run.message.clone())
+        },
     })
 }
 
@@ -430,7 +474,11 @@ pub async fn log(
     Query(query): Query<DeploymentLogQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let (run, _) = find(&app, &caller, &id, Needed::Read).await?;
+    let (run, granted) = find(&app, &caller, &id, Role::Viewer, Needed::Read).await?;
+    let full = sees_in_full(&app, &caller, &granted);
+    if !full && belongs_to_a_deployment(&run) {
+        return Err(not_found("run with this id"));
+    }
     // A client that reconnects says where it was; the stream goes on
     // from there.
     let offset = sse::last_event_id(&headers)
@@ -448,37 +496,43 @@ pub async fn log(
         return Ok(sse::stream(move |sender: Sender| async move {
             let over = run.state.is_terminal();
             if reader.drain(&sender, over).await && over {
-                let _ = sender.send(&result_of(&run).to_frame()).await;
+                let _ = sender.send(&result_of(&run, full).to_frame()).await;
             }
         }));
     }
     let producer = Arc::clone(&app);
-    super::follow::stream(&app, &caller, space, move |sender: Sender| async move {
-        let app = producer;
-        loop {
-            // The state is read before the file: what a run wrote before
-            // it ended is then in the file when its end is seen.
-            let now = match app.store.run(id).await {
-                Ok(Some(run)) => run,
-                // Its record is gone, or the database does not answer:
-                // the client connects again.
-                _ => return,
-            };
-            let over = now.state.is_terminal();
-            if !reader.drain(&sender, over).await {
-                return;
+    super::follow::stream(
+        &app,
+        &caller,
+        space,
+        Role::Viewer,
+        move |sender: Sender| async move {
+            let app = producer;
+            loop {
+                // The state is read before the file: what a run wrote before
+                // it ended is then in the file when its end is seen.
+                let now = match app.store.run(id).await {
+                    Ok(Some(run)) => run,
+                    // Its record is gone, or the database does not answer:
+                    // the client connects again.
+                    _ => return,
+                };
+                let over = now.state.is_terminal();
+                if !reader.drain(&sender, over).await {
+                    return;
+                }
+                if over {
+                    let _ = sender.send(&result_of(&now, full).to_frame()).await;
+                    return;
+                }
+                if sender
+                    .until_closed(tokio::time::sleep(POLL))
+                    .await
+                    .is_none()
+                {
+                    return;
+                }
             }
-            if over {
-                let _ = sender.send(&result_of(&now).to_frame()).await;
-                return;
-            }
-            if sender
-                .until_closed(tokio::time::sleep(POLL))
-                .await
-                .is_none()
-            {
-                return;
-            }
-        }
-    })
+        },
+    )
 }

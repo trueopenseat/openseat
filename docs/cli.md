@@ -178,7 +178,7 @@ openseat run --follow
 | `--param NAME=VALUE` | A value for one of the space's parameters; repeat it for more. The first `=` separates the name from the value. Parameters left out take their defaults. Scripts only. |
 | `--variant <NAME>` | Render one of a document's variants, with the values of its `[variants.<name>]`. Not with `--param`. See [reports.md](./reports.md). |
 
-Values are stored with the run and visible to the space's collaborators.
+Values are stored with the run and visible to the space's collaborators and owners; a viewer reads the run without them.
 Never pass a secret. A value is sent as text and checked by the Hub
 against the declarations (`openseat params`). A value that does not fit
 is refused with `params.invalid`, which names the parameter, never the
@@ -249,7 +249,7 @@ List the runs of a space, newest first, or act on one run.
 | Command | Meaning |
 | --- | --- |
 | `openseat runs [SPACE]` | List runs, with the variant of each. `-n`, `--limit <N>` sets how many. |
-| `openseat runs show <ID>` | One run: state, version, trigger, attempt, its parameters' values, exit code, reason, times, and the firing time of a run its schedule started. |
+| `openseat runs show <ID>` | One run: state, version, trigger, attempt, its parameters' values (not shown to a viewer of the space), exit code, reason, times, and the firing time of a run its schedule started. |
 | `openseat runs log <ID>` | What the run wrote. With `-f`, `--follow`: until it ends, and exit as `run --follow` does. |
 | `openseat runs cancel <ID>` | End a queued or running run. A run that has ended stays as it is. The run of a deployment or a rollback needs the `deploy` scope. |
 | `openseat runs outputs [SPACE]` | The outputs a document space keeps, of the default and of each variant, and which one each serves. `--variant <NAME>`: one variant's only. |

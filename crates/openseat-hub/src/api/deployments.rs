@@ -377,13 +377,19 @@ pub async fn log(
     }
     let mut follower = app.deployer.logs().follow(id, after);
     let space = deployment.space_id;
-    super::follow::stream(&app, &caller, space, move |sender: Sender| async move {
-        // A read of the log that failed ends the stream (the follower has
-        // logged it); the client resumes after the last id it got.
-        while let Some(Ok(record)) = sender.until_closed(follower.next()).await.flatten() {
-            if !sender.send(&record.to_frame()).await {
-                break;
+    super::follow::stream(
+        &app,
+        &caller,
+        space,
+        Role::Collaborator,
+        move |sender: Sender| async move {
+            // A read of the log that failed ends the stream (the follower has
+            // logged it); the client resumes after the last id it got.
+            while let Some(Ok(record)) = sender.until_closed(follower.next()).await.flatten() {
+                if !sender.send(&record.to_frame()).await {
+                    break;
+                }
             }
-        }
-    })
+        },
+    )
 }
