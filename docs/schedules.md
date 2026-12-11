@@ -14,6 +14,12 @@ missed = "skip"
 
 This space runs at 07:00 Warsaw time from Monday to Friday.
 
+In the dashboard, a space's **Schedule** part shows the schedule, pauses and
+resumes it, and sets or clears it through a review of the Hub's own page
+([dashboard.md](./dashboard.md#schedule), [reviews.md](./reviews.md)). A
+variant's schedule is shown there and can be paused and resumed; it is set in
+the project file only.
+
 ## The settings
 
 | Key | Type | Default | Meaning |

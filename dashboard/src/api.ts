@@ -173,26 +173,43 @@ async function fresh(): Promise<string> {
 
 // A call. Answers the body of a success; throws an `ApiFailure` otherwise.
 async function call<T>(path: string): Promise<T> {
+  return request<T>("GET", path, null);
+}
+
+// A request that does something. Only what the Hub lets a dashboard's token
+// do arrives (design §4): starting and cancelling a run, pausing and
+// resuming a schedule, and preparing a review; the Hub refuses the rest with
+// `auth.review_required`. `body` is sent as JSON, if there is one.
+async function send<T>(path: string, body: unknown): Promise<T> {
+  return request<T>("POST", path, body);
+}
+
+async function request<T>(method: "GET" | "POST", path: string, body: unknown): Promise<T> {
   let bearer: string;
   try {
     bearer = await fresh();
   } catch (e) {
     return unauthenticated(e);
   }
+  const headers = new Headers({ Authorization: "Bearer " + bearer });
+  if (body !== null) {
+    headers.set("Content-Type", "application/json");
+  }
   const response = await fetch(hubOrigin + path, {
-    method: "GET",
+    method,
     credentials: "omit",
-    headers: { Authorization: "Bearer " + bearer },
+    headers,
+    body: body === null ? null : JSON.stringify(body),
   });
-  const body = await readBody(response);
+  const answer = await readBody(response);
   if (response.status === 401) {
-    return unauthenticated(failure(401, body));
+    return unauthenticated(failure(401, answer));
   }
   if (!response.ok) {
-    throw failure(response.status, body);
+    throw failure(response.status, answer);
   }
   onCallSucceeded();
-  return body as T;
+  return answer as T;
 }
 
 // The token is no good (the Hub said so, or a renewal failed): forget it and

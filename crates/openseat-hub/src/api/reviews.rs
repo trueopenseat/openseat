@@ -9,11 +9,11 @@
 //! the review noted. Nothing here makes a session or a token "recently
 //! signed in" (DB-5): a review reads the session and never writes it.
 //!
-//! Only two kinds of change have words yet: settings of the first strength
-//! (*Confirm*: capacity, retention, the session limits, resources other
-//! than the network, a job's timeout, concurrency and retries) and
-//! secrets. Every other change has no words and so no review: the token
-//! gets `auth.review_required` as before (D3a4 adds the rest).
+//! The kinds of change that have words are those of the table in
+//! `docs/reviews.md`: settings, secrets, access, addresses, integrations, the
+//! owner's approval, the deletion of a space, and (dashboard piece D3c1) the
+//! schedule of a job, set or cleared. Every other change has no words and so
+//! no review: the token gets `auth.review_required` as before.
 
 use super::{
     ApiResult, Caller, Ctx, HostTransport, IfMatch, Json, Role, created, invalid, ok, space_for,
@@ -38,12 +38,16 @@ use openseat_types::api::reviews::{
     MAX_CHANGES, MAX_WAITING, PrepareReview, REVIEW_SECS, Review, ReviewChange, ReviewState,
     Strength, is_simple_return,
 };
+use openseat_types::api::schedules::SetSchedule;
 use openseat_types::api::secrets::PutSecret;
 use openseat_types::api::spaces::UpdateSpace;
 use openseat_types::api::tokens::Needed;
 use openseat_types::id::SpaceName;
 use openseat_types::project::Visibility;
-use openseat_types::settings::SpaceSettings;
+use openseat_types::schedule::Missed;
+use openseat_types::settings::{
+    SettingsFor, SpaceSettings, check_schedule, check_schedule_budget_over,
+};
 use openseat_types::{Error, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -134,6 +138,43 @@ pub enum Stored {
         force: bool,
         exists: bool,
     },
+    /// The space's schedule set, as the schedule route takes it: what was
+    /// asked, and what it comes to (the canonical fields and zone) beside
+    /// what the space has now.
+    ScheduleSet {
+        schedule: String,
+        #[serde(default)]
+        timezone: Option<String>,
+        #[serde(default)]
+        missed: Option<Missed>,
+        now: ScheduleFacts,
+        #[serde(default)]
+        was: Option<ScheduleFacts>,
+    },
+    /// The space's schedule cleared; `was` is what it has now.
+    ScheduleClear {
+        was: ScheduleFacts,
+    },
+}
+
+/// A schedule as the Hub shows it: the fields and the zone in their
+/// canonical form, and what happens to firings that were missed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleFacts {
+    pub schedule: String,
+    pub timezone: String,
+    pub missed: Missed,
+}
+
+/// The schedule the settings' job holds, if it holds one.
+fn schedule_facts(
+    job: &openseat_types::settings::JobSettings,
+) -> Result<Option<ScheduleFacts>, Error> {
+    Ok(job.parsed_schedule()?.map(|schedule| ScheduleFacts {
+        schedule: schedule.fields().to_owned(),
+        timezone: schedule.zone_name().to_owned(),
+        missed: job.missed.unwrap_or_default(),
+    }))
 }
 
 /// A user or group a review names, with the id the name stood for.
@@ -448,6 +489,9 @@ pub fn strength_of(stored: &[Stored]) -> Strength {
             // add or replace one is as strong as `launch.env` (DB-30 (1)).
             Stored::SecretSet { .. } => Strength::Strong,
             Stored::SecretDelete { .. } => Strength::Confirm,
+            // A schedule starts runs of the code the space already has, at
+            // times: the first strength (design §5).
+            Stored::ScheduleSet { .. } | Stored::ScheduleClear { .. } => Strength::Confirm,
             _ => Strength::Strong,
         })
         .max()
@@ -593,6 +637,90 @@ async fn access_stored(
     })
 }
 
+/// A schedule set, as words and as what is stored, checked as the route
+/// checks it (`PUT /spaces/{name}/schedule`), short of the write: a review is
+/// refused when it is prepared if the route would refuse it (G-2).
+fn schedule_set_stored(
+    app: &App,
+    space: &openseat_store::model::Space,
+    asked: SetSchedule,
+) -> Result<Stored, super::ApiError> {
+    super::spaces::refuse_without_type(space)?;
+    if space.kind != openseat_store::model::SpaceKind::Job {
+        return Err(Error::new(
+            ErrorCode::ScheduleNotJob,
+            format!(
+                "space `{}` is a service; only scripts and documents can have a schedule",
+                visible(space.name.as_str())
+            ),
+        )
+        .into());
+    }
+    let mut settings = space.settings.clone();
+    settings.job.schedule = Some(asked.schedule.clone());
+    settings.job.timezone = asked.timezone.clone();
+    settings.job.missed = asked.missed;
+    let limits = app.config.operator_limits();
+    check_schedule(SettingsFor::Job, &settings.job, &limits)?;
+    check_schedule_budget_over(&settings, &space.settings, &limits)?;
+    let now = schedule_facts(&settings.job)?.ok_or_else(|| bad("this schedule is empty"))?;
+    let was = schedule_facts(&space.settings.job)?;
+    if was.as_ref() == Some(&now) {
+        return Err(bad("the schedule in this change is the schedule the space has").into());
+    }
+    Ok(Stored::ScheduleSet {
+        schedule: asked.schedule,
+        timezone: asked.timezone,
+        missed: asked.missed,
+        now,
+        was,
+    })
+}
+
+/// A schedule cleared: refused, as the route refuses it, when the space has
+/// none.
+fn schedule_clear_stored(space: &openseat_store::model::Space) -> Result<Stored, super::ApiError> {
+    let job = &space.settings.job;
+    let Some(raw) = job.schedule.as_deref() else {
+        return Err(Error::new(
+            ErrorCode::ScheduleNotSet,
+            format!(
+                "space `{}` has no schedule to clear",
+                visible(space.name.as_str())
+            ),
+        )
+        .into());
+    };
+    // A stored schedule that no longer parses is cleared all the same, as
+    // the route clears it; the words then show what is stored, as it is.
+    let was = match schedule_facts(job) {
+        Ok(Some(facts)) => facts,
+        _ => ScheduleFacts {
+            schedule: raw.to_owned(),
+            timezone: job.timezone.clone().unwrap_or_default(),
+            missed: job.missed.unwrap_or_default(),
+        },
+    };
+    Ok(Stored::ScheduleClear { was })
+}
+
+/// A schedule as one phrase: the fields, the zone, and what becomes of the
+/// firings that were missed.
+fn schedule_text(facts: &ScheduleFacts) -> String {
+    format!(
+        "`{}` in the time zone {}, missed firings {}",
+        visible(&facts.schedule),
+        visible(&facts.timezone),
+        match facts.missed {
+            Missed::Skip => "skipped",
+            Missed::RunOnce => "made up once",
+        }
+    )
+}
+
+const SCHEDULE_LASTS: &str =
+    "It lasts until the next deployment, which takes the schedule from the project file.";
+
 fn state_of(row: &Row, now: i64) -> ReviewState {
     match (&row.outcome, row.used_at) {
         (Some(done), _) if done == "done" => ReviewState::Done,
@@ -716,6 +844,7 @@ pub async fn create(
     let mut integrations = Vec::new();
     let mut approvals = Vec::new();
     let mut secrets = Vec::new();
+    let mut schedule: Option<Stored> = None;
     let mut delete = false;
     let mut named: Vec<String> = Vec::new();
     for change in &body.changes {
@@ -808,6 +937,30 @@ pub async fn create(
                 });
             }
             ReviewChange::DeleteSpace {} => delete = true,
+            ReviewChange::ScheduleSet {
+                schedule: fields,
+                timezone,
+                missed,
+            } => {
+                if schedule.is_some() {
+                    return Err(bad("a review changes the schedule of a space once").into());
+                }
+                schedule = Some(schedule_set_stored(
+                    &app,
+                    &space,
+                    SetSchedule {
+                        schedule: fields.clone(),
+                        timezone: timezone.clone(),
+                        missed: *missed,
+                    },
+                )?);
+            }
+            ReviewChange::ScheduleClear {} => {
+                if schedule.is_some() {
+                    return Err(bad("a review changes the schedule of a space once").into());
+                }
+                schedule = Some(schedule_clear_stored(&space)?);
+            }
             ReviewChange::SecretSet { name, value, force } => {
                 check_secret_name(name)?;
                 refuse_twice(&mut named, "secret", name)?;
@@ -839,6 +992,24 @@ pub async fn create(
         )
         .into());
     }
+    // A schedule is stored in the space's settings, so it is made on the
+    // revision the review noted, and nothing before it in the review may
+    // move that revision: it is one review with at most secrets.
+    if schedule.is_some()
+        && (!updates.is_empty()
+            || self_access.is_some()
+            || access.is_some()
+            || !addresses.is_empty()
+            || !integrations.is_empty()
+            || !approvals.is_empty()
+            || delete)
+    {
+        return Err(bad(
+            "the schedule of a space is changed in a review of its own, or with secrets: any \
+             other change is made on the revision the review noted, which a schedule moves",
+        )
+        .into());
+    }
     let mut stored = Vec::new();
     if !updates.is_empty() {
         let mut one = settings_stored(&space.settings, &updates)?;
@@ -865,6 +1036,7 @@ pub async fn create(
         });
     }
     stored.extend(access);
+    stored.extend(schedule);
     stored.extend(addresses);
     stored.extend(integrations);
     stored.extend(approvals);
@@ -1070,6 +1242,22 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                     instances(*force)
                 ));
             }
+            Stored::ScheduleSet { now, was, .. } => lines.push(match was {
+                Some(was) => format!(
+                    "The schedule changes from {} to {}. {SCHEDULE_LASTS}",
+                    schedule_text(was),
+                    schedule_text(now)
+                ),
+                None => format!(
+                    "The space is given the schedule {}. {SCHEDULE_LASTS}",
+                    schedule_text(now)
+                ),
+            }),
+            Stored::ScheduleClear { was } => lines.push(format!(
+                "The schedule {} is cleared, so the space no longer starts runs by itself. \
+                 {SCHEDULE_LASTS}",
+                schedule_text(was)
+            )),
             Stored::SecretDelete {
                 name,
                 force,
@@ -1560,6 +1748,48 @@ pub async fn perform(
                     error
                 }
             }),
+            Stored::ScheduleSet {
+                schedule,
+                timezone,
+                missed,
+                ..
+            } => super::schedules::set(
+                app,
+                &caller(),
+                &row.space_name,
+                None,
+                &SetSchedule {
+                    schedule,
+                    timezone,
+                    missed,
+                },
+                Some(row.space_revision),
+            )
+            .await
+            .map_err(|error| {
+                let error = error_of(error);
+                if error.code == ErrorCode::ConflictRevision {
+                    changed(&format!("The space {}", visible(&row.space_name)))
+                } else {
+                    error
+                }
+            }),
+            Stored::ScheduleClear { .. } => super::schedules::clear(
+                app,
+                &caller(),
+                &row.space_name,
+                None,
+                Some(row.space_revision),
+            )
+            .await
+            .map_err(|error| {
+                let error = error_of(error);
+                if error.code == ErrorCode::ConflictRevision {
+                    changed(&format!("The space {}", visible(&row.space_name)))
+                } else {
+                    error
+                }
+            }),
             Stored::DeleteSpace => {
                 super::spaces::delete(State(app.clone()), caller(), Path(row.space_name.clone()))
                     .await
@@ -1677,10 +1907,12 @@ mod tests {
             ReviewChange::IntegrationDetach { .. } => "integration_detach",
             ReviewChange::OwnerApprove { .. } => "owner_approve",
             ReviewChange::DeleteSpace {} => "delete_space",
+            ReviewChange::ScheduleSet { .. } => "schedule_set",
+            ReviewChange::ScheduleClear {} => "schedule_clear",
         }
     }
 
-    const ALL_KINDS: [&str; 12] = [
+    const ALL_KINDS: [&str; 14] = [
         "settings",
         "secret_set",
         "secret_delete",
@@ -1693,6 +1925,8 @@ mod tests {
         "integration_detach",
         "owner_approve",
         "delete_space",
+        "schedule_set",
+        "schedule_clear",
     ];
 
     /// Every route the dashboard's token may not use, as the table of
@@ -1721,13 +1955,10 @@ mod tests {
                 "t_versions::ACTIVATE",
                 none("a version is activated with the client"),
             ),
-            (
-                "t_schedules::PUT",
-                none("a schedule has its own route and no words yet"),
-            ),
+            ("t_schedules::PUT", Words::Of(Confirm, &["schedule_set"])),
             (
                 "t_schedules::DELETE",
-                none("a schedule has its own route and no words yet"),
+                Words::Of(Confirm, &["schedule_clear"]),
             ),
             (
                 "t_instances::RESTART",
@@ -1913,6 +2144,14 @@ mod tests {
         }
     }
 
+    fn facts(schedule: &str, timezone: &str, missed: Missed) -> ScheduleFacts {
+        ScheduleFacts {
+            schedule: schedule.to_owned(),
+            timezone: timezone.to_owned(),
+            missed,
+        }
+    }
+
     #[test]
     fn the_strength_of_each_kind_is_the_one_the_table_names() {
         let stored = |kinds: &[&str], strength: Strength| {
@@ -1956,6 +2195,16 @@ mod tests {
                     "owner_approve" => Stored::OwnerApprove {
                         state: "s".into(),
                         changed: Vec::new(),
+                    },
+                    "schedule_set" => Stored::ScheduleSet {
+                        schedule: "0 7 * * *".into(),
+                        timezone: None,
+                        missed: None,
+                        now: facts("0 7 * * *", "UTC", Missed::Skip),
+                        was: None,
+                    },
+                    "schedule_clear" => Stored::ScheduleClear {
+                        was: facts("0 7 * * *", "UTC", Missed::Skip),
                     },
                     _ => continue,
                 };
@@ -2088,5 +2337,131 @@ mod tests {
         for key in ["capacity", "variants.x.params", "", "launch"] {
             assert!(key_strength(key).is_err(), "{key}");
         }
+    }
+
+    fn job_settings(
+        schedule: Option<&str>,
+        zone: Option<&str>,
+        missed: Option<Missed>,
+    ) -> SpaceSettings {
+        let mut settings = SpaceSettings::default();
+        settings.job.schedule = schedule.map(str::to_owned);
+        settings.job.timezone = zone.map(str::to_owned);
+        settings.job.missed = missed;
+        settings
+    }
+
+    #[test]
+    fn a_schedule_as_the_hub_shows_it_is_canonical_with_the_default_missed() {
+        // Fields with extra spaces and a zone in other case come out as the
+        // Hub shows a schedule; a schedule without a zone is UTC, and
+        // without `missed` is skipped.
+        let plain = job_settings(Some("0  7 * * *"), Some("europe/warsaw"), None);
+        let shown = schedule_facts(&plain.job).unwrap().unwrap();
+        assert_eq!(shown, facts("0 7 * * *", "Europe/Warsaw", Missed::Skip));
+        let bare = job_settings(Some("*/15 * * * *"), None, Some(Missed::RunOnce));
+        assert_eq!(
+            schedule_facts(&bare.job).unwrap().unwrap(),
+            facts("*/15 * * * *", "UTC", Missed::RunOnce)
+        );
+        assert!(
+            schedule_facts(&SpaceSettings::default().job)
+                .unwrap()
+                .is_none()
+        );
+        // A schedule that does not parse is no schedule to show.
+        let bad = job_settings(Some("every day"), None, None);
+        assert_eq!(
+            schedule_facts(&bad.job).unwrap_err().code,
+            ErrorCode::ScheduleInvalid
+        );
+    }
+
+    #[test]
+    fn the_words_of_a_schedule_name_what_it_was_and_what_it_becomes() {
+        let set = |was| Stored::ScheduleSet {
+            schedule: "0 7 * * *".into(),
+            timezone: Some("Europe/Warsaw".into()),
+            missed: Some(Missed::RunOnce),
+            now: facts("0 7 * * *", "Europe/Warsaw", Missed::RunOnce),
+            was,
+        };
+        let first = words(&[set(None)]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            first[0],
+            "The space is given the schedule `0 7 * * *` in the time zone Europe/Warsaw, \
+             missed firings made up once. It lasts until the next deployment, which takes the \
+             schedule from the project file."
+        );
+        let changed = words(&[set(Some(facts("30 6 * * 1", "UTC", Missed::Skip)))]);
+        assert_eq!(
+            changed[0],
+            "The schedule changes from `30 6 * * 1` in the time zone UTC, missed firings \
+             skipped to `0 7 * * *` in the time zone Europe/Warsaw, missed firings made up \
+             once. It lasts until the next deployment, which takes the schedule from the \
+             project file."
+        );
+        let clear = words(&[Stored::ScheduleClear {
+            was: facts("30 6 * * 1", "UTC", Missed::Skip),
+        }]);
+        assert_eq!(
+            clear[0],
+            "The schedule `30 6 * * 1` in the time zone UTC, missed firings skipped is \
+             cleared, so the space no longer starts runs by itself. It lasts until the next \
+             deployment, which takes the schedule from the project file."
+        );
+    }
+
+    #[test]
+    fn odd_characters_in_a_schedule_are_written_out() {
+        let shown = words(&[Stored::ScheduleClear {
+            was: facts("0 7 * * *\u{202e}", "UTC\u{1b}", Missed::Skip),
+        }]);
+        assert!(
+            shown[0].contains("\\u{202e}") && shown[0].contains("\\u{001b}"),
+            "{shown:?}"
+        );
+        assert!(!shown[0].contains('\u{202e}') && !shown[0].contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_schedule_change_is_first_strength_and_the_strongest_change_sets_the_review() {
+        let set = Stored::ScheduleSet {
+            schedule: "0 7 * * *".into(),
+            timezone: None,
+            missed: None,
+            now: facts("0 7 * * *", "UTC", Missed::Skip),
+            was: None,
+        };
+        let clear = Stored::ScheduleClear {
+            was: facts("0 7 * * *", "UTC", Missed::Skip),
+        };
+        assert_eq!(strength_of(std::slice::from_ref(&set)), Strength::Confirm);
+        assert_eq!(strength_of(std::slice::from_ref(&clear)), Strength::Confirm);
+        // With a secret that is added, the review is strong.
+        let secret = Stored::SecretSet {
+            name: "A".into(),
+            sealed: String::new(),
+            force: false,
+            replaces: false,
+        };
+        assert_eq!(strength_of(&[set, secret]), Strength::Strong);
+        assert_eq!(strength_of(&[clear]), Strength::Confirm);
+    }
+
+    #[test]
+    fn a_stored_schedule_change_reads_back_as_it_was_written() {
+        let set = Stored::ScheduleSet {
+            schedule: "0 7 * * *".into(),
+            timezone: Some("UTC".into()),
+            missed: None,
+            now: facts("0 7 * * *", "UTC", Missed::Skip),
+            was: Some(facts("1 7 * * *", "UTC", Missed::Skip)),
+        };
+        let text = serde_json::to_string(&vec![set.clone()]).unwrap();
+        assert!(text.contains("\"kind\":\"schedule_set\""), "{text}");
+        let back: Vec<Stored> = serde_json::from_str(&text).unwrap();
+        assert_eq!(words(&back), words(&[set]));
     }
 }

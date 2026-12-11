@@ -8,6 +8,7 @@ use super::hub_socket::AttachedAs;
 use super::{Method, Route, Timestamp};
 use crate::id::SpaceName;
 use crate::project::Visibility;
+use crate::schedule::Missed;
 use crate::settings::SpaceSettings;
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +96,21 @@ pub enum ReviewChange {
     /// The space deleted, with what it holds. The only change of its
     /// review. Strong.
     DeleteSpace {},
+    /// A schedule set on the space, as `PUT /spaces/{name}/schedule` takes
+    /// it. Confirm. Made on the revision the review noted.
+    ScheduleSet {
+        /// Five cron fields.
+        schedule: String,
+        /// An IANA zone name. UTC when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
+        /// `skip` when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        missed: Option<Missed>,
+    },
+    /// The space's schedule cleared (`DELETE /spaces/{name}/schedule`).
+    /// Confirm.
+    ScheduleClear {},
 }
 
 /// How much a review asks of the person (`dashboard.md`, §5).
@@ -168,6 +184,17 @@ impl std::fmt::Debug for ReviewChange {
                 .field("state", state)
                 .finish(),
             Self::DeleteSpace {} => f.debug_struct("DeleteSpace").finish(),
+            Self::ScheduleSet {
+                schedule,
+                timezone,
+                missed,
+            } => f
+                .debug_struct("ScheduleSet")
+                .field("schedule", schedule)
+                .field("timezone", timezone)
+                .field("missed", missed)
+                .finish(),
+            Self::ScheduleClear {} => f.debug_struct("ScheduleClear").finish(),
         }
     }
 }
@@ -276,6 +303,39 @@ mod tests {
             "/{}",
             "a".repeat(MAX_RETURN_BYTES)
         )));
+    }
+
+    #[test]
+    fn a_schedule_change_has_the_shape_of_the_schedule_route() {
+        let set = serde_json::json!({
+            "kind": "schedule_set", "schedule": "0 7 * * *", "timezone": "Europe/Warsaw",
+            "missed": "run_once"
+        });
+        let read = serde_json::from_value::<ReviewChange>(set.clone()).unwrap();
+        assert_eq!(
+            read,
+            ReviewChange::ScheduleSet {
+                schedule: "0 7 * * *".to_owned(),
+                timezone: Some("Europe/Warsaw".to_owned()),
+                missed: Some(Missed::RunOnce),
+            }
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), set);
+        let plain = serde_json::json!({ "kind": "schedule_set", "schedule": "0 7 * * *" });
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<ReviewChange>(plain.clone()).unwrap())
+                .unwrap(),
+            plain
+        );
+        let clear = serde_json::json!({ "kind": "schedule_clear" });
+        assert_eq!(
+            serde_json::from_value::<ReviewChange>(clear).unwrap(),
+            ReviewChange::ScheduleClear {}
+        );
+        let odd = serde_json::json!({ "kind": "schedule_set", "schedule": "* * * * *", "x": 1 });
+        assert!(serde_json::from_value::<ReviewChange>(odd).is_err());
+        let odd = serde_json::json!({ "kind": "schedule_clear", "variant": "a" });
+        assert!(serde_json::from_value::<ReviewChange>(odd).is_err());
     }
 
     #[test]

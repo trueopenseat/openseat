@@ -1622,3 +1622,307 @@ fn a_proof_by_password_is_recorded_as_an_event_and_the_name_is_compared_as_typed
         kinds()
     );
 }
+
+// ---- the schedule of a job (dashboard piece D3c1) --------------------------
+
+/// A job space of alice's, `nightly`, with a type but no deployment.
+fn add_job(w: &World) {
+    add_job_with(w, "nightly", None);
+}
+
+/// A job space of alice's with the given name and a stored schedule that
+/// need not be valid.
+fn add_job_with(w: &World, name: &str, schedule: Option<&str>) {
+    use openseat_store::model::{Space, SpaceKind};
+    use openseat_store::repo::{SpaceRepo, UserRepo};
+    use openseat_types::id::{SpaceId, SpaceName};
+    use openseat_types::settings::SpaceSettings;
+    w.hub.runtime.block_on(async {
+        let owner = w
+            .hub
+            .app
+            .store
+            .user_by_name("alice")
+            .await
+            .unwrap()
+            .unwrap();
+        let space = Space {
+            id: SpaceId::new(),
+            created_at: T0,
+            updated_at: T0 + 1,
+            revision: 1,
+            name: name.parse::<SpaceName>().unwrap(),
+            content_type: "script".to_owned(),
+            kind: SpaceKind::Job,
+            title: None,
+            external: None,
+            owner_id: owner.id,
+            visibility: Visibility::Private,
+            settings: {
+                let mut settings = SpaceSettings::default();
+                settings.job.schedule = schedule.map(str::to_owned);
+                settings
+            },
+            active_version_id: None,
+            secrets_revision: 0,
+            node_id: "node-1".to_owned(),
+            backend: None,
+        };
+        w.hub.app.store.insert_space(&space).await.unwrap();
+    });
+}
+
+impl World {
+    fn prepare_for(&self, space: &str, changes: Value) -> Reply {
+        let body = json!({ "space": space, "changes": changes, "return_to": "/" });
+        call(
+            &self.hub,
+            "POST",
+            "/api/v1/reviews",
+            &self.token,
+            Some(&body),
+        )
+    }
+
+    fn schedule_of(&self, space: &str) -> Reply {
+        self.hub.api(
+            "GET",
+            &format!("/api/v1/spaces/{space}/schedule"),
+            Some(&self.alice.token),
+            None,
+        )
+    }
+}
+
+const SET_SCHEDULE: fn(&str) -> Value = |fields| json!([{ "kind": "schedule_set", "schedule": fields, "timezone": "Europe/Warsaw", "missed": "run_once" }]);
+
+#[test]
+fn a_schedule_is_set_and_cleared_by_a_review_of_the_first_strength_in_words() {
+    let w = world();
+    add_job(&w);
+    // The token itself may not set or clear it.
+    for (method, body) in [
+        ("PUT", Some(json!({ "schedule": "0 7 * * *" }))),
+        ("DELETE", None),
+    ] {
+        let reply = call(
+            &w.hub,
+            method,
+            "/api/v1/spaces/nightly/schedule",
+            &w.token,
+            body.as_ref(),
+        );
+        assert_eq!(reply.status, 403, "{method}: {}", reply.text());
+        assert_eq!(code_of(&reply), "auth.review_required");
+    }
+    assert_eq!(w.schedule_of("nightly").status, 404);
+
+    // Set: one button, the words say what it will be.
+    let reply = w.prepare_for("nightly", SET_SCHEDULE("0  7 * * *"));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(reply.json()["strength"], "confirm");
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let page = w.page(&id).text();
+    assert!(
+        page.contains(
+            "The space is given the schedule `0 7 * * *` in the time zone Europe/Warsaw, \
+             missed firings made up once."
+        ),
+        "{page}"
+    );
+    assert!(!page.contains("name=\"confirm\""), "{page}");
+    // Nothing is set by reading it.
+    assert_eq!(w.schedule_of("nightly").status, 404);
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(w.review(&id).json()["state"], "done");
+    let shown = w.schedule_of("nightly");
+    assert_eq!(shown.status, 200, "{}", shown.text());
+    assert_eq!(shown.json()["schedule"], "0 7 * * *");
+    assert_eq!(shown.json()["timezone"], "Europe/Warsaw");
+    assert_eq!(shown.json()["missed"], "run_once");
+
+    // The same schedule again is no change; a different one is shown as old
+    // and new.
+    let same = w.prepare_for("nightly", SET_SCHEDULE("0 7 * * *"));
+    assert_eq!(same.status, 400, "{}", same.text());
+    let id = w.prepared_for("nightly", SET_SCHEDULE("30 6 * * 1"));
+    let page = w.page(&id).text();
+    assert!(
+        page.contains("The schedule changes from `0 7 * * *` in the time zone Europe/Warsaw"),
+        "{page}"
+    );
+    assert!(
+        page.contains("to `30 6 * * 1` in the time zone Europe/Warsaw"),
+        "{page}"
+    );
+
+    // The token may pause and resume it directly, with no review.
+    for what in ["pause", "resume"] {
+        let reply = call(
+            &w.hub,
+            "POST",
+            &format!("/api/v1/spaces/nightly/schedule/{what}"),
+            &w.token,
+            None,
+        );
+        assert_eq!(reply.status, 200, "{what}: {}", reply.text());
+    }
+
+    // Clear: the words name what goes.
+    let id = w.prepared_for("nightly", json!([{ "kind": "schedule_clear" }]));
+    let page = w.page(&id).text();
+    assert!(
+        page.contains("The schedule `0 7 * * *` in the time zone Europe/Warsaw, missed firings made up once is cleared"),
+        "{page}"
+    );
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    assert_eq!(w.schedule_of("nightly").status, 404);
+    // With none, a clear is refused when it is prepared, as the route would.
+    let reply = w.prepare_for("nightly", json!([{ "kind": "schedule_clear" }]));
+    assert_eq!(reply.status, 404, "{}", reply.text());
+    assert_eq!(code_of(&reply), "schedule.not_set");
+}
+
+impl World {
+    fn prepared_for(&self, space: &str, changes: Value) -> String {
+        let reply = self.prepare_for(space, changes);
+        assert_eq!(reply.status, 201, "{}", reply.text());
+        reply.json()["id"].as_str().unwrap().to_owned()
+    }
+}
+
+#[test]
+fn a_schedule_the_route_would_refuse_is_refused_when_the_review_is_prepared() {
+    let w = world();
+    add_job(&w);
+    // A service has no schedule.
+    let reply = w.prepare_for("report", SET_SCHEDULE("0 7 * * *"));
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert_eq!(code_of(&reply), "schedule.not_job");
+    // Nonsense, a zone that is none, and a schedule that fires too often.
+    let reply = w.prepare_for("nightly", SET_SCHEDULE("every day"));
+    assert_eq!(code_of(&reply), "schedule.invalid", "{}", reply.text());
+    let reply = w.prepare_for(
+        "nightly",
+        json!([{ "kind": "schedule_set", "schedule": "0 7 * * *", "timezone": "Mars/Base" }]),
+    );
+    assert_eq!(code_of(&reply), "schedule.invalid", "{}", reply.text());
+    let reply = w.prepare_for(
+        "nightly",
+        json!([{ "kind": "schedule_set", "schedule": "* * * * *" }]),
+    );
+    assert_eq!(code_of(&reply), "schedule.too_frequent", "{}", reply.text());
+    // One schedule change to a review, and with no other change that moves
+    // the space's revision.
+    for changes in [
+        json!([
+            { "kind": "schedule_set", "schedule": "0 7 * * *" },
+            { "kind": "schedule_clear" }
+        ]),
+        json!([
+            { "kind": "schedule_set", "schedule": "0 7 * * *" },
+            { "kind": "settings", "settings": { "capacity": { "max_instances": 2 } } }
+        ]),
+        json!([
+            { "kind": "schedule_set", "schedule": "0 7 * * *" },
+            { "kind": "address_add", "value": "nightly-alias" }
+        ]),
+    ] {
+        let reply = w.prepare_for("nightly", changes.clone());
+        assert_eq!(reply.status, 400, "{changes}: {}", reply.text());
+    }
+    // With a secret it is one review, and that is strong.
+    let reply = w.prepare_for(
+        "nightly",
+        json!([
+            { "kind": "schedule_set", "schedule": "0 7 * * *" },
+            { "kind": "secret_set", "name": "KEY", "value": "v" }
+        ]),
+    );
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(reply.json()["strength"], "strong");
+    // A schedule is a key of the settings no longer reached that way.
+    let reply = w.prepare_for(
+        "nightly",
+        json!([{ "kind": "settings", "settings": { "job": { "schedule": "0 7 * * *" } } }]),
+    );
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    assert!(w.schedule_of("nightly").status == 404);
+}
+
+#[test]
+fn a_space_that_changed_since_refuses_a_schedule_review_and_nothing_is_set() {
+    let w = world();
+    add_job(&w);
+    let id = w.prepared_for("nightly", SET_SCHEDULE("0 7 * * *"));
+    // Someone changes the space meanwhile.
+    let revision = w
+        .hub
+        .api("GET", "/api/v1/spaces/nightly", Some(&w.alice.token), None)
+        .json()["revision"]
+        .as_i64()
+        .unwrap()
+        .to_string();
+    let reply = common::http(
+        w.hub.port,
+        "PATCH",
+        &w.hub.host(),
+        "/api/v1/spaces/nightly",
+        &[
+            ("Authorization", &format!("Bearer {}", w.alice.token)),
+            ("Content-Type", "application/json"),
+            ("If-Match", &revision),
+        ],
+        Some(json!({ "title": "A new title" }).to_string().as_bytes()),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    assert!(
+        done.text().contains("changed after this review"),
+        "{}",
+        done.text()
+    );
+    assert_eq!(w.schedule_of("nightly").status, 404);
+    let review = w.review(&id).json();
+    assert_eq!(review["state"], "failed");
+    assert_eq!(review["error"], "review.object_changed");
+}
+
+#[test]
+fn a_schedule_that_no_longer_parses_is_cleared_by_a_review_showing_what_is_stored() {
+    let w = world();
+    add_job_with(&w, "broken", Some("not a schedule"));
+    let id = w.prepared_for("broken", json!([{ "kind": "schedule_clear" }]));
+    let page = w.page(&id).text();
+    assert!(page.contains("`not a schedule`"), "{page}");
+    assert_eq!(agree(&w.hub, &w.alice.cookie, &id).status, 303);
+    assert_eq!(w.review(&id).json()["state"], "done");
+    assert_eq!(w.schedule_of("broken").status, 404);
+}
+
+#[test]
+fn a_schedule_and_a_secret_in_one_review_are_made_in_order_and_the_review_is_strong() {
+    let w = world();
+    add_job(&w);
+    let changes = json!([
+        { "kind": "secret_set", "name": "TOKEN", "value": "v" },
+        { "kind": "schedule_set", "schedule": "0 7 * * *", "timezone": "Europe/Warsaw" }
+    ]);
+    let reply = w.prepare_for("nightly", changes);
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(reply.json()["strength"], "strong");
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    // The schedule comes before the secret on the page, whatever the order
+    // it was asked in.
+    let page = w.page(&id).text();
+    let at_schedule = page.find("is given the schedule").expect(&page);
+    let at_secret = page.find("The secret TOKEN").expect(&page);
+    assert!(at_schedule < at_secret, "{page}");
+    let done = agree_strong(&w.hub, &w.alice.cookie, &id, PASSWORD, "nightly");
+    assert_eq!(done.status, 303, "{}", done.text());
+    let shown = w.schedule_of("nightly");
+    assert_eq!(shown.status, 200, "{}", shown.text());
+    assert_eq!(shown.json()["schedule"], "0 7 * * *");
+}

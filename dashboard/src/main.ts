@@ -45,7 +45,7 @@ function frame(user: string): void {
         ),
       ),
     ),
-    h("main", { id: "main" }, h("div", { id: "view" })),
+    h("main", { id: "main" }, h("div", { id: "note", role: "status" }), h("div", { id: "view" })),
   );
 }
 
@@ -110,10 +110,15 @@ async function start(): Promise<void> {
     return;
   }
   frame(me.name);
+  // Back from the Hub's page of a review: the screen it left, and how it ended.
+  const review = takeReview();
   whenTheRouteChanges(() => {
     void show();
   });
   await show();
+  if (review !== null) {
+    await showReviewOutcome(review);
+  }
 }
 
 void start();

@@ -5,6 +5,9 @@
 //! text with markup, a script and a control character in it must reach the
 //! page as text.
 //!
+//! A second test drives the screens of a job space (D3c1): its runs, its
+//! schedule, its parameters and variants.
+//!
 //! Needs Node with Playwright and its Chromium, as `e2e_browser.rs` does.
 //! Without them the test fails; `OPENSEAT_SKIP_BROWSER_TESTS=1` skips it and
 //! says so. The browser is Chromium only; Firefox and WebKit are not run
@@ -224,4 +227,342 @@ fn the_dashboard_signs_in_by_the_exchange_and_shows_a_space_with_foreign_text_as
     assert_eq!(log["empty_at_start"], false, "{log}");
     assert_eq!(log["empty_after"], true, "{log}");
     assert_eq!(seen["signed_out_url"], format!("{}/", hub.origin()));
+}
+
+#[test]
+fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_schedule_by_a_review()
+{
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.person("bob", "publisher");
+    // A document-like job space with an active version that declares two
+    // parameters, a variant with a schedule of its own, a run that
+    // succeeded with a value given for it, and a run that waits (its time
+    // is far off, so that the Hub's runner leaves it alone).
+    hub.runtime.block_on(async {
+        use openseat_store::conformance::runs::run;
+        use openseat_store::conformance::{bundle, version};
+        use openseat_store::model::{AccessRule, Principal, Space, SpaceKind, SpaceRole};
+        use openseat_store::repo::{AccessRepo, DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
+        use openseat_types::api::runs::RunState;
+        use openseat_types::id::SpaceId;
+        use openseat_types::params::{ParamDecls, VariantName};
+        use openseat_types::plan::{JobMark, JobPlan, PLAN_VERSION, RunPlan, VersionPlan, Workdir};
+        use openseat_types::settings::{SpaceSettings, VariantSettings};
+        let owner = hub.app.store.user_by_name("alice").await.unwrap().unwrap();
+        let mut settings = SpaceSettings::default();
+        settings.variants.insert(
+            VariantName::parse("apac").unwrap(),
+            VariantSettings {
+                params: [("region".to_owned(), json!("APAC"))].into(),
+                schedule: Some("0 6 * * 1".to_owned()),
+                timezone: Some("Asia/Singapore".to_owned()),
+                missed: None,
+            },
+        );
+        let mut space = Space {
+            id: SpaceId::new(),
+            created_at: plain_hub::T0,
+            updated_at: plain_hub::T0 + 1,
+            revision: 1,
+            name: "weekly".parse().unwrap(),
+            content_type: "script".to_owned(),
+            kind: SpaceKind::Job,
+            title: None,
+            external: None,
+            owner_id: owner.id,
+            visibility: Visibility::Private,
+            settings,
+            active_version_id: None,
+            secrets_revision: 0,
+            node_id: "node-1".to_owned(),
+            backend: None,
+        };
+        hub.app.store.insert_space(&space).await.unwrap();
+        // The owner's role, as the Hub gives it when it makes a space.
+        hub.app
+            .store
+            .put_access_rule(&AccessRule {
+                created_at: plain_hub::T0,
+                space_id: space.id,
+                principal: Principal::User(owner.id),
+                role: SpaceRole::Owner,
+            })
+            .await
+            .unwrap();
+        let bundle = bundle(&space, &"b".repeat(64));
+        hub.app.store.insert_bundle(&bundle).await.unwrap();
+        let mut made = version(&bundle);
+        // A job's plan: what makes the space a job to the Hub.
+        made.plan = VersionPlan::Job(JobPlan {
+            kind: JobMark::Job,
+            plan_version: PLAN_VERSION,
+            environment: None,
+            run: RunPlan {
+                command: vec!["true".to_owned()],
+                env: Default::default(),
+                workdir: Workdir::default(),
+                loopback: false,
+            },
+            outputs: None,
+            run_on_deploy: false,
+            defaults: SpaceSettings::default(),
+            build: Vec::new(),
+            params: None,
+        });
+        made.params = serde_json::from_value::<ParamDecls>(json!({
+            "region": { "type": "string", "default": "EMEA", "choices": ["EMEA", "APAC"] },
+            "year": { "type": "integer", "default": 2026 },
+        }))
+        .unwrap();
+        hub.app.store.insert_version(&made).await.unwrap();
+        let version = hub.app.store.version(made.id).await.unwrap().unwrap();
+        space.active_version_id = Some(version.id);
+        hub.app.store.update_space(&space).await.unwrap();
+        let mut done = run(&version, &owner);
+        done.state = RunState::Succeeded;
+        done.exit_code = Some(0);
+        done.started_at = Some(plain_hub::T0 + 10);
+        done.finished_at = Some(plain_hub::T0 + 20);
+        done.variant = "apac".to_owned();
+        done.params = Some(
+            json!({ "region": "APAC", "year": 2026 })
+                .as_object()
+                .cloned()
+                .unwrap(),
+        );
+        done.params_given = true;
+        hub.app.store.insert_run(&done).await.unwrap();
+        let mut waits = run(&version, &owner);
+        waits.not_before = Some(plain_hub::T0 * 2);
+        hub.app.store.insert_run(&waits).await.unwrap();
+        // A job space of bob's that alice sees only through its visibility:
+        // she has no role in it, so `my_role` is absent.
+        let bob = hub.app.store.user_by_name("bob").await.unwrap().unwrap();
+        let open = Space {
+            id: SpaceId::new(),
+            created_at: plain_hub::T0,
+            updated_at: plain_hub::T0 + 1,
+            revision: 1,
+            name: "bobs-open".parse().unwrap(),
+            content_type: "script".to_owned(),
+            kind: SpaceKind::Job,
+            title: None,
+            external: None,
+            owner_id: bob.id,
+            visibility: Visibility::AllUsers,
+            settings: SpaceSettings::default(),
+            active_version_id: None,
+            secrets_revision: 0,
+            node_id: "node-1".to_owned(),
+            backend: None,
+        };
+        hub.app.store.insert_space(&open).await.unwrap();
+    });
+    let seen = drive(
+        "dashboard_jobs.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "space": "weekly",
+            "open_space": "bobs-open",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let text = |key: &str| seen[key].as_str().unwrap_or_default().to_owned();
+
+    // A space seen only through its visibility has no action button on any
+    // of the three parts.
+    assert_eq!(
+        seen["open_space_buttons"],
+        json!({ "Runs": 0, "Schedule": 0, "Parameters": 0 }),
+        "{seen}"
+    );
+
+    // Runs: listed with their state and variant; the queued one has a button
+    // that cancels it, and then it is cancelled.
+    assert!(text("runs_url").ends_with("#/spaces/weekly/runs"), "{seen}");
+    let runs = text("runs_text");
+    assert!(
+        runs.contains("succeeded") && runs.contains("queued") && runs.contains("apac"),
+        "{runs}"
+    );
+    assert_eq!(seen["cancel_buttons_before"], 1, "{seen}");
+    assert_eq!(seen["cancel_buttons_after"], 0, "{seen}");
+    assert!(text("runs_after_cancel").contains("cancelled"), "{seen}");
+    // One run: its facts, its values and its log.
+    assert!(text("run_url").contains("#/spaces/weekly/runs/"), "{seen}");
+    let one = text("run_text");
+    for want in [
+        "succeeded",
+        "apac",
+        "region",
+        "APAC",
+        "year",
+        "2026",
+        "Exit code",
+    ] {
+        assert!(one.contains(want), "{want}: {one}");
+    }
+    // The form for a run has a field for each declared parameter; a value
+    // typed in it is the run's value, and the screen of the new run shows it.
+    assert_eq!(seen["start_fields"], 2, "{seen}");
+    let started = &seen["after_start"];
+    assert!(
+        started["url"].as_str().unwrap().contains("/runs/"),
+        "{started}"
+    );
+    let facts = started["text"].as_str().unwrap();
+    assert!(
+        facts.contains("year = 2031")
+            && facts.contains("region = EMEA")
+            && facts.contains("queued"),
+        "{facts}"
+    );
+
+    // The schedule: none to begin with; a review on the Hub's own page, in
+    // the Hub's words, that the dashboard cannot press for the person.
+    assert!(
+        text("schedule_empty").contains("No schedule is set."),
+        "{seen}"
+    );
+    assert!(text("review_url").contains("/auth/review/"), "{seen}");
+    let review = text("review_text");
+    assert!(
+        review.contains(
+            "The space is given the schedule `0 7 * * *` in the time zone Europe/Warsaw, \
+             missed firings made up once."
+        ),
+        "{review}"
+    );
+    assert!(review.contains("weekly"), "{review}");
+    // What was kept for the trip is gone once the dashboard is back.
+    assert!(
+        text("back_url").ends_with("#/spaces/weekly/schedule"),
+        "{seen}"
+    );
+    let back = text("back_text");
+    assert!(
+        back.contains("0 7 * * *")
+            && back.contains("Europe/Warsaw")
+            && back.contains("The newest runs, once"),
+        "{back}"
+    );
+    assert_eq!(seen["back_storage"], "{}", "{seen}");
+    assert_eq!(seen["note_gone"], "", "{seen}");
+    assert!(
+        text("paused_text").contains("Firings do not happen"),
+        "{seen}"
+    );
+    assert!(
+        text("clear_review_text")
+            .contains("is cleared, so the space no longer starts runs by itself"),
+        "{seen}"
+    );
+    // A schedule the route would refuse is refused when it is prepared, and
+    // the browser stays where it is.
+    assert_eq!(seen["refused_stayed_here"], true, "{seen}");
+    assert!(
+        text("refused_at_preparation").contains("schedule.invalid"),
+        "{seen}"
+    );
+    // Exactly these things were asked of the Hub, besides reads, in this
+    // order: the exchange for a token (at the start and after each trip to
+    // the Hub's page), the token's own actions, and the preparing of the
+    // three reviews. Nothing else, and nothing the token may not do.
+    let posts: Vec<String> = seen["posts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|post| {
+            let path = post.as_str().unwrap();
+            match path.strip_prefix("/api/v1/runs/") {
+                Some(rest) => format!("/api/v1/runs/<id>/{}", rest.rsplit('/').next().unwrap()),
+                None => path.to_owned(),
+            }
+        })
+        .collect();
+    assert_eq!(
+        posts,
+        [
+            "/api/v1/auth/dashboard-token",
+            "/api/v1/runs/<id>/cancel",
+            "/api/v1/spaces/weekly/runs",
+            "/api/v1/reviews",
+            "/api/v1/auth/dashboard-token",
+            "/api/v1/spaces/weekly/schedule/pause",
+            "/api/v1/spaces/weekly/schedule/resume",
+            "/api/v1/reviews",
+            "/api/v1/auth/dashboard-token",
+            "/api/v1/reviews",
+            "/api/v1/spaces/weekly/schedule/pause?variant=apac",
+            "/api/v1/spaces/weekly/schedule/resume?variant=apac",
+            "/api/v1/spaces/weekly/runs",
+            "/api/v1/auth/dashboard-token",
+        ],
+        "{seen}"
+    );
+
+    // Parameters and variants.
+    let params = text("params_text");
+    for want in [
+        "region",
+        "string",
+        "EMEA",
+        "year",
+        "integer",
+        "2026",
+        "apac",
+        "Render now",
+        "openseat deploy",
+    ] {
+        assert!(params.contains(want), "{want}: {params}");
+    }
+    // "Render now" asks for a run of the variant, and the screen of that run
+    // says which variant it renders, with the variant's values.
+    let rendered = &seen["after_render"];
+    assert!(
+        rendered["url"].as_str().unwrap().contains("/runs/"),
+        "{rendered}"
+    );
+    let facts = rendered["text"].as_str().unwrap();
+    assert!(
+        facts.contains("Variant\napac") && facts.contains("region = APAC"),
+        "{facts}"
+    );
+    assert!(seen["overflow_at_320"].as_i64().unwrap() <= 0, "{seen}");
+    assert_eq!(seen["final_storage"], "{}", "{seen}");
+    // The only things the browser objected to are the Hub's refusals that
+    // the screens asked for and showed, by status: a schedule not set (2
+    // x 404), a schedule that is not valid (1 x 400), and the reads of a
+    // space the person sees only through its visibility, which the Hub
+    // refuses (4 x 403: no role, no run list, no schedule, no parameters).
+    let mut errors: Vec<String> = seen["console_errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap().to_owned())
+        .collect();
+    errors.sort();
+    let refused = |status: &str| {
+        format!("Failed to load resource: the server responded with a status of {status}")
+    };
+    let mut expected = vec![
+        refused("400 (Bad Request)"),
+        refused("403 (Forbidden)"),
+        refused("403 (Forbidden)"),
+        refused("403 (Forbidden)"),
+        refused("403 (Forbidden)"),
+        refused("404 (Not Found)"),
+        refused("404 (Not Found)"),
+    ];
+    expected.sort();
+    assert_eq!(errors, expected, "{seen}");
 }
