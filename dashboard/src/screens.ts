@@ -180,6 +180,9 @@ const TABS: [string, string][] = [
   ["runs", "Runs"],
   ["schedule", "Schedule"],
   ["params", "Parameters"],
+  ["addresses", "Addresses"],
+  ["source", "Source"],
+  ["mail", "Mail"],
 ];
 
 // The caller's role in a space. The space's own answer does not carry it; the
@@ -273,6 +276,15 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
       break;
     case "params":
       await paramsTab(mine, body, space, name);
+      break;
+    case "addresses":
+      await addressesTab(mine, body, space, name);
+      break;
+    case "source":
+      await sourceTab(mine, body, space, name);
+      break;
+    case "mail":
+      await mailTab(mine, body, space, name);
       break;
     default:
       await statusTab(mine, body, space, name);

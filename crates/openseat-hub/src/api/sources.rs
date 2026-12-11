@@ -90,18 +90,21 @@ fn invalid_source(why: String) -> super::ApiError {
     Error::new(ErrorCode::SourceInvalid, why).into()
 }
 
-pub async fn put(
-    State(app): State<Arc<App>>,
-    caller: Caller,
-    Path(name): Path<String>,
-    Json(body): Json<SetSource>,
-) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
-    let now = app.now();
-    // A stolen automation token must not be able to point a space at
-    // another repository (B14).
-    caller.p.require_recent_sign_in(now)?;
-    let integration = super::integrations::by_name(&app, &body.integration).await?;
+/// What `PUT` checks of a source before it writes it (and what a review of
+/// a source set checks when it is prepared): the integration is a GitHub or
+/// GitLab one of kind `user`, the parts of the source are valid, the
+/// caller has a working connection, and `follow` is allowed. Answers the
+/// integration, which must be the one with id `noted` when a review noted it
+/// (the check and the write are one step, DB-31 (5)). The sign-in in person
+/// is not checked here.
+pub(crate) async fn check_set(
+    app: &App,
+    caller: &Caller,
+    space: &Space,
+    body: &SetSource,
+    noted: Option<&str>,
+) -> ApiResult<model::Integration> {
+    let integration = super::attachments::integration_noted(app, &body.integration, noted).await?;
     if !integration.template.offers_sources() || integration.kind != IntegrationKind::User {
         return Err(Error::new(
             ErrorCode::IntegrationKindMismatch,
@@ -129,7 +132,7 @@ pub async fn put(
         .await?
         .is_some_and(|c| c.state == openseat_types::api::integrations::ConnectionState::Ok);
     if !connected {
-        return Err(connection_missing(&app, &integration.name));
+        return Err(connection_missing(app, &integration.name));
     }
     if body.follow {
         if !app.config.sources.follow {
@@ -142,14 +145,40 @@ pub async fn put(
         }
         let owner_attached = app
             .store
-            .attachments(granted.space.id)
+            .attachments(space.id)
             .await?
             .iter()
             .any(|a| a.attached_as == openseat_types::api::hub_socket::AttachedAs::Owner);
         if owner_attached {
-            return Err(follow_owner_integration(&granted.space.name));
+            return Err(follow_owner_integration(&space.name));
         }
     }
+    Ok(integration)
+}
+
+pub async fn put(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Json(body): Json<SetSource>,
+) -> ApiResult<Response> {
+    put_noting(app, caller, name, body, None).await
+}
+
+/// [`put`] for a review, with the id of the integration the review noted.
+pub async fn put_noting(
+    app: Arc<App>,
+    caller: Caller,
+    name: String,
+    body: SetSource,
+    noted: Option<&str>,
+) -> ApiResult<Response> {
+    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let now = app.now();
+    // A stolen automation token must not be able to point a space at
+    // another repository (B14).
+    caller.p.require_recent_sign_in(now)?;
+    let integration = check_set(&app, &caller, &granted.space, &body, noted).await?;
     let source = model::Source {
         space_id: granted.space.id,
         created_at: now,

@@ -5,7 +5,7 @@ use crate::id::SpaceName;
 use crate::project::Visibility;
 use serde::{Deserialize, Serialize};
 
-/// `GET /spaces/{name}/access`. `owner`, scope `deploy`. Answers `200`
+/// `GET /spaces/{name}/access`. `owner`, scope `read`. Answers `200`
 /// with [`Access`].
 pub const GET: Route = Route::new(Method::Get, "/api/v1/spaces/{name}/access");
 
