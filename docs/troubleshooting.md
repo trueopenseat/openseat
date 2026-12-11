@@ -454,6 +454,18 @@ state is no longer the one whose `state` the request carried: `openseat
 integrations approve` and `openseat integrations attach --as owner` show
 what changed and ask again.
 
+### `user.self_lockout`
+
+HTTP 409. Fault: caller.
+
+An administrator tried to disable, demote or delete their own account. This
+is refused whoever else is an administrator, by the API, the command line
+(`openseat admin users update` and `delete`) and the dashboard's reviews, and
+a review that would do it is refused when it is prepared and again when it is
+agreed to. Ask another administrator to make the change. Resetting your own
+password, signing out your other sessions and revoking your own tokens are
+still allowed.
+
 ### `conflict.name_taken`
 
 HTTP 409. Fault: caller.

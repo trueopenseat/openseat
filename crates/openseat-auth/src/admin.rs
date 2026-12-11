@@ -154,11 +154,26 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
     }
 
+    /// DB-37: an administrator cannot disable, demote or delete their own
+    /// account, whoever else is an administrator. Compared by user id.
+    fn self_lockout() -> Error {
+        Error::new(
+            ErrorCode::UserSelfLockout,
+            "An administrator cannot disable, demote or delete their own account. Ask another \
+             administrator to make this change.",
+        )
+    }
+
     /// The account as a change would leave it, beside the account as it is,
     /// after what refuses the change: the account must exist, and the last
     /// administrator who can sign in cannot be demoted or disabled. Nothing
     /// is written.
-    async fn changed_user(&self, user: UserId, change: &UserChange) -> Result<(User, User)> {
+    async fn changed_user(
+        &self,
+        actor: &Principal,
+        user: UserId,
+        change: &UserChange,
+    ) -> Result<(User, User)> {
         let Some(was) = self.inner.store.user(user).await.map_err(db)? else {
             return Err(not_found("user"));
         };
@@ -176,6 +191,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
             user.disabled = disabled;
         }
         let is_admin = user.role == ServerRole::Admin && !user.disabled;
+        if was_admin && !is_admin && actor.user.id == user.id {
+            return Err(Self::self_lockout());
+        }
         if was_admin && !is_admin && !self.another_admin_exists(user.id).await? {
             return Err(Self::last_admin());
         }
@@ -185,8 +203,13 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// Whether `change` to the account would be made, short of the write:
     /// what [`Auth::update_user`] refuses without looking at the actor or
     /// the revision. Used to refuse a review when it is prepared.
-    pub async fn check_user_change(&self, user: UserId, change: &UserChange) -> Result<()> {
-        self.changed_user(user, change).await.map(|_| ())
+    pub async fn check_user_change(
+        &self,
+        actor: &Principal,
+        user: UserId,
+        change: &UserChange,
+    ) -> Result<()> {
+        self.changed_user(actor, user, change).await.map(|_| ())
     }
 
     /// Whether an account of this name can be created: what
@@ -207,8 +230,9 @@ impl<S: Store + Clone + 'static> Auth<S> {
     }
 
     /// Changes an account's email, role or disabled state, if `revision`
-    /// is the stored one. The last administrator who can sign in cannot be
-    /// demoted or disabled.
+    /// is the stored one. An administrator cannot disable or demote their own
+    /// account (`user.self_lockout`), and the last administrator who can sign
+    /// in cannot be demoted or disabled.
     pub async fn update_user(
         &self,
         actor: &Principal,
@@ -218,7 +242,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     ) -> Result<User> {
         require_admin(actor)?;
         let store = &self.inner.store;
-        let (was, mut user) = self.changed_user(user, &change).await?;
+        let (was, mut user) = self.changed_user(actor, user, &change).await?;
         let was_disabled = was.disabled;
         user.revision = revision;
         user.updated_at = self.now();
@@ -247,13 +271,17 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// `revision` is the stored one. Fails with `conflict.revision` while
     /// a space, deployment, change or run still refers to the account: a
     /// run keeps the account that asked for it for as long as the record
-    /// of the run is kept (`runs_kept`).
+    /// of the run is kept (`runs_kept`). No one deletes their own account
+    /// (`user.self_lockout`).
     pub async fn delete_user(&self, actor: &Principal, user: UserId, revision: i64) -> Result<()> {
         require_admin(actor)?;
         let store = &self.inner.store;
         let Some(user) = store.user(user).await.map_err(db)? else {
             return Ok(());
         };
+        if actor.user.id == user.id {
+            return Err(Self::self_lockout());
+        }
         let is_admin = user.role == ServerRole::Admin && !user.disabled;
         if is_admin && !self.another_admin_exists(user.id).await? {
             return Err(Self::last_admin());
