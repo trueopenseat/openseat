@@ -556,12 +556,14 @@ async fn a_claim_and_the_member_s_cleaning_meet_no_deadlock() {
             let mut pause = other.pause("clean_member", Point::BeforeCommit);
             let cleaning = tokio::spawn(cleaning);
             reached(&mut pause, "the cleaning came to its commit").await;
-            // A claim of a member that is gone is refused under the
-            // placement row's lock, which the cleaning does not hold.
-            let claimed = tokio::time::timeout(Duration::from_secs(30), claiming)
-                .await
-                .expect("the claim waits for the cleaning");
+            // A claim of a member that is gone waits for the entry rows
+            // that the cleaning holds (they come before the member's
+            // lock, C94), and is refused when it has them.
+            let claiming = tokio::spawn(claiming);
+            until_waiting(&mut watcher, &case, 1).await;
+            assert!(!claiming.is_finished());
             pause.release();
+            let claimed = claiming.await.unwrap();
             (claimed, cleaning.await.unwrap())
         };
         let report = cleaned.unwrap().expect("the member is cleaned");

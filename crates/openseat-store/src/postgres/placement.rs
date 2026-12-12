@@ -11,7 +11,9 @@
 //!
 //! The locks, in their one order: the space's own row where a method has
 //! it (only the deletion of a space), the placement row, the rows of the
-//! member's entries, and last, at the commit, the member's lock (C94). A
+//! member's entries in the space (locked by the facts a decision reads),
+//! then the member's lock, shared, taken before the member's state is read
+//! and asked for again at the commit (C94, piece 5.2e1). A
 //! succession changes the entries of the member it ends, so it locks them
 //! before it takes that member's lock alone (C115(2)).
 
@@ -152,11 +154,18 @@ const OWN: &str = "SELECT count FROM placement_entries
     WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
       AND version_id = $3 AND wanted = $4";
 
-/// The entries of the member `$2` in the space `$1`.
 /// Whether the member `$2` has a run of the space `$1` going.
 const RUNNING_OF_SPACE: &str = "SELECT 1 AS running FROM runs
     WHERE space_id = $1 AND node_id = $2 AND state = 'running' LIMIT 1";
 
+/// Locks the entries of the member `$2` in the space `$1`: a claim takes
+/// them before it asks for the member's lock, as the succession does
+/// (C115(2)).
+const LOCK_OWN_OF_SPACE: &str = "SELECT 1 AS locked FROM placement_entries
+    WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
+    ORDER BY version_id, wanted FOR UPDATE";
+
+/// The entries of the member `$2` in the space `$1`.
 const OWN_OF_SPACE: &str = "SELECT space_id, owner_id, version_id, wanted, count
     FROM placement_entries
     WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
@@ -203,9 +212,9 @@ const DELETE_PLACEMENT_OF_SPACE: &str = "DELETE FROM space_placement WHERE space
 
 /// Locks the entries of the member `$1`, in the order of their keys: the
 /// rows a succession moves, locked before the member's lock is taken
-/// alone. A claim holds its entry's row before its commit asks for the
-/// member's lock; the succession takes the two in that order too, or
-/// they would wait for each other (C115(2)).
+/// alone. A claim holds its entry's rows before it takes the member's
+/// lock; the succession takes the two in that order too, or they would
+/// wait for each other (C115(2)).
 const LOCK_ENTRIES_OF_OWNER: &str = "SELECT space_id FROM placement_entries
     WHERE owner_kind = 'node' AND owner_id = $1
     ORDER BY space_id, version_id, wanted FOR UPDATE";
@@ -492,6 +501,11 @@ async fn facts_in(tx: &mut Tx<'_>, space: &str, node: &str, user: Option<&str>) 
         .is_some();
     // The member's state is read under its lock, shared, to the commit: a
     // drain cannot commit between the read and the commit (piece 5.2e1).
+    // The member's entries in the space come first: the succession locks
+    // the entries of the member, then the member's lock alone (C94,
+    // C115(2)), and a claim that took the lock first would wait for them.
+    tx.all(sql(LOCK_OWN_OF_SPACE).bind(space).bind(node), found)
+        .await?;
     tx.lock_member_shared(node).await?;
     let standing = tx.optional(sql(STATE_OF).bind(node), state_from).await?;
     let held = tx.all(sql(COUNTED).bind(space), held_from).await?;

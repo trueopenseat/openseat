@@ -2133,6 +2133,10 @@ pub enum Joined {
 pub enum MemberActivated {
     /// The member is `active` (or was already).
     Yes,
+    /// The member is `active`, and the drain its node's earlier member was
+    /// in is not carried: no other member is active, and a node that is
+    /// the only one working is not drained (piece 5.2e1).
+    DrainDropped,
     /// The member is `draining`, with this deadline: it was activated into
     /// the drain that its node's earlier member, declared gone, was in, or
     /// it was draining already (stage 5, piece 5.2e1).

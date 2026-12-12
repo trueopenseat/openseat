@@ -161,11 +161,11 @@ const OWN: &str = "SELECT count FROM placement_entries
     WHERE space_id = ?1 AND owner_kind = 'node' AND owner_id = ?2
       AND version_id = ?3 AND wanted = ?4";
 
-/// The entries of the member `?2` in the space `?1`.
 /// Whether the member `?2` has a run of the space `?1` going.
 const RUNNING_OF_SPACE: &str = "SELECT 1 AS running FROM runs
     WHERE space_id = ?1 AND node_id = ?2 AND state = 'running' LIMIT 1";
 
+/// The entries of the member `?2` in the space `?1`.
 const OWN_OF_SPACE: &str = "SELECT space_id, owner_id, version_id, wanted, count
     FROM placement_entries
     WHERE space_id = ?1 AND owner_kind = 'node' AND owner_id = ?2

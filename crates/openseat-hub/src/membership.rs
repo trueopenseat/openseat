@@ -1170,7 +1170,11 @@ impl Membership {
             };
             // What this try waited for, if it was not answered for good.
             let waited_for = match answer {
-                Ok(activated @ (MemberActivated::Yes | MemberActivated::Draining(_))) => {
+                Ok(
+                    activated @ (MemberActivated::Yes
+                    | MemberActivated::Draining(_)
+                    | MemberActivated::DrainDropped),
+                ) => {
                     self.shared.set_not_seen(false);
                     self.shared.set_unconfirmed(false);
                     // A node whose earlier member was draining and was
@@ -1187,6 +1191,21 @@ impl Membership {
                     } else {
                         MemberState::Active
                     };
+                    if matches!(activated, MemberActivated::DrainDropped) {
+                        tracing::warn!(
+                            node = %self.name,
+                            "this node was draining, but no other member is active: it does not \
+                             drain as this member, which is active. Nothing would serve otherwise"
+                        );
+                        let id = self.id();
+                        if let Err(e) = self
+                            .following
+                            .record_node_event("node.drain_dropped", id.as_str(), &self.name)
+                            .await
+                        {
+                            tracing::debug!("the event `node.drain_dropped` was not recorded: {e}");
+                        }
+                    }
                     self.state.send_replace(state);
                     self.shown.send_replace(state);
                     let id = self.id();

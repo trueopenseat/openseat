@@ -640,6 +640,10 @@ cases! {
         conformance::runs::a_drained_holder_is_not_freed_while_its_run_goes,
     members_a_node_declared_gone_while_draining_comes_back_draining =>
         conformance::members::a_node_declared_gone_while_draining_comes_back_draining,
+    members_a_drain_is_carried_through_a_row_that_crashed_and_one_that_was_cleaned =>
+        conformance::members::a_drain_is_carried_through_a_row_that_crashed_and_one_that_was_cleaned,
+    members_a_drain_is_dropped_when_no_other_member_is_active =>
+        conformance::members::a_drain_is_dropped_when_no_other_member_is_active,
     members_the_last_active_member_is_not_drained =>
         conformance::members::the_last_active_member_is_not_drained,
     placement_the_minimum_is_spread_one_place_per_node =>

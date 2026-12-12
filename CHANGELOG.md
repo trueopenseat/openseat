@@ -28,6 +28,12 @@ See the status and the known limitations in the [README](./README.md).
   while it drained come back `draining` from the write that activates it, with
   its deadline. A build, or a deployment whose run waits for a node that
   drains, fails with the new error code `node.draining` (503).
+  The drain is copied onto a node's new row at the join, so a row that
+  crashed while joining, or a gone row that was cleaned, does not lose it;
+  when no other member is active a returning drained node comes back
+  `active` and records `node.drain_dropped`. A write that takes the member's
+  lock sends the 2 second idle limit first, so a frozen node does not hold its
+  own declaration up.
   See [Draining a node](./docs/cluster.md#draining-a-node).
 
 ### 5.2e1: `server.trusted_proxies` takes ranges

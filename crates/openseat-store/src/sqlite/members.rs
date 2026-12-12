@@ -171,16 +171,36 @@ const BEAT: &str = "INSERT INTO node_beats (node_id, beat_at, published)
 const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = ?2, drained_at = ?3
     WHERE id = ?1 AND state = 'active'";
 
-/// The newest row of the node's name before the member `?1`: its state,
-/// and whether and how it was draining.
-const EARLIER_ROW: &str = "SELECT e.state, e.drained_at, e.drain_deadline
-    FROM nodes e JOIN nodes n ON n.id = ?1 AND e.name = n.name AND e.id < n.id
-    ORDER BY e.id DESC LIMIT 1";
+/// Copies the drain of the newest row of the node's name that was drained
+/// and did not end `left` onto the new member `?1` (`?2` its name), as the
+/// PostgreSQL store does at the join.
+const COPY_DRAIN: &str = "UPDATE nodes SET
+        drained_at = (SELECT s.drained_at FROM
+                        (SELECT drained_at, state FROM nodes
+                          WHERE name = ?2 AND id <> ?1 AND drained_at IS NOT NULL
+                          ORDER BY id DESC LIMIT 1) s
+                      WHERE s.state <> 'left'),
+        drain_deadline = (SELECT s.drain_deadline FROM
+                        (SELECT drain_deadline, state FROM nodes
+                          WHERE name = ?2 AND id <> ?1 AND drained_at IS NOT NULL
+                          ORDER BY id DESC LIMIT 1) s
+                      WHERE s.state <> 'left')
+    WHERE id = ?1";
 
-/// Activates the member `?1` into the drain of its node's earlier member,
-/// declared gone (`?2` its deadline, `?3` when it was drained).
-const ACTIVATE_DRAINING: &str = "UPDATE nodes
-    SET state = 'draining', drain_deadline = ?2, drained_at = ?3
+/// What the member `?1` carries of a drain.
+const OWN_DRAIN: &str = "SELECT drained_at, drain_deadline FROM nodes WHERE id = ?1";
+
+/// Another member that is active (as the PostgreSQL store reads it).
+const ANOTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
+    WHERE id <> ?1 AND state = 'active' LIMIT 1";
+
+/// Activates the member `?1` into the drain it carries.
+const ACTIVATE_DRAINING: &str = "UPDATE nodes SET state = 'draining'
+    WHERE id = ?1 AND state = 'joining'";
+
+/// Activates the member `?1` as `active`, and drops the drain it carried.
+const ACTIVATE_DROPPING: &str = "UPDATE nodes
+    SET state = 'active', drained_at = NULL, drain_deadline = NULL
     WHERE id = ?1 AND state = 'joining'";
 
 const DEADLINE_OF: &str = "SELECT drain_deadline FROM nodes WHERE id = ?1";
@@ -203,7 +223,11 @@ const DELETE_ENDED: &str = "DELETE FROM nodes
                       WHERE runs.node_id = nodes.id AND runs.state = 'running')
       AND NOT EXISTS (SELECT 1 FROM deployments
                       WHERE deployments.node_id = nodes.id
-                        AND deployments.state NOT IN ('succeeded', 'failed', 'cancelled'))";
+                        AND deployments.state NOT IN ('succeeded', 'failed', 'cancelled'))
+      AND NOT (nodes.drained_at IS NOT NULL AND nodes.state <> 'left'
+               AND NOT EXISTS (SELECT 1 FROM nodes n2
+                               WHERE n2.name = nodes.name AND n2.id > nodes.id
+                                 AND n2.drained_at IS NOT NULL))";
 
 /// Whether a lease is held: `?1` its name, `?2` the holder, `?3` the
 /// fencing number, `?4` now.
@@ -751,6 +775,13 @@ impl SqliteStore {
             &mut *tx,
         )
         .await?;
+        execute(
+            q(COPY_DRAIN)
+                .bind(new.id.as_str().to_owned())
+                .bind(new.name.clone()),
+            &mut *tx,
+        )
+        .await?;
         // After the new row is written: what a succession moved is the
         // new member's, and is kept (5.2c1).
         super::placement::delete_ownerless(&mut tx).await?;
@@ -843,32 +874,30 @@ impl MemberRepo for SqliteStore {
         if seen_by.is_none() && other_active {
             return Ok(MemberActivated::NotSeen);
         }
-        let earlier = fetch_opt(
-            q(EARLIER_ROW).bind(id.as_str().to_owned()),
-            &mut *tx,
-            |row| {
-                Ok((
-                    get::<String>(row, "state")?,
-                    get::<Option<Millis>>(row, "drained_at")?,
-                    get::<Option<Millis>>(row, "drain_deadline")?,
-                ))
-            },
-        )
+        let carried = fetch_opt(q(OWN_DRAIN).bind(id.as_str().to_owned()), &mut *tx, |row| {
+            Ok((
+                get::<Option<Millis>>(row, "drained_at")?,
+                get::<Option<Millis>>(row, "drain_deadline")?,
+            ))
+        })
         .await?;
-        if let Some((state, Some(drained_at), deadline)) = earlier
-            && state == "gone"
-        {
-            let changed = execute(
-                q(ACTIVATE_DRAINING)
-                    .bind(id.as_str().to_owned())
-                    .bind(deadline)
-                    .bind(drained_at),
+        if let Some((Some(_), deadline)) = carried {
+            let others = fetch_opt(
+                q(ANOTHER_ACTIVE).bind(id.as_str().to_owned()),
                 &mut *tx,
+                found,
             )
-            .await?;
+            .await?
+            .is_some();
+            let (statement, answer) = if others {
+                (ACTIVATE_DRAINING, MemberActivated::Draining(deadline))
+            } else {
+                (ACTIVATE_DROPPING, MemberActivated::DrainDropped)
+            };
+            let changed = execute(q(statement).bind(id.as_str().to_owned()), &mut *tx).await?;
             tx.commit().await.map_err(map_error)?;
             return Ok(if changed == 1 {
-                MemberActivated::Draining(deadline)
+                answer
             } else {
                 MemberActivated::Ended
             });

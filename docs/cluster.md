@@ -379,11 +379,24 @@ nothing of it counted.
 
 A drain is one way. A node does not become `active` again; stop it. A
 node that was declared gone while it drained, and rejoins, is `draining`
-from the write that activates it, with the deadline it had: the database
-carries it, from the newest earlier row of the node's name, which keeps
-when it was drained (`drained_at`), and the row is never `active` in
-between. A node that left in an orderly way starts again as a new,
-`active` member.
+from the write that activates it, with the deadline it had, and the row is
+never `active` in between. The database carries it: at the join, the new
+row copies when the node was drained (`drained_at`) and its deadline from
+the newest row of the node's name that was drained, unless that row ended
+`left`. The copy survives a row that crashed while it joined, and the
+cleaning of a gone row keeps the last drained row of a name until a newer
+row carries it. So a host that reuses the name of a drained node comes
+back draining, until the node left in an orderly way, which makes the next
+start a new, `active` member. The drain is not carried when no other member
+is active when the node activates (it would leave the cluster with no
+member that works): the node then comes back `active`, the Hub logs a
+warning and records the event `node.drain_dropped`.
+
+The check that a node is not the last active one counts members by their
+state, not by the freshness of their heartbeat: a member that has gone
+silent counts as active until it is declared gone, which takes up to a
+minute, so a drain in that time may leave no member that works. Drain a
+cluster whose members beat.
 
 A joining node does not listen yet, so it answers neither address; a node
 that was declared gone answers `503` on both until it has rejoined. A Hub

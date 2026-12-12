@@ -781,6 +781,16 @@ where
         )
         .await;
         boxed(
+            members::a_drain_is_carried_through_a_row_that_crashed_and_one_that_was_cleaned,
+            &open().await,
+        )
+        .await;
+        boxed(
+            members::a_drain_is_dropped_when_no_other_member_is_active,
+            &open().await,
+        )
+        .await;
+        boxed(
             placement::the_minimum_is_spread_one_place_per_node,
             &open().await,
         )

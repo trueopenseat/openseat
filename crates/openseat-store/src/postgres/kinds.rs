@@ -226,11 +226,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("mark_left", Kind::R, Guard::First(leases::MARK_LEFT)),
     ("hold_lease", Kind::C, Guard::First(leases::PLACE_LEASE)),
     ("drop_lease", Kind::R, Guard::First(leases::DROP_LEASE)),
-    (
-        "renew_lease",
-        Kind::R,
-        Guard::First(leases::MEMBER_GATE_SHARED),
-    ),
+    ("renew_lease", Kind::R, Guard::First(leases::STALLED_WRITER)),
     (
         "drop_lease_of",
         Kind::R,

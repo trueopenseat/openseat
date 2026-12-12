@@ -152,10 +152,12 @@ const MOVE_RUNNING_RUNS: &str = "UPDATE runs SET node_id = $2,
 
 /// Locks the running runs of the member `$1`, in the order of their ids:
 /// the rows the succession changes, locked before the member's lock is
-/// taken alone. A writer of the member locks its rows first and the
-/// member's lock last (C94); the succession, which goes on to other
-/// tables, must take them in that order too, or the two wait for each
-/// other.
+/// taken alone. A writer of the member locks the rows that name the member
+/// first (a space's placement row, the member's entries in it, a lease's
+/// row), then takes the member's lock shared, reads the member's state
+/// and writes (piece 5.2e1); the commit asks for the lock again (C94). The
+/// succession, which goes on to other tables, must take its rows before
+/// the member's lock too, or the two wait for each other.
 ///
 /// `FOR NO KEY UPDATE`, which is what the change of `node_id` needs
 /// (C116(7)): `deployments.run_id` refers to these rows, and a
@@ -272,16 +274,27 @@ const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = $2,
 const ANOTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
     WHERE id <> $1 AND state = 'active' LIMIT 1";
 
-/// The newest row of the node's name before the member `$1`: its state,
-/// and whether and how it was draining.
-const EARLIER_ROW: &str = "SELECT e.state, e.drained_at, e.drain_deadline
-    FROM nodes e JOIN nodes n ON n.id = $1 AND e.name = n.name AND e.id < n.id
-    ORDER BY e.id DESC LIMIT 1";
+/// Copies the drain of the newest row of the node's name that was drained,
+/// unless that row ended `left`, onto the new member `$1` (`$2` its name): at the
+/// join, so that the chain of a node's drain is not broken by a row that
+/// crashed while joining, or by a row that was cleaned (piece 5.2e1).
+const COPY_DRAIN: &str = "UPDATE nodes SET drained_at = s.drained_at,
+        drain_deadline = s.drain_deadline
+    FROM (SELECT drained_at, drain_deadline, state FROM nodes
+          WHERE name = $2 AND id <> $1 AND drained_at IS NOT NULL
+          ORDER BY id DESC LIMIT 1) s
+    WHERE nodes.id = $1 AND s.state <> 'left'";
 
-/// Activates the member `$1` into the drain of its node's earlier member,
-/// declared gone (`$2` its deadline, `$3` when it was drained).
-const ACTIVATE_DRAINING: &str = "UPDATE nodes
-    SET state = 'draining', drain_deadline = $2, drained_at = $3
+/// What the member `$1` carries of a drain.
+const OWN_DRAIN: &str = "SELECT drained_at, drain_deadline FROM nodes WHERE id = $1";
+
+/// Activates the member `$1` into the drain it carries.
+const ACTIVATE_DRAINING: &str = "UPDATE nodes SET state = 'draining'
+    WHERE id = $1 AND state = 'joining'";
+
+/// Activates the member `$1` as `active`, and drops the drain it carried.
+const ACTIVATE_DROPPING: &str = "UPDATE nodes
+    SET state = 'active', drained_at = NULL, drain_deadline = NULL
     WHERE id = $1 AND state = 'joining'";
 
 /// The ended row that is not cleaned, locked, so that of two cleanings,
@@ -309,7 +322,11 @@ pub(crate) const DELETE_ENDED: &str = "DELETE FROM nodes
                       WHERE runs.node_id = nodes.id AND runs.state = 'running')
       AND NOT EXISTS (SELECT 1 FROM deployments
                       WHERE deployments.node_id = nodes.id
-                        AND deployments.state NOT IN ('succeeded', 'failed', 'cancelled'))";
+                        AND deployments.state NOT IN ('succeeded', 'failed', 'cancelled'))
+      AND NOT (nodes.drained_at IS NOT NULL AND nodes.state <> 'left'
+               AND NOT EXISTS (SELECT 1 FROM nodes n2
+                               WHERE n2.name = nodes.name AND n2.id > nodes.id
+                                 AND n2.drained_at IS NOT NULL))";
 
 /// Lets go of the claims on environments' builds of the member `$1`
 /// that was cleaned (5.2b2, C97).
@@ -715,6 +732,12 @@ async fn join_in(
     )
     .await?;
     tx.execute(sql(INSERT_BEAT).bind(new.id.as_str())).await?;
+    tx.execute(
+        sql(COPY_DRAIN)
+            .bind(new.id.as_str())
+            .bind(new.name.as_str()),
+    )
+    .await?;
     let (member, _) = tx
         .one(sql(MEMBER).bind(new.id.as_str()), member_and_beat_from)
         .await?;
@@ -770,32 +793,29 @@ async fn activate_in(tx: &mut Tx<'_>, id: &str) -> TxResult<End<MemberActivated>
         return Ok(End::Rollback(MemberActivated::NotSeen));
     }
     // A node whose earlier member was draining and was declared gone comes
-    // back draining, with the deadline it had: the row is never `active`
-    // in between (C109, piece 5.2e1).
-    let earlier: Option<(String, Option<Millis>, Option<Millis>)> = tx
-        .optional(sql(EARLIER_ROW).bind(id), |row| {
-            Ok((
-                get(row, "state")?,
-                get(row, "drained_at")?,
-                get(row, "drain_deadline")?,
-            ))
+    // back draining, with the deadline it had: the join copied the drain
+    // onto this row, and the row is never `active` in between (C109,
+    // piece 5.2e1). It does so only while another member is active: the
+    // drain of the only member that works is dropped.
+    let carried: Option<(Option<Millis>, Option<Millis>)> = tx
+        .optional(sql(OWN_DRAIN).bind(id), |row| {
+            Ok((get(row, "drained_at")?, get(row, "drain_deadline")?))
         })
         .await?;
-    if let Some((state, Some(drained_at), deadline)) = earlier
-        && state == "gone"
-    {
-        let done = tx
-            .execute(
-                sql(ACTIVATE_DRAINING)
-                    .bind(id)
-                    .bind(deadline)
-                    .bind(drained_at),
-            )
-            .await?;
-        if done != 1 {
+    if let Some((Some(_), deadline)) = carried {
+        let others = tx
+            .optional(sql(ANOTHER_ACTIVE).bind(id), |_| Ok(()))
+            .await?
+            .is_some();
+        let (statement, answer) = if others {
+            (ACTIVATE_DRAINING, MemberActivated::Draining(deadline))
+        } else {
+            (ACTIVATE_DROPPING, MemberActivated::DrainDropped)
+        };
+        if tx.execute(sql(statement).bind(id)).await? != 1 {
             return Ok(End::Rollback(MemberActivated::Ended));
         }
-        return Ok(End::Commit(MemberActivated::Draining(deadline)));
+        return Ok(End::Commit(answer));
     }
     if tx.execute(sql(ACTIVATE).bind(id)).await? != 1 {
         return Ok(End::Rollback(MemberActivated::Ended));

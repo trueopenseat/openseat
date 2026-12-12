@@ -2485,6 +2485,57 @@ async fn a_drain_waits_for_a_take_of_a_lease_that_read_the_member_as_active() {
     }
 }
 
+/// [5.2e1, M3] A take that froze after it took the member's lock does not
+/// hold the member's own declaration up for the long idle limit: the lock
+/// is taken after the 2 s limit is set, and the server ends the frozen
+/// transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_take_does_not_hold_up_the_declaration_of_its_member() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a1130000000000000000000000000051")
+        .await;
+    let other = case
+        .open_patient_as("b1130000000000000000000000000052")
+        .await;
+    let (alpha, beta) = two_active(&store, "frozen").await;
+    let janitor = held(&other, "janitor", &beta.id).await;
+    let beat_at = beat_of(&other, &alpha.id).await.unwrap();
+    let mut pause = store.stall("hold_lease", Point::BeforeCommit);
+    let taking = {
+        let (store, node) = (store.clone(), alpha.id.clone());
+        tokio::spawn(async move {
+            store
+                .hold_lease("frozen", &node, Duration::from_secs(60))
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(30), pause.reached())
+        .await
+        .expect("the take came to its commit");
+    let started = Instant::now();
+    let declared = tokio::time::timeout(
+        Duration::from_secs(20),
+        other.declare_gone(&alpha.id, beat_at, &janitor),
+    )
+    .await
+    .expect("the declaration is not held up for the long limit")
+    .unwrap();
+    assert!(declared);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(stored(&other, &alpha.id).await.state, MemberState::Gone);
+    pause.release();
+    assert!(
+        !matches!(taking.await.unwrap(), Ok(Leased::Held(_))),
+        "the frozen take commits nothing"
+    );
+    assert!(other.leave_member(&beta.id, false).await.unwrap());
+}
+
 /// M-d: of two drains of the only two active members, at once, one
 /// commits and the other is refused: they take the schema's guard, one
 /// after the other.
