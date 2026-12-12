@@ -694,6 +694,8 @@ impl<S: Store + 'static> Deployer<S> {
         let state = match (paused, version) {
             (true, _) => ScheduleState::Paused,
             (false, None) => ScheduleState::Waiting,
+            // A version this release cannot read starts no run here.
+            (false, Some(version)) if version.not_understood.is_some() => ScheduleState::Waiting,
             (false, Some(_)) => ScheduleState::Active,
         };
         let next = schedule

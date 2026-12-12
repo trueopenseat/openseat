@@ -165,7 +165,15 @@ fn stand_in_plan() -> Plan {
 impl<S: Store + 'static> Deployer<S> {
     async fn active_version(&self, space: &Space) -> Result<Option<Version>> {
         match space.active_version_id {
-            Some(id) => Ok(self.inner.store.version(id).await?),
+            Some(id) => match self.inner.store.version(id).await? {
+                // Every reader of this one acts on the version's plan,
+                // settings or parameters: a version this release cannot
+                // read is refused, never used through its stand-ins.
+                Some(version) if version.not_understood.is_some() => Err(
+                    crate::backends::not_understood(&version, space.name.as_str()),
+                ),
+                other => Ok(other),
+            },
             None => Ok(None),
         }
     }

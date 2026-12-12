@@ -215,23 +215,38 @@ fn remove_old_files(dir: &Path, cutoff: SystemTime) -> u64 {
 
 impl<S: Store + 'static> Deployer<S> {
     /// How many versions the space keeps.
-    async fn versions_kept(&self, space: &Space) -> Result<usize> {
-        let defaults = match space.active_version_id {
-            Some(id) => self
-                .inner
-                .store
-                .version(id)
-                .await?
-                .map(|version| version.plan.defaults().clone()),
-            None => None,
-        };
-        let kept = space
+    ///
+    /// `None` when the space does not say and the active version is one
+    /// this release cannot read: its plan's defaults are stand-ins, and
+    /// nothing is judged by them (C13, §7), so nothing is deleted by count.
+    async fn versions_kept(&self, space: &Space) -> Result<Option<usize>> {
+        let (defaults, unread) = self.defaults_of_active(space).await?;
+        let Some(kept) = space
             .settings
             .retention
             .versions_kept
             .or(defaults.and_then(|d| d.retention.versions_kept))
-            .unwrap_or(5);
-        Ok(usize::try_from(kept).unwrap_or(usize::MAX).max(1))
+            .or(if unread { None } else { Some(5) })
+        else {
+            return Ok(None);
+        };
+        Ok(Some(usize::try_from(kept).unwrap_or(usize::MAX).max(1)))
+    }
+
+    /// The defaults of the active version's plan, and whether that version
+    /// is one this release cannot read (then there are none to judge by).
+    async fn defaults_of_active(
+        &self,
+        space: &Space,
+    ) -> Result<(Option<openseat_types::settings::SpaceSettings>, bool)> {
+        Ok(match space.active_version_id {
+            Some(id) => match self.inner.store.version(id).await? {
+                Some(version) if version.not_understood.is_some() => (None, true),
+                Some(version) => (Some(version.plan.defaults().clone()), false),
+                None => (None, false),
+            },
+            None => (None, false),
+        })
     }
 
     /// Deletes the versions of a space beyond its `versions_kept` newest.
@@ -240,15 +255,12 @@ impl<S: Store + 'static> Deployer<S> {
     /// Outputs and run records of a job-kind space beyond what its
     /// settings keep.
     async fn prune_job_of(&self, space: &Space, now: Millis) -> Result<u64> {
-        let defaults = match space.active_version_id {
-            Some(id) => self
-                .inner
-                .store
-                .version(id)
-                .await?
-                .map(|version| version.plan.defaults().clone()),
-            None => None,
-        };
+        let (defaults, unread) = self.defaults_of_active(space).await?;
+        // The defaults of a plan this release cannot read are not
+        // guessed: a job space keeps everything until it is read again.
+        if unread && space.settings.retention == Default::default() {
+            return Ok(0);
+        }
         let retention = space
             .settings
             .clone()
@@ -266,7 +278,9 @@ impl<S: Store + 'static> Deployer<S> {
     pub(crate) async fn prune_versions(&self, space: SpaceId) -> Result<u64> {
         let inner = &self.inner;
         let space = self.space(space).await?;
-        let kept = self.versions_kept(&space).await?;
+        let Some(kept) = self.versions_kept(&space).await? else {
+            return Ok(0);
+        };
         let versions = inner.store.list_versions(space.id).await?;
         let mut deleted = 0;
         for version in versions.into_iter().skip(kept) {

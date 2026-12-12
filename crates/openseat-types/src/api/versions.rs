@@ -51,6 +51,11 @@ pub struct Version {
     /// The image it runs on, on a backend with images (stage 4.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<super::images::ImageRef>,
+    /// Set when a newer release wrote this version and this release cannot
+    /// read its plan, settings or parameters: the version is listed, and
+    /// is not run or activated here. It names what is not understood.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_understood: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +87,7 @@ mod tests {
                 created_at: ts("2026-11-29T12:00:00Z"),
                 backend: None,
                 image: None,
+                not_understood: None,
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000060", "number": 4,
@@ -101,6 +107,7 @@ mod tests {
                 created_at: ts("2026-11-29T12:00:00Z"),
                 backend: Some("default".into()),
                 image: None,
+                not_understood: None,
             },
             json!({
                 "id": "0193a5b0-0000-7000-8000-000000000060", "number": 5,

@@ -545,6 +545,9 @@ async fn space_units(app: &App, space: &Space) -> Result<Vec<Option<String>>, Re
         let mut marked = run.params_given && run.requested_by != Some(space.owner_id);
         if !marked && !run.variant.is_empty() {
             marked = match app.store.version(run.version_id).await? {
+                // What a version this release cannot read declares is not
+                // known: the run counts as of an unknown state.
+                Some(version) if version.not_understood.is_some() => true,
                 Some(version) => {
                     !openseat_deploy::variant_values_hold(space, &version.params, &run)
                 }

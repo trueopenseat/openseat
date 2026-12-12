@@ -616,7 +616,20 @@ pub async fn params(
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
     let declared = match granted.space.active_version_id {
-        Some(id) => app.store.version(id).await?.map(|v| v.params),
+        Some(id) => match app.store.version(id).await? {
+            Some(v) if v.not_understood.is_some() => {
+                return Err(openseat_types::Error::new(
+                    openseat_types::ErrorCode::RequestInvalid,
+                    format!(
+                        "version {} was written by a newer release: this release cannot read \
+                         its parameters",
+                        v.number
+                    ),
+                )
+                .into());
+            }
+            other => other.map(|v| v.params),
+        },
         None => None,
     };
     Ok(ok(&declared.unwrap_or_default()))

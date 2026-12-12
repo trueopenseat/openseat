@@ -195,16 +195,8 @@ impl<S: Store + 'static> Deployer<S> {
         version: &Version,
         user: UserId,
     ) -> Result<()> {
-        if let Some(column) = version.not_understood {
-            return Err(Error::new(
-                ErrorCode::RequestInvalid,
-                format!(
-                    "version {} of space `{}` was written by a newer release: this release \
-                     cannot read its {column}, so it cannot activate it. Upgrade this node, or \
-                     choose another version",
-                    version.number, space.name
-                ),
-            ));
+        if version.not_understood.is_some() {
+            return Err(not_understood(version, space.name.as_str()));
         }
         let recorded = self.inner.store.space_backend(space.id).await?;
         match (recorded.as_deref(), version.backend.as_deref()) {
@@ -577,4 +569,20 @@ pub(crate) fn closed(name: &str, asked: bool) -> Error {
         format!("the backend `{name}` is closed: it takes no new spaces. {cure}"),
     )
     .with_detail(json!({ "backend": name }))
+}
+
+/// The refusal of anything that would act on the contents of a version this
+/// release cannot read (C13, §7): its plan, settings or parameters hold
+/// stand-ins, never real values.
+pub(crate) fn not_understood(version: &openseat_store::model::Version, space: &str) -> Error {
+    Error::new(
+        ErrorCode::RequestInvalid,
+        format!(
+            "version {} of space `{space}` was written by a newer release: this release cannot \
+             read its {}, so it does not build, change, move or activate anything from it \
+             (node.version_unavailable). Upgrade this node, or choose another version",
+            version.number,
+            version.not_understood.unwrap_or("contents")
+        ),
+    )
 }

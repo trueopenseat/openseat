@@ -34,7 +34,14 @@ pub async fn variants_of(app: &App, space: &model::Space) -> ApiResult<Vec<Varia
         return Ok(Vec::new());
     }
     let declared = match space.active_version_id {
-        Some(id) => app.store.version(id).await?.map(|v| v.params),
+        // The declarations of a version this release cannot read are not
+        // shown as if they were real.
+        Some(id) => app
+            .store
+            .version(id)
+            .await?
+            .filter(|v| v.not_understood.is_none())
+            .map(|v| v.params),
         None => None,
     };
     let url = app.deployer.primary_url(space).await?;
