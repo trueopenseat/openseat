@@ -33,7 +33,7 @@
 //! check stops a start except the one of C76, and no task of this module
 //! runs.
 //!
-//! A build with the feature `cluster-preview`, which no release has, has
+//! A build with the feature `test-hooks`, which no release has, has
 //! a stand-in for a file system that misbehaves ([`Layer`], C117(9)).
 //!
 //! Left to the second round of the piece (5.2b1b): the work of the
@@ -94,12 +94,12 @@ const FILE_LIMIT: u64 = 256;
 // The stand-in for a file system that misbehaves.
 
 /// Names the control file of the stand-in. Read only by a build with the
-/// feature `cluster-preview`.
+/// feature `test-hooks`.
 pub const LAYER_VARIABLE: &str = "OPENSEAT_TEST_STORAGE_LAYER";
 
 /// A layer in front of the Hub's calls on the data directory, for the
 /// tests of several nodes (C117(9)). It exists only in a build with the
-/// feature `cluster-preview`; in every other build it is nothing.
+/// feature `test-hooks`; in every other build it is nothing.
 ///
 /// Its control file holds one word per line, and is read again at each
 /// call, so a test changes it while the Hub runs:
@@ -118,7 +118,7 @@ pub const LAYER_VARIABLE: &str = "OPENSEAT_TEST_STORAGE_LAYER";
 ///     paths are equal, as on two hosts.
 #[derive(Clone, Debug, Default)]
 pub struct Layer {
-    #[cfg(feature = "cluster-preview")]
+    #[cfg(feature = "test-hooks")]
     control: Option<Arc<std::path::PathBuf>>,
 }
 
@@ -129,7 +129,7 @@ impl Layer {
     }
 
     /// The layer whose control file is at `path`.
-    #[cfg(feature = "cluster-preview")]
+    #[cfg(feature = "test-hooks")]
     pub fn at(path: impl Into<std::path::PathBuf>) -> Layer {
         Layer {
             control: Some(Arc::new(path.into())),
@@ -139,7 +139,7 @@ impl Layer {
     /// The layer that the environment names; none in a build without the
     /// feature.
     pub fn from_env() -> Layer {
-        #[cfg(feature = "cluster-preview")]
+        #[cfg(feature = "test-hooks")]
         if let Some(path) = std::env::var_os(LAYER_VARIABLE) {
             tracing::warn!(
                 "the calls on the data directory pass a stand-in layer for tests, controlled \
@@ -151,7 +151,7 @@ impl Layer {
         Layer::default()
     }
 
-    #[cfg(feature = "cluster-preview")]
+    #[cfg(feature = "test-hooks")]
     fn words(&self) -> Vec<String> {
         self.control
             .as_ref()
@@ -160,19 +160,19 @@ impl Layer {
             .unwrap_or_default()
     }
 
-    #[cfg(feature = "cluster-preview")]
+    #[cfg(feature = "test-hooks")]
     fn says(&self, word: &str) -> bool {
         self.words().iter().any(|found| found == word)
     }
 
-    #[cfg(not(feature = "cluster-preview"))]
+    #[cfg(not(feature = "test-hooks"))]
     fn says(&self, _word: &str) -> bool {
         false
     }
 
     /// Runs at the start of each guarded call, in the guarded thread.
     fn before_call(&self) {
-        #[cfg(feature = "cluster-preview")]
+        #[cfg(feature = "test-hooks")]
         {
             if self.control.is_none() {
                 return;
@@ -198,7 +198,7 @@ impl Layer {
     /// The path that the fingerprint of `data_dir` is made from, when the
     /// layer names one. Always `None` in a build without the feature.
     pub fn data_dir_as(&self) -> Option<std::path::PathBuf> {
-        #[cfg(feature = "cluster-preview")]
+        #[cfg(feature = "test-hooks")]
         {
             self.words()
                 .iter()
@@ -206,7 +206,7 @@ impl Layer {
                 .filter(|path| !path.is_empty())
                 .map(std::path::PathBuf::from)
         }
-        #[cfg(not(feature = "cluster-preview"))]
+        #[cfg(not(feature = "test-hooks"))]
         {
             None
         }
@@ -2501,7 +2501,7 @@ mod tests {
     /// C123(2): at a rejoin, checks that failed only because the
     /// directory did not answer are made again until it does; a real
     /// finding refuses at once; and the wait has its bound.
-    #[cfg(feature = "cluster-preview")]
+    #[cfg(feature = "test-hooks")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rejoin_waits_for_a_directory_that_does_not_answer_yet() {
         let dir = tempfile::tempdir().unwrap();
@@ -2859,7 +2859,7 @@ mod tests {
     }
 
     /// The stand-in of a storage that squashes root (C68, C117(9)).
-    #[cfg(feature = "cluster-preview")]
+    #[cfg(feature = "test-hooks")]
     #[test]
     fn the_stand_in_s_word_becomes_the_finding_root_is_root() {
         // No change of owner is tried here: the layer's word alone
@@ -2887,7 +2887,7 @@ mod tests {
 
     /// The word `data_dir_as=` names the path of the likeness; without
     /// the layer, or without the word, there is none.
-    #[cfg(feature = "cluster-preview")]
+    #[cfg(feature = "test-hooks")]
     #[test]
     fn the_stand_in_may_name_the_path_the_likeness_uses() {
         let dir = tempfile::tempdir().unwrap();
@@ -2900,7 +2900,7 @@ mod tests {
     }
 
     /// A build without the feature has no layer: no word is read.
-    #[cfg(not(feature = "cluster-preview"))]
+    #[cfg(not(feature = "test-hooks"))]
     #[test]
     fn a_build_without_the_feature_ignores_the_path_word() {
         assert_eq!(Layer::from_env().data_dir_as(), None);

@@ -6,7 +6,7 @@
 //! with the directory of its lock set by `node.runtime_dir`; the browsers
 //! come through the harness's balancer, which keeps a browser on a node by
 //! a cookie and treats `404` on `/ready` as "keep your browsers, send no
-//! new ones". They need a build with the feature `cluster-preview`, as a
+//! new ones". They need a build with the feature `test-hooks`, as a
 //! build without it admits one member (C90), the database of the harness,
 //! and Python at `/usr/local/bin/python3`. Without them each test writes
 //! one line and passes.
@@ -152,10 +152,6 @@ fn cluster_of(
     own_database: bool,
     extra: &str,
 ) -> Option<(Cluster, tempfile::TempDir)> {
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return None;
-    }
     if !cluster::can_run(
         test,
         Needs {

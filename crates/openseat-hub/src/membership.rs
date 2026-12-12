@@ -12,11 +12,11 @@
 //! five seconds on the hold's own connection; and, once the Hub's checks
 //! are over, the activation.
 //!
-//! **One member only** (C90). A build without the feature
-//! `cluster-preview` joins with the rule "alone": while another member
-//! with a fresh heartbeat exists that this process cannot succeed, it
-//! waits 35 seconds and stops with `storage.database_in_use`. No release
-//! is built with the feature.
+//! **Several members** (C90, removed by piece 5.2e2). The joining
+//! transaction has a rule "alone" (while another member with a fresh
+//! heartbeat exists that this process cannot succeed, wait 35 seconds and
+//! stop with `storage.database_in_use`); every build passes it as
+//! [`ALONE`], which is false, so a build admits several members.
 //!
 //! **Rejoining** (C92). A Hub whose heartbeat answers "gone" was declared
 //! gone. It is the same process, with what it runs still in its memory.
@@ -69,10 +69,10 @@ const REJOIN_PATIENCE: Duration = Duration::from_secs(3600);
 /// while the directory does not answer (C123(2)).
 const CHECK_AGAIN: Duration = Duration::from_secs(5);
 
-/// Whether this build joins with the rule "alone" (C90): every build but
-/// one made with the feature `cluster-preview`, which only the tests and
-/// the cluster harness use.
-pub const ALONE: bool = !cfg!(feature = "cluster-preview");
+/// Whether a build joins with the rule "alone" (C90). None does: piece
+/// 5.2e2 passes the rule as false always, so every build admits several
+/// members.
+pub const ALONE: bool = false;
 
 /// The wait of §4 for a run grace: after it, what a node that went silent
 /// ran has been stopped by its deadlines. A row that ended as `silent`
@@ -692,14 +692,14 @@ impl Membership {
         if let Some(warning) = suspended_warning() {
             tracing::warn!("{warning}");
         }
-        // The marker is in the message so that it is in the binary of
+        // The markers are in the messages so that they are in the binary of
         // such a build, and of no other: `scripts/build-release.sh` and
         // `scripts/build-image.sh` refuse a Hub that has it.
-        #[cfg(feature = "cluster-preview")]
+        #[cfg(feature = "test-hooks")]
         tracing::warn!(
-            "OPENSEAT-CLUSTER-PREVIEW-BUILD: this Hub was built with the feature \
-             `cluster-preview`, which no release has. Several nodes may serve one database, and \
-             that is not finished: NOT FOR PRODUCTION"
+            "OPENSEAT-TEST-HOOKS-BUILD: this Hub was built with the feature `test-hooks`, \
+             which no release has. It reads the variables of the tests of several nodes: NOT \
+             FOR PRODUCTION"
         );
         #[cfg(feature = "test-serial")]
         tracing::warn!(

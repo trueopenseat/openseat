@@ -130,9 +130,9 @@ so that the hosts' clocks do not matter. [cluster.md](./cluster.md) says
 what a member is and what an operator sees of it.
 
 *   **A second Hub** of another node, started while the first runs,
-    waits up to 35 seconds for the first to end and then refuses to start
-    with `storage.database_in_use`, naming the first's node and process.
-    It leaves no row of its own that is not ended.
+    joins as a further member beside it (see [cluster.md](./cluster.md)).
+    A second Hub of the same node name waits until the first's row is
+    ended or its heartbeat has run out.
 *   **A second Hub with the same runtime directory**, so on the same
     host with the same configuration, is refused at once with
     `node.name_taken`: every Hub holds a lock on `member.lock` in its

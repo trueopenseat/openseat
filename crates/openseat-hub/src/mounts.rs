@@ -7,7 +7,7 @@
 //! trial on one node can show: [`MountFacts::refusals`] and
 //! [`MountFacts::warnings`] are the table of §3.
 //!
-//! A build with the feature `cluster-preview`, which no release has,
+//! A build with the feature `test-hooks`, which no release has,
 //! reads more lines from the file that [`GIVEN_VARIABLE`] names: the
 //! tests give a mount table so (C117(9)). The lines are added to the
 //! system's, and the longest mount point wins as always, so a given line
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 /// Names a file with more lines for the mount table, in the form of
 /// `/proc/self/mountinfo`. Read only by a build with the feature
-/// `cluster-preview`.
+/// `test-hooks`.
 pub const GIVEN_VARIABLE: &str = "OPENSEAT_TEST_MOUNTINFO";
 
 /// What kind of file system a mount is.
@@ -209,7 +209,7 @@ pub fn give(lines: &str) {
 fn table() -> Vec<u8> {
     #[allow(unused_mut)]
     let mut table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-    #[cfg(feature = "cluster-preview")]
+    #[cfg(feature = "test-hooks")]
     if let Some(file) = std::env::var_os(GIVEN_VARIABLE)
         && let Ok(more) = std::fs::read(file)
     {

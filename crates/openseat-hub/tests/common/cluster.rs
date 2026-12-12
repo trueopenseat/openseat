@@ -22,10 +22,9 @@
 //! ```
 //!
 //! **What a cluster is today.** Since piece 5.2a2 each Hub joins the
-//! database as a member. A build without the feature `cluster-preview`
-//! admits one member that is not ended: a second node of another name
-//! waits 35 seconds and stops with `storage.database_in_use`. A build
-//! with the feature admits several.
+//! database as a member. Every build admits several members
+//! (the rule "alone" of C90 is gone); the feature `test-hooks` adds the
+//! hooks of the tests.
 //!
 //! **The runtime directory.** A Hub on the `process` backend keeps its
 //! runtime files in `run` below its data directory, and the nodes of a
@@ -792,7 +791,7 @@ impl Cluster {
     ///
     /// The administrator confirms at once that the installation's spaces
     /// may run on several nodes (C98, C112(7)): the feature
-    /// `cluster-preview` does not skip the confirmation, the harness
+    /// `test-hooks` does not skip the confirmation, the harness
     /// gives it through the API. A test of the question itself uses
     /// [`Cluster::first_admin_unconfirmed`].
     pub fn first_admin(&self, index: usize) -> String {
@@ -949,12 +948,12 @@ pub struct Node {
 }
 
 /// Names the control file of the stand-in for a file system that
-/// misbehaves, which a Hub built with `cluster-preview` reads
+/// misbehaves, which a Hub built with `test-hooks` reads
 /// (`openseat_hub::shared::LAYER_VARIABLE`).
 pub const STORAGE_LAYER_VARIABLE: &str = "OPENSEAT_TEST_STORAGE_LAYER";
 
 /// Names a file with more lines for the mount table that a Hub built
-/// with `cluster-preview` reads (`openseat_hub::mounts::GIVEN_VARIABLE`).
+/// with `test-hooks` reads (`openseat_hub::mounts::GIVEN_VARIABLE`).
 pub const MOUNT_TABLE_VARIABLE: &str = "OPENSEAT_TEST_MOUNTINFO";
 
 /// A client of one node's API.
@@ -1109,7 +1108,7 @@ impl Node {
         // deadline: a space on one node would be refused on it (C141(1)).
         // The tests of the holder's logic allow it; a test of the refusal
         // sets the variable to the empty text.
-        command.env("OPENSEAT_PREVIEW_ONE_NODE_WITHOUT_DEADLINE", "1");
+        command.env("OPENSEAT_TEST_ONE_NODE_WITHOUT_DEADLINE", "1");
         for (name, value) in self.env.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             command.env(name, value);
         }

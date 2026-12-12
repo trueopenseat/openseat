@@ -4,7 +4,7 @@
 //!
 //! The nodes are real Hubs on one database and one data directory, each
 //! with the directory of its lock set by `node.runtime_dir`. They need a
-//! build with the feature `cluster-preview`: a build without it admits
+//! build with the feature `test-hooks`: a build without it admits
 //! one member (C90), and has neither the stand-in layer in front of a
 //! Hub's calls on its data directory nor the given mount table
 //! (C117(9)). Without the feature each test writes one line and passes;
@@ -38,10 +38,10 @@ use std::time::{Duration, Instant};
 /// Whether `test` can run: the build admits several members, and the
 /// machine has the database.
 fn can_run(test: &str) -> bool {
-    if !cfg!(feature = "cluster-preview") {
+    if !cfg!(feature = "test-hooks") {
         eprintln!(
-            "skipped: {test}: this build admits one member (C90) and has no stand-in for a \
-             shared directory; a build with the feature `cluster-preview` runs it"
+            "skipped: {test}: this build has no stand-in for a shared directory; a build with \
+             the feature `test-hooks` runs it"
         );
         return false;
     }
@@ -958,7 +958,7 @@ fn a_node_on_a_copy_of_the_data_directory_stays_joining_and_is_active_on_the_rea
 /// [5.2b1] On SQLite a guarded call that takes 60 s (a test layer that
 /// is slow) succeeds: no time limit is applied there. The same call on
 /// PostgreSQL is abandoned at its limit of 5 s.
-#[cfg(feature = "cluster-preview")]
+#[cfg(feature = "test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_sqlite_a_guarded_call_that_takes_sixty_seconds_succeeds() {
     use openseat_hub::shared::{Layer, Shared, StorageState};

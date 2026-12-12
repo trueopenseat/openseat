@@ -2170,10 +2170,8 @@ fn a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test() {
 /// names nothing. With the first's runtime directory it is refused at
 /// once with `node.name_taken`: the first holds the lock. With a
 /// runtime directory of its own it cannot have the proof: it waits, and
-/// is refused (`node.name_taken` after 45 s in a build with
-/// `cluster-preview`; `storage.database_in_use` after 35 s in a build
-/// without, by the rule "alone"). In neither case is the first's row
-/// ended or any run moved.
+/// is refused (`node.name_taken` after 45 s). In neither case is the
+/// first's row ended or any run moved.
 #[test]
 fn a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused() {
     let test = "a_second_hub_with_the_name_of_a_running_one_in_a_namespace";
@@ -2250,12 +2248,7 @@ fn a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refu
             }
             RuntimeDir::Own => {
                 assert!(waited >= Duration::from_secs(34), "{waited:?}");
-                let code = if cfg!(feature = "cluster-preview") {
-                    "node.name_taken"
-                } else {
-                    "storage.database_in_use"
-                };
-                assert!(log.contains(code), "{log}");
+                assert!(log.contains("node.name_taken"), "{log}");
             }
         }
         assert_eq!(rows(), before, "{runtime_dir:?}");
@@ -2275,14 +2268,10 @@ fn a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refu
 /// with the directory of its lock set by `node.runtime_dir`, all
 /// become `active`, and each lists the three. Each runs the job of a
 /// space that was deployed through the first. Needs a build with the
-/// feature `cluster-preview`: a build without admits one member (C90).
+/// feature `test-hooks`.
 #[test]
 fn three_nodes_at_once_are_all_active_and_each_runs_a_space_deployed_through_another() {
     let test = "three_nodes_at_once_are_all_active";
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return;
-    }
     if !cluster::can_run(
         test,
         Needs {
@@ -2349,14 +2338,10 @@ fn three_nodes_at_once_are_all_active_and_each_runs_a_space_deployed_through_ano
 /// [5.2a2] The schedules fire once per firing across three nodes for
 /// ten minutes, with the holder of the `scheduler` lease stopped once
 /// between two firings: the next firing happens once, from another node.
-/// Needs a build with the feature `cluster-preview`.
+/// Needs a build with the feature `test-hooks`.
 #[test]
 fn the_schedules_fire_once_per_firing_across_three_nodes_for_ten_minutes() {
     let test = "the_schedules_fire_once_per_firing_across_three_nodes";
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return;
-    }
     if !cluster::can_run(
         test,
         Needs {

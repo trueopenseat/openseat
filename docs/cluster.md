@@ -4,13 +4,14 @@ A *node* is one host that runs `openseat-hub serve`. Every Hub joins its
 database as a *member* when it starts. This page says what that means for
 an installation today, and what an operator sees of it.
 
-**This release serves a database with one node.** The Hub records itself
-as a member, proves at a start that the Hub before it on the same host
-has ended, and sends a heartbeat on PostgreSQL. Serving one database from
-several nodes at one time is being built in stage 5.2 and is not in any
-release: a second node that is started beside a running one waits 35
-seconds and stops with
-[`storage.database_in_use`](./troubleshooting.md#storagedatabase_in_use).
+**A database on PostgreSQL can be served by several nodes at one time.**
+The Hub records itself as a member, proves at a start that the Hub before
+it on the same host has ended, and sends a heartbeat on PostgreSQL. A
+node that is started beside a running one of another name joins as a
+further member; there is no feature to turn on and no limit of two. A
+SQLite installation has one node (see
+[`storage.database_in_use`](./troubleshooting.md#storagedatabase_in_use)).
+Several nodes were tried on one machine only.
 
 Nothing has to be configured. A Hub with the configuration of the
 releases before starts and is the one member.
@@ -746,8 +747,7 @@ an unused bundle.
 **What a start touches.** A start removes no tree under the
 environments' directory except the trees of the claims it lets go: those
 of the members whose work it takes. It takes over the member it succeeds,
-the ended members of its own name, every ended member where the build
-admits one member, and work that names no member row at all (rows of a
+the ended members of its own name, and work that names no member row at all (rows of a
 release before the members name `local`). It reads the unfinished work
 and the logs that have no result before it reads the members, so a member
 that joins in between has none of it, and writes owed ends only for what it
@@ -1534,9 +1534,12 @@ server {
 
 ## Not in this release
 
-These parts of stage 5.2 are not built yet:
+These parts of stage 5.2 are not built yet, or were not run:
 
-*   several nodes serving one database at one time;
+*   the lines of the test plan marked "two hosts" (nodes on two machines,
+    a real network file system, a cloud provider's balancer) and the
+    host-level tests of the release job (`OPENSEAT_SKIP_HOST_TESTS`) were
+    not run for this release;
 *   tests of the deadline of runs on several nodes on a real backend
     (`systemd` or `podman`): the cluster's test harness runs nodes on the
     `process` backend only, so a run stopped at its deadline and started

@@ -8,6 +8,31 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### 5.2e2 (last change): several members in a release build
+
+- The rule "alone" (C90) is removed: the joining transaction is passed
+  `alone = false` in every build, so a build with default features admits
+  several members on one database, as the cluster guide describes. The
+  test of 5.2a2 that expected a second member to be refused, and the test
+  of a silent first member that left with `storage.database_in_use`, are
+  removed with it. `three_nodes_on_one_database_are_all_active_and_each_lists_the_three`
+  runs in every build and is the proof that three members join without a
+  test feature.
+- The build feature that let tests admit several members is removed from
+  every manifest, workflow, script and document. Its three test hooks (the
+  stand-in storage layer `OPENSEAT_TEST_STORAGE_LAYER`, the extra lines for
+  the mount table `OPENSEAT_TEST_MOUNTINFO`, and the knob that lets a node
+  run without a deadline, now `OPENSEAT_TEST_ONE_NODE_WITHOUT_DEADLINE`) are
+  read only by a build with the new test-only feature `test-hooks`, which
+  no release has: `scripts/build-release.sh` and `scripts/build-image.sh`
+  refuse a Hub with its marker (`OPENSEAT-TEST-HOOKS-BUILD`), as for
+  `test-serial`, and `cargo xtask check-deps` refuses a normal dependency
+  that turns it on. The cluster tests build with `test-hooks`
+  (`test-hooks,test-serial` for `cluster_upgrade`).
+- The documents no longer call clustering a preview. The lines marked "two
+  hosts" and the host-level tests were not run for this release; they are
+  listed in [docs/cluster.md](./docs/cluster.md).
+
 ### 5.2e2: the database restarted and failed over (tests)
 
 - Tests only. `tests/cluster_database.rs` restarts the database under load
@@ -45,7 +70,7 @@ See the status and the known limitations in the [README](./README.md).
   from `OPENSEAT_TEST_SERIAL`; `tests/cluster_upgrade.rs` uses it as the
   previous release. The release scripts refuse a Hub built with it.
 - Still to come in this piece: the removal of the rule "alone" and of the
-  feature `cluster-preview`.
+  feature that let tests admit several members.
 
 ### 5.2e1: the supported balancers (ALB and Traefik), sticky sessions
 
@@ -9656,7 +9681,7 @@ Test code and CI only. No behaviour of the Hub changes.
   real nodes are shown one after another on one database and one data
   directory behind the balancer, with a second node beside the first
   that waits and stops with `storage.database_in_use`.
-- The Hub's `Cargo.toml` has a feature `cluster-preview` that changes
+- The Hub's `Cargo.toml` has a feature for several members that changes
   nothing (C112). Piece 5.2a2 gives it its meaning.
 - CI: a job `cluster` with PostgreSQL 19 in a container, the server
   programs of PostgreSQL 19 and `libfaketime` from packages. It sets
@@ -10053,7 +10078,7 @@ Test code only.
   second Hub of another node waits 35 seconds and stops with
   `storage.database_in_use`, naming the first, and leaves no row that
   is not ended. Several members at once need the feature
-  `cluster-preview` of `openseat-hub`. No release is built with it:
+  that feature of `openseat-hub`. No release is built with it:
   the scripts that build the package and the image refuse a Hub that
   has its marker.
 - New configuration: `[node] name` (default: the host's own name on
@@ -10073,7 +10098,7 @@ Test code only.
 - A start with a name whose row is fresh and was written by another
   boot, or with another lock file, waits. It joins once the row's
   heartbeat is older than `cluster.node_timeout`, and declares the row
-  gone itself (C106). With `cluster-preview` it refuses with
+  gone itself (C106). In a build that admits several members it refuses with
   `node.name_taken` after 45 seconds.
 - On PostgreSQL a member sends a heartbeat every 5 seconds. On SQLite
   nothing periodic is written for the membership. From 20 seconds
@@ -10161,7 +10186,7 @@ Test code only.
   it. The housekeeping counts the earlier ids of its own process as
   its own.
 - A start recovers its own earlier member's work only (C116(2)).
-  With one member (a build without `cluster-preview`, and SQLite) a
+  With one member (a build that admits one member, and SQLite) a
   start does what 5.1 did: it takes up or fails everything that no
   live other member holds. With several members it takes the work
   that names its own id, the work of ended members with its own
@@ -10536,7 +10561,7 @@ a test that looked or acted before the thing it waited for had happened.
 ### Stage 5, piece 5.2b1a: the shared directory, first round (C117)
 
 The first of two rounds of piece 5.2b1. A build without the feature
-`cluster-preview` admits one active member as before; on SQLite the
+the several-members feature admits one active member as before; on SQLite the
 only change of behaviour is the refusal below.
 
 - New in `openseat-types`: `shared.rs`. `Guarded` is a set of at most
@@ -10585,7 +10610,7 @@ only change of behaviour is the refusal below.
   findings (a problem on PostgreSQL, a warning on SQLite), the SQLite
   case as a problem, a file written and synced, the files of the
   active members, and that the trial as root is not tried.
-- Only in a build with `cluster-preview`, for tests: a stand-in layer
+- Only in a build with the several-members feature, for tests: a stand-in layer
   in front of the guarded calls, steered by a control file that a
   variable names (`stand_still`, `slow_ms=N`, `refuse_chown`,
   `no_noreplace`), and a file of mount-table lines that a second
