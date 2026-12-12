@@ -955,6 +955,26 @@ records that member's runs as `lost`. `balancer_cookie` (optional) names
 the cookie the balancer in front of the nodes keeps a browser on a node by;
 see [A space on one node](#a-space-on-one-node).
 
+## Behind AWS Elastic Load Balancing
+
+An Application Load Balancer changes its addresses within its subnets, so
+single addresses in `server.trusted_proxies` stop matching. List the
+subnets of the balancer as ranges instead, for example
+`trusted_proxies = ["10.0.1.0/24", "10.0.2.0/24"]` (documentation
+addresses; use your own). A peer inside any range is believed for
+`X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`. Without
+that the Hub takes the request for plain HTTP although TLS ended at the
+balancer: it refuses the `POST` for its origin rule, sets cookies without
+`Secure`, and reports the balancer's address as the client's.
+
+*   **Target group:** protocol HTTP, protocol version HTTP/1.1, the Hub's
+    `listen` port (the Hub serves plain HTTP when it has no `tls_cert`).
+*   **Health check:** `/.openseat-hub/ready`, which answers `200` on a node
+    that serves and `404` or `503` on one that does not.
+*   **Stickiness:** duration-based (the balancer's own cookie, with the
+    `cluster.balancer_cookie` of [A space on one node](#a-space-on-one-node)
+    naming it), not application-based.
+
 ## What must not be done
 
 *   **Do not clone a running node, and do not restore one from a snapshot

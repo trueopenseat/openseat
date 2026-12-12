@@ -8,6 +8,7 @@ use http::{HeaderMap, Request, Response, StatusCode};
 use http_body_util::combinators::UnsyncBoxBody;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::rt::TokioIo;
+use openseat_types::config::{TrustedProxy, any_trusted};
 use openseat_types::error::ErrorCode;
 use std::future::Future;
 use std::net::IpAddr;
@@ -50,10 +51,10 @@ pub fn forwarded(
     peer: IpAddr,
     tls: bool,
     host: &str,
-    trusted: &[IpAddr],
+    trusted: &[TrustedProxy],
 ) -> Forwarded {
     let peer = peer.to_canonical();
-    let is_trusted = |addr: &IpAddr| trusted.iter().any(|t| t.to_canonical() == *addr);
+    let is_trusted = |addr: &IpAddr| any_trusted(trusted, *addr);
     if !is_trusted(&peer) {
         return Forwarded {
             client: peer,
@@ -287,6 +288,10 @@ mod tests {
         text.parse().unwrap()
     }
 
+    fn tp(text: &str) -> TrustedProxy {
+        text.parse().unwrap()
+    }
+
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
         for (name, value) in pairs {
@@ -308,7 +313,7 @@ mod tests {
             ip("198.51.100.7"),
             false,
             "internal:8080",
-            &[ip("10.0.0.1")],
+            &[tp("10.0.0.1")],
         );
         assert_eq!(got.client, ip("198.51.100.7"));
         assert!(!got.https);
@@ -318,7 +323,7 @@ mod tests {
 
     #[test]
     fn forwarded_headers_from_a_trusted_proxy_are_used() {
-        let trusted = [ip("10.0.0.1"), ip("10.0.0.2")];
+        let trusted = [tp("10.0.0.0/30")];
         let got = forwarded(
             &headers(SENT),
             ip("10.0.0.1"),
@@ -337,7 +342,7 @@ mod tests {
         // The client sent a forged first entry; the proxy appended the
         // address it saw.
         let sent = headers(&[("x-forwarded-for", "127.0.0.1, 203.0.113.9")]);
-        let got = forwarded(&sent, ip("10.0.0.1"), true, "h", &[ip("10.0.0.1")]);
+        let got = forwarded(&sent, ip("10.0.0.1"), true, "h", &[tp("10.0.0.1")]);
         assert_eq!(got.client, ip("203.0.113.9"));
     }
 
@@ -348,16 +353,27 @@ mod tests {
             ip("10.0.0.1"),
             true,
             "h",
-            &[ip("10.0.0.1")],
+            &[tp("10.0.0.1")],
         );
         assert_eq!(got.client, ip("10.0.0.1"));
         assert!(got.https);
         assert_eq!(got.chain, "10.0.0.1");
         // Entries that are not addresses are not passed on.
         let sent = headers(&[("x-forwarded-for", "unknown, <script>")]);
-        let got = forwarded(&sent, ip("10.0.0.1"), true, "h", &[ip("10.0.0.1")]);
+        let got = forwarded(&sent, ip("10.0.0.1"), true, "h", &[tp("10.0.0.1")]);
         assert_eq!(got.client, ip("10.0.0.1"));
         assert_eq!(got.chain, "10.0.0.1");
+    }
+
+    #[test]
+    fn a_peer_inside_a_trusted_range_is_trusted_and_one_outside_is_not() {
+        let range = [tp("10.0.0.0/16")];
+        let inside = forwarded(&headers(SENT), ip("10.0.200.3"), false, "h", &range);
+        assert!(inside.https);
+        assert_eq!(inside.client, ip("203.0.113.9"));
+        let outside = forwarded(&headers(SENT), ip("10.2.0.1"), false, "h", &range);
+        assert!(!outside.https);
+        assert_eq!(outside.client, ip("10.2.0.1"));
     }
 
     #[test]
@@ -367,7 +383,7 @@ mod tests {
             ip("::ffff:10.0.0.1"),
             false,
             "h",
-            &[ip("10.0.0.1")],
+            &[tp("10.0.0.1")],
         );
         assert!(got.https);
         // The entry before the trusted proxy is the client, whatever it

@@ -1851,6 +1851,7 @@ async fn report_and_identity(
             let _ = writeln!(out, "  PROBLEM: {e}");
         }
     }
+    let _ = writeln!(out, "  {}", trusted_proxies_line(config));
     // The Hub starts without a listed certificate it cannot use; only the
     // domains it covered are not served.
     for problem in &listed.problems {
@@ -2683,6 +2684,21 @@ fn writable_by(path: &Path, who: &HubUser, directory: bool) -> Result<bool, Stri
     Ok(mode & 0o002 != 0 && !(directory && mode & 0o1000 != 0))
 }
 
+/// The line of `check` about `server.trusted_proxies`.
+fn trusted_proxies_line(config: &HubConfig) -> String {
+    let ranges: Vec<String> = config
+        .server
+        .trusted_proxies
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    if ranges.is_empty() {
+        "trusted proxies: none (forwarded headers are ignored)".to_owned()
+    } else {
+        format!("trusted proxies: {}", ranges.join(", "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2820,6 +2836,25 @@ mod tests {
         assert!(said.contains("not as root"), "{said}");
         assert_eq!(root_refusal(&systemd, path, false), None);
         assert_eq!(root_refusal(&process, path, true), None);
+    }
+
+    #[test]
+    fn check_lists_the_trusted_proxies_as_addresses_and_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = process_config(dir.path(), "/usr/bin/python3");
+        assert_eq!(
+            trusted_proxies_line(&config),
+            "trusted proxies: none (forwarded headers are ignored)"
+        );
+        config.server.trusted_proxies = vec![
+            "192.0.2.7".parse().unwrap(),
+            "198.51.100.9/24".parse().unwrap(),
+            "2001:db8::/32".parse().unwrap(),
+        ];
+        assert_eq!(
+            trusted_proxies_line(&config),
+            "trusted proxies: 192.0.2.7, 198.51.100.0/24, 2001:db8::/32"
+        );
     }
 
     use openseat_exec::set::KindBackend;

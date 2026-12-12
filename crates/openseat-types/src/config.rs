@@ -93,6 +93,135 @@ impl fmt::Display for Protection {
     }
 }
 
+/// The widest IPv4 range `server.trusted_proxies` accepts, as a prefix length.
+pub const TRUSTED_V4_WIDEST: u8 = 8;
+/// The widest IPv6 range `server.trusted_proxies` accepts, as a prefix length.
+pub const TRUSTED_V6_WIDEST: u8 = 32;
+
+/// An entry of `server.trusted_proxies`: an address or a range in CIDR
+/// form. An address is a range of one. An IPv4-mapped IPv6 entry is kept as
+/// the IPv4 range it stands for, so it matches the peer however the
+/// operating system reports it. Host bits are cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TrustedProxy {
+    network: IpAddr,
+    length: u8,
+}
+
+fn v4_mask(length: u8) -> u32 {
+    u32::MAX.checked_shl(32 - u32::from(length)).unwrap_or(0)
+}
+
+fn v6_mask(length: u8) -> u128 {
+    u128::MAX.checked_shl(128 - u32::from(length)).unwrap_or(0)
+}
+
+impl TrustedProxy {
+    /// Reads `<address>` or `<address>/<length>`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let (address, length) = match text.split_once('/') {
+            Some((address, length)) => (address, Some(length)),
+            None => (text, None),
+        };
+        let address: IpAddr = address
+            .parse()
+            .map_err(|_| format!("`{text}` is not an IP address or a range like `10.0.0.0/16`"))?;
+        let longest = if address.is_ipv4() { 32 } else { 128 };
+        let length = match length {
+            None => longest,
+            Some(length) => length
+                .parse::<u8>()
+                .ok()
+                .filter(|n| *n <= longest)
+                .ok_or_else(|| {
+                    format!("`{text}`: the length after `/` is a number from 0 to {longest}")
+                })?,
+        };
+        Ok(Self::new(address, length))
+    }
+
+    fn new(address: IpAddr, length: u8) -> Self {
+        let (address, length) = match address {
+            IpAddr::V6(v6) if length >= 96 => match v6.to_ipv4_mapped() {
+                Some(v4) => (IpAddr::V4(v4), length - 96),
+                None => (address, length),
+            },
+            other => (other, length),
+        };
+        let network = match address {
+            IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) & v4_mask(length)).into()),
+            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & v6_mask(length)).into()),
+        };
+        Self { network, length }
+    }
+
+    /// Whether the address is inside the range. An IPv4-mapped IPv6 address
+    /// is read as the IPv4 address.
+    pub fn contains(&self, address: IpAddr) -> bool {
+        match (self.network, address.to_canonical()) {
+            (IpAddr::V4(net), IpAddr::V4(a)) => {
+                u32::from(a) & v4_mask(self.length) == u32::from(net)
+            }
+            (IpAddr::V6(net), IpAddr::V6(a)) => {
+                u128::from(a) & v6_mask(self.length) == u128::from(net)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the range is no wider than the limits allow.
+    pub fn width_allowed(&self) -> bool {
+        match self.network {
+            IpAddr::V4(_) => self.length >= TRUSTED_V4_WIDEST,
+            IpAddr::V6(_) => self.length >= TRUSTED_V6_WIDEST,
+        }
+    }
+}
+
+impl From<IpAddr> for TrustedProxy {
+    fn from(address: IpAddr) -> Self {
+        Self::new(address, if address.is_ipv4() { 32 } else { 128 })
+    }
+}
+
+impl std::str::FromStr for TrustedProxy {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, String> {
+        Self::parse(text)
+    }
+}
+
+impl fmt::Display for TrustedProxy {
+    /// A single address is written bare, a range with its length.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let whole = if self.network.is_ipv4() { 32 } else { 128 };
+        if self.length == whole {
+            write!(f, "{}", self.network)
+        } else {
+            write!(f, "{}/{}", self.network, self.length)
+        }
+    }
+}
+
+impl Serialize for TrustedProxy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for TrustedProxy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Whether the address is in any of the trusted proxies.
+pub fn any_trusted(trusted: &[TrustedProxy], address: IpAddr) -> bool {
+    trusted.iter().any(|t| t.contains(address))
+}
+
 /// The `[server]` table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -106,8 +235,9 @@ pub struct ServerConfig {
     pub tls_cert: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_key: Option<PathBuf>,
-    /// Peers whose forwarded headers are trusted.
-    pub trusted_proxies: Vec<IpAddr>,
+    /// Peers whose forwarded headers are trusted: addresses or ranges in
+    /// CIDR form (`<address>/<length>`).
+    pub trusted_proxies: Vec<TrustedProxy>,
     pub data_dir: PathBuf,
     pub keys_dir: PathBuf,
     /// Development only: set cookies over plain HTTP.
@@ -2638,6 +2768,16 @@ impl HubConfig {
             "must be a host name in lower case, without a scheme, port or path",
         )?;
         pair("server", s.tls_cert.as_ref(), s.tls_key.as_ref())?;
+        for (n, proxy) in s.trusted_proxies.iter().enumerate() {
+            ensure(
+                proxy.width_allowed(),
+                "server.trusted_proxies",
+                &format!(
+                    "entry {} (`{proxy}`) is too wide: a range may be no wider than /{TRUSTED_V4_WIDEST} for IPv4 or /{TRUSTED_V6_WIDEST} for IPv6",
+                    n + 1
+                ),
+            )?;
+        }
         absolute("server.data_dir", &s.data_dir)?;
         absolute("server.keys_dir", &s.keys_dir)
     }
@@ -5808,6 +5948,117 @@ path = "/usr/bin/python3.12"
             "otlp_endpoint = \"http://localhost:4317\"",
         ))
         .unwrap();
+    }
+
+    fn proxies(entries: &str) -> Result<Vec<TrustedProxy>, ConfigError> {
+        HubConfig::parse(&with("server", &format!("trusted_proxies = [{entries}]")))
+            .map(|c| c.server.trusted_proxies)
+    }
+
+    #[test]
+    fn trusted_proxies_take_addresses_and_ranges_of_both_families() {
+        let list = proxies(
+            "\"10.0.0.1\", \"10.0.0.0/8\", \"198.51.100.0/24\", \"::1\", \"2001:db8::/32\", \"2001:db8:1::/48\"",
+        )
+        .unwrap();
+        let shown: Vec<String> = list.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            shown,
+            [
+                "10.0.0.1",
+                "10.0.0.0/8",
+                "198.51.100.0/24",
+                "::1",
+                "2001:db8::/32",
+                "2001:db8:1::/48"
+            ]
+        );
+        let ip = |t: &str| t.parse::<IpAddr>().unwrap();
+        assert!(list[0].contains(ip("10.0.0.1")) && !list[0].contains(ip("10.0.0.2")));
+        assert!(list[1].contains(ip("10.255.255.255")) && !list[1].contains(ip("11.0.0.0")));
+        assert!(list[2].contains(ip("198.51.100.255")) && !list[2].contains(ip("198.51.101.0")));
+        assert!(list[3].contains(ip("::1")) && !list[3].contains(ip("::2")));
+        assert!(list[4].contains(ip("2001:db8:ffff::1")) && !list[4].contains(ip("2001:db9::1")));
+        assert!(list[5].contains(ip("2001:db8:1:ffff::")) && !list[5].contains(ip("2001:db8:2::")));
+        // A family never matches the other, except a mapped IPv4 peer.
+        assert!(!list[1].contains(ip("2001:db8::1")) && !list[4].contains(ip("10.0.0.1")));
+    }
+
+    #[test]
+    fn trusted_proxies_match_ipv4_mapped_addresses_both_ways() {
+        let ip = |t: &str| t.parse::<IpAddr>().unwrap();
+        let list =
+            proxies("\"192.0.2.0/24\", \"::ffff:10.0.0.7\", \"::ffff:203.0.113.0/120\"").unwrap();
+        // A mapped peer matches an IPv4 range.
+        assert!(list[0].contains(ip("::ffff:192.0.2.9")));
+        // A mapped entry is the IPv4 entry it stands for.
+        assert_eq!(list[1].to_string(), "10.0.0.7");
+        assert!(list[1].contains(ip("10.0.0.7")) && list[1].contains(ip("::ffff:10.0.0.7")));
+        assert_eq!(list[2].to_string(), "203.0.113.0/24");
+        assert!(list[2].contains(ip("203.0.113.200")));
+    }
+
+    #[test]
+    fn a_range_is_read_by_its_network_and_host_bits_are_cleared() {
+        let list = proxies("\"10.9.8.7/16\"").unwrap();
+        assert_eq!(list[0].to_string(), "10.9.0.0/16");
+        assert_eq!(list[0], "10.9.0.0/16".parse().unwrap());
+    }
+
+    #[test]
+    fn trusted_proxies_refuse_bad_entries_and_ranges_that_are_too_wide() {
+        for bad in [
+            "\"proxy.local\"",
+            "\"10.0.0.0/\"",
+            "\"10.0.0.0/33\"",
+            "\"::/129\"",
+            "\"10.0.0.0/-1\"",
+            "\"10.0.0.0/x\"",
+            "\"/8\"",
+            "\"10.0.0.0/8/8\"",
+            "\"\"",
+        ] {
+            let e = proxies(bad).expect_err(bad);
+            assert!(!e.to_string().is_empty(), "{bad}");
+        }
+        // Too wide: named with the key.
+        for wide in [
+            "0.0.0.0/0",
+            "10.0.0.0/7",
+            "128.0.0.0/1",
+            "::/0",
+            "2001::/31",
+            "::ffff:0:0/103",
+        ] {
+            let e = proxies(&format!("\"{wide}\"")).expect_err(wide).to_string();
+            assert!(
+                e.contains("server.trusted_proxies") && e.contains("too wide"),
+                "{wide}: {e}"
+            );
+        }
+        // The limits themselves are accepted.
+        for edge in ["10.0.0.0/8", "2001:db8::/32", "::ffff:10.0.0.0/104"] {
+            assert!(proxies(&format!("\"{edge}\"")).is_ok(), "{edge}");
+        }
+        // The second entry is the wide one.
+        let e = proxies("\"10.0.0.1\", \"0.0.0.0/0\"")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("entry 2"), "{e}");
+    }
+
+    #[test]
+    fn trusted_proxies_are_written_back_as_they_were_read() {
+        let config = HubConfig::parse(&with(
+            "server",
+            "trusted_proxies = [\"10.0.0.1\", \"192.0.2.0/24\"]",
+        ))
+        .unwrap();
+        let text = toml::to_string(&config.server).unwrap();
+        assert!(
+            text.contains("trusted_proxies = [\"10.0.0.1\", \"192.0.2.0/24\"]"),
+            "{text}"
+        );
     }
 
     #[test]
