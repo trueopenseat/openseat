@@ -221,8 +221,8 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         }
         Command::Check {
             config,
-            again,
             upgrade: true,
+            ..
         } => {
             let (text, ok) = openseat_hub::upgrade_check::run(&config.config).await;
             print!("{text}");

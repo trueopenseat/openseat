@@ -189,7 +189,7 @@ impl SqliteStore {
         {
             check_active_version(tx, space, before.active_version_id).await?;
         }
-        let old = stored_settings(&mut **tx, &space.id.to_string()).await?;
+        let old = stored_settings(tx, &space.id.to_string()).await?;
         let done = sqlx::query(
             "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
                 kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,

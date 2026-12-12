@@ -15,7 +15,7 @@
 //! [`assess`] is the whole judgement and takes plain facts, so that it is
 //! tested without a database; [`run`] reads the facts.
 
-use crate::{config, state};
+use crate::config;
 use openseat_store::releases::{self, DatabaseFacts};
 use openseat_types::config::HubConfig;
 use openseat_types::release::{self, Away};
@@ -244,7 +244,7 @@ async fn read_facts(config: &HubConfig) -> Result<DatabaseFacts, String> {
             use openseat_store::postgres::{Migrations, PgStore};
             let settings =
                 crate::environment::pg_settings(&config.database, crate::check::hub_uid(config))?;
-            let store = PgStore::open_with(&settings, state::now_ms(), Migrations::Inspect)
+            let store = PgStore::open_with(&settings, crate::state::now_ms(), Migrations::Inspect)
                 .await
                 .map_err(|e| crate::database::store_refusal(&e))?;
             let facts = store.upgrade_facts().await.map_err(|e| e.to_string());
