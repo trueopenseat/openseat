@@ -1052,14 +1052,14 @@ impl PlacementRepo for PgStore {
                 .all(sql(OWN_OF_SPACE).bind(&space).bind(node.as_str()), found)
                 .await?;
             if !own.is_empty() {
-                return Ok(End::Rollback(false));
+                return Ok(End::Commit(false));
             }
             let freed = tx
                 .execute(sql(FREE_HOLDER).bind(&space).bind(node.as_str()))
                 .await?
                 > 0;
             if !freed {
-                return Ok(End::Rollback(false));
+                return Ok(End::Commit(false));
             }
             tx.execute(sql(BUMP).bind(&space)).await?;
             holder_freed_event(

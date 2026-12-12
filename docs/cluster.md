@@ -322,8 +322,9 @@ service without breaking what its visitors are doing. It is for an
 upgrade, a reboot or a removal. Only an administrator may run it, it
 needs a database server (a Hub on SQLite has one node and refuses it with
 `node.not_drainable`), and the node must be `active`; a node that is
-`joining`, `gone` or `left`, and a name that is no node, are refused
-(`409 node.not_drainable`, `404`). `POST /api/v1/admin/nodes/{name}/drain`
+`joining`, `gone` or `left`, the only active node, and a name that is no
+node, are refused (`409 node.not_drainable`, `404`). The command asks
+before it drains, since a drain is not undone; `--yes` does not ask. `POST /api/v1/admin/nodes/{name}/drain`
 takes the same, with an optional `deadline` as text such as `"30s"`, and
 answers the node as `admin nodes` shows it. Asked again for a node that
 already drains, it answers the same and keeps the first deadline.
@@ -338,11 +339,16 @@ it:
     message that says the node is draining, and a build it is asked for
     fails;
 *   gives up the leases it holds (the scheduler's, the janitor's and the
-    retention's) and takes none; another node takes them within one lease
-    period;
-*   is never named the holder of a space on one node, and counts for no
-    space's minimum, so the other nodes start what its instances were
-    making up;
+    retention's) and takes none: the database refuses a lease to a member
+    that drains, and renews only what the member already holds; another
+    node takes them within one lease period;
+*   is never named the holder of a space on one node, takes no run and no
+    place, and counts for no space's minimum, so the other nodes start
+    what its instances were making up. A node that holds a space kept on
+    one node gives up its places once they are idle, though no other node
+    holds a place yet: the space has no instance until another node
+    claims it, which it can do from the moment the last place is given
+    up (the holder is freed in the same step);
 *   stops an instance of its own when the instance is idle (no request,
     no WebSocket) and the other members hold the space's minimum without
     it; an instance that is in use stays, with its visitors, until it is
@@ -353,10 +359,18 @@ it:
     another node to take.
 
 With `--deadline`, what is left at the deadline is stopped: the
-instances, with their WebSockets, and the runs of this node. Without it
-the drain waits for ever.
+instances, with their WebSockets, and the runs of this node; the stops are
+asked again at every look until nothing is left. Without a deadline the
+drain waits for ever. An instance that crashed counts as left until its
+stop is confirmed, and a held space is freed only when the node has
+nothing of it counted.
 
-A drain is one way. A node does not become `active` again; stop it. A Hub
+A drain is one way. A node does not become `active` again; stop it. A
+node that was declared gone while it drained, and rejoins, drains again as
+the new member with the deadline it had.
+
+A joining node does not listen yet, so it answers neither address; a node
+that was declared gone answers `503` on both until it has rejoined. A Hub
 that stops with nothing left writes `left`, and its next start is a new
 member that is `active`, as after any stop.
 

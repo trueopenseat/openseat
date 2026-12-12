@@ -20,7 +20,7 @@ See the status and the known limitations in the [README](./README.md).
   instance once the other members hold the minimum without it, and
   reports `empty` (shown by `admin nodes`) when it has nothing left. At
   the deadline it stops what is left. A drain is one way; a node stopped
-  with nothing left writes `left`. New error code `node.not_drainable`.
+  with nothing left writes `left`. New error code `node.not_drainable`. The only active node is not drained, and the CLI asks first (`--yes`). The database refuses a draining member a lease, a run or a place, and gives its last place in a one-node space together with the holder.
   See [Draining a node](./docs/cluster.md#draining-a-node).
 
 ### 5.2e1: `server.trusted_proxies` takes ranges

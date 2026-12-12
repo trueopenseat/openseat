@@ -1132,9 +1132,18 @@ fn a_draining_node_takes_no_run_or_build_and_cancels_its_runs_at_the_deadline() 
     for _ in 0..3 {
         ask();
     }
-    eventually("three more runs", Duration::from_secs(120), || {
-        (going(&cluster, "steady").len() >= 4).then_some(())
-    });
+    // A node runs one run at a time: one of them goes on the other node,
+    // and the rest wait there.
+    eventually(
+        "a new run on the other node",
+        Duration::from_secs(120),
+        || {
+            going(&cluster, "steady")
+                .iter()
+                .any(|(run, node)| *run != first && *node == other)
+                .then_some(())
+        },
+    );
     for (run, node) in going(&cluster, "steady") {
         assert!(
             run == first || node == other,
