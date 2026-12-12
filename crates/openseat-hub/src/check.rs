@@ -2848,7 +2848,7 @@ mod tests {
         );
         config.server.trusted_proxies = vec![
             "192.0.2.7".parse().unwrap(),
-            "198.51.100.9/24".parse().unwrap(),
+            "198.51.100.0/24".parse().unwrap(),
             "2001:db8::/32".parse().unwrap(),
         ];
         assert_eq!(

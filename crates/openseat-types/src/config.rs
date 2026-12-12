@@ -98,6 +98,31 @@ pub const TRUSTED_V4_WIDEST: u8 = 8;
 /// The widest IPv6 range `server.trusted_proxies` accepts, as a prefix length.
 pub const TRUSTED_V6_WIDEST: u8 = 32;
 
+/// IPv6 prefixes that carry IPv4 traffic or arbitrary hosts; an entry that
+/// lies inside or contains one is refused.
+const CARRIED_PREFIXES: &[(std::net::Ipv6Addr, u8, &str)] = &[
+    (
+        std::net::Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0),
+        32,
+        "Teredo (2001::/32)",
+    ),
+    (
+        std::net::Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0),
+        16,
+        "6to4 (2002::/16)",
+    ),
+    (
+        std::net::Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0),
+        96,
+        "NAT64 (64:ff9b::/96)",
+    ),
+    (
+        std::net::Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0),
+        48,
+        "NAT64 (64:ff9b:1::/48)",
+    ),
+];
+
 /// An entry of `server.trusted_proxies`: an address or a range in CIDR
 /// form. An address is a range of one. An IPv4-mapped IPv6 entry is kept as
 /// the IPv4 range it stands for, so it matches the peer however the
@@ -117,7 +142,8 @@ fn v6_mask(length: u8) -> u128 {
 }
 
 impl TrustedProxy {
-    /// Reads `<address>` or `<address>/<length>`.
+    /// Reads `<address>` or `<address>/<length>`. The error says what is
+    /// wrong with the entry, to follow its text.
     pub fn parse(text: &str) -> Result<Self, String> {
         let text = text.trim();
         let (address, length) = match text.split_once('/') {
@@ -126,19 +152,66 @@ impl TrustedProxy {
         };
         let address: IpAddr = address
             .parse()
-            .map_err(|_| format!("`{text}` is not an IP address or a range like `10.0.0.0/16`"))?;
-        let longest = if address.is_ipv4() { 32 } else { 128 };
+            .map_err(|_| "is not an IP address or a range like `10.0.0.0/16`".to_owned())?;
+        let longest: u8 = if address.is_ipv4() { 32 } else { 128 };
         let length = match length {
             None => longest,
-            Some(length) => length
-                .parse::<u8>()
-                .ok()
-                .filter(|n| *n <= longest)
-                .ok_or_else(|| {
-                    format!("`{text}`: the length after `/` is a number from 0 to {longest}")
-                })?,
+            Some(digits) => {
+                let plain = !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && (digits == "0" || !digits.starts_with('0'));
+                plain
+                    .then(|| digits.parse::<u8>().ok())
+                    .flatten()
+                    .filter(|n| *n <= longest)
+                    .ok_or_else(|| {
+                        format!(
+                            "has a length that is not a number from 0 to {longest} \
+                             (digits only, no sign and no leading zero)"
+                        )
+                    })?
+            }
         };
-        Ok(Self::new(address, length))
+        let (network, _) = Self::masked(address, length);
+        if network != address {
+            return Err(format!(
+                "has host bits set; did you mean `{address}` or `{network}/{length}`?"
+            ));
+        }
+        let found = Self::new(address, length);
+        if !found.width_allowed() {
+            return Err(match found.network {
+                IpAddr::V4(_) => format!(
+                    "is too wide: a range may be no wider than /{TRUSTED_V4_WIDEST} for IPv4"
+                ),
+                IpAddr::V6(_) => format!(
+                    "is too wide: a range may be no wider than /{TRUSTED_V6_WIDEST} for IPv6"
+                ),
+            });
+        }
+        if let (IpAddr::V6(v6), IpAddr::V6(_)) = (address, found.network) {
+            let bits = u128::from(v6);
+            for (prefix, plen, what) in CARRIED_PREFIXES {
+                let shared = length.min(*plen);
+                if bits & v6_mask(shared) == u128::from(*prefix) & v6_mask(shared) {
+                    return Err(format!(
+                        "overlaps {what}, which carries IPv4 or arbitrary hosts and is never a proxy's address"
+                    ));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The address with its host bits cleared, and the length.
+    fn masked(address: IpAddr, length: u8) -> (IpAddr, u8) {
+        match address {
+            IpAddr::V4(v4) => (IpAddr::V4((u32::from(v4) & v4_mask(length)).into()), length),
+            IpAddr::V6(v6) => (
+                IpAddr::V6((u128::from(v6) & v6_mask(length)).into()),
+                length,
+            ),
+        }
     }
 
     fn new(address: IpAddr, length: u8) -> Self {
@@ -149,10 +222,7 @@ impl TrustedProxy {
             },
             other => (other, length),
         };
-        let network = match address {
-            IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) & v4_mask(length)).into()),
-            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & v6_mask(length)).into()),
-        };
+        let (network, length) = Self::masked(address, length);
         Self { network, length }
     }
 
@@ -217,6 +287,27 @@ impl<'de> Deserialize<'de> for TrustedProxy {
     }
 }
 
+/// Reads `server.trusted_proxies`; an entry that is refused is named with
+/// the key, its place in the list and its text as written.
+fn read_trusted_proxies<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<TrustedProxy>, D::Error> {
+    let entries = Vec::<String>::deserialize(deserializer)?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(n, text)| {
+            TrustedProxy::parse(text).map_err(|problem| {
+                serde::de::Error::custom(format!(
+                    "server.trusted_proxies: entry {} (`{}`) {problem}",
+                    n + 1,
+                    text.trim()
+                ))
+            })
+        })
+        .collect()
+}
+
 /// Whether the address is in any of the trusted proxies.
 pub fn any_trusted(trusted: &[TrustedProxy], address: IpAddr) -> bool {
     trusted.iter().any(|t| t.contains(address))
@@ -237,6 +328,7 @@ pub struct ServerConfig {
     pub tls_key: Option<PathBuf>,
     /// Peers whose forwarded headers are trusted: addresses or ranges in
     /// CIDR form (`<address>/<length>`).
+    #[serde(deserialize_with = "read_trusted_proxies")]
     pub trusted_proxies: Vec<TrustedProxy>,
     pub data_dir: PathBuf,
     pub keys_dir: PathBuf,
@@ -5999,10 +6091,94 @@ path = "/usr/bin/python3.12"
     }
 
     #[test]
-    fn a_range_is_read_by_its_network_and_host_bits_are_cleared() {
-        let list = proxies("\"10.9.8.7/16\"").unwrap();
-        assert_eq!(list[0].to_string(), "10.9.0.0/16");
-        assert_eq!(list[0], "10.9.0.0/16".parse().unwrap());
+    fn a_range_with_host_bits_set_is_refused_with_the_two_things_it_may_mean() {
+        let e = proxies("\"10.0.0.1\", \"10.0.1.17/24\"")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("server.trusted_proxies: entry 2 (`10.0.1.17/24`) has host bits set")
+                && e.contains("did you mean `10.0.1.17` or `10.0.1.0/24`?"),
+            "{e}"
+        );
+        let e = proxies("\"2001:db8:0:1::5/48\"").unwrap_err().to_string();
+        assert!(
+            e.contains("has host bits set") && e.contains("`2001:db8::/48`"),
+            "{e}"
+        );
+        // A mapped entry is judged as written.
+        let e = proxies("\"::ffff:10.0.0.7/120\"").unwrap_err().to_string();
+        assert!(e.contains("has host bits set"), "{e}");
+        assert!(proxies("\"10.0.1.0/24\", \"10.0.1.17/32\", \"10.0.1.17\"").is_ok());
+    }
+
+    #[test]
+    fn a_refused_entry_is_quoted_as_the_operator_wrote_it() {
+        let e = proxies("\" ::ffff:0:0/96 \"").unwrap_err().to_string();
+        assert!(e.contains("entry 1 (`::ffff:0:0/96`) is too wide"), "{e}");
+        assert!(!e.contains("0.0.0.0/0"), "{e}");
+    }
+
+    #[test]
+    fn ipv6_ranges_that_carry_ipv4_or_arbitrary_hosts_are_refused() {
+        // Inside, equal to, or containing each prefix.
+        for entry in [
+            "2001::/32",
+            "2001:0:4136:e378::/64",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "2002:c000:204::/48",
+            "2002:c000:204::1",
+            "64:ff9b::/96",
+            "64:ff9b::c000:204",
+            "64:ff9b::c000:200/120",
+            "64:ff9b:1::/48",
+            "64:ff9b:1:2::/64",
+            "64:ff9b:1::1",
+        ] {
+            let e = proxies(&format!("\"{entry}\""))
+                .expect_err(entry)
+                .to_string();
+            assert!(
+                e.contains("server.trusted_proxies") && e.contains("overlaps"),
+                "{entry}: {e}"
+            );
+        }
+        // The width limit alone already refuses an entry that contains 6to4
+        // or the shorter NAT64 prefix; Teredo's own length is the widest.
+        assert!(proxies("\"2002::/16\"").is_err());
+        // Neighbours are fine.
+        for entry in [
+            "2001:db8::/32",
+            "2003::/32",
+            "64:ff9a::/32",
+            "64:ff9b:2::/48",
+            "64:ff9b::1:0:0/96",
+        ] {
+            assert!(proxies(&format!("\"{entry}\"")).is_ok(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn the_length_is_ascii_digits_without_a_sign_or_a_leading_zero() {
+        for bad in [
+            "10.0.0.0/+8",
+            "10.0.0.0/08",
+            "10.0.0.0/008",
+            "10.0.0.0/ 8",
+            "10.0.0.0/8 ",
+            "10.0.0.0/٨",
+        ] {
+            let text = format!("\"{bad}\"");
+            // Trailing blanks of the whole entry are trimmed; inside they are refused.
+            if bad.ends_with(' ') {
+                assert!(proxies(&text).is_ok(), "{bad}");
+            } else {
+                assert!(proxies(&text).is_err(), "{bad}");
+            }
+        }
+        assert!(proxies("\"10.0.0.0/8\", \"10.0.0.0/24\"").is_ok());
+        // A leading zero is not refused for /0, which is then too wide.
+        let e = proxies("\"0.0.0.0/0\"").unwrap_err().to_string();
+        assert!(e.contains("too wide"), "{e}");
     }
 
     #[test]

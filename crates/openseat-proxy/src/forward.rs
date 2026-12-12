@@ -323,18 +323,23 @@ mod tests {
 
     #[test]
     fn forwarded_headers_from_a_trusted_proxy_are_used() {
-        let trusted = [tp("10.0.0.0/30")];
-        let got = forwarded(
-            &headers(SENT),
-            ip("10.0.0.1"),
-            false,
-            "internal:8080",
-            &trusted,
-        );
-        assert_eq!(got.client, ip("203.0.113.9"));
-        assert!(got.https);
-        assert_eq!(got.host, "sales.apps.example.com");
-        assert_eq!(got.chain, "203.0.113.9, 10.0.0.2, 10.0.0.1");
+        // Two plain addresses, and the same two as a range.
+        for trusted in [
+            vec![tp("10.0.0.1"), tp("10.0.0.2")],
+            vec![tp("10.0.0.0/30")],
+        ] {
+            let got = forwarded(
+                &headers(SENT),
+                ip("10.0.0.1"),
+                false,
+                "internal:8080",
+                &trusted,
+            );
+            assert_eq!(got.client, ip("203.0.113.9"));
+            assert!(got.https);
+            assert_eq!(got.host, "sales.apps.example.com");
+            assert_eq!(got.chain, "203.0.113.9, 10.0.0.2, 10.0.0.1");
+        }
     }
 
     #[test]
