@@ -1621,6 +1621,50 @@ async fn a_peer_inside_a_trusted_range_is_believed_about_tls_and_one_outside_is_
     }
 }
 
+/// `GET /api/v1/meta` for the Hub's own host from a peer at 127.0.0.1 that
+/// the Hub trusts as a proxy, with a client's `X-Forwarded-Host` that names
+/// a host the Hub does not serve. `extra` is more of `[server]`.
+async fn meta_with_a_forwarded_host(extra: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = fixture_with(&format!("trusted_proxies = [\"127.0.0.0/8\"]\n{extra}")).await;
+    let server = startup::server(&fixture.app);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let serving = tokio::spawn(listener::serve(
+        server,
+        tcp,
+        None,
+        stopping,
+        Duration::from_secs(5),
+    ));
+    let request = "GET /api/v1/meta HTTP/1.1\r\nHost: localhost\r\n\
+                   X-Forwarded-Host: not-served.example.org\r\nConnection: close\r\n\r\n";
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer).await;
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .expect("the listener stops when asked")
+        .unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trusted_proxys_forwarded_host_routes_the_request_unless_the_setting_says_to_ignore_it() {
+    // Believed, as before the setting: the host is the client's claim.
+    let believed = meta_with_a_forwarded_host("").await;
+    assert!(believed.starts_with("HTTP/1.1 421"), "{believed}");
+    let explicit = meta_with_a_forwarded_host("forwarded_host = true").await;
+    assert!(explicit.starts_with("HTTP/1.1 421"), "{explicit}");
+    // Ignored: the `Host` header alone routes, and the Hub answers.
+    let ignored = meta_with_a_forwarded_host("forwarded_host = false").await;
+    assert!(ignored.starts_with("HTTP/1.1 200"), "{ignored}");
+}
+
 // ------------------------------------------------ the API takes tokens only ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
