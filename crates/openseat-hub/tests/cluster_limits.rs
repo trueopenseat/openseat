@@ -370,6 +370,12 @@ fn deploy_one_node(cluster: &Cluster, stamps: &std::path::Path) {
 
 /// [`deploy_one_node`] with a minimum of `min` instances.
 fn deploy_one_node_min(cluster: &Cluster, stamps: &std::path::Path, min: u32) {
+    let deployed = write_and_deploy_one_node(cluster, stamps, min);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+}
+
+/// The files of the one-node service, and the deploy's result as it is.
+fn write_and_deploy_one_node(cluster: &Cluster, stamps: &std::path::Path, min: u32) -> common::Ran {
     let dir: PathBuf = cluster.dir().join("projects").join(SPACE);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -387,8 +393,7 @@ fn deploy_one_node_min(cluster: &Cluster, stamps: &std::path::Path, min: u32) {
         ),
     )
     .unwrap();
-    let deployed = cluster.cli("admin", Some(&dir), &["deploy"], None);
-    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    cluster.cli("admin", Some(&dir), &["deploy"], None)
 }
 
 /// The lines of the stamps: the time and the process id.
@@ -658,7 +663,9 @@ fn a_backend_without_a_deadline_serves_a_space_on_one_node_from_no_node() {
         return;
     };
     let stamps = cluster.dir().join("stamps.txt");
-    deploy_one_node(&cluster, &stamps);
+    // The deployment cannot make an instance ready: it fails.
+    let deployed = write_and_deploy_one_node(&cluster, &stamps, 1);
+    assert_ne!(deployed.code, 0, "{}", deployed.all());
     std::thread::sleep(Duration::from_secs(45));
     for index in 0..NODES {
         assert_ne!(
