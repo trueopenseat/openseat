@@ -761,6 +761,18 @@ impl<S: Store + 'static> Deployer<S> {
                     ))
                 })?,
         };
+        // A version of the next release, which this release cannot read, is
+        // like a store that cannot be read: the run is kept and its context
+        // is read again, by a node that understands the version (C13, §7).
+        if let Some(column) = version.not_understood {
+            return Err(ContextError::Unread(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "version {} was written by a newer release: its {column} cannot be read here",
+                    version.number
+                ),
+            )));
+        }
         let job = version
             .plan
             .job()
