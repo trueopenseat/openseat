@@ -348,12 +348,13 @@ async fn sixteen_claims_without_the_lock_pass_the_maximum_of_four() {
 // ---------------------------------------------------------------------
 // The fence (C96).
 
-/// A claim through the handle of a member that is ended before the claim
-/// commits writes nothing: the server's check of the member's row at the
-/// commit refuses it, though the claim was decided while the member
-/// stood.
+/// A claim through the handle of a member holds the member's lock, shared,
+/// from the read of the member's state to its commit: the declaration that
+/// the member is gone waits for it, and the claim, decided while the member
+/// stood, commits first (piece 5.2e1). A claim that comes after the
+/// declaration reads the member as gone and is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_claim_of_a_member_ended_meanwhile_commits_nothing() {
+async fn a_claim_comes_before_the_declaration_that_waits_for_it() {
     let Some(case) = case().await else { return };
     let store = case
         .open_patient_as("a5210000000000000000000000000001")
@@ -361,6 +362,7 @@ async fn a_claim_of_a_member_ended_meanwhile_commits_nothing() {
     let other = case
         .open_patient_as("b5210000000000000000000000000002")
         .await;
+    let mut watcher = case.admin().await;
     let janitor = a_member(&other).await;
     let lease = held(&other, &janitor.id).await;
     let member = a_member(&store).await;
@@ -379,19 +381,21 @@ async fn a_claim_of_a_member_ended_meanwhile_commits_nothing() {
         tokio::spawn(async move { handle.claim_place(&claim).await })
     };
     reached(&mut pause, "the claim came to its commit").await;
-    // The claim has not asked for the member's lock yet: the declaration
-    // does not wait.
-    assert!(
-        other
-            .declare_gone(&member.id, beat_at, &lease)
-            .await
-            .unwrap()
-    );
+    // The claim holds the member's lock: the declaration waits for it.
+    let declaring = {
+        let (other, id, lease) = (other.clone(), member.id.clone(), lease.clone());
+        tokio::spawn(async move { other.declare_gone(&id, beat_at, &lease).await })
+    };
+    until_waiting(&mut watcher, &case, 1).await;
+    assert!(!declaring.is_finished());
     pause.release();
-    unavailable(claiming.await.unwrap());
+    assert_eq!(claiming.await.unwrap().unwrap(), Claimed::Yes);
+    assert!(declaring.await.unwrap().unwrap());
     let entries = other.entries_of(space).await.unwrap();
-    assert_eq!(total(&entries), 1, "{entries:?}");
-    // Nor does any later call through the handle.
+    assert_eq!(total(&entries), 2, "{entries:?}");
+    // A claim after the declaration is refused, and so is any later call
+    // through the handle.
+    assert_eq!(handle.claim_place(&claim).await.unwrap(), Claimed::Full);
     unavailable(
         handle
             .release_place(&member.id, space, version, 0, None)
@@ -399,7 +403,7 @@ async fn a_claim_of_a_member_ended_meanwhile_commits_nothing() {
     );
     unavailable(handle.set_own_entries(&member.id, &[]).await);
     unavailable(handle.raise_wanted(space, 0).await);
-    assert_eq!(total(&other.entries_of(space).await.unwrap()), 1);
+    assert_eq!(total(&other.entries_of(space).await.unwrap()), 2);
     assert_eq!(other.wanted_of(&[space]).await.unwrap(), vec![(space, 0)]);
     // What it claimed before goes when it is cleaned.
     let report = other
@@ -407,7 +411,7 @@ async fn a_claim_of_a_member_ended_meanwhile_commits_nothing() {
         .await
         .unwrap()
         .expect("the member is cleaned");
-    assert_eq!((report.places, report.bound), (1, 0));
+    assert_eq!((report.places, report.bound), (2, 0));
     assert_eq!(other.entries_of(space).await.unwrap(), Vec::new());
     no_deadlock(&[&store, &other]);
 }
@@ -485,14 +489,11 @@ async fn a_claim_and_the_member_s_succession_meet_no_deadlock() {
             // The claim was the member's while it stood, and moved.
             assert_eq!(claimed.unwrap(), Claimed::Yes);
             assert_eq!(entries[0].count, 2);
-        } else if holds {
-            // The claim waited for the row of the space the member held,
-            // which the succession had locked first; the member was
-            // replaced when it came to look at the row.
-            assert_eq!(claimed.unwrap(), Claimed::Full);
-            assert_eq!(entries[0].count, 1);
         } else {
-            unavailable(claimed);
+            // The claim waited for the entry's row, which the succession
+            // had locked first; the member was replaced when it came to
+            // look at its state.
+            assert_eq!(claimed.unwrap(), Claimed::Full);
             assert_eq!(entries[0].count, 1);
         }
     }
@@ -537,13 +538,19 @@ async fn a_claim_and_the_member_s_cleaning_meet_no_deadlock() {
             let mut pause = store.pause("claim_place", Point::BeforeCommit);
             let claiming = tokio::spawn(claiming);
             reached(&mut pause, "the claim came to its commit").await;
-            declared(&as_janitor).await;
-            let cleaning = tokio::spawn(cleaning);
-            // The cleaning waits for the entry's row.
+            // The declaration waits for the member's lock, which the
+            // claim holds, shared.
+            let declaring = {
+                let (by, lease) = (as_janitor.clone(), lease.clone());
+                let id = member.id.clone();
+                tokio::spawn(async move { by.declare_gone(&id, beat_at, &lease).await })
+            };
             until_waiting(&mut watcher, &case, 1).await;
-            assert!(!cleaning.is_finished());
+            assert!(!declaring.is_finished());
             pause.release();
-            (claiming.await.unwrap(), cleaning.await.unwrap())
+            let claimed = claiming.await.unwrap();
+            assert!(declaring.await.unwrap().unwrap());
+            (claimed, tokio::spawn(cleaning).await.unwrap())
         } else {
             declared(&as_janitor).await;
             let mut pause = other.pause("clean_member", Point::BeforeCommit);
@@ -557,13 +564,15 @@ async fn a_claim_and_the_member_s_cleaning_meet_no_deadlock() {
             pause.release();
             (claimed, cleaning.await.unwrap())
         };
+        let report = cleaned.unwrap().expect("the member is cleaned");
         if claim_first {
-            unavailable(claimed);
+            // The claim was decided while the member stood: it commits.
+            assert_eq!(claimed.unwrap(), Claimed::Yes);
+            assert_eq!(report.places, 2);
         } else {
             assert_eq!(claimed.unwrap(), Claimed::Full);
+            assert_eq!(report.places, 1);
         }
-        let report = cleaned.unwrap().expect("the member is cleaned");
-        assert_eq!(report.places, 1);
         assert_eq!(other.entries_of(space).await.unwrap(), Vec::new());
     }
     no_deadlock(&[&store, &other]);
@@ -613,15 +622,17 @@ async fn a_claim_and_the_member_s_orderly_stop_meet_no_deadlock() {
             let mut pause = store.pause("claim_place", Point::BeforeCommit);
             let claiming = tokio::spawn(claiming);
             reached(&mut pause, "the claim came to its commit").await;
-            let left = tokio::time::timeout(Duration::from_secs(30), leaving)
-                .await
-                .expect("the stop waits for a row a claim holds");
-            assert!(left.unwrap());
+            // The stop waits for the member's lock, which the claim holds,
+            // shared; the claim commits first, and the stop removes what
+            // the member has.
+            let leaving = tokio::spawn(leaving);
+            until_waiting(&mut watcher, &case, 1).await;
+            assert!(!leaving.is_finished());
             pause.release();
-            unavailable(claiming.await.unwrap());
-            // The row the claim held is left, and counts for nothing.
+            assert_eq!(claiming.await.unwrap().unwrap(), Claimed::Yes);
+            assert!(leaving.await.unwrap().unwrap());
             let entries = other.entries_of(space).await.unwrap();
-            assert_eq!(total(&entries), 1, "{entries:?}");
+            assert_eq!(total(&entries), 0, "{entries:?}");
             let late = asked(&janitor.id, space, version, 1);
             assert_eq!(other.claim_place(&late).await.unwrap(), Claimed::Yes);
             // It goes with the member's row.
@@ -644,7 +655,8 @@ async fn a_claim_and_the_member_s_orderly_stop_meet_no_deadlock() {
             assert!(!claiming.is_finished());
             pause.release();
             assert!(leaving.await.unwrap().unwrap());
-            unavailable(claiming.await.unwrap());
+            // The member that stopped is read as ended, in the body.
+            assert_eq!(claiming.await.unwrap().unwrap(), Claimed::Full);
             assert_eq!(other.entries_of(space).await.unwrap(), Vec::new());
         }
     }
@@ -759,11 +771,21 @@ async fn a_draining_member_with_a_bound_instance_and_no_entry_counts_for_the_con
     .execute(&mut admin)
     .await
     .unwrap();
+    // The member that drains is not the last that is active; the other
+    // one stops, and the confirmation is in.
+    let gamma = joined(&store, "gamma").await;
+    store
+        .confirm_several_nodes(openseat_types::id::UserId::new())
+        .await
+        .unwrap();
+    assert!(store.witness_member(&gamma.id, &alpha.id).await.unwrap());
+    store.activate_member(&gamma.id).await.unwrap();
     assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    assert!(store.leave_member(&gamma.id, false).await.unwrap());
     let beta = joined(&store, "beta").await;
     assert_eq!(
         store.activate_member(&beta.id).await.unwrap(),
-        MemberActivated::Unconfirmed,
+        MemberActivated::NotSeen,
         "the draining member still has a user's own instance"
     );
     sqlx::query("DELETE FROM bound_instances WHERE node_id = $1")
@@ -771,8 +793,55 @@ async fn a_draining_member_with_a_bound_instance_and_no_entry_counts_for_the_con
         .execute(&mut admin)
         .await
         .unwrap();
-    assert_ne!(
+    assert_eq!(
         store.activate_member(&beta.id).await.unwrap(),
-        MemberActivated::Unconfirmed
+        MemberActivated::Yes
     );
+}
+
+// ---------------------------------------------------------------------
+// A drain and a claim (stage 5, piece 5.2e1).
+
+/// M-a: a claim reads the member's state under the member's lock, shared,
+/// to its commit. A drain that comes between the read and the commit
+/// waits for it, so that no claim commits for a member that drains
+/// first; the next claim reads the drain and is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_waits_for_a_claim_that_read_the_member_as_active() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a5210000000000000000000000000051")
+        .await;
+    let other = case
+        .open_patient_as("b5210000000000000000000000000052")
+        .await;
+    let mut watcher = case.admin().await;
+    let alpha = a_member(&store).await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = a_member(&store).await;
+    store
+        .confirm_several_nodes(openseat_types::id::UserId::new())
+        .await
+        .unwrap();
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    store.activate_member(&beta.id).await.unwrap();
+    let space = a_space(&store).await;
+    let version = VersionId::new();
+    let claim = asked(&alpha.id, space, version, 4);
+    let mut pause = store.pause("claim_place", Point::BeforeCommit);
+    let claiming = {
+        let (store, claim) = (store.clone(), claim.clone());
+        tokio::spawn(async move { store.claim_place(&claim).await })
+    };
+    reached(&mut pause, "the claim came to its commit").await;
+    let draining = {
+        let (other, node) = (other.clone(), alpha.id.clone());
+        tokio::spawn(async move { other.drain_member(&node, None).await })
+    };
+    until_waiting(&mut watcher, &case, 1).await;
+    pause.release();
+    assert_eq!(claiming.await.unwrap().unwrap(), Claimed::Yes);
+    assert!(draining.await.unwrap().unwrap());
+    assert_ne!(store.claim_place(&claim).await.unwrap(), Claimed::Yes);
+    no_deadlock(&[&store, &other]);
 }

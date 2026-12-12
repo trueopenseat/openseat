@@ -255,14 +255,14 @@ const ACTIVE_MEMBER: &str = "SELECT 1 AS member FROM nodes
 
 /// Renews a lease its holder has (`$1` its name, `$2` the holder, `$3` the
 /// time to live in ms), when it has not run out and the holder is a
-/// member that is `active` or `draining`. It takes no lease that is free.
+/// member that is `active` or `joining`, not one that drains. It takes no lease that is free.
 pub(crate) const RENEW_LEASE: &str = "UPDATE leases SET expires_at = now.t + $3,
         updated_at = now.t,
         revision = revision + 1
     FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
     WHERE name = $1 AND holder = $2 AND expires_at > now.t
       AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = $2 AND n.ended_at IS NULL
-                    AND n.state IN ('active', 'draining'))
+                    AND n.state IN ('active', 'joining'))
     RETURNING fencing";
 
 /// Gives up the lease `$1` when `$2` holds it, whatever its number
@@ -395,18 +395,12 @@ impl LeaseRepo for PgStore {
                     ))
                 })
                 .await?;
-            // For the handle's own member the check at the commit takes
-            // the member's lock, last, as for every write of a member
-            // (C94). For another node the lock is taken here, shared,
-            // after the lease's row as a writer "under" a lease takes
-            // them, and held to the end.
-            let own = self
-                .fence
-                .member()
-                .is_some_and(|(id, _)| id == node.as_str());
-            if !own {
-                tx.lock_member_shared(node.as_str()).await?;
-            }
+            // The member's lock is taken here, shared, after the lease's
+            // row as a writer "under" a lease takes them, and held to the
+            // end: a drain that commits between the read of the member's
+            // state and this commit waits for it, and is read by the
+            // next take (piece 5.2e1).
+            tx.lock_member_shared(node.as_str()).await?;
             if tx
                 .optional(sql(ACTIVE_MEMBER).bind(node.as_str()), |_| Ok(()))
                 .await?
@@ -449,6 +443,8 @@ impl LeaseRepo for PgStore {
         crate::repo::check_name(node.as_str())?;
         let ttl = super::members::ms(ttl);
         with_retry!(self, "renew_lease", |tx| {
+            // The state is read under the member's lock, shared.
+            tx.lock_member_shared(node.as_str()).await?;
             let fencing = tx
                 .optional(
                     sql(RENEW_LEASE).bind(name).bind(node.as_str()).bind(ttl),

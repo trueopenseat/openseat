@@ -166,8 +166,24 @@ const BEAT: &str = "INSERT INTO node_beats (node_id, beat_at, published)
         beat_at = excluded.beat_at,
         published = COALESCE(excluded.published, node_beats.published)";
 
-const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = ?2
+/// No check that another member is active is made here: a SQLite database
+/// has the one member that holds its file, and a drain there is its own.
+const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = ?2, drained_at = ?3
     WHERE id = ?1 AND state = 'active'";
+
+/// The newest row of the node's name before the member `?1`: its state,
+/// and whether and how it was draining.
+const EARLIER_ROW: &str = "SELECT e.state, e.drained_at, e.drain_deadline
+    FROM nodes e JOIN nodes n ON n.id = ?1 AND e.name = n.name AND e.id < n.id
+    ORDER BY e.id DESC LIMIT 1";
+
+/// Activates the member `?1` into the drain of its node's earlier member,
+/// declared gone (`?2` its deadline, `?3` when it was drained).
+const ACTIVATE_DRAINING: &str = "UPDATE nodes
+    SET state = 'draining', drain_deadline = ?2, drained_at = ?3
+    WHERE id = ?1 AND state = 'joining'";
+
+const DEADLINE_OF: &str = "SELECT drain_deadline FROM nodes WHERE id = ?1";
 
 const UNCLEANED_NAME: &str = "SELECT name FROM nodes
     WHERE id = ?1 AND ended_at IS NOT NULL AND cleaned_at IS NULL";
@@ -218,7 +234,7 @@ const RENEW_LEASE: &str = "UPDATE leases SET expires_at = ?4 + ?3, updated_at = 
         revision = revision + 1
     WHERE name = ?1 AND holder = ?2 AND expires_at > ?4
       AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = ?2 AND n.ended_at IS NULL
-                    AND n.state IN ('active', 'draining'))
+                    AND n.state IN ('active', 'joining'))
     RETURNING fencing";
 
 const DROP_LEASE_OF: &str = "UPDATE leases SET expires_at = ?3, updated_at = ?3,
@@ -281,6 +297,7 @@ fn member_from(row: &SqliteRow) -> StoreResult<Member> {
         last_beat_at: get(row, "last_beat_at")?,
         cleaned_at: get(row, "cleaned_at")?,
         drain_deadline: get(row, "drain_deadline")?,
+        drained_at: get(row, "drained_at")?,
     })
 }
 
@@ -791,7 +808,17 @@ impl MemberRepo for SqliteStore {
         };
         match state {
             MemberState::Joining => {}
-            MemberState::Active | MemberState::Draining => return Ok(MemberActivated::Yes),
+            MemberState::Active => return Ok(MemberActivated::Yes),
+            MemberState::Draining => {
+                let deadline = fetch_opt(
+                    q(DEADLINE_OF).bind(id.as_str().to_owned()),
+                    &mut *tx,
+                    |row| get::<Option<Millis>>(row, "drain_deadline"),
+                )
+                .await?
+                .flatten();
+                return Ok(MemberActivated::Draining(deadline));
+            }
             MemberState::Gone | MemberState::Left => return Ok(MemberActivated::Ended),
         }
         let other_active = fetch_opt(
@@ -815,6 +842,36 @@ impl MemberRepo for SqliteStore {
         }
         if seen_by.is_none() && other_active {
             return Ok(MemberActivated::NotSeen);
+        }
+        let earlier = fetch_opt(
+            q(EARLIER_ROW).bind(id.as_str().to_owned()),
+            &mut *tx,
+            |row| {
+                Ok((
+                    get::<String>(row, "state")?,
+                    get::<Option<Millis>>(row, "drained_at")?,
+                    get::<Option<Millis>>(row, "drain_deadline")?,
+                ))
+            },
+        )
+        .await?;
+        if let Some((state, Some(drained_at), deadline)) = earlier
+            && state == "gone"
+        {
+            let changed = execute(
+                q(ACTIVATE_DRAINING)
+                    .bind(id.as_str().to_owned())
+                    .bind(deadline)
+                    .bind(drained_at),
+                &mut *tx,
+            )
+            .await?;
+            tx.commit().await.map_err(map_error)?;
+            return Ok(if changed == 1 {
+                MemberActivated::Draining(deadline)
+            } else {
+                MemberActivated::Ended
+            });
         }
         let changed = execute(q(ACTIVATE).bind(id.as_str().to_owned()), &mut *tx).await?;
         tx.commit().await.map_err(map_error)?;
@@ -896,7 +953,10 @@ impl MemberRepo for SqliteStore {
 
     async fn drain_member(&self, id: &NodeId, deadline: Option<Millis>) -> StoreResult<bool> {
         let drained = execute(
-            q(DRAIN).bind(id.as_str().to_owned()).bind(deadline),
+            q(DRAIN)
+                .bind(id.as_str().to_owned())
+                .bind(deadline)
+                .bind(now_ms()),
             &self.writer,
         )
         .await?;

@@ -2464,20 +2464,25 @@ pub async fn the_confirmation_counts_a_draining_member_that_runs_instances<S: St
             .unwrap(),
         Claimed::Yes
     );
+    // The member that drains is not the last that is active; the other
+    // one stops, and the confirmation is in: what a second node waits for
+    // is then to be seen by a member that counts.
+    let gamma = further(store, "gamma", &alpha).await;
     assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    assert!(store.leave_member(&gamma.id, false).await.unwrap());
     let beta = joined(store, "beta").await;
     assert_eq!(
         store.activate_member(&beta.id).await.unwrap(),
-        MemberActivated::Unconfirmed,
+        MemberActivated::NotSeen,
         "the draining member still runs an instance"
     );
     store
         .release_place(&alpha.id, site, version, 0, None)
         .await
         .unwrap();
-    assert_ne!(
+    assert_eq!(
         store.activate_member(&beta.id).await.unwrap(),
-        MemberActivated::Unconfirmed,
+        MemberActivated::Yes,
         "nothing runs on the draining member any more"
     );
 }
@@ -2497,20 +2502,22 @@ pub async fn the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_in
         ..asked(&alpha, site, version, 0, (4, 0), ClaimReason::Demand)
     };
     assert_eq!(store.claim_place(&own).await.unwrap(), Claimed::Yes);
+    let gamma = further(store, "gamma", &alpha).await;
     assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    assert!(store.leave_member(&gamma.id, false).await.unwrap());
     let beta = joined(store, "beta").await;
     assert_eq!(
         store.activate_member(&beta.id).await.unwrap(),
-        MemberActivated::Unconfirmed,
+        MemberActivated::NotSeen,
         "the draining member still runs a user's own instance"
     );
     store
         .release_place(&alpha.id, site, version, 0, Some(ada))
         .await
         .unwrap();
-    assert_ne!(
+    assert_eq!(
         store.activate_member(&beta.id).await.unwrap(),
-        MemberActivated::Unconfirmed
+        MemberActivated::Yes
     );
 }
 

@@ -162,6 +162,10 @@ const OWN: &str = "SELECT count FROM placement_entries
       AND version_id = ?3 AND wanted = ?4";
 
 /// The entries of the member `?2` in the space `?1`.
+/// Whether the member `?2` has a run of the space `?1` going.
+const RUNNING_OF_SPACE: &str = "SELECT 1 AS running FROM runs
+    WHERE space_id = ?1 AND node_id = ?2 AND state = 'running' LIMIT 1";
+
 const OWN_OF_SPACE: &str = "SELECT space_id, owner_id, version_id, wanted, count
     FROM placement_entries
     WHERE space_id = ?1 AND owner_kind = 'node' AND owner_id = ?2
@@ -952,6 +956,26 @@ impl PlacementRepo for SqliteStore {
     async fn free_drained_holder(&self, space: SpaceId, node: &NodeId) -> StoreResult<bool> {
         let space = space.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let standing = fetch_opt(
+            q(STATE_OF).bind(node.as_str().to_owned()),
+            &mut *tx,
+            |row| word(row, "state", MemberState::parse),
+        )
+        .await?;
+        if standing != Some(MemberState::Draining) {
+            return Ok(false);
+        }
+        let running = fetch_opt(
+            q(RUNNING_OF_SPACE)
+                .bind(space.clone())
+                .bind(node.as_str().to_owned()),
+            &mut *tx,
+            |_| Ok(()),
+        )
+        .await?;
+        if running.is_some() {
+            return Ok(false);
+        }
         let own = fetch_list(
             q(OWN_OF_SPACE)
                 .bind(space.clone())

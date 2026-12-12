@@ -226,7 +226,11 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("mark_left", Kind::R, Guard::First(leases::MARK_LEFT)),
     ("hold_lease", Kind::C, Guard::First(leases::PLACE_LEASE)),
     ("drop_lease", Kind::R, Guard::First(leases::DROP_LEASE)),
-    ("renew_lease", Kind::R, Guard::First(leases::RENEW_LEASE)),
+    (
+        "renew_lease",
+        Kind::K,
+        Guard::First(leases::MEMBER_GATE_SHARED),
+    ),
     (
         "drop_lease_of",
         Kind::R,
@@ -244,7 +248,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::Advisory("member"),
     ),
     ("beat", Kind::R, Guard::First(members::BEAT)),
-    ("drain_member", Kind::K, Guard::Advisory("member")),
+    ("drain_member", Kind::K, Guard::Advisory("schema")),
     ("declare_gone", Kind::K, Guard::Advisory("member")),
     (
         "clean_member",

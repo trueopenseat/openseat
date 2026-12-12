@@ -168,6 +168,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         32,
         include_str!("../../migrations/sqlite/0032_deployment_told.sql"),
     ),
+    (33, include_str!("../../migrations/sqlite/0033_drained.sql")),
 ];
 
 /// A store over one SQLite file.

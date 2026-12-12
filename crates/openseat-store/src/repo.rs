@@ -1429,8 +1429,9 @@ pub trait LeaseRepo: Send + Sync {
     /// Renews the lease `name` for the member `node`, for `ttl` from now,
     /// and only that: a lease that is free, has run out or is another
     /// member's is not taken, and the answer is `None` (stage 5, piece
-    /// 5.2e1). The number is kept. A member that is `active` or
-    /// `draining` may renew what it holds; an ended one may not.
+    /// 5.2e1). The number is kept. A member that is `active` or `joining`
+    /// may renew what it holds; one that drains, or is ended, may not. The
+    /// state is read under the member's lock, shared.
     fn renew_lease(
         &self,
         name: &str,
@@ -1549,6 +1550,12 @@ pub trait MemberRepo: Send + Sync {
     /// its file, or no other member is active. When another member is
     /// active and the confirmation of C98 is not recorded, the answer is
     /// [`MemberActivated::Unconfirmed`] and the member stays `joining`.
+    ///
+    /// When the newest earlier row of the member's name is `gone` and was
+    /// drained, the member becomes `draining` in the same transaction,
+    /// with the deadline of that row ([`MemberActivated::Draining`]): a
+    /// rejoin does not undo a drain, and the row is never `active` in
+    /// between (stage 5, piece 5.2e1).
     fn activate_member(
         &self,
         id: &NodeId,
@@ -1576,9 +1583,14 @@ pub trait MemberRepo: Send + Sync {
         published: Option<&str>,
     ) -> impl Future<Output = StoreResult<Beaten>> + Send;
 
-    /// Moves an `active` member to `draining`, with its deadline. Whether
-    /// it did: false in every other state, `draining` included. There is
-    /// no way back (C109).
+    /// Moves an `active` member to `draining`, with its deadline, and
+    /// records when (`drained_at`). Whether it did: false in every other
+    /// state, `draining` included, and false when no other member is
+    /// `active`: the last member that works is not drained. That is read
+    /// in the transaction, under the schema's guard, so that of two drains
+    /// of the last two active members one is refused (stage 5, piece
+    /// 5.2e1). A SQLite database has one member and makes no such check. There
+    /// is no way back (C109).
     fn drain_member(
         &self,
         id: &NodeId,

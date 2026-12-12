@@ -153,6 +153,10 @@ const OWN: &str = "SELECT count FROM placement_entries
       AND version_id = $3 AND wanted = $4";
 
 /// The entries of the member `$2` in the space `$1`.
+/// Whether the member `$2` has a run of the space `$1` going.
+const RUNNING_OF_SPACE: &str = "SELECT 1 AS running FROM runs
+    WHERE space_id = $1 AND node_id = $2 AND state = 'running' LIMIT 1";
+
 const OWN_OF_SPACE: &str = "SELECT space_id, owner_id, version_id, wanted, count
     FROM placement_entries
     WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
@@ -486,6 +490,9 @@ async fn facts_in(tx: &mut Tx<'_>, space: &str, node: &str, user: Option<&str>) 
         .optional(sql(SPACE_EXISTS).bind(space), found)
         .await?
         .is_some();
+    // The member's state is read under its lock, shared, to the commit: a
+    // drain cannot commit between the read and the commit (piece 5.2e1).
+    tx.lock_member_shared(node).await?;
     let standing = tx.optional(sql(STATE_OF).bind(node), state_from).await?;
     let held = tx.all(sql(COUNTED).bind(space), held_from).await?;
     let bound = match user {
@@ -1046,6 +1053,26 @@ impl PlacementRepo for PgStore {
         let space = space.to_string();
         with_retry!(self, "free_drained_holder", |tx| {
             tx.guard_placement(&space).await?;
+            // Only a member that drains gives up a place, and the state is
+            // read under the member's lock (piece 5.2e1).
+            tx.lock_member_shared(node.as_str()).await?;
+            let standing = tx
+                .optional(sql(STATE_OF).bind(node.as_str()), state_from)
+                .await?;
+            if standing != Some(MemberState::Draining) {
+                return Ok(End::Commit(false));
+            }
+            // A run of the space that goes keeps the place too.
+            if tx
+                .optional(
+                    sql(RUNNING_OF_SPACE).bind(&space).bind(node.as_str()),
+                    found,
+                )
+                .await?
+                .is_some()
+            {
+                return Ok(End::Commit(false));
+            }
             // Nothing of the space may be counted at the node: an instance
             // counts until it is retired.
             let own = tx

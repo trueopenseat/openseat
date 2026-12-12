@@ -213,6 +213,8 @@ const UNFINISHED_OF: &str = "SELECT 1 AS named
 
 const STATE_OF: &str = "SELECT state, seen_by FROM nodes WHERE id = $1";
 
+const DEADLINE_OF: &str = "SELECT drain_deadline FROM nodes WHERE id = $1";
+
 /// A member that is active, or that drains and still runs instances
 /// (C157, C158(4)): the confirmation of a second node counts both, and
 /// users' own instances are instances.
@@ -260,8 +262,27 @@ pub(crate) const BEAT: &str = "UPDATE node_beats b
     WHERE b.node_id = $1 AND n.id = b.node_id AND n.ended_at IS NULL
     RETURNING n.state, b.beat_at";
 
-const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = $2
+const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = $2,
+        drained_at = (extract(epoch FROM clock_timestamp()) * 1000)::bigint
     WHERE id = $1 AND state = 'active'";
+
+/// Another member that is active: a node is not drained when it is the
+/// last one that works (stage 5, piece 5.2e1). Read under the schema's
+/// guard, as the drain's write is made.
+const ANOTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
+    WHERE id <> $1 AND state = 'active' LIMIT 1";
+
+/// The newest row of the node's name before the member `$1`: its state,
+/// and whether and how it was draining.
+const EARLIER_ROW: &str = "SELECT e.state, e.drained_at, e.drain_deadline
+    FROM nodes e JOIN nodes n ON n.id = $1 AND e.name = n.name AND e.id < n.id
+    ORDER BY e.id DESC LIMIT 1";
+
+/// Activates the member `$1` into the drain of its node's earlier member,
+/// declared gone (`$2` its deadline, `$3` when it was drained).
+const ACTIVATE_DRAINING: &str = "UPDATE nodes
+    SET state = 'draining', drain_deadline = $2, drained_at = $3
+    WHERE id = $1 AND state = 'joining'";
 
 /// The ended row that is not cleaned, locked, so that of two cleanings,
 /// or a cleaning and a succession, one goes first. Both take it after the
@@ -355,6 +376,7 @@ pub(crate) fn member_from(row: &PgRow) -> StoreResult<Member> {
         last_beat_at: get(row, "last_beat_at")?,
         cleaned_at: get(row, "cleaned_at")?,
         drain_deadline: get(row, "drain_deadline")?,
+        drained_at: get(row, "drained_at")?,
     })
 }
 
@@ -712,8 +734,15 @@ async fn activate_in(tx: &mut Tx<'_>, id: &str) -> TxResult<End<MemberActivated>
     };
     match MemberState::parse(&state) {
         Some(MemberState::Joining) => {}
-        Some(MemberState::Active | MemberState::Draining) => {
-            return Ok(End::Rollback(MemberActivated::Yes));
+        Some(MemberState::Active) => return Ok(End::Rollback(MemberActivated::Yes)),
+        Some(MemberState::Draining) => {
+            let deadline = tx
+                .optional(sql(DEADLINE_OF).bind(id), |row| {
+                    get::<Option<Millis>, _>(row, "drain_deadline")
+                })
+                .await?
+                .flatten();
+            return Ok(End::Rollback(MemberActivated::Draining(deadline)));
         }
         Some(MemberState::Gone | MemberState::Left) => {
             return Ok(End::Rollback(MemberActivated::Ended));
@@ -739,6 +768,34 @@ async fn activate_in(tx: &mut Tx<'_>, id: &str) -> TxResult<End<MemberActivated>
     }
     if seen_by.is_none() && other_active {
         return Ok(End::Rollback(MemberActivated::NotSeen));
+    }
+    // A node whose earlier member was draining and was declared gone comes
+    // back draining, with the deadline it had: the row is never `active`
+    // in between (C109, piece 5.2e1).
+    let earlier: Option<(String, Option<Millis>, Option<Millis>)> = tx
+        .optional(sql(EARLIER_ROW).bind(id), |row| {
+            Ok((
+                get(row, "state")?,
+                get(row, "drained_at")?,
+                get(row, "drain_deadline")?,
+            ))
+        })
+        .await?;
+    if let Some((state, Some(drained_at), deadline)) = earlier
+        && state == "gone"
+    {
+        let done = tx
+            .execute(
+                sql(ACTIVATE_DRAINING)
+                    .bind(id)
+                    .bind(deadline)
+                    .bind(drained_at),
+            )
+            .await?;
+        if done != 1 {
+            return Ok(End::Rollback(MemberActivated::Ended));
+        }
+        return Ok(End::Commit(MemberActivated::Draining(deadline)));
     }
     if tx.execute(sql(ACTIVATE).bind(id)).await? != 1 {
         return Ok(End::Rollback(MemberActivated::Ended));
@@ -907,7 +964,18 @@ impl MemberRepo for PgStore {
 
     async fn drain_member(&self, id: &NodeId, deadline: Option<Millis>) -> StoreResult<bool> {
         with_retry!(self, "drain_member", |tx| {
-            tx.guard_member_alone(id.as_str()).await?;
+            // The schema's guard first, as the join and the activation
+            // take it: of two drains of the last two active members, one
+            // sees the other's (stage 5, piece 5.2e1).
+            tx.guard_schema().await?;
+            tx.lock_member_alone(id.as_str()).await?;
+            if tx
+                .optional(sql(ANOTHER_ACTIVE).bind(id.as_str()), |_| Ok(()))
+                .await?
+                .is_none()
+            {
+                return Ok(End::Rollback(false));
+            }
             let drained = tx
                 .execute(sql(DRAIN).bind(id.as_str()).bind(deadline))
                 .await?;

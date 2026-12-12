@@ -1659,7 +1659,7 @@ async fn without_members_a_take_is_as_before() {
     // A schema at 20: a Hub takes the lease before it migrates.
     let mut admin = case.admin().await;
     sqlx::raw_sql(
-        "ALTER TABLE deployments DROP COLUMN notify_written; DELETE FROM schema_migrations WHERE number = 32; DROP TABLE notify_outbox; DROP TABLE space_notify; ALTER TABLE sources DROP COLUMN early_polled_at; ALTER TABLE sources DROP COLUMN poll_requested_at; ALTER TABLE runs DROP COLUMN hook_id; DROP TABLE space_hooks; DELETE FROM schema_migrations WHERE number = 31;
+        "ALTER TABLE nodes DROP COLUMN drained_at; DELETE FROM schema_migrations WHERE number = 33; ALTER TABLE deployments DROP COLUMN notify_written; DELETE FROM schema_migrations WHERE number = 32; DROP TABLE notify_outbox; DROP TABLE space_notify; ALTER TABLE sources DROP COLUMN early_polled_at; ALTER TABLE sources DROP COLUMN poll_requested_at; ALTER TABLE runs DROP COLUMN hook_id; DROP TABLE space_hooks; DELETE FROM schema_migrations WHERE number = 31;
          ALTER TABLE installation DROP COLUMN confirmed_by; ALTER TABLE installation DROP COLUMN confirmed_at;
          DELETE FROM schema_migrations WHERE number = 30;
          ALTER TABLE changes DROP COLUMN note; DELETE FROM schema_migrations WHERE number = 29;
@@ -1863,40 +1863,29 @@ async fn a_lease_taken_for_a_member_and_its_ending_wait_in_one_order() {
                 .any(|sql| sql.contains("FROM nodes\n    WHERE id = $1")),
             "the member's row is read: {sent:?}"
         );
-        // For another node the member's lock is taken in the body, after
-        // the lease's row; for the handle's own member only at the commit.
-        assert_eq!(
-            sent.iter().any(|sql| sql == MEMBER_GATE_SHARED),
-            !own,
-            "{sent:?}"
-        );
+        // The member's lock is taken in the body, after the lease's row,
+        // for another node and for the handle's own member alike: a drain
+        // cannot commit between the read of the state and the commit.
+        assert!(sent.iter().any(|sql| sql == MEMBER_GATE_SHARED), "{sent:?}");
         // The member leaves meanwhile, through a third handle.
         let leaving = {
             let (other, id) = (other.clone(), member.id.clone());
             tokio::spawn(async move { other.leave_member(&id, false).await })
         };
-        if own {
-            // Nothing of the member is locked yet: the leave is not held
-            // up, and the lease's commit is then refused by the check.
-            assert!(leaving.await.unwrap().unwrap());
-            pause.release();
-            unavailable(taking.await.unwrap());
-        } else {
-            // The leave waits for the member's lock, and for it alone.
-            until_waiting_for_a_lock(&mut watcher, &case, 1).await;
-            let waits: Vec<String> = sqlx::query_scalar(
-                "SELECT l.locktype FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-                 WHERE a.usename = $1 AND NOT l.granted",
-            )
-            .bind(&case.role)
-            .fetch_all(&mut watcher)
-            .await
-            .unwrap();
-            assert_eq!(waits, ["advisory"], "the leave waits for {waits:?}");
-            pause.release();
-            assert!(matches!(taking.await.unwrap().unwrap(), Leased::Held(_)));
-            assert!(leaving.await.unwrap().unwrap());
-        }
+        // The leave waits for the member's lock, and for it alone.
+        until_waiting_for_a_lock(&mut watcher, &case, 1).await;
+        let waits: Vec<String> = sqlx::query_scalar(
+            "SELECT l.locktype FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+             WHERE a.usename = $1 AND NOT l.granted",
+        )
+        .bind(&case.role)
+        .fetch_all(&mut watcher)
+        .await
+        .unwrap();
+        assert_eq!(waits, ["advisory"], "the leave waits for {waits:?}");
+        pause.release();
+        assert!(matches!(taking.await.unwrap().unwrap(), Leased::Held(_)));
+        assert!(leaving.await.unwrap().unwrap());
         assert_eq!(
             stored(&store, &member.id).await.state,
             MemberState::Left,
@@ -1910,7 +1899,7 @@ async fn a_lease_taken_for_a_member_and_its_ending_wait_in_one_order() {
             )
             .await
             .ok(),
-            if own { None } else { Some(Leased::NotAMember) },
+            Some(Leased::NotAMember),
             "own: {own}"
         );
     }
@@ -2393,4 +2382,143 @@ async fn an_ending_that_cleans_stores_one_time() {
         );
         earlier = *next;
     }
+}
+
+// ---------------------------------------------------------------------
+// A drain and what reads the member's state (stage 5, piece 5.2e1).
+
+/// Two members that are active: the first needs no witness.
+async fn two_active(store: &PgStore, tag: &str) -> (Member, Member) {
+    let first = joined(store, &format!("first-{tag}")).await;
+    assert_eq!(
+        store.activate_member(&first.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    let second = joined(store, &format!("second-{tag}")).await;
+    store
+        .confirm_several_nodes(openseat_types::id::UserId::new())
+        .await
+        .unwrap();
+    assert!(store.witness_member(&second.id, &first.id).await.unwrap());
+    assert_eq!(
+        store.activate_member(&second.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    (first, second)
+}
+
+/// M-a: a take of a lease reads the member's state and holds the member's
+/// lock, shared, to its commit. A drain that comes between the read and
+/// the commit waits for it, so that it cannot commit under a take that
+/// read the member as active; the next take reads the drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_waits_for_a_take_of_a_lease_that_read_the_member_as_active() {
+    let Some(case) = case().await else { return };
+    for method in ["hold_lease", "renew_lease"] {
+        let store = case
+            .open_patient_as(&format!(
+                "a113000000000000000000000000{}",
+                &random_hex()[..4]
+            ))
+            .await;
+        let other = case
+            .open_patient_as(&format!(
+                "b113000000000000000000000000{}",
+                &random_hex()[..4]
+            ))
+            .await;
+        let mut watcher = case.admin().await;
+        let (alpha, _beta) = two_active(&store, method).await;
+        let ttl = Duration::from_secs(60);
+        if method == "renew_lease" {
+            held(&store, "janitor", &alpha.id).await;
+        }
+        let mut pause = store.pause(method, Point::BeforeCommit);
+        let taking = {
+            let (store, node) = (store.clone(), alpha.id.clone());
+            tokio::spawn(async move {
+                if method == "hold_lease" {
+                    store
+                        .hold_lease("janitor", &node, ttl)
+                        .await
+                        .map(|leased| matches!(leased, Leased::Held(_)))
+                } else {
+                    store
+                        .renew_lease("janitor", &node, ttl)
+                        .await
+                        .map(|h| h.is_some())
+                }
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), pause.reached())
+            .await
+            .expect("the take came to its commit");
+        let draining = {
+            let (other, node) = (other.clone(), alpha.id.clone());
+            tokio::spawn(async move { other.drain_member(&node, None).await })
+        };
+        until_waiting_for_a_lock(&mut watcher, &case, 1).await;
+        assert_eq!(stored(&store, &alpha.id).await.state, MemberState::Active);
+        pause.release();
+        assert!(taking.await.unwrap().unwrap(), "{method}");
+        assert!(draining.await.unwrap().unwrap(), "{method}");
+        assert_eq!(stored(&store, &alpha.id).await.state, MemberState::Draining);
+        // The next take reads the drain.
+        let again = if method == "hold_lease" {
+            matches!(
+                store.hold_lease("janitor", &alpha.id, ttl).await.unwrap(),
+                Leased::Held(_)
+            )
+        } else {
+            store
+                .renew_lease("janitor", &alpha.id, ttl)
+                .await
+                .unwrap()
+                .is_some()
+        };
+        assert!(!again, "{method}");
+        // The members go, for the next round.
+        assert!(store.leave_member(&alpha.id, false).await.unwrap());
+        assert!(store.leave_member(&_beta.id, false).await.unwrap());
+        let retried = store.retried();
+        assert!(!retried.contains(&"40P01"), "a deadlock: {retried:?}");
+    }
+}
+
+/// M-d: of two drains of the only two active members, at once, one
+/// commits and the other is refused: they take the schema's guard, one
+/// after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_drains_of_the_only_two_active_members_do_not_both_commit() {
+    let Some(case) = case().await else { return };
+    let store = case
+        .open_patient_as("a1130000000000000000000000000041")
+        .await;
+    let other = case
+        .open_patient_as("b1130000000000000000000000000042")
+        .await;
+    let mut watcher = case.admin().await;
+    let (alpha, beta) = two_active(&store, "race").await;
+    let mut pause = store.pause("drain_member", Point::BeforeCommit);
+    let first = {
+        let (store, node) = (store.clone(), alpha.id.clone());
+        tokio::spawn(async move { store.drain_member(&node, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(30), pause.reached())
+        .await
+        .expect("the drain came to its commit");
+    let second = {
+        let (other, node) = (other.clone(), beta.id.clone());
+        tokio::spawn(async move { other.drain_member(&node, None).await })
+    };
+    // The second waits for the schema's guard.
+    until_waiting_for_a_lock(&mut watcher, &case, 1).await;
+    pause.release();
+    let answers = [
+        first.await.unwrap().unwrap(),
+        second.await.unwrap().unwrap(),
+    ];
+    assert_eq!(answers, [true, false]);
+    assert_eq!(stored(&store, &alpha.id).await.state, MemberState::Draining);
+    assert_eq!(stored(&store, &beta.id).await.state, MemberState::Active);
 }

@@ -2098,6 +2098,14 @@ pub async fn a_draining_member_takes_neither_a_run_nor_a_lease<S: Store>(store: 
         store.activate_member(&alpha.id).await.unwrap(),
         MemberActivated::Yes
     );
+    // The member that drains is not the last that is active.
+    let beta = super::members::joined(store, "beta").await;
+    super::members::confirmed(store).await;
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Yes
+    );
     let ttl = std::time::Duration::from_secs(60);
     // A renewal takes nothing that is free.
     assert_eq!(
@@ -2114,13 +2122,10 @@ pub async fn a_draining_member_takes_neither_a_run_nor_a_lease<S: Store>(store: 
         .expect("the holder renews");
     assert_eq!(renewed.fencing, held.fencing);
     assert!(store.drain_member(&alpha.id, None).await.unwrap());
-    // What it holds it may renew; it takes no other.
-    assert!(
-        store
-            .renew_lease("janitor", &alpha.id, ttl)
-            .await
-            .unwrap()
-            .is_some()
+    // It renews nothing, not even what it holds; it takes no other.
+    assert_eq!(
+        store.renew_lease("janitor", &alpha.id, ttl).await.unwrap(),
+        None
     );
     assert!(matches!(
         store.hold_lease("retention", &alpha.id, ttl).await.unwrap(),
@@ -2133,8 +2138,8 @@ pub async fn a_draining_member_takes_neither_a_run_nor_a_lease<S: Store>(store: 
             .unwrap(),
         None
     );
-    // It gives the lease up by name and holder; then a renewal takes
-    // nothing, and a second drop finds nothing.
+    // It gives the lease up by name and holder, and a second drop finds
+    // nothing.
     assert!(store.drop_lease_of("janitor", &alpha.id).await.unwrap());
     assert!(!store.drop_lease_of("janitor", &alpha.id).await.unwrap());
     assert_eq!(
@@ -2160,4 +2165,51 @@ pub async fn a_draining_member_takes_neither_a_run_nor_a_lease<S: Store>(store: 
             .unwrap(),
         Taken::NoRoom
     ));
+}
+
+/// [5.2e1, L-b] The holder of a one-node space is freed only while its
+/// member drains, and not while a run of the space goes on that member.
+pub async fn a_drained_holder_is_not_freed_while_its_run_goes<S: Store>(store: &S) {
+    use super::members::{confirmed, joined};
+    let w = world(store).await;
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = joined(store, "beta").await;
+    confirmed(store).await;
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    store.activate_member(&beta.id).await.unwrap();
+    let kept = TakeGate {
+        one: true,
+        ..room(3, Concurrency::Allow)
+    };
+    let row = run(&w.one, &w.ada);
+    store.insert_run(&row).await.unwrap();
+    let Taken::Yes(going) = store
+        .take_run(&started(&row, T0 + 1), &alpha.id, kept, false)
+        .await
+        .unwrap()
+    else {
+        panic!("an active member takes the run");
+    };
+    let space = w.report.id;
+    assert_eq!(
+        store.holder_of(space).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+    // A member that does not drain gives up no place.
+    assert!(!store.free_drained_holder(space, &alpha.id).await.unwrap());
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    // A run of the space goes on it.
+    assert!(!store.free_drained_holder(space, &alpha.id).await.unwrap());
+    assert_eq!(
+        store.holder_of(space).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+    let mut ended = going.clone();
+    ended.state = RunState::Succeeded;
+    ended.exit_code = Some(0);
+    ended.finished_at = Some(T0 + 5);
+    store.update_run(&ended, RunState::Running).await.unwrap();
+    assert!(store.free_drained_holder(space, &alpha.id).await.unwrap());
+    assert_eq!(store.holder_of(space).await.unwrap(), None);
 }

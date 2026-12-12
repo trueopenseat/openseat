@@ -431,7 +431,7 @@ cases! {
     members_a_host_mark_above_the_signed_range =>
         conformance::members::a_host_mark_above_the_signed_range,
     members_names_have_a_bound => conformance::members::names_have_a_bound,
-    members_draining_and_leaving => conformance::members::draining_and_leaving,
+    members_draining_and_leaving => conformance::members::draining_and_leaving_among_members,
     members_the_succession => conformance::members::the_succession,
     members_leases_of_members => conformance::members::leases_of_members,
     members_a_member_is_seen_declared_gone_and_cleaned =>
@@ -636,6 +636,12 @@ cases! {
         conformance::placement::a_drained_holder_is_freed_only_with_no_place_counted,
     runs_a_draining_member_takes_neither_a_run_nor_a_lease =>
         conformance::runs::a_draining_member_takes_neither_a_run_nor_a_lease,
+    runs_a_drained_holder_is_not_freed_while_its_run_goes =>
+        conformance::runs::a_drained_holder_is_not_freed_while_its_run_goes,
+    members_a_node_declared_gone_while_draining_comes_back_draining =>
+        conformance::members::a_node_declared_gone_while_draining_comes_back_draining,
+    members_the_last_active_member_is_not_drained =>
+        conformance::members::the_last_active_member_is_not_drained,
     placement_the_minimum_is_spread_one_place_per_node =>
         conformance::placement::the_minimum_is_spread_one_place_per_node,
     placement_entries_of_ended_members => conformance::placement::entries_of_ended_members,
@@ -983,6 +989,14 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
+fn migration_33_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0033_drained.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0033_drained.sql"));
+    assert_eq!(sqlite, ["ALTER TABLE nodes ADD COLUMN drained_at INTEGER"]);
+    assert_eq!(postgres, ["ALTER TABLE nodes ADD COLUMN drained_at bigint"]);
+}
+
+#[test]
 fn migration_32_is_sqlite_s_translated() {
     let sqlite = statements(include_str!(
         "../migrations/sqlite/0032_deployment_told.sql"
@@ -1104,7 +1118,9 @@ fn migration_18_is_sqlite_s_translated() {
 /// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "ALTER TABLE deployments DROP COLUMN notify_written;
+const UNDO_20: &str = "ALTER TABLE nodes DROP COLUMN drained_at;
+    DELETE FROM schema_migrations WHERE number = 33;
+    ALTER TABLE deployments DROP COLUMN notify_written;
     DELETE FROM schema_migrations WHERE number = 32;
     DROP TABLE notify_outbox;
     DROP TABLE space_notify;
@@ -1146,7 +1162,9 @@ const UNDO_20: &str = "ALTER TABLE deployments DROP COLUMN notify_written;
 /// Undoes migrations 30 to 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "ALTER TABLE deployments DROP COLUMN notify_written;
+const UNDO_18: &str = "ALTER TABLE nodes DROP COLUMN drained_at;
+    DELETE FROM schema_migrations WHERE number = 33;
+    ALTER TABLE deployments DROP COLUMN notify_written;
     DELETE FROM schema_migrations WHERE number = 32;
     DROP TABLE notify_outbox;
     DROP TABLE space_notify;
@@ -1232,7 +1250,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
     assert_eq!(
         applied,
         [
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33
         ]
     );
     assert_eq!(

@@ -550,7 +550,6 @@ where
     .await;
     boxed(members::a_host_mark_above_the_signed_range, &open().await).await;
     boxed(members::names_have_a_bound, &open().await).await;
-    boxed(members::draining_and_leaving, &open().await).await;
     boxed(members::the_succession, &open().await).await;
     boxed(members::leases_of_members, &open().await).await;
     if expect.several_members {
@@ -565,8 +564,10 @@ where
         )
         .await;
         boxed(members::joining_beside_other_members, &open().await).await;
+        boxed(members::draining_and_leaving_among_members, &open().await).await;
     } else {
         boxed(members::one_hub_on_its_database, &open().await).await;
+        boxed(members::draining_and_leaving, &open().await).await;
     }
     boxed(placement::a_claim_adds_one, &open().await).await;
     boxed(placement::the_first_claim_writes_the_holder, &open().await).await;
@@ -761,6 +762,21 @@ where
         .await;
         boxed(
             runs::a_draining_member_takes_neither_a_run_nor_a_lease,
+            &open().await,
+        )
+        .await;
+        boxed(
+            runs::a_drained_holder_is_not_freed_while_its_run_goes,
+            &open().await,
+        )
+        .await;
+        boxed(
+            members::the_last_active_member_is_not_drained,
+            &open().await,
+        )
+        .await;
+        boxed(
+            members::a_node_declared_gone_while_draining_comes_back_draining,
             &open().await,
         )
         .await;

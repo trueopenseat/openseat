@@ -2052,6 +2052,10 @@ pub struct Member {
     /// When what the member left in other tables was cleaned.
     pub cleaned_at: Option<Millis>,
     pub drain_deadline: Option<Millis>,
+    /// When the member was drained, by the database's clock. Kept on a
+    /// row that is declared gone: a node that rejoins after that comes back
+    /// draining (stage 5, piece 5.2e1).
+    pub drained_at: Option<Millis>,
 }
 
 /// A member's heartbeat row.
@@ -2127,8 +2131,12 @@ pub enum Joined {
 /// The answer of `activate_member`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberActivated {
-    /// The member is `active` (or was already, or is `draining`).
+    /// The member is `active` (or was already).
     Yes,
+    /// The member is `draining`, with this deadline: it was activated into
+    /// the drain that its node's earlier member, declared gone, was in, or
+    /// it was draining already (stage 5, piece 5.2e1).
+    Draining(Option<Millis>),
     /// Another member is active and none has seen this member's file yet.
     NotSeen,
     /// Another member is active, and nobody has confirmed that the

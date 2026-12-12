@@ -1004,6 +1004,7 @@ mod tests {
             last_beat_at: why.map(|_| T - MIN),
             cleaned_at: None,
             drain_deadline: None,
+            drained_at: None,
         }
     }
 

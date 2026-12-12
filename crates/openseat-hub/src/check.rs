@@ -3657,6 +3657,7 @@ mod tests {
             last_beat_at: None,
             cleaned_at: None,
             drain_deadline: None,
+            drained_at: None,
         };
         fn items(found: &std::collections::BTreeMap<String, String>) -> Vec<(&str, &str)> {
             found

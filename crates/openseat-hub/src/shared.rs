@@ -1868,6 +1868,7 @@ mod tests {
             last_beat_at: None,
             cleaned_at: None,
             drain_deadline: None,
+            drained_at: None,
         }
     }
 

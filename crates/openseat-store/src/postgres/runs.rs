@@ -574,7 +574,10 @@ impl RunRepo for PgStore {
             tx.guard_placement(&space).await?;
             // Only an `active` member takes a run: a member that drains,
             // or has not joined, is refused in the transaction, not by
-            // what it knows of itself (piece 5.2e1).
+            // what it knows of itself (piece 5.2e1). The state is read
+            // under the member's lock, shared, to the commit: a drain
+            // cannot commit between the read and the commit.
+            tx.lock_member_shared(node.as_str()).await?;
             if let Some(state) = tx
                 .optional(sql(MEMBER_STATE).bind(node.as_str()), |row| {
                     get::<String, _>(row, "state")
