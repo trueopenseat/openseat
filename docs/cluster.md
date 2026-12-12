@@ -315,6 +315,118 @@ The next start does not wait for it. A Hub stopped while a job runs
 leaves the row as `stopped_running`, and the next start on the host
 takes over from it.
 
+## Draining a node
+
+`openseat admin nodes drain <node> [--deadline 30s]` takes a node out of
+service without breaking what its visitors are doing. It is for an
+upgrade, a reboot or a removal. Only an administrator may run it, it
+needs a database server (a Hub on SQLite has one node and refuses it with
+`node.not_drainable`), and the node must be `active`; a node that is
+`joining`, `gone` or `left`, the only active node, and a name that is no
+node, are refused (`409 node.not_drainable`, `404`). That a node is the
+only active one is read by the database in the transaction that drains it,
+under the lock that a join and an activation take: of two drains of the
+last two active nodes at once, one is refused. The command asks
+before it drains, since a drain is not undone; `--yes` does not ask. `POST /api/v1/admin/nodes/{name}/drain`
+takes the same, with an optional `deadline` as text such as `"30s"`, and
+answers the node as `admin nodes` shows it. Asked again for a node that
+already drains, it answers the same and keeps the first deadline.
+
+Within one heartbeat (5 seconds) the node is `draining`, and from then on
+it:
+
+*   answers `404` on `/.openseat-hub/ready` and `200` on
+    `/.openseat-hub/serving`;
+*   starts no instance, run or build: a request that
+    needs an instance it does not have gets `space.at_capacity` with a
+    message that says the node is draining, and a build it is asked for
+    fails with [`node.draining`](./troubleshooting.md#nodedraining). A
+    deployment or rollback whose run waits for this node, and that no
+    other node takes (its version is in this node's memory alone, or the
+    space has no other holder), fails with `node.draining` too, when the
+    node looks at it, and nothing was activated; deploy again, and another
+    node takes it. A run whose version is stored while another node holds
+    the space is left to that holder;
+*   gives up the leases it holds (the scheduler's, the janitor's and the
+    retention's) and takes none: the database refuses a lease to a member
+    that drains and renews none for it, and the node asks again at every
+    look until it has given each up; another node takes them within one
+    lease period. The state of the member is read under the member's own
+    lock, so that a drain cannot commit between that read and the commit
+    of a lease, a run or a place that read the member as active;
+*   is never named the holder of a space on one node, takes no run and no
+    place, and counts for no space's minimum, so the other nodes start
+    what its instances were making up. A node that holds a space kept on
+    one node gives up its places once they are idle, though no other node
+    holds a place yet: the space has no instance until another node
+    claims it, which it can do from the moment the last place is given
+    up (the holder is freed in the same step);
+*   stops an instance of its own when the instance is idle (no request,
+    no WebSocket) and the other members hold the space's minimum without
+    it; an instance that is in use stays, with its visitors, until it is
+    idle;
+*   reports `empty`, which `admin nodes` shows as `draining (empty)`, when
+    it has no instance, run or build. A node that is empty may be stopped
+    without losing anything; its one-node spaces are then free for
+    another node to take.
+
+With `--deadline`, what is left at the deadline is stopped: the
+instances, with their WebSockets, and the runs of this node; the stops are
+asked again at every look until nothing is left. Without a deadline the
+drain waits for ever. An instance that crashed counts as left until its
+stop is confirmed, and a held space is freed only when the node has
+nothing of it counted.
+
+A drain is one way. A node does not become `active` again; stop it. A
+node that was declared gone while it drained, and rejoins, is `draining`
+from the write that activates it, with the deadline it had, and the row is
+never `active` in between. The database carries it: at the join, the new
+row copies when the node was drained (`drained_at`) and its deadline from
+the newest row of the node's name that was drained, unless that row ended
+`left`. The copy survives a row that crashed while it joined, and the
+cleaning of a gone row keeps the last drained row of a name until a newer
+row carries it. So a host that reuses the name of a drained node comes
+back draining, until the node left in an orderly way, which makes the next
+start a new, `active` member. The drain is not carried when no other member
+is active when the node activates (it would leave the cluster with no
+member that works): the node then comes back `active`, the Hub logs a
+warning and records the event `node.drain_dropped`.
+
+The check that a node is not the last active one counts members by their
+state, not by the freshness of their heartbeat: a member that has gone
+silent counts as active until it is declared gone, which takes up to a
+minute, so a drain in that time may leave no member that works. Drain a
+cluster whose members beat.
+
+A joining node does not listen yet, so it answers neither address; a node
+that was declared gone answers `503` on both until it has rejoined. A Hub
+that stops with nothing left writes `left`, and its next start is a new
+member that is `active`, as after any stop.
+
+### What a balancer reads
+
+| Address | `active` | `draining` | not `active` (a `joining` node does not listen yet), or the database away longer than `access.max_stale` |
+| --- | --- | --- | --- |
+| `/.openseat-hub/ready` | `200` | `404` | `503` |
+| `/.openseat-hub/serving` | `200` | `200` | `503` |
+
+`/.openseat-hub/ready` says whether to send new visitors to the node: a
+balancer that reads `404` as "keep the browsers it has, send no new ones"
+(the harness's balancer does, as does one that keeps a browser by a
+cookie) lets the visitors of a draining node finish. `/.openseat-hub/serving`
+says whether the node answers at all, and stays `200` for a node that
+drains.
+
+*   **Application Load Balancer.** Use `/.openseat-hub/ready` as the health
+    check. An ALB takes `404` as unhealthy and moves even sticky
+    browsers away, which is how a drain ends there: its visitors are moved
+    when the next request arrives, and a WebSocket is closed when the
+    instance stops. Use a deadline that gives a drain the time that moving
+    takes.
+*   **Traefik.** Use `/.openseat-hub/serving` as the health check of the
+    service, so that Traefik keeps its sticky cookie on a node that
+    drains and sends it no new visitors only once the node is stopped.
+
 ## Looking at the members
 
 `openseat admin nodes` lists each member that is not ended, and those

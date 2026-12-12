@@ -590,7 +590,7 @@ jobs:
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_likeness --test cluster_runs --test cluster_limits --test cluster_changes --test cluster_one --test cluster_balancers_alb --test cluster_balancers_traefik --no-run
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_likeness --test cluster_runs --test cluster_limits --test cluster_changes --test cluster_one --test cluster_drain --test cluster_balancers_alb --test cluster_balancers_traefik --no-run
       - name: Wait for the server
         run: |
           for _ in $(seq 60); do
@@ -730,6 +730,11 @@ jobs:
       - name: Test Traefik in front of the nodes
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test cluster_balancers_traefik
+          -- --test-threads=1
+      # Readiness and draining a node (piece 5.2e1).
+      - name: Test draining a node
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_drain
           -- --test-threads=1
       - name: The server's log
         if: failure()

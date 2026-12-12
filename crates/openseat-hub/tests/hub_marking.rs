@@ -573,6 +573,7 @@ fn the_answers_that_are_not_marked_like_the_rest_are_these_and_here_is_why() {
     for path in [
         openseat_hub::listener::LIVE_PATH,
         openseat_hub::listener::READY_PATH,
+        openseat_hub::listener::SERVING_PATH,
     ] {
         let reply = send(&hub, &nobody, "GET", path);
         assert_eq!(reply.status, 200, "{path}");
@@ -614,6 +615,17 @@ fn the_answers_that_are_not_marked_like_the_rest_are_these_and_here_is_why() {
         },
         Exception {
             what: "GET /.openseat-hub/ready",
+            lacks: &[
+                "x-frame-options",
+                "referrer-policy",
+                "content-security-policy",
+                "cross-origin-resource-policy",
+                "cross-origin-opener-policy",
+            ],
+            why: "as the live address",
+        },
+        Exception {
+            what: "GET /.openseat-hub/serving",
             lacks: &[
                 "x-frame-options",
                 "referrer-policy",

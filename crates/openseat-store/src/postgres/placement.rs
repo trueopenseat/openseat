@@ -11,7 +11,9 @@
 //!
 //! The locks, in their one order: the space's own row where a method has
 //! it (only the deletion of a space), the placement row, the rows of the
-//! member's entries, and last, at the commit, the member's lock (C94). A
+//! member's entries in the space (locked by the facts a decision reads),
+//! then the member's lock, shared, taken before the member's state is read
+//! and asked for again at the commit (C94, piece 5.2e1). A
 //! succession changes the entries of the member it ends, so it locks them
 //! before it takes that member's lock alone (C115(2)).
 
@@ -152,6 +154,17 @@ const OWN: &str = "SELECT count FROM placement_entries
     WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
       AND version_id = $3 AND wanted = $4";
 
+/// Whether the member `$2` has a run of the space `$1` going.
+const RUNNING_OF_SPACE: &str = "SELECT 1 AS running FROM runs
+    WHERE space_id = $1 AND node_id = $2 AND state = 'running' LIMIT 1";
+
+/// Locks the entries of the member `$2` in the space `$1`: a claim takes
+/// them before it asks for the member's lock, as the succession does
+/// (C115(2)).
+const LOCK_OWN_OF_SPACE: &str = "SELECT 1 AS locked FROM placement_entries
+    WHERE space_id = $1 AND owner_kind = 'node' AND owner_id = $2
+    ORDER BY version_id, wanted FOR UPDATE";
+
 /// The entries of the member `$2` in the space `$1`.
 const OWN_OF_SPACE: &str = "SELECT space_id, owner_id, version_id, wanted, count
     FROM placement_entries
@@ -199,9 +212,9 @@ const DELETE_PLACEMENT_OF_SPACE: &str = "DELETE FROM space_placement WHERE space
 
 /// Locks the entries of the member `$1`, in the order of their keys: the
 /// rows a succession moves, locked before the member's lock is taken
-/// alone. A claim holds its entry's row before its commit asks for the
-/// member's lock; the succession takes the two in that order too, or
-/// they would wait for each other (C115(2)).
+/// alone. A claim holds its entry's rows before it takes the member's
+/// lock; the succession takes the two in that order too, or they would
+/// wait for each other (C115(2)).
 const LOCK_ENTRIES_OF_OWNER: &str = "SELECT space_id FROM placement_entries
     WHERE owner_kind = 'node' AND owner_id = $1
     ORDER BY space_id, version_id, wanted FOR UPDATE";
@@ -486,6 +499,14 @@ async fn facts_in(tx: &mut Tx<'_>, space: &str, node: &str, user: Option<&str>) 
         .optional(sql(SPACE_EXISTS).bind(space), found)
         .await?
         .is_some();
+    // The member's state is read under its lock, shared, to the commit: a
+    // drain cannot commit between the read and the commit (piece 5.2e1).
+    // The member's entries in the space come first: the succession locks
+    // the entries of the member, then the member's lock alone (C94,
+    // C115(2)), and a claim that took the lock first would wait for them.
+    tx.all(sql(LOCK_OWN_OF_SPACE).bind(space).bind(node), found)
+        .await?;
+    tx.lock_member_shared(node).await?;
     let standing = tx.optional(sql(STATE_OF).bind(node), state_from).await?;
     let held = tx.all(sql(COUNTED).bind(space), held_from).await?;
     let bound = match user {
@@ -639,6 +660,31 @@ async fn unbind_one(tx: &mut Tx<'_>, node: &str, space: &str, user: &str) -> TxR
     Ok(had)
 }
 
+/// Records `space.holder_freed` in the caller's transaction, which has
+/// freed the holder.
+async fn holder_freed_event(
+    tx: &mut Tx<'_>,
+    space: &str,
+    detail: serde_json::Value,
+) -> TxResult<()> {
+    let now = tx
+        .one(sql(FREED_NOW), |row| get::<i64, _>(row, "now"))
+        .await?;
+    tx.execute(
+        sql(INSERT_EVENTS)
+            .bind(vec![openseat_types::id::EventId::new().to_string()])
+            .bind(vec![now])
+            .bind(vec![Some(space.to_owned())])
+            .bind(vec![None::<String>])
+            .bind(vec!["space.holder_freed".to_owned()])
+            .bind(vec![None::<String>])
+            .bind(vec![detail.to_string()])
+            .bind(vec![None::<String>]),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn shrink_in(
     tx: &mut Tx<'_>,
     node: &str,
@@ -664,6 +710,18 @@ async fn shrink_in(
         set_count(tx, (space, node, version, wanted), have - 1).await?;
         if let Some(user) = user {
             unbind_one(tx, node, space, user).await?;
+        }
+        // A draining holder's last place frees the holder, in the same
+        // transaction (piece 5.2e1).
+        if rules::frees_holder(&facts, node)
+            && tx.execute(sql(FREE_HOLDER).bind(space).bind(node)).await? > 0
+        {
+            holder_freed_event(
+                tx,
+                space,
+                serde_json::json!({ "node": node, "why": "drained" }),
+            )
+            .await?;
         }
     }
     tx.execute(sql(BUMP).bind(space)).await?;
@@ -1004,6 +1062,57 @@ impl PlacementRepo for PgStore {
         })
     }
 
+    async fn free_drained_holder(&self, space: SpaceId, node: &NodeId) -> StoreResult<bool> {
+        self.writes_for(node)?;
+        let space = space.to_string();
+        with_retry!(self, "free_drained_holder", |tx| {
+            tx.guard_placement(&space).await?;
+            // Only a member that drains gives up a place, and the state is
+            // read under the member's lock (piece 5.2e1).
+            tx.lock_member_shared(node.as_str()).await?;
+            let standing = tx
+                .optional(sql(STATE_OF).bind(node.as_str()), state_from)
+                .await?;
+            if standing != Some(MemberState::Draining) {
+                return Ok(End::Commit(false));
+            }
+            // A run of the space that goes keeps the place too.
+            if tx
+                .optional(
+                    sql(RUNNING_OF_SPACE).bind(&space).bind(node.as_str()),
+                    found,
+                )
+                .await?
+                .is_some()
+            {
+                return Ok(End::Commit(false));
+            }
+            // Nothing of the space may be counted at the node: an instance
+            // counts until it is retired.
+            let own = tx
+                .all(sql(OWN_OF_SPACE).bind(&space).bind(node.as_str()), found)
+                .await?;
+            if !own.is_empty() {
+                return Ok(End::Commit(false));
+            }
+            let freed = tx
+                .execute(sql(FREE_HOLDER).bind(&space).bind(node.as_str()))
+                .await?
+                > 0;
+            if !freed {
+                return Ok(End::Commit(false));
+            }
+            tx.execute(sql(BUMP).bind(&space)).await?;
+            holder_freed_event(
+                tx,
+                &space,
+                serde_json::json!({ "node": node.as_str(), "why": "drained" }),
+            )
+            .await?;
+            Ok(End::Commit(true))
+        })
+    }
+
     async fn holder_of(&self, space: SpaceId) -> StoreResult<Option<NodeId>> {
         Ok(self
             .fetch_opt(sql(HOLDER_OF).bind(space.to_string()), |row| {
@@ -1056,25 +1165,11 @@ impl PlacementRepo for PgStore {
             };
             if freed {
                 tx.execute(sql(BUMP).bind(&space)).await?;
-                let now = tx
-                    .one(sql(FREED_NOW), |row| get::<i64, _>(row, "now"))
-                    .await?;
                 let detail = serde_json::json!({
                     "node": node.as_str(),
                     "name": name,
                 });
-                tx.execute(
-                    sql(INSERT_EVENTS)
-                        .bind(vec![openseat_types::id::EventId::new().to_string()])
-                        .bind(vec![now])
-                        .bind(vec![Some(space.clone())])
-                        .bind(vec![None::<String>])
-                        .bind(vec!["space.holder_freed".to_owned()])
-                        .bind(vec![None::<String>])
-                        .bind(vec![detail.to_string()])
-                        .bind(vec![None::<String>]),
-                )
-                .await?;
+                holder_freed_event(tx, &space, detail).await?;
             }
             if !tx.lease_held(lease).await? {
                 return Err(named_lease_lost(&lease.name).into());

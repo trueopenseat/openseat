@@ -1165,6 +1165,23 @@ async fn build_app(
         deployer.gate_starts(Arc::new(move || {
             gate.upgrade().is_some_and(|holding| holding.can_work())
         }));
+        // A node that drains starts nothing, and still ends the runs it
+        // has: their finish and removal pass a gate that it passes
+        // (stage 5, piece 5.2e1).
+        let winding = Arc::downgrade(&holding);
+        deployer.gate_wind_down(Arc::new(move || {
+            winding
+                .upgrade()
+                .is_some_and(|holding| holding.can_wind_down())
+        }));
+        // A step that is refused because the node drains says so.
+        let draining = Arc::downgrade(&holding);
+        deployer.gate_draining(Arc::new(move || {
+            draining
+                .upgrade()
+                .and_then(|holding| holding.member().map(|member| member.is_draining()))
+                .unwrap_or(false)
+        }));
         // What a Hub that was declared gone does when it rejoins (C92).
         if let Some(member) = holding.member() {
             let cancelling = deployer.clone();
@@ -2120,7 +2137,7 @@ fn live_instances(dispatcher: &Dispatcher) -> Vec<(SpaceId, InstanceId)> {
 /// Stops every instance of this node now, without draining, and waits up
 /// to ten seconds for them to be over: what a node does that was declared
 /// gone and may not rejoin (C92). Answers how many it stopped.
-async fn stop_instances(dispatcher: &Dispatcher) -> usize {
+pub(crate) async fn stop_instances(dispatcher: &Dispatcher) -> usize {
     let live = live_instances(dispatcher);
     for (space, instance) in &live {
         let _ = dispatcher.stop_instance(*space, instance);
@@ -2136,7 +2153,7 @@ async fn stop_instances(dispatcher: &Dispatcher) -> usize {
 /// instance, or a run or a deployment that is not finished and names the
 /// member (C111). When the database cannot say, the answer is yes: the
 /// row then stays for the janitor or the next start to clean.
-async fn runs_something(app: &App) -> bool {
+pub(crate) async fn runs_something(app: &App) -> bool {
     use openseat_store::repo::{DeploymentRepo, RunRepo};
     let Some(member) = app.holding.member() else {
         return false;
@@ -2211,6 +2228,8 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
         })
     };
     let access_watch = tokio::spawn(watch_per_user_access(Arc::clone(&app)));
+    // What a node does while it drains (piece 5.2e1).
+    let draining = crate::drain::start(&app);
     let log_export = match telemetry.line_sink() {
         // Every look at an instance's log is a guarded call on the data
         // directory (stage 5, C128(4)): a directory that does not answer
@@ -2259,6 +2278,9 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
             let _ = stop.send(true);
             cleaner.abort();
             access_watch.abort();
+            if let Some(task) = &draining {
+                task.abort();
+            }
             if let Some((_, task)) = log_export {
                 task.abort();
             }
@@ -2275,6 +2297,9 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     let _ = serving.await;
     cleaner.abort();
     access_watch.abort();
+    if let Some(task) = &draining {
+        task.abort();
+    }
     if let Some((tail, task)) = log_export {
         task.abort();
         let _ = tokio::task::spawn_blocking(move || {

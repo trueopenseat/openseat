@@ -161,6 +161,10 @@ const OWN: &str = "SELECT count FROM placement_entries
     WHERE space_id = ?1 AND owner_kind = 'node' AND owner_id = ?2
       AND version_id = ?3 AND wanted = ?4";
 
+/// Whether the member `?2` has a run of the space `?1` going.
+const RUNNING_OF_SPACE: &str = "SELECT 1 AS running FROM runs
+    WHERE space_id = ?1 AND node_id = ?2 AND state = 'running' LIMIT 1";
+
 /// The entries of the member `?2` in the space `?1`.
 const OWN_OF_SPACE: &str = "SELECT space_id, owner_id, version_id, wanted, count
     FROM placement_entries
@@ -647,6 +651,29 @@ impl PlacementRepo for SqliteStore {
             if let Some(user) = user {
                 unbind_one(&mut tx, node.as_str(), &space, &user.to_string()).await?;
             }
+            // A draining holder's last place frees the holder, in the same
+            // transaction (piece 5.2e1).
+            if rules::frees_holder(&facts, node.as_str())
+                && execute(
+                    q(FREE_HOLDER)
+                        .bind(space.clone())
+                        .bind(node.as_str().to_owned()),
+                    &mut *tx,
+                )
+                .await?
+                    > 0
+            {
+                let detail = serde_json::json!({ "node": node.as_str(), "why": "drained" });
+                execute(
+                    q(HOLDER_FREED_EVENT)
+                        .bind(openseat_types::id::EventId::new().to_string())
+                        .bind(super::members::now_ms())
+                        .bind(space.clone())
+                        .bind(detail.to_string()),
+                    &mut *tx,
+                )
+                .await?;
+            }
         }
         bump(&mut tx, &space).await?;
         tx.commit().await.map_err(map_error)?;
@@ -924,6 +951,66 @@ impl PlacementRepo for SqliteStore {
         }
         tx.commit().await.map_err(map_error)?;
         Ok(freed)
+    }
+
+    async fn free_drained_holder(&self, space: SpaceId, node: &NodeId) -> StoreResult<bool> {
+        let space = space.to_string();
+        let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let standing = fetch_opt(
+            q(STATE_OF).bind(node.as_str().to_owned()),
+            &mut *tx,
+            |row| word(row, "state", MemberState::parse),
+        )
+        .await?;
+        if standing != Some(MemberState::Draining) {
+            return Ok(false);
+        }
+        let running = fetch_opt(
+            q(RUNNING_OF_SPACE)
+                .bind(space.clone())
+                .bind(node.as_str().to_owned()),
+            &mut *tx,
+            |_| Ok(()),
+        )
+        .await?;
+        if running.is_some() {
+            return Ok(false);
+        }
+        let own = fetch_list(
+            q(OWN_OF_SPACE)
+                .bind(space.clone())
+                .bind(node.as_str().to_owned()),
+            &mut *tx,
+            |_| Ok(()),
+        )
+        .await?;
+        if !own.is_empty() {
+            return Ok(false);
+        }
+        let freed = execute(
+            q(FREE_HOLDER)
+                .bind(space.clone())
+                .bind(node.as_str().to_owned()),
+            &mut *tx,
+        )
+        .await?
+            > 0;
+        if !freed {
+            return Ok(false);
+        }
+        bump(&mut tx, &space).await?;
+        let detail = serde_json::json!({ "node": node.as_str(), "why": "drained" });
+        execute(
+            q(HOLDER_FREED_EVENT)
+                .bind(openseat_types::id::EventId::new().to_string())
+                .bind(super::members::now_ms())
+                .bind(space.clone())
+                .bind(detail.to_string()),
+            &mut *tx,
+        )
+        .await?;
+        tx.commit().await.map_err(map_error)?;
+        Ok(true)
     }
 
     async fn holder_of(&self, space: SpaceId) -> StoreResult<Option<NodeId>> {

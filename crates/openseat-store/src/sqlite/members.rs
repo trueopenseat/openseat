@@ -166,8 +166,44 @@ const BEAT: &str = "INSERT INTO node_beats (node_id, beat_at, published)
         beat_at = excluded.beat_at,
         published = COALESCE(excluded.published, node_beats.published)";
 
-const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = ?2
+/// No check that another member is active is made here: a SQLite database
+/// has the one member that holds its file, and a drain there is its own.
+const DRAIN: &str = "UPDATE nodes SET state = 'draining', drain_deadline = ?2, drained_at = ?3
     WHERE id = ?1 AND state = 'active'";
+
+/// Copies the drain of the newest row of the node's name that was drained
+/// and did not end `left` onto the new member `?1` (`?2` its name), as the
+/// PostgreSQL store does at the join.
+const COPY_DRAIN: &str = "UPDATE nodes SET
+        drained_at = (SELECT s.drained_at FROM
+                        (SELECT drained_at, state FROM nodes
+                          WHERE name = ?2 AND id <> ?1 AND drained_at IS NOT NULL
+                          ORDER BY id DESC LIMIT 1) s
+                      WHERE s.state <> 'left'),
+        drain_deadline = (SELECT s.drain_deadline FROM
+                        (SELECT drain_deadline, state FROM nodes
+                          WHERE name = ?2 AND id <> ?1 AND drained_at IS NOT NULL
+                          ORDER BY id DESC LIMIT 1) s
+                      WHERE s.state <> 'left')
+    WHERE id = ?1";
+
+/// What the member `?1` carries of a drain.
+const OWN_DRAIN: &str = "SELECT drained_at, drain_deadline FROM nodes WHERE id = ?1";
+
+/// Another member that is active (as the PostgreSQL store reads it).
+const ANOTHER_ACTIVE: &str = "SELECT 1 AS active FROM nodes
+    WHERE id <> ?1 AND state = 'active' LIMIT 1";
+
+/// Activates the member `?1` into the drain it carries.
+const ACTIVATE_DRAINING: &str = "UPDATE nodes SET state = 'draining'
+    WHERE id = ?1 AND state = 'joining'";
+
+/// Activates the member `?1` as `active`, and drops the drain it carried.
+const ACTIVATE_DROPPING: &str = "UPDATE nodes
+    SET state = 'active', drained_at = NULL, drain_deadline = NULL
+    WHERE id = ?1 AND state = 'joining'";
+
+const DEADLINE_OF: &str = "SELECT drain_deadline FROM nodes WHERE id = ?1";
 
 const UNCLEANED_NAME: &str = "SELECT name FROM nodes
     WHERE id = ?1 AND ended_at IS NOT NULL AND cleaned_at IS NULL";
@@ -187,7 +223,11 @@ const DELETE_ENDED: &str = "DELETE FROM nodes
                       WHERE runs.node_id = nodes.id AND runs.state = 'running')
       AND NOT EXISTS (SELECT 1 FROM deployments
                       WHERE deployments.node_id = nodes.id
-                        AND deployments.state NOT IN ('succeeded', 'failed', 'cancelled'))";
+                        AND deployments.state NOT IN ('succeeded', 'failed', 'cancelled'))
+      AND NOT (nodes.drained_at IS NOT NULL AND nodes.state <> 'left'
+               AND NOT EXISTS (SELECT 1 FROM nodes n2
+                               WHERE n2.name = nodes.name AND n2.id > nodes.id
+                                 AND n2.drained_at IS NOT NULL))";
 
 /// Whether a lease is held: `?1` its name, `?2` the holder, `?3` the
 /// fencing number, `?4` now.
@@ -208,6 +248,22 @@ const INSERT_LEASE: &str = "INSERT INTO leases (id, created_at, updated_at, revi
 const GIVE_LEASE: &str = "UPDATE leases SET holder = ?2, fencing = ?4, expires_at = ?3,
         updated_at = ?5, revision = revision + 1
     WHERE name = ?1";
+
+/// Whether `?1` is a member that may take a lease: one that is `joining`
+/// or `active`, not one that drains (piece 5.2e1).
+const ACTIVE_STATE: &str = "SELECT state FROM nodes
+    WHERE id = ?1 AND ended_at IS NULL AND state IN ('joining', 'active')";
+
+const RENEW_LEASE: &str = "UPDATE leases SET expires_at = ?4 + ?3, updated_at = ?4,
+        revision = revision + 1
+    WHERE name = ?1 AND holder = ?2 AND expires_at > ?4
+      AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = ?2 AND n.ended_at IS NULL
+                    AND n.state IN ('active', 'joining'))
+    RETURNING fencing";
+
+const DROP_LEASE_OF: &str = "UPDATE leases SET expires_at = ?3, updated_at = ?3,
+        revision = revision + 1
+    WHERE name = ?1 AND holder = ?2 AND expires_at > ?3";
 
 const DROP_LEASE: &str = "UPDATE leases SET expires_at = ?4, updated_at = ?4,
         revision = revision + 1
@@ -265,6 +321,7 @@ fn member_from(row: &SqliteRow) -> StoreResult<Member> {
         last_beat_at: get(row, "last_beat_at")?,
         cleaned_at: get(row, "cleaned_at")?,
         drain_deadline: get(row, "drain_deadline")?,
+        drained_at: get(row, "drained_at")?,
     })
 }
 
@@ -465,7 +522,7 @@ impl SqliteStore {
         let expires_at = now.saturating_add(ms(ttl));
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         if fetch_opt(
-            q(LIVE_STATE).bind(node.as_str().to_owned()),
+            q(ACTIVE_STATE).bind(node.as_str().to_owned()),
             &mut *tx,
             found,
         )
@@ -524,6 +581,49 @@ impl SqliteStore {
             holder: node.clone(),
             fencing,
         }))
+    }
+
+    /// `LeaseRepo::renew_lease`, by the host's clock.
+    pub(super) async fn renew_member_lease(
+        &self,
+        name: &str,
+        node: &NodeId,
+        ttl: Duration,
+    ) -> StoreResult<Option<LeaseHeld>> {
+        crate::repo::check_name(name)?;
+        crate::repo::check_name(node.as_str())?;
+        let fencing = fetch_opt(
+            q(RENEW_LEASE)
+                .bind(name.to_owned())
+                .bind(node.as_str().to_owned())
+                .bind(ms(ttl))
+                .bind(now_ms()),
+            &self.writer,
+            |row| get::<i64>(row, "fencing"),
+        )
+        .await?;
+        Ok(fencing.map(|fencing| LeaseHeld {
+            name: name.to_owned(),
+            holder: node.clone(),
+            fencing,
+        }))
+    }
+
+    /// `LeaseRepo::drop_lease_of`, by the host's clock.
+    pub(super) async fn drop_member_lease_of(
+        &self,
+        name: &str,
+        node: &NodeId,
+    ) -> StoreResult<bool> {
+        Ok(execute(
+            q(DROP_LEASE_OF)
+                .bind(name.to_owned())
+                .bind(node.as_str().to_owned())
+                .bind(now_ms()),
+            &self.writer,
+        )
+        .await?
+            > 0)
     }
 
     /// `LeaseRepo::drop_lease`, by the host's clock.
@@ -675,6 +775,13 @@ impl SqliteStore {
             &mut *tx,
         )
         .await?;
+        execute(
+            q(COPY_DRAIN)
+                .bind(new.id.as_str().to_owned())
+                .bind(new.name.clone()),
+            &mut *tx,
+        )
+        .await?;
         // After the new row is written: what a succession moved is the
         // new member's, and is kept (5.2c1).
         super::placement::delete_ownerless(&mut tx).await?;
@@ -732,7 +839,17 @@ impl MemberRepo for SqliteStore {
         };
         match state {
             MemberState::Joining => {}
-            MemberState::Active | MemberState::Draining => return Ok(MemberActivated::Yes),
+            MemberState::Active => return Ok(MemberActivated::Yes),
+            MemberState::Draining => {
+                let deadline = fetch_opt(
+                    q(DEADLINE_OF).bind(id.as_str().to_owned()),
+                    &mut *tx,
+                    |row| get::<Option<Millis>>(row, "drain_deadline"),
+                )
+                .await?
+                .flatten();
+                return Ok(MemberActivated::Draining(deadline));
+            }
             MemberState::Gone | MemberState::Left => return Ok(MemberActivated::Ended),
         }
         let other_active = fetch_opt(
@@ -756,6 +873,34 @@ impl MemberRepo for SqliteStore {
         }
         if seen_by.is_none() && other_active {
             return Ok(MemberActivated::NotSeen);
+        }
+        let carried = fetch_opt(q(OWN_DRAIN).bind(id.as_str().to_owned()), &mut *tx, |row| {
+            Ok((
+                get::<Option<Millis>>(row, "drained_at")?,
+                get::<Option<Millis>>(row, "drain_deadline")?,
+            ))
+        })
+        .await?;
+        if let Some((Some(_), deadline)) = carried {
+            let others = fetch_opt(
+                q(ANOTHER_ACTIVE).bind(id.as_str().to_owned()),
+                &mut *tx,
+                found,
+            )
+            .await?
+            .is_some();
+            let (statement, answer) = if others {
+                (ACTIVATE_DRAINING, MemberActivated::Draining(deadline))
+            } else {
+                (ACTIVATE_DROPPING, MemberActivated::DrainDropped)
+            };
+            let changed = execute(q(statement).bind(id.as_str().to_owned()), &mut *tx).await?;
+            tx.commit().await.map_err(map_error)?;
+            return Ok(if changed == 1 {
+                answer
+            } else {
+                MemberActivated::Ended
+            });
         }
         let changed = execute(q(ACTIVATE).bind(id.as_str().to_owned()), &mut *tx).await?;
         tx.commit().await.map_err(map_error)?;
@@ -837,7 +982,10 @@ impl MemberRepo for SqliteStore {
 
     async fn drain_member(&self, id: &NodeId, deadline: Option<Millis>) -> StoreResult<bool> {
         let drained = execute(
-            q(DRAIN).bind(id.as_str().to_owned()).bind(deadline),
+            q(DRAIN)
+                .bind(id.as_str().to_owned())
+                .bind(deadline)
+                .bind(now_ms()),
             &self.writer,
         )
         .await?;

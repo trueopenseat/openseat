@@ -147,6 +147,12 @@ unit is not loaded, nothing of this is done or needed, and it is safe to
 repeat. A Hub that was stopped stays stopped: start it with
 `sudo systemctl start openseat-hub`.
 
+A cluster that is upgraded one node at a time: drain nodes (`admin nodes
+drain`) only after every node runs this release. A node that runs an older
+release neither writes `drained_at` nor makes the check that the last
+active node is not drained, so a drain made while one runs it can be
+forgotten when that node returns, or can leave no member that works.
+
 What happens, and what the test checks:
 
 *   **Instances keep running.** Each is a unit of its own. After the
