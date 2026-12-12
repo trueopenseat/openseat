@@ -700,14 +700,25 @@ async fn join_in(
     let serials = tx
         .all(sql(SERIALS), |row| get::<i64, _>(row, "release_serial"))
         .await?;
-    let ours = i64::from(new.release.serial);
     let serial = |serial: i64| u32::try_from(serial).unwrap_or(u32::MAX);
-    if let Some(behind) = serials.iter().copied().filter(|s| *s < ours - 1).min() {
+    let own = new.release.serial;
+    let away = |theirs: &i64| openseat_types::release::away(own, serial(*theirs));
+    if let Some(behind) = serials
+        .iter()
+        .filter(|s| away(s) == Some(openseat_types::release::Away::Behind))
+        .copied()
+        .min()
+    {
         return refused(JoinRefused::Behind {
             serial: serial(behind),
         });
     }
-    if let Some(ahead) = serials.iter().copied().filter(|s| *s > ours + 1).max() {
+    if let Some(ahead) = serials
+        .iter()
+        .filter(|s| away(s) == Some(openseat_types::release::Away::Ahead))
+        .copied()
+        .max()
+    {
         return refused(JoinRefused::Ahead {
             serial: serial(ahead),
         });

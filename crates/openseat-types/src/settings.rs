@@ -293,6 +293,27 @@ pub struct SpaceSettings {
     pub variants: BTreeMap<VariantName, VariantSettings>,
 }
 
+impl SpaceSettings {
+    /// Reads the settings a row stores. A field this release does not know,
+    /// written by the next one, does not stop the row from being read; it is
+    /// left out here and put back by [`SpaceSettings::to_stored`] (C13).
+    /// What is read from a project file or a request does not come through
+    /// here and stays strict.
+    pub fn from_stored(text: &str) -> std::result::Result<SpaceSettings, serde_json::Error> {
+        crate::stored::parse::<SpaceSettings>(text).map(|stored| stored.value)
+    }
+
+    /// The text to store for these settings over a row that holds `old`:
+    /// the fields of `old` this release does not know are kept (C13). A
+    /// variant that these settings no longer have does not come back for
+    /// the sake of a field inside it.
+    pub fn to_stored(&self, old: Option<&str>) -> String {
+        crate::stored::write(self, old, |path| {
+            path.first().map(String::as_str) != Some("variants")
+        })
+    }
+}
+
 /// One `[variants.<name>]` table: a named set of values of a document's
 /// parameters, rendered and published by itself (stage 3d).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

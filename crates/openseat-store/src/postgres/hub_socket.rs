@@ -377,12 +377,13 @@ impl PgStore {
             // what a spec is built from takes it before the placement row
             // (stage 5, piece 5.2c2).
             tx.guard_row(sql(LOCK_SPACE).bind(&id)).await?;
+            let old = super::spaces::stored_settings(tx, &id).await?;
             let changed = tx
                 .execute(
                     sql(UPDATE_TITLE_AND_SETTINGS)
                         .bind(space.updated_at)
                         .bind(&space.title)
-                        .bind(super::spaces::settings_json(space))
+                        .bind(super::spaces::settings_json(space, old.as_deref()))
                         .bind(&id)
                         .bind(space.revision),
                 )

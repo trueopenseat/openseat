@@ -8,6 +8,26 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### 5.2e2 (first part): upgrades across one release
+
+- Each migration is recorded with the serial of the release that added it
+  (`0034_release`). A database is refused only when it holds a migration of
+  a release more than one ahead of the binary (C13); a node of the release
+  before that restarts after the first node migrated starts and serves.
+  The joining check and `check --upgrade` use one comparison.
+- The settings of a space keep, when the Hub writes them again, the fields
+  that a newer release wrote and this one does not know, at every depth.
+  Requests, the project file and the configuration stay strict. See
+  [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-5e2).
+- `openseat-hub check --upgrade` says in advance whether the binary could
+  join the cluster, whether the database holds migrations it does not know
+  or that are too new, and which migrations a start would apply.
+- A test build (`test-serial`, never in a release) takes the release serial
+  from `OPENSEAT_TEST_SERIAL`; `tests/cluster_upgrade.rs` uses it as the
+  previous release. The release scripts refuse a Hub built with it.
+- Still to come in this piece: the removal of the rule "alone" and of the
+  feature `cluster-preview`.
+
 ### 5.2e1: the supported balancers (ALB and Traefik), sticky sessions
 
 - The supported balancers of a cluster are an AWS Application Load Balancer

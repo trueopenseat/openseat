@@ -494,6 +494,10 @@ pub enum Migrations {
     IfEmpty,
     /// None: for `check`, which reads only.
     None,
+    /// None, and a schema that a release more than one ahead migrated is
+    /// not refused: for `check --upgrade`, which says what a start would
+    /// do (piece 5.2e2).
+    Inspect,
 }
 
 /// The migrations, under the client's limit on all of them (C42).
@@ -526,6 +530,35 @@ impl PgStore {
     /// The numbers of the migrations this release applies, in order.
     pub fn migration_numbers() -> Vec<i64> {
         migrate::MIGRATIONS.iter().map(|(n, _)| *n).collect()
+    }
+
+    /// What `check --upgrade` reads: the migrations the schema records,
+    /// with the release of each, and the members that are not ended.
+    pub async fn upgrade_facts(&self) -> StoreResult<crate::releases::DatabaseFacts> {
+        use crate::repo::MemberRepo;
+        let mut conn = self.connection().await?;
+        let recorded = migrate::recorded_with_releases(&mut conn).await?;
+        let has_members: bool = sqlx::query_scalar("SELECT to_regclass('nodes') IS NOT NULL")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(map_error)?;
+        drop(conn);
+        let members = if has_members {
+            self.members()
+                .await?
+                .into_iter()
+                .filter(|(member, _)| member.ended_at.is_none())
+                .map(|(member, _)| crate::releases::MemberFact {
+                    name: member.name,
+                    release: member.release.text,
+                    serial: member.release.serial,
+                    state: member.state.as_str().to_owned(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(crate::releases::DatabaseFacts { recorded, members })
     }
 
     /// Opens the store: connects as `settings` say, checks the server and
@@ -577,12 +610,12 @@ impl PgStore {
             let migrate_now = match migrations {
                 Migrations::All => true,
                 Migrations::IfEmpty => migrate::is_empty(&mut conn, &schema).await?,
-                Migrations::None => false,
+                Migrations::None | Migrations::Inspect => false,
             };
             if migrate_now {
                 let only_new = migrations == Migrations::IfEmpty;
                 migrate_within_limit(&mut conn, &schema, now, None, None, only_new).await?;
-            } else {
+            } else if migrations != Migrations::Inspect {
                 migrate::refuse_newer(&mut conn).await?;
             }
             migrate::installation_id(&mut conn).await

@@ -16,6 +16,7 @@ pub mod notify_body;
 mod placement;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+pub mod releases;
 pub mod repo;
 pub mod sqlite;
 #[cfg(feature = "testing")]

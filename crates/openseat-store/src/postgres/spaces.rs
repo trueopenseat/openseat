@@ -10,6 +10,7 @@ use crate::model::{
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::id::{AddressId, EventId, SpaceId, UserId, VersionId};
 use openseat_types::project::Visibility;
+use openseat_types::settings::SpaceSettings;
 use sqlx::postgres::PgRow;
 
 /// The guard of every transaction that reads or writes what a space owns
@@ -121,7 +122,7 @@ pub(super) fn space_from(row: &PgRow) -> StoreResult<Space> {
             "public" => Visibility::Public,
             _ => return Err(corrupt("visibility")),
         },
-        settings: serde_json::from_str(&settings).map_err(|_| corrupt("settings"))?,
+        settings: SpaceSettings::from_stored(&settings).map_err(|_| corrupt("settings"))?,
         active_version_id: parsed_opt(row, "active_version_id")?,
         secrets_revision: get(row, "secrets_revision")?,
         node_id: get(row, "node_id")?,
@@ -147,8 +148,21 @@ fn stored_uid_from(row: &PgRow) -> StoreResult<StoredUid> {
     })
 }
 
-pub(super) fn settings_json(space: &Space) -> String {
-    serde_json::to_string(&space.settings).expect("settings serialise to JSON")
+/// The settings to store for `space`: its own, and the fields of the
+/// stored text `old` that this release does not know, written by the next
+/// release, kept (C13). `None` for a row that is new.
+pub(super) fn settings_json(space: &Space, old: Option<&str>) -> String {
+    space.settings.to_stored(old)
+}
+
+const STORED_SETTINGS: &str = "SELECT settings FROM spaces WHERE id = $1";
+
+/// The settings text a space's row holds now, as stored.
+pub(super) async fn stored_settings(tx: &mut Tx<'_>, id: &str) -> TxResult<Option<String>> {
+    tx.optional(sql(STORED_SETTINGS).bind(id.to_owned()), |row| {
+        get::<String, _>(row, "settings")
+    })
+    .await
 }
 
 fn revision_from(row: &PgRow) -> StoreResult<i64> {
@@ -182,6 +196,7 @@ pub(super) async fn update_with_output(
     space: &Space,
     output: Option<String>,
 ) -> TxResult<u64> {
+    let old = stored_settings(tx, &space.id.to_string()).await?;
     tx.execute(
         sql(UPDATE_SPACE_AND_OUTPUT)
             .bind(space.updated_at)
@@ -191,7 +206,7 @@ pub(super) async fn update_with_output(
             .bind(space.title.clone())
             .bind(space.owner_id.to_string())
             .bind(visibility_text(space.visibility))
-            .bind(settings_json(space))
+            .bind(settings_json(space, old.as_deref()))
             .bind(space.active_version_id.map(|v| v.to_string()))
             .bind(space.secrets_revision)
             .bind(space.node_id.clone())
@@ -281,6 +296,7 @@ pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<
     {
         check_active_version(tx, space, before.active_version_id).await?;
     }
+    let old = stored_settings(tx, &id).await?;
     let changed = tx
         .execute(
             sql(UPDATE_SPACE)
@@ -291,7 +307,7 @@ pub(super) async fn update_space_in(tx: &mut Tx<'_>, space: &Space) -> TxResult<
                 .bind(&space.title)
                 .bind(space.owner_id.to_string())
                 .bind(visibility_text(space.visibility))
-                .bind(settings_json(space))
+                .bind(settings_json(space, old.as_deref()))
                 .bind(space.active_version_id.map(|v| v.to_string()))
                 .bind(space.secrets_revision)
                 .bind(&space.node_id)
@@ -398,7 +414,7 @@ impl SpaceRepo for PgStore {
                     .bind(&space.title)
                     .bind(&owner)
                     .bind(visibility_text(space.visibility))
-                    .bind(settings_json(space))
+                    .bind(settings_json(space, None))
                     .bind(space.secrets_revision)
                     .bind(&space.node_id)
                     .bind(external.as_ref().map(|(name, _)| name.clone()))

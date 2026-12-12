@@ -764,8 +764,10 @@ impl RunRepo for SqliteStore {
                 return Err(StoreError::NotFound);
             }
         }
+        let old = super::spaces::stored_settings(&mut tx, &id).await?;
+        let settings = super::spaces::settings_json(space, old.as_deref());
         let changed = execute(
-            super::spaces::update_query(space)
+            super::spaces::update_query(space, settings)
                 .bind(output.clone())
                 .bind(id.clone())
                 .bind(space.revision),

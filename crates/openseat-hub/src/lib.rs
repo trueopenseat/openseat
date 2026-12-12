@@ -39,4 +39,5 @@ pub mod shared;
 pub mod shutdown;
 pub mod startup;
 pub mod state;
+pub mod upgrade_check;
 pub mod web;

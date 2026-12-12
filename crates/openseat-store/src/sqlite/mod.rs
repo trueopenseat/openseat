@@ -169,6 +169,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/sqlite/0032_deployment_told.sql"),
     ),
     (33, include_str!("../../migrations/sqlite/0033_drained.sql")),
+    (34, include_str!("../../migrations/sqlite/0034_release.sql")),
 ];
 
 /// A store over one SQLite file.
@@ -263,6 +264,88 @@ impl SqliteStore {
             readers,
             process_lock: Arc::new(std::sync::Mutex::new(Some(process_lock))),
         })
+    }
+
+    /// The numbers of the migrations this release applies, in order.
+    pub fn migration_numbers() -> Vec<i64> {
+        MIGRATIONS.iter().map(|(n, _)| *n).collect()
+    }
+
+    /// What `check --upgrade` reads of the database at `path`, read only
+    /// and while a Hub runs on it: the migrations it records with the
+    /// release of each, and the members that are not ended. A database
+    /// that does not exist holds nothing.
+    pub async fn read_upgrade_facts(path: &Path) -> StoreResult<crate::releases::DatabaseFacts> {
+        use sqlx::Row;
+        if !path.is_file() {
+            return Ok(crate::releases::DatabaseFacts::default());
+        }
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(map_error)?;
+        let read = async {
+            let tables: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM sqlite_master WHERE type = 'table'
+                   AND name IN ('schema_migrations', 'nodes')",
+            )
+            .fetch_all(&pool)
+            .await
+            .map_err(map_error)?;
+            let mut facts = crate::releases::DatabaseFacts::default();
+            if tables.iter().any(|t| t == "schema_migrations") {
+                let with_release: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pragma_table_info('schema_migrations')
+                     WHERE name = 'release_serial'",
+                )
+                .fetch_one(&pool)
+                .await
+                .map_err(map_error)?;
+                let query = if with_release > 0 {
+                    "SELECT number, release_serial FROM schema_migrations ORDER BY number"
+                } else {
+                    "SELECT number, 1 FROM schema_migrations ORDER BY number"
+                };
+                let rows = sqlx::query(query)
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(map_error)?;
+                for row in rows {
+                    let number: i64 = row.try_get(0).map_err(map_error)?;
+                    let serial: i64 = row.try_get(1).map_err(map_error)?;
+                    facts
+                        .recorded
+                        .push((number, u32::try_from(serial).unwrap_or(u32::MAX)));
+                }
+            }
+            if tables.iter().any(|t| t == "nodes") {
+                let rows = sqlx::query(
+                    "SELECT name, release, release_serial, state FROM nodes
+                     WHERE ended_at IS NULL ORDER BY created_at, id",
+                )
+                .fetch_all(&pool)
+                .await
+                .map_err(map_error)?;
+                for row in rows {
+                    let serial: i64 = row.try_get("release_serial").map_err(map_error)?;
+                    facts.members.push(crate::releases::MemberFact {
+                        name: row.try_get("name").map_err(map_error)?,
+                        release: row.try_get("release").map_err(map_error)?,
+                        serial: u32::try_from(serial).unwrap_or(u32::MAX),
+                        state: row.try_get("state").map_err(map_error)?,
+                    });
+                }
+            }
+            Ok(facts)
+        }
+        .await;
+        pool.close().await;
+        read
     }
 
     /// The number of the newest migration this release knows.
@@ -513,10 +596,25 @@ async fn migrate(writer: &SqlitePool, now: Millis, adopt: Option<&str>) -> Store
         .map_err(map_error)?;
     let known = SqliteStore::schema_version();
     if applied > known {
-        return Err(StoreError::Unavailable(format!(
-            "the database is at schema {applied}, and this release knows schema {known}: \
-             it was written by a newer release"
-        )));
+        // A database that a newer release migrated is served while that
+        // release is at most one ahead (C13); the migrations this binary
+        // does not know say which release added each.
+        let unknown: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT number, release_serial FROM schema_migrations WHERE number > ?")
+                .bind(known)
+                .fetch_all(writer)
+                .await
+                .map_err(map_error)?;
+        let own = openseat_types::release::serial();
+        let unknown: Vec<(i64, u32)> = unknown
+            .into_iter()
+            .map(|(n, s)| (n, u32::try_from(s).unwrap_or(u32::MAX)))
+            .collect();
+        if let Some(found) = crate::releases::too_new(&unknown, own) {
+            return Err(StoreError::Unavailable(crate::releases::refusal(
+                applied, known, found, own,
+            )));
+        }
     }
     let recorded: Vec<i64> = sqlx::query_scalar("SELECT number FROM schema_migrations")
         .fetch_all(writer)
@@ -628,12 +726,26 @@ async fn apply(
             broken.len()
         )));
     }
-    sqlx::query("INSERT INTO schema_migrations (number, applied_at) VALUES (?, ?)")
+    // The record says which release added the migration, from the one that
+    // adds the column on.
+    if number >= crate::releases::RECORDED_FROM {
+        sqlx::query(
+            "INSERT INTO schema_migrations (number, applied_at, release_serial) VALUES (?, ?, ?)",
+        )
         .bind(number)
         .bind(now)
+        .bind(i64::from(crate::releases::release_of(number)))
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;
+    } else {
+        sqlx::query("INSERT INTO schema_migrations (number, applied_at) VALUES (?, ?)")
+            .bind(number)
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+    }
     tx.commit().await.map_err(map_error)
 }
 

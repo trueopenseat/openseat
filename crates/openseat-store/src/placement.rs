@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 /// the space's number and writes this minimum when the space sets one,
 /// and leaves the row's minimum alone when it does not (C126(1), C139(1)).
 pub(crate) fn own_minimum(settings: &str) -> StoreResult<Option<i64>> {
-    let parsed: SpaceSettings = serde_json::from_str(settings)
+    let parsed = SpaceSettings::from_stored(settings)
         .map_err(|_| StoreError::Unavailable(format!("{} `settings`", crate::repo::CORRUPT)))?;
     Ok(parsed.capacity.min_instances.map(i64::from))
 }
@@ -24,7 +24,7 @@ pub(crate) fn own_minimum(settings: &str) -> StoreResult<Option<i64>> {
 /// since the store does not know the defaults of the installation or of
 /// the content type.
 pub(crate) fn own_nodes(settings: &str) -> StoreResult<Option<Nodes>> {
-    let parsed: SpaceSettings = serde_json::from_str(settings)
+    let parsed = SpaceSettings::from_stored(settings)
         .map_err(|_| StoreError::Unavailable(format!("{} `settings`", crate::repo::CORRUPT)))?;
     Ok(parsed.capacity.nodes)
 }

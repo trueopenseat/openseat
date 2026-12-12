@@ -365,6 +365,7 @@ impl SqliteStore {
         self_access: Option<bool>,
     ) -> StoreResult<Space> {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        let old = super::spaces::stored_settings(&mut tx, &space.id.to_string()).await?;
         let changed = execute(
             sqlx::query(
                 "UPDATE spaces SET updated_at = ?, revision = revision + 1, title = ?,
@@ -373,7 +374,7 @@ impl SqliteStore {
             )
             .bind(space.updated_at)
             .bind(&space.title)
-            .bind(super::spaces::settings_json(space))
+            .bind(super::spaces::settings_json(space, old.as_deref()))
             .bind(space.id.to_string())
             .bind(space.revision),
             &mut *tx,

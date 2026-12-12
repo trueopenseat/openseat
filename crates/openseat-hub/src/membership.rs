@@ -701,6 +701,12 @@ impl Membership {
              `cluster-preview`, which no release has. Several nodes may serve one database, and \
              that is not finished: NOT FOR PRODUCTION"
         );
+        #[cfg(feature = "test-serial")]
+        tracing::warn!(
+            "OPENSEAT-TEST-SERIAL-BUILD: this Hub was built with the feature `test-serial`, \
+             which no release has. `OPENSEAT_TEST_SERIAL` sets the release serial it compares \
+             by: NOT FOR PRODUCTION"
+        );
         let node_timeout = config.cluster.node_timeout.as_std();
         let wait = wait_of(config.cluster.run_grace.as_std());
         // The join comes first, as before this piece (C121(1)): a start
@@ -2101,7 +2107,7 @@ async fn try_join(
         name: name.to_owned(),
         release: Release {
             text: openseat_types::VERSION.to_owned(),
-            serial: openseat_types::release::SERIAL,
+            serial: openseat_types::release::serial(),
         },
         platform: platform.to_owned(),
         fingerprints: fingerprints.clone(),
@@ -2181,7 +2187,7 @@ async fn try_join(
             format!(
                 "a member of the cluster runs a release more than one behind this one (its \
                  serial is {serial}, this one's is {}): upgrade the nodes one release at a time",
-                openseat_types::release::SERIAL
+                openseat_types::release::serial()
             ),
         )),
         JoinRefused::Ahead { serial } => Tried::Refused(Refusal::new(
@@ -2189,7 +2195,7 @@ async fn try_join(
             format!(
                 "a member of the cluster runs a release more than one ahead of this one (its \
                  serial is {serial}, this one's is {}): install a newer release on this node",
-                openseat_types::release::SERIAL
+                openseat_types::release::serial()
             ),
         )),
     }
