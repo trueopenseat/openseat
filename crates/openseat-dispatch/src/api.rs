@@ -1151,8 +1151,9 @@ impl Dispatcher {
 
     /// The spaces this node has a spec of whose minimum is above 0, which
     /// is what a node needs to take a place for the minimum: published with
-    /// each heartbeat, so that a claim for a space's minimum is compared
-    /// with the members that have the spec (C160(2)). A space with no
+    /// each heartbeat (C160(2)). Since C166 the store's spread of a
+    /// minimum no longer reads it: it waits for every member that can
+    /// start instances, with the spec or not. A space with no
     /// minimum is left out, so that the list stays short on a Hub that
     /// has served many spaces.
     pub fn spaces_with_spec(&self) -> Vec<SpaceId> {

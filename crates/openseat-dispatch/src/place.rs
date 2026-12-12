@@ -182,13 +182,13 @@ pub(crate) struct Short {
 /// How long the poll for the minimum may be silent about a space before
 /// the space is taken as not below it for a while: more than two polls,
 /// which are 5 seconds apart. The node's own view of how long the space
-/// has been short starts again after it (C160(2)).
+/// has been short starts again after it (C166).
 const SHORT_GAP_MS: u64 = 12_000;
 
 /// This is the node's own count, from the first poll of its own that found
 /// the space short: it can start later than the cluster's real time of
 /// the space falling short (a node that has just started, or whose polls
-/// were late), and so it only delays a claim a little more (C160(2)).
+/// were late), and so it only delays a claim a little more (C166).
 ///
 /// Since when the poll has told this node, without a break longer than
 /// [`SHORT_GAP_MS`], that a space is below its minimum for the number
@@ -278,7 +278,7 @@ pub(crate) async fn claim_for_start(
         let core = shared.lock();
         let user = core.instances.get(instance).and_then(|i| i.user);
         // How long this node has been told that the space is below its
-        // minimum, for the claim that spreads the minimum (C160(2)).
+        // minimum, for the claim that spreads the minimum (C166).
         let short_for = match core.short_seen {
             Some(seen) if reason == ClaimReason::Minimum && seen.wanted == spec.wanted => {
                 ctx.clock.now().saturating_sub(seen.since)
@@ -575,7 +575,7 @@ impl Dispatcher {
     /// Told by the Hub's poll which spaces it found below their minimum
     /// this time: the node's count of how long each other space has been
     /// short is forgotten, so that a space that falls short again starts
-    /// it anew (C160(2)).
+    /// it anew (C166).
     pub fn minimum_met_except(&self, still_short: &[SpaceId]) {
         for shared in self.all_spaces() {
             if !still_short.contains(&shared.id) {

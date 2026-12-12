@@ -76,9 +76,9 @@ const BOUND_COUNTED: &str = "SELECT b.node_id FROM bound_instances b
                AND n.cleaned_at IS NULL))";
 
 /// The members that are active, with what they publish: the claimant of a
-/// minimum is compared with those among them that have the spec (C160(2)).
-/// A draining member is not `active`. The published texts are read as
-/// text and parsed by `rules::has_spec`, not in SQL: a text that is not
+/// minimum is compared with those among them that can start the version
+/// (C166). A draining member is not `active`. The published texts are read
+/// as text and parsed by `rules::can_start`, not in SQL: a text that is not
 /// JSON must not fail a claim, and a claim reads them only when the spread
 /// may refuse it (`Facts::spread_matters`).
 const ACTIVE_PEERS: &str = "SELECT n.id AS node_id, b.published
@@ -429,14 +429,14 @@ async fn facts(
 }
 
 /// The active members that the spread of a minimum compares the claimant
-/// with (C160(2)).
-async fn peers(conn: &mut SqliteConnection, space: &str) -> StoreResult<Vec<rules::Peer>> {
+/// with (C166): whether each can start `version`.
+async fn peers(conn: &mut SqliteConnection, version: &str) -> StoreResult<Vec<rules::Peer>> {
     let rows = fetch_list(q(ACTIVE_PEERS), &mut *conn, peer_from).await?;
     Ok(rows
         .into_iter()
         .map(|(id, published)| rules::Peer {
             id,
-            has_spec: rules::has_spec(published.as_deref(), space),
+            can_start: rules::can_start(published.as_deref(), version),
         })
         .collect())
 }
@@ -562,7 +562,7 @@ impl PlacementRepo for SqliteStore {
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         let mut facts = facts(&mut tx, &space, node, user.as_deref()).await?;
         if facts.spread_matters(claim) {
-            facts.peers = peers(&mut tx, &space).await?;
+            facts.peers = peers(&mut tx, &claim.version.to_string()).await?;
         }
         let verdict = rules::claim(&facts, claim);
         if verdict.minimum.is_none() && verdict.holder.is_none() && verdict.answer != Claimed::Yes {
