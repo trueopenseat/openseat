@@ -198,6 +198,10 @@ const OWN_ADMIN: &str = "postgres";
 struct OwnServer {
     programs: PathBuf,
     dir: PathBuf,
+    /// Where the server's data is: `dir/data`, and for a standby a
+    /// directory of its own.
+    data_dir: PathBuf,
+    log_file: PathBuf,
     port: u16,
     admin_password: String,
     role_password: String,
@@ -318,15 +322,23 @@ fn with_children(root: u32) -> Vec<u32> {
 
 impl OwnServer {
     fn data(&self) -> PathBuf {
-        self.dir.join("data")
+        self.data_dir.clone()
     }
 
     fn log_path(&self) -> PathBuf {
-        self.dir.join("server.log")
+        self.log_file.clone()
     }
 
     fn log(&self) -> String {
         std::fs::read_to_string(self.log_path()).unwrap_or_default()
+    }
+
+    fn command_of(&self, programs: &Path, program: &str) -> Command {
+        let program = programs.join(program);
+        match &self.run_as {
+            None => Command::new(program),
+            Some(user) => user.command(&program),
+        }
     }
 
     fn command(&self, program: &str) -> Command {
@@ -458,6 +470,73 @@ impl OwnServer {
     }
 }
 
+impl OwnServer {
+    /// Ends the server as a crash does: its postmaster is told to quit at
+    /// once and its processes are aborted, with no checkpoint and no
+    /// wait for a standby. Waits for the end.
+    fn crash(&mut self) {
+        self.look_at_shared_memory();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let processes = with_children(child.id());
+        signal(child.id(), rustix::process::Signal::QUIT);
+        // A process that the test froze takes the signal when it runs
+        // again, and ends at once.
+        for pid in processes {
+            signal(pid, rustix::process::Signal::CONT);
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if child
+                .try_wait()
+                .expect("the server's state is read")
+                .is_some()
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Runs `sql` as the administrative role on `database`, on a
+    /// connection that passes no relay.
+    fn admin_sql(&self, database: &str, sql: &str) -> Vec<serde_json::Value> {
+        let options = self.admin_options(database);
+        let sql = sql.to_owned();
+        block(move || async move {
+            let mut conn = PgConnection::connect_with(&options)
+                .await
+                .expect("the administrative role connects");
+            let rows = run(&mut conn, &sql).await;
+            let _ = conn.close().await;
+            rows
+        })
+    }
+}
+
+/// Names the program that makes a base backup, where the harness would not
+/// find it next to the server's.
+pub fn standby_programs() -> Result<PathBuf, String> {
+    let dir = server_programs()?;
+    for program in ["pg_basebackup", "pg_ctl"] {
+        if !dir.join(program).is_file() {
+            return Err(format!(
+                "`{program}` is not in {}, beside the server's programs; a standby needs \
+                 `pg_basebackup` and `pg_ctl`: install the server's package in full, or name \
+                 their directory with {PROGRAMS_VARIABLE}",
+                dir.display()
+            ));
+        }
+    }
+    Ok(dir)
+}
+
 /// Sends `signal` to the process `pid`. A process that is gone is no
 /// error.
 pub fn signal(pid: u32, signal: rustix::process::Signal) {
@@ -476,6 +555,11 @@ enum Kind {
 
 struct Inner {
     kind: Kind,
+    /// A standby of the server of the harness's own, kept up to date
+    /// by streaming replication (`Database::add_standby`).
+    standby: Option<Box<OwnServer>>,
+    /// The servers that a promoted standby replaced, stopped.
+    former: Vec<OwnServer>,
 }
 
 /// The database of a cluster.
@@ -498,6 +582,8 @@ impl Database {
         let mut server = OwnServer {
             programs,
             dir: dir.to_owned(),
+            data_dir: dir.join("data"),
+            log_file: dir.join("server.log"),
             port: 0,
             admin_password: random_hex(),
             role_password: random_hex(),
@@ -606,7 +692,11 @@ impl Database {
 
     fn of(kind: Kind) -> Database {
         Database {
-            inner: Mutex::new(Inner { kind }),
+            inner: Mutex::new(Inner {
+                kind,
+                standby: None,
+                former: Vec::new(),
+            }),
             all: Switch::new(),
             relays: Mutex::new(Vec::new()),
         }
@@ -781,6 +871,191 @@ impl Database {
     }
 
     // -----------------------------------------------------------------
+    // A standby and a failover.
+
+    /// Makes a standby of the server of the harness's own: a base backup
+    /// in a directory of its own, a second server on a port of its own
+    /// that streams from the first, with its clock `shift` ahead. When
+    /// the standby has caught up, the first server commits only what the
+    /// standby has flushed (`synchronous_standby_names`): a write that a
+    /// node saw acknowledged is on the standby.
+    pub fn add_standby(&self, shift: Duration) {
+        let mut inner = self.inner();
+        assert!(inner.standby.is_none(), "the database has a standby");
+        let Kind::Own(primary) = &inner.kind else {
+            panic!(
+                "a standby needs a database server of the harness's own \
+                 (ClusterOptions::own_database)"
+            );
+        };
+        let programs = standby_programs().unwrap_or_else(|why| panic!("{why}"));
+        let data = primary.dir.join("standby-data");
+        let made = {
+            let mut command = primary.command_of(&programs, "pg_basebackup");
+            command
+                .env("PGPASSWORD", &primary.admin_password)
+                .arg("-D")
+                .arg(&data)
+                .args(["-h", "127.0.0.1", "-p", &primary.port.to_string()])
+                .args([
+                    "-U",
+                    OWN_ADMIN,
+                    "-X",
+                    "stream",
+                    "-c",
+                    "fast",
+                    "--no-password",
+                ])
+                .output()
+                .expect("pg_basebackup runs")
+        };
+        assert!(
+            made.status.success(),
+            "pg_basebackup failed:\n{}\n{}",
+            String::from_utf8_lossy(&made.stdout),
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let mut standby = OwnServer {
+            programs: primary.programs.clone(),
+            dir: primary.dir.clone(),
+            data_dir: data.clone(),
+            log_file: primary.dir.join("standby.log"),
+            port: crate::common::free_port(),
+            admin_password: primary.admin_password.clone(),
+            role_password: primary.role_password.clone(),
+            run_as: primary.run_as.clone(),
+            child: None,
+            shift: Duration::ZERO,
+            shared_memory: BTreeSet::new(),
+            started_at: 0,
+        };
+        // The later file wins over the copied `postgresql.conf`: the port
+        // of its own, and where to stream from, named `standby` for the
+        // primary's list of synchronous standbys.
+        let auto = format!(
+            "port = {}\nprimary_conninfo = 'host=127.0.0.1 port={} user={OWN_ADMIN} \
+             password={} application_name=standby sslmode=disable'\n",
+            standby.port, primary.port, primary.admin_password
+        );
+        std::fs::write(data.join("postgresql.auto.conf"), auto)
+            .expect("the standby's configuration is written");
+        std::fs::write(data.join("standby.signal"), "").expect("standby.signal is written");
+        standby.start(shift);
+        let waited = |what: &str, wanted: &str| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let rows = primary.admin_sql(
+                    "postgres",
+                    "SELECT sync_state::text AS state FROM pg_stat_replication \
+                     WHERE application_name = 'standby'",
+                );
+                if rows.first().is_some_and(|row| row["state"] == wanted) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{what} within 60 s; the standby's log:\n{}",
+                    standby.log()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        waited("the standby did not stream", "async");
+        primary.admin_sql(
+            "postgres",
+            "ALTER SYSTEM SET synchronous_standby_names = 'standby'",
+        );
+        primary.admin_sql("postgres", "SELECT pg_reload_conf()::text AS done");
+        waited("the standby did not become synchronous", "sync");
+        inner.standby = Some(Box::new(standby));
+    }
+
+    /// Freezes the first server's process that sends the log to the
+    /// standby (`SIGSTOP`), so that what the server commits from now on
+    /// does not reach the standby: a write that a node then sees
+    /// acknowledged was either held back by synchronous commit until the
+    /// log is sent, or is lost with the server. Ended by
+    /// [`Database::crash`], which lets the frozen process see the crash.
+    pub fn lag_standby(&self) {
+        let inner = self.inner();
+        let Kind::Own(primary) = &inner.kind else {
+            panic!("the database has no server of the harness's own");
+        };
+        let root = primary.child.as_ref().expect("the server runs").id();
+        let senders: Vec<u32> = with_children(root)
+            .into_iter()
+            .filter(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .map(|bytes| String::from_utf8_lossy(&bytes).contains("walsender"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(
+            senders.len(),
+            1,
+            "the server has one process that sends the log to the standby: {senders:?}"
+        );
+        signal(senders[0], rustix::process::Signal::STOP);
+    }
+
+    /// Whether a standby has been added and not promoted.
+    pub fn has_standby(&self) -> bool {
+        self.inner().standby.is_some()
+    }
+
+    /// The server crashes: it is aborted at once, with no checkpoint, as
+    /// a machine that fails does it. Every node's connection ends. The
+    /// relays go on leading to its port, where nothing answers, until
+    /// [`Database::open_relays`].
+    pub fn crash(&self) {
+        self.no_node_is_cut_or_slowed("crashing the database");
+        match &mut self.inner().kind {
+            Kind::Own(server) => {
+                server.crash();
+                self.all.stop(false);
+            }
+            Kind::Given(_) => panic!("crash needs a database server of the harness's own"),
+        }
+    }
+
+    /// The standby becomes the database's server: it leaves recovery and
+    /// takes writes. The server that crashed is kept, stopped, for the end
+    /// of the cluster. The relays still lead to the old port.
+    pub fn promote(&self) {
+        let mut inner = self.inner();
+        let standby = inner.standby.take().expect("the database has a standby");
+        let promoted = standby
+            .command("pg_ctl")
+            .arg("promote")
+            .arg("-D")
+            .arg(standby.data())
+            .args(["-w", "-t", "60"])
+            .output()
+            .expect("pg_ctl runs");
+        assert!(
+            promoted.status.success(),
+            "pg_ctl promote failed:\n{}\n{}\nthe standby's log:\n{}",
+            String::from_utf8_lossy(&promoted.stdout),
+            String::from_utf8_lossy(&promoted.stderr),
+            standby.log()
+        );
+        let Kind::Own(old) = std::mem::replace(&mut inner.kind, Kind::Own(standby)) else {
+            unreachable!("a standby was added to a server of the harness's own");
+        };
+        inner.former.push(*old);
+    }
+
+    /// The relays lead to the server that runs now, and the nodes'
+    /// connections are taken again.
+    pub fn open_relays(&self) {
+        let (_, port) = self.address();
+        for relay in self.relays.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            relay.retarget(port);
+        }
+        self.all.start();
+    }
+
+    // -----------------------------------------------------------------
     // Reading and writing beside the nodes.
 
     /// Runs `sql` on the Hubs' schema as an administrative role, on a
@@ -943,11 +1218,27 @@ impl Database {
     /// none.
     pub fn close(&self) -> Vec<String> {
         let mut inner = self.inner();
-        let Kind::Own(server) = &mut inner.kind else {
+        let Inner {
+            kind,
+            standby,
+            former,
+        } = &mut *inner;
+        let Kind::Own(server) = kind else {
             return Vec::new();
         };
+        // The standby first: it streams from the server.
+        if let Some(standby) = standby.as_mut() {
+            standby.stop();
+        }
         server.stop();
-        let left = server.shared_memory_left();
+        let mut left = server.shared_memory_left();
+        if let Some(standby) = standby.as_ref() {
+            left.extend(standby.shared_memory_left());
+        }
+        for other in former.iter_mut() {
+            other.stop();
+            left.extend(other.shared_memory_left());
+        }
         for name in &left {
             match name.strip_prefix("sysv:") {
                 None => {
@@ -1002,7 +1293,11 @@ impl Database {
 
 impl Drop for Database {
     fn drop(&mut self) {
-        if let Kind::Own(server) = &mut self.inner().kind {
+        let mut inner = self.inner();
+        if let Some(standby) = &mut inner.standby {
+            standby.stop();
+        }
+        if let Kind::Own(server) = &mut inner.kind {
             server.stop();
         }
     }

@@ -117,6 +117,9 @@ pub struct Needs {
     pub own_database: bool,
     /// The time-shifting library.
     pub shifted_clock: bool,
+    /// A standby of the harness's own server: `pg_basebackup` and
+    /// `pg_ctl` beside the server's programs.
+    pub standby: bool,
     /// The server `OPENSEAT_TEST_POSTGRES` names.
     pub given_database: bool,
     /// Root: a node in a namespace of its own.
@@ -148,6 +151,8 @@ pub struct Facts {
     pub programs: Option<String>,
     /// The time-shifting library.
     pub library: Option<String>,
+    /// `pg_basebackup` and `pg_ctl`.
+    pub standby_programs: Option<String>,
     /// The server `OPENSEAT_TEST_POSTGRES` names.
     pub given: Option<String>,
 }
@@ -164,6 +169,7 @@ impl Facts {
             user: run_as().err(),
             programs: db::server_programs().err(),
             library: db::shift_library().err(),
+            standby_programs: db::standby_programs().err(),
             given: pg::server()
                 .is_none()
                 .then(|| format!("{} names no Postgres server", pg::VARIABLE)),
@@ -211,6 +217,11 @@ pub fn verdict(needs: Needs, facts: &Facts) -> Verdict {
         if let Some(why) = &facts.programs {
             return missing(why, facts.require, REQUIRE);
         }
+    }
+    if needs.standby
+        && let Some(why) = &facts.standby_programs
+    {
+        return missing(why, facts.require, REQUIRE);
     }
     if needs.shifted_clock
         && let Some(why) = &facts.library
