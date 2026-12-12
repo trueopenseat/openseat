@@ -29,7 +29,7 @@ use openseat_telemetry::metrics::spans;
 use openseat_telemetry::{Metrics, request_id};
 use openseat_types::api::meta::ContentMode;
 use openseat_types::api::tokens::is_connect_token_shape;
-use openseat_types::config::HubConfig;
+use openseat_types::config::{HubConfig, TrustedProxy};
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::params::VariantName;
 use openseat_types::ports::{
@@ -37,7 +37,7 @@ use openseat_types::ports::{
     Signer, StaticContent, TokenValue, Viewer, Visitor,
 };
 use openseat_types::settings::Identity;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -103,7 +103,7 @@ pub struct ProxyConfig {
     /// page of this origin may post. Unset: no such form is taken.
     pub hub_origin: Option<String>,
     /// `server.trusted_proxies`.
-    pub trusted_proxies: Vec<IpAddr>,
+    pub trusted_proxies: Vec<TrustedProxy>,
     /// `server.allow_insecure_cookies`.
     pub allow_insecure_cookies: bool,
     /// Whether custom domains are on: a host that is not a content host

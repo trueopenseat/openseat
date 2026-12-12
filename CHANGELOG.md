@@ -8,6 +8,24 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### 5.2e1: `server.trusted_proxies` takes ranges
+
+- `server.trusted_proxies` accepts an address or a range in CIDR form
+  (`<address>/<length>`), IPv4 and IPv6, as the ruling F19 of the
+  forwarding design (kept) and C162(4) say. A peer inside any entry is
+  believed for `X-Forwarded-For`, `X-Forwarded-Proto` and
+  `X-Forwarded-Host`, in the Hub's listener and in the proxy alike. A plain
+  address works as before (a range of one); an IPv4-mapped IPv6 peer
+  matches IPv4 entries. A range wider than `/8` (IPv4) or `/32` (IPv6) is
+  refused when the file is read, with a message that names the key and
+  quotes the entry as written. So are a range with host bits set (the
+  message offers the address and the network it may have meant), an IPv6
+  entry that overlaps Teredo, 6to4 or NAT64, and a length that is not plain
+  digits. `openseat-hub check` lists the entries.
+  Behind AWS Elastic Load Balancing, whose addresses change within its
+  subnets, list the subnets: [Behind AWS Elastic Load
+  Balancing](./docs/cluster.md#behind-aws-elastic-load-balancing).
+
 ### DB-37: an administrator cannot lock themselves out
 
 - A change that disables an administrator's own account, takes the
