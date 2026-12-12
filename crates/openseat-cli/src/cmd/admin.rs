@@ -134,6 +134,20 @@ enum NodesCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Drain a node (stage 5, piece 5.2e1): from the node's next
+    /// heartbeat it answers `404` on `/ready` and `200` on `/serving`,
+    /// starts no instance, run or build, and stops its instances as they
+    /// fall idle once other nodes have replaced them. `admin nodes`
+    /// shows it as empty when nothing is left. A drain is not undone:
+    /// stop the node, and start it again as a new member.
+    Drain {
+        /// The node's name, as `admin nodes` shows it.
+        node: String,
+        /// Stop what is left on the node after this long, for example
+        /// `30s` or `10m`. Without it the node waits for ever.
+        #[arg(long, value_name = "DURATION")]
+        deadline: Option<openseat_types::units::Duration>,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -1092,6 +1106,36 @@ fn confirm_nodes(ctx: &Ctx, yes: bool) -> Result<()> {
     Ok(())
 }
 
+/// `admin nodes drain <node> [--deadline <duration>]` (stage 5, piece
+/// 5.2e1).
+fn drain_node(
+    ctx: &Ctx,
+    node: &str,
+    deadline: Option<openseat_types::units::Duration>,
+) -> Result<()> {
+    let client = ctx.client()?;
+    let answer = client.drain_node(node, deadline)?;
+    ctx.out.emit(&answer, || {
+        println!(
+            "The node {} is {}. It answers `404` on `/ready` and `200` on `/serving` from its \
+             next heartbeat, and takes no new work.",
+            output::clean(&answer.name),
+            answer.state.as_str()
+        );
+        match deadline {
+            Some(after) => println!(
+                "What is left on it is stopped after {after}. `openseat admin nodes` shows the \
+                 node as empty when nothing is left."
+            ),
+            None => println!(
+                "`openseat admin nodes` shows the node as empty when nothing is left; stop the \
+                 node then. A drain is not undone: the node starts again as a new member."
+            ),
+        }
+    });
+    Ok(())
+}
+
 /// `admin nodes` (stage 5, piece 5.2a2).
 fn nodes(ctx: &Ctx) -> Result<()> {
     let client = ctx.client()?;
@@ -1101,9 +1145,10 @@ fn nodes(ctx: &Ctx) -> Result<()> {
             .nodes
             .iter()
             .map(|node| {
-                let state = match node.ended {
-                    Some(why) => format!("{} ({})", node.state.as_str(), why.as_str()),
-                    None => node.state.as_str().to_owned(),
+                let state = match (node.ended, node.empty) {
+                    (Some(why), _) => format!("{} ({})", node.state.as_str(), why.as_str()),
+                    (None, Some(true)) => format!("{} (empty)", node.state.as_str()),
+                    (None, _) => node.state.as_str().to_owned(),
                 };
                 let name = if node.this {
                     format!("{} *", output::clean(&node.name))
@@ -1450,6 +1495,9 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
         AdminCommand::Nodes {
             command: Some(NodesCommand::Confirm { yes }),
         } => confirm_nodes(ctx, yes),
+        AdminCommand::Nodes {
+            command: Some(NodesCommand::Drain { node, deadline }),
+        } => drain_node(ctx, &node, deadline),
         AdminCommand::Rebuilds { id, cancel } => show_rebuild(ctx, id, cancel),
         AdminCommand::Tokens { command } => {
             let client = ctx.client()?;

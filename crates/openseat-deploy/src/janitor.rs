@@ -622,8 +622,9 @@ impl<S: Store + 'static> Janitor<S> {
             self.let_go();
             return report;
         };
-        // A node that may not work holds no lease: another takes it.
-        if !view.can_work() {
+        // A node that may not work holds no lease: another takes it. Nor
+        // does one that drains (stage 5, piece 5.2e1).
+        if !view.can_work() || self.deployer.is_draining() {
             self.let_go();
             return report;
         }

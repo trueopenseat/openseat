@@ -1514,6 +1514,56 @@ impl<S: Store + 'static> Deployer<S> {
         self.inner.jobs.wake.notify_one();
     }
 
+    /// From now on this node takes none of the cluster's leases
+    /// (`scheduler`, `janitor`, `retention`), and gives up those it
+    /// holds, so that another node takes them at once (stage 5, piece
+    /// 5.2e1, §7). A lease whose holder is another node is left alone.
+    /// What the node started under them goes on to its end.
+    pub async fn begin_drain(&self) {
+        self.inner
+            .draining
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let holder = openseat_store::model::NodeId(self.node_id());
+        for name in [
+            crate::scheduler::LEASE,
+            crate::janitor::LEASE,
+            crate::retention::LEASE,
+        ] {
+            // Taken again with the number it has, if it is ours, and
+            // dropped: the store has no other way to name the number.
+            let ttl = std::time::Duration::from_secs(30);
+            match self.inner.store.hold_lease(name, &holder, ttl).await {
+                Ok(openseat_store::model::Leased::Held(lease)) => {
+                    if let Err(e) = self.inner.store.drop_lease(&lease).await {
+                        tracing::warn!("the lease `{name}` was not given up: {e}");
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("the lease `{name}` could not be looked at: {e}"),
+            }
+        }
+    }
+
+    /// At the deadline of a drain: cancels the runs this node is running
+    /// and the deployments and builds it drives (stage 5, piece 5.2e1).
+    /// How many runs and deployments it asked to stop.
+    pub async fn stop_own_work(&self) -> usize {
+        let mut stopped = self.cancel_member_work();
+        if let Ok(runs) = self.inner.store.list_unfinished_runs().await {
+            for run in runs {
+                if run.state == openseat_types::api::runs::RunState::Running
+                    && self.of_this_process(&run.node_id)
+                {
+                    match self.cancel_run(run.id, None).await {
+                        Ok(_) => stopped += 1,
+                        Err(e) => tracing::warn!(run = %run.id, "the run was not cancelled: {e}"),
+                    }
+                }
+            }
+        }
+        stopped
+    }
+
     /// Takes up the runs a Hub before this one left: those that were
     /// going are watched again, wherever they have got to, and those that
     /// wait keep waiting. A run that belonged to a deployment or rollback

@@ -232,6 +232,9 @@ pub(crate) struct Inner<S> {
     /// Asked before a waiting run is started and before the schedules are
     /// looked at (stage 5, C57(3)).
     pub(crate) start_gate: std::sync::OnceLock<openseat_dispatch::StartGate>,
+    /// Set while the node drains (stage 5, piece 5.2e1): it takes none
+    /// of the leases of the cluster, and holds none.
+    pub(crate) draining: std::sync::atomic::AtomicBool,
     /// Held while held archives are stored, claimed, expired, dropped or
     /// swept, while a deployment takes its space's lock, and while the
     /// clean-up deletes a space without a type (stage 3b). Never taken
@@ -391,6 +394,20 @@ impl<S> Deployer<S> {
         let _ = self.inner.start_gate.set(gate);
     }
 
+    /// The node does not drain any more: it is a new member (C109).
+    pub fn end_drain(&self) {
+        self.inner
+            .draining
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the node drains.
+    pub fn is_draining(&self) -> bool {
+        self.inner
+            .draining
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Whether work may start now (stage 5, C57(3)).
     pub(crate) fn may_start(&self) -> bool {
         self.inner.start_gate.get().is_none_or(|gate| gate())
@@ -454,6 +471,7 @@ impl<S: Store + 'static> Deployer<S> {
                 follow_working: watch::channel(0).0,
                 converters: Mutex::new(Vec::new()),
                 start_gate: std::sync::OnceLock::new(),
+                draining: std::sync::atomic::AtomicBool::new(false),
                 holding: tokio::sync::Mutex::new(()),
                 retention_gate: tokio::sync::Mutex::new(()),
                 claimed: foreign::Counts::default(),

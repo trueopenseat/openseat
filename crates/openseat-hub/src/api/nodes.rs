@@ -2,18 +2,19 @@
 //! Administrators only, with a token that has the `admin` scope. An
 //! installation with one node lists that node.
 
-use super::{ApiResult, Caller, ok};
+use super::{ApiResult, Caller, Json, ok};
 use crate::shared::{Published, PublishedStorage};
 use crate::state::App;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::model::{Beat, EndedWhy, Member, MemberState, Millis};
 use openseat_store::repo::MemberRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::nodes::{
-    Confirmation, ConfirmationSpace, NodeDifference, NodeEnded, NodeLikeness, NodeState,
-    NodeStatus, NodeStorage, NodesResponse,
+    Confirmation, ConfirmationSpace, DrainRequest, NodeDifference, NodeEnded, NodeLikeness,
+    NodeState, NodeStatus, NodeStorage, NodesResponse,
 };
+use openseat_types::error::{Error, ErrorCode};
 use std::sync::Arc;
 
 /// How long an ended member is still listed.
@@ -135,6 +136,13 @@ pub fn listed(
                 likeness,
                 differences,
                 instances,
+                drain_deadline: member
+                    .drain_deadline
+                    .filter(|_| member.state == MemberState::Draining)
+                    .map(Timestamp::from_millis),
+                empty: published
+                    .empty
+                    .filter(|_| member.state == MemberState::Draining),
                 this: this == Some(member.id.as_str()),
                 heartbeat_age_ms: beat
                     .map(|beat| u64::try_from(now.saturating_sub(beat.beat_at)).unwrap_or(0)),
@@ -166,6 +174,81 @@ pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Resp
     let this = app.holding.member().map(|member| member.id());
     let nodes = listed(rows, now, this.as_ref().map(|id| id.as_str()));
     Ok(ok(&NodesResponse { nodes }))
+}
+
+/// `POST /admin/nodes/{name}/drain` (piece 5.2e1, §7): the member of that
+/// name that is not ended goes from `active` to `draining`, with the
+/// deadline `body.deadline` after now by the database's clock. The node
+/// sees it at its next heartbeat. A member that drains already is
+/// answered as it stands: its deadline is not changed, and a drain is not
+/// undone (C109).
+pub async fn drain(
+    State(app): State<Arc<App>>,
+    caller: Caller,
+    Path(name): Path<String>,
+    Json(body): Json<DrainRequest>,
+) -> ApiResult<Response> {
+    caller.require_admin()?;
+    if app.store.kind() == openseat_store::DatabaseKind::Sqlite {
+        return Err(Error::new(
+            ErrorCode::NodeNotDrainable,
+            "An installation on SQLite has one node and no cluster: there is nothing to drain \
+             to. Stop the Hub instead.",
+        )
+        .into());
+    }
+    let rows = app.store.members_named(&name).await?;
+    let Some((member, _)) = rows.iter().find(|(member, _)| !member.state.is_ended()) else {
+        return if rows.is_empty() {
+            Err(super::not_found(&format!("node `{name}`")))
+        } else {
+            Err(Error::new(
+                ErrorCode::NodeNotDrainable,
+                format!(
+                    "The node `{name}` has no member that is running: its last start ended. \
+                     Start it, and drain it then."
+                ),
+            )
+            .into())
+        };
+    };
+    let id = member.id.clone();
+    if member.state != MemberState::Draining {
+        let now = app.store.database_now().await?;
+        let deadline = body.deadline.map(|after| {
+            now.saturating_add(Millis::try_from(after.as_std().as_millis()).unwrap_or(Millis::MAX))
+        });
+        if !app.store.drain_member(&id, deadline).await? {
+            // Not `active`, or it ended or began draining meanwhile.
+            let now = app.store.member(&id).await?;
+            if now.is_none_or(|member| member.state != MemberState::Draining) {
+                return Err(Error::new(
+                    ErrorCode::NodeNotDrainable,
+                    format!(
+                        "The node `{name}` is not active: only an active node drains. Wait \
+                         until `openseat admin nodes` shows it as active."
+                    ),
+                )
+                .into());
+            }
+        } else {
+            let _ = crate::membership::record_node_event(
+                &app.store,
+                "node.draining",
+                id.as_str(),
+                &name,
+            )
+            .await;
+        }
+    }
+    let rows = app.store.members().await?;
+    let now = app.store.database_now().await?;
+    let this = app.holding.member().map(|member| member.id());
+    let node = listed(rows, now, this.as_ref().map(|id| id.as_str()))
+        .into_iter()
+        .find(|node| node.id == id.as_str())
+        .ok_or_else(|| super::not_found(&format!("node `{name}`")))?;
+    Ok(ok(&node))
 }
 
 /// The spaces that have data and set no `capacity.nodes` (C98).

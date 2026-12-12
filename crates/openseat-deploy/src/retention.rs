@@ -857,6 +857,10 @@ impl<S: Store + 'static> Deployer<S> {
         inner.bundles.forget_uploads_before(
             now.saturating_sub(millis(inner.config.retention.unused_bundle)),
         );
+        // A node that drains holds no lease (stage 5, piece 5.2e1).
+        if self.is_draining() {
+            return report;
+        }
         let holder = openseat_store::model::NodeId(self.node_id());
         let sent = clock_ms();
         let lease = match inner.store.hold_lease(LEASE, &holder, LEASE_TTL).await {

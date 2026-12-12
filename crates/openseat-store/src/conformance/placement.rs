@@ -1202,6 +1202,16 @@ pub async fn a_draining_member_counts_for_no_minimum<S: Store>(store: &S) {
         Claimed::Full
     );
     assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    // The members that stay do not hold the minimum yet: the draining
+    // member's instance stays until they have replaced it (piece 5.2e1).
+    let before = revision(store, site).await;
+    assert!(
+        !store
+            .shrink_place(&alpha.id, site, one, 0, 1, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(revision(store, site).await, before);
     assert_eq!(
         store.below_minimum().await.unwrap(),
         vec![BelowMinimum {

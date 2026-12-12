@@ -122,6 +122,7 @@ pub fn table() -> &'static [Entry] {
         ],
         Rule::Refuse => [
             types::nodes::CONFIRM,
+            types::nodes::DRAIN,
             t_spaces::CREATE,
             t_spaces::UPDATE,
             t_spaces::DELETE,

@@ -1124,7 +1124,13 @@ impl SpaceCore {
                         .current
                         .as_ref()
                         .map_or(0, |spec| spec.settings.idle_timeout.as_millis());
-                    self.shrink_again = now.saturating_add(idle.max(SHRINK_AGAIN_MS));
+                    // A draining node waits for the replacement, and asks
+                    // again soon (piece 5.2e1).
+                    self.shrink_again = if self.ctx.is_draining() {
+                        now.saturating_add(crate::scaler::DRAIN_ASK_AGAIN_MS)
+                    } else {
+                        now.saturating_add(idle.max(SHRINK_AGAIN_MS))
+                    };
                     if gone {
                         // It ended while the question was under way, and
                         // its place was not subtracted: it is given back

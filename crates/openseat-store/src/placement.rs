@@ -344,8 +344,14 @@ pub(crate) fn shrink(
     }
     // An entry that is not current is of instances being replaced, and a
     // draining member's count for no minimum.
-    let counts = wanted == row.wanted && facts.standing != Some(MemberState::Draining);
+    let draining = facts.standing == Some(MemberState::Draining);
+    let counts = wanted == row.wanted && !draining;
     if counts && facts.staying_at(row.wanted) - 1 < i64::from(min) {
+        return answered(Shrunk::Refused);
+    }
+    // A draining member's instance goes once the members that stay hold
+    // the minimum without it: they replace it first (§5, §7, piece 5.2e1).
+    if draining && wanted == row.wanted && facts.staying_at(row.wanted) < i64::from(min) {
         return answered(Shrunk::Refused);
     }
     answered(Shrunk::Subtract)
@@ -565,10 +571,20 @@ mod tests {
         // An entry of an earlier number is being replaced.
         let old = facts(2, vec![held("a", 1, 1, false)]);
         assert_eq!(shrink(&old, "a", "v", 1, 1).answer, Shrunk::Subtract);
-        // A draining member's entry counts for no minimum.
-        let mut draining = facts(1, vec![held("a", 1, 1, true)]);
-        draining.standing = Some(MemberState::Draining);
-        assert_eq!(shrink(&draining, "a", "v", 1, 1).answer, Shrunk::Subtract);
+        // A draining member's entry counts for no minimum, and it goes once
+        // the members that stay hold the minimum without it (piece 5.2e1).
+        let mut alone = facts(1, vec![held("a", 1, 1, true)]);
+        alone.standing = Some(MemberState::Draining);
+        assert_eq!(shrink(&alone, "a", "v", 1, 1).answer, Shrunk::Refused);
+        assert_eq!(shrink(&alone, "a", "v", 1, 0).answer, Shrunk::Subtract);
+        let mut replaced = facts(1, vec![held("a", 1, 1, true), held("b", 1, 1, false)]);
+        replaced.standing = Some(MemberState::Draining);
+        assert_eq!(shrink(&replaced, "a", "v", 1, 1).answer, Shrunk::Subtract);
+        assert_eq!(shrink(&replaced, "a", "v", 1, 2).answer, Shrunk::Refused);
+        // An entry of an earlier number is being replaced, and goes.
+        let mut stale = facts(2, vec![held("a", 1, 1, true)]);
+        stale.standing = Some(MemberState::Draining);
+        assert_eq!(shrink(&stale, "a", "v", 1, 1).answer, Shrunk::Subtract);
         // The minimum is written by a call whose number is the row's.
         assert_eq!(shrink(&one, "a", "v", 1, 1).minimum, Some(1));
         assert_eq!(shrink(&old, "a", "v", 1, 1).minimum, None);

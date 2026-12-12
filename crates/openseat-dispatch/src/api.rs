@@ -1213,8 +1213,30 @@ impl Dispatcher {
 
     /// Whether this node can still start an instance within its host
     /// limits (stage 5, piece 5.2c2): what it publishes as `can_start`.
+    /// A node that drains cannot.
     pub fn can_start(&self) -> bool {
-        self.ctx.budgets().host_has_room()
+        !self.ctx.is_draining() && self.ctx.budgets().host_has_room()
+    }
+
+    /// From now on this node drains (stage 5, piece 5.2e1, §7): no
+    /// instance starts, and each instance that has no session is
+    /// drained once the other nodes have replaced it. What serves goes
+    /// on serving. Nothing here is undone but by [`Dispatcher::end_drain`],
+    /// which a Hub calls when it is a new member.
+    pub fn begin_drain(&self) {
+        self.ctx.draining.store(true, Ordering::SeqCst);
+        self.poke_all();
+    }
+
+    /// The node does not drain any more: it is a new member (C109).
+    pub fn end_drain(&self) {
+        self.ctx.draining.store(false, Ordering::SeqCst);
+        self.poke_all();
+    }
+
+    /// Whether this node drains.
+    pub fn is_draining(&self) -> bool {
+        self.ctx.is_draining()
     }
 
     /// Stops dispatching and leaves every instance running, for a Hub

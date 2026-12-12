@@ -1341,6 +1341,26 @@ A runtime directory inside a data directory that several nodes use is
 refused with [`node.filesystem`](#nodefilesystem), check `runtime
 directory`.
 
+### `node.not_drainable`
+
+HTTP 409. Fault: operator.
+
+`openseat admin nodes drain <node>` was refused. There are two cases, and
+the message says which.
+
+*   *The node is not `active`.* Only an active node drains. A node that is
+    `joining` has not finished its checks (see
+    [`node.unconfirmed`](#nodeunconfirmed) and
+    [`node.filesystem`](#nodefilesystem)); one that is `gone` or `left`
+    ended, and drains no more. Read the state with `openseat admin nodes`,
+    and drain the node once it is active. A node that drains already
+    answers the command as it stands.
+*   *The installation is on SQLite.* It has one node and no cluster; there
+    is nothing for the node's work to move to. Stop the Hub instead.
+
+A drain cannot be undone: stop the node, and start it again as a new
+member. See [cluster.md](./cluster.md#draining-a-node).
+
 ### `node.mismatch`
 
 HTTP none. Fault: operator.

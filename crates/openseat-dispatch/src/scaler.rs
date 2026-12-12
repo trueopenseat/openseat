@@ -209,6 +209,43 @@ impl SpaceCore {
                 .has_room(&spec.backend, spec.settings.memory.as_bytes())
     }
 
+    /// One pass in place of the scaler while the node drains (stage 5,
+    /// piece 5.2e1, §7): nothing starts, and each instance that is ready
+    /// and has no session is drained, as an idle one is, once the cluster
+    /// has its replacement. With a place to ask about, the cluster is
+    /// asked, one instance at a time: it refuses while the space's
+    /// minimum is not met without this node, and the question is asked
+    /// again after [`DRAIN_ASK_AGAIN_MS`].
+    pub(crate) fn scale_draining(&mut self, now: u64) {
+        if self.removed {
+            return;
+        }
+        let min = self
+            .current
+            .as_ref()
+            .map_or(0, |spec| spec.settings.min_instances);
+        let mut idle: Vec<_> = self
+            .instances
+            .values()
+            .filter(|i| i.state == InstanceState::Ready && i.in_use == 0 && now >= i.hold_until)
+            .map(|i| (i.idle_since, i.id.clone(), i.user.is_some()))
+            .collect();
+        // The one that has been idle longest goes first.
+        idle.sort();
+        for (_, id, own) in idle {
+            if self.places() {
+                if self.shrinking.is_some() || now < self.shrink_again {
+                    break;
+                }
+                // A user's own instance is no part of the minimum.
+                if self.ask_to_shrink(&id, if own { 0 } else { min }) {
+                    break;
+                }
+            }
+            self.drain(&id, "node_draining", now);
+        }
+    }
+
     /// One pass of the scaler: start what is missing, drain what is idle
     /// and not needed.
     pub(crate) fn scale(&mut self, now: u64) {
@@ -306,6 +343,10 @@ impl SpaceCore {
         }
     }
 }
+
+/// How long after a refusal a draining node asks again whether an idle
+/// instance may go: the others are starting its replacement (piece 5.2e1).
+pub(crate) const DRAIN_ASK_AGAIN_MS: u64 = 1_000;
 
 #[cfg(test)]
 mod tests {

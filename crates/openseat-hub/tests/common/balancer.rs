@@ -64,6 +64,9 @@ pub const COOKIE: &str = "openseat_node";
 /// A Hub's readiness address.
 pub const READY_PATH: &str = "/.openseat-hub/ready";
 
+/// A Hub's address for a balancer that knows only up and down (C80).
+pub const SERVING_PATH: &str = "/.openseat-hub/serving";
+
 /// A node behind the balancer.
 #[derive(Clone, Debug)]
 pub struct Backend {
@@ -794,6 +797,12 @@ impl Browser {
 
     /// Opens a WebSocket at `path`, with the browser's cookies.
     pub fn websocket(&self, path: &str) -> Socket {
+        self.websocket_with(path, &[])
+    }
+
+    /// As [`Browser::websocket`], with more headers on the request: a
+    /// token of a space that is not public.
+    pub fn websocket_with(&self, path: &str, headers: &[(&str, &str)]) -> Socket {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the balancer listens");
         let mut request = tungstenite::http::Request::builder()
             .uri(format!("ws://{}{path}", self.host))
@@ -805,6 +814,9 @@ impl Browser {
                 "Sec-WebSocket-Key",
                 tungstenite::handshake::client::generate_key(),
             );
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
         let cookies = self
             .jars
             .get(&self.host)
@@ -827,6 +839,29 @@ impl Socket {
         self.0
             .send(tungstenite::Message::text(text))
             .expect("the WebSocket takes a message");
+    }
+
+    /// As [`Socket::send`], and the reason when it fails.
+    pub fn try_send(&mut self, text: &str) -> Result<(), String> {
+        self.0
+            .send(tungstenite::Message::text(text))
+            .map_err(|e| e.to_string())
+    }
+
+    /// As [`Socket::receive`], and the reason when no text message comes:
+    /// the WebSocket was closed, or nothing came within `limit`.
+    pub fn try_receive(&mut self, limit: Duration) -> Result<String, String> {
+        self.0
+            .get_ref()
+            .set_read_timeout(Some(limit))
+            .map_err(|e| e.to_string())?;
+        loop {
+            match self.0.read().map_err(|e| e.to_string())? {
+                tungstenite::Message::Text(text) => return Ok(text.to_string()),
+                tungstenite::Message::Close(_) => return Err("the WebSocket was closed".into()),
+                _ => {}
+            }
+        }
     }
 
     /// The next text message, within `limit`.

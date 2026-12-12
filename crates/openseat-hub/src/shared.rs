@@ -250,6 +250,11 @@ pub struct Published {
     /// The versions the node cannot start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable: Vec<VersionId>,
+    /// Set by a node that drains (piece 5.2e1): whether it has no
+    /// instance, run or build left. `None` for a node that does not
+    /// drain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty: Option<bool>,
 }
 
 /// The state of a member's data directory, as it publishes it.
@@ -301,6 +306,7 @@ impl Published {
             unavailable: part("unavailable")
                 .and_then(|v| serde_json::from_value(v).ok())
                 .unwrap_or_default(),
+            empty: part("empty").and_then(|v| serde_json::from_value(v).ok()),
         }
     }
 

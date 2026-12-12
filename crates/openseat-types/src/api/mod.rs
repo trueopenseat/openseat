@@ -859,6 +859,7 @@ pub const ROUTES: &[Route] = &[
     nodes::LIST,
     nodes::CONFIRMATION,
     nodes::CONFIRM,
+    nodes::DRAIN,
     // The follow switch of a source, and the Hub socket's attachments,
     // which the Hub mounts on its API too.
     sources::UNFOLLOW,
@@ -919,7 +920,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 111);
+        assert_eq!(ROUTES.len(), 112);
     }
 
     #[test]

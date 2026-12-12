@@ -1852,6 +1852,15 @@ impl Holding {
         }
     }
 
+    /// Whether `/serving` may answer `200`: as [`Holding::serves`], and
+    /// also a member that drains (piece 5.2e1, C80).
+    pub fn serving(&self) -> bool {
+        match &self.member {
+            Some(member) => member.serving(),
+            None => !self.is_lost(),
+        }
+    }
+
     /// Why the Hub left, once [`Holding::is_lost`].
     pub fn left_text(&self) -> String {
         match &self.member {

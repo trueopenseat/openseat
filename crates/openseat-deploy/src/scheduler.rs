@@ -273,6 +273,10 @@ impl<S: Store + 'static> Deployer<S> {
     /// fails stops its work at once, which is within 20 s of the renewal
     /// that last succeeded.
     pub(crate) async fn hold_scheduler_lease(&self) -> Option<LeaseHeld> {
+        // A node that drains holds no lease (stage 5, piece 5.2e1).
+        if self.is_draining() {
+            return None;
+        }
         let holder = NodeId(self.node_id());
         let ttl = Duration::from_millis(u64::try_from(LEASE_TTL).unwrap_or(30_000));
         match self.inner.store.hold_lease(LEASE, &holder, ttl).await {

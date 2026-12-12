@@ -212,7 +212,7 @@ async fn every_route_of_the_api_is_mounted() {
     // exchange and renewal of its token and the reviews, and those that
     // came after: the confirmation of a second node, the dashboard's
     // later reads, hooks and notifications. The list is `ROUTES`.
-    assert_eq!(ROUTES.len(), 111);
+    assert_eq!(ROUTES.len(), 112);
     for route in ROUTES {
         let path = concrete(route.path);
         let mut headers = vec![("content-type", "application/json")];

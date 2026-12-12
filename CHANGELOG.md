@@ -8,6 +8,21 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### 5.2e1: readiness and draining a node
+
+- `openseat admin nodes drain <node> [--deadline 30s]` and `POST
+  /api/v1/admin/nodes/{name}/drain` (administrators only) drain an active
+  node. A draining node answers `404` on `/.openseat-hub/ready` and `200`
+  on the new `/.openseat-hub/serving`; a node that is not active, or whose
+  database has been away longer than `access.max_stale`, answers `503` on
+  both. A draining node starts no instance, run or build, gives up its
+  leases, is never named the holder of a space on one node, stops an idle
+  instance once the other members hold the minimum without it, and
+  reports `empty` (shown by `admin nodes`) when it has nothing left. At
+  the deadline it stops what is left. A drain is one way; a node stopped
+  with nothing left writes `left`. New error code `node.not_drainable`.
+  See [Draining a node](./docs/cluster.md#draining-a-node).
+
 ### 5.2e1: `server.trusted_proxies` takes ranges
 
 - `server.trusted_proxies` accepts an address or a range in CIDR form

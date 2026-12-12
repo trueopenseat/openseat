@@ -60,6 +60,10 @@ pub(crate) struct Ctx {
     pub in_flight: AtomicUsize,
     /// Set by `shutdown`.
     pub stopped: AtomicBool,
+    /// Set while the node drains (stage 5, piece 5.2e1): nothing starts,
+    /// and an instance that is idle is stopped once the other nodes have
+    /// replaced it.
+    pub draining: AtomicBool,
     /// Asked before an instance is started: no instance starts while it
     /// answers no, as while a Hub may not work for want of its database's
     /// lease (stage 5, C57(3)). What runs keeps running and is served.
@@ -106,6 +110,7 @@ impl Ctx {
             next_hold: AtomicU64::new(1),
             in_flight: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             start_gate: std::sync::OnceLock::new(),
             placement: std::sync::OnceLock::new(),
             deadline_source: std::sync::OnceLock::new(),
@@ -162,9 +167,15 @@ impl Ctx {
 
     /// Whether a move holds the space and an instance of `version` may
     /// not start.
-    /// Whether an instance may be started now (stage 5, C57(3)).
+    /// Whether an instance may be started now (stage 5, C57(3)): not
+    /// while the node drains (piece 5.2e1).
     pub fn may_start(&self) -> bool {
-        self.start_gate.get().is_none_or(|gate| gate())
+        !self.is_draining() && self.start_gate.get().is_none_or(|gate| gate())
+    }
+
+    /// Whether the node drains (stage 5, piece 5.2e1).
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
     }
 
     pub fn held_back(&self, space: SpaceId, version: openseat_types::id::VersionId) -> bool {
@@ -468,7 +479,15 @@ impl SpaceCore {
             self.advance_instances(now);
             self.advance_rollout(now);
             self.advance_places(now);
-            if self.per_user() {
+            if self.ctx.is_draining() {
+                // Nothing starts; what is idle goes (piece 5.2e1).
+                self.scale_draining(now);
+                if self.per_user() {
+                    self.grant_user_waiters(now);
+                } else {
+                    self.grant_waiters(now);
+                }
+            } else if self.per_user() {
                 self.scale_per_user(now);
                 self.grant_user_waiters(now);
             } else {

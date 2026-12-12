@@ -258,6 +258,9 @@ codes! {
     // A Hub cannot make or lock the directory of its member's lock
     // (C116(3)): a refusal at start.
     NodeRuntimeDir => "node.runtime_dir", None, Operator;
+    // A drain asked of a member that cannot drain: it is not `active`, or
+    // the installation is on SQLite (piece 5.2e1).
+    NodeNotDrainable => "node.not_drainable", Some(409), Operator;
 }
 
 /// A text that is not one of the known codes.
@@ -394,7 +397,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 169);
+        assert_eq!(seen.len(), 170);
     }
 
     #[test]
@@ -449,6 +452,8 @@ mod tests {
             assert_eq!(code.http_status(), None);
             assert_eq!(code.fault(), Fault::Operator);
         }
+        assert_eq!(NodeNotDrainable.http_status(), Some(409));
+        assert_eq!(NodeNotDrainable.fault(), Fault::Operator);
         assert_eq!(NodeSessionElsewhere.http_status(), Some(503));
         assert_eq!(NodeSessionElsewhere.fault(), Fault::Operator);
         assert_eq!(NodeSpaceElsewhere.http_status(), Some(503));

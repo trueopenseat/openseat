@@ -621,6 +621,20 @@ impl Client {
         )
     }
 
+    /// `POST /admin/nodes/{name}/drain` (stage 5, piece 5.2e1).
+    pub fn drain_node(
+        &self,
+        name: &str,
+        deadline: Option<openseat_types::units::Duration>,
+    ) -> Result<api::nodes::NodeStatus> {
+        self.call(
+            Method::Post,
+            &api::nodes::drain_path(name),
+            &api::nodes::DrainRequest { deadline },
+            None,
+        )
+    }
+
     /// Reads every page of a list. `path` gets the `after` of the page
     /// before and returns the path with its query.
     pub fn list_all<T: DeserializeOwned>(
