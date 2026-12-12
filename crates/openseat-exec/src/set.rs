@@ -302,7 +302,18 @@ pub struct Backends {
     /// What is asked before a step on a backend begins (stage 5, C58(2)):
     /// while it answers no, the Hub may not work, and no step begins.
     work_gate: std::sync::OnceLock<WorkGate>,
+    /// What is asked before the finish or the removal of a run begins:
+    /// the work gate, or, when this is set, this one, which a node that
+    /// drains still passes, so that it can end what it has (piece 5.2e1).
+    wind_down_gate: std::sync::OnceLock<WorkGate>,
+    /// Whether the member drains: a step that is not begun then is
+    /// refused with `node.draining`, not as a database that is lost.
+    drain_gate: std::sync::OnceLock<WorkGate>,
 }
+
+/// What a client is told when a step is refused because the node drains.
+pub const DRAINING_MESSAGE: &str =
+    "this node is draining and takes no new work; ask again, another node takes it";
 
 /// What [`Backends::gate_work`] asks: whether the Hub may work now.
 pub type WorkGate = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -360,6 +371,8 @@ impl Backends {
                 crate::backend::HELD_PAUSE_BOUND,
             ),
             work_gate: std::sync::OnceLock::new(),
+            wind_down_gate: std::sync::OnceLock::new(),
+            drain_gate: std::sync::OnceLock::new(),
         })
     }
 
@@ -381,11 +394,49 @@ impl Backends {
         let _ = self.work_gate.set(gate);
     }
 
+    /// Sets what tells that the member drains, so that a refused step says
+    /// so (`node.draining`). Set once.
+    pub fn gate_draining(&self, gate: WorkGate) {
+        let _ = self.drain_gate.set(gate);
+    }
+
+    /// Sets what the finish and the removal of a run ask instead of the
+    /// work gate. Set once.
+    pub fn gate_wind_down(&self, gate: WorkGate) {
+        let _ = self.wind_down_gate.set(gate);
+    }
+
+    /// As [`Backends::may_begin`] for a step that ends what runs: it asks
+    /// the wind-down gate when there is one.
+    fn may_wind_down(&self, step: &str, name: &str) -> Result<()> {
+        match self.wind_down_gate.get() {
+            Some(gate) if gate() => Ok(()),
+            Some(_) => {
+                tracing::warn!(
+                    backend = %name,
+                    "{step} was not begun: this Hub may not work now; the step is left where it is"
+                );
+                Err(Error::new(
+                    ErrorCode::StorageDatabaseUnavailable,
+                    openseat_types::error::DATABASE_UNAVAILABLE_MESSAGE,
+                ))
+            }
+            None => self.may_begin(step, name),
+        }
+    }
+
     /// Whether a step may begin now; the refusal otherwise, with the
     /// detail in the log.
     fn may_begin(&self, step: &str, name: &str) -> Result<()> {
         if self.work_gate.get().is_none_or(|gate| gate()) {
             return Ok(());
+        }
+        if self.drain_gate.get().is_some_and(|gate| gate()) {
+            tracing::info!(
+                backend = %name,
+                "{step} was not begun: this node is draining and takes no new work"
+            );
+            return Err(Error::new(ErrorCode::NodeDraining, DRAINING_MESSAGE));
         }
         tracing::warn!(
             backend = %name,
@@ -1536,14 +1587,14 @@ impl Backends {
     /// holder of the database's lease, which finishes it (C58(2), C139(1)).
     pub async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
         let named = self.of_run(run).await?;
-        self.may_begin("the finish of a run", &named.name)?;
+        self.may_wind_down("the finish of a run", &named.name)?;
         named.backend.finish_run(run, keep_output).await
     }
 
     /// Removes what the run left, and forgets its unit on this node.
     pub async fn remove_run(&self, run: &RunRef) -> Result<()> {
         let named = self.of_run(run).await?;
-        self.may_begin("the removal of a run", &named.name)?;
+        self.may_wind_down("the removal of a run", &named.name)?;
         named.backend.remove_run(run).await?;
         let mut node = self.node();
         node.forget(&run.instance_id);
@@ -1564,7 +1615,7 @@ impl Backends {
                 // failure is answered once all were asked.
                 let mut first = None;
                 for named in &self.named {
-                    self.may_begin("the removal of a run", &named.name)?;
+                    self.may_wind_down("the removal of a run", &named.name)?;
                     if let Err(e) = named.backend.remove_run(run).await {
                         first.get_or_insert(e);
                     }

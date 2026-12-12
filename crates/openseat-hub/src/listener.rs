@@ -109,6 +109,11 @@ pub const LIVE_PATH: &str = "/.openseat-hub/live";
 /// The address that answers while the database answered within
 /// `access.max_stale` (C28, C49).
 pub const READY_PATH: &str = "/.openseat-hub/ready";
+/// The address that answers `200` while the node serves the sessions it
+/// has: an active or a draining member, and the database answered within
+/// `access.max_stale` (C80, §7). For a balancer that knows only up and
+/// down.
+pub const SERVING_PATH: &str = "/.openseat-hub/serving";
 /// How often the database is pinged for readiness, in the background.
 pub const PING_EVERY: Duration = Duration::from_secs(10);
 /// The longest one ping may take; a longer one counts as failed.
@@ -128,10 +133,17 @@ pub struct Health {
     /// database's cluster (stage 5, piece 5.2a2), and what the state of
     /// its data directory makes of the answer (piece 5.2b1, C103).
     gate: std::sync::Mutex<Option<Gate>>,
+    /// Also needed for `/serving`: that the Hub is an active or a
+    /// draining member (piece 5.2e1).
+    serving_gate: std::sync::Mutex<Option<ServingGate>>,
 }
 
 /// What the Hub's membership says of `/ready`. It reads memory only.
 pub type Gate = Arc<dyn Fn() -> Ready + Send + Sync>;
+
+/// Whether the Hub's membership says that the node serves its sessions:
+/// it is an active or a draining member. It reads memory only.
+pub type ServingGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl Health {
     /// Starts pinging with `ping` in the background, from now. The store
@@ -148,6 +160,7 @@ impl Health {
             max_stale,
             pinger: std::sync::Mutex::new(None),
             gate: std::sync::Mutex::new(None),
+            serving_gate: std::sync::Mutex::new(None),
         });
         // Outside a runtime (a test that builds the server by itself)
         // nothing pings, and `/ready` turns false after `max_stale`.
@@ -194,6 +207,26 @@ impl Health {
         self
     }
 
+    /// Makes `/serving` also follow `gate`.
+    pub fn with_serving_gate(self: Arc<Self>, gate: ServingGate) -> Arc<Self> {
+        if let Ok(mut held) = self.serving_gate.lock() {
+            *held = Some(gate);
+        }
+        self
+    }
+
+    /// Whether `/serving` answers `200`: the last successful ping is at
+    /// most `access.max_stale` old, and the serving gate, if any, says
+    /// yes. Not `404`: the address knows only up and down (C80).
+    pub fn is_serving(&self) -> bool {
+        let last = self.started + Duration::from_millis(self.answered.load(Ordering::SeqCst));
+        if last.elapsed() > self.max_stale {
+            return false;
+        }
+        let gate = self.serving_gate.lock().ok().and_then(|gate| gate.clone());
+        gate.is_none_or(|gate| gate())
+    }
+
     /// Whether `/ready` answers `200`: the last successful ping is at
     /// most `access.max_stale` old, and the gate, if any, says yes.
     pub fn is_ready(&self) -> bool {
@@ -227,6 +260,12 @@ impl Health {
                 // no new ones.
                 Ready::KeepOnly => (StatusCode::NOT_FOUND, "no new sessions\n"),
                 Ready::No => (StatusCode::SERVICE_UNAVAILABLE, "not ready\n"),
+            }
+        } else if path == SERVING_PATH {
+            if self.is_serving() {
+                (StatusCode::OK, "serving\n")
+            } else {
+                (StatusCode::SERVICE_UNAVAILABLE, "not serving\n")
             }
         } else {
             return None;
@@ -273,6 +312,7 @@ pub fn health_of(app: &App) -> Arc<Health> {
     // every other connection do not make the Hub look unready (C42).
     let store = app.store.background();
     let holding = Arc::clone(&app.holding);
+    let serving = Arc::clone(&app.holding);
     Health::start(
         move || {
             let store = store.clone();
@@ -281,14 +321,16 @@ pub fn health_of(app: &App) -> Arc<Health> {
         Duration::from_millis(app.config.access.max_stale.as_millis()),
     )
     // An active member (stage 5, piece 5.2a2): `503` while the node is
-    // joining or draining, and unchanged while it rejoins (C92). `404`
-    // while its data directory is stuck and another member's answers
-    // (piece 5.2b1, C103).
+    // joining, and unchanged while it rejoins (C92). `404` while it is
+    // draining (piece 5.2e1, C80), and while its data directory is stuck
+    // and another member's answers (piece 5.2b1, C103). `/serving`
+    // answers `200` for an active or a draining member.
     .with_gate(Arc::new(move || match holding.member() {
         Some(member) => member.readiness(),
         None if holding.serves() => Ready::Yes,
         None => Ready::No,
     }))
+    .with_serving_gate(Arc::new(move || serving.serving()))
 }
 
 /// Chooses the certificate by the server name the client asks for: the
@@ -1213,6 +1255,31 @@ mod tests {
             assert_eq!(health.is_ready(), answer == Ready::Yes);
             assert_eq!(status(LIVE_PATH), StatusCode::OK);
         }
+        // `/serving` knows only up and down: `200` while the serving gate
+        // says yes (an active or a draining member), `503` otherwise, and
+        // `503` whatever it says once the database did not answer in time
+        // (piece 5.2e1, C80).
+        let serves = Arc::new(Mutex::new(true));
+        let gate = Arc::clone(&serves);
+        let serving = Health::start(|| async { true }, Duration::from_secs(60))
+            .with_gate(Arc::new(|| Ready::KeepOnly))
+            .with_serving_gate(Arc::new(move || *gate.lock().unwrap()));
+        let status_of = |path: &str| {
+            let request = Request::builder().uri(path).body(()).unwrap();
+            serving.answer(&request).unwrap().status()
+        };
+        assert_eq!(status_of(SERVING_PATH), StatusCode::OK);
+        assert_eq!(status_of(READY_PATH), StatusCode::NOT_FOUND);
+        *serves.lock().unwrap() = false;
+        assert_eq!(status_of(SERVING_PATH), StatusCode::SERVICE_UNAVAILABLE);
+        let stale_serving =
+            Health::start(|| async { false }, Duration::ZERO).with_serving_gate(Arc::new(|| true));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let request = Request::builder().uri(SERVING_PATH).body(()).unwrap();
+        assert_eq!(
+            stale_serving.answer(&request).unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
         // The database did not answer in time: 503, not 404.
         let stale = Health::start(|| async { false }, Duration::ZERO)
             .with_gate(Arc::new(|| Ready::KeepOnly));

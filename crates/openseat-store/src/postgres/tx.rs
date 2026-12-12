@@ -22,7 +22,7 @@
 //! answered as any error of the transaction. Only database work happens
 //! in the body.
 
-use super::leases::{MEMBER_GATE_ALONE, MEMBER_GATE_SHARED};
+use super::leases::{MEMBER_GATE_ALONE, MEMBER_GATE_SHARED, STALLED_WRITER};
 use super::members::{LOCK_PLACEMENT, PLACE_PLACEMENT};
 use super::{Failure, PgStore, Query, classify};
 use crate::repo::{StoreError, StoreResult};
@@ -453,6 +453,12 @@ impl<'c> Tx<'c> {
     /// Takes the lock of the member `id` shared, to the transaction's
     /// end: no ending of that member comes before it (C113(2)).
     pub(crate) async fn lock_member_shared(&mut self, id: &str) -> TxResult<()> {
+        // A client that stalls from here on holds the lock for no more than
+        // this: the server ends a session idle in its transaction past it,
+        // and the declaration that the member is gone waits no longer
+        // (C58(1), C82, piece 5.2e1).
+        self.note(STALLED_WRITER);
+        sqlx::query(STALLED_WRITER).execute(&mut *self.tx).await?;
         self.note(MEMBER_GATE_SHARED);
         sqlx::query(MEMBER_GATE_SHARED)
             .bind(super::leases::member_key(&self.store.inner.schema, id))

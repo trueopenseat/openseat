@@ -8,6 +8,34 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### 5.2e1: readiness and draining a node
+
+- `openseat admin nodes drain <node> [--deadline 30s]` and `POST
+  /api/v1/admin/nodes/{name}/drain` (administrators only) drain an active
+  node. A draining node answers `404` on `/.openseat-hub/ready` and `200`
+  on the new `/.openseat-hub/serving`; a node that is not active, or whose
+  database has been away longer than `access.max_stale`, answers `503` on
+  both. A draining node starts no instance, run or build, gives up its
+  leases, is never named the holder of a space on one node, stops an idle
+  instance once the other members hold the minimum without it, and
+  reports `empty` (shown by `admin nodes`) when it has nothing left. At
+  the deadline it stops what is left. A drain is one way; a node stopped
+  with nothing left writes `left`. New error code `node.not_drainable`. The only active node is not drained, and the CLI asks first (`--yes`). The database refuses a draining member a lease, a run or a place, and gives its last place in a one-node space together with the holder.
+  The state of a member is read under the member's own lock, so that a drain
+  cannot commit between a take and its commit. The last active member is
+  refused inside the transaction that drains, under the schema's lock. The new
+  column `nodes.drained_at` (migration 33) lets a node that was declared gone
+  while it drained come back `draining` from the write that activates it, with
+  its deadline. A build, or a deployment whose run waits for a node that
+  drains, fails with the new error code `node.draining` (503).
+  The drain is copied onto a node's new row at the join, so a row that
+  crashed while joining, or a gone row that was cleaned, does not lose it;
+  when no other member is active a returning drained node comes back
+  `active` and records `node.drain_dropped`. A write that takes the member's
+  lock sends the 2 second idle limit first, so a frozen node does not hold its
+  own declaration up.
+  See [Draining a node](./docs/cluster.md#draining-a-node).
+
 ### 5.2e1: `server.trusted_proxies` takes ranges
 
 - `server.trusted_proxies` accepts an address or a range in CIDR form

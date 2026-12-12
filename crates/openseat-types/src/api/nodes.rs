@@ -1,7 +1,9 @@
 //! `GET /admin/nodes`: the members of the cluster (stage 5, milestone
-//! 5.2). An installation with one node lists that node.
+//! 5.2). An installation with one node lists that node. `POST
+//! /admin/nodes/{name}/drain` starts a drain (piece 5.2e1).
 
-use super::{Method, Route, Timestamp};
+use super::{Method, Route, Timestamp, path};
+use crate::units::Duration;
 use serde::{Deserialize, Serialize};
 
 /// `GET /admin/nodes`. `admin`, scope `admin`. Answers `200` with
@@ -19,6 +21,34 @@ pub const CONFIRMATION: Route = Route::new(Method::Get, "/api/v1/admin/nodes/con
 /// confirmation, once for the installation; asked again it changes nothing.
 /// Answers `200` with [`Confirmation`].
 pub const CONFIRM: Route = Route::new(Method::Post, "/api/v1/admin/nodes/confirmation");
+
+/// `POST /admin/nodes/{name}/drain` (stage 5, piece 5.2e1, §7). `admin`,
+/// scope `admin`. Takes [`DrainRequest`] and answers `200` with the
+/// member's [`NodeStatus`]. The node answers `404` on `/ready` and `200`
+/// on `/serving` at its next heartbeat, takes no new work, and stops what
+/// is left at the deadline, when there is one. There is no way back: a
+/// drained node is stopped and started again as a new member. A name that
+/// is no member is `404` `request.not_found`; a member that is not
+/// `active` (joining, or ended), and an installation on SQLite, are `409`
+/// `node.not_drainable`. A node that drains already answers `200` and
+/// keeps its deadline.
+pub const DRAIN: Route = Route::new(Method::Post, "/api/v1/admin/nodes/{name}/drain");
+
+/// The path of a node's drain.
+pub fn drain_path(name: &str) -> String {
+    path(&DRAIN, &[name])
+}
+
+/// The body of [`DRAIN`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrainRequest {
+    /// How long, from the command, what is still running on the node is
+    /// left alone. After it the node stops the rest. Without it the node
+    /// waits for ever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Duration>,
+}
 
 /// The answer of [`CONFIRMATION`] and [`CONFIRM`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +181,14 @@ pub struct NodeStatus {
     /// node's file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// For a node that drains: when what is left is stopped, if the
+    /// command gave a deadline (piece 5.2e1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_deadline: Option<Timestamp>,
+    /// For a node that drains: whether it reported having no instance,
+    /// run or build in its last heartbeat. Absent for any other node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty: Option<bool>,
     /// The number of instances the node published with its last
     /// heartbeat (piece 5.2c2). It is a few seconds old. Absent for an
     /// ended member, and for a node that published none.

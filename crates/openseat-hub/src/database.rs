@@ -1852,6 +1852,15 @@ impl Holding {
         }
     }
 
+    /// Whether `/serving` may answer `200`: as [`Holding::serves`], and
+    /// also a member that drains (piece 5.2e1, C80).
+    pub fn serving(&self) -> bool {
+        match &self.member {
+            Some(member) => member.serving(),
+            None => !self.is_lost(),
+        }
+    }
+
     /// Why the Hub left, once [`Holding::is_lost`].
     pub fn left_text(&self) -> String {
         match &self.member {
@@ -1894,6 +1903,15 @@ impl Holding {
             return member.can_work();
         }
         !self.is_lost() && self.age() <= STOP_WORK_AFTER
+    }
+
+    /// Whether the Hub may end what it runs: as [`Holding::can_work`], and
+    /// also while the member drains (stage 5, piece 5.2e1).
+    pub fn can_wind_down(&self) -> bool {
+        if let Some(member) = &self.member {
+            return member.can_wind_down();
+        }
+        self.can_work()
     }
 
     /// Whether another holder has the lease; for a serving Hub, whether
@@ -2118,6 +2136,8 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "ALTER TABLE nodes DROP COLUMN drained_at",
+            "DELETE FROM schema_migrations WHERE number = 33",
             "ALTER TABLE deployments DROP COLUMN notify_written",
             "DELETE FROM schema_migrations WHERE number = 32",
             "DROP TABLE notify_outbox",

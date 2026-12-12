@@ -611,6 +611,18 @@ pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &s
         .await
         .unwrap();
     assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
+    if !alone {
+        // A further member waits for the confirmation of C98 and for a
+        // witness; only an active member takes a run (piece 5.2e1).
+        store
+            .confirm_several_nodes(openseat_types::id::UserId::new())
+            .await
+            .unwrap();
+        store
+            .witness_member(&id, &NodeId(config().node_id))
+            .await
+            .unwrap();
+    }
     store.activate_member(&id).await.unwrap();
 }
 

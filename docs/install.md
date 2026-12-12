@@ -691,7 +691,8 @@ fixed text:
 | Address | Answers |
 | --- | --- |
 | `/.openseat-hub/live` | `200` while the process runs |
-| `/.openseat-hub/ready` | `200` while the database answered the Hub's last check, made every 10 seconds, within `access.max_stale`; `503` otherwise |
+| `/.openseat-hub/ready` | `200` while the database answered the Hub's last check, made every 10 seconds, within `access.max_stale`; `503` otherwise. In a cluster, `404` on a node that drains, and `503` on one that is not `active` |
+| `/.openseat-hub/serving` | As `ready`, but `200` also on a node that drains (see [Draining a node](./cluster.md#draining-a-node)) |
 
 Neither sends a statement to the database: `ready` reads the time of the
 last check. On a space's own host name these two addresses are the Hub's,
