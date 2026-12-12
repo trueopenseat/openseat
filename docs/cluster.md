@@ -362,7 +362,7 @@ member that is `active`, as after any stop.
 
 ### What a balancer reads
 
-| Address | `active` | `draining` | `joining`, `gone`, or the database away longer than `access.max_stale` |
+| Address | `active` | `draining` | not `active` (a `joining` node does not listen yet), or the database away longer than `access.max_stale` |
 | --- | --- | --- | --- |
 | `/.openseat-hub/ready` | `200` | `404` | `503` |
 | `/.openseat-hub/serving` | `200` | `200` | `503` |

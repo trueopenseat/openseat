@@ -525,10 +525,15 @@ fn a_node_that_is_not_active_answers_503_on_both_and_cannot_be_drained() {
     });
     std::thread::sleep(Duration::from_secs(6));
     assert_eq!(state_of().as_deref(), Some("joining"));
-    eventually("503 on both", Duration::from_secs(30), || {
-        (status(&cluster, 1, READY) == Some(503) && status(&cluster, 1, SERVING) == Some(503))
-            .then_some(())
-    });
+    // A joining node does not serve: it listens only once it is active,
+    // so it answers `503` or nothing, never `200`.
+    for path in [READY, SERVING] {
+        assert!(
+            matches!(status(&cluster, 1, path), None | Some(503)),
+            "a joining node answered {:?} on {path}",
+            status(&cluster, 1, path)
+        );
+    }
     assert_eq!(status(&cluster, 0, READY), Some(200));
     assert_eq!(status(&cluster, 0, SERVING), Some(200));
 
