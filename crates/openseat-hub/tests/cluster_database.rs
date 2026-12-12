@@ -615,10 +615,10 @@ fn sweep(cluster: &Cluster, seen: &Seen, prefix: &str) {
     let mut missing = Vec::new();
     for (table, id) in &seen.acknowledged {
         *counts.entry(table.as_str()).or_default() += 1;
-        // The runs of the quick job are pruned beyond the number a space
-        // keeps: a run that is not there may have been removed on
-        // purpose, so the runs are counted and not swept. The rows of
-        // the other tables stay.
+        // Accepted: retention prunes the quick job's finished runs beyond
+        // the number a space keeps, so a run that is not there may have
+        // been removed on purpose. The runs are counted and not swept;
+        // the rows of the other tables stay.
         if table == "runs" {
             continue;
         }
@@ -1056,7 +1056,21 @@ fn after_a_failover_to_a_clock_two_minutes_ahead_a_stopped_nodes_runs_wait_their
         .into_iter()
         .filter(|(name, _, _)| name != cluster.node(stopped).name())
         .collect();
-    eprintln!("{test}: the other members after the failover: {others:?}");
+    // The members that still run stay active and are never declared
+    // gone, whatever the new server's clock says: only the stopped node's
+    // row is gone.
+    assert_eq!(others.len(), NODES - 1, "{others:?}");
+    assert!(
+        others.iter().all(|(_, _, state)| state == "active"),
+        "a surviving member is not active: {others:?}"
+    );
+    let gone = cluster
+        .database()
+        .sql("SELECT id FROM nodes WHERE state = 'gone'");
+    assert!(
+        gone.iter().all(|row| row["id"] == earlier.as_str()),
+        "a member that still runs was declared gone: {gone:?}"
+    );
     // Nothing acknowledged is missing across this failover either.
     sweep(&cluster, &seen, "ahead");
     let _ = hold;
