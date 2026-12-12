@@ -10,11 +10,6 @@ http:
     openseat:
       rule: "PathPrefix(`/`)"
       entryPoints:
-        - web
-      service: openseat
-    openseat-secure:
-      rule: "PathPrefix(`/`)"
-      entryPoints:
         - websecure
       service: openseat
       tls: {}
@@ -31,6 +26,7 @@ http:
           cookie:
             name: openseat_lb
             httpOnly: true
+            secure: true
             sameSite: lax
         # A node that does not answer 200 here is taken out, and its browsers
         # are sent to another node. `/serving` answers 200 while the node

@@ -13,9 +13,13 @@
 //!
 //! The configuration is the documented one with the example addresses of
 //! the nodes and the entry points' ports replaced. The health check of the
-//! documented file names `/.openseat-hub/serving`; a Hub that has no such
-//! address yet answers `404` there, and the test then asks
-//! `/.openseat-hub/ready` instead, and says so.
+//! documented file names `/.openseat-hub/serving`, and the test fails if the
+//! Hub does not answer `200` there: there is no fallback to another address.
+//!
+//! The documented `web` entry point only redirects to `websecure`, and the
+//! sticky cookie is `secure`; the test checks that, and adds for its own use
+//! a third entry point, `plain`, with a router, so that its browsers (which
+//! do not speak TLS) can reach the nodes.
 
 #[path = "common/balanced.rs"]
 mod balanced;
@@ -36,10 +40,8 @@ use std::time::{Duration, Instant};
 const STATIC: &str = include_str!("../../../tests/cluster/traefik/traefik.yml");
 const DYNAMIC: &str = include_str!("../../../tests/cluster/traefik/dynamic.yml");
 
-/// The documented health check's address, and the one used where the Hub
-/// has none of that name yet.
+/// The documented health check's address.
 const SERVING: &str = "/.openseat-hub/serving";
-const READY: &str = "/.openseat-hub/ready";
 
 /// The Traefik binary: the variable, else the `PATH`.
 fn traefik_binary() -> Option<PathBuf> {
@@ -57,7 +59,10 @@ fn traefik_binary() -> Option<PathBuf> {
 /// A running Traefik, stopped when this goes.
 struct Traefik {
     child: Child,
+    /// The documented plain entry point: it only redirects.
     web: u16,
+    /// The test's own entry point, with a router, for plain HTTP.
+    plain: u16,
     secure: u16,
     /// Traefik's own API, which the test reads the servers' state from.
     api: u16,
@@ -71,6 +76,13 @@ struct Traefik {
 /// example servers beyond them go, as an operator's edit takes a node out.
 fn dynamic_text(health_path: &str, nodes: &[(String, u16)]) -> String {
     let mut text = DYNAMIC.replace(SERVING, health_path);
+    // For the test's own use: a router on its own plain entry point.
+    assert!(text.contains("\n  routers:\n"));
+    text = text.replace(
+        "\n  routers:\n",
+        "\n  routers:\n    openseat-plain:\n      rule: \"PathPrefix(`/`)\"\n      entryPoints:\n        \
+         - plain\n      service: openseat\n",
+    );
     let examples = ["10.0.1.11:8080", "10.0.1.12:8080", "10.0.1.13:8080"];
     for example in examples {
         assert!(text.contains(example), "the file names {example}");
@@ -103,7 +115,8 @@ impl Traefik {
     /// `dir`, and Traefik started on them.
     fn start(binary: &Path, dir: &Path, nodes: &[(String, u16)], health_path: &str) -> Traefik {
         std::fs::create_dir_all(dir).unwrap();
-        let (web, secure, api) = (
+        let (web, plain, secure, api) = (
+            common::free_port(),
             common::free_port(),
             common::free_port(),
             common::free_port(),
@@ -124,7 +137,10 @@ impl Traefik {
         assert!(fixed.contains("\nentryPoints:\n"));
         let fixed = fixed.replace(
             "\nentryPoints:\n",
-            &format!("\nentryPoints:\n  traefik:\n    address: \"127.0.0.1:{api}\"\n"),
+            &format!(
+                "\nentryPoints:\n  traefik:\n    address: \"127.0.0.1:{api}\"\n  plain:\n    \
+                 address: \"127.0.0.1:{plain}\"\n"
+            ),
         ) + "\napi:\n  insecure: true\nlog:\n  level: INFO\ncheckNewVersion: false\nglobal:\n  \
               sendAnonymousUsage: false\n";
         std::fs::write(dir.join("traefik.yml"), fixed).unwrap();
@@ -143,6 +159,7 @@ impl Traefik {
         Traefik {
             child,
             web,
+            plain,
             secure,
             api,
             dir: dir.to_owned(),
@@ -217,9 +234,9 @@ impl Traefik {
                     std::fs::read_to_string(self.dir.join("traefik.err")).unwrap_or_default()
                 );
             }
-            if std::net::TcpStream::connect(("127.0.0.1", self.web)).is_ok() {
+            if std::net::TcpStream::connect(("127.0.0.1", self.plain)).is_ok() {
                 let reply = common::http(
-                    self.web,
+                    self.plain,
                     "GET",
                     "localhost",
                     "/.openseat-hub/live",
@@ -286,15 +303,15 @@ fn spaces_on_any_node_behind_traefik_keep_their_browsers_and_move_them_when_a_no
         &[],
         None,
     );
-    let health = if serving.status == 200 {
-        SERVING
-    } else {
-        eprintln!(
-            "note: {test}: this Hub has no `{SERVING}` ({}); Traefik asks `{READY}`",
-            serving.status
-        );
-        READY
-    };
+    // The documented health check: there is no fallback to another
+    // address, so a Hub that lacks it fails here.
+    assert_eq!(
+        serving.status,
+        200,
+        "{test}: the documented health check `{SERVING}` must answer 200 on a node that serves: {}",
+        serving.text()
+    );
+    let health = SERVING;
     let nodes: Vec<(String, u16)> = cluster
         .nodes()
         .iter()
@@ -306,10 +323,10 @@ fn spaces_on_any_node_behind_traefik_keep_their_browsers_and_move_them_when_a_no
         servers.len() == 3 && servers.values().all(|state| state == "UP")
     });
     eprintln!("traefik: up");
-    let host = setup.host_at(traefik.web);
+    let host = setup.host_at(traefik.plain);
 
     // Each browser stays on its node.
-    let mut browsers: Vec<Browser> = (0..12).map(|_| Browser::at(traefik.web, &host)).collect();
+    let mut browsers: Vec<Browser> = (0..12).map(|_| Browser::at(traefik.plain, &host)).collect();
     let mut at = Vec::new();
     let mut used = BTreeSet::new();
     for (number, browser) in browsers.iter_mut().enumerate() {
@@ -349,9 +366,25 @@ fn spaces_on_any_node_behind_traefik_keep_their_browsers_and_move_them_when_a_no
     // The Hub believes the TLS that Traefik ended: `Strict-Transport-
     // Security` is its answer to a request it takes to be HTTPS, and
     // none to the plain entry point's.
-    let plain = common::http(traefik.web, "GET", "localhost", "/api/v1/meta", &[], None);
+    let plain = common::http(traefik.plain, "GET", "localhost", "/api/v1/meta", &[], None);
     assert_eq!(plain.status, 200, "{}", plain.text());
     assert!(plain.header("strict-transport-security").is_none());
+    // The documented plain entry point sends everything to HTTPS.
+    let redirected = common::http(traefik.web, "GET", "localhost", "/api/v1/meta", &[], None);
+    assert!(
+        (300..400).contains(&redirected.status),
+        "the documented `web` entry point redirects: {} {}",
+        redirected.status,
+        redirected.text()
+    );
+    assert!(
+        redirected
+            .header("location")
+            .is_some_and(|location| location.starts_with("https://")),
+        "{:?}",
+        redirected.headers
+    );
+    let require = std::env::var("OPENSEAT_REQUIRE_TRAEFIK").as_deref() == Ok("1");
     match Command::new("curl")
         .args(["-sk", "-o", "/dev/null", "-D", "-", "-H", "Host: localhost"])
         .arg(format!("https://127.0.0.1:{}/api/v1/meta", traefik.secure))
@@ -366,6 +399,10 @@ fn spaces_on_any_node_behind_traefik_keep_their_browsers_and_move_them_when_a_no
             );
         }
         other => {
+            assert!(
+                !require,
+                "{test}: curl gave no answer for the HTTPS entry point: {other:?}"
+            );
             eprintln!("note: {test}: no answer from curl for the HTTPS entry point: {other:?}")
         }
     }

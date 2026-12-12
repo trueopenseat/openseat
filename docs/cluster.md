@@ -1024,14 +1024,17 @@ see [A space on one node](#a-space-on-one-node).
 
 A cluster is reached through a balancer that keeps each browser on one
 node. Two are supported, and the project's tests run its cluster lines
-behind both:
+behind both. The tests do not run a real AWS balancer: they run the nodes
+behind an ALB-like mode of the test harness's own balancer, and a real
+Traefik.
 
 1.  **AWS Elastic Load Balancing, an Application Load Balancer** (first):
     [Behind AWS Elastic Load Balancing](#behind-aws-elastic-load-balancing).
-    The tests run the nodes behind a balancer of the test harness that
-    behaves as an ALB does (its own opaque cookie, a health check on
-    `/.openseat-hub/ready` that takes a node out for a `404` or a `503`,
-    ALB's forwarded headers).
+    The tests run the nodes behind the harness's ALB-like mode, not a real
+    ALB: it has its own opaque cookie, a health check on
+    `/.openseat-hub/ready` that takes a node out for a `404` or a `503`, and
+    an ALB's forwarded headers (it passes a client's own `X-Forwarded-Host`
+    on).
 2.  **Traefik v3**: [Behind Traefik](#behind-traefik). The tests run a real
     Traefik with the files quoted below in front of real nodes.
 
@@ -1046,14 +1049,19 @@ What every balancer must do:
 *   ask a node's readiness address and send nothing to a node that fails
     it: `/.openseat-hub/ready` answers `200` on a node that serves, `503`
     on one that is not active or whose database was not reached within
-    `access.max_stale`; these answer on any host name and need no sign-in;
-*   send `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`, and
-    have its address in `server.trusted_proxies`, which takes addresses and
-    ranges (`10.0.1.0/24`): a peer inside any entry is believed for those
-    headers. Without that the Hub takes the request for plain HTTP although
-    TLS ended at the balancer: it refuses the `POST` for its origin rule,
-    sets cookies without `Secure`, and reports the balancer's address as the
-    client's;
+    `access.max_stale`, and `404` on one that is draining; these answer on
+    any host name and need no sign-in. ALB and Traefik count a `404` as
+    down, like a `503`;
+*   send `X-Forwarded-For` and `X-Forwarded-Proto`, and have its address in
+    `server.trusted_proxies`, which takes addresses and ranges
+    (`10.0.1.0/24`): a peer inside any entry is believed for those headers.
+    Without that the Hub takes the request for plain HTTP although TLS ended
+    at the balancer: it refuses the `POST` for its origin rule, sets cookies
+    without `Secure`, and reports the balancer's address as the client's.
+    `X-Forwarded-Host` differs: an ALB passes a client's own on and sets
+    none, so behind an ALB set `server.forwarded_host = false` and the Hub
+    routes by `Host` alone; Traefik drops the client's and sets its own, so
+    the default (`true`) is safe there;
 *   pass WebSockets (`Upgrade: websocket`) with HTTP/1.1 to the node and
     keep the connection to it.
 
@@ -1098,6 +1106,13 @@ subnets of the balancer as ranges instead, for example
 `trusted_proxies = ["10.0.1.0/24", "10.0.2.0/24"]` (example private
 addresses; use your own). Without that the Hub takes the request for plain
 HTTP although TLS ended at the balancer (see above).
+
+**Set `server.forwarded_host = false` behind an ALB.** An ALB passes the
+`X-Forwarded-Host` a client sends on untouched, and a Hub that believes it
+(the default, from a trusted peer) would route the request by the client's
+choice of host. With `false` the Hub ignores that header and routes by
+`Host`, which the ALB keeps. `openseat-hub check` shows the setting next to
+the trusted proxies.
 
 The reference configuration is the file
 `tests/cluster/alb/openseat-alb.json`, quoted here exactly (a test keeps the
@@ -1186,10 +1201,10 @@ host names, the subnets and the certificate are examples.
           "Actions": [
             { "Type": "forward", "TargetGroupName": "openseat-hub" }
           ],
-          "Note": "The Hub's own host name (`server.hub_host`) and every space's (`content.domain`) go to the one target group. Each space is its own host name; no rule is made per space. A custom domain adds its name to this list."
+          "Note": "The Hub's own host name (`server.hub_host`) and every space's (`content.domain`) go to the one target group. Each space is its own host name; no rule is made per space. A custom domain adds its name to this list; for its certificate see `content.tls_terminated_upstream` in docs/custom-domains.md."
         }
       ],
-      "Note": "TLS ends here. The Hub believes X-Forwarded-Proto: https only from an address in `server.trusted_proxies`: list the subnets of the balancer."
+      "Note": "TLS ends here. The Hub believes X-Forwarded-Proto: https only from an address in `server.trusted_proxies`: list the subnets of the balancer. An ALB passes a client's own X-Forwarded-Host on and sets none, so set `server.forwarded_host = false`: the Hub then routes by Host alone."
     }
   ]
 }
@@ -1200,7 +1215,8 @@ host names, the subnets and the certificate are examples.
     The Hub's own host name and every space's go to one target group; no
     rule is made per space.
 *   **Health check:** `/.openseat-hub/ready`, matcher `200`. The Hub answers
-    `200` on a node that serves and `404` or `503` on one that does not.
+    `200` on a node that serves and `404` (draining) or `503` on one that
+    does not.
 *   **Stickiness:** duration-based. The balancer keeps a browser on a node
     with its own cookie (`AWSALB`), whose value the balancer makes and
     encrypts. It cannot route by a cookie the Hub writes, so leave
@@ -1223,22 +1239,31 @@ Traefik v3 with the file provider: two files, quoted here exactly (a test
 keeps them identical to the files `tests/cluster/traefik/traefik.yml` and
 `dynamic.yml`, and runs a real Traefik on them in front of real nodes when a
 `traefik` binary is at hand). The addresses `10.0.1.11` to `10.0.1.13` are
-examples of nodes.
+example private addresses of nodes. The `web` entry point only redirects to
+`websecure`, and the sticky cookie is `secure`.
 
 <!-- file: tests/cluster/traefik/traefik.yml -->
 ```yaml
 # Traefik v3: the static configuration for a cluster of Open Seat Hubs.
 #
 # The addresses in the dynamic file name the example nodes of the guide
-# (documentation addresses); replace them with your nodes' own.
+# (example private addresses); replace them with your nodes' own.
 
 entryPoints:
-  # Plain HTTP, for a network you trust, or for TLS ended in front of Traefik.
+  # Plain HTTP: every request is sent on to the HTTPS entry point.
   web:
     address: ":80"
-  # TLS ended at Traefik. Traefik tells the Hub with X-Forwarded-Proto:
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+  # TLS ends here, at Traefik. Traefik tells the Hub with X-Forwarded-Proto:
   # https, which the Hub believes only from an address in
-  # `server.trusted_proxies`.
+  # `server.trusted_proxies`. Traefik itself believes a client's own
+  # X-Forwarded-* headers only from `forwardedHeaders.trustedIPs` of this
+  # entry point, which is empty here: it drops them and sets its own. Add
+  # the range of a proxy in front of Traefik there, if you have one.
   websecure:
     address: ":443"
 
@@ -1265,11 +1290,6 @@ http:
     openseat:
       rule: "PathPrefix(`/`)"
       entryPoints:
-        - web
-      service: openseat
-    openseat-secure:
-      rule: "PathPrefix(`/`)"
-      entryPoints:
         - websecure
       service: openseat
       tls: {}
@@ -1286,6 +1306,7 @@ http:
           cookie:
             name: openseat_lb
             httpOnly: true
+            secure: true
             sameSite: lax
         # A node that does not answer 200 here is taken out, and its browsers
         # are sent to another node. `/serving` answers 200 while the node
@@ -1307,11 +1328,11 @@ http:
 *   **Health check:** `/.openseat-hub/serving`, which answers `200` while the
     node serves its sessions. Traefik knows only up and down, so it is
     drained by the operator taking the node's `url` line out of the file (the
-    file is watched). A Hub of a release before that address answers `404`
-    there and Traefik would take every node out: point the check at
-    `/.openseat-hub/ready` then.
+    file is watched). A `404` or a `503` there counts as down.
 *   **Forwarded headers:** Traefik sets `X-Forwarded-For`, `-Proto`, `-Host`
-    and `-Port` itself, and drops what a browser sent of them. List Traefik's
+    and `-Port` itself, and drops what a browser sent of them (its entry
+    points trust no client's headers unless `forwardedHeaders.trustedIPs`
+    says so), so `server.forwarded_host` can stay `true`. List Traefik's
     address or subnet in `server.trusted_proxies`.
 *   **WebSockets** need no setting: Traefik passes `Upgrade: websocket` on
     and keeps the connection to the node it chose.

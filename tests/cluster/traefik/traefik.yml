@@ -1,15 +1,23 @@
 # Traefik v3: the static configuration for a cluster of Open Seat Hubs.
 #
 # The addresses in the dynamic file name the example nodes of the guide
-# (documentation addresses); replace them with your nodes' own.
+# (example private addresses); replace them with your nodes' own.
 
 entryPoints:
-  # Plain HTTP, for a network you trust, or for TLS ended in front of Traefik.
+  # Plain HTTP: every request is sent on to the HTTPS entry point.
   web:
     address: ":80"
-  # TLS ended at Traefik. Traefik tells the Hub with X-Forwarded-Proto:
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+  # TLS ends here, at Traefik. Traefik tells the Hub with X-Forwarded-Proto:
   # https, which the Hub believes only from an address in
-  # `server.trusted_proxies`.
+  # `server.trusted_proxies`. Traefik itself believes a client's own
+  # X-Forwarded-* headers only from `forwardedHeaders.trustedIPs` of this
+  # entry point, which is empty here: it drops them and sets its own. Add
+  # the range of a proxy in front of Traefik there, if you have one.
   websecure:
     address: ":443"
 

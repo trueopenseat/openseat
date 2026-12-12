@@ -192,7 +192,8 @@ fn the_alb_mode_takes_a_node_out_for_a_404_or_a_503_and_moves_its_browsers() {
 
 /// [C161(3)] An ALB-like balancer sets the forwarded headers as ALB does:
 /// the address it saw appended to what the browser sent, `https` for the
-/// scheme of its listener, the port and the host.
+/// scheme of its listener and the port; a client's `X-Forwarded-Host` passes
+/// on untouched and none is added.
 #[test]
 fn the_alb_mode_sets_the_forwarded_headers() {
     let (_nodes, balancer) = alb_stand_ins(1);
@@ -224,10 +225,17 @@ fn the_alb_mode_sets_the_forwarded_headers() {
     );
     assert_eq!(values("x-forwarded-proto"), ["https"], "{head}");
     assert_eq!(values("x-forwarded-port"), ["443"], "{head}");
-    assert_eq!(values("x-forwarded-host"), [balancer.host()], "{head}");
+    // The client's own `X-Forwarded-Host` goes on as it was sent.
+    assert_eq!(values("x-forwarded-host"), ["elsewhere.example"], "{head}");
     assert_eq!(values("forwarded"), Vec::<String>::new(), "{head}");
     assert_eq!(values("x-amzn-trace-id").len(), 1, "{head}");
     assert_eq!(values("host"), [balancer.host()], "{head}");
+    // And the balancer adds none of its own.
+    let plain = browser.request("GET", "/head", &[], None).text();
+    assert!(
+        !plain.to_ascii_lowercase().contains("x-forwarded-host"),
+        "{plain}"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -487,6 +495,66 @@ fn the_hub_believes_tls_from_the_balancer_when_trusted_proxies_holds_its_range()
             text.replace(listed, "trusted_proxies = [\"203.0.113.0/24\"]")
         });
         assert!(!says_tls(&cluster), "another range");
+    }
+}
+
+/// [M1] A real ALB passes a client's own `X-Forwarded-Host` on, so a Hub
+/// that believes the header from its trusted proxy lets any client choose
+/// the host a request is routed by: here a space's host, for a request to
+/// the Hub's own `/api/v1/meta`. With `server.forwarded_host = false` the
+/// Hub routes by `Host` alone and the header changes nothing.
+#[test]
+fn a_clients_own_forwarded_host_through_the_alb_mode_routes_only_where_the_hub_believes_it() {
+    let test = "a_clients_own_forwarded_host_through_the_alb_mode";
+    if !cfg!(feature = "cluster-preview") {
+        eprintln!("skipped: {test}: this build admits one member (C90)");
+        return;
+    }
+    if !cluster::can_run(
+        test,
+        Needs {
+            given_database: true,
+            ..Needs::default()
+        },
+    ) {
+        return;
+    }
+    let listed = "trusted_proxies = [\"127.0.0.1\"]";
+    let asked = |cluster: &Cluster| {
+        let balancer = cluster.balancer();
+        balancer.wait_for("the node in", Duration::from_secs(60), |view| {
+            view.standing(0) == Standing::In
+        });
+        let mut browser = balancer.browser();
+        let plain = browser.get("/api/v1/meta");
+        assert_eq!(plain.status, 200, "no header: {}", plain.text());
+        browser.request(
+            "GET",
+            "/api/v1/meta",
+            &[("X-Forwarded-Host", "spoofed.apps.test")],
+            None,
+        )
+    };
+    // Believed (the default): the request is routed to the space host.
+    {
+        let cluster = one_node_behind_alb(|text| text.to_owned());
+        let reply = asked(&cluster);
+        assert_ne!(
+            reply.status,
+            200,
+            "the Hub believed a client's X-Forwarded-Host: {}",
+            reply.text()
+        );
+    }
+    // Ignored: the Hub's own answer.
+    {
+        let cluster = one_node_behind_alb(|text| {
+            assert!(text.contains(listed), "{text}");
+            text.replace(listed, &format!("{listed}\nforwarded_host = false"))
+        });
+        let reply = asked(&cluster);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert!(reply.json().is_object(), "{}", reply.text());
     }
 }
 

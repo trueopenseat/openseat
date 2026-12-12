@@ -1566,6 +1566,7 @@ fn one_node_path_spaces(
 fn balancer_warning(
     default: openseat_types::settings::Nodes,
     spaces: &[(String, Option<openseat_types::settings::Nodes>)],
+    balancer_cookie: Option<&str>,
 ) -> Option<String> {
     let names = one_node_spaces(default, spaces);
     let default_one = default == openseat_types::settings::Nodes::One;
@@ -1589,12 +1590,21 @@ fn balancer_warning(
                 .to_owned(),
         );
     }
+    let support = match balancer_cookie {
+        Some(cookie) => format!(
+            "Such spaces are supported only behind a balancer that routes by the cookie \
+             `{cookie}` (`cluster.balancer_cookie`), which the Hub sets; behind AWS Elastic Load \
+             Balancing or Traefik, whose cookie the Hub cannot set, they are not supported"
+        ),
+        None => "Such spaces are not supported behind AWS Elastic Load Balancing or Traefik: \
+                 their cookie keeps a browser on one node, and the Hub cannot move it to the \
+                 space's holder"
+            .to_owned(),
+    };
     Some(format!(
-        "warning: {}, and several nodes are members. Such spaces are not supported behind AWS \
-         Elastic Load Balancing or Traefik: their cookie keeps a browser on one node, and the \
-         Hub cannot move it to the space's holder. Interactive content runs on any node, and \
-         work that must happen once for the whole cluster belongs in a scheduled job; see \
-         \"Sticky sessions and scheduled jobs\" in docs/cluster.md",
+        "warning: {}, and several nodes are members. {support}. Interactive content runs on \
+         any node, and work that must happen once for the whole cluster belongs in a scheduled \
+         job; see \"Sticky sessions and scheduled jobs\" in docs/cluster.md",
         what.join("; ")
     ))
 }
@@ -1604,7 +1614,11 @@ fn check_one_node_spaces(
     config: &HubConfig,
     spaces: &[(String, Option<openseat_types::settings::Nodes>)],
 ) {
-    if let Some(text) = balancer_warning(config.defaults.capacity.nodes, spaces) {
+    if let Some(text) = balancer_warning(
+        config.defaults.capacity.nodes,
+        spaces,
+        config.cluster.balancer_cookie.as_deref(),
+    ) {
         let _ = writeln!(out, "  {text}");
     }
     let names = one_node_path_spaces(config.content.mode, config.defaults.capacity.nodes, spaces);
@@ -2745,10 +2759,20 @@ fn trusted_proxies_line(config: &HubConfig) -> String {
         .iter()
         .map(ToString::to_string)
         .collect();
-    if ranges.is_empty() {
-        "trusted proxies: none (forwarded headers are ignored)".to_owned()
+    let host = if config.server.forwarded_host {
+        "X-Forwarded-Host is believed from them"
     } else {
-        format!("trusted proxies: {}", ranges.join(", "))
+        "X-Forwarded-Host is ignored (server.forwarded_host = false)"
+    };
+    if ranges.is_empty() {
+        format!(
+            "trusted proxies: none (forwarded headers are ignored); server.forwarded_host: {host}"
+        )
+    } else {
+        format!(
+            "trusted proxies: {}; server.forwarded_host: {host}",
+            ranges.join(", ")
+        )
     }
 }
 
@@ -2795,15 +2819,15 @@ mod tests {
         use openseat_types::settings::Nodes;
         let any = Nodes::Any;
         let none: Vec<(String, Option<Nodes>)> = Vec::new();
-        assert_eq!(balancer_warning(any, &none), None);
+        assert_eq!(balancer_warning(any, &none, None), None);
         let others = vec![("c".to_owned(), Some(any)), ("d".to_owned(), None)];
-        assert_eq!(balancer_warning(any, &others), None);
+        assert_eq!(balancer_warning(any, &others, None), None);
         let some = vec![
             ("b".to_owned(), Some(Nodes::One)),
             ("a".to_owned(), Some(Nodes::One)),
             ("c".to_owned(), Some(any)),
         ];
-        let text = balancer_warning(any, &some).expect("a warning");
+        let text = balancer_warning(any, &some, None).expect("a warning");
         assert!(text.contains("`a`, `b`"), "{text}");
         assert!(!text.contains("`c`"), "{text}");
         assert!(
@@ -2816,14 +2840,24 @@ mod tests {
         );
         // The default `"one"`: a space that sets nothing is on one node,
         // and with no space at all the default is named.
-        let text = balancer_warning(Nodes::One, &others).expect("a warning");
+        let text = balancer_warning(Nodes::One, &others, None).expect("a warning");
         assert!(
             text.contains("`d`") && text.contains("defaults.capacity.nodes"),
             "{text}"
         );
         assert!(!text.contains("`c`"), "{text}");
-        let text = balancer_warning(Nodes::One, &none).expect("a warning");
+        let text = balancer_warning(Nodes::One, &none, None).expect("a warning");
         assert!(text.contains("defaults.capacity.nodes"), "{text}");
+        // With a cookie named, such spaces are for a balancer that routes by it.
+        let text = balancer_warning(any, &some, Some("SERVERID")).expect("a warning");
+        assert!(
+            text.contains("supported only behind a balancer that routes by the cookie `SERVERID`"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("are not supported behind AWS Elastic Load Balancing or Traefik:"),
+            "{text}"
+        );
     }
 
     /// [5.2a2, C112] `check` fails a runtime directory on a disk, and
@@ -2936,7 +2970,8 @@ mod tests {
         let mut config = process_config(dir.path(), "/usr/bin/python3");
         assert_eq!(
             trusted_proxies_line(&config),
-            "trusted proxies: none (forwarded headers are ignored)"
+            "trusted proxies: none (forwarded headers are ignored); server.forwarded_host: \
+             X-Forwarded-Host is believed from them"
         );
         config.server.trusted_proxies = vec![
             "192.0.2.7".parse().unwrap(),
@@ -2945,7 +2980,16 @@ mod tests {
         ];
         assert_eq!(
             trusted_proxies_line(&config),
-            "trusted proxies: 192.0.2.7, 198.51.100.0/24, 2001:db8::/32"
+            "trusted proxies: 192.0.2.7, 198.51.100.0/24, 2001:db8::/32; \
+             server.forwarded_host: X-Forwarded-Host is believed from them"
+        );
+        config.server.forwarded_host = false;
+        assert!(
+            trusted_proxies_line(&config).ends_with(
+                "server.forwarded_host: X-Forwarded-Host is ignored (server.forwarded_host = false)"
+            ),
+            "{}",
+            trusted_proxies_line(&config)
         );
     }
 

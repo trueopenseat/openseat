@@ -330,6 +330,11 @@ pub struct ServerConfig {
     /// CIDR form (`<address>/<length>`).
     #[serde(deserialize_with = "read_trusted_proxies")]
     pub trusted_proxies: Vec<TrustedProxy>,
+    /// Whether a peer in `trusted_proxies` is believed about the host the
+    /// client asked for (`X-Forwarded-Host`). `false` makes the Hub route
+    /// by `Host` alone: set it so behind a balancer that passes a client's
+    /// own `X-Forwarded-Host` on, such as AWS Elastic Load Balancing.
+    pub forwarded_host: bool,
     pub data_dir: PathBuf,
     pub keys_dir: PathBuf,
     /// Development only: set cookies over plain HTTP.
@@ -348,6 +353,7 @@ impl Default for ServerConfig {
             tls_cert: None,
             tls_key: None,
             trusted_proxies: Vec::new(),
+            forwarded_host: true,
             data_dir: PathBuf::from("/var/lib/openseat"),
             keys_dir: PathBuf::from("/etc/openseat/keys"),
             allow_insecure_cookies: false,

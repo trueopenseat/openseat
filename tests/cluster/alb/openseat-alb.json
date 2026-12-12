@@ -77,10 +77,10 @@
           "Actions": [
             { "Type": "forward", "TargetGroupName": "openseat-hub" }
           ],
-          "Note": "The Hub's own host name (`server.hub_host`) and every space's (`content.domain`) go to the one target group. Each space is its own host name; no rule is made per space. A custom domain adds its name to this list."
+          "Note": "The Hub's own host name (`server.hub_host`) and every space's (`content.domain`) go to the one target group. Each space is its own host name; no rule is made per space. A custom domain adds its name to this list; for its certificate see `content.tls_terminated_upstream` in docs/custom-domains.md."
         }
       ],
-      "Note": "TLS ends here. The Hub believes X-Forwarded-Proto: https only from an address in `server.trusted_proxies`: list the subnets of the balancer."
+      "Note": "TLS ends here. The Hub believes X-Forwarded-Proto: https only from an address in `server.trusted_proxies`: list the subnets of the balancer. An ALB passes a client's own X-Forwarded-Host on and sets none, so set `server.forwarded_host = false`: the Hub then routes by Host alone."
     }
   ]
 }

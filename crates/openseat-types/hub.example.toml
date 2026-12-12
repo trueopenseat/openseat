@@ -17,6 +17,11 @@ listen = "0.0.0.0:443"
 # form, for example ["192.0.2.10", "198.51.100.0/24", "2001:db8:1::/48"].
 # No range wider than /8 (IPv4) or /32 (IPv6).
 trusted_proxies = []
+# Whether those peers are believed about the host the client asked for
+# (X-Forwarded-Host). Set false behind a balancer that passes a client's own
+# X-Forwarded-Host on, such as AWS Elastic Load Balancing: the Hub then
+# routes by the Host header alone.
+forwarded_host = true
 data_dir = "/var/lib/openseat"
 keys_dir = "/etc/openseat/keys"
 # Development only: set cookies over plain HTTP.

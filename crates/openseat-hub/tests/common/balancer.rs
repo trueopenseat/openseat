@@ -71,9 +71,11 @@
 //!     address the balancer saw appended to what the browser sent (ALB's
 //!     default); `X-Forwarded-Proto` is `https` and `X-Forwarded-Port` `443`,
 //!     as for an HTTPS listener (the harness itself speaks no TLS);
-//!     `X-Forwarded-Host` carries the `Host` (a real ALB leaves `Host` as it
-//!     is and sets no such header, so a Hub that reads either is served
-//!     alike), and `X-Amzn-Trace-Id` is added.
+//!     `X-Forwarded-Host` is passed on as the client sent it, and none is
+//!     added (a real ALB leaves `Host` as it is, and so a client can choose
+//!     any host a Hub that believes the header would route by:
+//!     `server.forwarded_host = false` is the setting for it), and
+//!     `X-Amzn-Trace-Id` is added.
 //! *   Every answer carries `X-Harness-Node` with the name of the node that
 //!     gave it, which a real balancer does not add: a test learns from it
 //!     where a request went.
@@ -801,7 +803,12 @@ fn serve(mut client: TcpStream, inner: &Inner) {
     // drops nothing else it says of itself that a Hub reads; the plain mode
     // drops all of it.
     let sent_for = header(&headers, "x-forwarded-for").map(str::to_owned);
-    headers.retain(|(n, _)| !FORWARDING.iter().any(|f| n.eq_ignore_ascii_case(f)));
+    // An ALB passes a client's own `X-Forwarded-Host` on untouched, and sets
+    // none: the Hub is told to ignore it (`server.forwarded_host = false`).
+    headers.retain(|(n, _)| {
+        !FORWARDING.iter().any(|f| n.eq_ignore_ascii_case(f))
+            || (inner.alb() && n.eq_ignore_ascii_case("x-forwarded-host"))
+    });
     if inner.alb() {
         headers.retain(|(n, _)| {
             !["x-forwarded-port", "x-amzn-trace-id"]
@@ -826,7 +833,7 @@ fn serve(mut client: TcpStream, inner: &Inner) {
             format!("Root=1-00000000-{:024x}", inner.state().made),
         ));
     }
-    if let Some(host) = asked_host {
+    if let Some(host) = asked_host.filter(|_| !inner.alb()) {
         headers.push(("X-Forwarded-Host".to_owned(), host));
     }
     if server.write_all(&head_bytes(&first, &headers)).is_err()

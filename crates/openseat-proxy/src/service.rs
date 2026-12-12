@@ -104,6 +104,9 @@ pub struct ProxyConfig {
     pub hub_origin: Option<String>,
     /// `server.trusted_proxies`.
     pub trusted_proxies: Vec<TrustedProxy>,
+    /// `server.forwarded_host`: whether `X-Forwarded-Host` from a trusted
+    /// peer is believed.
+    pub forwarded_host: bool,
     /// `server.allow_insecure_cookies`.
     pub allow_insecure_cookies: bool,
     /// Whether custom domains are on: a host that is not a content host
@@ -128,6 +131,7 @@ impl ProxyConfig {
             content_host: None,
             hub_origin: None,
             trusted_proxies: Vec::new(),
+            forwarded_host: true,
             allow_insecure_cookies: false,
             custom_domains: false,
             websocket: WebSocketOptions::default(),
@@ -171,6 +175,7 @@ impl ProxyConfig {
         };
         Self {
             trusted_proxies: config.server.trusted_proxies.clone(),
+            forwarded_host: config.server.forwarded_host,
             allow_insecure_cookies: config.server.allow_insecure_cookies,
             custom_domains: !config.content.custom_domains.is_off(),
             balancer_cookie: config.cluster.balancer_cookie.clone(),
@@ -524,13 +529,16 @@ impl ProxyService {
             }
         };
         let host_of_request = host.clone();
-        let forwarded = forward::forwarded(
+        let mut forwarded = forward::forwarded(
             request.headers(),
             conn.peer.ip(),
             conn.tls,
             &host,
             &inner.config.trusted_proxies,
         );
+        if !inner.config.forwarded_host {
+            forwarded.host.clone_from(&host);
+        }
         let https = forwarded.https;
 
         // 3. The space: named by the host, or in `same-origin` mode by

@@ -39,6 +39,19 @@ See the status and the known limitations in the [README](./README.md).
   by `OPENSEAT_TRAEFIK`, or `traefik` on the `PATH`; skipped with a message
   without one) with the documented files in front of the nodes.
 
+### 5.2e1: `server.forwarded_host`
+
+- New setting `server.forwarded_host` (boolean, default `true`). When
+  `false`, the Hub (and the proxy) ignore `X-Forwarded-Host` from every peer
+  and route by the `Host` header alone. Set it to `false` behind an AWS
+  Application Load Balancer, which passes a client's own `X-Forwarded-Host`
+  on untouched; Traefik drops the client's and sets its own, so the default
+  is safe there. `openseat-hub check` shows the setting next to the trusted
+  proxies, and its warning for a space that needs one node reads differently
+  when `cluster.balancer_cookie` is set.
+- The Traefik files now redirect `web` to `websecure` and set `secure` on
+  the sticky cookie.
+
 ### 5.2e1: `server.trusted_proxies` takes ranges
 
 - `server.trusted_proxies` accepts an address or a range in CIDR form

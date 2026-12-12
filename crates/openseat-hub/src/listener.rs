@@ -530,6 +530,9 @@ impl Server {
         {
             return misdirected();
         }
+        // `server.forwarded_host = false`: the host is the `Host` header's,
+        // whatever a trusted proxy says.
+        let forwarded_host = forwarded_host.filter(|_| self.app.config.server.forwarded_host);
         let raw_host = forwarded_host.unwrap_or(host_header);
         let host = normalize_host(&raw_host);
         if host.as_deref() == Some(self.hub_host()) {
