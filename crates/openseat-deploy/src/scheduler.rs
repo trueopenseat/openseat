@@ -382,8 +382,13 @@ impl<S: Store + 'static> Deployer<S> {
             at: newest,
             next_at: next_of(newest),
         };
+        // A version this release cannot read is not run (C13, §7).
         let version = match space.active_version_id {
-            Some(id) => inner.store.version(id).await?,
+            Some(id) => inner
+                .store
+                .version(id)
+                .await?
+                .filter(|v| v.not_understood.is_none()),
             None => None,
         };
         let missed_rule = job.missed.unwrap_or_default();

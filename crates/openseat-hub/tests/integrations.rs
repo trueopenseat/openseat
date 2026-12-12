@@ -999,6 +999,7 @@ async fn with_a_version(f: &Fixture, space: model::Space) -> model::Space {
             }))
             .unwrap(),
             image_id: None,
+            not_understood: None,
         })
         .await
         .unwrap();

@@ -33,6 +33,9 @@ pub struct Binary {
     /// The rule "alone" is on in this build (C90): it admits no second
     /// member.
     pub alone: bool,
+    /// The name of the configured node. Its own live row, left by the
+    /// process that this start replaces, is not "another member".
+    pub node: Option<String>,
 }
 
 /// What `check --upgrade` finds of the cluster and the database.
@@ -63,12 +66,26 @@ pub fn assess(binary: &Binary, facts: &DatabaseFacts) -> Verdict {
     } else {
         let _ = writeln!(text, "cluster: {} member(s) not ended", facts.members.len());
     }
+    let mut others = 0usize;
     for member in &facts.members {
+        let this_node = binary.node.as_deref() == Some(member.name.as_str());
         let _ = writeln!(
             text,
-            "  `{}`: release {}, serial {}, {}",
-            member.name, member.release, member.serial, member.state
+            "  `{}`: release {}, serial {}, {}{}",
+            member.name,
+            member.release,
+            member.serial,
+            member.state,
+            if this_node {
+                " (this node: replaced by this start)"
+            } else {
+                ""
+            }
         );
+        if this_node {
+            continue;
+        }
+        others += 1;
         match release::away(own, member.serial) {
             Some(Away::Behind) => {
                 can_join = false;
@@ -89,7 +106,7 @@ pub fn assess(binary: &Binary, facts: &DatabaseFacts) -> Verdict {
             None => {}
         }
     }
-    if binary.alone && !facts.members.is_empty() {
+    if binary.alone && others > 0 {
         can_join = false;
         let _ = writeln!(
             text,
@@ -178,7 +195,7 @@ pub fn assess(binary: &Binary, facts: &DatabaseFacts) -> Verdict {
             pending.len(),
             list.join(", ")
         );
-        if !facts.members.is_empty() {
+        if others > 0 {
             let _ = writeln!(
                 text,
                 "  they run beside the members above, under the migration lock; those of the \
@@ -203,7 +220,7 @@ pub fn assess(binary: &Binary, facts: &DatabaseFacts) -> Verdict {
 }
 
 /// This binary's facts.
-fn this_binary(sqlite: bool) -> Binary {
+fn this_binary(sqlite: bool, node: Option<String>) -> Binary {
     let numbers = if sqlite {
         openseat_store::sqlite::SqliteStore::migration_numbers()
     } else {
@@ -217,6 +234,7 @@ fn this_binary(sqlite: bool) -> Binary {
             .map(|n| (n, releases::release_of(n)))
             .collect(),
         alone: crate::membership::ALONE,
+        node,
     }
 }
 
@@ -259,6 +277,24 @@ async fn read_facts(config: &HubConfig) -> Result<DatabaseFacts, String> {
     }
 }
 
+/// Why `check --upgrade` is not run as root on a SQLite database, or
+/// `None`: opening the database, even to read it, can leave a `-wal` or
+/// `-shm` file that root owns, and the Hub, which is another user, could
+/// not open its own database afterwards. Run as root only where root owns
+/// the data directory, as the Hub's other commands require.
+pub fn root_refusal(sqlite: bool, is_root: bool, data_dir_owner: u32) -> Option<String> {
+    if !sqlite || !is_root || data_dir_owner == 0 {
+        return None;
+    }
+    Some(
+        "openseat-hub check --upgrade must be run as the Hub's user, not as root: it reads the \
+         SQLite database, and a file that root made beside it would keep the Hub from opening \
+         its own database. Run it as the user that owns the data directory, for example:\n  \
+         runuser -u openseat -- openseat-hub check --upgrade --config <file>\n"
+            .to_owned(),
+    )
+}
+
 /// Runs `check --upgrade` for a configuration file: the text for standard
 /// output, and whether this binary could join and start.
 pub async fn run(config_path: &Path) -> (String, bool) {
@@ -271,7 +307,18 @@ pub async fn run(config_path: &Path) -> (String, bool) {
         config.database.kind,
         openseat_types::config::DatabaseKind::Sqlite
     );
-    let binary = this_binary(sqlite);
+    if let Some(refusal) = root_refusal(
+        sqlite,
+        rustix::process::geteuid().is_root(),
+        crate::check::hub_uid(&config),
+    ) {
+        return (refusal, false);
+    }
+    if let Err(problem) = crate::environment::before_opening(&config) {
+        return (format!("database: REFUSED\n  {problem}\n"), false);
+    }
+    let node = crate::membership::node_name(&config).ok();
+    let binary = this_binary(sqlite, node);
     match read_facts(&config).await {
         Ok(facts) => {
             let verdict = assess(&binary, &facts);
@@ -300,6 +347,7 @@ mod tests {
                 .map(|n| (n, if n > 34 { serial } else { 1 }))
                 .collect(),
             alone: false,
+            node: None,
         }
     }
 
@@ -381,5 +429,33 @@ mod tests {
         assert!(!verdict.can_join);
         assert!(verdict.text.contains("admits one member only"));
         assert!(assess(&one, &facts(34, vec![])).can_join);
+    }
+
+    #[test]
+    fn the_configured_nodes_own_live_row_is_not_another_member() {
+        let mut one = binary(1, 34);
+        one.alone = true;
+        one.node = Some("first".to_owned());
+        // Its own row of a release two behind does not stop it either.
+        let mut mine = binary(5, 34);
+        mine.node = Some("first".to_owned());
+        let verdict = assess(&one, &facts(34, vec![member("first", 1)]));
+        assert!(verdict.can_join, "{}", verdict.text);
+        assert!(verdict.text.contains("this node"), "{}", verdict.text);
+        assert!(assess(&mine, &facts(34, vec![member("first", 1)])).can_join);
+        // Another member still counts.
+        let verdict = assess(
+            &one,
+            &facts(34, vec![member("first", 1), member("second", 1)]),
+        );
+        assert!(!verdict.can_join, "{}", verdict.text);
+    }
+
+    #[test]
+    fn root_does_not_read_a_sqlite_database_of_another_user() {
+        assert!(root_refusal(true, true, 1000).is_some());
+        assert!(root_refusal(true, true, 0).is_none());
+        assert!(root_refusal(true, false, 1000).is_none());
+        assert!(root_refusal(false, true, 1000).is_none());
     }
 }

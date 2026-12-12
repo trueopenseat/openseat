@@ -14,7 +14,11 @@ See the status and the known limitations in the [README](./README.md).
   (`0034_release`). A database is refused only when it holds a migration of
   a release more than one ahead of the binary (C13); a node of the release
   before that restarts after the first node migrated starts and serves.
-  The joining check and `check --upgrade` use one comparison.
+  The joining check and `check --upgrade` use one comparison. The
+  guarantee starts with the release after this one: the release before
+  refuses schema 34, so the step onto this release is not rolling, and going
+  back from schema 34 to it is refused (restore the backup). The tests stand
+  in for the release before with a build of this tree of a lowered serial.
 - The settings of a space keep, when the Hub writes them again, the fields
   that a newer release wrote and this one does not know, at every depth.
   Requests, the project file and the configuration stay strict. See

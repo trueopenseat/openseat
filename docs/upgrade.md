@@ -721,6 +721,12 @@ of the binary, not when it holds any migration the binary does not know.
 Nothing changes for one node. See [A rolling upgrade across one
 release](#a-rolling-upgrade-across-one-release-stage-5-piece-5e2).
 
+The release before this one does not know the rule: it refuses a database
+at schema 34. So stepping onto this release is an upgrade with every node
+stopped, as before, not a rolling one, and going back from schema 34 to
+the release before is refused: restore the backup taken before the
+upgrade. The rolling upgrade begins with the release after this one.
+
 ### A space on one node (stage 5, piece 5.2c3)
 
 One migration (`confirm`: a column of the installation's row that records
@@ -812,6 +818,15 @@ records it (`openseat admin nodes` shows the release of each member), and
 each migration is recorded in the database with the serial of the release
 that added it. Two releases are "one away" when their serials differ by
 one.
+
+The guarantee starts with the release after the one that brought it. This
+release is the first that records a release with each migration, so the
+release before it, which refuses a database at schema 34, cannot be a
+neighbour in a rolling upgrade: stop every node, take a backup, and start
+the new release. The tests stand in for the release before with a build of
+this tree made with a lowered serial (`test-serial`, never a release); they
+show what the rules do between two releases that have them, not an
+upgrade from a published release.
 
 The rules:
 

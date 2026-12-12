@@ -21,8 +21,11 @@
 //!   free-form values (an event's detail, a run's values, a node's
 //!   fingerprints) keeps everything by construction. Rows that are
 //!   written once and never again (a version's plan, settings and
-//!   declarations) stay as they are and are read strictly: a version this
-//!   release does not understand is not run (C13).
+//!   declarations) are not rewritten, so nothing is lost. They are read
+//!   strictly: a version whose column this release cannot read is still
+//!   listed, but it is marked as not understood, never run and never made
+//!   active, and the node reports `node.version_unavailable` for it (C13,
+//!   §7).
 //!
 //! The unknown fields are found by the type itself, not by a list that
 //! could drift from it: the strict parse names the first field it
@@ -49,33 +52,69 @@ pub struct Stored<T> {
 }
 
 /// The most unknown fields one value may hold; a value beyond this is not
-/// one a release wrote.
-const LIMIT: usize = 64;
+/// one a release wrote. It is far above what the next release adds to
+/// every one of the most variants a space may have (32, each with several
+/// new fields).
+const LIMIT: usize = 512;
+
+/// One try at reading: either the value and its unknown fields, a field
+/// that was taken out and that the type knows (to be left alone in the
+/// next try), or a refusal.
+enum Try<T> {
+    Done(Stored<T>),
+    Known(Vec<String>),
+    Refused(serde_json::Error),
+}
 
 /// Reads `text` as a `T`. A field that `T` refuses as unknown is taken out
 /// and returned in `unknown`; any other fault is an error, as for a plain
 /// parse.
 ///
-/// Two objects of one type that both hold an unknown field of one name are
-/// read in the order the type meets them; the result is checked, and a
-/// field taken out that the type knows makes it an error.
+/// Text with no unknown field costs one plain parse. Otherwise the fields
+/// are found by the type's own refusals, one by one. Where the same name
+/// is held by more than one object (a free-form map, say, that has a key
+/// of that name) the first is taken; each field taken out is then put back
+/// alone, and one that the type accepts there was known (a key of a
+/// free-form value, say): it is left alone and the reading is done again.
 pub fn parse<T: DeserializeOwned>(text: &str) -> Result<Stored<T>, serde_json::Error> {
-    let mut value: Value = serde_json::from_str(text)?;
-    let mut unknown = Vec::new();
+    if let Ok(value) = serde_json::from_str::<T>(text) {
+        return Ok(Stored {
+            value,
+            unknown: Vec::new(),
+        });
+    }
+    let root: Value = serde_json::from_str(text)?;
+    let mut known: Vec<Vec<String>> = Vec::new();
+    loop {
+        match attempt::<T>(&root, &known) {
+            Try::Done(stored) => return Ok(stored),
+            Try::Refused(e) => return Err(e),
+            Try::Known(path) => {
+                if known.len() >= LIMIT {
+                    return Err(refusal_of_unclear_path(&path));
+                }
+                known.push(path);
+            }
+        }
+    }
+}
+
+fn attempt<T: DeserializeOwned>(root: &Value, known: &[Vec<String>]) -> Try<T> {
+    let mut value = root.clone();
+    let mut unknown: Vec<Unknown> = Vec::new();
     loop {
         let refusal = match serde_json::from_value::<T>(value.clone()) {
             Ok(parsed) => {
                 // Each field taken out must still be one the type refuses,
-                // put back alone: one it accepts was known, and taken out
-                // by mistake.
+                // put back alone: one it accepts was known.
                 for field in &unknown {
                     let mut again = value.clone();
                     keep(&mut again, std::slice::from_ref(field), |_| true);
                     if serde_json::from_value::<T>(again).is_ok() {
-                        return Err(refusal_of_unclear_field(field));
+                        return Try::Known(field.path.clone());
                     }
                 }
-                return Ok(Stored {
+                return Try::Done(Stored {
                     value: parsed,
                     unknown,
                 });
@@ -84,14 +123,19 @@ pub fn parse<T: DeserializeOwned>(text: &str) -> Result<Stored<T>, serde_json::E
         };
         let message = refusal.to_string();
         let Some(name) = unknown_field_name(&message) else {
-            return Err(refusal);
+            return Try::Refused(refusal);
         };
         if unknown.len() >= LIMIT {
-            return Err(refusal);
+            return Try::Refused(refusal);
         }
         let mut found = None;
         let mut first = None;
         for path in holders(&value, name) {
+            let mut full = path.clone();
+            full.push(name.to_owned());
+            if known.contains(&full) {
+                continue;
+            }
             let mut trial = value.clone();
             let taken = take(&mut trial, &path, name);
             let same = match serde_json::from_value::<T>(trial.clone()) {
@@ -106,12 +150,11 @@ pub fn parse<T: DeserializeOwned>(text: &str) -> Result<Stored<T>, serde_json::E
                 break;
             }
         }
-        // Two objects of one type that both hold the field: taking out one
-        // does not change what the type says. The first, which is the one
-        // the type met first, is taken, and the check at the end refuses
-        // the value if that was a field the type knows.
+        // Several objects hold the field and taking out one does not
+        // change what the type says: the first is taken, and the check at
+        // the end tells whether it was a field the type knows.
         let Some((mut path, trial, taken)) = found.or(first) else {
-            return Err(refusal);
+            return Try::Refused(refusal);
         };
         value = trial;
         path.push(name.to_owned());
@@ -122,10 +165,10 @@ pub fn parse<T: DeserializeOwned>(text: &str) -> Result<Stored<T>, serde_json::E
     }
 }
 
-fn refusal_of_unclear_field(field: &Unknown) -> serde_json::Error {
+fn refusal_of_unclear_path(path: &[String]) -> serde_json::Error {
     <serde_json::Error as serde::de::Error>::custom(format!(
         "the field `{}` cannot be told from one the type knows",
-        field.path.join(".")
+        path.join(".")
     ))
 }
 
@@ -318,6 +361,43 @@ mod tests {
         });
         let value: Value = serde_json::from_str(&text).unwrap();
         assert!(value.get("named").is_none(), "{text}");
+    }
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WithFree {
+        #[serde(default)]
+        free: std::collections::BTreeMap<String, serde_json::Value>,
+        #[serde(default)]
+        named: std::collections::BTreeMap<String, Inner>,
+    }
+
+    #[test]
+    fn a_key_of_a_free_form_value_is_not_taken_for_an_unknown_field() {
+        // `zz` is a key of the free-form map and an unknown field of two
+        // objects of a known type: taking out one does not change what the
+        // type says, and the free-form one comes first.
+        let text = r#"{"free":{"zz":3},"named":{"x":{"zz":1},"y":{"zz":2}}}"#;
+        let read = parse::<WithFree>(text).unwrap();
+        assert_eq!(read.value.free["zz"], 3);
+        let mut paths: Vec<Vec<String>> = read.unknown.iter().map(|u| u.path.clone()).collect();
+        paths.sort();
+        assert_eq!(paths, [vec!["named", "x", "zz"], vec!["named", "y", "zz"]]);
+        let back: Value = serde_json::from_str(&write(&read.value, Some(text), any)).unwrap();
+        assert_eq!(back["free"]["zz"], 3);
+        assert_eq!(back["named"]["y"]["zz"], 2);
+    }
+
+    #[test]
+    fn many_unknown_fields_are_read_and_kept() {
+        let mut named = serde_json::Map::new();
+        for i in 0..32 {
+            named.insert(format!("v{i}"), serde_json::json!({"p": 1, "q": 2, "r": 3}));
+        }
+        let text = serde_json::json!({ "named": named }).to_string();
+        let read = parse::<WithFree>(&text).unwrap();
+        assert_eq!(read.unknown.len(), 96);
+        assert!(write(&read.value, Some(&text), any).contains("\"r\":3"));
     }
 
     #[test]

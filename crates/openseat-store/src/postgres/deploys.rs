@@ -3,9 +3,7 @@
 use super::environments::LOCK_ENVIRONMENT;
 use super::spaces::LOCK_SPACE;
 use super::tx::{End, Tx, TxResult};
-use super::{
-    PgStore, corrupt, get, json, parsed, parsed_opt, repeated_insert, sql, unmatched, word,
-};
+use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql, unmatched, word};
 use crate::model::{
     Bundle, Change, ChangeKind, ChangeState, Deployment, DeploymentEnd, DeploymentState, Millis,
     NotifyFacts, Version,
@@ -16,6 +14,9 @@ use openseat_types::Fault;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::hooks::{NotifyCap, NotifyEvent};
 use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, VersionId};
+use openseat_types::params::ParamDecls;
+use openseat_types::plan::VersionPlan;
+use openseat_types::settings::SpaceSettings;
 use sqlx::postgres::PgRow;
 
 /// The version deleted (kind P).
@@ -102,24 +103,45 @@ fn change_from(row: &PgRow) -> StoreResult<Change> {
     })
 }
 
+/// Reads a JSON column of a version. One this release cannot read (the
+/// next release wrote it) does not fail the row: the stand-in is returned
+/// and the first such column is named in `mark`.
+fn lenient<T: serde::de::DeserializeOwned>(
+    row: &PgRow,
+    column: &'static str,
+    stand_in: fn() -> T,
+    mark: &mut Option<&'static str>,
+) -> StoreResult<T> {
+    let text: String = get(row, column)?;
+    match serde_json::from_str(&text) {
+        Ok(value) => Ok(value),
+        Err(_) => {
+            mark.get_or_insert(column);
+            Ok(stand_in())
+        }
+    }
+}
+
 fn version_from(row: &PgRow) -> StoreResult<Version> {
     let plan_version: i64 = get(row, "plan_version")?;
+    let mut not_understood = None;
     Ok(Version {
         id: parsed(row, "id")?,
         created_at: get(row, "created_at")?,
         space_id: parsed(row, "space_id")?,
         bundle_id: parsed(row, "bundle_id")?,
         number: get(row, "number")?,
-        plan: json(row, "plan")?,
+        plan: lenient(row, "plan", VersionPlan::placeholder, &mut not_understood)?,
         plan_version: u32::try_from(plan_version).map_err(|_| corrupt("plan_version"))?,
         definition_version: get(row, "definition_version")?,
         environment_id: parsed_opt(row, "environment_id")?,
         interpreter_version: get(row, "interpreter_version")?,
         interpreter_path: get(row, "interpreter_path")?,
-        settings: json(row, "settings")?,
-        params: json(row, "params")?,
+        settings: lenient(row, "settings", SpaceSettings::default, &mut not_understood)?,
+        params: lenient(row, "params", ParamDecls::default, &mut not_understood)?,
         backend: get(row, "backend")?,
         image_id: get(row, "image_id")?,
+        not_understood,
     })
 }
 

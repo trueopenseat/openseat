@@ -1259,6 +1259,37 @@ mod tests {
         assert!(r.is_err());
     }
 
+    #[test]
+    fn stored_settings_of_the_most_variants_with_new_fields_are_read_and_kept() {
+        let mut variants = serde_json::Map::new();
+        for i in 0..MAX_VARIANTS {
+            variants.insert(
+                format!("v{i}"),
+                serde_json::json!({"next_a": 1, "next_b": [2], "next_c": {"d": 3}}),
+            );
+        }
+        let text = serde_json::json!({"variants": variants}).to_string();
+        let read = SpaceSettings::from_stored(&text).unwrap();
+        assert_eq!(read.variants.len(), MAX_VARIANTS as usize);
+        let back: serde_json::Value = serde_json::from_str(&read.to_stored(Some(&text))).unwrap();
+        for i in 0..MAX_VARIANTS {
+            let v = &back["variants"][format!("v{i}")];
+            assert_eq!(v["next_a"], 1);
+            assert_eq!(v["next_c"]["d"], 3);
+        }
+    }
+
+    #[test]
+    fn a_variant_that_is_removed_does_not_come_back_for_its_new_fields() {
+        let text = r#"{"variants":{"gone":{"next_a":1},"kept":{"next_b":2}}}"#;
+        let mut read = SpaceSettings::from_stored(text).unwrap();
+        let gone: crate::params::VariantName = crate::params::VariantName::parse("gone").unwrap();
+        read.variants.remove(&gone);
+        let back: serde_json::Value = serde_json::from_str(&read.to_stored(Some(text))).unwrap();
+        assert!(back["variants"].get("gone").is_none(), "{back}");
+        assert_eq!(back["variants"]["kept"]["next_b"], 2);
+    }
+
     fn job(schedule: Option<&str>, timezone: Option<&str>, missed: Option<Missed>) -> JobSettings {
         JobSettings {
             schedule: schedule.map(str::to_owned),

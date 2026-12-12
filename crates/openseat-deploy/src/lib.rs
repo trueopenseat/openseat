@@ -860,6 +860,10 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(version) = self.inner.store.version(version_id).await? else {
             return Ok(None);
         };
+        // A version this release cannot read is never run (C13, §7).
+        if version.not_understood.is_some() {
+            return Ok(None);
+        }
         // A job has no instances: nothing for the dispatcher to want.
         if version.plan.is_job() {
             return Ok(None);
@@ -913,6 +917,31 @@ impl<S: Store + 'static> Deployer<S> {
             Ok(Some(version)) => version,
             _ => return,
         };
+        // A version the next release wrote, with a plan, settings or
+        // parameters this release cannot read: it is not run, and the node
+        // says so once (§7).
+        if let Some(column) = version.not_understood {
+            locked(&self.inner.unavailable)
+                .retain(|other, of| *of != space || *other == version.id);
+            let first = locked(&self.inner.unavailable)
+                .insert(version.id, space)
+                .is_none();
+            if first {
+                self.event(
+                    "node.version_unavailable",
+                    space,
+                    None,
+                    None,
+                    serde_json::json!({
+                        "version_id": version.id,
+                        "version": version.number,
+                        "lacks": "understanding",
+                        "not_understood": column,
+                    }),
+                );
+            }
+            return;
+        }
         // A job has no instances: nothing for the dispatcher to want.
         if version.plan.is_job() {
             return;

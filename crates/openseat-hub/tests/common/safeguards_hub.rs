@@ -554,6 +554,7 @@ async fn with_a_version(app: &App, space: model::Space) -> model::Space {
             settings: Default::default(),
             params: Default::default(),
             image_id: None,
+            not_understood: None,
         })
         .await
         .unwrap();

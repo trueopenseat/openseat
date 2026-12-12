@@ -195,6 +195,17 @@ impl<S: Store + 'static> Deployer<S> {
         version: &Version,
         user: UserId,
     ) -> Result<()> {
+        if let Some(column) = version.not_understood {
+            return Err(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "version {} of space `{}` was written by a newer release: this release \
+                     cannot read its {column}, so it cannot activate it. Upgrade this node, or \
+                     choose another version",
+                    version.number, space.name
+                ),
+            ));
+        }
         let recorded = self.inner.store.space_backend(space.id).await?;
         match (recorded.as_deref(), version.backend.as_deref()) {
             (Some(on), Some(built)) if on == built => {

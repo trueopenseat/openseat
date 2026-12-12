@@ -280,6 +280,16 @@ mod tests {
     use crate::settings::{Identity, Network};
     use crate::units::{ByteSize, Duration};
 
+    #[test]
+    fn a_project_file_refuses_a_key_this_release_does_not_know() {
+        // Kept stored fields (C13) do not soften what a person writes.
+        for extra in ["\nfuture = 1\n", "\n[capacity]\nfuture = 1\n"] {
+            let text =
+                format!("schema_version = 1\n[space]\nname = \"a\"\ntype = \"shiny-r\"\n{extra}");
+            assert!(ProjectFile::parse(&text).is_err(), "{text}");
+        }
+    }
+
     const EXAMPLE: &str = r#"
 schema_version = 1
 

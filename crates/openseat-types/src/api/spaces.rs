@@ -638,6 +638,24 @@ mod tests {
     use crate::units::ByteSize;
     use serde_json::json;
 
+    #[test]
+    fn a_request_refuses_a_setting_this_release_does_not_know() {
+        // Kept stored fields (C13) do not soften what a request says.
+        for body in [
+            json!({"settings": {"capacity": {"future": 1}}}),
+            json!({"settings": {"future": {}}}),
+            json!({"settings": {"variants": {"a": {"future": 1}}}}),
+        ] {
+            assert!(
+                serde_json::from_value::<UpdateSpace>(body.clone()).is_err(),
+                "{body}"
+            );
+        }
+        assert!(
+            serde_json::from_value::<UpdateSpace>(json!({"settings": {"capacity": {}}})).is_ok()
+        );
+    }
+
     fn space() -> Space {
         let mut settings = SpaceSettings::default();
         settings.capacity.max_instances = Some(3);

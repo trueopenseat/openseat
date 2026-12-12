@@ -118,6 +118,15 @@ const UNKNOWN: &str =
 pub(crate) const LOCK_WAIT: &str = "SET LOCAL lock_timeout = '10min'";
 /// The wait of `LOCK_WAIT`, for messages.
 const LOCK_WAIT_MINUTES: u32 = 10;
+/// How long one migration's statements wait for a lock on a table that
+/// serving members use (§7, C105): short, so that the migration never
+/// queues behind a long transaction and so blocks the requests that queue
+/// behind it. The migration is tried again after the wait.
+pub(crate) const STATEMENT_LOCK_WAIT: &str = "SET LOCAL lock_timeout = '5s'";
+/// How many times one migration is tried when it cannot get its lock.
+const STATEMENT_TRIES: u32 = 6;
+/// The pause between two tries.
+const STATEMENT_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 /// A migration's script may take longer than one request's statement.
 pub(crate) const SCRIPT_TIME: &str = "SET LOCAL statement_timeout = '1h'";
 /// The client's limit on all of the migration (C42): the lock's wait, and
@@ -156,6 +165,7 @@ pub(crate) async fn migrate(
 ) -> StoreResult<()> {
     let key = advisory_key(schema, "migrations", "");
     let mut first = true;
+    let mut tries = 0u32;
     loop {
         let mut tx = conn
             .begin_with(super::tx::BEGIN_WRITING)
@@ -215,7 +225,31 @@ pub(crate) async fn migrate(
         };
         // Through `Executor` on the connection's own type: `RawSql::execute`,
         // generic over its executor, makes the future not `Send`.
-        (&mut *tx).execute(script(text)).await.map_err(map_error)?;
+        sql(STATEMENT_LOCK_WAIT)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        if let Err(e) = (&mut *tx).execute(script(text)).await {
+            let refused = map_error(e);
+            let lock_wait =
+                matches!(&refused, StoreError::Unavailable(why) if why.contains("55P03"));
+            if !lock_wait {
+                return Err(refused);
+            }
+            // The migration waited for a table that a member's long
+            // transaction holds: nothing is kept of it, and it is tried
+            // again (§7).
+            tx.rollback().await.map_err(map_error)?;
+            tries += 1;
+            if tries >= STATEMENT_TRIES {
+                return Err(StoreError::Unavailable(format!(
+                    "migration {number} could not get its lock in {tries} tries: a transaction \
+                     of a running member holds a table it changes"
+                )));
+            }
+            tokio::time::sleep(STATEMENT_PAUSE).await;
+            continue;
+        }
         if number == INSTALLATION_MIGRATION
             && !recorded.is_empty()
             && let Some(id) = adopt

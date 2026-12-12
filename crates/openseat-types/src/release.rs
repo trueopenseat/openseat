@@ -9,11 +9,23 @@
 /// Every release before the first with several nodes counts as serial 1.
 pub const SERIAL: u32 = 1;
 
+/// The marker of a build that reads the serial from the environment. It is
+/// in the binary of such a build, whatever crate turned the feature on, so
+/// that the release scripts, which look for it, refuse the binary.
+#[cfg(feature = "test-serial")]
+#[used]
+pub static TEST_SERIAL_MARKER: &str = "OPENSEAT-TEST-SERIAL-BUILD: this build takes the release \
+     serial from OPENSEAT_TEST_SERIAL; no release is built so";
+
 /// The serial this binary compares by. It is [`SERIAL`]; a build with the
 /// feature `test-serial` (the tests and the harness only: no release has
 /// it) takes it from `OPENSEAT_TEST_SERIAL` when that is set, so that a
 /// test can stand a binary for the release before or after this one.
 pub fn serial() -> u32 {
+    #[cfg(feature = "test-serial")]
+    if std::hint::black_box(TEST_SERIAL_MARKER).is_empty() {
+        return 0;
+    }
     #[cfg(feature = "test-serial")]
     if let Some(n) = std::env::var("OPENSEAT_TEST_SERIAL")
         .ok()

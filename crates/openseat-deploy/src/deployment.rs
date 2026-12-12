@@ -2619,6 +2619,7 @@ impl<S: Store + 'static> Deployer<S> {
             params: planned.params.clone(),
             backend: Some(restored.backend.clone()),
             image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
+            not_understood: None,
         };
         if let VersionPlan::Job(job) = &planned.plan {
             // A job starts no instance. A document is rendered now, so
@@ -2881,6 +2882,7 @@ impl<S: Store + 'static> Deployer<S> {
                         params: planned.params.clone(),
                         backend: Some(restored.backend.clone()),
                         image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
+                        not_understood: None,
                     })
                     .await?
             }

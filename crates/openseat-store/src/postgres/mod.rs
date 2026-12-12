@@ -535,29 +535,36 @@ impl PgStore {
     /// What `check --upgrade` reads: the migrations the schema records,
     /// with the release of each, and the members that are not ended.
     pub async fn upgrade_facts(&self) -> StoreResult<crate::releases::DatabaseFacts> {
-        use crate::repo::MemberRepo;
+        use sqlx::Row;
         let mut conn = self.connection().await?;
         let recorded = migrate::recorded_with_releases(&mut conn).await?;
         let has_members: bool = sqlx::query_scalar("SELECT to_regclass('nodes') IS NOT NULL")
             .fetch_one(&mut *conn)
             .await
             .map_err(map_error)?;
+        // A narrow read: a schema older or newer than this release's has
+        // other columns in `nodes` and, from a newer release, states this
+        // one does not know; neither stops the read.
+        let mut members = Vec::new();
+        if has_members {
+            let rows = sqlx::query(
+                "SELECT name, release, release_serial, state FROM nodes
+                 WHERE ended_at IS NULL ORDER BY created_at, id",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(map_error)?;
+            for row in rows {
+                let serial: i64 = row.try_get("release_serial").map_err(map_error)?;
+                members.push(crate::releases::MemberFact {
+                    name: row.try_get("name").map_err(map_error)?,
+                    release: row.try_get("release").map_err(map_error)?,
+                    serial: u32::try_from(serial).unwrap_or(u32::MAX),
+                    state: row.try_get("state").map_err(map_error)?,
+                });
+            }
+        }
         drop(conn);
-        let members = if has_members {
-            self.members()
-                .await?
-                .into_iter()
-                .filter(|(member, _)| member.ended_at.is_none())
-                .map(|(member, _)| crate::releases::MemberFact {
-                    name: member.name,
-                    release: member.release.text,
-                    serial: member.release.serial,
-                    state: member.state.as_str().to_owned(),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         Ok(crate::releases::DatabaseFacts { recorded, members })
     }
 

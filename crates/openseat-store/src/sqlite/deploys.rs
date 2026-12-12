@@ -1,7 +1,7 @@
 //! `bundles`, `deployments`, `changes` and `versions`.
 
 use super::{
-    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, json, map_error, parsed, parsed_opt,
+    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
     repeated_insert, unmatched, word,
 };
 use crate::model::{
@@ -14,6 +14,9 @@ use openseat_types::Fault;
 use openseat_types::api::deployments::DeploymentTrigger;
 use openseat_types::api::hooks::{NotifyCap, NotifyEvent};
 use openseat_types::id::{BundleId, ChangeId, DeploymentId, SpaceId, VersionId};
+use openseat_types::params::ParamDecls;
+use openseat_types::plan::VersionPlan;
+use openseat_types::settings::SpaceSettings;
 use sqlx::sqlite::SqliteRow;
 
 /// The condition on `deployments` that selects those that are over. It
@@ -94,23 +97,44 @@ fn change_from(row: &SqliteRow) -> StoreResult<Change> {
     })
 }
 
+/// Reads a JSON column of a version. One this release cannot read (the
+/// next release wrote it) does not fail the row: the stand-in is returned
+/// and the first such column is named in `mark`.
+fn lenient<T: serde::de::DeserializeOwned>(
+    row: &SqliteRow,
+    column: &'static str,
+    stand_in: fn() -> T,
+    mark: &mut Option<&'static str>,
+) -> StoreResult<T> {
+    let text: String = get(row, column)?;
+    match serde_json::from_str(&text) {
+        Ok(value) => Ok(value),
+        Err(_) => {
+            mark.get_or_insert(column);
+            Ok(stand_in())
+        }
+    }
+}
+
 fn version_from(row: &SqliteRow) -> StoreResult<Version> {
+    let mut not_understood = None;
     Ok(Version {
         id: parsed(row, "id")?,
         created_at: get(row, "created_at")?,
         space_id: parsed(row, "space_id")?,
         bundle_id: parsed(row, "bundle_id")?,
         number: get(row, "number")?,
-        plan: json(row, "plan")?,
+        plan: lenient(row, "plan", VersionPlan::placeholder, &mut not_understood)?,
         plan_version: get(row, "plan_version")?,
         definition_version: get(row, "definition_version")?,
         environment_id: parsed_opt(row, "environment_id")?,
         interpreter_version: get(row, "interpreter_version")?,
         interpreter_path: get(row, "interpreter_path")?,
-        settings: json(row, "settings")?,
-        params: json(row, "params")?,
+        settings: lenient(row, "settings", SpaceSettings::default, &mut not_understood)?,
+        params: lenient(row, "params", ParamDecls::default, &mut not_understood)?,
         backend: get(row, "backend")?,
         image_id: get(row, "image_id")?,
+        not_understood,
     })
 }
 
