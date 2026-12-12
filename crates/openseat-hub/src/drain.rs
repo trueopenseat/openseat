@@ -88,8 +88,18 @@ async fn has_something(app: &App) -> bool {
     let deployments = app.store.list_unfinished_deployments().await;
     match (runs, deployments) {
         (Ok(runs), Ok(deployments)) => {
-            runs.iter().any(|run| run.node_id == me.as_str())
-                || deployments.iter().any(|row| row.node_id == me.as_str())
+            // A queued run names the node that asked for it and belongs to
+            // none until a node takes it, except the run of a deployment,
+            // which the node that builds it takes.
+            runs.iter().any(|run| {
+                run.node_id == me.as_str()
+                    && (run.state != openseat_types::api::runs::RunState::Queued
+                        || matches!(
+                            run.trigger,
+                            openseat_types::api::runs::RunTrigger::Deploy
+                                | openseat_types::api::runs::RunTrigger::Rollback
+                        ))
+            }) || deployments.iter().any(|row| row.node_id == me.as_str())
         }
         _ => true,
     }

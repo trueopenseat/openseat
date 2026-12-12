@@ -1176,9 +1176,19 @@ fn a_draining_node_takes_no_run_or_build_and_cancels_its_runs_at_the_deadline() 
             .first()
             .map(|_| ())
     });
-    let node = eventually("the node to report empty", Duration::from_secs(60), || {
-        listed_node(&cluster, &name).filter(|node| node["empty"] == true)
-    });
+    let unfinished = || {
+        cluster.database().sql(
+            "SELECT 'run' AS what, node_id, state FROM runs WHERE finished_at IS NULL \
+             UNION ALL SELECT 'deployment', node_id, state FROM deployments \
+             WHERE state NOT IN ('succeeded', 'failed', 'cancelled')",
+        )
+    };
+    let node = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eventually("the node to report empty", Duration::from_secs(60), || {
+            listed_node(&cluster, &name).filter(|node| node["empty"] == true)
+        })
+    }))
+    .unwrap_or_else(|_| panic!("not empty; unfinished: {:?} on {name}", unfinished()));
     assert_eq!(node["state"], "draining", "{node}");
     assert!(
         going(&cluster, "steady")
