@@ -565,7 +565,13 @@ pub fn versions(ctx: &Ctx, args: SpaceArg) -> Result<()> {
                 }
                 vec![
                     v.number.to_string(),
-                    if v.active { "active" } else { "" }.to_owned(),
+                    match (v.active, v.not_understood.is_some()) {
+                        (true, true) => "active, not understood by this release",
+                        (false, true) => "not understood by this release",
+                        (true, false) => "active",
+                        (false, false) => "",
+                    }
+                    .to_owned(),
                     opt(v.interpreter_version.as_ref()),
                     v.created_at.to_string(),
                     v.bundle_id.to_string(),

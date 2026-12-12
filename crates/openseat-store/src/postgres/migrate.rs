@@ -80,6 +80,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         33,
         include_str!("../../migrations/postgres/0033_drained.sql"),
     ),
+    (
+        34,
+        include_str!("../../migrations/postgres/0034_release.sql"),
+    ),
 ];
 
 /// The number of the newest migration.
@@ -99,11 +103,30 @@ const RECORDED: &str = "SELECT number FROM schema_migrations ORDER BY number";
 
 const RECORD: &str = "INSERT INTO schema_migrations (number, applied_at) VALUES ($1, $2)";
 
+/// From the migration that adds the column on, the record says which
+/// release added the migration (C13, C105).
+const RECORD_RELEASE: &str =
+    "INSERT INTO schema_migrations (number, applied_at, release_serial) VALUES ($1, $2, $3)";
+
+/// The migrations a database has that this release does not know, with the
+/// release that added each.
+const UNKNOWN: &str =
+    "SELECT number, release_serial FROM schema_migrations WHERE number > $1 ORDER BY number";
+
 /// How long a store that opens waits for another to finish a migration:
 /// the migration lock's own wait, longer than the role's `lock_timeout`.
 pub(crate) const LOCK_WAIT: &str = "SET LOCAL lock_timeout = '10min'";
 /// The wait of `LOCK_WAIT`, for messages.
 const LOCK_WAIT_MINUTES: u32 = 10;
+/// How long one migration's statements wait for a lock on a table that
+/// serving members use (§7, C105): short, so that the migration never
+/// queues behind a long transaction and so blocks the requests that queue
+/// behind it. The migration is tried again after the wait.
+pub(crate) const STATEMENT_LOCK_WAIT: &str = "SET LOCAL lock_timeout = '5s'";
+/// How many times one migration is tried when it cannot get its lock.
+const STATEMENT_TRIES: u32 = 6;
+/// The pause between two tries.
+const STATEMENT_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 /// A migration's script may take longer than one request's statement.
 pub(crate) const SCRIPT_TIME: &str = "SET LOCAL statement_timeout = '1h'";
 /// The client's limit on all of the migration (C42): the lock's wait, and
@@ -142,6 +165,7 @@ pub(crate) async fn migrate(
 ) -> StoreResult<()> {
     let key = advisory_key(schema, "migrations", "");
     let mut first = true;
+    let mut tries = 0u32;
     loop {
         let mut tx = conn
             .begin_with(super::tx::BEGIN_WRITING)
@@ -189,13 +213,43 @@ pub(crate) async fn migrate(
             return Ok(());
         }
         first = false;
-        let Some((number, text)) = next(&recorded)? else {
+        let newest = recorded.iter().copied().max().unwrap_or(0);
+        let unknown = if newest > SCHEMA_VERSION {
+            unknown_migrations(&mut tx).await?
+        } else {
+            Vec::new()
+        };
+        let Some((number, text)) = next(&recorded, &unknown)? else {
             tx.rollback().await.map_err(map_error)?;
             return Ok(());
         };
         // Through `Executor` on the connection's own type: `RawSql::execute`,
         // generic over its executor, makes the future not `Send`.
-        (&mut *tx).execute(script(text)).await.map_err(map_error)?;
+        sql(STATEMENT_LOCK_WAIT)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_error)?;
+        if let Err(e) = (&mut *tx).execute(script(text)).await {
+            let refused = map_error(e);
+            let lock_wait =
+                matches!(&refused, StoreError::Unavailable(why) if why.contains("55P03"));
+            if !lock_wait {
+                return Err(refused);
+            }
+            // The migration waited for a table that a member's long
+            // transaction holds: nothing is kept of it, and it is tried
+            // again (§7).
+            tx.rollback().await.map_err(map_error)?;
+            tries += 1;
+            if tries >= STATEMENT_TRIES {
+                return Err(StoreError::Unavailable(format!(
+                    "migration {number} could not get its lock in {tries} tries: a transaction \
+                     of a running member holds a table it changes"
+                )));
+            }
+            tokio::time::sleep(STATEMENT_PAUSE).await;
+            continue;
+        }
         if number == INSTALLATION_MIGRATION
             && !recorded.is_empty()
             && let Some(id) = adopt
@@ -206,12 +260,22 @@ pub(crate) async fn migrate(
                 .await
                 .map_err(map_error)?;
         }
-        sql(RECORD)
-            .bind(number)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_error)?;
+        if number >= crate::releases::RECORDED_FROM {
+            sql(RECORD_RELEASE)
+                .bind(number)
+                .bind(now)
+                .bind(i64::from(crate::releases::release_of(number)))
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        } else {
+            sql(RECORD)
+                .bind(number)
+                .bind(now)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        }
         if let Some(fence) = fence {
             fence.check()?;
             // The server's own check, as every writing transaction ends
@@ -264,17 +328,79 @@ pub(crate) async fn applied(conn: &mut PgConnection) -> StoreResult<Option<i64>>
         .map_err(map_error)
 }
 
-/// Refuses a schema that a newer release migrated.
+/// The migrations the schema has beyond this release's, with the serial of
+/// the release that added each. Only asked of a schema whose newest
+/// migration is above this release's: it was made by a release that has
+/// the column.
+async fn unknown_migrations(conn: &mut PgConnection) -> StoreResult<Vec<(i64, u32)>> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(UNKNOWN)
+        .bind(SCHEMA_VERSION)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|(n, s)| (n, u32::try_from(s).unwrap_or(u32::MAX)))
+        .collect())
+}
+
+const HAS_RELEASE_COLUMN: &str = "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'schema_migrations'
+      AND column_name = 'release_serial')";
+
+/// The migrations the schema records, each with the serial of the release
+/// that added it (1 for those recorded before the column existed); empty
+/// for a schema without the record.
+pub(crate) async fn recorded_with_releases(
+    conn: &mut PgConnection,
+) -> StoreResult<Vec<(i64, u32)>> {
+    let has: bool = sqlx::query_scalar(HAS_RECORD)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    if !has {
+        return Ok(Vec::new());
+    }
+    let with_release: bool = sqlx::query_scalar(HAS_RELEASE_COLUMN)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)?;
+    let rows: Vec<(i64, i64)> = if with_release {
+        sqlx::query_as("SELECT number, release_serial FROM schema_migrations ORDER BY number")
+    } else {
+        sqlx::query_as("SELECT number, 1::bigint FROM schema_migrations ORDER BY number")
+    }
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(map_error)?;
+    Ok(rows
+        .into_iter()
+        .map(|(n, s)| (n, u32::try_from(s).unwrap_or(u32::MAX)))
+        .collect())
+}
+
+/// Refuses a schema that a release more than one ahead migrated (C13).
 pub(crate) async fn refuse_newer(conn: &mut PgConnection) -> StoreResult<()> {
     if let Some(applied) = applied(conn).await?
         && applied > SCHEMA_VERSION
     {
-        return Err(StoreError::Unavailable(format!(
-            "the database is at schema {applied}, and this release knows schema \
-             {SCHEMA_VERSION}: it was written by a newer release"
-        )));
+        let unknown = unknown_migrations(conn).await?;
+        refuse_too_new(applied, &unknown)?;
     }
     Ok(())
+}
+
+fn refuse_too_new(applied: i64, unknown: &[(i64, u32)]) -> StoreResult<()> {
+    let own = openseat_types::release::serial();
+    match crate::releases::too_new(unknown, own) {
+        Some(found) => Err(StoreError::Unavailable(crate::releases::refusal(
+            applied,
+            SCHEMA_VERSION,
+            found,
+            own,
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Whether the table of the installation's id exists.
@@ -296,15 +422,14 @@ pub(crate) async fn installation_id(conn: &mut PgConnection) -> StoreResult<Opti
 }
 
 /// The next migration to apply to a schema that has `recorded`; `None`
-/// when it has every one. Refuses a schema newer than this release, and
-/// one that lacks a migration below its newest.
-fn next(recorded: &[i64]) -> StoreResult<Option<(i64, &'static str)>> {
+/// when it has every one. Refuses a schema that a release more than one
+/// ahead migrated (`unknown`: the migrations beyond this release's, each
+/// with its release's serial), and one that lacks a migration below its
+/// newest.
+fn next(recorded: &[i64], unknown: &[(i64, u32)]) -> StoreResult<Option<(i64, &'static str)>> {
     let applied = recorded.iter().copied().max().unwrap_or(0);
     if applied > SCHEMA_VERSION {
-        return Err(StoreError::Unavailable(format!(
-            "the database is at schema {applied}, and this release knows schema \
-             {SCHEMA_VERSION}: it was written by a newer release"
-        )));
+        refuse_too_new(applied, unknown)?;
     }
     if let Some(missing) = MIGRATIONS
         .iter()
@@ -334,11 +459,11 @@ mod tests {
     #[test]
     fn migrations_are_in_order_from_the_baseline() {
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
-        assert_eq!(next(&[]).unwrap().map(|(n, _)| n), Some(BASELINE));
+        assert_eq!(next(&[], &[]).unwrap().map(|(n, _)| n), Some(BASELINE));
         // Each migration after the baseline is the one after the last that
         // was applied, with no gap, and none follows the last.
         let mut applied = vec![BASELINE];
-        while let Some((n, _)) = next(&applied).unwrap() {
+        while let Some((n, _)) = next(&applied, &[]).unwrap() {
             let after = applied.last().unwrap() + 1;
             assert_eq!(n, after);
             assert_eq!(n, MIGRATIONS[applied.len()].0);
@@ -349,14 +474,24 @@ mod tests {
         // A schema at the baseline takes each later migration, in order.
         let all: Vec<i64> = MIGRATIONS.iter().map(|(n, _)| *n).collect();
         for (at, n) in all.iter().enumerate().skip(1) {
-            assert_eq!(next(&all[..at]).unwrap().map(|(n, _)| n), Some(*n));
+            assert_eq!(next(&all[..at], &[]).unwrap().map(|(n, _)| n), Some(*n));
         }
-        assert_eq!(next(&all).unwrap().map(|(n, _)| n), None);
+        assert_eq!(next(&all, &[]).unwrap().map(|(n, _)| n), None);
     }
 
     #[test]
-    fn a_newer_schema_is_refused() {
-        let refused = next(&[SCHEMA_VERSION + 1]).unwrap_err();
-        assert!(matches!(refused, StoreError::Unavailable(why) if why.contains("newer release")));
+    fn a_schema_more_than_one_release_ahead_is_refused() {
+        let own = openseat_types::release::serial();
+        let mut ahead: Vec<i64> = MIGRATIONS.iter().map(|(n, _)| *n).collect();
+        ahead.push(SCHEMA_VERSION + 1);
+        // One release ahead: served, with nothing to apply.
+        assert!(
+            next(&ahead, &[(SCHEMA_VERSION + 1, own + 1)])
+                .unwrap()
+                .is_none()
+        );
+        // Two ahead: refused, whatever number it has.
+        let refused = next(&ahead, &[(SCHEMA_VERSION + 1, own + 2)]).unwrap_err();
+        assert!(matches!(refused, StoreError::Unavailable(why) if why.contains("one ahead")));
     }
 }

@@ -181,6 +181,12 @@ if grep -qa 'OPENSEAT-CLUSTER-PREVIEW-BUILD' "$bin/openseat-hub"; then
     die "$bin/openseat-hub was built with the feature cluster-preview (the marker OPENSEAT-CLUSTER-PREVIEW-BUILD); build it without"
 fi
 
+# Nor with the feature `test-serial` (stage 5.2, piece 5.2e2): a Hub built
+# with it takes the release serial it compares by from the environment.
+if grep -qa 'OPENSEAT-TEST-SERIAL-BUILD' "$bin/openseat-hub"; then
+    die "$bin/openseat-hub was built with the feature test-serial (the marker OPENSEAT-TEST-SERIAL-BUILD); build it without"
+fi
+
 # The `test` backend kind exists only in test builds (the feature
 # `test-kind` of openseat-types). The released Hub refuses it as an unknown
 # kind.

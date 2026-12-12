@@ -8,3 +8,72 @@
 ///
 /// Every release before the first with several nodes counts as serial 1.
 pub const SERIAL: u32 = 1;
+
+/// The marker of a build that reads the serial from the environment. It is
+/// in the binary of such a build, whatever crate turned the feature on, so
+/// that the release scripts, which look for it, refuse the binary.
+#[cfg(feature = "test-serial")]
+#[used]
+pub static TEST_SERIAL_MARKER: &str = "OPENSEAT-TEST-SERIAL-BUILD: this build takes the release \
+     serial from OPENSEAT_TEST_SERIAL; no release is built so";
+
+/// The serial this binary compares by. It is [`SERIAL`]; a build with the
+/// feature `test-serial` (the tests and the harness only: no release has
+/// it) takes it from `OPENSEAT_TEST_SERIAL` when that is set, so that a
+/// test can stand a binary for the release before or after this one.
+pub fn serial() -> u32 {
+    #[cfg(feature = "test-serial")]
+    if std::hint::black_box(TEST_SERIAL_MARKER).is_empty() {
+        return 0;
+    }
+    #[cfg(feature = "test-serial")]
+    if let Some(n) = std::env::var("OPENSEAT_TEST_SERIAL")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+    {
+        return n;
+    }
+    SERIAL
+}
+
+/// Which way a release is more than one serial away from another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Away {
+    /// `theirs` is more than one serial below `ours`.
+    Behind,
+    /// `theirs` is more than one serial above `ours`.
+    Ahead,
+}
+
+/// Whether a release of serial `theirs` is more than one away from one of
+/// serial `ours`, in either direction (C13, C105): two releases are "one
+/// away" when their serials differ by one, and a node does not join while
+/// a member that is not ended is more than that away from it. The joining
+/// transaction and `check --upgrade` both ask this.
+pub fn away(ours: u32, theirs: u32) -> Option<Away> {
+    let (ours, theirs) = (i64::from(ours), i64::from(theirs));
+    if theirs < ours - 1 {
+        Some(Away::Behind)
+    } else if theirs > ours + 1 {
+        Some(Away::Ahead)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_releases_are_one_away_when_their_serials_differ_by_one() {
+        assert_eq!(away(5, 5), None);
+        assert_eq!(away(5, 4), None);
+        assert_eq!(away(5, 6), None);
+        assert_eq!(away(5, 3), Some(Away::Behind));
+        assert_eq!(away(5, 7), Some(Away::Ahead));
+        assert_eq!(away(0, 1), None);
+        assert_eq!(away(0, 2), Some(Away::Ahead));
+        assert_eq!(away(1, 0), None);
+    }
+}

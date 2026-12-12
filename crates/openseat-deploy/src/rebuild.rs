@@ -456,8 +456,30 @@ impl<S: Store + 'static> Deployer<S> {
         space: &Space,
         include_owner_integrations: bool,
     ) -> Result<Option<String>> {
-        if space.active_version_id.is_none() {
+        let Some(active) = space.active_version_id else {
             return Ok(Some(NO_ACTIVE_VERSION.to_owned()));
+        };
+        // A version of a newer release, whose plan, settings or parameters
+        // this release cannot read, is not built again from them (C13,
+        // §7): the space is skipped, and the node says so.
+        if let Some(version) = self.inner.store.version(active).await?
+            && version.not_understood.is_some()
+        {
+            let reason = crate::backends::not_understood(&version, space.name.as_str()).message;
+            self.event(
+                "node.version_unavailable",
+                space.id,
+                None,
+                None,
+                serde_json::json!({
+                    "version_id": version.id,
+                    "version": version.number,
+                    "lacks": "understanding",
+                    "not_understood": version.not_understood,
+                    "during": "rebuild",
+                }),
+            );
+            return Ok(Some(reason));
         }
         if let Some(reason) = self.backend_skip_reason(space).await? {
             return Ok(Some(reason));

@@ -712,6 +712,21 @@ instance was made before the upgrade has no moving deadline on it until the
 instance is replaced (a deployment, a restart). Systemd instances are given
 theirs in the first round.
 
+### Migrations are recorded by release (stage 5, piece 5.2e2)
+
+One migration (`0034_release`: `schema_migrations.release_serial`, a column
+with a constant default, so no table is rewritten). From it on, a database
+is refused only when it holds a migration of a release more than one ahead
+of the binary, not when it holds any migration the binary does not know.
+Nothing changes for one node. See [A rolling upgrade across one
+release](#a-rolling-upgrade-across-one-release-stage-5-piece-5e2).
+
+The release before this one does not know the rule: it refuses a database
+at schema 34. So stepping onto this release is an upgrade with every node
+stopped, as before, not a rolling one, and going back from schema 34 to
+the release before is refused: restore the backup taken before the
+upgrade. The rolling upgrade begins with the release after this one.
+
 ### A space on one node (stage 5, piece 5.2c3)
 
 One migration (`confirm`: a column of the installation's row that records
@@ -792,6 +807,79 @@ tables stay empty until a later release uses them. `openseat-hub
 rotate-keys` seals the new tables' secrets again, and a database copy and a
 backup carry them. Not reversible by the Hub itself: restore the backup
 taken before the upgrade to go back.
+
+## A rolling upgrade across one release (stage 5, piece 5.2e2)
+
+A cluster is upgraded one node at a time, and across one release only:
+the release before and the release after serve together for as long as
+the upgrade takes, and no more than that. Every binary carries a **serial
+number**, raised by one in each release that the rule counts; each node
+records it (`openseat admin nodes` shows the release of each member), and
+each migration is recorded in the database with the serial of the release
+that added it. Two releases are "one away" when their serials differ by
+one.
+
+The guarantee starts with the release after the one that brought it. This
+release is the first that records a release with each migration, so the
+release before it, which refuses a database at schema 34, cannot be a
+neighbour in a rolling upgrade: stop every node, take a backup, and start
+the new release. The tests stand in for the release before with a build of
+this tree made with a lowered serial (`test-serial`, never a release); they
+show what the rules do between two releases that have them, not an
+upgrade from a published release.
+
+The rules:
+
+*   A node does not join while a member that is not ended is more than one
+    serial away from it, behind or ahead. The Hub ends at the start with
+    `node.mismatch`, and no member is made.
+*   A node refuses a database only when it holds a migration that a
+    release **more than one ahead** of it added. A node of the release
+    before that restarts after the first node of the new release has
+    migrated finds migrations it does not know, added by the release after
+    it, and starts. Those migrations only add (a column that is nullable
+    or has a constant default, a table, an index), so the release before
+    still works; for one release it reads a column it does not know as
+    absent.
+*   A row that holds JSON and was written by the new release keeps the
+    fields the release before has no name for when that release changes
+    the row. What a request, the project file or the configuration says is
+    still refused when it has an unknown field; only what is stored and
+    written again keeps them. A version whose plan, settings or parameter
+    declarations the node does not understand is not run by it.
+*   The migrations run while the nodes of the release before serve: each
+    statement waits for a short time only and is tried again, none
+    rewrites a table, and none keeps `nodes`, `node_beats` or `leases`
+    locked longer than a heartbeat.
+
+To upgrade:
+
+1.  Take a backup, and run the new binary's `openseat-hub check --upgrade`
+    on one node, with the configuration of the cluster:
+
+    ```bash
+    openseat-hub check --upgrade --config /etc/openseat/hub.toml
+    ```
+
+    It changes nothing and says, from what the database records:
+    whether this binary could join the cluster as it is (the serial of each
+    member that is not ended), whether the database holds migrations it
+    does not know and whether they are too new, and which migrations a
+    start would apply. It exits with a failure when the answer is that the
+    binary would not join or would not start.
+2.  Drain the first node (`openseat admin nodes drain`, see
+    [Draining a node](./cluster.md#draining-a-node)), wait for it to be
+    empty, install the new release and start it. It applies the migrations
+    of its release, under the migration lock, beside the nodes that still
+    serve.
+3.  Repeat for each node, one at a time. Do not start a release more than
+    one ahead of any node that is still running: `check --upgrade` on that
+    node's binary says so first, and the Hub would be refused at the start.
+4.  A node of the release before that is restarted meanwhile, for any
+    reason, starts and serves.
+
+Going on to a second release before every node runs the first is the one
+thing not to do: upgrade every node to release N+1 before any to N+2.
 
 ## Moving to PostgreSQL
 

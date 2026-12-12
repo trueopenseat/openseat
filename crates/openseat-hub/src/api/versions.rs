@@ -77,6 +77,7 @@ pub async fn versions_of(
             created_at: Timestamp::from_millis(v.created_at),
             image: image_ref(app, v.backend.as_deref(), v.image_id.as_deref()).await?,
             backend: v.backend,
+            not_understood: v.not_understood.map(str::to_owned),
         });
     }
     Ok(items)

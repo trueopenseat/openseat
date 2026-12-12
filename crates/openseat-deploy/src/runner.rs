@@ -761,6 +761,18 @@ impl<S: Store + 'static> Deployer<S> {
                     ))
                 })?,
         };
+        // A version of the next release, which this release cannot read, is
+        // like a store that cannot be read: the run is kept and its context
+        // is read again, by a node that understands the version (C13, §7).
+        if let Some(column) = version.not_understood {
+            return Err(ContextError::Unread(Error::new(
+                ErrorCode::RequestInvalid,
+                format!(
+                    "version {} was written by a newer release: its {column} cannot be read here",
+                    version.number
+                ),
+            )));
+        }
         let job = version
             .plan
             .job()
@@ -948,8 +960,13 @@ impl<S: Store + 'static> Deployer<S> {
         if space.kind != SpaceKind::Job {
             return Err(not_a_job(&space));
         }
+        // A version this release cannot read is not run (C13, §7).
         let version = match space.active_version_id {
-            Some(id) => inner.store.version(id).await?,
+            Some(id) => inner
+                .store
+                .version(id)
+                .await?
+                .filter(|v| v.not_understood.is_none()),
             None => None,
         };
         let Some(version) = version else {

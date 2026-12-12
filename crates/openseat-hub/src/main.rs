@@ -37,6 +37,13 @@ enum Command {
         /// the last probe holds for this Hub and runtime.
         #[arg(long)]
         again: bool,
+        /// Instead, say in advance what this binary would do on the
+        /// installation as it is: whether it could join the cluster given
+        /// the members' release serials, whether the database holds
+        /// migrations it does not know or that are too new, and which
+        /// migrations it would apply. Nothing is changed.
+        #[arg(long, conflicts_with = "again")]
+        upgrade: bool,
     },
     /// Create the first administrator and print its one-time password.
     InitAdmin {
@@ -212,7 +219,18 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             load_to_open(&config)?;
             startup::serve(&config.config).await?;
         }
-        Command::Check { config, again } => {
+        Command::Check {
+            config,
+            upgrade: true,
+            ..
+        } => {
+            let (text, ok) = openseat_hub::upgrade_check::run(&config.config).await;
+            print!("{text}");
+            if !ok {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Command::Check { config, again, .. } => {
             // A configuration that cannot be read is `check`'s to report.
             if let Ok(loaded) = config::load(&config.config)
                 && let Some(refusal) = check::root_refusal(

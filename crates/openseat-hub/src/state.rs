@@ -549,7 +549,13 @@ impl StoreResolver {
         };
         // A script or a document has no instance to route to: its output
         // is served as files, and these values are not used either.
-        if let Some(plan) = version.as_ref().and_then(|version| version.plan.service()) {
+        // A version this release cannot read has a stand-in plan: nothing
+        // is derived from it (C13, §7).
+        if let Some(plan) = version
+            .as_ref()
+            .filter(|version| version.not_understood.is_none())
+            .and_then(|version| version.plan.service())
+        {
             route.slot_unit = plan.slot_unit;
             route.strip_prefix = plan.routing.strip_prefix;
             route.base_path_header = plan.routing.base_path_header.clone();

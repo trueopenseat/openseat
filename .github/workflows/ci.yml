@@ -749,6 +749,16 @@ jobs:
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test cluster_database
           -- --test-threads=1
+      # Upgrades across one release (piece 5.2e2): a build with the feature
+      # `test-serial` stands for the release before.
+      - name: Build the upgrade test
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview,test-serial
+          --test cluster_upgrade --no-run
+      - name: Test upgrades across one release
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview,test-serial
+          --test cluster_upgrade -- --test-threads=1
       - name: The server's log
         if: failure()
         run: docker logs pg

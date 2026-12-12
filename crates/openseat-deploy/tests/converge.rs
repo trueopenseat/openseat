@@ -89,3 +89,47 @@ async fn a_deleted_space_leaves_no_version_the_node_cannot_start() {
         "the version of a deleted space is still listed"
     );
 }
+
+/// [5.2e2, C13, §7] A version the next release wrote, whose plan, settings
+/// or parameters this release cannot read, is listed, is not run and not
+/// made active, and the node says `node.version_unavailable` for it once;
+/// the instances it runs are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_of_the_next_release_is_listed_and_not_run() {
+    use openseat_store::repo::DeploymentRepo;
+    for (column, unreadable) in [
+        ("plan", r#"{"kind":"from_the_next_release"}"#),
+        ("settings", r#"{"from_the_next_release":{"x":1}}"#),
+        ("params", r#"{"p":7}"#),
+    ] {
+        let hub = Hub::new().await;
+        let space = hub.space("sales").await;
+        let project = project("sales", "");
+        hub.deploy(space.id, &fastapi_files(&project, MAIN_PY))
+            .await;
+        let version = hub.active_version(space.id).await;
+        assert_eq!(version.not_understood, None);
+        let ready = hub.instances(space.id, InstanceState::Ready);
+        assert_eq!(ready.len(), 1, "{ready:?}");
+        hub.on_the_database(&format!(
+            "UPDATE versions SET {column} = '{unreadable}' WHERE id = '{}'",
+            version.id
+        ))
+        .await;
+        // It lists, with the column that is not understood.
+        let all = hub.store.list_versions(space.id).await.unwrap();
+        let listed = all.iter().find(|v| v.id == version.id).expect(column);
+        assert_eq!(listed.not_understood, Some(column), "{column}");
+        // The node reports it once, keeps its instance, and builds no spec.
+        hub.deployer.converge(space.id).await;
+        hub.deployer.converge(space.id).await;
+        assert_eq!(unavailable_events(&hub), 1, "{column}");
+        let event = hub.events.last("node.version_unavailable").unwrap();
+        assert_eq!(event.detail["version_id"], version.id.to_string());
+        assert_eq!(event.detail["not_understood"], column);
+        assert_eq!(hub.deployer.unavailable_versions(), vec![version.id]);
+        assert!(hub.deployer.wanted_spec(space.id).await.unwrap().is_none());
+        assert_eq!(hub.instances(space.id, InstanceState::Ready), ready);
+        assert!(hub.stops().is_empty(), "{column}: nothing was stopped");
+    }
+}

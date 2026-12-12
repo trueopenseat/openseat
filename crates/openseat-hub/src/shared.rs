@@ -2679,7 +2679,7 @@ mod tests {
             name: name.to_owned(),
             release: Release {
                 text: openseat_types::VERSION.to_owned(),
-                serial: openseat_types::release::SERIAL,
+                serial: openseat_types::release::serial(),
             },
             platform: "test".into(),
             fingerprints: BTreeMap::new(),

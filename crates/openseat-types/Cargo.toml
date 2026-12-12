@@ -12,6 +12,10 @@ publish.workspace = true
 # The `test` backend kind (stage 4): a backend whose implementation a test
 # gives. Only the tests of other crates turn it on; no release has it.
 test-kind = []
+# The serial a binary compares by may be set by `OPENSEAT_TEST_SERIAL`
+# (stage 5, piece 5.2e2): for the upgrade tests and the harness, which stand
+# a binary for the release before. No release has it.
+test-serial = []
 
 [dependencies]
 croner.workspace = true

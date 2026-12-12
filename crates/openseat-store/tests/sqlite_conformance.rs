@@ -2,7 +2,9 @@
 //! to SQLite.
 
 use openseat_store::conformance;
-use openseat_store::repo::{EventRepo, StoreError, UserRepo};
+use openseat_store::repo::{
+    EventRepo, IntegrationRepo, SpaceRepo, StoreError, StoreResult, UserRepo,
+};
 use openseat_store::sqlite::{EventWriter, SqliteStore};
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::SpaceId;
@@ -288,8 +290,9 @@ async fn data_survives_reopening_and_migrations_run_once() {
     assert_eq!(store.user(user.id).await.unwrap(), Some(user));
 }
 
-#[tokio::test]
-async fn a_database_of_a_newer_release_is_refused() {
+/// Records a migration this release does not know, as the release of
+/// serial `serial` would have, and opens the database again.
+async fn open_with_unknown_migration(serial: u32) -> (TempDir, StoreResult<SqliteStore>) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("hub.db");
     let store = SqliteStore::open(&path, NOW).await.unwrap();
@@ -298,18 +301,123 @@ async fn a_database_of_a_newer_release_is_refused() {
 
     let newer = SqliteStore::schema_version() + 1;
     let pool = one_connection(&path).await.unwrap();
-    sqlx::query("INSERT INTO schema_migrations (number, applied_at) VALUES (?, ?)")
-        .bind(newer)
-        .bind(NOW)
+    sqlx::query(
+        "INSERT INTO schema_migrations (number, applied_at, release_serial) VALUES (?, ?, ?)",
+    )
+    .bind(newer)
+    .bind(NOW)
+    .bind(i64::from(serial))
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+    let opened = SqliteStore::open(&path, NOW).await;
+    (dir, opened)
+}
+
+#[tokio::test]
+async fn a_database_more_than_one_release_ahead_is_refused() {
+    let own = openseat_types::release::serial();
+    match open_with_unknown_migration(own + 2).await.1 {
+        Err(StoreError::Unavailable(why)) => {
+            assert!(why.contains("at most one ahead"), "{why}");
+            assert!(
+                why.contains(&format!("release serial {}", own + 2)),
+                "{why}"
+            );
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[tokio::test]
+async fn a_database_one_release_ahead_is_served() {
+    // The next release's migration is there, unknown, and this release
+    // starts and uses the database (C13).
+    let own = openseat_types::release::serial();
+    let store = open_with_unknown_migration(own + 1).await.1.unwrap();
+    store.insert_user(&conformance_user()).await.unwrap();
+    // A migration of this release's own serial that this binary does not
+    // know is not refused either.
+    open_with_unknown_migration(own).await.1.unwrap();
+}
+
+#[tokio::test]
+async fn a_migration_is_recorded_with_the_release_that_added_it() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    store.close().await;
+    drop(store);
+    let pool = one_connection(&path).await.unwrap();
+    let recorded: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT number, release_serial FROM schema_migrations ORDER BY number")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(recorded.len(), 34);
+    // Every migration so far was added by a release of serial 1.
+    assert!(
+        recorded.iter().all(|(_, serial)| *serial == 1),
+        "{recorded:?}"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Fields of the next release in stored JSON (C13, piece 5.2e2).
+
+/// The settings a space of the next release has: fields of the capacity, of
+/// the job (which this release leaves out when they are all default) and of
+/// the top that this release does not know.
+const NEXT_RELEASE_SETTINGS: &str = r#"{"capacity":{"min_instances":2,"next_limit":9},"future_top":{"x":[1,2]},"job":{"next_job_field":"y"}}"#;
+
+#[tokio::test]
+async fn a_space_settings_row_of_the_next_release_keeps_its_fields_when_updated() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let user = conformance_user();
+    store.insert_user(&user).await.unwrap();
+    let space = conformance::space("report", &user);
+    store.insert_space(&space).await.unwrap();
+    // The next release wrote this row.
+    let pool = one_connection(&path).await.unwrap();
+    sqlx::query("UPDATE spaces SET settings = ? WHERE id = ?")
+        .bind(NEXT_RELEASE_SETTINGS)
+        .bind(space.id.to_string())
         .execute(&pool)
         .await
         .unwrap();
+    // This release reads it (the fields it knows) ...
+    let mut stored = store.space(space.id).await.unwrap().unwrap();
+    assert_eq!(stored.settings.capacity.min_instances, Some(2));
+    // ... changes a field it knows, and updates the row.
+    stored.settings.capacity.min_instances = Some(3);
+    stored.updated_at = NOW + 1;
+    store.update_space(&stored).await.unwrap();
+    // The title-and-settings write of the Hub's own socket keeps them too.
+    let mut again = store.space(space.id).await.unwrap().unwrap();
+    again.title = Some("A title".to_owned());
+    again.updated_at = NOW + 2;
+    store
+        .update_title_settings_and_self_access(&again, None)
+        .await
+        .unwrap();
+    let text: String = sqlx::query_scalar("SELECT settings FROM spaces WHERE id = ?")
+        .bind(space.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["capacity"]["min_instances"], 3, "{text}");
+    assert_eq!(value["capacity"]["next_limit"], 9, "{text}");
+    assert_eq!(
+        value["future_top"]["x"],
+        serde_json::json!([1, 2]),
+        "{text}"
+    );
+    assert_eq!(value["job"]["next_job_field"], "y", "{text}");
     pool.close().await;
-
-    match SqliteStore::open(&path, NOW).await {
-        Err(StoreError::Unavailable(why)) => assert!(why.contains("newer release"), "{why}"),
-        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
-    }
 }
 
 #[tokio::test]
@@ -631,7 +739,9 @@ const UNDO_17: [&str; 12] = [
 /// goes. Then the twenty-first (5.2a1), which every database has after
 /// the twentieth: the members' tables go. Then the twentieth
 /// (5.1-C2): the installation's id goes.
-const UNDO_20: [&str; 42] = [
+const UNDO_20: [&str; 44] = [
+    "ALTER TABLE schema_migrations DROP COLUMN release_serial",
+    "DELETE FROM schema_migrations WHERE number = 34",
     "ALTER TABLE nodes DROP COLUMN drained_at",
     "DELETE FROM schema_migrations WHERE number = 33",
     "ALTER TABLE deployments DROP COLUMN notify_written",
@@ -826,7 +936,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 33);
+    assert_eq!(SqliteStore::schema_version(), 34);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -1006,7 +1116,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
         applied,
         [
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34
         ]
     );
     let broken = sqlx::query("PRAGMA foreign_key_check")
@@ -1401,7 +1511,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 33);
+    assert_eq!(SqliteStore::schema_version(), 34);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -1465,7 +1575,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 33);
+    assert_eq!(SqliteStore::schema_version(), 34);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -1771,7 +1881,7 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
     pool.close().await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 33);
+    assert_eq!(SqliteStore::schema_version(), 34);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     let kept = store.run(run).await.unwrap().expect("the run");
     assert_eq!(kept.variant, "");

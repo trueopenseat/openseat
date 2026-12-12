@@ -1682,3 +1682,41 @@ async fn a_build_in_place_cut_off_by_a_stop_is_put_right_at_the_next_start() {
     );
     assert!(claimed_note.is_file(), "nor is its note");
 }
+
+/// [5.2e2, C13, §7] A space whose active version the next release wrote,
+/// with a plan this release cannot read, is not built again from it: it is
+/// skipped with the reason, the node says `node.version_unavailable`, and
+/// no deployment is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_whose_active_version_is_not_understood_is_skipped() {
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let version = hub.active_version(a.id).await;
+    hub.on_the_database(&format!(
+        "UPDATE versions SET plan = '{{\"kind\":\"from_the_next_release\"}}' WHERE id = '{}'",
+        version.id
+    ))
+    .await;
+    let started = hub
+        .deployer
+        .start_rebuild(admin, named(&["a"]))
+        .await
+        .unwrap();
+    let rebuild = ended(&hub, started.id).await;
+    let row = rebuild
+        .spaces
+        .iter()
+        .find(|s| s.space.as_str() == "a")
+        .unwrap();
+    assert_eq!(row.state, RebuildSpaceState::Skipped, "{rebuild:?}");
+    assert!(
+        row.reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("newer release"),
+        "{row:?}"
+    );
+    assert_eq!(hub.reload(a.id).await.active_version_id, Some(version.id));
+    assert!(!hub.events.kinds("node.version_unavailable").is_empty());
+}

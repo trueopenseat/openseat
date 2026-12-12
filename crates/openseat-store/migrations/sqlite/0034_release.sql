@@ -1,0 +1,17 @@
+-- Migration 34: the release that added each migration (stage 5, piece
+-- 5.2e2; C13, C105).
+--
+-- The PostgreSQL twin of this file has the same number and is its
+-- translation.
+--
+-- A migration is recorded with the serial of the release that added it,
+-- so that a binary can tell a database that a release one ahead of it
+-- migrated, which it still serves, from one that a release two or more
+-- ahead migrated, which it refuses. Every migration before this one was
+-- added by a release of serial 1 (the first release that has members to
+-- compare), which is what the default says; this migration and the ones
+-- after it are recorded with the serial of the binary that applied them.
+--
+-- By the rules for migrations that run beside serving members (C105): one
+-- column with a constant default on a table that no member's request uses.
+ALTER TABLE schema_migrations ADD COLUMN release_serial INTEGER NOT NULL DEFAULT 1;

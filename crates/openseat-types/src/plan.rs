@@ -771,6 +771,28 @@ impl From<JobPlan> for VersionPlan {
 }
 
 impl VersionPlan {
+    /// A plan to stand in for one this release cannot read (a version the
+    /// next release wrote). The version it is in is marked as not
+    /// understood and is never run, so nothing is done with the plan.
+    pub fn placeholder() -> VersionPlan {
+        VersionPlan::Service(
+            serde_json::from_value(serde_json::json!({
+                "plan_version": PLAN_VERSION,
+                "slot_unit": "request",
+                "environment": { "kind": "python_uv", "lockfile": "uv.lock" },
+                "launch": {
+                    "command": ["{env}/bin/python", "-c", "pass"],
+                    "listen": { "kind": "unix_socket" }
+                },
+                "readiness": {
+                    "kind": "http_get", "path": "/", "expect_status": [200], "interval": "1s"
+                },
+                "routing": { "websocket": true }
+            }))
+            .expect("the stand-in plan is a plan"),
+        )
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self {
             VersionPlan::Service(plan) => plan.validate(),
