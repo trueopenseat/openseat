@@ -168,7 +168,7 @@ fn a_node_of_the_release_before_restarts_and_serves_and_a_node_two_away_is_refus
     let me = cluster
         .node(0)
         .api()
-        .request("GET", "/api/v1/me", Some(&token), None);
+        .request("GET", "/api/v1/users/me", Some(&token), None);
     assert_eq!(me.status, 200, "{}", me.text());
 
     // A node two serials away: said in advance, and not made a member.
@@ -185,6 +185,22 @@ fn a_node_of_the_release_before_restarts_and_serves_and_a_node_two_away_is_refus
         .node(2)
         .ended_within(Duration::from_secs(120))
         .expect("a node two serials away is refused at the start");
+    assert!(!ended.success(), "ended with {ended}");
+    // The database holds a migration of a release two ahead of it, so the
+    // database is what it refuses first.
+    let log = cluster.node(2).log();
+    assert!(log.contains("at most one ahead"), "{log}");
+    assert_eq!(live_state(&cluster, "n2"), "", "no member was made");
+    // Where the database is no obstacle (the migration is not there), the
+    // join rule is: more than one serial from a member, no member is made.
+    cluster.database().sql(&format!(
+        "DELETE FROM schema_migrations WHERE number = {number} RETURNING number"
+    ));
+    cluster.node(2).launch();
+    let ended = cluster
+        .node(2)
+        .ended_within(Duration::from_secs(120))
+        .expect("a node two serials away is refused at the join");
     assert!(!ended.success(), "ended with {ended}");
     let log = cluster.node(2).log();
     assert!(log.contains("node.mismatch"), "{log}");

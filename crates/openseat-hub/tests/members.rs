@@ -151,6 +151,8 @@ fn a_hub_on_the_sqlite_database_of_the_release_before_serves_at_its_first_start(
                 .await
                 .unwrap();
             for undo in [
+                "ALTER TABLE schema_migrations DROP COLUMN release_serial",
+                "DELETE FROM schema_migrations WHERE number = 34",
                 "ALTER TABLE nodes DROP COLUMN drained_at",
                 "DELETE FROM schema_migrations WHERE number = 33",
                 "ALTER TABLE deployments DROP COLUMN notify_written",
