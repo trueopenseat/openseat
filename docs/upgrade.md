@@ -719,7 +719,7 @@ node that is stopped and one that is older than this release must not run
 beside a node of it: nodes are compared and a different release is refused
 as before. A node that does not hold a space sends a browser to the holder
 with a cookie named by `cluster.balancer_cookie` in the `subdomain` mode;
-that this works behind a real balancer is not proven until piece 5.2e2.
+it is not supported behind AWS Elastic Load Balancing or Traefik, whose cookie the Hub cannot set (see [Sticky sessions and scheduled jobs](./cluster.md#sticky-sessions-and-scheduled-jobs)).
 The application's own `Set-Cookie` of that name is removed from its
 responses.
 

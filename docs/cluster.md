@@ -981,10 +981,15 @@ The default is `"any"`, and with one node the setting does nothing.
 path (`host` or `same-origin`) and more than one node is a member; a space
 that sets nothing counts as one when `defaults.capacity.nodes` is `"one"`.
 
-**What is not proven.** The redirect is tested with a stand-in balancer
-that reads the cookie. A real HAProxy or nginx is first proven in piece
-5.2e2; until then a balancer set up for it should be tried before a space
-depends on it.
+**Where it is supported.** The redirect works behind a balancer whose
+cookie the Hub may set, and the Hub's tests run it against the harness's
+balancer only. It is **not supported behind AWS Elastic Load Balancing or
+Traefik**, whose cookies are their own: use `capacity.nodes = "any"`, and put
+work that must happen once for the cluster in a scheduled job (see [Sticky
+sessions and scheduled jobs](#sticky-sessions-and-scheduled-jobs)).
+`openseat-hub check` warns of such a space in a cluster. HAProxy and nginx
+are not tested: a balancer set up for the cookie should be tried before a
+space depends on it.
 
 ### The confirmation of a second node
 
@@ -1015,34 +1020,353 @@ records that member's runs as `lost`. `balancer_cookie` (optional) names
 the cookie the balancer in front of the nodes keeps a browser on a node by;
 see [A space on one node](#a-space-on-one-node).
 
+## The supported balancers
+
+A cluster is reached through a balancer that keeps each browser on one
+node. Two are supported, and the project's tests run its cluster lines
+behind both:
+
+1.  **AWS Elastic Load Balancing, an Application Load Balancer** (first):
+    [Behind AWS Elastic Load Balancing](#behind-aws-elastic-load-balancing).
+    The tests run the nodes behind a balancer of the test harness that
+    behaves as an ALB does (its own opaque cookie, a health check on
+    `/.openseat-hub/ready` that takes a node out for a `404` or a `503`,
+    ALB's forwarded headers).
+2.  **Traefik v3**: [Behind Traefik](#behind-traefik). The tests run a real
+    Traefik with the files quoted below in front of real nodes.
+
+[HAProxy and nginx](#haproxy-and-nginx-examples-not-tested) have example
+configurations here and are not tested.
+
+What every balancer must do:
+
+*   keep a browser on a node with a cookie of its own, so that a browser's
+    session stays on one node ([Sticky sessions and scheduled
+    jobs](#sticky-sessions-and-scheduled-jobs));
+*   ask a node's readiness address and send nothing to a node that fails
+    it: `/.openseat-hub/ready` answers `200` on a node that serves, `503`
+    on one that is not active or whose database was not reached within
+    `access.max_stale`; these answer on any host name and need no sign-in;
+*   send `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`, and
+    have its address in `server.trusted_proxies`, which takes addresses and
+    ranges (`10.0.1.0/24`): a peer inside any entry is believed for those
+    headers. Without that the Hub takes the request for plain HTTP although
+    TLS ended at the balancer: it refuses the `POST` for its origin rule,
+    sets cookies without `Secure`, and reports the balancer's address as the
+    client's;
+*   pass WebSockets (`Upgrade: websocket`) with HTTP/1.1 to the node and
+    keep the connection to it.
+
+## Sticky sessions and scheduled jobs
+
+Behind AWS Elastic Load Balancing and Traefik **interactive content runs
+on any node**. The balancer's own cookie keeps each browser, and so its
+session, on one member, and each member runs its own instances of a space.
+Nothing is forwarded between members, and the Hub does not choose a
+browser's node: neither balancer lets it.
+
+What this means for an application:
+
+*   What an instance keeps in its memory or in files of its own is the state
+    of the browsers that are on its node. A browser that moves (its node is
+    taken out or stopped, its cookie expires or is deleted) meets another
+    instance, which does not have it. Keep what must survive in a database.
+*   There are as many instances as nodes (at least `min_instances` on each).
+    An instance cannot count on being the only one, so a background thread
+    in it, a refresh of a cache, a cleanup or a report is made once for each
+    node.
+*   **Work that must happen once for the whole cluster belongs in a scheduled
+    job or script, not in an instance.** A schedule fires once for the
+    cluster (a firing is one database update that succeeds once), and a run
+    is taken by one member at a time. See [schedules.md](./schedules.md) and
+    [jobs.md](./jobs.md#the-operators-limits).
+*   A space with `capacity.nodes = "one"` is **not supported** behind either
+    balancer: it asks the Hub to send a browser to the node that holds the
+    space by moving the balancer's cookie (see [A space on one
+    node](#a-space-on-one-node)), and these balancers' cookies are not the
+    Hub's to move. `openseat-hub check` warns when a cluster has such a
+    space (or `defaults.capacity.nodes = "one"`) and points here. The
+    warning reads the setting of each space and of `[defaults]`; a content
+    type that sets `nodes` itself in the capacity its plan gives is not read
+    by `check`.
+
 ## Behind AWS Elastic Load Balancing
 
 An Application Load Balancer changes its addresses within its subnets, so
 single addresses in `server.trusted_proxies` stop matching. List the
 subnets of the balancer as ranges instead, for example
 `trusted_proxies = ["10.0.1.0/24", "10.0.2.0/24"]` (example private
-addresses; use your own). A peer inside any range is believed for
-`X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host`. Without
-that the Hub takes the request for plain HTTP although TLS ended at the
-balancer: it refuses the `POST` for its origin rule, sets cookies without
-`Secure`, and reports the balancer's address as the client's.
+addresses; use your own). Without that the Hub takes the request for plain
+HTTP although TLS ended at the balancer (see above).
+
+The reference configuration is the file
+`tests/cluster/alb/openseat-alb.json`, quoted here exactly (a test keeps the
+two identical, and checks its health check against the address the Hub
+answers). Its names are those of the Elastic Load Balancing v2 API; the
+host names, the subnets and the certificate are examples.
+
+<!-- file: tests/cluster/alb/openseat-alb.json -->
+```json
+{
+  "Description": "Reference settings of an AWS Application Load Balancer in front of the nodes of an Open Seat cluster. The names are those of the Elastic Load Balancing v2 API (create-target-group, modify-target-group-attributes, modify-load-balancer-attributes, create-listener, create-rule); the host names, the subnets and the certificate are examples, and every key whose name begins with Note is for the reader.",
+  "TargetGroup": {
+    "Name": "openseat-hub",
+    "Protocol": "HTTP",
+    "ProtocolVersion": "HTTP1",
+    "Port": 8080,
+    "TargetType": "instance",
+    "HealthCheckProtocol": "HTTP",
+    "HealthCheckPort": "traffic-port",
+    "HealthCheckPath": "/.openseat-hub/ready",
+    "HealthCheckIntervalSeconds": 10,
+    "HealthCheckTimeoutSeconds": 5,
+    "HealthyThresholdCount": 2,
+    "UnhealthyThresholdCount": 2,
+    "Matcher": { "HttpCode": "200" },
+    "Note1": "Port is the Hub's `listen` port; the Hub serves plain HTTP there. The version is HTTP/1.1: the Hub's proxy reads HTTP/1, and WebSockets need it.",
+    "Note2": "The Hub answers 200 on this address while it is ready. A 404 or a 503 fails the check, and a target that fails it is taken out: its browsers are sent to another target, also those that stickiness keeps on it."
+  },
+  "TargetGroupAttributes": {
+    "stickiness.enabled": "true",
+    "stickiness.type": "lb_cookie",
+    "stickiness.lb_cookie.duration_seconds": "86400",
+    "deregistration_delay.timeout_seconds": "30",
+    "load_balancing.algorithm.type": "round_robin",
+    "Note": "Duration-based stickiness: the balancer's own cookie, AWSALB, keeps a browser, and so its session, on one node. Application-based stickiness is not needed. Leave `cluster.balancer_cookie` unset."
+  },
+  "LoadBalancerAttributes": {
+    "idle_timeout.timeout_seconds": "300",
+    "routing.http.xff_header_processing.mode": "append",
+    "routing.http.drop_invalid_header_fields.enabled": "true",
+    "Note": "A WebSocket on which nothing passes for the idle timeout is closed by the balancer; the page reconnects. `append` puts the client's address last in X-Forwarded-For, where the Hub reads it."
+  },
+  "Listeners": [
+    {
+      "Port": 80,
+      "Protocol": "HTTP",
+      "DefaultActions": [
+        {
+          "Type": "redirect",
+          "RedirectConfig": {
+            "Protocol": "HTTPS",
+            "Port": "443",
+            "StatusCode": "HTTP_301"
+          }
+        }
+      ]
+    },
+    {
+      "Port": 443,
+      "Protocol": "HTTPS",
+      "SslPolicy": "ELBSecurityPolicy-TLS13-1-2-2021-06",
+      "Certificates": [
+        { "CertificateArn": "arn:aws:acm:region:111122223333:certificate/example" }
+      ],
+      "DefaultActions": [
+        {
+          "Type": "fixed-response",
+          "FixedResponseConfig": {
+            "StatusCode": "404",
+            "ContentType": "text/plain",
+            "MessageBody": "no such host"
+          }
+        }
+      ],
+      "Rules": [
+        {
+          "Priority": 10,
+          "Conditions": [
+            {
+              "Field": "host-header",
+              "HostHeaderConfig": {
+                "Values": ["hub.example.com", "*.apps.example.com"]
+              }
+            }
+          ],
+          "Actions": [
+            { "Type": "forward", "TargetGroupName": "openseat-hub" }
+          ],
+          "Note": "The Hub's own host name (`server.hub_host`) and every space's (`content.domain`) go to the one target group. Each space is its own host name; no rule is made per space. A custom domain adds its name to this list."
+        }
+      ],
+      "Note": "TLS ends here. The Hub believes X-Forwarded-Proto: https only from an address in `server.trusted_proxies`: list the subnets of the balancer."
+    }
+  ]
+}
+```
 
 *   **Target group:** protocol HTTP, protocol version HTTP/1.1, the Hub's
     `listen` port (the Hub serves plain HTTP when it has no `tls_cert`).
-*   **Health check:** `/.openseat-hub/ready`, which answers `200` on a node
-    that serves and `404` or `503` on one that does not.
+    The Hub's own host name and every space's go to one target group; no
+    rule is made per space.
+*   **Health check:** `/.openseat-hub/ready`, matcher `200`. The Hub answers
+    `200` on a node that serves and `404` or `503` on one that does not.
 *   **Stickiness:** duration-based. The balancer keeps a browser on a node
     with its own cookie (`AWSALB`), whose value the balancer makes and
     encrypts. It cannot route by a cookie the Hub writes, so leave
     `cluster.balancer_cookie` unset behind an ALB, and never set it to
     `AWSALB`, `AWSALBCORS` or any other name the balancer uses. Duration-based
-    stickiness still keeps a session on one node. A space with
-    `capacity.nodes = "one"` is not supported behind an ALB (see [A space
-    on one node](#a-space-on-one-node)).
+    stickiness keeps a session on one node. A space with
+    `capacity.nodes = "one"` is not supported behind an ALB (see [Sticky
+    sessions and scheduled jobs](#sticky-sessions-and-scheduled-jobs)).
 *   **A `404` from the health check:** an ALB takes a target whose health
     check answers `404` as unhealthy and moves even sticky browsers away from
     it, so the meaning of `404` from `/.openseat-hub/ready` that keeps the
     current browsers on a node does not hold on an ALB.
+*   **WebSockets** need nothing more than HTTP/1.1 on the target group. A
+    WebSocket on which nothing passes for the load balancer's idle timeout
+    is closed by it (the file sets 300 seconds).
+
+## Behind Traefik
+
+Traefik v3 with the file provider: two files, quoted here exactly (a test
+keeps them identical to the files `tests/cluster/traefik/traefik.yml` and
+`dynamic.yml`, and runs a real Traefik on them in front of real nodes when a
+`traefik` binary is at hand). The addresses `10.0.1.11` to `10.0.1.13` are
+examples of nodes.
+
+<!-- file: tests/cluster/traefik/traefik.yml -->
+```yaml
+# Traefik v3: the static configuration for a cluster of Open Seat Hubs.
+#
+# The addresses in the dynamic file name the example nodes of the guide
+# (documentation addresses); replace them with your nodes' own.
+
+entryPoints:
+  # Plain HTTP, for a network you trust, or for TLS ended in front of Traefik.
+  web:
+    address: ":80"
+  # TLS ended at Traefik. Traefik tells the Hub with X-Forwarded-Proto:
+  # https, which the Hub believes only from an address in
+  # `server.trusted_proxies`.
+  websecure:
+    address: ":443"
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+    watch: true
+
+# A request with Upgrade: websocket needs nothing here: Traefik passes it on
+# and keeps the connection to the node it chose.
+```
+
+<!-- file: tests/cluster/traefik/dynamic.yml -->
+```yaml
+# Traefik v3: the dynamic configuration (file provider) in front of the nodes
+# of an Open Seat cluster. Every space is one more host name; one router for
+# every host sends all of them to the nodes.
+#
+# To take a node out on purpose, delete its `url` line: Traefik, which knows
+# only up and down, keeps no browser on a node that is not in its file.
+
+http:
+  routers:
+    openseat:
+      rule: "PathPrefix(`/`)"
+      entryPoints:
+        - web
+      service: openseat
+    openseat-secure:
+      rule: "PathPrefix(`/`)"
+      entryPoints:
+        - websecure
+      service: openseat
+      tls: {}
+
+  services:
+    openseat:
+      loadBalancer:
+        # The Hub tells the spaces apart by the Host header.
+        passHostHeader: true
+        # Stickiness: Traefik keeps a browser on a node with a cookie of its
+        # own, which the Hub cannot set or read. Interactive content keeps
+        # its session on that node.
+        sticky:
+          cookie:
+            name: openseat_lb
+            httpOnly: true
+            sameSite: lax
+        # A node that does not answer 200 here is taken out, and its browsers
+        # are sent to another node. `/serving` answers 200 while the node
+        # serves its sessions, also while it drains.
+        healthCheck:
+          path: /.openseat-hub/serving
+          interval: 2s
+          timeout: 1s
+        servers:
+          - url: "http://10.0.1.11:8080"
+          - url: "http://10.0.1.12:8080"
+          - url: "http://10.0.1.13:8080"
+```
+
+*   **Stickiness:** Traefik's own cookie, `openseat_lb`. Like the ALB's it is
+    not the Hub's to set or read: leave `cluster.balancer_cookie` unset. A
+    node that fails its health check, or whose line is taken out of the file,
+    loses its browsers to the other nodes.
+*   **Health check:** `/.openseat-hub/serving`, which answers `200` while the
+    node serves its sessions. Traefik knows only up and down, so it is
+    drained by the operator taking the node's `url` line out of the file (the
+    file is watched). A Hub of a release before that address answers `404`
+    there and Traefik would take every node out: point the check at
+    `/.openseat-hub/ready` then.
+*   **Forwarded headers:** Traefik sets `X-Forwarded-For`, `-Proto`, `-Host`
+    and `-Port` itself, and drops what a browser sent of them. List Traefik's
+    address or subnet in `server.trusted_proxies`.
+*   **WebSockets** need no setting: Traefik passes `Upgrade: websocket` on
+    and keeps the connection to the node it chose.
+*   **TLS** ends at the `websecure` entry point; the file's `tls: {}` takes
+    Traefik's default certificate, so give it yours (`tls.certificates` of
+    the file provider, or a certificate resolver).
+
+## HAProxy and nginx: examples, not tested
+
+These two are not supported balancers: the project's tests do not run them,
+and these examples are given as a starting point. Both keep a browser on a
+node, check `/.openseat-hub/ready`, and must have their address in
+`server.trusted_proxies`. Where a balancer's cookie may be the Hub's to set,
+HAProxy's `cookie` line can name `cluster.balancer_cookie` (see [A space on
+one node](#a-space-on-one-node)); behind the others it is not.
+
+HAProxy:
+
+```
+backend openseat
+    balance roundrobin
+    cookie SERVERID insert indirect nocache httponly secure
+    option httpchk
+    http-check send meth GET uri /.openseat-hub/ready
+    http-check expect status 200
+    server n1 10.0.1.11:8080 check cookie n1
+    server n2 10.0.1.12:8080 check cookie n2
+    server n3 10.0.1.13:8080 check cookie n3
+```
+
+Open-source nginx keeps a browser on a node by the client's address only
+(`ip_hash`; the cookie-based `sticky` is a feature of the commercial
+product), makes no health check of its own, and takes a node out only after
+failed requests:
+
+```
+upstream openseat {
+    ip_hash;
+    server 10.0.1.11:8080 max_fails=2 fail_timeout=10s;
+    server 10.0.1.12:8080 max_fails=2 fail_timeout=10s;
+    server 10.0.1.13:8080 max_fails=2 fail_timeout=10s;
+}
+server {
+    listen 443 ssl;
+    location / {
+        proxy_pass http://openseat;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+```
 
 ## What must not be done
 

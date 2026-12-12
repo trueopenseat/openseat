@@ -506,6 +506,15 @@ What the switches do, and what they refuse:
     another node when one gives no answer, and one good check brings a
     node back. A test behind it is no evidence for what a real balancer
     does there.
+*   **The balancer's ALB-like mode** (`BalancerOptions::alb()`,
+    `ClusterOptions { alb: true, .. }`) behaves as an AWS Application Load
+    Balancer does: its own opaque `AWSALB` cookie, which a node cannot
+    move; a check that fails for a `404` as for a `503` and then moves
+    sticky browsers; `X-Forwarded-For` appended to, and `X-Forwarded-Proto:
+    https`. `tests/cluster_balancers_alb.rs` runs spaces on any node behind
+    it; `tests/cluster_balancers_traefik.rs` runs a real Traefik (the
+    binary of `OPENSEAT_TRAEFIK`, or `traefik` on the `PATH`) with the
+    files of `tests/cluster/traefik/` in front of the nodes.
 
 What the tests need:
 

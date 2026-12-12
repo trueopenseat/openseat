@@ -1,0 +1,22 @@
+# Traefik v3: the static configuration for a cluster of Open Seat Hubs.
+#
+# The addresses in the dynamic file name the example nodes of the guide
+# (documentation addresses); replace them with your nodes' own.
+
+entryPoints:
+  # Plain HTTP, for a network you trust, or for TLS ended in front of Traefik.
+  web:
+    address: ":80"
+  # TLS ended at Traefik. Traefik tells the Hub with X-Forwarded-Proto:
+  # https, which the Hub believes only from an address in
+  # `server.trusted_proxies`.
+  websecure:
+    address: ":443"
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+    watch: true
+
+# A request with Upgrade: websocket needs nothing here: Traefik passes it on
+# and keeps the connection to the node it chose.

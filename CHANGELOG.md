@@ -8,6 +8,37 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### 5.2e1: the supported balancers (ALB and Traefik), sticky sessions
+
+- The supported balancers of a cluster are an AWS Application Load Balancer
+  first and Traefik v3; HAProxy and open-source nginx keep example
+  configurations in [docs/cluster.md](./docs/cluster.md#the-supported-balancers)
+  and are not tested. The guide quotes a reference ALB configuration
+  (`tests/cluster/alb/openseat-alb.json`: target group with HTTP/1.1, health
+  check `/.openseat-hub/ready`, duration-based stickiness, listener rules)
+  and Traefik's two files (`tests/cluster/traefik/`: sticky cookie, health
+  check, forwarded headers, WebSockets), exactly as the files are; a test
+  keeps them identical.
+- The model is sticky sessions: interactive content runs on any node, the
+  balancer's own cookie keeps each browser on one member, and work that must
+  happen once for the whole cluster belongs in a scheduled job or script
+  ([Sticky sessions and scheduled
+  jobs](./docs/cluster.md#sticky-sessions-and-scheduled-jobs)). A space with
+  `capacity.nodes = "one"` is not supported behind ELB or Traefik, whose
+  cookie the Hub cannot set; leave `cluster.balancer_cookie` unset there.
+- `openseat-hub check` of a cluster (PostgreSQL with more than one member
+  that is not ended) warns when a space sets `capacity.nodes = "one"`, or
+  `defaults.capacity.nodes` is `"one"`, and points to that section. A
+  content type's own `nodes` is not read by it.
+- Tests: the cluster harness's balancer has an ALB-like mode (its own opaque
+  `AWSALB` cookie that a node cannot move, a health check on
+  `/.openseat-hub/ready` for which a `404` as a `503` takes a node out and
+  moves its sticky browsers, ALB's forwarded headers), and
+  `tests/cluster_balancers_alb.rs` runs spaces on any node behind it;
+  `tests/cluster_balancers_traefik.rs` runs a real Traefik (the binary named
+  by `OPENSEAT_TRAEFIK`, or `traefik` on the `PATH`; skipped with a message
+  without one) with the documented files in front of the nodes.
+
 ### 5.2e1: `server.trusted_proxies` takes ranges
 
 - `server.trusted_proxies` accepts an address or a range in CIDR form

@@ -172,7 +172,7 @@ node. Every key must be equal on every node.
 | `node_timeout` | `30s` | `25s` to `1h` | Silence after which a node may be declared gone. |
 | `run_grace` | `5m` | `2m` to `24h` | How long a run goes on without its Hub confirming it. |
 | `poll_interval` | `2s` | `500ms` to `1m` | How often a node looks for changes and queued runs. |
-| `balancer_cookie` | unset | 1 to 64 letters, digits, `-`, `_`; begins with a letter | The cookie the balancer in front of the nodes keeps a browser on a node by, whose value is the node's name. With `content.mode = "subdomain"` a node that does not hold a space sends a browser to the holder by it; see [A space on one node](./cluster.md#a-space-on-one-node). Compared between nodes. |
+| `balancer_cookie` | unset | 1 to 64 letters, digits, `-`, `_`; begins with a letter | The cookie the balancer in front of the nodes keeps a browser on a node by, whose value is the node's name. With `content.mode = "subdomain"` a node that does not hold a space sends a browser to the holder by it; see [A space on one node](./cluster.md#a-space-on-one-node). Leave it unset behind AWS Elastic Load Balancing or Traefik, whose cookie the Hub cannot set. Compared between nodes. |
 
 With one node only `node_timeout` has an effect: a Hub that starts with a
 name whose row was written in another boot of the host waits until that

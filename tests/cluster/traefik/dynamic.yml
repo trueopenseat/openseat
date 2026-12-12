@@ -1,0 +1,45 @@
+# Traefik v3: the dynamic configuration (file provider) in front of the nodes
+# of an Open Seat cluster. Every space is one more host name; one router for
+# every host sends all of them to the nodes.
+#
+# To take a node out on purpose, delete its `url` line: Traefik, which knows
+# only up and down, keeps no browser on a node that is not in its file.
+
+http:
+  routers:
+    openseat:
+      rule: "PathPrefix(`/`)"
+      entryPoints:
+        - web
+      service: openseat
+    openseat-secure:
+      rule: "PathPrefix(`/`)"
+      entryPoints:
+        - websecure
+      service: openseat
+      tls: {}
+
+  services:
+    openseat:
+      loadBalancer:
+        # The Hub tells the spaces apart by the Host header.
+        passHostHeader: true
+        # Stickiness: Traefik keeps a browser on a node with a cookie of its
+        # own, which the Hub cannot set or read. Interactive content keeps
+        # its session on that node.
+        sticky:
+          cookie:
+            name: openseat_lb
+            httpOnly: true
+            sameSite: lax
+        # A node that does not answer 200 here is taken out, and its browsers
+        # are sent to another node. `/serving` answers 200 while the node
+        # serves its sessions, also while it drains.
+        healthCheck:
+          path: /.openseat-hub/serving
+          interval: 2s
+          timeout: 1s
+        servers:
+          - url: "http://10.0.1.11:8080"
+          - url: "http://10.0.1.12:8080"
+          - url: "http://10.0.1.13:8080"

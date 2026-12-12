@@ -1,0 +1,86 @@
+{
+  "Description": "Reference settings of an AWS Application Load Balancer in front of the nodes of an Open Seat cluster. The names are those of the Elastic Load Balancing v2 API (create-target-group, modify-target-group-attributes, modify-load-balancer-attributes, create-listener, create-rule); the host names, the subnets and the certificate are examples, and every key whose name begins with Note is for the reader.",
+  "TargetGroup": {
+    "Name": "openseat-hub",
+    "Protocol": "HTTP",
+    "ProtocolVersion": "HTTP1",
+    "Port": 8080,
+    "TargetType": "instance",
+    "HealthCheckProtocol": "HTTP",
+    "HealthCheckPort": "traffic-port",
+    "HealthCheckPath": "/.openseat-hub/ready",
+    "HealthCheckIntervalSeconds": 10,
+    "HealthCheckTimeoutSeconds": 5,
+    "HealthyThresholdCount": 2,
+    "UnhealthyThresholdCount": 2,
+    "Matcher": { "HttpCode": "200" },
+    "Note1": "Port is the Hub's `listen` port; the Hub serves plain HTTP there. The version is HTTP/1.1: the Hub's proxy reads HTTP/1, and WebSockets need it.",
+    "Note2": "The Hub answers 200 on this address while it is ready. A 404 or a 503 fails the check, and a target that fails it is taken out: its browsers are sent to another target, also those that stickiness keeps on it."
+  },
+  "TargetGroupAttributes": {
+    "stickiness.enabled": "true",
+    "stickiness.type": "lb_cookie",
+    "stickiness.lb_cookie.duration_seconds": "86400",
+    "deregistration_delay.timeout_seconds": "30",
+    "load_balancing.algorithm.type": "round_robin",
+    "Note": "Duration-based stickiness: the balancer's own cookie, AWSALB, keeps a browser, and so its session, on one node. Application-based stickiness is not needed. Leave `cluster.balancer_cookie` unset."
+  },
+  "LoadBalancerAttributes": {
+    "idle_timeout.timeout_seconds": "300",
+    "routing.http.xff_header_processing.mode": "append",
+    "routing.http.drop_invalid_header_fields.enabled": "true",
+    "Note": "A WebSocket on which nothing passes for the idle timeout is closed by the balancer; the page reconnects. `append` puts the client's address last in X-Forwarded-For, where the Hub reads it."
+  },
+  "Listeners": [
+    {
+      "Port": 80,
+      "Protocol": "HTTP",
+      "DefaultActions": [
+        {
+          "Type": "redirect",
+          "RedirectConfig": {
+            "Protocol": "HTTPS",
+            "Port": "443",
+            "StatusCode": "HTTP_301"
+          }
+        }
+      ]
+    },
+    {
+      "Port": 443,
+      "Protocol": "HTTPS",
+      "SslPolicy": "ELBSecurityPolicy-TLS13-1-2-2021-06",
+      "Certificates": [
+        { "CertificateArn": "arn:aws:acm:region:111122223333:certificate/example" }
+      ],
+      "DefaultActions": [
+        {
+          "Type": "fixed-response",
+          "FixedResponseConfig": {
+            "StatusCode": "404",
+            "ContentType": "text/plain",
+            "MessageBody": "no such host"
+          }
+        }
+      ],
+      "Rules": [
+        {
+          "Priority": 10,
+          "Conditions": [
+            {
+              "Field": "host-header",
+              "HostHeaderConfig": {
+                "Values": ["hub.example.com", "*.apps.example.com"]
+              }
+            }
+          ],
+          "Actions": [
+            { "Type": "forward", "TargetGroupName": "openseat-hub" }
+          ],
+          "Note": "The Hub's own host name (`server.hub_host`) and every space's (`content.domain`) go to the one target group. Each space is its own host name; no rule is made per space. A custom domain adds its name to this list."
+        }
+      ],
+      "Note": "TLS ends here. The Hub believes X-Forwarded-Proto: https only from an address in `server.trusted_proxies`: list the subnets of the balancer."
+    }
+  ]
+}
