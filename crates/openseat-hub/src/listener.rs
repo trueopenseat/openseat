@@ -17,7 +17,7 @@ use openseat_proxy::resolve::normalize_host;
 use openseat_proxy::{ConnInfo, FramingWatch, Guarded, ProxyService};
 use openseat_telemetry::request_id;
 use openseat_types::api::meta::ContentMode;
-use openseat_types::config::HubConfig;
+use openseat_types::config::{HubConfig, TrustedProxy, any_trusted};
 use openseat_types::{Error, ErrorCode};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
@@ -394,10 +394,10 @@ pub fn client_of(
     headers: &HeaderMap,
     peer: SocketAddr,
     tls: bool,
-    trusted: &[IpAddr],
+    trusted: &[TrustedProxy],
 ) -> (IpAddr, bool, Option<String>) {
     let peer_ip = peer.ip().to_canonical();
-    if !trusted.iter().any(|t| t.to_canonical() == peer_ip) {
+    if !any_trusted(trusted, peer_ip) {
         return (peer_ip, tls, None);
     }
     let text = |name: &str| {
@@ -417,7 +417,7 @@ pub fn client_of(
         .filter_map(|part| part.trim().parse::<IpAddr>().ok())
         .map(|ip| ip.to_canonical())
         .rev()
-        .find(|ip| !trusted.iter().any(|t| t.to_canonical() == *ip))
+        .find(|ip| !any_trusted(trusted, *ip))
         .unwrap_or(peer_ip);
     let https = match text("x-forwarded-proto") {
         Some(proto) => proto
@@ -452,9 +452,8 @@ pub fn straight_from_here(headers: &HeaderMap, peer: SocketAddr, hub_host: &str)
 }
 
 /// Whether the peer is in `server.trusted_proxies`.
-fn is_trusted(peer: SocketAddr, trusted: &[IpAddr]) -> bool {
-    let peer = peer.ip().to_canonical();
-    trusted.iter().any(|t| t.to_canonical() == peer)
+fn is_trusted(peer: SocketAddr, trusted: &[TrustedProxy]) -> bool {
+    any_trusted(trusted, peer.ip())
 }
 
 fn set(headers: &mut HeaderMap, name: HeaderName, value: &'static str) {
@@ -1036,7 +1035,8 @@ mod tests {
 
     #[test]
     fn a_trusted_proxy_reports_the_client_the_scheme_and_the_host() {
-        let trusted: Vec<IpAddr> = vec!["10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap()];
+        let trusted: Vec<TrustedProxy> =
+            vec!["10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap()];
         let h = headers(&[
             // The left-most entry is whatever the client claimed.
             ("x-forwarded-for", "198.51.100.7, 203.0.113.9, 10.0.0.2"),

@@ -1653,11 +1653,19 @@ async fn start_janitor(app: &App) {
                 run_grace: app.config.cluster.run_grace.as_std(),
             },
         );
-        let beat = Arc::clone(member);
+        // The deployer keeps this closure, and the membership keeps the
+        // deployer (its steps of a rejoin): a strong hold on the
+        // membership here would be a cycle that keeps the member's lock
+        // and database after the Hub is dropped. A member that is gone
+        // has sent no heartbeat, which is the zero time.
+        let beat = Arc::downgrade(member);
         openseat_deploy::deadlines::start(
             &app.deployer,
             member.id().as_str().to_owned(),
-            Arc::new(move || beat.beat_sent_at()),
+            Arc::new(move || {
+                beat.upgrade()
+                    .map_or(std::time::Duration::ZERO, |member| member.beat_sent_at())
+            }),
             app.config.cluster.run_grace.as_std(),
         );
     }

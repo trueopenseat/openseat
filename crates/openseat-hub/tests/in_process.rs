@@ -1557,6 +1557,70 @@ async fn the_listener_picks_the_certificate_by_server_name_and_routes_by_host() 
     assert!(tokio::net::TcpStream::connect(address).await.is_err());
 }
 
+/// One sign-in over plain HTTP to a Hub that trusts `trusted` as proxies,
+/// from a peer at 127.0.0.1 that says TLS ended in front of it. Returns
+/// the whole answer.
+async fn sign_in_behind(trusted: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = fixture_with(&format!("trusted_proxies = [\"{trusted}\"]")).await;
+    let server = startup::server(&fixture.app);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let serving = tokio::spawn(listener::serve(
+        server,
+        tcp,
+        None,
+        stopping,
+        Duration::from_secs(5),
+    ));
+    let form = format!("username=admin&password={}", PASSWORD.replace(' ', "+"));
+    let request = format!(
+        "POST /auth/signin HTTP/1.1\r\nHost: localhost\r\nOrigin: https://localhost\r\n\
+         X-Forwarded-Proto: https\r\nX-Forwarded-For: 203.0.113.9\r\n\
+         Content-Type: application/x-www-form-urlencoded\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{form}",
+        form.len()
+    );
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer).await;
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .expect("the listener stops when asked")
+        .unwrap();
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_inside_a_trusted_range_is_believed_about_tls_and_one_outside_is_not() {
+    // Inside the range: the Hub takes the request as HTTPS, so the origin
+    // rule accepts the HTTPS origin and the session cookie is `Secure`.
+    let inside = sign_in_behind("127.0.0.0/8").await;
+    assert!(inside.starts_with("HTTP/1.1 303"), "{inside}");
+    let cookie = inside
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap_or_else(|| panic!("no cookie: {inside}"));
+    assert!(cookie.contains("Secure"), "{cookie}");
+    // A single address is a range of one, and the same holds for it.
+    let single = sign_in_behind("127.0.0.1").await;
+    assert!(single.starts_with("HTTP/1.1 303"), "{single}");
+    // Outside the range: the headers are discarded, the request is plain
+    // HTTP, the HTTPS origin is not the Hub's, and no cookie is set.
+    for range in ["10.0.0.0/8", "127.0.0.2/31", "2001:db8::/32"] {
+        let outside = sign_in_behind(range).await;
+        assert!(!outside.starts_with("HTTP/1.1 303"), "{range}: {outside}");
+        assert!(
+            !outside.to_ascii_lowercase().contains("set-cookie:"),
+            "{range}: {outside}"
+        );
+    }
+}
+
 // ------------------------------------------------ the API takes tokens only ----
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
