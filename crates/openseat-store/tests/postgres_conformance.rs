@@ -633,6 +633,8 @@ cases! {
     placement_the_minimum_is_spread_one_place_per_node =>
         conformance::placement::the_minimum_is_spread_one_place_per_node,
     placement_entries_of_ended_members => conformance::placement::entries_of_ended_members,
+    placement_an_ended_holder_is_freed_under_the_janitor_s_lease =>
+        conformance::placement::an_ended_holder_is_freed_under_the_janitor_s_lease,
 }
 
 // Claims on builds and caches (5.2b2).
@@ -1957,6 +1959,7 @@ const WRITE_METHODS: &[&str] = &[
     "set_own_entries",
     "hold_space",
     "free_space",
+    "free_ended_holder",
     "confirm_several_nodes",
 ];
 

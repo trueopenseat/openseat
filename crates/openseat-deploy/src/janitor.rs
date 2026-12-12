@@ -46,7 +46,12 @@
 //! both. A holder that loses the lease, or whose id changes, or whose
 //! renewal came late, counts again from its next look. After the wait,
 //! the runs that the member left going are recorded `lost` (piece
-//! 5.2d1); caches come with 5.2d2, held spaces with 5.2d3.
+//! 5.2d1), and the spaces it held alone (`capacity.nodes = "one"`) are
+//! freed (piece 5.2d3, C75, C157): the instances of such a space carry the
+//! deadline of §4, so after the wait nothing of the member is still
+//! writing the space's files, and another node may start it. A member
+//! that left with nothing running has nothing to wait for, and its spaces
+//! are freed at once. Caches came with 5.2d2.
 //!
 //! 3. **Runs.** After the cleaning, each run that a member whose wait
 //!    is over left going is ended as `lost`, on the condition that its
@@ -54,6 +59,11 @@
 //!    node, so it is not started again by itself. A waiting run of a
 //!    deployment whose member is ended and cleaned is ended too: no
 //!    other node has its version (C124(5)).
+//!
+//! 4. **Holders.** After the runs, each space whose holder is an ended,
+//!    cleaned member whose wait is over (or that has none to wait for) is
+//!    freed, under the lease, with the event `space.holder_freed`. A
+//!    claim of another member may name itself holder from then on.
 //!
 //! The decision of a pass is [`plan`], a function without a database
 //! (C118(10)); the task around it reads, writes and keeps the lease.
@@ -67,8 +77,8 @@ use openseat_store::model::{
 };
 use openseat_store::repo::Store;
 use openseat_types::api::runs::{RunState, RunTrigger};
-use openseat_types::id::{DeploymentId, RunId};
-use std::collections::BTreeMap;
+use openseat_types::id::{DeploymentId, RunId, SpaceId};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -485,6 +495,9 @@ pub struct PassReport {
     /// The waiting runs of deployments of ended members that it ended
     /// (C124(5)).
     pub stranded: Vec<RunId>,
+    /// The spaces whose holder it freed: the member that held each is
+    /// ended and its wait is over (C157, piece 5.2d3).
+    pub freed: Vec<(SpaceId, NodeId)>,
     /// Whether the pass stopped before its end: a write failed, or its
     /// own clock said that the lease may have been lost.
     pub stopped: bool,
@@ -504,6 +517,10 @@ pub struct Janitor<S> {
     /// for ends that are owed (C125(2)): `None` when none is left owed,
     /// else when it last tried, on the clock of [`Waits`].
     ends: BTreeMap<NodeId, Option<Duration>>,
+    /// The ended members that hold no space any more, as this holder
+    /// found: an ended member cannot claim one again, so it is not asked
+    /// about again while its row stays.
+    freed: BTreeSet<NodeId>,
 }
 
 impl<S: Store + 'static> Janitor<S> {
@@ -528,6 +545,7 @@ impl<S: Store + 'static> Janitor<S> {
             waits: Waits::with_clock(clock),
             held: None,
             ends: BTreeMap::new(),
+            freed: BTreeSet::new(),
         }
     }
 
@@ -547,6 +565,7 @@ impl<S: Store + 'static> Janitor<S> {
         self.held = None;
         self.waits.reset();
         self.ends.clear();
+        self.freed.clear();
     }
 
     /// Whether the renewal that last succeeded was sent less than
@@ -698,7 +717,87 @@ impl<S: Store + 'static> Janitor<S> {
             self.end_runs_left(&members, database_now, &lease, &mut report)
                 .await;
         }
+        // And last, the spaces they held alone (piece 5.2d3).
+        if !report.stopped {
+            self.free_holders(&members, database_now, &lease, &mut report)
+                .await;
+        }
         report
+    }
+
+    /// Frees the spaces that ended members hold alone (C75, C157). A
+    /// member that was gone while silent, or that left while something of
+    /// it still ran, is freed once the wait of §4 is over for it on both
+    /// clocks (C95): its instances carry the deadline of §4, which has
+    /// stopped them by then. A member that left with nothing running, or
+    /// that was succeeded, ran nothing: its spaces are freed at once. Only
+    /// a member that is cleaned is looked at, so that its entries are
+    /// gone when another member may claim.
+    ///
+    /// Each space is one transaction under the lease, and nothing is
+    /// written once the janitor's own clock says the lease may be lost.
+    async fn free_holders(
+        &mut self,
+        members: &[(Member, Option<Beat>)],
+        database_now: Millis,
+        lease: &LeaseHeld,
+        report: &mut PassReport,
+    ) {
+        let wait = self.times.wait();
+        self.freed
+            .retain(|id| members.iter().any(|(member, _)| member.id == *id));
+        // As the pass read them: a member declared or cleaned in this pass
+        // is looked at in the next, its wait is not over anyway.
+        let due: Vec<NodeId> = members
+            .iter()
+            .filter(|(member, _)| {
+                member.state.is_ended()
+                    && member.cleaned_at.is_some()
+                    && !self.freed.contains(&member.id)
+                    && (!counted(member) || after_wait(member, &self.waits, database_now, wait))
+            })
+            .map(|(member, _)| member.id.clone())
+            .collect();
+        let store = &self.deployer.inner.store;
+        for member in due {
+            if !self.in_time() {
+                report.stopped = true;
+                return;
+            }
+            let held = match store.spaces_held_by(&member).await {
+                Ok(held) => held,
+                Err(e) => {
+                    tracing::warn!("the janitor could not read the spaces of `{member}`: {e}");
+                    report.stopped = true;
+                    return;
+                }
+            };
+            for space in held {
+                if !self.in_time() {
+                    report.stopped = true;
+                    return;
+                }
+                let store = &self.deployer.inner.store;
+                match store.free_ended_holder(space, &member, lease).await {
+                    Ok(true) => {
+                        tracing::warn!(
+                            space = %space,
+                            member = %member.as_str(),
+                            "the space was held by a member that is gone: it is free for another \
+                             node to start"
+                        );
+                        report.freed.push((space, member.clone()));
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!("the janitor stopped its pass: {e}");
+                        report.stopped = true;
+                        return;
+                    }
+                }
+            }
+            self.freed.insert(member);
+        }
     }
 
     /// The runs of ended members, as the pass read the members (C95,

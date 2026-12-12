@@ -463,6 +463,9 @@ pub struct PodmanBackend {
     state: Mutex<State>,
     live: Mutex<Option<Arc<Live>>>,
     lifetimes: Mutex<Lifetimes>,
+    /// The first deadlines the Hub named for instances it is about to
+    /// start; the start writes the file before the container is made (C75).
+    first_deadlines: Mutex<BTreeMap<String, Duration>>,
     establishing: tokio::sync::Mutex<()>,
     housekeeping: tokio::sync::Mutex<()>,
     /// What keeps the keep tag of each image id a start chose or the pass
@@ -629,6 +632,7 @@ impl PodmanBackend {
             }),
             live: Mutex::new(None),
             lifetimes: Mutex::new(Lifetimes::default()),
+            first_deadlines: Mutex::new(BTreeMap::new()),
             establishing: tokio::sync::Mutex::new(()),
             housekeeping: tokio::sync::Mutex::new(()),
             keeps: Mutex::new(BTreeMap::new()),
@@ -1087,11 +1091,19 @@ impl PodmanBackend {
             &log,
             "--exit",
             &format!("{run}/{}", rundir::EXIT_FILE),
-            "--",
         ]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
+        // The moving deadline of an instance of a space that one node
+        // holds (C75, piece 5.2d3): read by the shim from the Hub socket
+        // directory, which the container sees read-only, so that the
+        // workload cannot remove it. No file is no deadline.
+        if socket_dir {
+            shim_args.push("--deadline-file".to_owned());
+            shim_args.push(format!("{RUN_ROOT}/h/{id}/{}", runs::DEADLINE_FILE));
+        }
+        shim_args.push("--".to_owned());
         shim_args.extend(spec.command.iter().map(|w| translate(&pairs, w)));
         let limits = spec::Limits::from_spec(&spec.limits);
         ContainerPlan {
@@ -1919,6 +1931,12 @@ impl PodmanBackend {
     }
 
     async fn start_inner(&self, live: &Live, spec: &InstanceSpec) -> Result<InstanceRef> {
+        // Taken at once, so that a start that fails on the way leaves none.
+        let first_deadline = self
+            .first_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&spec.instance_id.to_string());
         let instance = InstanceRef::new(spec.instance_id.clone());
         // Made before anything, so no crash of the application
         // (C148(1)); one start is the test of the refusal (C149(1)).
@@ -2056,6 +2074,13 @@ impl PodmanBackend {
                 }
                 if socket_dir.join(HUB_SOCKET_NAME).exists() {
                     rundir::open_socket_to(&socket_dir, HUB_SOCKET_NAME, host)?;
+                }
+                // This container's shim reads the deadline file (C153(1)).
+                std::fs::write(socket_dir.join(runs::DEADLINE_NOTE), b"")?;
+                // The first deadline is there before the container is: an
+                // instance of a space on one node never runs without one.
+                if let Some(deadline) = first_deadline {
+                    runs::write_moving_deadline(&socket_dir, deadline)?;
                 }
                 Ok(true)
             })
@@ -3832,27 +3857,28 @@ impl Backend for PodmanBackend {
         deadline: Duration,
         grace: Duration,
     ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
-        use crate::backend::DeadlineSet;
         let _ = grace;
         let dir = self.host.trees.run_h.join(run.instance_id.as_str());
-        async move {
-            // A run of an earlier release has a shim that does not read
-            // the file: nothing is armed, and the answer says so (C153(1)).
-            if !dir.join(runs::DEADLINE_NOTE).exists() {
-                return Ok(DeadlineSet::NotGoing);
-            }
-            let written =
-                tokio::task::spawn_blocking(move || runs::write_moving_deadline(&dir, deadline))
-                    .await
-                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
-            match written {
-                Ok(()) => Ok(DeadlineSet::Armed),
-                // The run's directory is not there, yet or any more: no
-                // shim reads a file, and nothing was armed (C151(1)).
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DeadlineSet::NotGoing),
-                Err(e) => Err(io_error("cannot write the run's deadline", &e)),
-            }
-        }
+        self.write_deadline_in(dir, deadline)
+    }
+
+    fn move_instance_deadline(
+        &self,
+        instance: &InstanceRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
+        let _ = grace;
+        let dir = self.host.trees.run_h.join(instance.instance_id.as_str());
+        self.write_deadline_in(dir, deadline)
+    }
+
+    fn deadline_before_start(&self, instance: &InstanceId, deadline: Duration, grace: Duration) {
+        let _ = grace;
+        self.first_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(instance.to_string(), deadline);
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
@@ -4117,6 +4143,34 @@ impl Backend for PodmanBackend {
 }
 
 impl PodmanBackend {
+    /// Writes the moving deadline of a unit whose Hub socket directory is
+    /// `dir` (a run's, or an instance's: C91, C75). The shim of a
+    /// container that was made without the means to read the file, an
+    /// earlier release's, left no note in the directory, and nothing is
+    /// armed for it (C153(1)); a directory that is not there, yet or any
+    /// more, holds no deadline either (C151(1)).
+    fn write_deadline_in(
+        &self,
+        dir: PathBuf,
+        deadline: Duration,
+    ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
+        use crate::backend::DeadlineSet;
+        async move {
+            if !dir.join(runs::DEADLINE_NOTE).exists() {
+                return Ok(DeadlineSet::NotGoing);
+            }
+            let written =
+                tokio::task::spawn_blocking(move || runs::write_moving_deadline(&dir, deadline))
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+            match written {
+                Ok(()) => Ok(DeadlineSet::Armed),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DeadlineSet::NotGoing),
+                Err(e) => Err(io_error("cannot write the deadline", &e)),
+            }
+        }
+    }
+
     /// The images; `examine`: a self-test for an id not yet examined.
     /// Under `check` the keep tags this installation did not add are named
     /// on the first image (C141(2)).

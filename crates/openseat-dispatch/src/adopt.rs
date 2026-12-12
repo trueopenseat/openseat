@@ -461,6 +461,7 @@ impl Dispatcher {
                     backend: found.backend.clone(),
                     want_tail: false,
                     ends_gently: false,
+                    quick_stop: false,
                     // The binding is what the instance itself carries.
                     user: found.metadata.user_id,
                     // An instance of the spec the space wants has, or
@@ -472,6 +473,10 @@ impl Dispatcher {
                     } else {
                         crate::place::Place::None
                     },
+                    // Whether a deadline was armed for it before the Hub
+                    // stopped is not known: the Hub's rounds give one to an
+                    // instance of a space that one node holds (piece 5.2d3).
+                    armed: false,
                 };
                 self.ctx.reserve(&found.backend, memory);
                 let state_text = match state {

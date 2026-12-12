@@ -635,6 +635,13 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Kind::C,
         Guard::First(members::PLACE_PLACEMENT),
     ),
+    // The janitor frees the holder of an ended member under its lease and
+    // the placement row's lock (piece 5.2d3).
+    (
+        "free_ended_holder",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
     // One statement, conditional on the row: the confirmation is recorded
     // once (C98).
     ("confirm_several_nodes", Kind::R, Guard::None),

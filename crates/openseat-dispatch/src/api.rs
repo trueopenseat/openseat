@@ -573,6 +573,22 @@ pub(crate) type Registry = Mutex<HashMap<SpaceId, Arc<Shared>>>;
 /// What the dispatcher asks before it starts an instance (stage 5, C57(3)).
 pub type StartGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Where the first moving deadline of an instance comes from (stage 5,
+/// piece 5.2d3, C75): the deadline on the clock that counts from boot, and
+/// `cluster.run_grace`; `None` before the Hub has sent a heartbeat.
+pub type DeadlineSource = Arc<dyn Fn() -> Option<(Duration, Duration)> + Send + Sync>;
+
+/// An instance whose moving deadline the Hub moves on (piece 5.2d3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadlineTarget {
+    pub space: SpaceId,
+    pub instance: openseat_exec::InstanceRef,
+    /// The backend it runs on.
+    pub backend: String,
+    /// A deadline was armed for it already by this Hub.
+    pub armed: bool,
+}
+
 /// Capacity and dispatch for every space of this Hub. Cheap to clone.
 #[derive(Clone)]
 pub struct Dispatcher {
@@ -611,6 +627,135 @@ impl Dispatcher {
     /// (stage 5, C57(3)). Set once; later calls do nothing.
     pub fn gate_starts(&self, gate: StartGate) {
         let _ = self.ctx.start_gate.set(gate);
+    }
+
+    /// Says where the first deadline of an instance of a space that one
+    /// node holds comes from (C75, piece 5.2d3). Set once; later calls do
+    /// nothing. Without it no instance gets one at its start, and the
+    /// Hub's rounds give the deadlines.
+    pub fn deadlines_from(&self, source: DeadlineSource) {
+        let _ = self.ctx.deadline_source.set(source);
+    }
+
+    /// Lets an instance of a space on one node run with no deadline, as the
+    /// builds that test clusters do on a backend that has none. A release
+    /// never calls it: its nodes fail closed (C141(1), piece 5.2d3).
+    pub fn allow_one_node_without_deadline(&self) {
+        self.ctx
+            .one_without_deadline
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Stops, at once, an instance of a space on one node that has no
+    /// deadline and cannot be given one (C141(1), piece 5.2d3). Where places
+    /// are asked for among nodes and the exception for tests is not set;
+    /// otherwise nothing is done. Whether it was stopped.
+    pub fn stop_unarmed(&self, space: SpaceId, instance: &InstanceId) -> bool {
+        if self.ctx.placement.get().is_none()
+            || self
+                .ctx
+                .one_without_deadline
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.stop_instance_now(space, instance)
+    }
+
+    /// The instances this node runs that carry, or should carry, a moving
+    /// deadline (C75, piece 5.2d3): those of a space whose spec now says
+    /// one node, which takes in the instances that ran before the space
+    /// was set to one, and those a deadline was armed for, which are moved
+    /// on until they end, so that a space set back to any node does not
+    /// have them stopped by a deadline nobody moves. An instance that is
+    /// not launched yet, has ended or is being stopped is left out.
+    pub fn deadline_targets(&self) -> Vec<DeadlineTarget> {
+        let spaces: Vec<Arc<Shared>> = self.registry().values().cloned().collect();
+        let mut found: Vec<DeadlineTarget> = Vec::new();
+        for shared in spaces {
+            let core = shared.lock();
+            let one = core
+                .current
+                .as_ref()
+                .is_some_and(|spec| spec.settings.nodes == openseat_types::settings::Nodes::One);
+            for instance in core.instances.values() {
+                if !instance.launched
+                    || instance.stop_sent
+                    || instance.state.is_terminal()
+                    || !(one || instance.armed)
+                {
+                    continue;
+                }
+                found.push(DeadlineTarget {
+                    space: shared.id,
+                    instance: instance.iref.clone(),
+                    backend: instance.backend.clone(),
+                    armed: instance.armed,
+                });
+            }
+        }
+        found.sort_by(|a, b| a.instance.instance_id.cmp(&b.instance.instance_id));
+        found
+    }
+
+    /// The instances of this node that are not retired (one that crashed
+    /// is there until its stop is confirmed), with whether the space's spec
+    /// as this node has it says one node (C75, piece 5.2d3). What a node
+    /// that rejoined compares with the holder before it is active again.
+    /// The spec may be old: the store decides.
+    pub fn live_instances_with_nodes(&self) -> Vec<(SpaceId, InstanceId, bool)> {
+        let spaces: Vec<Arc<Shared>> = self.registry().values().cloned().collect();
+        let mut found = Vec::new();
+        for shared in spaces {
+            let core = shared.lock();
+            let one = core
+                .current
+                .as_ref()
+                .is_some_and(|spec| spec.settings.nodes == openseat_types::settings::Nodes::One);
+            for instance in core.instances.values() {
+                found.push((shared.id, instance.id.clone(), one));
+            }
+        }
+        found
+    }
+
+    /// Whether the instance is still on this node's books: it is retired
+    /// once its stop is confirmed.
+    pub fn instance_present(&self, space: SpaceId, instance: &InstanceId) -> bool {
+        self.find(space)
+            .is_some_and(|shared| shared.lock().instances.contains_key(instance))
+    }
+
+    /// Stops the instance now, with no grace and without draining, as a
+    /// crash is stopped (C75, piece 5.2d3). Whether it is on the books.
+    pub fn stop_instance_now(&self, space: SpaceId, instance: &InstanceId) -> bool {
+        let Some(shared) = self.find(space) else {
+            return false;
+        };
+        let present = {
+            let mut core = shared.lock();
+            let now = self.ctx.clock.now();
+            match core.instances.get_mut(instance) {
+                Some(found) => {
+                    found.quick_stop = true;
+                    core.stop(instance, "requested", now);
+                    true
+                }
+                None => false,
+            }
+        };
+        shared.poke();
+        present
+    }
+
+    /// Notes that a deadline was armed for the instance: the Hub moves it
+    /// on from now on (C75, piece 5.2d3).
+    pub fn deadline_armed(&self, space: SpaceId, instance: &InstanceId) {
+        if let Some(shared) = self.find(space)
+            && let Some(found) = shared.lock().instances.get_mut(instance)
+        {
+            found.armed = true;
+        }
     }
 
     fn registry(&self) -> MutexGuard<'_, HashMap<SpaceId, Arc<Shared>>> {

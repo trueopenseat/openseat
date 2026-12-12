@@ -1809,6 +1809,36 @@ pub trait PlacementRepo: Send + Sync {
     fn holder_of(&self, space: SpaceId)
     -> impl Future<Output = StoreResult<Option<NodeId>>> + Send;
 
+    /// What the space's own settings say of `capacity.nodes`; `None` when
+    /// they say nothing or the space is not there. The installation's and
+    /// the content type's defaults are not known to the store (C75).
+    fn own_nodes_of(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<openseat_types::settings::Nodes>>> + Send;
+
+    /// The spaces whose holder is `node`, in the order of their ids (C75).
+    fn spaces_held_by(
+        &self,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<Vec<SpaceId>>> + Send;
+
+    /// Clears the holder of the space when it is `node` and `node` is an
+    /// ended member: the janitor's departure work, done once the wait of
+    /// §4 is over for a member that was gone, or at once for one that
+    /// left with nothing running (stage 5, piece 5.2d3; C157). The row's
+    /// number rises and the event `space.holder_freed` is recorded in the
+    /// same transaction. Whether the holder was cleared: `false` for a
+    /// space that another member holds, that has no holder, or whose
+    /// `node` is not ended. [`StoreError::Unavailable`] when the lease is
+    /// not held: nothing was committed.
+    fn free_ended_holder(
+        &self,
+        space: SpaceId,
+        node: &NodeId,
+        lease: &LeaseHeld,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
     /// The member that has the user's own instance of the space, counted
     /// or not.
     fn bound_instance(

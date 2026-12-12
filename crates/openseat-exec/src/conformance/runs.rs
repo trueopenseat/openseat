@@ -302,7 +302,7 @@ pub async fn stops_a_run<B: Backend>(backend: &B, harness: &Harness) {
 }
 
 /// The clock that counts from boot, as the Hub counts a deadline on it.
-fn boot_now() -> Duration {
+pub(super) fn boot_now() -> Duration {
     let at = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
     Duration::new(
         u64::try_from(at.tv_sec).unwrap_or(0),
@@ -311,7 +311,7 @@ fn boot_now() -> Duration {
 }
 
 /// The grace a Hub gives with a deadline: the smallest `cluster.run_grace`.
-const DEADLINE_GRACE: Duration = Duration::from_secs(120);
+pub(super) const DEADLINE_GRACE: Duration = Duration::from_secs(120);
 
 /// The moving deadline of a run has one meaning on every kind (C79, C91,
 /// C101, C112). A kind that says it stops a run at a deadline

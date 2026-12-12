@@ -565,6 +565,9 @@ impl Refusal {
 
 type Step = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+/// A step of a rejoin that may fail: the node then does not become active.
+type JoinStep = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
 /// What the Hub does at the steps of a rejoin (C92). Set once, before
 /// the Hub serves.
 pub struct RejoinSteps {
@@ -579,7 +582,7 @@ pub struct RejoinSteps {
     pub member: Box<dyn Fn(&NodeId) + Send + Sync>,
     /// Steps 3 and 5: the Hub is the member `now`; it takes back from
     /// `earlier` what it may keep, and stops the rest.
-    pub joined: Box<dyn Fn(NodeId, NodeId) -> Step + Send + Sync>,
+    pub joined: Box<dyn Fn(NodeId, NodeId) -> JoinStep + Send + Sync>,
     /// A rejoin was refused: the node stops what it runs, and exits.
     pub refused: Box<dyn Fn() -> Step + Send + Sync>,
 }
@@ -1590,8 +1593,17 @@ impl Membership {
         }
         // Step 3: what the node must not run is stopped, before anything
         // else; what it may keep is moved to its new id.
-        if let Some(steps) = self.steps.get() {
-            (steps.joined)(earlier.clone(), now.clone()).await;
+        if let Some(steps) = self.steps.get()
+            && let Err(why) = (steps.joined)(earlier.clone(), now.clone()).await
+        {
+            // What another member may run now was not stopped: this node
+            // does not become active (C75, C95).
+            tracing::error!("this Hub could not rejoin and leaves: {why}");
+            (steps.refused)().await;
+            *locked(&self.why_lost) = Some(Refusal::new(ErrorCode::NodeSpaceElsewhere, why));
+            self.shown.send_replace(MemberState::Gone);
+            self.lost.send_replace(true);
+            return;
         }
         // Step 4: the checks of the shared directory run again: the new
         // member writes its file, reads the oldest member's, and waits

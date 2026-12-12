@@ -274,8 +274,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/placement.rs",
-        43,
-        "b073afc4440ca0aa0b26c963611a03d514cd7cca61527e35f47e13b252fbd3fe",
+        47,
+        "7d1e1d3cb085fef42e5c9abdea646b70f8d6fc3d2b129af136cb324fefdacd15",
     ),
     (
         "src/sqlite/providers.rs",

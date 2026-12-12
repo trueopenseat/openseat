@@ -83,6 +83,15 @@ Server(sys.argv[1], Handler).serve_forever()
 /// content types, all started; `None` where the test cannot run. The
 /// directory of types is returned to be kept for the test's length.
 fn three_nodes(test: &str) -> Option<(Cluster, String, tempfile::TempDir)> {
+    three_nodes_for(test, true)
+}
+
+/// [`three_nodes`]; with `without_deadline` false the nodes fail closed for
+/// a space on one node on a backend that has no deadline, as a release does.
+fn three_nodes_for(
+    test: &str,
+    without_deadline: bool,
+) -> Option<(Cluster, String, tempfile::TempDir)> {
     if !cfg!(feature = "cluster-preview") {
         eprintln!("skipped: {test}: this build admits one member (C90)");
         return None;
@@ -131,6 +140,11 @@ fn three_nodes(test: &str) -> Option<(Cluster, String, tempfile::TempDir)> {
             ),
         )
         .unwrap();
+    }
+    if !without_deadline {
+        for node in cluster.nodes() {
+            node.set_env("OPENSEAT_PREVIEW_ONE_NODE_WITHOUT_DEADLINE", "");
+        }
     }
     let token = cluster.first_admin(0);
     for index in 1..NODES {
@@ -309,4 +323,466 @@ fn a_node_that_rejoins_keeps_only_the_instances_there_is_room_for() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// A space on one node whose holder is lost (stage 5.2, piece 5.2d3).
+
+/// The wait of §4 at a grace of two minutes: the grace, ten seconds and
+/// the larger of 30 s and a tenth of the grace.
+const WAIT: Duration = Duration::from_secs(160);
+
+/// A service that writes the time and its process id to a file every
+/// second, as a fixture that writes the owner of its host-wide lock
+/// does: two instances going at once would interleave their ids.
+const STAMPING_SERVER: &str = r#"import http.server, os, socketserver, sys, threading, time
+
+STAMPS = "@STAMPS@"
+
+def stamp():
+    while True:
+        with open(STAMPS, "a") as out:
+            out.write("%.3f %d\n" % (time.time(), os.getpid()))
+        time.sleep(1)
+
+threading.Thread(target=stamp, daemon=True).start()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *args):
+        pass
+
+class Server(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+Server(sys.argv[1], Handler).serve_forever()
+"#;
+
+/// The service on one node, one instance, which writes `stamps`.
+fn deploy_one_node(cluster: &Cluster, stamps: &std::path::Path) {
+    deploy_one_node_min(cluster, stamps, 1);
+}
+
+/// [`deploy_one_node`] with a minimum of `min` instances.
+fn deploy_one_node_min(cluster: &Cluster, stamps: &std::path::Path, min: u32) {
+    let deployed = write_and_deploy_one_node(cluster, stamps, min, "one");
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+}
+
+/// The files of the one-node service, and the deploy's result as it is.
+fn write_and_deploy_one_node(
+    cluster: &Cluster,
+    stamps: &std::path::Path,
+    min: u32,
+    nodes: &str,
+) -> common::Ran {
+    let dir: PathBuf = cluster.dir().join("projects").join(SPACE);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("serve.py"),
+        STAMPING_SERVER.replace("@STAMPS@", &stamps.display().to_string()),
+    )
+    .unwrap();
+    std::fs::write(dir.join("pyproject.toml"), PYPROJECT).unwrap();
+    std::fs::write(dir.join("uv.lock"), LOCK).unwrap();
+    std::fs::write(
+        dir.join("openseat.toml"),
+        format!(
+            "schema_version = 1\n[space]\nname = \"{SPACE}\"\ntype = \"plainsocket\"\n\
+             [capacity]\nmin_instances = {min}\nmax_instances = 1\nnodes = \"{nodes}\"\n"
+        ),
+    )
+    .unwrap();
+    cluster.cli("admin", Some(&dir), &["deploy"], None)
+}
+
+/// The lines of the stamps: the time and the process id.
+fn stamps_of(stamps: &std::path::Path) -> Vec<(f64, u32)> {
+    std::fs::read_to_string(stamps)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (time, pid) = line.split_once(' ')?;
+            Some((time.parse().ok()?, pid.parse().ok()?))
+        })
+        .collect()
+}
+
+fn now_epoch() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+/// The name of the member that holds the space, if one does.
+fn holder_of_space(cluster: &Cluster) -> Option<String> {
+    cluster
+        .database()
+        .sql(&format!(
+            "SELECT n.name AS node FROM space_placement p \
+             JOIN spaces s ON s.id = p.space_id \
+             JOIN nodes n ON n.id = p.holder WHERE s.name = '{SPACE}'"
+        ))
+        .first()
+        .and_then(|row| row["node"].as_str().map(str::to_owned))
+}
+
+fn freed_events(cluster: &Cluster) -> usize {
+    cluster
+        .database()
+        .sql("SELECT id FROM events WHERE kind = 'space.holder_freed'")
+        .len()
+}
+
+/// Waits until the space holds an instance and returns the holder's index.
+fn holder_index(cluster: &Cluster, stamps: &std::path::Path) -> usize {
+    eventually("the space to run", Duration::from_secs(120), || {
+        !stamps_of(stamps).is_empty()
+    });
+    let name = holder_of_space(cluster).expect("the space has a holder");
+    (0..NODES)
+        .find(|index| cluster.node(*index).name() == name)
+        .unwrap()
+}
+
+/// [5.2d3, C95, C112] The holder of a space on one node is powered off.
+/// No other node starts the space before the wait has passed, the janitor
+/// frees the space, and another node starts it within 15 s after that.
+/// The old instance's last line comes before the new one's first.
+///
+/// What this proves and what it does not: the process backend has no
+/// moving deadline, so what ends the old instance here is the power-off,
+/// which kills every process of the node. The test shows the timing of the
+/// janitor's wait, the freeing of the holder and the take-over by another
+/// node; that the host stops an instance of a space on one node at its
+/// deadline when only the Hub dies is shown by the fake-backend tests of
+/// the deployer and, on a booted host, by `e2e_systemd` and the helper's
+/// host tests.
+#[test]
+fn a_space_on_one_node_is_taken_over_after_the_wait_and_not_before() {
+    let test = "a_space_on_one_node_is_taken_over_after_the_wait";
+    let Some((cluster, token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    deploy_one_node(&cluster, &stamps);
+    let held = holder_index(&cluster, &stamps);
+    let old = stamps_of(&stamps).last().unwrap().1;
+
+    cluster.node(held).power_off();
+    let off = Instant::now();
+    let others: Vec<usize> = (0..NODES).filter(|index| *index != held).collect();
+    let mut freed_at = None;
+    eventually(
+        "another node to start the space",
+        Duration::from_secs(360),
+        || {
+            if freed_at.is_none() && freed_events(&cluster) > 0 {
+                freed_at = Some(Instant::now());
+            }
+            stamps_of(&stamps).iter().any(|(_, pid)| *pid != old)
+        },
+    );
+    let started = off.elapsed();
+    eprintln!("{test}: started {started:?} after the power-off");
+    assert!(
+        started >= WAIT - Duration::from_secs(6),
+        "another node started the space after {started:?}, before the wait"
+    );
+    let freed_at = freed_at.expect("the event space.holder_freed was recorded");
+    assert!(
+        freed_at.elapsed() <= Duration::from_secs(15) + Duration::from_secs(1),
+        "the take-over came {:?} after the holder was freed",
+        freed_at.elapsed()
+    );
+    let lines = stamps_of(&stamps);
+    let last_old = lines.iter().rfind(|l| l.1 == old).unwrap().0;
+    let first_new = lines.iter().find(|l| l.1 != old).unwrap().0;
+    assert!(last_old < first_new, "the two instances overlapped");
+    let new = holder_of_space(&cluster).expect("the space has a holder again");
+    assert!(
+        others
+            .iter()
+            .any(|index| cluster.node(*index).name() == new),
+        "{new}"
+    );
+    assert_eq!(ask(cluster.node(others[0]), &token), 200);
+}
+
+/// [5.2d3, C95, C92] The holder is frozen with what it started, beyond
+/// the wait: another node takes the space. Woken, the old node stops its
+/// instance within 15 s and before its new member is `active`; the
+/// old instance's lines stop with the wake.
+#[test]
+fn a_frozen_holder_stops_its_instance_when_it_wakes_beyond_the_wait() {
+    let test = "a_frozen_holder_stops_its_instance_when_it_wakes";
+    let Some((cluster, _token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    deploy_one_node(&cluster, &stamps);
+    let held = holder_index(&cluster, &stamps);
+    let old = stamps_of(&stamps).last().unwrap().1;
+    let node = cluster.node(held);
+    let earlier = cluster
+        .database()
+        .sql(&format!(
+            "SELECT id FROM nodes WHERE name = '{}' AND state = 'active'",
+            node.name()
+        ))
+        .first()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .expect("the holder's member");
+
+    node.freeze(cluster::Freeze::WithUnits);
+    let frozen = Instant::now();
+    eventually(
+        "another node to start the space",
+        Duration::from_secs(360),
+        || stamps_of(&stamps).iter().any(|(_, pid)| *pid != old),
+    );
+    assert!(
+        frozen.elapsed() >= WAIT - Duration::from_secs(6),
+        "taken over after {:?}, before the wait",
+        frozen.elapsed()
+    );
+    assert!(freed_events(&cluster) > 0);
+
+    node.wake();
+    let woken_at = now_epoch();
+    let mut active_at = 0.0;
+    eventually("the node to rejoin", Duration::from_secs(90), || {
+        let member = cluster.database().sql(&format!(
+            "SELECT id FROM nodes WHERE name = '{}' AND state = 'active' AND id <> '{earlier}'",
+            node.name()
+        ));
+        if member.is_empty() {
+            return false;
+        }
+        active_at = now_epoch();
+        true
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    let lines = stamps_of(&stamps);
+    let last_old = lines.iter().rfind(|l| l.1 == old).unwrap().0;
+    assert!(
+        last_old <= active_at,
+        "the old instance wrote {} s after the new member was active",
+        last_old - active_at
+    );
+    assert!(
+        last_old - woken_at <= 15.0,
+        "the old instance wrote for {} s after the wake",
+        last_old - woken_at
+    );
+}
+
+/// [5.2d3, H2] The holder is frozen beyond the wait with a minimum of 0
+/// instances and nobody asks for the space: the janitor frees the holder
+/// and it stays empty. Woken, the old node must still stop its instance of
+/// the space (nobody holds it, and it is on one node), before its new
+/// member is `active`.
+#[test]
+fn a_frozen_holder_of_an_empty_space_stops_its_instance_when_it_wakes() {
+    let test = "a_frozen_holder_of_an_empty_space_stops_its_instance";
+    let Some((cluster, token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    deploy_one_node_min(&cluster, &stamps, 0);
+    // The first request starts it, at the node the space is asked at.
+    eventually("the space to answer", Duration::from_secs(120), || {
+        ask(cluster.node(0), &token) == 200
+    });
+    let held = holder_index(&cluster, &stamps);
+    let old = stamps_of(&stamps).last().unwrap().1;
+    let node = cluster.node(held);
+    let earlier = cluster
+        .database()
+        .sql(&format!(
+            "SELECT id FROM nodes WHERE name = '{}' AND state = 'active'",
+            node.name()
+        ))
+        .first()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .expect("the holder's member");
+
+    node.freeze(cluster::Freeze::WithUnits);
+    let frozen = Instant::now();
+    eventually("the holder to be freed", Duration::from_secs(360), || {
+        freed_events(&cluster) > 0
+    });
+    assert!(
+        frozen.elapsed() >= WAIT - Duration::from_secs(6),
+        "freed after {:?}, before the wait",
+        frozen.elapsed()
+    );
+    // Nobody asked: the holder is empty and no other node runs the space.
+    assert!(holder_of_space(&cluster).is_none());
+    assert!(stamps_of(&stamps).iter().all(|(_, pid)| *pid == old));
+
+    node.wake();
+    let woken_at = now_epoch();
+    let mut active_at = 0.0;
+    eventually("the node to rejoin", Duration::from_secs(90), || {
+        let member = cluster.database().sql(&format!(
+            "SELECT id FROM nodes WHERE name = '{}' AND state = 'active' AND id <> '{earlier}'",
+            node.name()
+        ));
+        if member.is_empty() {
+            return false;
+        }
+        active_at = now_epoch();
+        true
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    let lines = stamps_of(&stamps);
+    let last_old = lines.iter().rfind(|l| l.1 == old).unwrap().0;
+    assert!(
+        last_old <= active_at,
+        "the old instance wrote {} s after the new member was active",
+        last_old - active_at
+    );
+    assert!(
+        last_old - woken_at <= 15.0,
+        "the old instance wrote for {} s after the wake",
+        last_old - woken_at
+    );
+}
+
+/// [5.2d3, M-1] The holder's node has a spec that says `"any"`, nobody
+/// holds the space, and the space's setting in the database became `"one"`
+/// while the node was frozen: the node cannot trust its own copy of the
+/// spec. Woken, it reads the setting from the database and stops its
+/// instance before its new member is `active`.
+#[test]
+fn a_woken_node_with_a_stale_any_spec_stops_its_instance_of_a_space_now_on_one_node() {
+    let test = "a_woken_node_with_a_stale_any_spec_stops_its_instance";
+    let Some((cluster, _token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    let deployed = write_and_deploy_one_node(&cluster, &stamps, 1, "any");
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    eventually("the space to run", Duration::from_secs(120), || {
+        !stamps_of(&stamps).is_empty()
+    });
+    let old = stamps_of(&stamps).last().unwrap().1;
+    // The node that runs it: the one with a place of the space.
+    let (name, earlier) = {
+        let mut found = None;
+        eventually("a place of the space", Duration::from_secs(60), || {
+            found = cluster
+                .database()
+                .sql(&format!(
+                    "SELECT n.name AS name, n.id AS id FROM placement_entries e \
+                     JOIN nodes n ON n.id = e.owner_id JOIN spaces s ON s.id = e.space_id \
+                     WHERE s.name = '{SPACE}' AND e.count > 0 AND n.state = 'active'"
+                ))
+                .first()
+                .map(|row| {
+                    (
+                        row["name"].as_str().unwrap().to_owned(),
+                        row["id"].as_str().unwrap().to_owned(),
+                    )
+                });
+            found.is_some()
+        });
+        found.unwrap()
+    };
+    let node = (0..NODES)
+        .map(|index| cluster.node(index))
+        .find(|node| node.name() == name)
+        .unwrap();
+    assert!(holder_of_space(&cluster).is_none(), "any: nobody holds it");
+
+    node.freeze(cluster::Freeze::WithUnits);
+    let frozen = Instant::now();
+    // Set to one in the database, as another node's change would.
+    cluster.database().sql(&format!(
+        "UPDATE spaces SET settings = jsonb_set(settings::jsonb, '{{capacity,nodes}}', \
+         '\"one\"')::text WHERE name = '{SPACE}'"
+    ));
+    eventually(
+        "the node to be declared gone",
+        Duration::from_secs(360),
+        || {
+            cluster
+                .database()
+                .sql(&format!(
+                    "SELECT id FROM nodes WHERE id = '{earlier}' AND state = 'active'"
+                ))
+                .is_empty()
+        },
+    );
+    assert!(frozen.elapsed() > Duration::from_secs(1));
+
+    node.wake();
+    let woken_at = now_epoch();
+    let mut active_at = 0.0;
+    eventually("the node to rejoin", Duration::from_secs(90), || {
+        let member = cluster.database().sql(&format!(
+            "SELECT id FROM nodes WHERE name = '{}' AND state = 'active' AND id <> '{earlier}'",
+            node.name()
+        ));
+        if member.is_empty() {
+            return false;
+        }
+        active_at = now_epoch();
+        true
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    let lines = stamps_of(&stamps);
+    let last_old = lines.iter().rfind(|l| l.1 == old).unwrap().0;
+    assert!(
+        last_old <= active_at,
+        "the old instance wrote {} s after the new member was active",
+        last_old - active_at
+    );
+    assert!(
+        last_old - woken_at <= 15.0,
+        "the old instance wrote for {} s after the wake",
+        last_old - woken_at
+    );
+}
+
+/// [5.2d3, C141(1), H1] Nodes that fail closed (as a release's do) never
+/// run a space on one node on the process backend, which has no deadline:
+/// no instance starts on any node, no place is claimed, no node holds the
+/// space, and killing a node's Hub changes nothing. So the space cannot be
+/// served from two nodes after a Hub dies alone.
+#[test]
+fn a_backend_without_a_deadline_serves_a_space_on_one_node_from_no_node() {
+    let test = "a_backend_without_a_deadline_serves_a_space";
+    let Some((cluster, token, _types)) = three_nodes_for(test, false) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    // The deployment cannot make an instance ready: it fails.
+    let deployed = write_and_deploy_one_node(&cluster, &stamps, 1, "one");
+    assert_ne!(deployed.code, 0, "{}", deployed.all());
+    std::thread::sleep(Duration::from_secs(45));
+    for index in 0..NODES {
+        assert_ne!(
+            ask(cluster.node(index), &token),
+            200,
+            "node {index} served it"
+        );
+    }
+    assert!(stamps_of(&stamps).is_empty(), "an instance ran");
+    assert!(
+        holder_of_space(&cluster).is_none(),
+        "a node holds the space"
+    );
+    assert!(all_places(&cluster) == 0, "{:?}", places(&cluster));
+    cluster.node(0).kill_hub();
+    std::thread::sleep(Duration::from_secs(10));
+    assert!(stamps_of(&stamps).is_empty());
+    assert_ne!(ask(cluster.node(1), &token), 200);
 }
