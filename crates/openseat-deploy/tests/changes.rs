@@ -1258,3 +1258,35 @@ async fn a_change_cut_off_by_a_hub_stop_is_marked_failed_at_the_next_start() {
         Some(version.id)
     );
 }
+
+/// [5.2e2, C13, §7] A version the next release wrote, whose parameters
+/// this release cannot read, is not the ground of a settings change: the
+/// change is refused, the settings stay as they are and nothing restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_change_is_refused_while_the_active_version_is_not_understood() {
+    let hub = Hub::new().await;
+    let (space, version) = deployed(&hub, "[capacity]\nmax_instances = 2\n").await;
+    let instance = only_ready(&hub, &space);
+    let starts = hub.starts();
+    hub.on_the_database(&format!(
+        "UPDATE versions SET params = '{{\"p\":7}}' WHERE id = '{}'",
+        version.id
+    ))
+    .await;
+    let mut settings = hub.reload(space.id).await.settings;
+    let before = settings.clone();
+    settings.capacity.max_instances = Some(3);
+    let revision = hub.reload(space.id).await.revision;
+    let refused = hub
+        .deployer
+        .change_settings(space.id, hub.user, settings, Some(revision), false)
+        .await
+        .expect_err("the change is refused");
+    assert_eq!(refused.code, ErrorCode::RequestInvalid, "{refused:?}");
+    assert!(refused.message.contains("newer release"), "{refused:?}");
+    let after = hub.reload(space.id).await;
+    assert_eq!(after.settings, before);
+    assert_eq!(after.revision, revision);
+    assert_eq!(hub.starts(), starts);
+    assert_eq!(only_ready(&hub, &space), instance);
+}

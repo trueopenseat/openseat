@@ -553,7 +553,9 @@ fn schema_version(db: &TestDatabase) -> i64 {
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
-        "ALTER TABLE nodes DROP COLUMN drained_at;
+        "ALTER TABLE schema_migrations DROP COLUMN release_serial;
+         DELETE FROM schema_migrations WHERE number = 34;
+         ALTER TABLE nodes DROP COLUMN drained_at;
          DELETE FROM schema_migrations WHERE number = 33;
          ALTER TABLE deployments DROP COLUMN notify_written;
          DELETE FROM schema_migrations WHERE number = 32;

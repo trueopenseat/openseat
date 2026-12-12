@@ -1,0 +1,11 @@
+-- Migration 34 on Postgres: the release that added each migration (stage
+-- 5, piece 5.2e2; C13, C105).
+--
+-- The twin of `migrations/sqlite/0034_release.sql`, translated by the
+-- rules of the baseline. The comment of that file says what the column is
+-- for.
+--
+-- By the rules for migrations that run beside serving members (C105): one
+-- column with a constant default, which rewrites nothing, on a table that
+-- no member's request uses.
+ALTER TABLE schema_migrations ADD COLUMN release_serial bigint NOT NULL DEFAULT 1;

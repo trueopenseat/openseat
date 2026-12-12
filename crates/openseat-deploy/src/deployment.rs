@@ -1667,12 +1667,12 @@ impl<S: Store + 'static> Deployer<S> {
         // when that bundle was converted.
         let params = if from_foreign || rebuild {
             match space.active_version_id {
-                Some(id) => inner
-                    .store
-                    .version(id)
-                    .await?
-                    .map(|v| v.params)
-                    .unwrap_or_default(),
+                Some(id) => match inner.store.version(id).await? {
+                    Some(v) if v.not_understood.is_some() => {
+                        return Err(crate::backends::not_understood(&v, &space.name.to_string()));
+                    }
+                    other => other.map(|v| v.params).unwrap_or_default(),
+                },
                 None => ParamDecls::default(),
             }
         } else {
@@ -2619,6 +2619,7 @@ impl<S: Store + 'static> Deployer<S> {
             params: planned.params.clone(),
             backend: Some(restored.backend.clone()),
             image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
+            not_understood: None,
         };
         if let VersionPlan::Job(job) = &planned.plan {
             // A job starts no instance. A document is rendered now, so
@@ -2881,6 +2882,7 @@ impl<S: Store + 'static> Deployer<S> {
                         params: planned.params.clone(),
                         backend: Some(restored.backend.clone()),
                         image_id: planned.image.as_ref().map(|row| row.image_id.clone()),
+                        not_understood: None,
                     })
                     .await?
             }
@@ -3079,6 +3081,7 @@ impl<S: Store + 'static> Deployer<S> {
                 .await
                 .ok()
                 .flatten()
+                .filter(|v| v.not_understood.is_none())
                 .map(|v| v.params)
                 .unwrap_or_default(),
             None => ParamDecls::default(),
@@ -3177,15 +3180,19 @@ impl<S: Store + 'static> Deployer<S> {
         // is made, so it still proves.
         let proves = match row.version_id {
             Some(version) => match inner.store.version(version).await? {
-                Some(version) if version.plan.service().is_some() => match version.environment_id {
-                    Some(id) => match inner.store.environment(id).await? {
-                        Some(environment) if environment.updated_at <= version.created_at => {
-                            Some((id, self.tree_of(&environment).await?))
-                        }
-                        _ => None,
-                    },
-                    None => None,
-                },
+                Some(version)
+                    if version.not_understood.is_none() && version.plan.service().is_some() =>
+                {
+                    match version.environment_id {
+                        Some(id) => match inner.store.environment(id).await? {
+                            Some(environment) if environment.updated_at <= version.created_at => {
+                                Some((id, self.tree_of(&environment).await?))
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    }
+                }
                 _ => None,
             },
             None => None,

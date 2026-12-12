@@ -156,6 +156,9 @@ async fn details(app: &App, space: &model::Space) -> String {
     out.push_str(&format!("<dt>State</dt><dd>{}</dd>", escape(&state)));
     let active = match space.active_version_id {
         Some(id) => match app.store.version(id).await {
+            Ok(Some(v)) if v.not_understood.is_some() => {
+                format!("{} (not understood by this release)", v.number)
+            }
             Ok(Some(v)) => v.number.to_string(),
             _ => "none".to_owned(),
         },

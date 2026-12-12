@@ -883,6 +883,11 @@ pub struct Version {
     /// The image id it runs on (stage 4.3, C81). `None` on a backend
     /// without images.
     pub image_id: Option<String>,
+    /// The first of the columns `plan`, `settings` and `params` that this
+    /// release cannot read, for a version the next release wrote (C13,
+    /// §7). The version is listed, but it is never run and never made
+    /// active; its column holds a stand-in value. Not stored.
+    pub not_understood: Option<&'static str>,
 }
 
 /// A restored environment.

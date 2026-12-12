@@ -293,6 +293,27 @@ pub struct SpaceSettings {
     pub variants: BTreeMap<VariantName, VariantSettings>,
 }
 
+impl SpaceSettings {
+    /// Reads the settings a row stores. A field this release does not know,
+    /// written by the next one, does not stop the row from being read; it is
+    /// left out here and put back by [`SpaceSettings::to_stored`] (C13).
+    /// What is read from a project file or a request does not come through
+    /// here and stays strict.
+    pub fn from_stored(text: &str) -> std::result::Result<SpaceSettings, serde_json::Error> {
+        crate::stored::parse::<SpaceSettings>(text).map(|stored| stored.value)
+    }
+
+    /// The text to store for these settings over a row that holds `old`:
+    /// the fields of `old` this release does not know are kept (C13). A
+    /// variant that these settings no longer have does not come back for
+    /// the sake of a field inside it.
+    pub fn to_stored(&self, old: Option<&str>) -> String {
+        crate::stored::write(self, old, |path| {
+            path.first().map(String::as_str) != Some("variants")
+        })
+    }
+}
+
 /// One `[variants.<name>]` table: a named set of values of a document's
 /// parameters, rendered and published by itself (stage 3d).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1236,6 +1257,37 @@ mod tests {
         let r: std::result::Result<SpaceSettings, _> =
             serde_json::from_str(r#"{"capacity": {"max_instance": 3}}"#);
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn stored_settings_of_the_most_variants_with_new_fields_are_read_and_kept() {
+        let mut variants = serde_json::Map::new();
+        for i in 0..MAX_VARIANTS {
+            variants.insert(
+                format!("v{i}"),
+                serde_json::json!({"next_a": 1, "next_b": [2], "next_c": {"d": 3}}),
+            );
+        }
+        let text = serde_json::json!({"variants": variants}).to_string();
+        let read = SpaceSettings::from_stored(&text).unwrap();
+        assert_eq!(read.variants.len(), MAX_VARIANTS as usize);
+        let back: serde_json::Value = serde_json::from_str(&read.to_stored(Some(&text))).unwrap();
+        for i in 0..MAX_VARIANTS {
+            let v = &back["variants"][format!("v{i}")];
+            assert_eq!(v["next_a"], 1);
+            assert_eq!(v["next_c"]["d"], 3);
+        }
+    }
+
+    #[test]
+    fn a_variant_that_is_removed_does_not_come_back_for_its_new_fields() {
+        let text = r#"{"variants":{"gone":{"next_a":1},"kept":{"next_b":2}}}"#;
+        let mut read = SpaceSettings::from_stored(text).unwrap();
+        let gone: crate::params::VariantName = crate::params::VariantName::parse("gone").unwrap();
+        read.variants.remove(&gone);
+        let back: serde_json::Value = serde_json::from_str(&read.to_stored(Some(text))).unwrap();
+        assert!(back["variants"].get("gone").is_none(), "{back}");
+        assert_eq!(back["variants"]["kept"]["next_b"], 2);
     }
 
     fn job(schedule: Option<&str>, timezone: Option<&str>, missed: Option<Missed>) -> JobSettings {

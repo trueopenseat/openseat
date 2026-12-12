@@ -178,6 +178,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "0fab60b1a4425ae1d2bd1347bed28dffe73e48539d594c3758b8d4f2370a377d",
     ),
     (
+        "migrations/sqlite/0034_release.sql",
+        0,
+        "45f87d9953e7b83d4bc870ce14b9684d9b846043a6656ac5b58b63ba25df614e",
+    ),
+    (
         "src/sqlite/accounts.rs",
         62,
         "423280099cb628f3035affc99b5d1275274177eba36bd9ddfcb55d93db1e6906",
@@ -269,8 +274,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/mod.rs",
-        16,
-        "4a3642f82d6afec88249a5ebfcd1909f148009ee2c3a17be4ee474e5badb1858",
+        23,
+        "b6e3f5b614abfb8d6f245afd8dc5356499213025bff3cf2e617f7f6636b80c2f",
     ),
     (
         "src/sqlite/notify.rs",
@@ -334,8 +339,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/spaces.rs",
-        86,
-        "3d5cfc8381766948400a00a9f9db60aaab0e8836e7e63f2cb903422eea35193a",
+        87,
+        "fe9dfb98a50833b238ae6fa1422c091e3e7080e8a6b04449d315142f6fc850fa",
     ),
     (
         "src/sqlite/variants.rs",

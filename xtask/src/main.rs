@@ -149,6 +149,9 @@ const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
     // The `test` kind of backend: a release build does not know it.
     ("openseat-exec", "test-kind"),
     ("openseat-types", "test-kind"),
+    // The serial a binary compares releases by, from the environment: the
+    // upgrade tests (5.2e2).
+    ("openseat-types", "test-serial"),
 ];
 
 /// The names that only the code of a backend kind may use (C37, C53): the

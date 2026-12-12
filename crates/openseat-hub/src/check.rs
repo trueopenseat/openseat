@@ -950,7 +950,7 @@ pub fn root_refusal(config: &HubConfig, config_path: &Path, is_root: bool) -> Op
 /// definition: the owner of the Hub's data directory, which only the
 /// Hub's user holds. `check` is often run by root, who is not the Hub.
 /// Before the directory exists, the user who runs the check.
-fn hub_uid(config: &HubConfig) -> u32 {
+pub(crate) fn hub_uid(config: &HubConfig) -> u32 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(&config.server.data_dir)
         .map(|meta| meta.uid())

@@ -25,6 +25,12 @@ postgres = ["openseat-store/postgres"]
 # scripts that build the package and the image refuse a Hub that has its
 # marker. The `cluster` job of CI builds with it.
 cluster-preview = []
+# For the upgrade tests (stage 5, piece 5.2e2): `OPENSEAT_TEST_SERIAL`
+# sets the serial this Hub compares releases by, so that one build stands
+# for the release before or after itself. No release is built with it: the
+# scripts that build the package and the image refuse a Hub that has its
+# marker.
+test-serial = ["openseat-types/test-serial"]
 
 [dependencies]
 openseat-types.workspace = true

@@ -1560,6 +1560,7 @@ fn lists_follow_every_page_and_print_the_api_types() {
             created_at: ts(),
             backend: None,
             image: None,
+            not_understood: None,
         })
         .collect();
     let expected = versions.clone();
@@ -4001,6 +4002,7 @@ fn status_and_versions_show_the_backend() {
             created_at: ts(),
             backend: Some(backend.into()),
             image: None,
+            not_understood: None,
         })
         .collect();
     let mock = Mock::start(move |r| {

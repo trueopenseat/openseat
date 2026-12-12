@@ -41,6 +41,7 @@ pub mod settings;
 #[cfg(unix)]
 pub mod shared;
 pub mod spec;
+pub mod stored;
 pub mod text;
 pub mod units;
 

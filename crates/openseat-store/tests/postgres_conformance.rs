@@ -993,6 +993,20 @@ fn migration_22_is_sqlite_s_translated() {
 }
 
 #[test]
+fn migration_34_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0034_release.sql"));
+    let postgres = statements(include_str!("../migrations/postgres/0034_release.sql"));
+    assert_eq!(
+        sqlite,
+        ["ALTER TABLE schema_migrations ADD COLUMN release_serial INTEGER NOT NULL DEFAULT 1"]
+    );
+    assert_eq!(
+        postgres,
+        ["ALTER TABLE schema_migrations ADD COLUMN release_serial bigint NOT NULL DEFAULT 1"]
+    );
+}
+
+#[test]
 fn migration_33_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0033_drained.sql"));
     let postgres = statements(include_str!("../migrations/postgres/0033_drained.sql"));
@@ -1122,7 +1136,9 @@ fn migration_18_is_sqlite_s_translated() {
 /// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "ALTER TABLE nodes DROP COLUMN drained_at;
+const UNDO_20: &str = "ALTER TABLE schema_migrations DROP COLUMN release_serial;
+    DELETE FROM schema_migrations WHERE number = 34;
+    ALTER TABLE nodes DROP COLUMN drained_at;
     DELETE FROM schema_migrations WHERE number = 33;
     ALTER TABLE deployments DROP COLUMN notify_written;
     DELETE FROM schema_migrations WHERE number = 32;
@@ -1166,7 +1182,9 @@ const UNDO_20: &str = "ALTER TABLE nodes DROP COLUMN drained_at;
 /// Undoes migrations 30 to 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "ALTER TABLE nodes DROP COLUMN drained_at;
+const UNDO_18: &str = "ALTER TABLE schema_migrations DROP COLUMN release_serial;
+    DELETE FROM schema_migrations WHERE number = 34;
+    ALTER TABLE nodes DROP COLUMN drained_at;
     DELETE FROM schema_migrations WHERE number = 33;
     ALTER TABLE deployments DROP COLUMN notify_written;
     DELETE FROM schema_migrations WHERE number = 32;
@@ -1254,7 +1272,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
     assert_eq!(
         applied,
         [
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
         ]
     );
     assert_eq!(
@@ -1421,6 +1439,131 @@ async fn two_stores_opened_at_once_migrate_once() {
     assert_eq!(applied, PgStore::migration_numbers());
 }
 
+/// The settings a space of the next release has: fields of the capacity, of
+/// the job (which this release leaves out when they are all default) and of
+/// the top that this release does not know (C13, piece 5.2e2).
+const NEXT_RELEASE_SETTINGS: &str = r#"{"capacity":{"min_instances":2,"next_limit":9},"future_top":{"x":[1,2]},"job":{"next_job_field":"y"}}"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_settings_row_of_the_next_release_keeps_its_fields_when_updated() {
+    use openseat_store::repo::IntegrationRepo;
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let ada = conformance::user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let space = conformance::space("report", &ada);
+    store.insert_space(&space).await.unwrap();
+    let mut admin = case.admin().await;
+    sqlx::query("UPDATE spaces SET settings = $1 WHERE id = $2")
+        .bind(NEXT_RELEASE_SETTINGS)
+        .bind(space.id.to_string())
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let mut stored = store.space(space.id).await.unwrap().unwrap();
+    assert_eq!(stored.settings.capacity.min_instances, Some(2));
+    stored.settings.capacity.min_instances = Some(3);
+    stored.updated_at = NOW + 1;
+    store.update_space(&stored).await.unwrap();
+    let mut again = store.space(space.id).await.unwrap().unwrap();
+    again.title = Some("A title".to_owned());
+    again.updated_at = NOW + 2;
+    store
+        .update_title_settings_and_self_access(&again, None)
+        .await
+        .unwrap();
+    let text: String = sqlx::query_scalar("SELECT settings FROM spaces WHERE id = $1")
+        .bind(space.id.to_string())
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["capacity"]["min_instances"], 3, "{text}");
+    assert_eq!(value["capacity"]["next_limit"], 9, "{text}");
+    assert_eq!(
+        value["future_top"]["x"],
+        serde_json::json!([1, 2]),
+        "{text}"
+    );
+    assert_eq!(value["job"]["next_job_field"], "y", "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_upgrade_facts_read_a_nodes_table_with_another_shape() {
+    // `check --upgrade` reads a schema of another release: an extra column
+    // in `nodes` and a state this release does not know do not stop it.
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let mut admin = case.admin().await;
+    sqlx::query("ALTER TABLE nodes ADD COLUMN from_the_next_release text")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    for (id, state, ended) in [("a", "hibernating", None), ("b", "active", Some(5_i64))] {
+        sqlx::query(
+            "INSERT INTO nodes (id, name, state, release, release_serial, platform,
+                fingerprints, boot_id, lock_dev, lock_ino, pid, process_started, proof,
+                created_at, ended_at, from_the_next_release)
+             VALUES ($1, $1, $2, '9.9.9', 12, 'p', '{}', 'b', 'd', 'i', 1, 's', 'x', 1, $3, 'z')",
+        )
+        .bind(id)
+        .bind(state)
+        .bind(ended)
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    }
+    let facts = store.upgrade_facts().await.unwrap();
+    assert_eq!(facts.members.len(), 1, "{:?}", facts.members);
+    let member = &facts.members[0];
+    assert_eq!(
+        (member.name.as_str(), member.state.as_str(), member.serial),
+        ("a", "hibernating", 12)
+    );
+    assert_eq!(
+        facts.recorded.last().map(|r| r.0),
+        Some(PgStore::SCHEMA_VERSION)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_schema_is_served_one_release_ahead_and_refused_two_ahead() {
+    // C13: the migration of a release one ahead is unknown and does not
+    // stop this release; one of a release two ahead does.
+    let Some(case) = case().await else { return };
+    case.open().await.close().await;
+    let own = i64::from(openseat_types::release::serial());
+    let mut conn = case.admin().await;
+    let newer = PgStore::SCHEMA_VERSION + 1;
+    sqlx::query(
+        "INSERT INTO schema_migrations (number, applied_at, release_serial) VALUES ($1, 1, $2)",
+    )
+    .bind(newer)
+    .bind(own + 1)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    case.open().await.close().await;
+    sqlx::query("UPDATE schema_migrations SET release_serial = $2 WHERE number = $1")
+        .bind(newer)
+        .bind(own + 2)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    match PgStore::open(&case.settings(), NOW).await {
+        Err(StoreError::Unavailable(why)) => assert!(why.contains("at most one ahead"), "{why}"),
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    let recorded: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT release_serial FROM schema_migrations WHERE number < $1",
+    )
+    .bind(newer)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(recorded, [1], "every migration so far is of serial 1");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_store_waits_for_a_migration_longer_than_the_lock_timeout() {
     // Review B1-7: the migration lock is held longer than the role's
@@ -1458,6 +1601,43 @@ async fn a_store_waits_for_a_migration_longer_than_the_lock_timeout() {
         }
     );
     store.unwrap().close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_migration_that_cannot_get_its_lock_is_tried_again() {
+    // §7: a migration beside serving members waits a short time for the
+    // lock of a table and is tried again; a transaction that holds `nodes`
+    // for longer than one wait does not stop it.
+    let Some(case) = case().await else { return };
+    case.open().await.close().await;
+    let mut admin = case.admin().await;
+    sqlx::raw_sql(
+        "ALTER TABLE schema_migrations DROP COLUMN release_serial;
+         DELETE FROM schema_migrations WHERE number = 34;
+         ALTER TABLE nodes DROP COLUMN drained_at;
+         DELETE FROM schema_migrations WHERE number = 33;",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let mut holder = case.admin().await;
+    sqlx::query("BEGIN").execute(&mut holder).await.unwrap();
+    sqlx::query("LOCK TABLE nodes IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    let settings = case.settings();
+    let (store, ()) = tokio::join!(PgStore::open(&settings, NOW), async {
+        // Longer than one wait of the migration's statement (5 s).
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        sqlx::query("COMMIT").execute(&mut holder).await.unwrap();
+    });
+    store.unwrap().close().await;
+    let newest: i64 = sqlx::query_scalar("SELECT max(number) FROM schema_migrations")
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(newest, PgStore::SCHEMA_VERSION);
 }
 
 /// The role's lock timeout the tests' stores send.

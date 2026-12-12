@@ -1078,6 +1078,7 @@ pub fn version(of: &Bundle) -> Version {
         params: Default::default(),
         backend: None,
         image_id: None,
+        not_understood: None,
     }
 }
 

@@ -11,6 +11,7 @@ use crate::model::{
 use crate::repo::{AccessRepo, SpaceRepo, StoreError, StoreResult};
 use openseat_types::id::{AddressId, EventId, SpaceId, UserId, VersionId};
 use openseat_types::project::Visibility;
+use openseat_types::settings::SpaceSettings;
 use sqlx::sqlite::SqliteRow;
 
 fn visibility_text(v: Visibility) -> &'static str {
@@ -60,7 +61,8 @@ pub(super) fn space_from(row: &SqliteRow) -> StoreResult<Space> {
             "public" => Visibility::Public,
             _ => return Err(corrupt("visibility", &visibility)),
         },
-        settings: serde_json::from_str(&settings).map_err(|_| corrupt("settings", &settings))?,
+        settings: SpaceSettings::from_stored(&settings)
+            .map_err(|_| corrupt("settings", &settings))?,
         active_version_id: parsed_opt(row, "active_version_id")?,
         secrets_revision: get(row, "secrets_revision")?,
         node_id: get(row, "node_id")?,
@@ -96,13 +98,28 @@ pub(super) async fn kept_columns(
     })
 }
 
-pub(super) fn settings_json(space: &Space) -> String {
-    serde_json::to_string(&space.settings).expect("settings serialise to JSON")
+/// The settings to store for `space`: its own, and the fields of the
+/// stored text `old` that this release does not know, written by the next
+/// release, kept (C13). `None` for a row that is new.
+pub(super) fn settings_json(space: &Space, old: Option<&str>) -> String {
+    space.settings.to_stored(old)
+}
+
+/// The settings text a space's row holds now, as stored.
+pub(super) async fn stored_settings(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+) -> StoreResult<Option<String>> {
+    sqlx::query_scalar("SELECT settings FROM spaces WHERE id = ?")
+        .bind(id)
+        .fetch_optional(conn)
+        .await
+        .map_err(map_error)
 }
 
 /// The update of every column a space's own row holds, with the pointer
 /// to its output: the caller binds the output, the id and the revision.
-pub(super) fn update_query(space: &Space) -> super::Query<'static> {
+pub(super) fn update_query(space: &Space, settings: String) -> super::Query<'static> {
     sqlx::query(
         "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
             kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,
@@ -116,7 +133,7 @@ pub(super) fn update_query(space: &Space) -> super::Query<'static> {
     .bind(space.title.clone())
     .bind(space.owner_id.to_string())
     .bind(visibility_text(space.visibility))
-    .bind(settings_json(space))
+    .bind(settings)
     .bind(space.active_version_id.map(|v| v.to_string()))
     .bind(space.secrets_revision)
     .bind(space.node_id.clone())
@@ -172,6 +189,7 @@ impl SqliteStore {
         {
             check_active_version(tx, space, before.active_version_id).await?;
         }
+        let old = stored_settings(tx, &space.id.to_string()).await?;
         let done = sqlx::query(
             "UPDATE spaces SET updated_at = ?, revision = revision + 1, name = ?, type = ?,
                 kind = ?, title = ?, owner_id = ?, visibility = ?, settings = ?,
@@ -185,7 +203,7 @@ impl SqliteStore {
         .bind(&space.title)
         .bind(space.owner_id.to_string())
         .bind(visibility_text(space.visibility))
-        .bind(settings_json(space))
+        .bind(settings_json(space, old.as_deref()))
         .bind(space.active_version_id.map(|v| v.to_string()))
         .bind(space.secrets_revision)
         .bind(&space.node_id)
@@ -296,7 +314,7 @@ impl SpaceRepo for SqliteStore {
         .bind(&space.title)
         .bind(space.owner_id.to_string())
         .bind(visibility_text(space.visibility))
-        .bind(settings_json(space))
+        .bind(settings_json(space, None))
         .bind(space.active_version_id.map(|v| v.to_string()))
         .bind(space.secrets_revision)
         .bind(&space.node_id)
