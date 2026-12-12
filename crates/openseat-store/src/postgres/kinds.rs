@@ -228,7 +228,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("drop_lease", Kind::R, Guard::First(leases::DROP_LEASE)),
     (
         "renew_lease",
-        Kind::K,
+        Kind::R,
         Guard::First(leases::MEMBER_GATE_SHARED),
     ),
     (
