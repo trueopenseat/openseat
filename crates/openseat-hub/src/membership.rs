@@ -619,6 +619,10 @@ pub struct Membership {
     lost: watch::Sender<bool>,
     why_lost: Mutex<Option<Refusal>>,
     published: Mutex<Option<String>>,
+    /// What a draining node last found of its work (piece 5.2e1): `0`
+    /// nothing said, `1` something is left, `2` it is empty. Published
+    /// with each heartbeat.
+    emptied: std::sync::atomic::AtomicU8,
     /// Adds to what the heartbeats publish, each time (stage 5, piece
     /// 5.2c2).
     publisher: Mutex<Option<Publisher>>,
@@ -767,6 +771,7 @@ impl Membership {
             lost: watch::channel(false).0,
             why_lost: Mutex::new(None),
             published: Mutex::new(None),
+            emptied: std::sync::atomic::AtomicU8::new(0),
             publisher: Mutex::new(None),
             beats: Mutex::new(openseat_deploy::janitor::OwnBeats::default()),
             steps: std::sync::OnceLock::new(),
@@ -1113,10 +1118,15 @@ impl Membership {
         *self.state.borrow() == MemberState::Active
     }
 
-    /// What `/ready` answers (C103): `200` for an active member, `404`
-    /// while its data directory is stuck and another member's answers,
-    /// `503` for a member that is not active. Reads memory only.
+    /// What `/ready` answers (C103, C80): `200` for an active member,
+    /// `404` while the member drains, and while its data directory is
+    /// stuck and another member's answers, `503` for a member that is not
+    /// active. Reads memory only.
     pub fn readiness(&self) -> crate::shared::Ready {
+        // A draining member keeps its browsers and gets no new ones (C80).
+        if self.is_draining() {
+            return crate::shared::Ready::KeepOnly;
+        }
         self.shared.readiness(self.serves())
     }
 
@@ -1160,11 +1170,44 @@ impl Membership {
             };
             // What this try waited for, if it was not answered for good.
             let waited_for = match answer {
-                Ok(MemberActivated::Yes) => {
+                Ok(
+                    activated @ (MemberActivated::Yes
+                    | MemberActivated::Draining(_)
+                    | MemberActivated::DrainDropped),
+                ) => {
                     self.shared.set_not_seen(false);
                     self.shared.set_unconfirmed(false);
-                    self.state.send_replace(MemberState::Active);
-                    self.shown.send_replace(MemberState::Active);
+                    // A node whose earlier member was draining and was
+                    // declared gone is activated into the drain, in the
+                    // database's one write: it is never `active` here
+                    // either (C109, piece 5.2e1).
+                    let state = if matches!(activated, MemberActivated::Draining(_)) {
+                        tracing::info!(
+                            node = %self.name,
+                            "this node was draining: it drains as this member too, and takes no \
+                             new work"
+                        );
+                        MemberState::Draining
+                    } else {
+                        MemberState::Active
+                    };
+                    if matches!(activated, MemberActivated::DrainDropped) {
+                        tracing::warn!(
+                            node = %self.name,
+                            "this node was draining, but no other member is active: it does not \
+                             drain as this member, which is active. Nothing would serve otherwise"
+                        );
+                        let id = self.id();
+                        if let Err(e) = self
+                            .following
+                            .record_node_event("node.drain_dropped", id.as_str(), &self.name)
+                            .await
+                        {
+                            tracing::debug!("the event `node.drain_dropped` was not recorded: {e}");
+                        }
+                    }
+                    self.state.send_replace(state);
+                    self.shown.send_replace(state);
                     let id = self.id();
                     if let Err(e) = self
                         .following
@@ -1369,10 +1412,34 @@ impl Membership {
             && !self.shared.stops_work()
     }
 
+    /// Whether the member may end what it runs: as [`Membership::can_work`],
+    /// and also while it drains (stage 5, piece 5.2e1).
+    pub fn can_wind_down(&self) -> bool {
+        !self.is_lost()
+            && matches!(
+                *self.state.borrow(),
+                MemberState::Active | MemberState::Draining
+            )
+            && self.age() <= STOP_WORK_AFTER
+            && !self.shared.stops_work()
+    }
+
     /// Whether `/ready` may answer `200`: the member is `active`, or it
     /// is rejoining and was active before (C92).
     pub fn serves(&self) -> bool {
         !self.is_lost() && *self.shown.borrow() == MemberState::Active
+    }
+
+    /// Whether the member drains: an administrator ended its work with
+    /// `drain`, and this node has seen it (piece 5.2e1).
+    pub fn is_draining(&self) -> bool {
+        !self.is_lost() && *self.shown.borrow() == MemberState::Draining
+    }
+
+    /// Whether `/serving` may answer `200`: the member is `active` or
+    /// `draining` (piece 5.2e1, C80).
+    pub fn serving(&self) -> bool {
+        self.serves() || self.is_draining()
     }
 
     /// Whether this process is no member and will not be one again.
@@ -1416,6 +1483,18 @@ impl Membership {
         *locked(&self.published) = published;
     }
 
+    /// What the node says of its work while it drains: `Some(true)` when
+    /// it has no instance, run or build left (piece 5.2e1). `None` when it
+    /// says nothing.
+    pub fn report_empty(&self, empty: Option<bool>) {
+        let value = match empty {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        self.emptied.store(value, Ordering::SeqCst);
+    }
+
     /// Adds to what the next heartbeats publish: `more` is asked for
     /// the value of [`crate::shared::Published`] each time, before it
     /// is stored (stage 5, piece 5.2c2). It reads memory only: the
@@ -1450,6 +1529,11 @@ impl Membership {
             if let Some(more) = locked(&self.publisher).as_ref() {
                 more(&mut published);
             }
+            published.empty = match self.emptied.load(Ordering::SeqCst) {
+                0 => None,
+                1 => Some(false),
+                _ => Some(true),
+            };
             Some(published.text())
         });
         let was_late = self.age() > STOP_WORK_AFTER;
@@ -2310,6 +2394,7 @@ mod tests {
             last_beat_at: None,
             cleaned_at: None,
             drain_deadline: None,
+            drained_at: None,
         }
     }
 

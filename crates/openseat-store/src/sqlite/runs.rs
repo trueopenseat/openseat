@@ -491,6 +491,16 @@ impl RunRepo for SqliteStore {
     ) -> StoreResult<Taken> {
         let space = run.space_id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
+        // Only an `active` member takes a run (piece 5.2e1).
+        if let Some(state) = sqlx::query_scalar::<_, String>("SELECT state FROM nodes WHERE id = ?")
+            .bind(node.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_error)?
+            && state != "active"
+        {
+            return Ok(Taken::NoRoom);
+        }
         let holder = if gate.one {
             super::placement::hold_in(&mut tx, &space, node.as_str()).await?
         } else {

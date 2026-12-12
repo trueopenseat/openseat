@@ -4198,6 +4198,10 @@ mod tests {
                 "types::nodes::CONFIRM",
                 none("an administrator's change of the Hub"),
             ),
+            (
+                "types::nodes::DRAIN",
+                none("an administrator's change of the Hub"),
+            ),
             ("t_mail::PUT", Words::Of(Confirm, &["mail_set"])),
             (
                 "t_mail::ME",

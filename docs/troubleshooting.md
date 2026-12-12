@@ -1341,6 +1341,41 @@ A runtime directory inside a data directory that several nodes use is
 refused with [`node.filesystem`](#nodefilesystem), check `runtime
 directory`.
 
+### `node.not_drainable`
+
+HTTP 409. Fault: operator.
+
+`openseat admin nodes drain <node>` was refused. There are two cases, and
+the message says which.
+
+*   *The node is not `active`.* Only an active node drains. A node that is
+    `joining` has not finished its checks (see
+    [`node.unconfirmed`](#nodeunconfirmed) and
+    [`node.filesystem`](#nodefilesystem)); one that is `gone` or `left`
+    ended, and drains no more. Read the state with `openseat admin nodes`,
+    and drain the node once it is active. A node that drains already
+    answers the command as it stands.
+*   *The installation is on SQLite.* It has one node and no cluster; there
+    is nothing for the node's work to move to. Stop the Hub instead.
+
+*   *The node is the only active one.* Draining it would leave none to
+    take its work. Add or activate another node first.
+
+A drain cannot be undone: stop the node, and start it again as a new
+member. See [cluster.md](./cluster.md#draining-a-node).
+
+### `node.draining`
+
+HTTP 503. Fault: operator. Ask again.
+
+The node is draining (`openseat admin nodes drain`): it begins no run and
+no build, and a deployment or rollback whose run waits for it, and that no
+other node takes, is ended. Nothing was activated; what the space served
+before, it still serves. Deploy again, or ask again: a balancer that reads
+`/.openseat-hub/ready` sends the next request to another node. A
+deployment made through a node that drains should be sent to one that does
+not. See [cluster.md](./cluster.md#draining-a-node).
+
 ### `node.mismatch`
 
 HTTP none. Fault: operator.

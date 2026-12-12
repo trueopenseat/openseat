@@ -247,6 +247,34 @@ const LOCK_LEASE: &str = "SELECT l.holder, l.fencing,
 const LIVE_MEMBER: &str = "SELECT 1 AS member FROM nodes
     WHERE id = $1 AND ended_at IS NULL";
 
+/// Whether `$1` is a member that may take a lease: one that is `joining`
+/// or `active`, not one that drains (piece 5.2e1). Not locked, as
+/// [`LIVE_MEMBER`] is not.
+const ACTIVE_MEMBER: &str = "SELECT 1 AS member FROM nodes
+    WHERE id = $1 AND ended_at IS NULL AND state IN ('joining', 'active')";
+
+/// Renews a lease its holder has (`$1` its name, `$2` the holder, `$3` the
+/// time to live in ms), when it has not run out and the holder is a
+/// member that is `active` or `joining`, not one that drains. It takes no lease that is free.
+pub(crate) const RENEW_LEASE: &str = "UPDATE leases SET expires_at = now.t + $3,
+        updated_at = now.t,
+        revision = revision + 1
+    FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
+    WHERE name = $1 AND holder = $2 AND expires_at > now.t
+      AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = $2 AND n.ended_at IS NULL
+                    AND n.state IN ('active', 'joining'))
+    RETURNING fencing";
+
+/// Gives up the lease `$1` when `$2` holds it, whatever its number
+/// (piece 5.2e1): it has run out now, by the server's clock.
+pub(crate) const DROP_LEASE_OF: &str = "UPDATE leases
+    SET expires_at = now.t,
+        updated_at = now.t,
+        revision = revision + 1
+    FROM (SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS t) AS now
+    WHERE name = $1 AND holder = $2
+      AND expires_at > now.t";
+
 /// Gives a lease to the holder `$2` for `$3` ms by the server's clock,
 /// with the fencing number `$4` (`$1` its name).
 pub(crate) const GIVE_LEASE: &str = "UPDATE leases SET holder = $2, fencing = $4,
@@ -367,20 +395,14 @@ impl LeaseRepo for PgStore {
                     ))
                 })
                 .await?;
-            // For the handle's own member the check at the commit takes
-            // the member's lock, last, as for every write of a member
-            // (C94). For another node the lock is taken here, shared,
-            // after the lease's row as a writer "under" a lease takes
-            // them, and held to the end.
-            let own = self
-                .fence
-                .member()
-                .is_some_and(|(id, _)| id == node.as_str());
-            if !own {
-                tx.lock_member_shared(node.as_str()).await?;
-            }
+            // The member's lock is taken here, shared, after the lease's
+            // row as a writer "under" a lease takes them, and held to the
+            // end: a drain that commits between the read of the member's
+            // state and this commit waits for it, and is read by the
+            // next take (piece 5.2e1).
+            tx.lock_member_shared(node.as_str()).await?;
             if tx
-                .optional(sql(LIVE_MEMBER).bind(node.as_str()), |_| Ok(()))
+                .optional(sql(ACTIVE_MEMBER).bind(node.as_str()), |_| Ok(()))
                 .await?
                 .is_none()
             {
@@ -408,6 +430,41 @@ impl LeaseRepo for PgStore {
                 holder: node.clone(),
                 fencing,
             })))
+        })
+    }
+
+    async fn renew_lease(
+        &self,
+        name: &str,
+        node: &NodeId,
+        ttl: Duration,
+    ) -> StoreResult<Option<LeaseHeld>> {
+        crate::repo::check_name(name)?;
+        crate::repo::check_name(node.as_str())?;
+        let ttl = super::members::ms(ttl);
+        with_retry!(self, "renew_lease", |tx| {
+            // The state is read under the member's lock, shared.
+            tx.lock_member_shared(node.as_str()).await?;
+            let fencing = tx
+                .optional(
+                    sql(RENEW_LEASE).bind(name).bind(node.as_str()).bind(ttl),
+                    |row| get::<i64, _>(row, "fencing"),
+                )
+                .await?;
+            Ok(End::Commit(fencing.map(|fencing| LeaseHeld {
+                name: name.to_owned(),
+                holder: node.clone(),
+                fencing,
+            })))
+        })
+    }
+
+    async fn drop_lease_of(&self, name: &str, node: &NodeId) -> StoreResult<bool> {
+        with_retry!(self, "drop_lease_of", |tx| {
+            let dropped = tx
+                .execute(sql(DROP_LEASE_OF).bind(name).bind(node.as_str()))
+                .await?;
+            Ok(End::Commit(dropped > 0))
         })
     }
 

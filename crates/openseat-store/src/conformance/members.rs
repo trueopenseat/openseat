@@ -466,13 +466,33 @@ pub async fn names_have_a_bound<S: Store>(store: &S) {
     );
 }
 
-/// `drain_member`, and `leave_member` in its two forms.
+/// `drain_member`, and `leave_member` in its two forms, on a database
+/// that has one member: no check is made there that another is active.
 pub async fn draining_and_leaving<S: Store>(store: &S) {
+    draining_and_leaving_with(store, false).await;
+}
+
+/// The same among several members: the member that drains is not the last
+/// that is active (5.2e1).
+pub async fn draining_and_leaving_among_members<S: Store>(store: &S) {
+    draining_and_leaving_with(store, true).await;
+}
+
+async fn draining_and_leaving_with<S: Store>(store: &S, others: bool) {
     let alpha = joined(store, "alpha").await;
     // Only an active member drains.
     assert!(!store.drain_member(&alpha.id, Some(T0)).await.unwrap());
     assert_eq!(stored(store, &alpha.id).await.state, MemberState::Joining);
     store.activate_member(&alpha.id).await.unwrap();
+    if others {
+        let witness = joined(store, "witness").await;
+        confirmed(store).await;
+        assert!(store.witness_member(&witness.id, &alpha.id).await.unwrap());
+        assert_eq!(
+            store.activate_member(&witness.id).await.unwrap(),
+            MemberActivated::Yes
+        );
+    }
     assert!(store.drain_member(&alpha.id, Some(T0 + 9)).await.unwrap());
     let draining = stored(store, &alpha.id).await;
     assert_eq!(draining.state, MemberState::Draining);
@@ -481,7 +501,7 @@ pub async fn draining_and_leaving<S: Store>(store: &S) {
     assert_eq!(stored(store, &alpha.id).await, draining);
     assert_eq!(
         store.activate_member(&alpha.id).await.unwrap(),
-        MemberActivated::Yes
+        MemberActivated::Draining(Some(T0 + 9))
     );
     assert_eq!(stored(store, &alpha.id).await.state, MemberState::Draining);
     assert_eq!(
@@ -549,6 +569,186 @@ pub async fn draining_and_leaving<S: Store>(store: &S) {
         store.run(waits.id).await.unwrap().unwrap().state,
         RunState::Queued
     );
+}
+
+/// [5.2e1, M-d] The last member that is active is not drained; one that
+/// is not the last is, and then the other is the last.
+pub async fn the_last_active_member_is_not_drained<S: Store>(store: &S) {
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    assert!(!store.drain_member(&alpha.id, None).await.unwrap());
+    assert_eq!(stored(store, &alpha.id).await.state, MemberState::Active);
+    let beta = joined(store, "beta").await;
+    // A member that waits to be active is not one that works.
+    assert!(!store.drain_member(&alpha.id, None).await.unwrap());
+    confirmed(store).await;
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    store.activate_member(&beta.id).await.unwrap();
+    assert!(store.drain_member(&alpha.id, Some(T0)).await.unwrap());
+    assert!(!store.drain_member(&beta.id, None).await.unwrap());
+    assert_eq!(stored(store, &beta.id).await.state, MemberState::Active);
+    let drained = stored(store, &alpha.id).await;
+    assert_eq!(drained.state, MemberState::Draining);
+    assert!(drained.drained_at.is_some());
+    assert_eq!(stored(store, &beta.id).await.drained_at, None);
+}
+
+/// [5.2e1, M-b] A node whose member was draining and was declared gone
+/// comes back draining, with the deadline it had, in the one write that
+/// activates it. One that left in an orderly way starts again as a new
+/// member.
+pub async fn a_node_declared_gone_while_draining_comes_back_draining<S: Store>(store: &S) {
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = joined(store, "beta").await;
+    confirmed(store).await;
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    assert_eq!(
+        store.activate_member(&beta.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    assert!(store.drain_member(&beta.id, Some(T0 + 9)).await.unwrap());
+    let drained = stored(store, &beta.id).await;
+    let drained_at = drained.drained_at.expect("when it was drained");
+    let Beaten::Is(MemberState::Draining, beat_at) = store.beat(&beta.id, None).await.unwrap()
+    else {
+        panic!("a draining member beats");
+    };
+    let janitor = lease(store, "janitor", &alpha.id).await;
+    assert!(
+        store
+            .declare_gone(&beta.id, beat_at, &janitor)
+            .await
+            .unwrap()
+    );
+    // The row that is gone keeps when it was drained.
+    let gone = stored(store, &beta.id).await;
+    assert_eq!(gone.state, MemberState::Gone);
+    assert_eq!(gone.drained_at, Some(drained_at));
+    assert_eq!(gone.drain_deadline, Some(T0 + 9));
+
+    let again = joined(store, "beta").await;
+    assert!(store.witness_member(&again.id, &alpha.id).await.unwrap());
+    assert_eq!(
+        store.activate_member(&again.id).await.unwrap(),
+        MemberActivated::Draining(Some(T0 + 9))
+    );
+    let carried = stored(store, &again.id).await;
+    assert_eq!(carried.state, MemberState::Draining);
+    assert_eq!(carried.drain_deadline, Some(T0 + 9));
+    assert_eq!(carried.drained_at, Some(drained_at));
+    // Asked again, the answer is the same.
+    assert_eq!(
+        store.activate_member(&again.id).await.unwrap(),
+        MemberActivated::Draining(Some(T0 + 9))
+    );
+
+    // A member that left, draining, is not carried: the node starts again.
+    assert!(store.leave_member(&again.id, false).await.unwrap());
+    let fresh = joined(store, "beta").await;
+    assert!(store.witness_member(&fresh.id, &alpha.id).await.unwrap());
+    assert_eq!(
+        store.activate_member(&fresh.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    assert_eq!(stored(store, &fresh.id).await.state, MemberState::Active);
+    assert_eq!(stored(store, &fresh.id).await.drained_at, None);
+}
+
+/// [5.2e1, M1] The drain of a node is carried along the node's rows: a row
+/// that crashed while it joined, and a row that was cleaned and removed
+/// before the node came back, do not lose it, as the join copies it onto
+/// the new row.
+pub async fn a_drain_is_carried_through_a_row_that_crashed_and_one_that_was_cleaned<S: Store>(
+    store: &S,
+) {
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = joined(store, "beta").await;
+    confirmed(store).await;
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    store.activate_member(&beta.id).await.unwrap();
+    assert!(store.drain_member(&beta.id, Some(T0 + 9)).await.unwrap());
+    let drained_at = stored(store, &beta.id).await.drained_at.expect("drained");
+    let janitor = lease(store, "janitor", &alpha.id).await;
+    let gone = |id: NodeId| {
+        let janitor = janitor.clone();
+        async move {
+            let Beaten::Is(_, beat_at) = store.beat(&id, None).await.unwrap() else {
+                panic!("the member beats");
+            };
+            assert!(store.declare_gone(&id, beat_at, &janitor).await.unwrap());
+        }
+    };
+    gone(beta.id.clone()).await;
+    // The node comes back, and its row crashes while it joins.
+    let crashed = joined(store, "beta").await;
+    let row = stored(store, &crashed.id).await;
+    assert_eq!(row.state, MemberState::Joining);
+    assert_eq!(
+        row.drained_at,
+        Some(drained_at),
+        "the join copies the drain"
+    );
+    assert_eq!(row.drain_deadline, Some(T0 + 9));
+    gone(crashed.id.clone()).await;
+    let row = stored(store, &crashed.id).await;
+    assert_eq!(row.state, MemberState::Gone);
+    assert_eq!(row.drained_at, Some(drained_at));
+    // Both rows are cleaned, and the clean-up removes what it may: the
+    // older row, which a newer one carries; not the newest.
+    for id in [&beta.id, &crashed.id] {
+        assert!(store.clean_member(id, &janitor).await.unwrap().is_some());
+    }
+    store
+        .delete_ended_members(i64::MAX, &janitor)
+        .await
+        .unwrap();
+    assert!(store.member(&beta.id).await.unwrap().is_none());
+    assert!(store.member(&crashed.id).await.unwrap().is_some());
+    // The node comes back again: it is draining, with its deadline.
+    let again = joined(store, "beta").await;
+    assert!(store.witness_member(&again.id, &alpha.id).await.unwrap());
+    assert_eq!(
+        store.activate_member(&again.id).await.unwrap(),
+        MemberActivated::Draining(Some(T0 + 9))
+    );
+    let row = stored(store, &again.id).await;
+    assert_eq!(row.state, MemberState::Draining);
+    assert_eq!(row.drained_at, Some(drained_at));
+}
+
+/// [5.2e1, M2] A node that was draining comes back `active` when no other
+/// member is active: the only member that works is not drained.
+pub async fn a_drain_is_dropped_when_no_other_member_is_active<S: Store>(store: &S) {
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = joined(store, "beta").await;
+    confirmed(store).await;
+    assert!(store.witness_member(&beta.id, &alpha.id).await.unwrap());
+    store.activate_member(&beta.id).await.unwrap();
+    assert!(store.drain_member(&beta.id, Some(T0 + 9)).await.unwrap());
+    let janitor = lease(store, "janitor", &alpha.id).await;
+    let Beaten::Is(_, beat_at) = store.beat(&beta.id, None).await.unwrap() else {
+        panic!("the member beats");
+    };
+    assert!(
+        store
+            .declare_gone(&beta.id, beat_at, &janitor)
+            .await
+            .unwrap()
+    );
+    // The other member stops.
+    assert!(store.leave_member(&alpha.id, false).await.unwrap());
+    let again = joined(store, "beta").await;
+    assert_eq!(
+        store.activate_member(&again.id).await.unwrap(),
+        MemberActivated::DrainDropped
+    );
+    let row = stored(store, &again.id).await;
+    assert_eq!(row.state, MemberState::Active);
+    assert_eq!(row.drained_at, None);
+    assert_eq!(row.drain_deadline, None);
 }
 
 /// The succession, by `join_member` with `succeeds`.

@@ -182,6 +182,13 @@ impl SpaceCore {
         if let Some(refused) = &self.refused {
             return self.refusal(refused.code, &refused.message);
         }
+        if self.ctx.is_draining() {
+            return self.refusal(
+                ErrorCode::SpaceAtCapacity,
+                "this node is draining and starts no instance; the balancer sends new \
+                 visitors to another node",
+            );
+        }
         if !self.ctx.may_start() {
             // The one fixed text of this code (P5, C47).
             return self.refusal(
@@ -371,6 +378,16 @@ impl SpaceCore {
         if self.backoff.is_active() {
             return done(Acquired::AtCapacity(self.capacity_refusal()));
         }
+        // A node that drains starts no instance: with none that serves or
+        // starts, nothing is waited for (piece 5.2e1).
+        if self.ctx.is_draining()
+            && !self.instances.values().any(|i| {
+                i.generation == self.generation
+                    && matches!(i.state, InstanceState::Starting | InstanceState::Ready)
+            })
+        {
+            return done(Acquired::AtCapacity(self.capacity_refusal()));
+        }
         let limit = u64::from(spec.settings.wait_limit);
         if request.page {
             let key = demand_key(request);
@@ -382,7 +399,8 @@ impl SpaceCore {
             // A space a move holds starts again in a moment: its page
             // waits as for a start (C57).
             // So does one while the Hub may not work (stage 5, C57(3)).
-            let held = self.ctx.held_back(self.space, spec.version_id) || !self.ctx.may_start();
+            let held = self.ctx.held_back(self.space, spec.version_id)
+                || (!self.ctx.may_start() && !self.ctx.is_draining());
             if !(on_its_way || held || self.can_grow()) || (!counted && self.waiting() >= limit) {
                 self.page_demand.remove(&key);
                 return done(Acquired::AtCapacity(self.capacity_refusal()));

@@ -18,6 +18,7 @@ pub mod content_dir;
 pub mod dashboard;
 pub mod database;
 pub mod db_copy;
+pub mod drain;
 pub mod environment;
 pub mod eval_child;
 pub mod ext;

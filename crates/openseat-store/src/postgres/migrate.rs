@@ -76,6 +76,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         32,
         include_str!("../../migrations/postgres/0032_deployment_told.sql"),
     ),
+    (
+        33,
+        include_str!("../../migrations/postgres/0033_drained.sql"),
+    ),
 ];
 
 /// The number of the newest migration.

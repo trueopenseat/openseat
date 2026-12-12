@@ -146,10 +146,10 @@ impl Renewed {
                 loop {
                     tokio::time::sleep(RENEW_EVERY).await;
                     let sent = clock_ms();
-                    match store.hold_lease(LEASE, &lease.holder, LEASE_TTL).await {
-                        Ok(openseat_store::model::Leased::Held(held))
-                            if held.fencing == lease.fencing =>
-                        {
+                    // Renew only: a lease that was given up is not taken
+                    // again (piece 5.2e1).
+                    match store.renew_lease(LEASE, &lease.holder, LEASE_TTL).await {
+                        Ok(Some(held)) if held.fencing == lease.fencing => {
                             renewed_at.store(sent, Ordering::SeqCst);
                         }
                         Ok(_) => {
@@ -857,6 +857,10 @@ impl<S: Store + 'static> Deployer<S> {
         inner.bundles.forget_uploads_before(
             now.saturating_sub(millis(inner.config.retention.unused_bundle)),
         );
+        // A node that drains holds no lease (stage 5, piece 5.2e1).
+        if self.is_draining() {
+            return report;
+        }
         let holder = openseat_store::model::NodeId(self.node_id());
         let sent = clock_ms();
         let lease = match inner.store.hold_lease(LEASE, &holder, LEASE_TTL).await {

@@ -1404,7 +1404,8 @@ pub trait LeaseRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<()>> + Send;
 
     /// Takes or renews the lease `name` for the member `node`, for `ttl`
-    /// from now by the database's clock (on SQLite the host's). A renewal
+    /// from now by the database's clock (on SQLite the host's). A member
+    /// that drains takes no lease (piece 5.2e1): [`Leased::NotAMember`]. A renewal
     /// by the holder keeps the fencing number; a new holder gets the next.
     /// [`Leased::Other`] while another member holds it;
     /// [`Leased::NotAMember`] for an ended member. A lease whose holder is
@@ -1424,6 +1425,27 @@ pub trait LeaseRepo: Send + Sync {
     /// Gives up the lease as `held` names it. A lease that has passed to
     /// another holder is left alone.
     fn drop_lease(&self, held: &LeaseHeld) -> impl Future<Output = StoreResult<()>> + Send;
+
+    /// Renews the lease `name` for the member `node`, for `ttl` from now,
+    /// and only that: a lease that is free, has run out or is another
+    /// member's is not taken, and the answer is `None` (stage 5, piece
+    /// 5.2e1). The number is kept. A member that is `active` or `joining`
+    /// may renew what it holds; one that drains, or is ended, may not. The
+    /// state is read under the member's lock, shared.
+    fn renew_lease(
+        &self,
+        name: &str,
+        node: &NodeId,
+        ttl: Duration,
+    ) -> impl Future<Output = StoreResult<Option<LeaseHeld>>> + Send;
+
+    /// Gives up the lease `name` when `node` holds it, whatever its
+    /// fencing number. Whether it was held.
+    fn drop_lease_of(
+        &self,
+        name: &str,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
 }
 
 /// The members of a cluster (stage 5, milestone 5.2): one row for each
@@ -1528,6 +1550,12 @@ pub trait MemberRepo: Send + Sync {
     /// its file, or no other member is active. When another member is
     /// active and the confirmation of C98 is not recorded, the answer is
     /// [`MemberActivated::Unconfirmed`] and the member stays `joining`.
+    ///
+    /// When the newest earlier row of the member's name is `gone` and was
+    /// drained, the member becomes `draining` in the same transaction,
+    /// with the deadline of that row ([`MemberActivated::Draining`]): a
+    /// rejoin does not undo a drain, and the row is never `active` in
+    /// between (stage 5, piece 5.2e1).
     fn activate_member(
         &self,
         id: &NodeId,
@@ -1555,9 +1583,14 @@ pub trait MemberRepo: Send + Sync {
         published: Option<&str>,
     ) -> impl Future<Output = StoreResult<Beaten>> + Send;
 
-    /// Moves an `active` member to `draining`, with its deadline. Whether
-    /// it did: false in every other state, `draining` included. There is
-    /// no way back (C109).
+    /// Moves an `active` member to `draining`, with its deadline, and
+    /// records when (`drained_at`). Whether it did: false in every other
+    /// state, `draining` included, and false when no other member is
+    /// `active`: the last member that works is not drained. That is read
+    /// in the transaction, under the schema's guard, so that of two drains
+    /// of the last two active members one is refused (stage 5, piece
+    /// 5.2e1). A SQLite database has one member and makes no such check. There
+    /// is no way back (C109).
     fn drain_member(
         &self,
         id: &NodeId,
@@ -1800,6 +1833,18 @@ pub trait PlacementRepo: Send + Sync {
 
     /// Clears the holder of the space when it is `node`. Whether it was.
     fn free_space(
+        &self,
+        space: SpaceId,
+        node: &NodeId,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+
+    /// Clears the holder of the space when it is `node`, and `node` has
+    /// nothing of the space counted: no place of any version, so that an
+    /// instance that crashed and is not yet confirmed stopped still
+    /// keeps the holder (C75; stage 5, piece 5.2e1). The row's number
+    /// rises and the event `space.holder_freed` is recorded in the same
+    /// transaction. Whether the holder was cleared.
+    fn free_drained_holder(
         &self,
         space: SpaceId,
         node: &NodeId,
