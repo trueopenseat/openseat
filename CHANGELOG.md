@@ -21,6 +21,13 @@ See the status and the known limitations in the [README](./README.md).
   reports `empty` (shown by `admin nodes`) when it has nothing left. At
   the deadline it stops what is left. A drain is one way; a node stopped
   with nothing left writes `left`. New error code `node.not_drainable`. The only active node is not drained, and the CLI asks first (`--yes`). The database refuses a draining member a lease, a run or a place, and gives its last place in a one-node space together with the holder.
+  The state of a member is read under the member's own lock, so that a drain
+  cannot commit between a take and its commit. The last active member is
+  refused inside the transaction that drains, under the schema's lock. The new
+  column `nodes.drained_at` (migration 33) lets a node that was declared gone
+  while it drained come back `draining` from the write that activates it, with
+  its deadline. A build, or a deployment whose run waits for a node that
+  drains, fails with the new error code `node.draining` (503).
   See [Draining a node](./docs/cluster.md#draining-a-node).
 
 ### 5.2e1: `server.trusted_proxies` takes ranges

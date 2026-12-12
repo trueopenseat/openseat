@@ -240,6 +240,22 @@ pub async fn drain(
         if !app.store.drain_member(&id, deadline).await? {
             // Not `active`, or it ended or began draining meanwhile.
             let now = app.store.member(&id).await?;
+            if now
+                .as_ref()
+                .is_some_and(|member| member.state == MemberState::Active)
+            {
+                // The database refused it: another drain came first, and
+                // this node is the last that is active now.
+                return Err(Error::new(
+                    ErrorCode::NodeNotDrainable,
+                    format!(
+                        "The node `{name}` is the only active node: draining it would leave \
+                         nothing to serve. Start another node and wait until `openseat admin \
+                         nodes` shows it as active, then drain this one."
+                    ),
+                )
+                .into());
+            }
             if now.is_none_or(|member| member.state != MemberState::Draining) {
                 return Err(Error::new(
                     ErrorCode::NodeNotDrainable,

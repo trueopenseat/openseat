@@ -1001,3 +1001,94 @@ async fn an_asker_that_may_not_start_follows_the_row_of_a_run_another_member_too
         "{runs:?}"
     );
 }
+
+/// [5.2e1, M-c] The run of a rollback or a deployment that waits for a node
+/// that drains is taken by no one, as its version is in that process alone
+/// or the space has no other holder: it is ended as failed with
+/// `node.draining`, and the change that waits for it fails with that code.
+/// A run whose version is stored while another member holds the space is
+/// left to that holder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_waits_for_a_draining_node_fails_with_node_draining() {
+    let (one, two) = two(RunLimits::default()).await;
+    if matches!(
+        *one.host.at,
+        openseat_store::testing_postgres::StoreAt::Sqlite(_)
+    ) {
+        eprintln!("skipped: SQLite admits one member; the test needs OPENSEAT_TEST_POSTGRES");
+        return;
+    }
+    let space = one
+        .deployer
+        .ensure_space(&"report".parse().unwrap(), "quarto", None, None, one.user)
+        .await
+        .unwrap()
+        .0;
+    let project =
+        "schema_version = 1\n\n[space]\nname = \"report\"\ntype = \"quarto\"\n".to_owned();
+    for text in ["# One\n", "# Two\n"] {
+        one.fake
+            .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", text)]));
+        one.deploy(
+            space.id,
+            &[("openseat.toml", &project), ("report.qmd", text)],
+        )
+        .await;
+    }
+    let first = one
+        .store
+        .list_versions(space.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|version| version.number == 1)
+        .unwrap();
+    for output in one.store.list_outputs(space.id).await.unwrap() {
+        if output.version_id == first.id {
+            let dir = one.layout.output(space.id, output.id);
+            let _ = std::process::Command::new("chmod")
+                .args(["-R", "u+w"])
+                .arg(&dir)
+                .status();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+    // The node drains, and starts no run any more.
+    one.deployer.begin_drain().await;
+    one.deployer.release_runs();
+    one.fake
+        .push_run_behaviour(RunBehaviour::succeeds(&[("index.html", "back")]));
+    let change = one
+        .deployer
+        .activate_version(space.id, one.user, 1, true)
+        .await
+        .unwrap();
+    one.until("the rollback's run to be queued", || async {
+        !one.store
+            .list_unfinished_runs_of(space.id)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    for _ in 0..6 {
+        tick(&two).await;
+    }
+    let queued = one.store.list_unfinished_runs_of(space.id).await.unwrap();
+    assert!(
+        queued
+            .iter()
+            .all(|run| run.state == RunState::Queued && run.node_id == "node-1"),
+        "{queued:?}"
+    );
+    assert_eq!(one.deployer.fail_waiting_deployments().await, queued.len());
+    assert_eq!(one.deployer.fail_waiting_deployments().await, 0);
+    let ended = one.finish_change(&change).await;
+    assert_eq!(ended.error_code, Some(ErrorCode::NodeDraining), "{ended:?}");
+    for run in one.store.list_runs(space.id, None, 50).await.unwrap() {
+        if run.trigger == openseat_types::api::runs::RunTrigger::Rollback {
+            assert_eq!(run.state, RunState::Failed, "{run:?}");
+            assert_eq!(run.reason, Some(ErrorCode::NodeDraining), "{run:?}");
+        }
+    }
+}

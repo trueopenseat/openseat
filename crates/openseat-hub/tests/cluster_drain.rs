@@ -1043,6 +1043,77 @@ fn a_node_that_lost_its_place_answers_503_on_both_until_it_rejoins() {
     });
 }
 
+/// [5.2e1, M-b] A draining node whose database is cut until it is declared
+/// gone rejoins as a new member that is `draining` from the write that
+/// activates it, with the deadline it had and the time it was drained: the
+/// state is read from the database, the row is never `active`, and `/ready`
+/// answers `404` and `/serving` `200` again.
+#[test]
+fn a_draining_node_declared_gone_rejoins_draining_with_its_deadline() {
+    let Some((cluster, _types)) = cluster_of(
+        "a_draining_node_declared_gone",
+        2,
+        false,
+        false,
+        "\n[access]\ncache_ttl = \"2s\"\nmax_stale = \"5s\"\n",
+    ) else {
+        return;
+    };
+    started(&cluster);
+    let ran = drain_command(&cluster, "n1", Some("600s"));
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    eventually("the drain to show", Duration::from_secs(10), || {
+        (status(&cluster, 1, READY) == Some(404)).then_some(())
+    });
+    let drained = cluster
+        .database()
+        .sql("SELECT drain_deadline, drained_at FROM nodes WHERE name = 'n1'");
+    let deadline = drained[0]["drain_deadline"].as_i64().expect("a deadline");
+    let drained_at = drained[0]["drained_at"].as_i64().expect("drained_at");
+    cluster.node(1).cut_database();
+    eventually(
+        "the node to be declared gone",
+        Duration::from_secs(120),
+        || {
+            rows_of(&cluster, "n1")
+                .iter()
+                .any(|row| row.0 == "gone")
+                .then_some(())
+        },
+    );
+    // The row that is gone keeps what the drain wrote.
+    let gone = cluster
+        .database()
+        .sql("SELECT drain_deadline, drained_at FROM nodes WHERE name = 'n1' AND state = 'gone'");
+    assert_eq!(gone[0]["drain_deadline"].as_i64(), Some(deadline));
+    assert_eq!(gone[0]["drained_at"].as_i64(), Some(drained_at));
+    cluster.node(1).reconnect_database();
+    // The new row is `draining` as soon as it is active: it is never
+    // `active`, which a look every 50 ms would see.
+    let mut saw_active = false;
+    eventually("a new draining member", Duration::from_secs(120), || {
+        let rows = rows_of(&cluster, "n1");
+        if rows.len() >= 2 && rows.last().is_some_and(|row| row.0 == "active") {
+            saw_active = true;
+        }
+        (rows.len() >= 2 && rows.last().is_some_and(|row| row.0 == "draining")).then_some(())
+    });
+    assert!(!saw_active, "the new member was `active` once");
+    let new = cluster
+        .database()
+        .sql("SELECT drain_deadline, drained_at FROM nodes WHERE name = 'n1' AND ended_at IS NULL");
+    assert_eq!(new[0]["drain_deadline"].as_i64(), Some(deadline));
+    assert_eq!(new[0]["drained_at"].as_i64(), Some(drained_at));
+    eventually(
+        "404 on ready and 200 on serving",
+        Duration::from_secs(30),
+        || {
+            (status(&cluster, 1, READY) == Some(404) && status(&cluster, 1, SERVING) == Some(200))
+                .then_some(())
+        },
+    );
+}
+
 /// A job whose run waits while `hold` exists: the lines it writes and the
 /// file that holds it.
 fn job(cluster: &Cluster, space: &str) -> (PathBuf, PathBuf) {
@@ -1164,6 +1235,11 @@ fn a_draining_node_takes_no_run_or_build_and_cancels_its_runs_at_the_deadline() 
     let dir = project_of(&cluster, "steady");
     let deployed = cluster.cli(&via, Some(&dir), &["deploy"], None);
     assert_ne!(deployed.code, 0, "{}", deployed.all());
+    assert!(
+        deployed.all().contains("node.draining"),
+        "the refusal says that the node drains: {}",
+        deployed.all()
+    );
 
     // At the deadline the first run is cancelled and the node is empty;
     // the runs of the other node go on.

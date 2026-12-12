@@ -323,7 +323,10 @@ upgrade, a reboot or a removal. Only an administrator may run it, it
 needs a database server (a Hub on SQLite has one node and refuses it with
 `node.not_drainable`), and the node must be `active`; a node that is
 `joining`, `gone` or `left`, the only active node, and a name that is no
-node, are refused (`409 node.not_drainable`, `404`). The command asks
+node, are refused (`409 node.not_drainable`, `404`). That a node is the
+only active one is read by the database in the transaction that drains it,
+under the lock that a join and an activation take: of two drains of the
+last two active nodes at once, one is refused. The command asks
 before it drains, since a drain is not undone; `--yes` does not ask. `POST /api/v1/admin/nodes/{name}/drain`
 takes the same, with an optional `deadline` as text such as `"30s"`, and
 answers the node as `admin nodes` shows it. Asked again for a node that
@@ -337,11 +340,20 @@ it:
 *   starts no instance, run or build: a request that
     needs an instance it does not have gets `space.at_capacity` with a
     message that says the node is draining, and a build it is asked for
-    fails;
+    fails with [`node.draining`](./troubleshooting.md#nodedraining). A
+    deployment or rollback whose run waits for this node, and that no
+    other node takes (its version is in this node's memory alone, or the
+    space has no other holder), fails with `node.draining` too, when the
+    node looks at it, and nothing was activated; deploy again, and another
+    node takes it. A run whose version is stored while another node holds
+    the space is left to that holder;
 *   gives up the leases it holds (the scheduler's, the janitor's and the
     retention's) and takes none: the database refuses a lease to a member
-    that drains, and renews only what the member already holds; another
-    node takes them within one lease period;
+    that drains and renews none for it, and the node asks again at every
+    look until it has given each up; another node takes them within one
+    lease period. The state of the member is read under the member's own
+    lock, so that a drain cannot commit between that read and the commit
+    of a lease, a run or a place that read the member as active;
 *   is never named the holder of a space on one node, takes no run and no
     place, and counts for no space's minimum, so the other nodes start
     what its instances were making up. A node that holds a space kept on
@@ -366,8 +378,12 @@ stop is confirmed, and a held space is freed only when the node has
 nothing of it counted.
 
 A drain is one way. A node does not become `active` again; stop it. A
-node that was declared gone while it drained, and rejoins, drains again as
-the new member with the deadline it had.
+node that was declared gone while it drained, and rejoins, is `draining`
+from the write that activates it, with the deadline it had: the database
+carries it, from the newest earlier row of the node's name, which keeps
+when it was drained (`drained_at`), and the row is never `active` in
+between. A node that left in an orderly way starts again as a new,
+`active` member.
 
 A joining node does not listen yet, so it answers neither address; a node
 that was declared gone answers `503` on both until it has rejoined. A Hub

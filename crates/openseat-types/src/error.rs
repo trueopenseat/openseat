@@ -261,6 +261,10 @@ codes! {
     // A drain asked of a member that cannot drain: it is not `active`, or
     // the installation is on SQLite (piece 5.2e1).
     NodeNotDrainable => "node.not_drainable", Some(409), Operator;
+    // A node that drains begins no run and no build, and a deployment
+    // that waits for it fails: ask again, another node takes it (piece
+    // 5.2e1).
+    NodeDraining => "node.draining", Some(503), Operator;
 }
 
 /// A text that is not one of the known codes.
@@ -397,7 +401,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 170);
+        assert_eq!(seen.len(), 171);
     }
 
     #[test]
@@ -454,6 +458,8 @@ mod tests {
         }
         assert_eq!(NodeNotDrainable.http_status(), Some(409));
         assert_eq!(NodeNotDrainable.fault(), Fault::Operator);
+        assert_eq!(NodeDraining.http_status(), Some(503));
+        assert_eq!(NodeDraining.fault(), Fault::Operator);
         assert_eq!(NodeSessionElsewhere.http_status(), Some(503));
         assert_eq!(NodeSessionElsewhere.fault(), Fault::Operator);
         assert_eq!(NodeSpaceElsewhere.http_status(), Some(503));

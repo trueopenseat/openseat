@@ -1174,6 +1174,14 @@ async fn build_app(
                 .upgrade()
                 .is_some_and(|holding| holding.can_wind_down())
         }));
+        // A step that is refused because the node drains says so.
+        let draining = Arc::downgrade(&holding);
+        deployer.gate_draining(Arc::new(move || {
+            draining
+                .upgrade()
+                .and_then(|holding| holding.member().map(|member| member.is_draining()))
+                .unwrap_or(false)
+        }));
         // What a Hub that was declared gone does when it rejoins (C92).
         if let Some(member) = holding.member() {
             let cancelling = deployer.clone();

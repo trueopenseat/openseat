@@ -1523,17 +1523,85 @@ impl<S: Store + 'static> Deployer<S> {
         self.inner
             .draining
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .leases_given_up
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        self.give_up_leases().await;
+    }
+
+    /// Gives up the leases that this draining node holds and has not given
+    /// up yet: the drain asks again at each look until it has been done,
+    /// since a lease it still holds is renewed by no one but is not free
+    /// until it runs out. Whether all three are given up.
+    pub async fn give_up_leases(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
         let holder = openseat_store::model::NodeId(self.node_id());
-        for name in [
+        let mut all = true;
+        for (at, name) in [
             crate::scheduler::LEASE,
             crate::janitor::LEASE,
             crate::retention::LEASE,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bit = 1u8 << at;
+            if self.inner.leases_given_up.load(SeqCst) & bit != 0 {
+                continue;
+            }
             match self.inner.store.drop_lease_of(name, &holder).await {
-                Ok(_) => {}
-                Err(e) => tracing::warn!("the lease `{name}` was not given up: {e}"),
+                Ok(_) => {
+                    self.inner.leases_given_up.fetch_or(bit, SeqCst);
+                }
+                Err(e) => {
+                    all = false;
+                    tracing::warn!("the lease `{name}` was not given up: {e}; asked again");
+                }
             }
         }
+        all
+    }
+
+    /// The runs of deployments and rollbacks that wait for this node and
+    /// that no other node takes: a node that drains starts no run, and the
+    /// version of such a run is in this process alone (C102, piece 5.2e1).
+    /// Each is ended as failed with `node.draining`, and the deployment
+    /// that waits for it fails with that code. A run whose version is
+    /// stored while another member holds the space is left: that holder
+    /// takes it. How many were ended.
+    pub async fn fail_waiting_deployments(&self) -> usize {
+        let inner = &self.inner;
+        let me = self.node_id();
+        let Ok(runs) = inner.store.list_unfinished_runs().await else {
+            return 0;
+        };
+        let mut failed = 0;
+        for run in runs {
+            if run.state != RunState::Queued
+                || !matches!(run.trigger, RunTrigger::Deploy | RunTrigger::Rollback)
+                || run.node_id != me
+            {
+                continue;
+            }
+            let taken_elsewhere =
+                matches!(
+                    inner.store.holder_of(run.space_id).await,
+                    Ok(Some(holder)) if holder.as_str() != me.as_str()
+                ) && matches!(inner.store.version(run.version_id).await, Ok(Some(_)));
+            if taken_elsewhere {
+                continue;
+            }
+            let ending = Ending::failed(
+                ErrorCode::NodeDraining,
+                openseat_exec::set::DRAINING_MESSAGE,
+            );
+            match self.record_end(run.id, ending).await {
+                Ok(Some(_)) => failed += 1,
+                Ok(None) => {}
+                Err(e) => tracing::warn!(run = %run.id, "the run was not ended: {e}"),
+            }
+        }
+        failed
     }
 
     /// At the deadline of a drain: cancels the runs this node is running

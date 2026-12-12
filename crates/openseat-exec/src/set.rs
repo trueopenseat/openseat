@@ -306,7 +306,14 @@ pub struct Backends {
     /// the work gate, or, when this is set, this one, which a node that
     /// drains still passes, so that it can end what it has (piece 5.2e1).
     wind_down_gate: std::sync::OnceLock<WorkGate>,
+    /// Whether the member drains: a step that is not begun then is
+    /// refused with `node.draining`, not as a database that is lost.
+    drain_gate: std::sync::OnceLock<WorkGate>,
 }
+
+/// What a client is told when a step is refused because the node drains.
+pub const DRAINING_MESSAGE: &str =
+    "this node is draining and takes no new work; ask again, another node takes it";
 
 /// What [`Backends::gate_work`] asks: whether the Hub may work now.
 pub type WorkGate = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -365,6 +372,7 @@ impl Backends {
             ),
             work_gate: std::sync::OnceLock::new(),
             wind_down_gate: std::sync::OnceLock::new(),
+            drain_gate: std::sync::OnceLock::new(),
         })
     }
 
@@ -384,6 +392,12 @@ impl Backends {
     /// asked: they begin nothing. Set once.
     pub fn gate_work(&self, gate: WorkGate) {
         let _ = self.work_gate.set(gate);
+    }
+
+    /// Sets what tells that the member drains, so that a refused step says
+    /// so (`node.draining`). Set once.
+    pub fn gate_draining(&self, gate: WorkGate) {
+        let _ = self.drain_gate.set(gate);
     }
 
     /// Sets what the finish and the removal of a run ask instead of the
@@ -416,6 +430,13 @@ impl Backends {
     fn may_begin(&self, step: &str, name: &str) -> Result<()> {
         if self.work_gate.get().is_none_or(|gate| gate()) {
             return Ok(());
+        }
+        if self.drain_gate.get().is_some_and(|gate| gate()) {
+            tracing::info!(
+                backend = %name,
+                "{step} was not begun: this node is draining and takes no new work"
+            );
+            return Err(Error::new(ErrorCode::NodeDraining, DRAINING_MESSAGE));
         }
         tracing::warn!(
             backend = %name,

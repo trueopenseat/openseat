@@ -129,6 +129,11 @@ async fn drain(
         if deadline.is_none() && started.elapsed() < Duration::from_secs(30) {
             deadline = deadline_of(app, &id).await;
         }
+        // What was not done at the start of the drain is done now: the
+        // leases the node still holds, and the deployments that wait for
+        // a run this node will not start.
+        app.deployer.give_up_leases().await;
+        app.deployer.fail_waiting_deployments().await;
         let over = deadline.is_some_and(|at| Instant::now() >= at);
         let empty = if over {
             if !said_deadline {

@@ -235,6 +235,9 @@ pub(crate) struct Inner<S> {
     /// Set while the node drains (stage 5, piece 5.2e1): it takes none
     /// of the leases of the cluster, and holds none.
     pub(crate) draining: std::sync::atomic::AtomicBool,
+    /// The leases (by their place in the list of `begin_drain`) that the
+    /// draining node has given up: asked again until each is.
+    pub(crate) leases_given_up: std::sync::atomic::AtomicU8,
     /// Held while held archives are stored, claimed, expired, dropped or
     /// swept, while a deployment takes its space's lock, and while the
     /// clean-up deletes a space without a type (stage 3b). Never taken
@@ -400,6 +403,12 @@ impl<S> Deployer<S> {
         self.inner.backends.gate_wind_down(gate);
     }
 
+    /// Sets what tells that the node drains, so that a step that is not
+    /// begun says so (`node.draining`). Set once.
+    pub fn gate_draining(&self, gate: openseat_dispatch::StartGate) {
+        self.inner.backends.gate_draining(gate);
+    }
+
     /// The node does not drain any more: it is a new member (C109).
     pub fn end_drain(&self) {
         self.inner
@@ -478,6 +487,7 @@ impl<S: Store + 'static> Deployer<S> {
                 converters: Mutex::new(Vec::new()),
                 start_gate: std::sync::OnceLock::new(),
                 draining: std::sync::atomic::AtomicBool::new(false),
+                leases_given_up: std::sync::atomic::AtomicU8::new(0),
                 holding: tokio::sync::Mutex::new(()),
                 retention_gate: tokio::sync::Mutex::new(()),
                 claimed: foreign::Counts::default(),
