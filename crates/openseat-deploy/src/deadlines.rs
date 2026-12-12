@@ -6,15 +6,23 @@
 //! A round that could not move a deadline is tried again after 5 seconds.
 //! The trial of C91 chooses how a timer counts through a suspension; this
 //! loop only says when the deadline is.
+//!
+//! **A second list** (piece 5.2d3, C75). The instances of a space that one
+//! node holds carry the same deadline, so that after the janitor's wait
+//! nothing of a node that went silent is still writing the space's files.
+//! The loop moves them in the same round as the runs: the instances this
+//! node runs of a space whose spec now says one node, which takes in those
+//! that ran before the space was set to it, and those a deadline was armed
+//! for, until they end. An instance of another space has none.
 
 use crate::Deployer;
-use openseat_exec::RunRef;
 use openseat_exec::backend::DeadlineSet;
+use openseat_exec::{InstanceRef, RunRef};
 use openseat_store::model::NodeId;
 use openseat_store::model::Run;
 use openseat_store::repo::Store;
 use openseat_types::api::runs::RunState;
-use openseat_types::id::{InstanceId, RunId};
+use openseat_types::id::{InstanceId, RunId, SpaceId};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,6 +69,16 @@ pub struct HeldRun {
     pub has_deadline: bool,
 }
 
+/// One instance of the second list: the instances of a space that one node
+/// holds (C75).
+pub struct HeldInstance {
+    pub space: SpaceId,
+    pub instance: InstanceRef,
+    pub backend: String,
+    /// A deadline was armed for it before.
+    pub armed: bool,
+}
+
 /// What one round did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Round {
@@ -89,17 +107,80 @@ where
     round
 }
 
+/// Moves the deadline of each instance of the second list. `arm` is the
+/// backend's call.
+pub async fn one_instance_round<F, Fut>(
+    instances: &[HeldInstance],
+    deadline: Duration,
+    grace: Duration,
+    mut arm: F,
+) -> Round
+where
+    F: FnMut(&HeldInstance, Duration, Duration) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let mut round = Round::default();
+    for instance in instances {
+        match arm(instance, deadline, grace).await {
+            Ok(()) => round.moved += 1,
+            Err(_) => round.failed += 1,
+        }
+    }
+    round
+}
+
 impl<S: Store> Deployer<S> {
     /// Says where a run's deadline comes from: from now on a run on a
-    /// backend that stops at one has a deadline from its start (C79).
-    /// Set once; [`start`] does it. Public for tests that run no loop.
+    /// backend that stops at one has a deadline from its start (C79), and
+    /// so has an instance of a space that one node holds (C75). Set once;
+    /// [`start`] does it. Public for tests that run no loop.
     #[doc(hidden)]
     pub fn set_deadline_source(
         &self,
         beat_sent: Arc<dyn Fn() -> Duration + Send + Sync>,
         grace: Duration,
     ) {
+        let for_instances = Arc::clone(&beat_sent);
+        self.inner.dispatcher.deadlines_from(Arc::new(move || {
+            let sent = for_instances();
+            (!sent.is_zero()).then(|| (deadline_at(sent, grace), grace))
+        }));
         let _ = self.inner.deadlines.set(Source { beat_sent, grace });
+    }
+
+    /// The instances this member runs that carry a moving deadline, or
+    /// should: the second list (C75, piece 5.2d3). Those on a backend that
+    /// does not stop at a deadline are left out; they have none.
+    pub fn instances_to_extend(&self) -> Vec<HeldInstance> {
+        self.inner
+            .dispatcher
+            .deadline_targets()
+            .into_iter()
+            .filter(|target| self.inner.backends.moves_deadline(&target.backend))
+            .map(|target| HeldInstance {
+                space: target.space,
+                instance: target.instance,
+                backend: target.backend,
+                armed: target.armed,
+            })
+            .collect()
+    }
+
+    /// Stops the instances of spaces on one node that run on a backend that
+    /// cannot arm a deadline and were never armed: they fail closed (C141(1)).
+    /// Returns how many were stopped.
+    pub fn stop_unarmable_instances(&self) -> usize {
+        self.inner
+            .dispatcher
+            .deadline_targets()
+            .into_iter()
+            .filter(|target| !target.armed && !self.inner.backends.moves_deadline(&target.backend))
+            .filter(|target| {
+                self.inner
+                    .dispatcher
+                    .stop_unarmed(target.space, &target.instance.instance_id)
+            })
+            .count()
     }
 
     /// The runs this member still has going, with the backend of their
@@ -180,8 +261,66 @@ impl<S: Store> Deployer<S> {
     where
         S: 'static,
     {
-        let runs = self.runs_to_extend(me).await?;
         let deadline = deadline_at(beat_sent, grace);
+        self.stop_unarmable_instances();
+        let instances = self.instances_to_extend();
+        let backends = Arc::clone(&self.inner.backends);
+        let dispatcher = self.inner.dispatcher.clone();
+        let again = one_instance_round(&instances, deadline, grace, |held, deadline, grace| {
+            let backends = Arc::clone(&backends);
+            let dispatcher = dispatcher.clone();
+            let space = held.space;
+            let target = held.instance.clone();
+            let name = held.backend.clone();
+            let was_armed = held.armed;
+            async move {
+                match backends
+                    .move_instance_deadline(&name, &target, deadline, grace)
+                    .await
+                {
+                    Ok(DeadlineSet::Armed) => {
+                        dispatcher.deadline_armed(space, &target.instance_id);
+                        Ok(())
+                    }
+                    // Not going, or over: nothing holds a deadline. One
+                    // that never had one is stopped, as it must not run
+                    // on without (C141(1)); the scaler starts another,
+                    // which is armed as it starts.
+                    Ok(DeadlineSet::NotGoing) => {
+                        if !was_armed && dispatcher.stop_unarmed(space, &target.instance_id) {
+                            tracing::warn!(
+                                instance = %target.instance_id.as_str(),
+                                "an instance of a space on one node had no deadline and cannot \
+                                 be given one: it was stopped"
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            instance = %target.instance_id.as_str(),
+                            backend = %name,
+                            "the deadline of the instance was not moved: {}",
+                            error.message
+                        );
+                        // One that never had a deadline does not run on
+                        // without (C141(1)).
+                        if !was_armed && dispatcher.stop_unarmed(space, &target.instance_id) {
+                            tracing::warn!(
+                                instance = %target.instance_id.as_str(),
+                                "an instance of a space on one node had no deadline and the \
+                                 backend refused one: it was stopped"
+                            );
+                        }
+                        Err(error.to_string())
+                    }
+                }
+            }
+        })
+        .await;
+        // The runs come after: a store that cannot be read must not skip
+        // the instances (C141(1)).
+        let runs = self.runs_to_extend(me).await?;
         let backends = Arc::clone(&self.inner.backends);
         let deployer = self.clone();
         let holder = me.to_owned();
@@ -228,7 +367,10 @@ impl<S: Store> Deployer<S> {
             }
         })
         .await;
-        Ok(round)
+        Ok(Round {
+            moved: round.moved + again.moved,
+            failed: round.failed + again.failed,
+        })
     }
 }
 

@@ -169,6 +169,12 @@ pub enum Call {
         deadline: Duration,
         grace: Duration,
     },
+    /// `move_instance_deadline` (C75).
+    MoveInstanceDeadline {
+        instance: InstanceId,
+        deadline: Duration,
+        grace: Duration,
+    },
     FinishRun {
         run: RunId,
         keep_output: bool,
@@ -2043,6 +2049,38 @@ impl Backend for FakeBackend {
             .runs
             .get(&run.run_id)
             .is_some_and(|held| held.status == RunStatus::Running);
+        Ok(if going {
+            DeadlineSet::Armed
+        } else {
+            DeadlineSet::NotGoing
+        })
+    }
+
+    async fn move_instance_deadline(
+        &self,
+        instance: &InstanceRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<crate::backend::DeadlineSet> {
+        use crate::backend::DeadlineSet;
+        self.lock().calls.push(Call::MoveInstanceDeadline {
+            instance: instance.instance_id.clone(),
+            deadline,
+            grace,
+        });
+        while self.lock().held_deadlines {
+            tokio::task::yield_now().await;
+        }
+        if let Some(error) = self.lock().failing_deadlines.clone() {
+            return Err(error);
+        }
+        // As a real backend: an instance that is not there, or has ended,
+        // has nothing to hold a deadline.
+        let going = self
+            .lock()
+            .instances
+            .get(&instance.instance_id)
+            .is_some_and(|held| held.exited.is_none());
         Ok(if going {
             DeadlineSet::Armed
         } else {

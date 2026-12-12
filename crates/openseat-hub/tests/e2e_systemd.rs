@@ -1327,6 +1327,109 @@ fn on_postgres_a_run_whose_hub_was_killed_is_stopped_at_its_deadline_and_recorde
     delete_job_space(&hub, space);
 }
 
+/// The timers of deadlines bound to the unit of an instance.
+fn instance_timers(instance: &str) -> String {
+    systemctl(&[
+        "list-timers",
+        "--all",
+        "--no-legend",
+        &format!("dl-openseat-i-{instance}-*"),
+    ])
+}
+
+/// [5.2d3, C75, C91] On PostgreSQL an instance of a space whose project
+/// says `nodes = "one"` has a timer of a deadline in the service manager
+/// as soon as it is ready, and an instance of another space has none. A
+/// version deployed after the space was set to one node has one too.
+/// Runs on a booted host only; it was written without one and has not
+/// been run.
+#[test]
+fn on_postgres_an_instance_of_a_space_on_one_node_has_a_deadline_and_another_has_none() {
+    let Some(host) = host_or_skip() else {
+        return;
+    };
+    if !common::on_postgres() {
+        eprintln!("skipped: this test needs PostgreSQL");
+        return;
+    }
+    let hub = serving_hub_with(
+        &host,
+        "\n[cluster]\nnode_timeout = \"25s\"\nrun_grace = \"2m\"\n",
+    );
+    let single = init(&hub, "fastapi", "single-on-systemd");
+    set_in_project(&single, "capacity", "nodes", "one");
+    deploy(&hub, &single);
+    let plain = init(&hub, "fastapi", "plain-on-systemd");
+    deploy(&hub, &plain);
+    let one = ready_instance(&hub, "single-on-systemd");
+    let any = ready_instance(&hub, "plain-on-systemd");
+    // The first deadline is armed as the instance starts; the Hub's next
+    // round, at most a minute later, moves it.
+    hub.wait_for("a timer of a deadline", Duration::from_secs(70), || {
+        (!instance_timers(&one).trim().is_empty()).then_some(())
+    });
+    assert!(
+        instance_timers(&any).trim().is_empty(),
+        "a timer for an instance of a space on any node: {}",
+        instance_timers(&any)
+    );
+    // A space that was on any node and is set to one has a timer for the
+    // instance of the version deployed after.
+    set_in_project(&plain, "capacity", "nodes", "one");
+    deploy(&hub, &plain);
+    let later = ready_instance(&hub, "plain-on-systemd");
+    hub.wait_for("a timer of a deadline", Duration::from_secs(70), || {
+        (!instance_timers(&later).trim().is_empty()).then_some(())
+    });
+}
+
+/// [5.2d3, C75, C91, C95] On PostgreSQL with the shortest grace the Hub of
+/// a node that holds a space on one node is killed alone. Nobody extends
+/// the deadline of the instance, so the host stops its unit within the
+/// grace and the stop, and the Hub started again finds it gone. Runs on a
+/// booted host only; it was written without one and has not been run. The
+/// line with a second node, where the other node's instance starts only
+/// after the unit is gone, needs units of two nodes on one host, which
+/// this harness does not make: the harness's `cluster_limits` has the
+/// timing with the process backend, and this test the unit.
+#[test]
+fn on_postgres_the_instance_of_a_space_on_one_node_whose_hub_was_killed_is_stopped_at_its_deadline()
+{
+    let Some(host) = host_or_skip() else {
+        return;
+    };
+    if !common::on_postgres() {
+        eprintln!("skipped: this test needs PostgreSQL");
+        return;
+    }
+    let mut hub = serving_hub_with(
+        &host,
+        "\n[cluster]\nnode_timeout = \"25s\"\nrun_grace = \"2m\"\n",
+    );
+    let space = "single-killed-on-systemd";
+    let dir = init(&hub, "fastapi", space);
+    set_in_project(&dir, "capacity", "nodes", "one");
+    deploy(&hub, &dir);
+    let instance = ready_instance(&hub, space);
+    hub.wait_for("a timer of a deadline", Duration::from_secs(70), || {
+        (!instance_timers(&instance).trim().is_empty()).then_some(())
+    });
+    let unit = format!("openseat-i-{instance}.service");
+
+    hub.kill();
+    let killed = Instant::now();
+    let mut ended = false;
+    while killed.elapsed() < Duration::from_secs(150) {
+        if !systemctl(&["is-active", &unit]).trim().eq("active") {
+            ended = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    assert!(ended, "the unit was not stopped at its deadline");
+    hub.start();
+}
+
 #[test]
 fn a_document_is_rendered_in_a_unit_and_served_and_hostile_output_is_refused() {
     let Some(host) = host_or_skip() else {

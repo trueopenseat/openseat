@@ -1947,6 +1947,7 @@ async fn the_first_page_of_a_one_node_space_waits_for_the_claim() {
     let places = Places::default();
     let h = Hub::new();
     let _node = h.join(&places, None);
+    h.d.allow_one_node_without_deadline();
     let app = one();
     wanted(&h, &app, "h1").await;
     places.claims(Claims::Held);
@@ -1989,6 +1990,7 @@ async fn the_first_page_of_the_holder_does_not_wait_the_second() {
     let places = Places::default();
     let h = Hub::new();
     let _node = h.join(&places, None);
+    h.d.allow_one_node_without_deadline();
     let app = service(4).tune(|s| {
         s.capacity.nodes = Some(openseat_types::settings::Nodes::One);
     });
@@ -2002,4 +2004,123 @@ async fn the_first_page_of_the_holder_does_not_wait_the_second() {
         "the holder's first page waited for a claim that was granted"
     );
     assert!(!matches!(page.await.unwrap(), Acquired::AtCapacity(_)));
+}
+
+fn one_node_service() -> App {
+    service(4).tune(|s| {
+        s.capacity.nodes = Some(openseat_types::settings::Nodes::One);
+    })
+}
+
+fn can_arm(h: &Hub) {
+    let mut caps = openseat_exec::backend::Backend::capabilities(&h.fake);
+    caps.moving_deadline = true;
+    h.fake.set_capabilities(caps);
+    h.d.deadlines_from(std::sync::Arc::new(|| {
+        Some((Duration::from_secs(1_120), Duration::from_secs(120)))
+    }));
+}
+
+fn starts_of(h: &Hub) -> usize {
+    h.fake
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, openseat_exec::fake::Call::Start { .. }))
+        .count()
+}
+
+/// [5.2d3, C141(1), H1] Where nodes share places, a space on one node does
+/// not start on a backend that cannot stop an instance at a deadline, even
+/// where a deadline source is there: no claim is made, so the node does not
+/// hold the space, and nothing runs.
+#[tokio::test]
+async fn a_backend_that_cannot_arm_a_deadline_never_starts_a_space_on_one_node() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    h.d.deadlines_from(std::sync::Arc::new(|| {
+        Some((Duration::from_secs(1_120), Duration::from_secs(120)))
+    }));
+    let app = one_node_service();
+    wanted(&h, &app, "h1").await;
+    let _page = asking_a_page(&h, &app);
+    h.run(secs(10)).await;
+    assert_eq!(starts_of(&h), 0, "an instance was started");
+    assert!(claims(&places).is_empty(), "a claim was made");
+    assert!(h.in_state(app.space, InstanceState::Ready).is_empty());
+}
+
+/// [5.2d3, C141(1), H1] The same with a backend that can arm but a node
+/// that has no deadline to give yet: nothing starts, no claim is made.
+#[tokio::test]
+async fn a_node_with_no_deadline_to_give_yet_does_not_start_a_space_on_one_node() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    let mut caps = openseat_exec::backend::Backend::capabilities(&h.fake);
+    caps.moving_deadline = true;
+    h.fake.set_capabilities(caps);
+    let app = one_node_service();
+    wanted(&h, &app, "h1").await;
+    let _page = asking_a_page(&h, &app);
+    h.run(secs(10)).await;
+    assert_eq!(starts_of(&h), 0, "an instance was started");
+    assert!(claims(&places).is_empty(), "a claim was made");
+}
+
+/// [5.2d3, C141(1), H1] An instance whose first deadline is refused is
+/// stopped at once, and none is ready.
+#[tokio::test]
+async fn an_instance_whose_first_deadline_is_refused_is_stopped() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    can_arm(&h);
+    h.fake.fail_deadlines(Some(Error::new(
+        ErrorCode::InstanceLost,
+        "scripted fault: the helper is not there",
+    )));
+    let app = one_node_service();
+    wanted(&h, &app, "h1").await;
+    let _page = asking_a_page(&h, &app);
+    h.run(secs(10)).await;
+    assert!(starts_of(&h) >= 1, "the instance was never started");
+    // The first instance is stopped by the start itself and again by the
+    // crash path that follows: two stops, both with no grace. A start that
+    // left the first stop out would show one.
+    let first = h
+        .fake
+        .calls()
+        .into_iter()
+        .find_map(|call| match call {
+            openseat_exec::fake::Call::Start { instance } => Some(instance),
+            _ => None,
+        })
+        .unwrap();
+    let stops: Vec<_> = h
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            openseat_exec::fake::Call::Stop { instance, grace } if instance == first => Some(grace),
+            _ => None,
+        })
+        .collect();
+    assert!(stops.len() >= 2, "{stops:?}");
+    assert!(stops.iter().all(|g| g.is_zero()), "{stops:?}");
+    assert!(h.in_state(app.space, InstanceState::Ready).is_empty());
+}
+
+/// [5.2d3] The same space with a deadline that is armed is ready.
+#[tokio::test]
+async fn an_instance_whose_first_deadline_is_armed_is_ready() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    can_arm(&h);
+    let app = one_node_service();
+    wanted(&h, &app, "h1").await;
+    let _page = asking_a_page(&h, &app);
+    h.run(secs(10)).await;
+    assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
 }

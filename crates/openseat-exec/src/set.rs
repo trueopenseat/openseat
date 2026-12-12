@@ -619,6 +619,40 @@ impl Backends {
         named.backend.move_run_deadline(run, deadline, grace).await
     }
 
+    /// Moves one instance's deadline on the backend `name` (C75, piece
+    /// 5.2d3). A backend this Hub does not have is skipped.
+    pub async fn move_instance_deadline(
+        &self,
+        name: &str,
+        instance: &InstanceRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<crate::backend::DeadlineSet> {
+        let Some(named) = self.get(name) else {
+            return Ok(crate::backend::DeadlineSet::NotGoing);
+        };
+        named
+            .backend
+            .move_instance_deadline(instance, deadline, grace)
+            .await
+    }
+
+    /// Tells the backend `name` the first deadline of an instance before
+    /// its start (C75, piece 5.2d3).
+    pub fn deadline_before_start(
+        &self,
+        name: &str,
+        instance: &openseat_types::id::InstanceId,
+        deadline: Duration,
+        grace: Duration,
+    ) {
+        if let Some(named) = self.get(name) {
+            named
+                .backend
+                .deadline_before_start(instance, deadline, grace);
+        }
+    }
+
     pub fn default_name(&self) -> &str {
         &self.default
     }

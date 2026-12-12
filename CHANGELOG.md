@@ -11849,6 +11849,52 @@ instance on one node.
 - Tests: the first arming answered "not going" (`jobs.rs`), the note and
   the shim's start check, two units arming at once, a hung command.
 
+### Stage 5, piece 5.2d3: a space on one node can be taken over (C75, C95, C157)
+
+- **The janitor frees the holder of a member that is gone**, after the wait
+  that it keeps for the member's runs, counted on the database's clock and
+  on its own (C95). It records `space.holder_freed`. A member that ended
+  with nothing running is freed at once. The new store call
+  `free_ended_holder` frees a space only for a member that has ended and
+  under the janitor's lease; `spaces_held_by` lists what a member holds.
+- **An instance of a space whose settings say one node has a moving
+  deadline**, as a run has: the helper arms a timer on the instance's unit
+  (the helper already took instance units), and a podman instance has a
+  `deadline` file in the Hub's socket directory, which its shim reads. The
+  node moves it on in the round it makes for runs, also for an instance that
+  ran before the space was set to `"one"`, and until it ends once one was
+  armed. The trait `Backend` has `move_instance_deadline`.
+- **A node that wakes after it was declared gone stops the instances of a
+  space that another member holds**, in the step of its rejoin that comes
+  before it is `active`, with no drain. The comparison of places cannot do it
+  there, as a joining member writes none.
+- **Fix round (H1, H2, M1, M2).** A space on one node fails closed where
+  nodes share a database: a backend that cannot stop an instance at a
+  deadline never starts it and claims no place; an instance whose first
+  deadline is not armed is stopped; one found without one is stopped in the
+  next round. A podman instance has its deadline file before its container
+  is made. A node that rejoins reads the holder of every space it has an
+  instance of, stops what it does not hold (also where nobody holds the
+  space, or the holder cannot be read), and waits for the stop; if that
+  fails it does not become active.
+- **Second fix round (M-1 to M-4).** A node that rejoins and finds the
+  space without a holder reads the space's own `nodes` setting from the
+  database (the new store call `own_nodes_of`) and stops the instances when
+  it says `"one"` or cannot be read; its own copy of the spec is used only
+  when the database has no answer. Those instances, and an instance that
+  was never armed, are stopped with no grace, as a crash does, so the
+  wait of 30 seconds is long enough. The round of deadlines stops the
+  never-armed instances before it reads the runs, and also when the
+  backend refuses the first deadline or has none to give. An instance that
+  crashed counts as live until it is retired, in the list of instances to
+  stop and in the wait. A failed stop after a failed first arming is
+  logged, and the place is kept until a stop is confirmed. A podman
+  instance whose start failed leaves no deadline entry behind.
+- Tests: the store case, the janitor's, the instance deadlines on the fake
+  backend, and the backend lifecycle case. Written and not run where there
+  is no host: the instance's timer and the killed Hub on systemd, the
+  container's file on podman.
+
 ### Stage 5, piece 5.2d2, after the merge (C154)
 
 - **The helper counts the time left after it holds the unit's lock.**

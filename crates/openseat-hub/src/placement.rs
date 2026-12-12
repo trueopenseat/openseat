@@ -206,6 +206,122 @@ pub async fn compare_once(dispatcher: &Dispatcher) {
     }
 }
 
+/// Whether this member keeps its instances of a space after a rejoin
+/// (C75, C95, piece 5.2d3), from what the store says. The holder row
+/// decides: this member holds it, keep; another does, stop. With no holder
+/// the space's own `nodes` setting in the database decides (this node's
+/// spec may be old): `"one"` stops, `"any"` keeps, and where the space says
+/// nothing of its own the node's spec decides. Whatever cannot be read
+/// stops: a node does not guess.
+pub fn keeps_after_rejoin<E, F>(
+    holder: std::result::Result<Option<openseat_store::model::NodeId>, E>,
+    own: impl FnOnce() -> std::result::Result<Option<openseat_types::settings::Nodes>, F>,
+    spec_says_one: bool,
+    me: &openseat_store::model::NodeId,
+) -> bool {
+    use openseat_types::settings::Nodes;
+    match holder {
+        Ok(Some(holder)) => holder == *me,
+        Ok(None) => match own() {
+            Ok(Some(Nodes::One)) => false,
+            Ok(Some(_)) => true,
+            Ok(None) => !spec_says_one,
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
+/// Waits until `left` says none, up to `limit`. `Err(how many)` when some
+/// are still there then.
+pub async fn wait_until_gone(
+    limit: Duration,
+    mut left: impl FnMut() -> usize,
+) -> std::result::Result<(), usize> {
+    let started = std::time::Instant::now();
+    loop {
+        let now = left();
+        if now == 0 {
+            return Ok(());
+        }
+        if started.elapsed() >= limit {
+            return Err(now);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Stops, at once with no grace and without draining, the instances this
+/// node runs of a space that this member does not keep (see
+/// [`keeps_after_rejoin`]), and waits until they are retired (C75, C95,
+/// piece 5.2d3). A node that was declared gone and woke may run what
+/// another node took over; it must stop it before it is active, and the
+/// comparison of places cannot, as it writes and a joining member may not.
+/// An instance counts until it is retired, one that crashed included.
+/// Answers `Err(how many)` when instances are still there after the limit.
+pub async fn stop_held_elsewhere(
+    dispatcher: &Dispatcher,
+    store: &HubStore,
+    me: &openseat_store::model::NodeId,
+) -> std::result::Result<(), usize> {
+    stop_held_elsewhere_within(dispatcher, store, me, STOP_WAIT).await
+}
+
+/// [`stop_held_elsewhere`] with the time it waits.
+pub async fn stop_held_elsewhere_within(
+    dispatcher: &Dispatcher,
+    store: &HubStore,
+    me: &openseat_store::model::NodeId,
+    limit: Duration,
+) -> std::result::Result<(), usize> {
+    let mut keeps: std::collections::BTreeMap<SpaceId, bool> = std::collections::BTreeMap::new();
+    let mut stopping = Vec::new();
+    for (space, instance, one) in dispatcher.live_instances_with_nodes() {
+        let keep = match keeps.get(&space) {
+            Some(keep) => *keep,
+            None => {
+                let holder = store.holder_of(space).await;
+                if let Err(e) = &holder {
+                    tracing::warn!(%space, "the holder of the space cannot be read now: {e}");
+                }
+                let own = match &holder {
+                    Ok(None) => Some(store.own_nodes_of(space).await),
+                    _ => None,
+                };
+                let keep = keeps_after_rejoin(
+                    holder,
+                    || own.unwrap_or(Ok::<_, openseat_store::StoreError>(None)),
+                    one,
+                    me,
+                );
+                keeps.insert(space, keep);
+                keep
+            }
+        };
+        if !keep {
+            dispatcher.stop_instance_now(space, &instance);
+            stopping.push((space, instance));
+        }
+    }
+    if stopping.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!(
+        stopped = stopping.len(),
+        "instances of spaces this member does not keep were stopped"
+    );
+    wait_until_gone(limit, || {
+        stopping
+            .iter()
+            .filter(|(space, instance)| dispatcher.instance_present(*space, instance))
+            .count()
+    })
+    .await
+}
+
+/// How long a rejoin waits for the instances it stopped to be retired.
+const STOP_WAIT: Duration = Duration::from_secs(30);
+
 /// One look at the free slots the nodes publish for the spaces this node
 /// has instances of (stage 5, piece 5.2c2): where they sum to less than
 /// the space's `spare_slots`, the node may add one. What the nodes
@@ -284,4 +400,96 @@ pub fn start(dispatcher: Dispatcher, store: HubStore, respec: Respec) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod rejoin_tests {
+    use super::*;
+    use openseat_store::model::NodeId;
+    use openseat_types::settings::Nodes;
+
+    fn me() -> NodeId {
+        NodeId("me".to_owned())
+    }
+
+    fn read_ok(holder: Option<&str>) -> std::result::Result<Option<NodeId>, String> {
+        Ok(holder.map(|h| NodeId(h.to_owned())))
+    }
+
+    #[test]
+    fn another_member_s_space_is_not_kept_and_this_member_s_is() {
+        let none = || Ok::<_, String>(None);
+        assert!(!keeps_after_rejoin(
+            read_ok(Some("other")),
+            none,
+            false,
+            &me()
+        ));
+        assert!(keeps_after_rejoin(read_ok(Some("me")), none, true, &me()));
+    }
+
+    #[test]
+    fn a_holder_that_cannot_be_read_is_not_kept() {
+        let none = || Ok::<_, String>(None);
+        assert!(!keeps_after_rejoin(
+            Err("read".to_owned()),
+            none,
+            false,
+            &me()
+        ));
+    }
+
+    #[test]
+    fn with_no_holder_the_database_decides_before_the_nodes_own_spec() {
+        // The node's spec says any, the database says one: stopped.
+        assert!(!keeps_after_rejoin(
+            read_ok(None),
+            || Ok::<_, String>(Some(Nodes::One)),
+            false,
+            &me()
+        ));
+        // The node's spec says one, the database says any: kept.
+        assert!(keeps_after_rejoin(
+            read_ok(None),
+            || Ok::<_, String>(Some(Nodes::Any)),
+            true,
+            &me()
+        ));
+        // The space says nothing of its own: the spec decides.
+        assert!(!keeps_after_rejoin(
+            read_ok(None),
+            || Ok::<_, String>(None),
+            true,
+            &me()
+        ));
+        assert!(keeps_after_rejoin(
+            read_ok(None),
+            || Ok::<_, String>(None),
+            false,
+            &me()
+        ));
+        // The setting cannot be read: stopped.
+        assert!(!keeps_after_rejoin(
+            read_ok(None),
+            || Err::<Option<Nodes>, _>("read".to_owned()),
+            false,
+            &me()
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_wait_ends_when_none_is_left_and_gives_the_count_at_the_limit() {
+        assert_eq!(wait_until_gone(Duration::from_secs(1), || 0).await, Ok(()));
+        let mut calls = 0;
+        let done = wait_until_gone(Duration::from_secs(1), || {
+            calls += 1;
+            if calls > 2 { 0 } else { 3 }
+        })
+        .await;
+        assert_eq!(done, Ok(()));
+        assert_eq!(
+            wait_until_gone(Duration::from_millis(120), || 2).await,
+            Err(2)
+        );
+    }
 }

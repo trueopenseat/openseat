@@ -780,37 +780,19 @@ impl Backend for SystemdBackend {
         deadline: Duration,
         grace: Duration,
     ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
-        use crate::backend::DeadlineSet;
-        let unit = run_unit(&run.instance_id);
-        let client = Arc::clone(&self.client);
-        let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
-        let can_arm = &self.can_arm;
-        async move {
-            // What the backend says it can do and what it does agree: until
-            // the helper has answered that it can arm, nothing is armed and
-            // the answer is that nothing is going to hold a deadline.
-            if !can_arm.load(std::sync::atomic::Ordering::SeqCst) {
-                return Ok(DeadlineSet::NotGoing);
-            }
-            match client.set_deadline(unit, deadline_ms, grace).await {
-                Ok(_) => Ok(DeadlineSet::Armed),
-                // The unit is not going: it is not started yet, it ended,
-                // or the host was restarted. Nothing was armed, and the
-                // caller must not take this for success (C151(1)).
-                Err(HelperError::Refused {
-                    code: HelperErrorCode::NotFound,
-                    ..
-                }) => Ok(DeadlineSet::NotGoing),
-                Err(error) => {
-                    // A helper of the release before does not arm; from
-                    // now on the backend says so.
-                    if error.is_unsupported_version() {
-                        can_arm.store(false, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    Err(Error::from(error))
-                }
-            }
-        }
+        self.arm_unit(run_unit(&run.instance_id), deadline, grace)
+    }
+
+    /// The same timer, for the instance's unit: the helper arms it on a
+    /// run, a build or an instance unit of the Hub's own (C75, piece
+    /// 5.2d3).
+    fn move_instance_deadline(
+        &self,
+        instance: &InstanceRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
+        self.arm_unit(instance_unit(&instance.instance_id), deadline, grace)
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
@@ -1352,6 +1334,46 @@ impl SystemdBackend {
             connect::open_socket(&self.layout.instance_run_dir(instance), SOCKET_NAME, owner)
                 .is_ok()
         })
+    }
+
+    /// Asks the helper to arm the deadline of `unit`: the answer says
+    /// whether a timer holds it (C91, C151(1)).
+    fn arm_unit(
+        &self,
+        unit: String,
+        deadline: Duration,
+        grace: Duration,
+    ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
+        use crate::backend::DeadlineSet;
+        let client = Arc::clone(&self.client);
+        let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
+        let can_arm = &self.can_arm;
+        async move {
+            // What the backend says it can do and what it does agree: until
+            // the helper has answered that it can arm, nothing is armed and
+            // the answer is that nothing is going to hold a deadline.
+            if !can_arm.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(DeadlineSet::NotGoing);
+            }
+            match client.set_deadline(unit, deadline_ms, grace).await {
+                Ok(_) => Ok(DeadlineSet::Armed),
+                // The unit is not going: it is not started yet, it ended,
+                // or the host was restarted. Nothing was armed, and the
+                // caller must not take this for success (C151(1)).
+                Err(HelperError::Refused {
+                    code: HelperErrorCode::NotFound,
+                    ..
+                }) => Ok(DeadlineSet::NotGoing),
+                Err(error) => {
+                    // A helper of the release before does not arm; from
+                    // now on the backend says so.
+                    if error.is_unsupported_version() {
+                        can_arm.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Err(Error::from(error))
+                }
+            }
+        }
     }
 
     /// The unit's Hub socket directory, if the Hub made one for it.

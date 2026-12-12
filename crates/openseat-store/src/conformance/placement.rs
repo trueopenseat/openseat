@@ -1392,6 +1392,131 @@ pub async fn the_minimum_is_spread_among<S: Store>(store: &S, members: [Member; 
     }
 }
 
+/// [C75, C157, 5.2d3] The holder of a space whose member is ended is freed
+/// by the janitor's call and by nothing else: not while the member is
+/// active, not by another member's name, not without the lease. The row's
+/// number rises and the event `space.holder_freed` is recorded once, with
+/// the freeing, and a second call changes nothing. A member that left with
+/// nothing running is freed the same way.
+pub async fn an_ended_holder_is_freed_under_the_janitor_s_lease<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let gamma = further(store, "gamma", &alpha).await;
+    let lease = janitor(store, &alpha).await;
+    let site = a_space(store, "site").await;
+    let other = a_space(store, "other").await;
+    let one = VersionId::new();
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&beta, site, one, true))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&gamma, other, one, true))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert_eq!(store.spaces_held_by(&beta.id).await.unwrap(), vec![site]);
+    assert_eq!(store.spaces_held_by(&alpha.id).await.unwrap(), Vec::new());
+    // A member that is not ended is not freed, by itself or by another.
+    assert!(
+        !store
+            .free_ended_holder(site, &beta.id, &lease)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(beta.id.clone()));
+
+    gone(store, &beta, &lease).await;
+    let revision = store.placement_of(site).await.unwrap().unwrap().revision;
+    assert_eq!(
+        store.holder_of(site).await.unwrap(),
+        Some(beta.id.clone()),
+        "declaring a member gone does not free what it holds"
+    );
+    // Not the holder: nothing changes.
+    assert!(
+        !store
+            .free_ended_holder(site, &alpha.id, &lease)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .free_ended_holder(other, &beta.id, &lease)
+            .await
+            .unwrap()
+    );
+    // Not under the lease: nothing is committed.
+    let not_held = LeaseHeld {
+        fencing: lease.fencing + 1,
+        ..lease.clone()
+    };
+    assert!(matches!(
+        store.free_ended_holder(site, &beta.id, &not_held).await,
+        Err(StoreError::Unavailable(_))
+    ));
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(beta.id.clone()));
+    assert_eq!(
+        store.placement_of(site).await.unwrap().unwrap().revision,
+        revision
+    );
+    // Under it, the holder goes, the number rises, one event is written.
+    assert!(
+        store
+            .free_ended_holder(site, &beta.id, &lease)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.holder_of(site).await.unwrap(), None);
+    assert!(store.spaces_held_by(&beta.id).await.unwrap().is_empty());
+    assert_eq!(
+        store.placement_of(site).await.unwrap().unwrap().revision,
+        revision + 1
+    );
+    assert!(
+        !store
+            .free_ended_holder(site, &beta.id, &lease)
+            .await
+            .unwrap()
+    );
+    let freed: Vec<_> = store
+        .list_events(Some(site), None, 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "space.holder_freed")
+        .collect();
+    assert_eq!(freed.len(), 1, "{freed:?}");
+    assert!(
+        freed[0].detail.to_string().contains(beta.id.as_str()),
+        "{freed:?}"
+    );
+    // Another space of another holder is as it was.
+    assert_eq!(
+        store.holder_of(other).await.unwrap(),
+        Some(gamma.id.clone())
+    );
+    // The space can be held again, by another member.
+    assert_eq!(
+        store.hold_space(site, &alpha.id).await.unwrap(),
+        Some(alpha.id.clone())
+    );
+    // A member that left with nothing running is ended too.
+    assert!(store.leave_member(&gamma.id, false).await.unwrap());
+    assert!(
+        store
+            .free_ended_holder(other, &gamma.id, &lease)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.holder_of(other).await.unwrap(), None);
+}
+
 /// The entries of a `gone` member count for nothing, and those of a
 /// member that left as `stopped_running` for the maximum and the minimum
 /// until it is cleaned (C111). The cleaning deletes a member's entries
@@ -2008,6 +2133,13 @@ pub async fn a_change_to_one_names_the_holder_and_a_change_to_any_frees_it<S: St
         .await
         .unwrap();
     assert_eq!(store.holder_of(site.id).await.unwrap(), None);
+    // The setting is read from the row (a node that rejoins reads it when
+    // the space has no holder), and a space that is not there has none.
+    assert_eq!(
+        store.own_nodes_of(site.id).await.unwrap(),
+        Some(openseat_types::settings::Nodes::One)
+    );
+    assert_eq!(store.own_nodes_of(SpaceId::new()).await.unwrap(), None);
     let wanted = number(store, site.id).await;
     assert_eq!(
         claim(
@@ -2037,6 +2169,10 @@ pub async fn a_change_to_one_names_the_holder_and_a_change_to_any_frees_it<S: St
         .update_title_settings_and_self_access(&any, None)
         .await
         .unwrap();
+    assert_eq!(
+        store.own_nodes_of(site.id).await.unwrap(),
+        Some(openseat_types::settings::Nodes::Any)
+    );
     assert_eq!(store.holder_of(site.id).await.unwrap(), None);
 }
 

@@ -1123,6 +1123,16 @@ async fn build_app(
                 hash.wrapping_mul(31).wrapping_add(u64::from(byte))
             });
             dispatcher.place_with(placement, stale);
+            // A build for testing clusters may run a space on one node on a
+            // backend that has no deadline (the harness has only the process
+            // backend). A release has no such build and no such variable:
+            // its nodes fail closed (C141(1), piece 5.2d3).
+            #[cfg(feature = "cluster-preview")]
+            if std::env::var_os("OPENSEAT_PREVIEW_ONE_NODE_WITHOUT_DEADLINE")
+                .is_some_and(|v| !v.is_empty())
+            {
+                dispatcher.allow_one_node_without_deadline();
+            }
             dispatcher.mix_wait_seed(node_salt);
             deployer.number_specs();
             // What this node publishes of its spaces with each
@@ -1174,6 +1184,7 @@ async fn build_app(
             // The rows of this node that the join gave to take back: the
             // membership keeps the steps, so the steps do not keep it.
             let rows = Arc::downgrade(member);
+            let holding_store = store.clone();
             member.set_rejoin_steps(crate::membership::RejoinSteps {
                 cancel: Box::new(move |earlier| {
                     begun.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1192,6 +1203,7 @@ async fn build_app(
                 joined: Box::new(move |earlier, now| {
                     let deployer = joining.clone();
                     let dispatcher = comparing.clone();
+                    let holders = holding_store.clone();
                     let changes =
                         std::mem::take(&mut *changes.lock().unwrap_or_else(|e| e.into_inner()));
                     became.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1231,6 +1243,24 @@ async fn build_app(
                         // it: those there is room for are kept, the rest
                         // stopped newest first, with `space.over_limit`.
                         crate::placement::compare_once(&dispatcher).await;
+                        // A space another member holds, or that nobody
+                        // does, is not run here: its instances stop before
+                        // this member is active (C75, C95), and the step
+                        // waits for them to be over. A joining member
+                        // writes no place, so the comparison above may not
+                        // reach them.
+                        crate::placement::stop_held_elsewhere(
+                            &dispatcher,
+                            &holders,
+                            &openseat_store::model::NodeId(now.as_str().to_owned()),
+                        )
+                        .await
+                        .map_err(|left| {
+                            format!(
+                                "{left} instances of spaces another member may hold are not \
+                                 stopped yet"
+                            )
+                        })
                     })
                 }),
                 refused: Box::new(move || {

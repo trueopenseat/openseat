@@ -52,6 +52,14 @@ impl Backend for Scripted {
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
         Backend::start(&self.fake, spec).await
     }
+    async fn move_instance_deadline(
+        &self,
+        instance: &InstanceRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<openseat_exec::backend::DeadlineSet> {
+        Backend::move_instance_deadline(&self.fake, instance, deadline, grace).await
+    }
     async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
         if self.stop_fails.load(Ordering::SeqCst) {
             return Err(fault("stop"));
