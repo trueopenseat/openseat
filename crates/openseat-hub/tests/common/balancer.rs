@@ -47,6 +47,41 @@
 //!     [`Balancer::browser_at`], and its cookies are not kept apart by
 //!     host.
 //! *   It speaks no TLS.
+//!
+//! **The ALB-like mode** ([`Mode::Alb`], [`BalancerOptions::alb`]; stage
+//! 5.2, piece 5.2e1, C161 and C162). The balancer then behaves as an AWS
+//! Application Load Balancer does, as far as a Hub can tell, and a node can
+//! no longer choose where a browser goes:
+//!
+//! *   **Stickiness is the balancer's own.** The cookie is `AWSALB`, its
+//!     value an opaque token the balancer made and keeps the meaning of
+//!     (as ALB's is encrypted), and it is duration-based (`Max-Age`). A
+//!     value the balancer did not issue, such as one a node wrote, counts for
+//!     nothing, whatever node it names: the browser is a new one, and the
+//!     balancer gives it a cookie of its own. A node can lose a browser its
+//!     stickiness, never send it to a node it chooses. The balancer's own
+//!     `Set-Cookie` comes after any the node sent in the same answer, so it
+//!     wins at the browser.
+//! *   **The health check is ALB's.** The target group's matcher is `200`:
+//!     a `404` (a draining node's answer to a balancer that can read it) is
+//!     as much a failed check as a `503`. Two failed checks take the node
+//!     out, and then its sticky browsers go to another node, which a
+//!     balancer of the plain mode does for `503` only.
+//! *   **The forwarded headers are ALB's.** `X-Forwarded-For` has the
+//!     address the balancer saw appended to what the browser sent (ALB's
+//!     default); `X-Forwarded-Proto` is `https` and `X-Forwarded-Port` `443`,
+//!     as for an HTTPS listener (the harness itself speaks no TLS);
+//!     `X-Forwarded-Host` carries the `Host` (a real ALB leaves `Host` as it
+//!     is and sets no such header, so a Hub that reads either is served
+//!     alike), and `X-Amzn-Trace-Id` is added.
+//! *   Every answer carries `X-Harness-Node` with the name of the node that
+//!     gave it, which a real balancer does not add: a test learns from it
+//!     where a request went.
+//! *   The idle limit is 60 s, ALB's default.
+//!
+//! What the mode does not do: ALB sends to every target when all are
+//! unhealthy (this one answers `503`), spreads over zones, and slow-starts
+//! a node.
 
 #![allow(dead_code)]
 
@@ -71,8 +106,27 @@ pub struct Backend {
     pub port: u16,
 }
 
+/// How the balancer behaves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// The harness's own balancer: a cookie with the node's name, which a
+    /// node may move; `404` keeps a node's browsers.
+    #[default]
+    Plain,
+    /// As an AWS Application Load Balancer behaves (see the module's
+    /// text).
+    Alb,
+}
+
+/// The name of an Application Load Balancer's stickiness cookie.
+pub const ALB_COOKIE: &str = "AWSALB";
+
+/// How long an ALB's stickiness cookie lasts in the harness, in seconds.
+const ALB_STICKY_SECONDS: u64 = 86_400;
+
 #[derive(Clone, Debug)]
 pub struct BalancerOptions {
+    pub mode: Mode,
     pub cookie: String,
     pub ready_path: String,
     /// The time between two rounds of checks.
@@ -87,10 +141,23 @@ pub const IDLE_LIMIT: Duration = Duration::from_secs(75);
 impl Default for BalancerOptions {
     fn default() -> Self {
         BalancerOptions {
+            mode: Mode::Plain,
             cookie: COOKIE.to_owned(),
             ready_path: READY_PATH.to_owned(),
             check_every: Duration::from_secs(2),
             idle_limit: IDLE_LIMIT,
+        }
+    }
+}
+
+impl BalancerOptions {
+    /// The balancer as an Application Load Balancer behaves.
+    pub fn alb() -> Self {
+        BalancerOptions {
+            mode: Mode::Alb,
+            cookie: ALB_COOKIE.to_owned(),
+            idle_limit: Duration::from_secs(60),
+            ..BalancerOptions::default()
         }
     }
 }
@@ -141,6 +208,12 @@ struct State {
     next: usize,
     rounds: u64,
     events: Vec<Event>,
+    /// The tokens of the ALB-like mode's cookie, and the node each names.
+    tokens: std::collections::HashMap<String, usize>,
+    /// Tokens made so far.
+    made: u64,
+    /// Requests sent to each node, other than checks.
+    routed: Vec<u64>,
 }
 
 struct Inner {
@@ -157,6 +230,38 @@ struct Inner {
 impl Inner {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn alb(&self) -> bool {
+        self.options.mode == Mode::Alb
+    }
+
+    /// The node a cookie's value names: in the plain mode the node whose
+    /// name it is, in the ALB-like mode the node of a token the balancer
+    /// made.
+    fn named_by(&self, value: &str) -> Option<usize> {
+        if self.alb() {
+            self.state().tokens.get(value).copied()
+        } else {
+            self.backends.iter().position(|b| b.name == value)
+        }
+    }
+
+    /// A new opaque token that names `node`.
+    fn token_for(&self, node: usize) -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let mut state = self.state();
+        state.made += 1;
+        let made = state.made;
+        let part = |salt: u64| {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u64(made);
+            hasher.write_u64(salt);
+            hasher.finish()
+        };
+        let token = format!("{:016x}{:016x}{:016x}", part(1), part(2), part(3));
+        state.tokens.insert(token.clone(), node);
+        token
     }
 }
 
@@ -191,6 +296,7 @@ impl Balancer {
     pub fn start(backends: Vec<Backend>, options: BalancerOptions) -> Balancer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("the balancer's port is bound");
         let port = listener.local_addr().unwrap().port();
+        let backends_len = backends.len();
         let nodes = backends
             .iter()
             .map(|_| NodeState {
@@ -206,6 +312,9 @@ impl Balancer {
                 next: 0,
                 rounds: 0,
                 events: Vec::new(),
+                tokens: Default::default(),
+                made: 0,
+                routed: vec![0; backends_len],
             }),
             changed: Condvar::new(),
             closed: AtomicBool::new(false),
@@ -282,8 +391,13 @@ impl Balancer {
     /// The node the browser's cookie names, if it has one that names a
     /// node of this balancer.
     pub fn node_of(&self, browser: &Browser) -> Option<usize> {
-        let name = browser.cookie(&self.inner.options.cookie)?;
-        self.inner.backends.iter().position(|b| b.name == name)
+        let value = browser.cookie(&self.inner.options.cookie)?;
+        self.inner.named_by(&value)
+    }
+
+    /// The requests the balancer sent to each node, other than its checks.
+    pub fn routed(&self) -> Vec<u64> {
+        self.inner.state().routed.clone()
     }
 
     /// The nodes that get nothing.
@@ -418,8 +532,13 @@ fn check(inner: &Inner, node: usize) -> Checked {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let agent = if inner.alb() {
+        "User-Agent: ELB-HealthChecker/2.0\r\n"
+    } else {
+        ""
+    };
     let request = format!(
-        "GET {} HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: localhost:{}\r\n{agent}Connection: close\r\n\r\n",
         inner.options.ready_path, backend.port
     );
     if stream.write_all(request.as_bytes()).is_err() {
@@ -439,6 +558,15 @@ fn check(inner: &Inner, node: usize) -> Checked {
         .nth(1)
         .and_then(|status| status.parse::<u16>().ok());
     match status {
+        // An ALB's matcher is `200`: another answer fails the check, and a
+        // `404` is no answer that keeps the node's browsers.
+        Some(status) if inner.alb() => {
+            if status == 200 {
+                Checked::Ready
+            } else {
+                Checked::Failed
+            }
+        }
         Some(404) => Checked::Draining,
         Some(status) if status < 400 => Checked::Ready,
         _ => Checked::Failed,
@@ -524,10 +652,12 @@ fn answer(mut client: TcpStream, status: u16, text: &str) {
 /// keeps its browsers, else the next node that is in. Whether the node
 /// was chosen now.
 fn choose(inner: &Inner, named: Option<&str>) -> Option<(usize, bool)> {
+    let sticky = named.and_then(|value| inner.named_by(value));
     let mut state = inner.state();
-    if let Some(node) = named.and_then(|name| inner.backends.iter().position(|b| b.name == name))
+    if let Some(node) = sticky
         && state.nodes[node].standing != Standing::Out
     {
+        state.routed[node] += 1;
         return Some((node, false));
     }
     let count = state.nodes.len();
@@ -535,6 +665,7 @@ fn choose(inner: &Inner, named: Option<&str>) -> Option<(usize, bool)> {
         let node = (state.next + step) % count;
         if state.nodes[node].standing == Standing::In {
             state.next = node + 1;
+            state.routed[node] += 1;
             return Some((node, true));
         }
     }
@@ -666,11 +797,35 @@ fn serve(mut client: TcpStream, inner: &Inner) {
     // As the first proxy: what the browser said of itself is dropped, and
     // the balancer says what it saw.
     let asked_host = header(&headers, "host").map(str::to_owned);
+    // An ALB appends to what the browser sent in `X-Forwarded-For`, and
+    // drops nothing else it says of itself that a Hub reads; the plain mode
+    // drops all of it.
+    let sent_for = header(&headers, "x-forwarded-for").map(str::to_owned);
     headers.retain(|(n, _)| !FORWARDING.iter().any(|f| n.eq_ignore_ascii_case(f)));
-    if let Ok(peer) = client.peer_addr() {
-        headers.push(("X-Forwarded-For".to_owned(), peer.ip().to_string()));
+    if inner.alb() {
+        headers.retain(|(n, _)| {
+            !["x-forwarded-port", "x-amzn-trace-id"]
+                .iter()
+                .any(|f| n.eq_ignore_ascii_case(f))
+        });
     }
-    headers.push(("X-Forwarded-Proto".to_owned(), "http".to_owned()));
+    if let Ok(peer) = client.peer_addr() {
+        let seen = peer.ip().to_string();
+        let value = match sent_for.filter(|_| inner.alb()) {
+            Some(sent) => format!("{sent}, {seen}"),
+            None => seen,
+        };
+        headers.push(("X-Forwarded-For".to_owned(), value));
+    }
+    let proto = if inner.alb() { "https" } else { "http" };
+    headers.push(("X-Forwarded-Proto".to_owned(), proto.to_owned()));
+    if inner.alb() {
+        headers.push(("X-Forwarded-Port".to_owned(), "443".to_owned()));
+        headers.push((
+            "X-Amzn-Trace-Id".to_owned(),
+            format!("Root=1-00000000-{:024x}", inner.state().made),
+        ));
+    }
     if let Some(host) = asked_host {
         headers.push(("X-Forwarded-Host".to_owned(), host));
     }
@@ -725,7 +880,19 @@ fn serve(mut client: TcpStream, inner: &Inner) {
                 .and_then(|pair| pair.trim().split_once('='))
                 .is_some_and(|(name, _)| name == cookie)
     });
-    if chosen_now && !set_by_node {
+    if inner.alb() {
+        headers.push(("X-Harness-Node".to_owned(), backend.name.clone()));
+        // After a node's own, so that the balancer's wins at the browser.
+        if chosen_now {
+            headers.push((
+                "Set-Cookie".to_owned(),
+                format!(
+                    "{cookie}={}; Max-Age={ALB_STICKY_SECONDS}; Path=/; HttpOnly",
+                    inner.token_for(node)
+                ),
+            ));
+        }
+    } else if chosen_now && !set_by_node {
         headers.push((
             "Set-Cookie".to_owned(),
             format!("{cookie}={}; Path=/; HttpOnly", backend.name),
@@ -792,8 +959,23 @@ impl Browser {
             .map(|(_, value)| value.to_owned())
     }
 
+    /// A browser with no cookie yet, for a balancer that is not this
+    /// harness's: at `port` on this machine, asking for `host`.
+    pub fn at(port: u16, host: &str) -> Browser {
+        Browser {
+            port,
+            host: host.to_owned(),
+            jars: Default::default(),
+        }
+    }
+
     /// Opens a WebSocket at `path`, with the browser's cookies.
     pub fn websocket(&self, path: &str) -> Socket {
+        self.websocket_with(path, &[])
+    }
+
+    /// [`Browser::websocket`] with more headers on the request.
+    pub fn websocket_with(&self, path: &str, more: &[(&str, &str)]) -> Socket {
         let stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the balancer listens");
         let mut request = tungstenite::http::Request::builder()
             .uri(format!("ws://{}{path}", self.host))
@@ -812,6 +994,9 @@ impl Browser {
             .unwrap_or_default();
         if !cookies.is_empty() {
             request = request.header("Cookie", cookies);
+        }
+        for (name, value) in more {
+            request = request.header(*name, *value);
         }
         let (socket, _) = tungstenite::client(request.body(()).unwrap(), stream)
             .unwrap_or_else(|e| panic!("the WebSocket at {path} did not open: {e}"));

@@ -571,11 +571,26 @@ jobs:
           "$bin/postgres" --version
           ls /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
           echo "OPENSEAT_TEST_POSTGRES_PROGRAMS=$bin" >> "$GITHUB_ENV"
+      # Traefik for the line behind it (piece 5.2e1): a release binary,
+      # checked against the digest of its published checksums.
+      # OPENSEAT_REQUIRE_TRAEFIK makes the test fail, not skip, without it.
+      - name: Install Traefik
+        run: |
+          version=v3.5.3
+          archive="traefik_${version}_linux_amd64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/traefik"
+          cd "$RUNNER_TEMP/traefik"
+          curl -fsSL -o "$archive" "https://github.com/traefik/traefik/releases/download/$version/$archive"
+          echo "4db5ee36436f3e679d87663246de203ed12c38199a5b1772987a93328169263a  $archive" | sha256sum -c -
+          tar -xzf "$archive" traefik
+          ./traefik version
+          echo "OPENSEAT_TRAEFIK=$RUNNER_TEMP/traefik/traefik" >> "$GITHUB_ENV"
+          echo "OPENSEAT_REQUIRE_TRAEFIK=1" >> "$GITHUB_ENV"
       # Built while the server starts.
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_likeness --test cluster_runs --test cluster_limits --test cluster_changes --test cluster_one --no-run
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_likeness --test cluster_runs --test cluster_limits --test cluster_changes --test cluster_one --test cluster_balancers_alb --test cluster_balancers_traefik --no-run
       - name: Wait for the server
         run: |
           for _ in $(seq 60); do
@@ -704,6 +719,17 @@ jobs:
       - name: Test a space on one node
         run: >-
           cargo test --locked -p openseat-hub --features cluster-preview --test cluster_one
+          -- --test-threads=1
+      # The supported balancers (piece 5.2e1): the harness's balancer as an
+      # ALB behaves, with the check's warning and the TLS the Hub believes;
+      # and a real Traefik with the documented files.
+      - name: Test the harness's balancer as an ALB
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_balancers_alb
+          -- --test-threads=1
+      - name: Test Traefik in front of the nodes
+        run: >-
+          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_balancers_traefik
           -- --test-threads=1
       - name: The server's log
         if: failure()

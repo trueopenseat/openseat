@@ -405,6 +405,13 @@ pub struct ClusterOptions {
     /// balancer's forwarded headers: this machine is in their
     /// `server.trusted_proxies`.
     pub balancer: bool,
+    /// With `balancer`: the balancer behaves as an AWS Application Load
+    /// Balancer does (see [`balancer::Mode::Alb`]).
+    pub alb: bool,
+    /// The nodes trust this machine as a proxy (`server.trusted_proxies`)
+    /// although the harness runs no balancer: a balancer of the test's own,
+    /// such as Traefik, stands in front of them. `balancer` implies it.
+    pub behind_proxy: bool,
     pub start: StartNodes,
     /// The database is a server that the harness runs itself, which a
     /// test can stop, start and restart with a shifted clock. Otherwise
@@ -420,6 +427,8 @@ impl Default for ClusterOptions {
             nodes: 3,
             backend: TestBackend::Process,
             balancer: false,
+            alb: false,
+            behind_proxy: false,
             start: StartNodes::All,
             own_database: false,
             node_options: BTreeMap::new(),
@@ -552,6 +561,10 @@ impl Cluster {
     pub fn start(options: ClusterOptions) -> Cluster {
         assert!(options.nodes >= 1, "a cluster has a node");
         assert!(
+            options.balancer || !options.alb,
+            "the ALB-like mode is a mode of the balancer: ask for `balancer` too"
+        );
+        assert!(
             options.backend == TestBackend::Process,
             "the nodes of the harness run on the `process` backend only so far; the lines of \
              the plan that need the systemd backend bring it"
@@ -627,7 +640,7 @@ impl Cluster {
                 index,
                 node_options,
                 run_dir,
-                options.balancer,
+                options.balancer || options.behind_proxy,
                 &shared,
                 &python,
             ));
@@ -649,7 +662,11 @@ impl Cluster {
                         port: node.port,
                     })
                     .collect(),
-                BalancerOptions::default(),
+                if options.alb {
+                    BalancerOptions::alb()
+                } else {
+                    BalancerOptions::default()
+                },
             )
         });
         let cluster = Cluster {
