@@ -50,7 +50,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -237,7 +237,10 @@ pub struct Counts {
 struct Shared {
     own: Setting,
     all: Arc<Switch>,
-    target: (String, u16),
+    target_host: String,
+    /// The server's port: changed by [`Relay::retarget`] when a standby
+    /// takes over.
+    target_port: AtomicU16,
     from_node: AtomicU64,
     to_server: AtomicU64,
     to_node: AtomicU64,
@@ -273,7 +276,8 @@ impl Relay {
         let shared = Arc::new(Shared {
             own: Setting::new(),
             all,
-            target: (host.to_owned(), port),
+            target_host: host.to_owned(),
+            target_port: AtomicU16::new(port),
             from_node: AtomicU64::new(0),
             to_server: AtomicU64::new(0),
             to_node: AtomicU64::new(0),
@@ -302,6 +306,13 @@ impl Relay {
     /// The port a node's `[database]` table names.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Leads new connections to the server at `port` of the same host:
+    /// a standby that was promoted. Connections that are open stay as
+    /// they are; a server that ended closed its own.
+    pub fn retarget(&self, port: u16) {
+        self.shared.target_port.store(port, Ordering::SeqCst);
     }
 
     /// Sets this relay's own mode, or says why it cannot act: while the
@@ -381,7 +392,10 @@ fn connect(client: TcpStream, shared: &Arc<Shared>) {
         }
         std::thread::sleep(LOOK);
     }
-    let Ok(server) = TcpStream::connect((shared.target.0.as_str(), shared.target.1)) else {
+    let Ok(server) = TcpStream::connect((
+        shared.target_host.as_str(),
+        shared.target_port.load(Ordering::SeqCst),
+    )) else {
         let _ = client.shutdown(Shutdown::Both);
         return;
     };
