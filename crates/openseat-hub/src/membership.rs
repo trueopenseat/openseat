@@ -1379,6 +1379,18 @@ impl Membership {
             && !self.shared.stops_work()
     }
 
+    /// Whether the member may end what it runs: as [`Membership::can_work`],
+    /// and also while it drains (stage 5, piece 5.2e1).
+    pub fn can_wind_down(&self) -> bool {
+        !self.is_lost()
+            && matches!(
+                *self.state.borrow(),
+                MemberState::Active | MemberState::Draining
+            )
+            && self.age() <= STOP_WORK_AFTER
+            && !self.shared.stops_work()
+    }
+
     /// Whether `/ready` may answer `200`: the member is `active`, or it
     /// is rejoining and was active before (C92).
     pub fn serves(&self) -> bool {

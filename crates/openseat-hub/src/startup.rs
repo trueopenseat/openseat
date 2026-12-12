@@ -1165,6 +1165,15 @@ async fn build_app(
         deployer.gate_starts(Arc::new(move || {
             gate.upgrade().is_some_and(|holding| holding.can_work())
         }));
+        // A node that drains starts nothing, and still ends the runs it
+        // has: their finish and removal pass a gate that it passes
+        // (stage 5, piece 5.2e1).
+        let winding = Arc::downgrade(&holding);
+        deployer.gate_wind_down(Arc::new(move || {
+            winding
+                .upgrade()
+                .is_some_and(|holding| holding.can_wind_down())
+        }));
         // What a Hub that was declared gone does when it rejoins (C92).
         if let Some(member) = holding.member() {
             let cancelling = deployer.clone();

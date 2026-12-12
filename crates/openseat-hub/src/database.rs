@@ -1905,6 +1905,15 @@ impl Holding {
         !self.is_lost() && self.age() <= STOP_WORK_AFTER
     }
 
+    /// Whether the Hub may end what it runs: as [`Holding::can_work`], and
+    /// also while the member drains (stage 5, piece 5.2e1).
+    pub fn can_wind_down(&self) -> bool {
+        if let Some(member) = &self.member {
+            return member.can_wind_down();
+        }
+        self.can_work()
+    }
+
     /// Whether another holder has the lease; for a serving Hub, whether
     /// it is no member and will not be one again. A member that was
     /// declared gone rejoins, and is not lost meanwhile (C92).

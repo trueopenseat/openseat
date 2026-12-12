@@ -394,6 +394,12 @@ impl<S> Deployer<S> {
         let _ = self.inner.start_gate.set(gate);
     }
 
+    /// Sets what the finish and the removal of a run ask, where a node that
+    /// drains still passes (stage 5, piece 5.2e1). Set once.
+    pub fn gate_wind_down(&self, gate: openseat_dispatch::StartGate) {
+        self.inner.backends.gate_wind_down(gate);
+    }
+
     /// The node does not drain any more: it is a new member (C109).
     pub fn end_drain(&self) {
         self.inner
