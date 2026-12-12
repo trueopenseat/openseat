@@ -78,4 +78,17 @@ impl LeaseRepo for SqliteStore {
     async fn drop_lease(&self, held: &LeaseHeld) -> StoreResult<()> {
         self.drop_member_lease(held).await
     }
+
+    async fn renew_lease(
+        &self,
+        name: &str,
+        node: &NodeId,
+        ttl: Duration,
+    ) -> StoreResult<Option<LeaseHeld>> {
+        self.renew_member_lease(name, node, ttl).await
+    }
+
+    async fn drop_lease_of(&self, name: &str, node: &NodeId) -> StoreResult<bool> {
+        self.drop_member_lease_of(name, node).await
+    }
 }

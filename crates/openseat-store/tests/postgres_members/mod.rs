@@ -118,7 +118,7 @@ fn sent(store: &PgStore) -> Vec<String> {
 /// Calls the member's write method `method` once, on rows it makes
 /// first. False for a method that is not one of them.
 pub async fn call(store: &PgStore, method: &str) -> bool {
-    const METHODS: [&str; 13] = [
+    const METHODS: [&str; 15] = [
         "join_member",
         "activate_member",
         "witness_member",
@@ -131,6 +131,8 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
         "record_member_fingerprints",
         "hold_lease",
         "drop_lease",
+        "renew_lease",
+        "drop_lease_of",
         "confirm_several_nodes",
     ];
     if !METHODS.contains(&method) {
@@ -181,6 +183,13 @@ pub async fn call(store: &PgStore, method: &str) -> bool {
                 .unwrap(),
         ),
         "drop_lease" => store.drop_lease(&lease).await.unwrap(),
+        "renew_lease" => drop(
+            store
+                .renew_lease(&lease.name, &janitor.id, Duration::from_secs(60))
+                .await
+                .unwrap(),
+        ),
+        "drop_lease_of" => drop(store.drop_lease_of(&lease.name, &janitor.id).await.unwrap()),
         _ => unreachable!(),
     }
     true

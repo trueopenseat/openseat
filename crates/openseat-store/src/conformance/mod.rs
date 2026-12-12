@@ -750,6 +750,21 @@ where
         )
         .await;
         boxed(
+            placement::a_draining_holder_gives_up_its_last_place_and_the_holder,
+            &open().await,
+        )
+        .await;
+        boxed(
+            placement::a_drained_holder_is_freed_only_with_no_place_counted,
+            &open().await,
+        )
+        .await;
+        boxed(
+            runs::a_draining_member_takes_neither_a_run_nor_a_lease,
+            &open().await,
+        )
+        .await;
+        boxed(
             placement::the_minimum_is_spread_one_place_per_node,
             &open().await,
         )

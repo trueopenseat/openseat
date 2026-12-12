@@ -197,6 +197,15 @@ impl Facts {
         )
     }
 
+    /// Whether the member that asks may take a new place: a draining
+    /// member takes none, for any reason (stage 5, piece 5.2e1).
+    pub(crate) fn may_claim(&self) -> bool {
+        matches!(
+            self.standing,
+            Some(MemberState::Joining | MemberState::Active)
+        )
+    }
+
     /// Whether the member that asks may hold places.
     pub(crate) fn may_hold(&self) -> bool {
         matches!(
@@ -240,7 +249,7 @@ pub(crate) fn claim(facts: &Facts, claim: &PlaceClaim) -> Verdict<Claimed> {
         minimum,
         holder: None,
     };
-    if !facts.may_hold() {
+    if !facts.may_claim() {
         return answered(Claimed::Full);
     }
     // A space that one member holds (C75). The first claim writes the
@@ -351,10 +360,32 @@ pub(crate) fn shrink(
     }
     // A draining member's instance goes once the members that stay hold
     // the minimum without it: they replace it first (§5, §7, piece 5.2e1).
-    if draining && wanted == row.wanted && facts.staying_at(row.wanted) < i64::from(min) {
+    // The one that holds a space kept on one member goes at once: no
+    // other member can claim its places while it holds the space, and the
+    // last place frees the holder ([`frees_holder`]).
+    if draining
+        && wanted == row.wanted
+        && facts.staying_at(row.wanted) < i64::from(min)
+        && facts.holder.as_deref() != Some(node)
+    {
         return answered(Shrunk::Refused);
     }
     answered(Shrunk::Subtract)
+}
+
+/// Whether the place a draining member gives up now is its last one in
+/// the space it holds as the one node: the holder is freed in the same
+/// transaction, so that another member can claim the space (piece 5.2e1).
+pub(crate) fn frees_holder(facts: &Facts, node: &str) -> bool {
+    facts.standing == Some(MemberState::Draining)
+        && facts.holder.as_deref() == Some(node)
+        && facts
+            .held
+            .iter()
+            .filter(|held| held.owner == node)
+            .map(|held| held.count)
+            .sum::<i64>()
+            <= 1
 }
 
 /// What a place stamped anew decided.
@@ -490,8 +521,33 @@ mod tests {
         let mut draining = one.clone();
         draining.standing = Some(MemberState::Draining);
         assert_eq!(claim(&draining, &minimum).answer, Claimed::Full);
-        let demand = asked(1, 4, 2, ClaimReason::Demand);
-        assert_eq!(claim(&draining, &demand).answer, Claimed::Yes);
+        // Nor for demand or as a candidate (piece 5.2e1).
+        for reason in [ClaimReason::Demand, ClaimReason::Candidate] {
+            assert_eq!(
+                claim(&draining, &asked(1, 4, 2, reason)).answer,
+                Claimed::Full
+            );
+        }
+    }
+
+    #[test]
+    fn a_draining_holder_goes_though_no_other_member_holds_the_minimum() {
+        let mut one = facts(1, vec![held("a", 1, 1, true)]);
+        one.standing = Some(MemberState::Draining);
+        assert_eq!(shrink(&one, "a", "v", 1, 1).answer, Shrunk::Refused);
+        one.holder = Some("a".to_owned());
+        assert_eq!(shrink(&one, "a", "v", 1, 1).answer, Shrunk::Subtract);
+        assert!(frees_holder(&one, "a"));
+        // Not the last place: the holder stays.
+        let mut two = one.clone();
+        two.held = vec![held("a", 1, 2, true)];
+        assert!(!frees_holder(&two, "a"));
+        // Not a holder, or not draining: nothing is freed.
+        one.holder = Some("b".to_owned());
+        assert!(!frees_holder(&one, "a"));
+        one.holder = Some("a".to_owned());
+        one.standing = Some(MemberState::Active);
+        assert!(!frees_holder(&one, "a"));
     }
 
     #[test]

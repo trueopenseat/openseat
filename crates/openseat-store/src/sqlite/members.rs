@@ -209,6 +209,22 @@ const GIVE_LEASE: &str = "UPDATE leases SET holder = ?2, fencing = ?4, expires_a
         updated_at = ?5, revision = revision + 1
     WHERE name = ?1";
 
+/// Whether `?1` is a member that may take a lease: one that is `joining`
+/// or `active`, not one that drains (piece 5.2e1).
+const ACTIVE_STATE: &str = "SELECT state FROM nodes
+    WHERE id = ?1 AND ended_at IS NULL AND state IN ('joining', 'active')";
+
+const RENEW_LEASE: &str = "UPDATE leases SET expires_at = ?4 + ?3, updated_at = ?4,
+        revision = revision + 1
+    WHERE name = ?1 AND holder = ?2 AND expires_at > ?4
+      AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = ?2 AND n.ended_at IS NULL
+                    AND n.state IN ('active', 'draining'))
+    RETURNING fencing";
+
+const DROP_LEASE_OF: &str = "UPDATE leases SET expires_at = ?3, updated_at = ?3,
+        revision = revision + 1
+    WHERE name = ?1 AND holder = ?2 AND expires_at > ?3";
+
 const DROP_LEASE: &str = "UPDATE leases SET expires_at = ?4, updated_at = ?4,
         revision = revision + 1
     WHERE name = ?1 AND holder = ?2 AND fencing = ?3 AND expires_at > ?4";
@@ -465,7 +481,7 @@ impl SqliteStore {
         let expires_at = now.saturating_add(ms(ttl));
         let mut tx = self.writer.begin().await.map_err(map_error)?;
         if fetch_opt(
-            q(LIVE_STATE).bind(node.as_str().to_owned()),
+            q(ACTIVE_STATE).bind(node.as_str().to_owned()),
             &mut *tx,
             found,
         )
@@ -524,6 +540,49 @@ impl SqliteStore {
             holder: node.clone(),
             fencing,
         }))
+    }
+
+    /// `LeaseRepo::renew_lease`, by the host's clock.
+    pub(super) async fn renew_member_lease(
+        &self,
+        name: &str,
+        node: &NodeId,
+        ttl: Duration,
+    ) -> StoreResult<Option<LeaseHeld>> {
+        crate::repo::check_name(name)?;
+        crate::repo::check_name(node.as_str())?;
+        let fencing = fetch_opt(
+            q(RENEW_LEASE)
+                .bind(name.to_owned())
+                .bind(node.as_str().to_owned())
+                .bind(ms(ttl))
+                .bind(now_ms()),
+            &self.writer,
+            |row| get::<i64>(row, "fencing"),
+        )
+        .await?;
+        Ok(fencing.map(|fencing| LeaseHeld {
+            name: name.to_owned(),
+            holder: node.clone(),
+            fencing,
+        }))
+    }
+
+    /// `LeaseRepo::drop_lease_of`, by the host's clock.
+    pub(super) async fn drop_member_lease_of(
+        &self,
+        name: &str,
+        node: &NodeId,
+    ) -> StoreResult<bool> {
+        Ok(execute(
+            q(DROP_LEASE_OF)
+                .bind(name.to_owned())
+                .bind(node.as_str().to_owned())
+                .bind(now_ms()),
+            &self.writer,
+        )
+        .await?
+            > 0)
     }
 
     /// `LeaseRepo::drop_lease`, by the host's clock.

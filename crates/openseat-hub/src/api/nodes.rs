@@ -214,6 +214,25 @@ pub async fn drain(
     };
     let id = member.id.clone();
     if member.state != MemberState::Draining {
+        // The last active member is not drained: nothing would serve
+        // (piece 5.2e1).
+        let others = app
+            .store
+            .members()
+            .await?
+            .iter()
+            .any(|(other, _)| other.id != id && other.state == MemberState::Active);
+        if !others {
+            return Err(Error::new(
+                ErrorCode::NodeNotDrainable,
+                format!(
+                    "The node `{name}` is the only active node: draining it would leave nothing \
+                     to serve. Start another node and wait until `openseat admin nodes` shows it \
+                     as active, then drain this one."
+                ),
+            )
+            .into());
+        }
         let now = app.store.database_now().await?;
         let deadline = body.deadline.map(|after| {
             now.saturating_add(Millis::try_from(after.as_std().as_millis()).unwrap_or(Millis::MAX))

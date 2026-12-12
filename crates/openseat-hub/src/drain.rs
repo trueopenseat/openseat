@@ -61,15 +61,38 @@ pub fn start(app: &Arc<App>) -> Option<tokio::task::JoinHandle<()>> {
     }))
 }
 
-/// The time left until the deadline of this member's drain, by the
-/// database's clock; `None` without a deadline or when the row cannot be
-/// read.
-async fn left_until_deadline(app: &App, id: &openseat_store::model::NodeId) -> Option<Duration> {
+/// The instant of the deadline of this member's drain on this node's
+/// clock, worked out from the database's when the row is read; `None`
+/// without a deadline or when the row cannot be read.
+async fn deadline_of(app: &App, id: &openseat_store::model::NodeId) -> Option<Instant> {
     let deadline = app.store.member(id).await.ok()??.drain_deadline?;
     let now = app.store.database_now().await.ok()?;
-    Some(Duration::from_millis(
-        u64::try_from(deadline.saturating_sub(now)).unwrap_or(0),
-    ))
+    let left = Duration::from_millis(u64::try_from(deadline.saturating_sub(now)).unwrap_or(0));
+    Some(Instant::now() + left)
+}
+
+/// Whether anything of this node is left that a drain waits for: an
+/// instance that is not retired (a crashed one counts until its stop is
+/// confirmed, C75), a run, or a deployment that names the member. When
+/// the database cannot say, yes.
+async fn has_something(app: &App) -> bool {
+    use openseat_store::repo::{DeploymentRepo, RunRepo};
+    let Some(member) = app.holding.member() else {
+        return false;
+    };
+    let me = member.id();
+    if !app.dispatcher.live_instances_with_nodes().is_empty() {
+        return true;
+    }
+    let runs = app.store.list_unfinished_runs().await;
+    let deployments = app.store.list_unfinished_deployments().await;
+    match (runs, deployments) {
+        (Ok(runs), Ok(deployments)) => {
+            runs.iter().any(|run| run.node_id == me.as_str())
+                || deployments.iter().any(|row| row.node_id == me.as_str())
+        }
+        _ => true,
+    }
 }
 
 /// One drain, from the heartbeat that brought it to the end of the
@@ -84,8 +107,8 @@ async fn drain(
     app.dispatcher.begin_drain();
     app.deployer.begin_drain().await;
     let started = Instant::now();
-    let mut deadline = left_until_deadline(app, &id).await;
-    let mut stopped_at_deadline = false;
+    let mut deadline = deadline_of(app, &id).await;
+    let mut said_deadline = false;
     let mut said_empty = false;
     loop {
         if *state.borrow() != MemberState::Draining || member.is_lost() {
@@ -93,24 +116,29 @@ async fn drain(
         }
         // The row is read again until it has been: a deadline that could
         // not be read is not a drain without one.
-        if deadline.is_none() && !stopped_at_deadline && started.elapsed() < Duration::from_secs(30)
-        {
-            deadline = left_until_deadline(app, &id).await;
+        if deadline.is_none() && started.elapsed() < Duration::from_secs(30) {
+            deadline = deadline_of(app, &id).await;
         }
-        if let Some(after) = deadline
-            && !stopped_at_deadline
-            && started.elapsed() >= after
-        {
-            stopped_at_deadline = true;
-            tracing::warn!(
-                node = %member.name(),
-                "the deadline of the drain is over: what is left on this node is stopped"
-            );
+        let over = deadline.is_some_and(|at| Instant::now() >= at);
+        let empty = if over {
+            if !said_deadline {
+                said_deadline = true;
+                tracing::warn!(
+                    node = %member.name(),
+                    "the deadline of the drain is over: what is left on this node is stopped"
+                );
+            }
+            // At every look until nothing is left: a stop that did not
+            // take, or a run that started meanwhile, is asked again.
             let instances = crate::startup::stop_instances(&app.dispatcher).await;
             let work = app.deployer.stop_own_work().await;
-            tracing::info!(instances, work, "stopped at the deadline of the drain");
-        }
-        let empty = !crate::startup::runs_something(app).await;
+            if instances + work > 0 {
+                tracing::info!(instances, work, "stopped at the deadline of the drain");
+            }
+            !has_something(app).await
+        } else {
+            !has_something(app).await
+        };
         member.report_empty(Some(empty));
         if empty {
             if !said_empty {
@@ -148,7 +176,7 @@ async fn free_held_spaces(app: &App, id: &openseat_store::model::NodeId) {
         return;
     };
     for space in held {
-        if let Err(e) = app.store.free_space(space, id).await {
+        if let Err(e) = app.store.free_drained_holder(space, id).await {
             tracing::warn!(%space, "a space this node held was not freed: {e}");
         }
     }

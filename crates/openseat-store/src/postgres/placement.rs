@@ -639,6 +639,31 @@ async fn unbind_one(tx: &mut Tx<'_>, node: &str, space: &str, user: &str) -> TxR
     Ok(had)
 }
 
+/// Records `space.holder_freed` in the caller's transaction, which has
+/// freed the holder.
+async fn holder_freed_event(
+    tx: &mut Tx<'_>,
+    space: &str,
+    detail: serde_json::Value,
+) -> TxResult<()> {
+    let now = tx
+        .one(sql(FREED_NOW), |row| get::<i64, _>(row, "now"))
+        .await?;
+    tx.execute(
+        sql(INSERT_EVENTS)
+            .bind(vec![openseat_types::id::EventId::new().to_string()])
+            .bind(vec![now])
+            .bind(vec![Some(space.to_owned())])
+            .bind(vec![None::<String>])
+            .bind(vec!["space.holder_freed".to_owned()])
+            .bind(vec![None::<String>])
+            .bind(vec![detail.to_string()])
+            .bind(vec![None::<String>]),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn shrink_in(
     tx: &mut Tx<'_>,
     node: &str,
@@ -664,6 +689,18 @@ async fn shrink_in(
         set_count(tx, (space, node, version, wanted), have - 1).await?;
         if let Some(user) = user {
             unbind_one(tx, node, space, user).await?;
+        }
+        // A draining holder's last place frees the holder, in the same
+        // transaction (piece 5.2e1).
+        if rules::frees_holder(&facts, node)
+            && tx.execute(sql(FREE_HOLDER).bind(space).bind(node)).await? > 0
+        {
+            holder_freed_event(
+                tx,
+                space,
+                serde_json::json!({ "node": node, "why": "drained" }),
+            )
+            .await?;
         }
     }
     tx.execute(sql(BUMP).bind(space)).await?;
@@ -1004,6 +1041,37 @@ impl PlacementRepo for PgStore {
         })
     }
 
+    async fn free_drained_holder(&self, space: SpaceId, node: &NodeId) -> StoreResult<bool> {
+        self.writes_for(node)?;
+        let space = space.to_string();
+        with_retry!(self, "free_drained_holder", |tx| {
+            tx.guard_placement(&space).await?;
+            // Nothing of the space may be counted at the node: an instance
+            // counts until it is retired.
+            let own = tx
+                .all(sql(OWN_OF_SPACE).bind(&space).bind(node.as_str()), found)
+                .await?;
+            if !own.is_empty() {
+                return Ok(End::Rollback(false));
+            }
+            let freed = tx
+                .execute(sql(FREE_HOLDER).bind(&space).bind(node.as_str()))
+                .await?
+                > 0;
+            if !freed {
+                return Ok(End::Rollback(false));
+            }
+            tx.execute(sql(BUMP).bind(&space)).await?;
+            holder_freed_event(
+                tx,
+                &space,
+                serde_json::json!({ "node": node.as_str(), "why": "drained" }),
+            )
+            .await?;
+            Ok(End::Commit(true))
+        })
+    }
+
     async fn holder_of(&self, space: SpaceId) -> StoreResult<Option<NodeId>> {
         Ok(self
             .fetch_opt(sql(HOLDER_OF).bind(space.to_string()), |row| {
@@ -1056,25 +1124,11 @@ impl PlacementRepo for PgStore {
             };
             if freed {
                 tx.execute(sql(BUMP).bind(&space)).await?;
-                let now = tx
-                    .one(sql(FREED_NOW), |row| get::<i64, _>(row, "now"))
-                    .await?;
                 let detail = serde_json::json!({
                     "node": node.as_str(),
                     "name": name,
                 });
-                tx.execute(
-                    sql(INSERT_EVENTS)
-                        .bind(vec![openseat_types::id::EventId::new().to_string()])
-                        .bind(vec![now])
-                        .bind(vec![Some(space.clone())])
-                        .bind(vec![None::<String>])
-                        .bind(vec!["space.holder_freed".to_owned()])
-                        .bind(vec![None::<String>])
-                        .bind(vec![detail.to_string()])
-                        .bind(vec![None::<String>]),
-                )
-                .await?;
+                holder_freed_event(tx, &space, detail).await?;
             }
             if !tx.lease_held(lease).await? {
                 return Err(named_lease_lost(&lease.name).into());

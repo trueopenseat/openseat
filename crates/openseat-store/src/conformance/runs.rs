@@ -1731,13 +1731,15 @@ pub async fn a_run_is_changed_by_its_holder_only<S: Store>(store: &S) {
 pub async fn a_living_member_s_run_is_not_moved<S: Store>(store: &S) {
     let w = world(store).await;
     let alive = super::members::joined(store, "alpha").await;
+    // Only an active member takes a run (piece 5.2e1).
+    store.activate_member(&alive.id).await.unwrap();
     let going = taken(store, &w, alive.id.as_str()).await;
     assert!(
         !store
             .move_run(going.id, &alive.id, &node("node-2"))
             .await
             .unwrap(),
-        "a member that is joining keeps its run"
+        "a member that lives keeps its run"
     );
     store.activate_member(&alive.id).await.unwrap();
     assert!(
@@ -2082,4 +2084,80 @@ pub async fn a_lone_member_takes_the_run_of_a_one_node_space<S: Store>(store: &S
         store.holder_of(w.report.id).await.unwrap(),
         Some(alpha.id.clone())
     );
+}
+
+/// [5.2e1, M1] A draining member takes no lease and no run, whatever it
+/// knows of itself: the store refuses in the transaction. A renewal never
+/// takes a free lease, and a member that holds one gives it up by name
+/// and holder.
+pub async fn a_draining_member_takes_neither_a_run_nor_a_lease<S: Store>(store: &S) {
+    use crate::model::{Leased, MemberActivated};
+    let w = world(store).await;
+    let alpha = super::members::joined(store, "alpha").await;
+    assert_eq!(
+        store.activate_member(&alpha.id).await.unwrap(),
+        MemberActivated::Yes
+    );
+    let ttl = std::time::Duration::from_secs(60);
+    // A renewal takes nothing that is free.
+    assert_eq!(
+        store.renew_lease("janitor", &alpha.id, ttl).await.unwrap(),
+        None
+    );
+    let Leased::Held(held) = store.hold_lease("janitor", &alpha.id, ttl).await.unwrap() else {
+        panic!("an active member takes a free lease");
+    };
+    let renewed = store
+        .renew_lease("janitor", &alpha.id, ttl)
+        .await
+        .unwrap()
+        .expect("the holder renews");
+    assert_eq!(renewed.fencing, held.fencing);
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    // What it holds it may renew; it takes no other.
+    assert!(
+        store
+            .renew_lease("janitor", &alpha.id, ttl)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        store.hold_lease("retention", &alpha.id, ttl).await.unwrap(),
+        Leased::NotAMember
+    ));
+    assert_eq!(
+        store
+            .renew_lease("retention", &alpha.id, ttl)
+            .await
+            .unwrap(),
+        None
+    );
+    // It gives the lease up by name and holder; then a renewal takes
+    // nothing, and a second drop finds nothing.
+    assert!(store.drop_lease_of("janitor", &alpha.id).await.unwrap());
+    assert!(!store.drop_lease_of("janitor", &alpha.id).await.unwrap());
+    assert_eq!(
+        store.renew_lease("janitor", &alpha.id, ttl).await.unwrap(),
+        None
+    );
+    assert!(matches!(
+        store.hold_lease("janitor", &alpha.id, ttl).await.unwrap(),
+        Leased::NotAMember
+    ));
+    // No run is taken.
+    let row = run(&w.one, &w.ada);
+    store.insert_run(&row).await.unwrap();
+    let gate = TakeGate {
+        one: false,
+        per_space: None,
+        concurrency: Concurrency::Allow,
+    };
+    assert!(matches!(
+        store
+            .take_run(&started(&row, T0 + 1), &alpha.id, gate, false)
+            .await
+            .unwrap(),
+        Taken::NoRoom
+    ));
 }

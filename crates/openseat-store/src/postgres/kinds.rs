@@ -226,6 +226,12 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("mark_left", Kind::R, Guard::First(leases::MARK_LEFT)),
     ("hold_lease", Kind::C, Guard::First(leases::PLACE_LEASE)),
     ("drop_lease", Kind::R, Guard::First(leases::DROP_LEASE)),
+    ("renew_lease", Kind::R, Guard::First(leases::RENEW_LEASE)),
+    (
+        "drop_lease_of",
+        Kind::R,
+        Guard::First(leases::DROP_LEASE_OF),
+    ),
     // members.rs: a member's state is changed under the member's lock
     // alone; a join and an activation under the schema's first (C81,
     // C82, C104).
@@ -639,6 +645,12 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     // the placement row's lock (piece 5.2d3).
     (
         "free_ended_holder",
+        Kind::C,
+        Guard::First(members::PLACE_PLACEMENT),
+    ),
+    // A draining member's departure from a space it holds (piece 5.2e1).
+    (
+        "free_drained_holder",
         Kind::C,
         Guard::First(members::PLACE_PLACEMENT),
     ),

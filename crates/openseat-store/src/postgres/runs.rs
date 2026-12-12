@@ -56,6 +56,9 @@ pub(crate) const UPDATE_RUN_AS: &str =
      RETURNING *";
 
 /// The take of a waiting run: the row decides whether it still waits.
+/// The state of the member `$1`, when it has a row.
+const MEMBER_STATE: &str = "SELECT state FROM nodes WHERE id = $1";
+
 const TAKE_RUN: &str = "UPDATE runs SET updated_at = $1, revision = revision + 1,
         state = 'running', started_at = $2, instance_id = $3, time_limit = $4, node_id = $5,
         has_deadline = $6
@@ -569,6 +572,18 @@ impl RunRepo for PgStore {
         let space = run.space_id.to_string();
         with_retry!(self, "take_run", |tx| {
             tx.guard_placement(&space).await?;
+            // Only an `active` member takes a run: a member that drains,
+            // or has not joined, is refused in the transaction, not by
+            // what it knows of itself (piece 5.2e1).
+            if let Some(state) = tx
+                .optional(sql(MEMBER_STATE).bind(node.as_str()), |row| {
+                    get::<String, _>(row, "state")
+                })
+                .await?
+                && state != "active"
+            {
+                return Ok(End::Rollback(Taken::NoRoom));
+            }
             let holder = if gate.one {
                 super::placement::hold_in(tx, &space, node.as_str()).await?
             } else {

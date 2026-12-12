@@ -1241,13 +1241,14 @@ pub async fn a_draining_member_counts_for_no_minimum<S: Store>(store: &S) {
             .await
             .unwrap()
     );
-    // The draining member's instance still counts for the maximum.
+    // It takes no place for demand either, and its instance still counts
+    // for the maximum.
     assert_eq!(
         claim(store, &alpha, site, one, 0, limits, demand).await,
-        Claimed::Yes
+        Claimed::Full
     );
     assert_eq!(
-        claim(store, &beta, site, one, 0, limits, demand).await,
+        claim(store, &alpha, site, one, 0, limits, ClaimReason::Candidate).await,
         Claimed::Full
     );
     // And it gives its own up whatever the minimum.
@@ -2511,4 +2512,88 @@ pub async fn the_confirmation_counts_a_draining_member_that_runs_a_user_s_own_in
         store.activate_member(&beta.id).await.unwrap(),
         MemberActivated::Unconfirmed
     );
+}
+
+/// [C75, C157, 5.2e1] A draining holder of a space kept on one member gives
+/// up its places once they are idle, though no other member holds the
+/// minimum: no other member can claim while it holds the space. Its last
+/// place frees the holder in the same transaction, so that another member
+/// claims.
+pub async fn a_draining_holder_gives_up_its_last_place_and_the_holder<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    let mut held = asked(&alpha, site, one, 0, (4, 1), ClaimReason::Minimum);
+    held.limits.one = true;
+    assert_eq!(store.claim_place(&held).await.unwrap(), Claimed::Yes);
+    let mut second = held.clone();
+    second.limits.min = 2;
+    assert_eq!(store.claim_place(&second).await.unwrap(), Claimed::Yes);
+    let mut other = asked(&beta, site, one, 0, (4, 1), ClaimReason::Minimum);
+    other.limits.one = true;
+    assert_eq!(
+        store.claim_place(&other).await.unwrap(),
+        Claimed::HeldBy(alpha.id.clone())
+    );
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    // The first place goes and the holder stays: one place is left.
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, one, 0, 1, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(alpha.id.clone()));
+    assert_eq!(
+        store.claim_place(&other).await.unwrap(),
+        Claimed::HeldBy(alpha.id.clone())
+    );
+    // The last place frees the holder, with the row's number raised.
+    let before = revision(store, site).await;
+    assert!(
+        store
+            .shrink_place(&alpha.id, site, one, 0, 1, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.holder_of(site).await.unwrap(), None);
+    assert!(revision(store, site).await > before);
+    assert_eq!(store.entries_of(site).await.unwrap(), Vec::new());
+    // And another member claims the space.
+    assert_eq!(store.claim_place(&other).await.unwrap(), Claimed::Yes);
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(beta.id.clone()));
+}
+
+/// [C75, 5.2e1, H2] The holder of a drained node is freed only when the node
+/// has no place of the space counted: a place that is still there (an
+/// instance not yet confirmed stopped) keeps it. The row's number rises
+/// once; a node that does not hold the space frees nothing.
+pub async fn a_drained_holder_is_freed_only_with_no_place_counted<S: Store>(store: &S) {
+    let alpha = first(store, "alpha").await;
+    let beta = further(store, "beta", &alpha).await;
+    let site = a_space(store, "site").await;
+    let one = VersionId::new();
+    assert_eq!(
+        store
+            .claim_place(&asked_one(&alpha, site, one, true))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    assert!(store.drain_member(&alpha.id, None).await.unwrap());
+    assert!(!store.free_drained_holder(site, &alpha.id).await.unwrap());
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(alpha.id.clone()));
+    store
+        .release_place(&alpha.id, site, one, 0, None)
+        .await
+        .unwrap();
+    assert_eq!(store.holder_of(site).await.unwrap(), Some(alpha.id.clone()));
+    assert!(!store.free_drained_holder(site, &beta.id).await.unwrap());
+    let before = revision(store, site).await;
+    assert!(store.free_drained_holder(site, &alpha.id).await.unwrap());
+    assert_eq!(store.holder_of(site).await.unwrap(), None);
+    assert_eq!(revision(store, site).await, before + 1);
+    assert!(!store.free_drained_holder(site, &alpha.id).await.unwrap());
+    assert_eq!(revision(store, site).await, before + 1);
 }

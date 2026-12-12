@@ -147,6 +147,9 @@ enum NodesCommand {
         /// `30s` or `10m`. Without it the node waits for ever.
         #[arg(long, value_name = "DURATION")]
         deadline: Option<openseat_types::units::Duration>,
+        /// Do not ask first. A drain is not undone.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -1112,7 +1115,17 @@ fn drain_node(
     ctx: &Ctx,
     node: &str,
     deadline: Option<openseat_types::units::Duration>,
+    yes: bool,
 ) -> Result<()> {
+    if !yes
+        && !output::confirm(&format!(
+            "Drain the node {}? A drain is not undone: the node takes no new work, and starts \
+             again only as a new member after it is stopped.",
+            output::clean(node)
+        ))
+    {
+        return Err(Failure::usage("not confirmed; nothing was drained"));
+    }
     let client = ctx.client()?;
     let answer = client.drain_node(node, deadline)?;
     ctx.out.emit(&answer, || {
@@ -1496,8 +1509,13 @@ pub fn run(ctx: &Ctx, args: AdminArgs) -> Result<()> {
             command: Some(NodesCommand::Confirm { yes }),
         } => confirm_nodes(ctx, yes),
         AdminCommand::Nodes {
-            command: Some(NodesCommand::Drain { node, deadline }),
-        } => drain_node(ctx, &node, deadline),
+            command:
+                Some(NodesCommand::Drain {
+                    node,
+                    deadline,
+                    yes,
+                }),
+        } => drain_node(ctx, &node, deadline, yes),
         AdminCommand::Rebuilds { id, cancel } => show_rebuild(ctx, id, cancel),
         AdminCommand::Tokens { command } => {
             let client = ctx.client()?;

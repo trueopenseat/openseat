@@ -1576,6 +1576,22 @@ impl Membership {
             "the member `{earlier}` was declared gone: this Hub rejoins as a new member. What \
              it runs keeps running"
         );
+        // A member that drained and was declared gone drains again as the
+        // new one, with the deadline it had: a rejoin does not undo a
+        // drain (C109, piece 5.2e1). Read before the handle is refused.
+        let carried = if *self.state.borrow() == MemberState::Draining {
+            let store = self.handle.borrow().clone();
+            Some(
+                store
+                    .member(&earlier)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|row| row.drain_deadline),
+            )
+        } else {
+            None
+        };
         // Step 1: no write as the earlier member. Its handle is refused
         // from now on; the tasks that hold it are cancelled.
         self.state.send_replace(MemberState::Gone);
@@ -1671,6 +1687,16 @@ impl Membership {
             self.shown.send_replace(MemberState::Gone);
             self.lost.send_replace(true);
             return;
+        }
+        if let Some(deadline) = carried {
+            let store = self.handle.borrow().clone();
+            match store.drain_member(&now, deadline).await {
+                Ok(_) => tracing::info!(
+                    node = %self.name,
+                    "this node was draining: it drains as the member `{now}` too"
+                ),
+                Err(e) => tracing::warn!("the drain was not carried to the new member: {e}"),
+            }
         }
         tracing::info!(
             node = %self.name,

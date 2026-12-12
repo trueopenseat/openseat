@@ -1529,17 +1529,9 @@ impl<S: Store + 'static> Deployer<S> {
             crate::janitor::LEASE,
             crate::retention::LEASE,
         ] {
-            // Taken again with the number it has, if it is ours, and
-            // dropped: the store has no other way to name the number.
-            let ttl = std::time::Duration::from_secs(30);
-            match self.inner.store.hold_lease(name, &holder, ttl).await {
-                Ok(openseat_store::model::Leased::Held(lease)) => {
-                    if let Err(e) = self.inner.store.drop_lease(&lease).await {
-                        tracing::warn!("the lease `{name}` was not given up: {e}");
-                    }
-                }
+            match self.inner.store.drop_lease_of(name, &holder).await {
                 Ok(_) => {}
-                Err(e) => tracing::warn!("the lease `{name}` could not be looked at: {e}"),
+                Err(e) => tracing::warn!("the lease `{name}` was not given up: {e}"),
             }
         }
     }

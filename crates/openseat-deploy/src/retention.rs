@@ -146,10 +146,10 @@ impl Renewed {
                 loop {
                     tokio::time::sleep(RENEW_EVERY).await;
                     let sent = clock_ms();
-                    match store.hold_lease(LEASE, &lease.holder, LEASE_TTL).await {
-                        Ok(openseat_store::model::Leased::Held(held))
-                            if held.fencing == lease.fencing =>
-                        {
+                    // Renew only: a lease that was given up is not taken
+                    // again (piece 5.2e1).
+                    match store.renew_lease(LEASE, &lease.holder, LEASE_TTL).await {
+                        Ok(Some(held)) if held.fencing == lease.fencing => {
                             renewed_at.store(sent, Ordering::SeqCst);
                         }
                         Ok(_) => {

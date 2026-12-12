@@ -583,13 +583,20 @@ impl<S: Store + 'static> Janitor<S> {
     /// decides.
     async fn hold(&mut self, me: &NodeId) -> Option<LeaseHeld> {
         let sent = self.waits.now();
-        match self
-            .deployer
-            .inner
-            .store
-            .hold_lease(LEASE, me, LEASE_TTL)
-            .await
-        {
+        // A lease that is held is renewed and never taken again once it
+        // was given up (piece 5.2e1); a free one is taken, by a member
+        // that is `active`.
+        let store = &self.deployer.inner.store;
+        let answer = if self.held.is_some() {
+            match store.renew_lease(LEASE, me, LEASE_TTL).await {
+                Ok(Some(lease)) => Ok(Leased::Held(lease)),
+                Ok(None) => Ok(Leased::NotAMember),
+                Err(e) => Err(e),
+            }
+        } else {
+            store.hold_lease(LEASE, me, LEASE_TTL).await
+        };
+        match answer {
             Ok(Leased::Held(lease)) => {
                 let same = self.held.as_ref().is_some_and(|(before, at)| {
                     before.holder == lease.holder

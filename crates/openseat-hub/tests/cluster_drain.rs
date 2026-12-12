@@ -230,6 +230,11 @@ fn project_of(cluster: &Cluster, name: &str) -> PathBuf {
 
 /// The service `name`, deployed through the first node.
 fn deploy(cluster: &Cluster, name: &str, min: u32, max: u32) {
+    deploy_on(cluster, name, min, max, "");
+}
+
+/// [`deploy`] with `capacity.nodes` set when `nodes` is not empty.
+fn deploy_on(cluster: &Cluster, name: &str, min: u32, max: u32, nodes: &str) {
     let dir = project_of(cluster, name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("serve.py"), SERVER).unwrap();
@@ -239,7 +244,12 @@ fn deploy(cluster: &Cluster, name: &str, min: u32, max: u32) {
         dir.join("openseat.toml"),
         format!(
             "schema_version = 1\n[space]\nname = \"{name}\"\ntype = \"plainsocket\"\n\n\
-             [capacity]\nmin_instances = {min}\nmax_instances = {max}\n"
+             [capacity]\nmin_instances = {min}\nmax_instances = {max}\n{}",
+            if nodes.is_empty() {
+                String::new()
+            } else {
+                format!("nodes = \"{nodes}\"\n")
+            }
         ),
     )
     .unwrap();
@@ -337,7 +347,7 @@ fn rows_of(cluster: &Cluster, name: &str) -> Vec<(String, Option<String>)> {
 
 /// `openseat admin nodes drain <name> [--deadline <deadline>]`.
 fn drain_command(cluster: &Cluster, name: &str, deadline: Option<&str>) -> Ran {
-    let mut args = vec!["admin", "nodes", "drain", name];
+    let mut args = vec!["admin", "nodes", "drain", name, "--yes"];
     if let Some(deadline) = deadline {
         args.extend(["--deadline", deadline]);
     }
@@ -440,6 +450,15 @@ fn a_draining_node_answers_404_and_200_starts_nothing_and_reports_empty() {
         || lease_holder(&cluster, "janitor").filter(|holder| *holder != name),
     );
 
+    // None of the cluster's leases is its own, and it takes none again.
+    for lease in ["scheduler", "janitor", "retention"] {
+        assert_ne!(
+            lease_holder(&cluster, lease).as_deref(),
+            Some(name.as_str()),
+            "the draining node holds `{lease}`"
+        );
+    }
+
     // Its instance stays until the others hold the minimum without it,
     // and goes then; the count never rises meanwhile.
     let began = Instant::now();
@@ -492,8 +511,7 @@ fn a_draining_node_answers_404_and_200_starts_nothing_and_reports_empty() {
     cluster.node(drained).start();
     eventually("a new active member", Duration::from_secs(60), || {
         let rows = rows_of(&cluster, &name);
-        (rows.len() == rows.len().max(2) && rows.last().is_some_and(|row| row.0 == "active"))
-            .then_some(())
+        (rows.len() >= 2 && rows.last().is_some_and(|row| row.0 == "active")).then_some(())
     });
     let rows = rows_of(&cluster, &name);
     assert_eq!(rows[rows.len() - 2].0, "left", "{rows:?}");
@@ -565,6 +583,21 @@ fn a_node_that_is_not_active_answers_503_on_both_and_cannot_be_drained() {
     // Only an administrator drains.
     let nobody = api.request("POST", "/api/v1/admin/nodes/n0/drain", None, Some("{}"));
     assert!(matches!(nobody.status, 401 | 403), "{}", nobody.text());
+    assert_eq!(status(&cluster, 0, READY), Some(200));
+
+    // The only active node is not drained: nothing would serve (M2).
+    let last = api.request(
+        "POST",
+        "/api/v1/admin/nodes/n0/drain",
+        Some(&token),
+        Some("{}"),
+    );
+    assert_eq!(last.status, 409, "{}", last.text());
+    assert_eq!(last.json()["code"], "node.not_drainable");
+    assert!(last.text().contains("only active"), "{}", last.text());
+    let last = drain_command(&cluster, "n0", None);
+    assert_ne!(last.code, 0, "{}", last.all());
+    assert!(last.all().contains("only active"), "{}", last.all());
     assert_eq!(status(&cluster, 0, READY), Some(200));
 
     // Confirmed, it is active, and answers `200` on both.
@@ -901,4 +934,247 @@ fn with_the_database_gone_for_longer_than_max_stale_both_answer_503_on_every_nod
             && status(&cluster, drained, SERVING) == Some(200))
         .then_some(())
     });
+}
+
+/// [5.2e1, H1] A node that holds a space kept on one node, with a minimum
+/// of one, drains without a deadline: its instance is retired once idle
+/// though no other node can claim the space while it holds it, the holder
+/// is freed with its last place, the node reports empty, and another node
+/// runs the space.
+#[test]
+fn a_draining_holder_of_a_one_node_space_is_empty_and_another_node_runs_the_space() {
+    let Some((cluster, _types)) =
+        cluster_of("a_draining_holder_of_a_one_node_space", 2, false, false, "")
+    else {
+        return;
+    };
+    started(&cluster);
+    deploy_on(&cluster, "solo", 1, 2, "one");
+    let holder = eventually(
+        "a holder with an instance",
+        Duration::from_secs(150),
+        || {
+            let counts = instances_by_node(&cluster, "solo");
+            counts
+                .iter()
+                .find(|(_, count)| **count > 0)
+                .map(|(node, _)| node.clone())
+        },
+    );
+    let index = cluster
+        .nodes()
+        .iter()
+        .position(|node| node.name() == holder)
+        .unwrap();
+    let other = cluster.node(1 - index).name().to_owned();
+    let ran = drain_command(&cluster, &holder, None);
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    // No deadline: the node is empty on its own.
+    eventually("the node to report empty", Duration::from_secs(120), || {
+        listed_node(&cluster, &holder).filter(|node| node["empty"] == true)
+    });
+    // The other node holds and runs the space.
+    eventually(
+        "the other node to run the space",
+        Duration::from_secs(120),
+        || {
+            instances_by_node(&cluster, "solo")
+                .get(&other)
+                .copied()
+                .filter(|count| *count > 0)
+        },
+    );
+    assert!(
+        !instances_by_node(&cluster, "solo").contains_key(&holder),
+        "the drained node still holds a place"
+    );
+    let held = cluster.database().sql(
+        "SELECT n.name AS node FROM space_placement p JOIN spaces s ON s.id = p.space_id \
+         JOIN nodes n ON n.id = p.holder WHERE s.name = 'solo'",
+    );
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["node"], other.as_str());
+    let freed = cluster.database().sql(
+        "SELECT e.id FROM events e JOIN spaces s ON s.id = e.space_id \
+         WHERE s.name = 'solo' AND e.kind = 'space.holder_freed'",
+    );
+    assert!(!freed.is_empty(), "the holder was freed with an event");
+}
+
+/// [5.2e1, M4] A node that was declared gone (cut from the database for
+/// longer than the node timeout) answers `503` on both addresses, and
+/// `200` on both again as the new member that it rejoins as.
+#[test]
+fn a_node_that_lost_its_place_answers_503_on_both_until_it_rejoins() {
+    let Some((cluster, _types)) = cluster_of(
+        "a_node_that_lost_its_place",
+        2,
+        false,
+        false,
+        "\n[access]\ncache_ttl = \"2s\"\nmax_stale = \"5s\"\n",
+    ) else {
+        return;
+    };
+    started(&cluster);
+    assert_eq!(status(&cluster, 1, READY), Some(200));
+    assert_eq!(status(&cluster, 1, SERVING), Some(200));
+    cluster.node(1).cut_database();
+    eventually(
+        "the node to be declared gone",
+        Duration::from_secs(120),
+        || {
+            rows_of(&cluster, "n1")
+                .iter()
+                .any(|row| row.0 == "gone")
+                .then_some(())
+        },
+    );
+    for path in [READY, SERVING] {
+        assert_eq!(status(&cluster, 1, path), Some(503), "{path}");
+    }
+    cluster.node(1).reconnect_database();
+    eventually("a new active member", Duration::from_secs(120), || {
+        let rows = rows_of(&cluster, "n1");
+        (rows.len() >= 2 && rows.last().is_some_and(|row| row.0 == "active")).then_some(())
+    });
+    eventually("200 on both", Duration::from_secs(30), || {
+        (status(&cluster, 1, READY) == Some(200) && status(&cluster, 1, SERVING) == Some(200))
+            .then_some(())
+    });
+}
+
+/// A job whose run waits while `hold` exists: the lines it writes and the
+/// file that holds it.
+fn job(cluster: &Cluster, space: &str) -> (PathBuf, PathBuf) {
+    let dir = project_of(cluster, space);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = cluster.dir().join(format!("{space}.lines"));
+    let hold = cluster.dir().join(format!("{space}.hold"));
+    std::fs::write(&lines, "").unwrap();
+    std::fs::write(
+        dir.join("main.sh"),
+        format!(
+            "#!/bin/bash\necho + >> '{lines}'\n\
+             while [ -e '{hold}' ]; do sleep 0.1; done\necho - >> '{lines}'\n",
+            lines = lines.display(),
+            hold = hold.display()
+        ),
+    )
+    .unwrap();
+    let init = cluster.cli("admin", Some(&dir), &["init"], None);
+    assert_eq!(init.code, 0, "{}", init.all());
+    let path = dir.join("openseat.toml");
+    let mut file: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+    file.entry("job")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .unwrap()
+        .insert("concurrency".to_owned(), "allow".into());
+    std::fs::write(&path, file.to_string()).unwrap();
+    let deployed = cluster.cli("admin", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    (lines, hold)
+}
+
+/// The runs of `space` that are going, with the name of their node.
+fn going(cluster: &Cluster, space: &str) -> Vec<(String, String)> {
+    cluster
+        .database()
+        .sql(&format!(
+            "SELECT r.id, n.name AS node FROM runs r JOIN spaces s ON s.id = r.space_id \
+             JOIN nodes n ON n.id = r.node_id WHERE s.name = '{space}' AND r.state = 'running'"
+        ))
+        .into_iter()
+        .map(|row| {
+            (
+                row["id"].as_str().unwrap().to_owned(),
+                row["node"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// [5.2e1] A draining node takes no run and no build; at the deadline the
+/// runs it still has are cancelled, and it reports empty.
+#[test]
+fn a_draining_node_takes_no_run_or_build_and_cancels_its_runs_at_the_deadline() {
+    let Some((cluster, _types)) = cluster_of("a_draining_node_takes_no_run", 2, false, false, "")
+    else {
+        return;
+    };
+    let token = started(&cluster);
+    let (_lines, hold) = job(&cluster, "steady");
+    std::fs::write(&hold, "").unwrap();
+    let ask = || {
+        let reply =
+            cluster
+                .node(0)
+                .api()
+                .request("POST", "/api/v1/spaces/steady/runs", Some(&token), None);
+        assert_eq!(reply.status, 202, "{:?}", reply.json());
+    };
+    ask();
+    let (first, name) = eventually("a run to go", Duration::from_secs(120), || {
+        going(&cluster, "steady").into_iter().next()
+    });
+    let index = cluster
+        .nodes()
+        .iter()
+        .position(|node| node.name() == name)
+        .unwrap();
+    let other = cluster.node(1 - index).name().to_owned();
+    let ran = drain_command(&cluster, &name, Some("20s"));
+    assert_eq!(ran.code, 0, "{}", ran.all());
+    eventually("the drain to show", Duration::from_secs(10), || {
+        (status(&cluster, index, READY) == Some(404)).then_some(())
+    });
+    // New runs go to the other node, whichever node was asked.
+    for _ in 0..3 {
+        ask();
+    }
+    eventually("three more runs", Duration::from_secs(120), || {
+        (going(&cluster, "steady").len() >= 4).then_some(())
+    });
+    for (run, node) in going(&cluster, "steady") {
+        assert!(
+            run == first || node == other,
+            "a draining node took the run {run}"
+        );
+    }
+    // A build is not begun on it either: a deployment through it fails.
+    let via = format!("via{index}");
+    let signed = cluster.login(
+        &cluster.node(index).url(),
+        &via,
+        "admin",
+        common::ADMIN_PASSWORD,
+        None,
+        true,
+    );
+    assert_eq!(signed.code, 0, "{}", signed.all());
+    let dir = project_of(&cluster, "steady");
+    let deployed = cluster.cli(&via, Some(&dir), &["deploy"], None);
+    assert_ne!(deployed.code, 0, "{}", deployed.all());
+
+    // At the deadline the first run is cancelled and the node is empty;
+    // the runs of the other node go on.
+    eventually("the run to be cancelled", Duration::from_secs(60), || {
+        cluster
+            .database()
+            .sql(&format!(
+                "SELECT state FROM runs WHERE id = '{first}' AND finished_at IS NOT NULL"
+            ))
+            .first()
+            .map(|_| ())
+    });
+    let node = eventually("the node to report empty", Duration::from_secs(60), || {
+        listed_node(&cluster, &name).filter(|node| node["empty"] == true)
+    });
+    assert_eq!(node["state"], "draining", "{node}");
+    assert!(
+        going(&cluster, "steady")
+            .iter()
+            .all(|(_, node)| *node == other)
+    );
+    std::fs::remove_file(&hold).unwrap();
 }

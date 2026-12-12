@@ -925,6 +925,8 @@ forward! {
         fn release_lease(name: &str, holder: &str, now: Millis) -> StoreResult<()>;
         fn hold_lease(name: &str, node: &NodeId, ttl: Duration) -> StoreResult<Leased>;
         fn drop_lease(held: &LeaseHeld) -> StoreResult<()>;
+        fn renew_lease(name: &str, node: &NodeId, ttl: Duration) -> StoreResult<Option<LeaseHeld>>;
+        fn drop_lease_of(name: &str, node: &NodeId) -> StoreResult<bool>;
     }
     MemberRepo {
         fn members_named(name: &str) -> StoreResult<Vec<(Member, Option<Beat>)>>;
@@ -1203,5 +1205,6 @@ forward! {
         fn own_nodes_of(space: SpaceId) -> StoreResult<Option<openseat_types::settings::Nodes>>;
         fn spaces_held_by(node: &NodeId) -> StoreResult<Vec<SpaceId>>;
         fn free_ended_holder(space: SpaceId, node: &NodeId, lease: &LeaseHeld) -> StoreResult<bool>;
+        fn free_drained_holder(space: SpaceId, node: &NodeId) -> StoreResult<bool>;
     }
 }
