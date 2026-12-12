@@ -882,8 +882,9 @@ The default is `"any"`, and with one node the setting does nothing.
     other node starts the space before the wait has passed. With
     `min_instances` above 0 a node starts it within the poll after the
     holder is freed; with `min_instances` 0 the space stays without a holder
-    and without instances until a request or a run asks for it. A holder that left with nothing running is
-    freed at once, as there is nothing to wait for. The administrator no
+    and without instances until a request or a run asks for it. A holder
+    that left with nothing running is freed at once, as there is nothing to
+    wait for. The administrator no
     longer frees a space by a change of `capacity.nodes`.
 *   **The deadline of an instance.** What keeps two nodes from running the
     space while the old holder's Hub is dead or frozen is the same moving
@@ -896,10 +897,14 @@ The default is `"any"`, and with one node the setting does nothing.
     that is frozen beyond the wait and wakes stops its instances of the
     space within seconds and before it is `active` again: while it joins
     as a new member it reads the holder of every space it has an instance
-    of, stops at once each instance of a space that another member holds,
-    or that nobody holds and is on one node (also where the holder cannot
-    be read), and waits up to 30 seconds for them to be over; if they are
-    not, the node does not become active and leaves. An instance of a
+    of, and stops, with no grace (as a crash does), each instance of a
+    space that another member holds. Where nobody holds the space it reads
+    the space's own `nodes` setting from the database, not its own possibly
+    stale copy of the spec, and stops the instances when that setting is
+    `"one"` or cannot be read. It then waits up to 30 seconds until each
+    of them is retired (gone from the node's books, its stop confirmed; an
+    instance that crashed is not gone until then); if they are not, the
+    node does not become active and leaves. An instance of a
     space of `"any"` has no deadline.
 *   **A backend that cannot arm a deadline cannot serve a space on one node
     in a cluster.** Where nodes share a database, an instance of a space on
@@ -909,9 +914,16 @@ The default is `"any"`, and with one node the setting does nothing.
     helper does not say it can arm one, a podman container made without a
     Hub socket directory) no instance of such a space is started and no
     place is claimed, so the node does not hold the space; an instance whose
-    first deadline is not armed is stopped at once and counted a failed
-    start; an instance found without one (adopted, or started before the
-    node had a heartbeat) is stopped in the Hub's next round. The deadline
+    first deadline is not armed is stopped at once, with no grace, and
+    counted a failed start (if that stop fails the instance stays on the
+    books, and so does its place, and it is stopped again); an instance
+    found without one (adopted, or started before the node had a
+    heartbeat) is stopped, with no grace, in the Hub's next round of
+    deadlines, before that round reads the runs, so a store that cannot be
+    read does not delay it. The same round stops an instance that was never
+    armed when the backend answers that it has no deadline to give, or
+    refuses one; one that was armed before is left to run when a later
+    extension fails, and is stopped by its deadline. The deadline
     of a podman instance is written before its container is made. On
     systemd the helper arms the timer in a request after the unit starts:
     for the moment between the start and the answer, normally under a

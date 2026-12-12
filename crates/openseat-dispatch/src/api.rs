@@ -659,7 +659,7 @@ impl Dispatcher {
         {
             return false;
         }
-        self.stop_instance(space, instance).is_ok()
+        self.stop_instance_now(space, instance)
     }
 
     /// The instances this node runs that carry, or should carry, a moving
@@ -698,10 +698,11 @@ impl Dispatcher {
         found
     }
 
-    /// The instances of this node that are not over, with whether the
-    /// space's spec as this node has it says one node (C75, piece 5.2d3).
-    /// What a node that rejoined compares with the holder before it is
-    /// active again. The spec may be old: the holder row is what decides.
+    /// The instances of this node that are not retired (one that crashed
+    /// is there until its stop is confirmed), with whether the space's spec
+    /// as this node has it says one node (C75, piece 5.2d3). What a node
+    /// that rejoined compares with the holder before it is active again.
+    /// The spec may be old: the store decides.
     pub fn live_instances_with_nodes(&self) -> Vec<(SpaceId, InstanceId, bool)> {
         let spaces: Vec<Arc<Shared>> = self.registry().values().cloned().collect();
         let mut found = Vec::new();
@@ -712,12 +713,39 @@ impl Dispatcher {
                 .as_ref()
                 .is_some_and(|spec| spec.settings.nodes == openseat_types::settings::Nodes::One);
             for instance in core.instances.values() {
-                if !instance.state.is_terminal() {
-                    found.push((shared.id, instance.id.clone(), one));
-                }
+                found.push((shared.id, instance.id.clone(), one));
             }
         }
         found
+    }
+
+    /// Whether the instance is still on this node's books: it is retired
+    /// once its stop is confirmed.
+    pub fn instance_present(&self, space: SpaceId, instance: &InstanceId) -> bool {
+        self.find(space)
+            .is_some_and(|shared| shared.lock().instances.contains_key(instance))
+    }
+
+    /// Stops the instance now, with no grace and without draining, as a
+    /// crash is stopped (C75, piece 5.2d3). Whether it is on the books.
+    pub fn stop_instance_now(&self, space: SpaceId, instance: &InstanceId) -> bool {
+        let Some(shared) = self.find(space) else {
+            return false;
+        };
+        let present = {
+            let mut core = shared.lock();
+            let now = self.ctx.clock.now();
+            match core.instances.get_mut(instance) {
+                Some(found) => {
+                    found.quick_stop = true;
+                    core.stop(instance, "requested", now);
+                    true
+                }
+                None => false,
+            }
+        };
+        shared.poke();
+        present
     }
 
     /// Notes that a deadline was armed for the instance: the Hub moves it

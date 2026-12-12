@@ -370,12 +370,17 @@ fn deploy_one_node(cluster: &Cluster, stamps: &std::path::Path) {
 
 /// [`deploy_one_node`] with a minimum of `min` instances.
 fn deploy_one_node_min(cluster: &Cluster, stamps: &std::path::Path, min: u32) {
-    let deployed = write_and_deploy_one_node(cluster, stamps, min);
+    let deployed = write_and_deploy_one_node(cluster, stamps, min, "one");
     assert_eq!(deployed.code, 0, "{}", deployed.all());
 }
 
 /// The files of the one-node service, and the deploy's result as it is.
-fn write_and_deploy_one_node(cluster: &Cluster, stamps: &std::path::Path, min: u32) -> common::Ran {
+fn write_and_deploy_one_node(
+    cluster: &Cluster,
+    stamps: &std::path::Path,
+    min: u32,
+    nodes: &str,
+) -> common::Ran {
     let dir: PathBuf = cluster.dir().join("projects").join(SPACE);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -389,7 +394,7 @@ fn write_and_deploy_one_node(cluster: &Cluster, stamps: &std::path::Path, min: u
         dir.join("openseat.toml"),
         format!(
             "schema_version = 1\n[space]\nname = \"{SPACE}\"\ntype = \"plainsocket\"\n\
-             [capacity]\nmin_instances = {min}\nmax_instances = 1\nnodes = \"one\"\n"
+             [capacity]\nmin_instances = {min}\nmax_instances = 1\nnodes = \"{nodes}\"\n"
         ),
     )
     .unwrap();
@@ -651,6 +656,102 @@ fn a_frozen_holder_of_an_empty_space_stops_its_instance_when_it_wakes() {
     );
 }
 
+/// [5.2d3, M-1] The holder's node has a spec that says `"any"`, nobody
+/// holds the space, and the space's setting in the database became `"one"`
+/// while the node was frozen: the node cannot trust its own copy of the
+/// spec. Woken, it reads the setting from the database and stops its
+/// instance before its new member is `active`.
+#[test]
+fn a_woken_node_with_a_stale_any_spec_stops_its_instance_of_a_space_now_on_one_node() {
+    let test = "a_woken_node_with_a_stale_any_spec_stops_its_instance";
+    let Some((cluster, _token, _types)) = three_nodes(test) else {
+        return;
+    };
+    let stamps = cluster.dir().join("stamps.txt");
+    let deployed = write_and_deploy_one_node(&cluster, &stamps, 1, "any");
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+    eventually("the space to run", Duration::from_secs(120), || {
+        !stamps_of(&stamps).is_empty()
+    });
+    let old = stamps_of(&stamps).last().unwrap().1;
+    // The node that runs it: the one with a place of the space.
+    let (name, earlier) = {
+        let mut found = None;
+        eventually("a place of the space", Duration::from_secs(60), || {
+            found = cluster
+                .database()
+                .sql(&format!(
+                    "SELECT n.name AS name, n.id AS id FROM placement_entries e \
+                     JOIN nodes n ON n.id = e.owner_id JOIN spaces s ON s.id = e.space_id \
+                     WHERE s.name = '{SPACE}' AND e.count > 0 AND n.state = 'active'"
+                ))
+                .first()
+                .map(|row| {
+                    (
+                        row["name"].as_str().unwrap().to_owned(),
+                        row["id"].as_str().unwrap().to_owned(),
+                    )
+                });
+            found.is_some()
+        });
+        found.unwrap()
+    };
+    let node = (0..NODES)
+        .map(|index| cluster.node(index))
+        .find(|node| node.name() == name)
+        .unwrap();
+    assert!(holder_of_space(&cluster).is_none(), "any: nobody holds it");
+
+    node.freeze(cluster::Freeze::WithUnits);
+    let frozen = Instant::now();
+    // Set to one in the database, as another node's change would.
+    cluster.database().sql(&format!(
+        "UPDATE spaces SET settings = jsonb_set(settings::jsonb, '{{capacity,nodes}}', \
+         '\"one\"')::text WHERE name = '{SPACE}'"
+    ));
+    eventually(
+        "the node to be declared gone",
+        Duration::from_secs(360),
+        || {
+            cluster
+                .database()
+                .sql(&format!(
+                    "SELECT id FROM nodes WHERE id = '{earlier}' AND state = 'active'"
+                ))
+                .is_empty()
+        },
+    );
+    assert!(frozen.elapsed() > Duration::from_secs(1));
+
+    node.wake();
+    let woken_at = now_epoch();
+    let mut active_at = 0.0;
+    eventually("the node to rejoin", Duration::from_secs(90), || {
+        let member = cluster.database().sql(&format!(
+            "SELECT id FROM nodes WHERE name = '{}' AND state = 'active' AND id <> '{earlier}'",
+            node.name()
+        ));
+        if member.is_empty() {
+            return false;
+        }
+        active_at = now_epoch();
+        true
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    let lines = stamps_of(&stamps);
+    let last_old = lines.iter().rfind(|l| l.1 == old).unwrap().0;
+    assert!(
+        last_old <= active_at,
+        "the old instance wrote {} s after the new member was active",
+        last_old - active_at
+    );
+    assert!(
+        last_old - woken_at <= 15.0,
+        "the old instance wrote for {} s after the wake",
+        last_old - woken_at
+    );
+}
+
 /// [5.2d3, C141(1), H1] Nodes that fail closed (as a release's do) never
 /// run a space on one node on the process backend, which has no deadline:
 /// no instance starts on any node, no place is claimed, no node holds the
@@ -664,7 +765,7 @@ fn a_backend_without_a_deadline_serves_a_space_on_one_node_from_no_node() {
     };
     let stamps = cluster.dir().join("stamps.txt");
     // The deployment cannot make an instance ready: it fails.
-    let deployed = write_and_deploy_one_node(&cluster, &stamps, 1);
+    let deployed = write_and_deploy_one_node(&cluster, &stamps, 1, "one");
     assert_ne!(deployed.code, 0, "{}", deployed.all());
     std::thread::sleep(Duration::from_secs(45));
     for index in 0..NODES {

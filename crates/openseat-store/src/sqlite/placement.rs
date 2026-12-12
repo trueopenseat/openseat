@@ -37,6 +37,8 @@ const ROW: &str = "SELECT wanted, minimum FROM space_placement WHERE space_id = 
 const WHOLE_ROW: &str = "SELECT space_id, revision, wanted, minimum, holder
     FROM space_placement WHERE space_id = ?1";
 
+const SETTINGS_OF_SPACE_READ: &str = "SELECT settings FROM spaces WHERE id = ?1";
+
 const HOLDER: &str = "SELECT holder FROM space_placement WHERE space_id = ?1";
 
 const SET_HOLDER: &str = "UPDATE space_placement SET holder = ?2 WHERE space_id = ?1";
@@ -933,6 +935,19 @@ impl PlacementRepo for SqliteStore {
             .flatten()
             .map(NodeId),
         )
+    }
+
+    async fn own_nodes_of(&self, space: SpaceId) -> StoreResult<Option<Nodes>> {
+        let settings = fetch_opt(
+            q(SETTINGS_OF_SPACE_READ).bind(space.to_string()),
+            &self.readers,
+            |row| get::<String>(row, "settings"),
+        )
+        .await?;
+        match settings {
+            Some(settings) => rules::own_nodes(&settings),
+            None => Ok(None),
+        }
     }
 
     async fn spaces_held_by(&self, node: &NodeId) -> StoreResult<Vec<SpaceId>> {

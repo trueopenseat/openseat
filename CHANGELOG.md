@@ -11877,6 +11877,19 @@ instance on one node.
   instance of, stops what it does not hold (also where nobody holds the
   space, or the holder cannot be read), and waits for the stop; if that
   fails it does not become active.
+- **Second fix round (M-1 to M-4).** A node that rejoins and finds the
+  space without a holder reads the space's own `nodes` setting from the
+  database (the new store call `own_nodes_of`) and stops the instances when
+  it says `"one"` or cannot be read; its own copy of the spec is used only
+  when the database has no answer. Those instances, and an instance that
+  was never armed, are stopped with no grace, as a crash does, so the
+  wait of 30 seconds is long enough. The round of deadlines stops the
+  never-armed instances before it reads the runs, and also when the
+  backend refuses the first deadline or has none to give. An instance that
+  crashed counts as live until it is retired, in the list of instances to
+  stop and in the wait. A failed stop after a failed first arming is
+  logged, and the place is kept until a stop is confirmed. A podman
+  instance whose start failed leaves no deadline entry behind.
 - Tests: the store case, the janitor's, the instance deadlines on the fake
   backend, and the backend lifecycle case. Written and not run where there
   is no host: the instance's timer and the killed Hub on systemd, the

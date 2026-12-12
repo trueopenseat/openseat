@@ -2133,6 +2133,13 @@ pub async fn a_change_to_one_names_the_holder_and_a_change_to_any_frees_it<S: St
         .await
         .unwrap();
     assert_eq!(store.holder_of(site.id).await.unwrap(), None);
+    // The setting is read from the row (a node that rejoins reads it when
+    // the space has no holder), and a space that is not there has none.
+    assert_eq!(
+        store.own_nodes_of(site.id).await.unwrap(),
+        Some(openseat_types::settings::Nodes::One)
+    );
+    assert_eq!(store.own_nodes_of(SpaceId::new()).await.unwrap(), None);
     let wanted = number(store, site.id).await;
     assert_eq!(
         claim(
@@ -2162,6 +2169,10 @@ pub async fn a_change_to_one_names_the_holder_and_a_change_to_any_frees_it<S: St
         .update_title_settings_and_self_access(&any, None)
         .await
         .unwrap();
+    assert_eq!(
+        store.own_nodes_of(site.id).await.unwrap(),
+        Some(openseat_types::settings::Nodes::Any)
+    );
     assert_eq!(store.holder_of(site.id).await.unwrap(), None);
 }
 

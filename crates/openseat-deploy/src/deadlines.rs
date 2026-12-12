@@ -261,54 +261,7 @@ impl<S: Store> Deployer<S> {
     where
         S: 'static,
     {
-        let runs = self.runs_to_extend(me).await?;
         let deadline = deadline_at(beat_sent, grace);
-        let backends = Arc::clone(&self.inner.backends);
-        let deployer = self.clone();
-        let holder = me.to_owned();
-        let round = one_round(&runs, deadline, grace, |run, deadline, grace| {
-            let backends = Arc::clone(&backends);
-            let deployer = deployer.clone();
-            let holder = holder.clone();
-            let target = RunRef {
-                run_id: run.run_id,
-                instance_id: run.instance_id.clone(),
-            };
-            let name = run.backend.clone();
-            let had = run.has_deadline;
-            async move {
-                match backends
-                    .move_run_deadline(&name, &target, deadline, grace)
-                    .await
-                {
-                    Ok(DeadlineSet::Armed) => {
-                        // The first timer that was armed for the run is
-                        // the moment its row may say that it has a
-                        // deadline (C141(1)).
-                        if !had {
-                            deployer.record_deadline_of(target.run_id, &holder).await;
-                        }
-                        Ok(())
-                    }
-                    // Not started yet, or over: nothing holds a deadline,
-                    // so nothing is recorded (C151(1)). The next round
-                    // asks again.
-                    Ok(DeadlineSet::NotGoing) => Ok(()),
-                    Err(error) => {
-                        // Said each round, so that a node whose deadlines
-                        // are refused is not silent (L2 of the review).
-                        tracing::warn!(
-                            run = %target.run_id,
-                            backend = %name,
-                            "the deadline of the run was not moved: {}",
-                            error.message
-                        );
-                        Err(error.to_string())
-                    }
-                }
-            }
-        })
-        .await;
         self.stop_unarmable_instances();
         let instances = self.instances_to_extend();
         let backends = Arc::clone(&self.inner.backends);
@@ -348,6 +301,64 @@ impl<S: Store> Deployer<S> {
                             instance = %target.instance_id.as_str(),
                             backend = %name,
                             "the deadline of the instance was not moved: {}",
+                            error.message
+                        );
+                        // One that never had a deadline does not run on
+                        // without (C141(1)).
+                        if !was_armed && dispatcher.stop_unarmed(space, &target.instance_id) {
+                            tracing::warn!(
+                                instance = %target.instance_id.as_str(),
+                                "an instance of a space on one node had no deadline and the \
+                                 backend refused one: it was stopped"
+                            );
+                        }
+                        Err(error.to_string())
+                    }
+                }
+            }
+        })
+        .await;
+        // The runs come after: a store that cannot be read must not skip
+        // the instances (C141(1)).
+        let runs = self.runs_to_extend(me).await?;
+        let backends = Arc::clone(&self.inner.backends);
+        let deployer = self.clone();
+        let holder = me.to_owned();
+        let round = one_round(&runs, deadline, grace, |run, deadline, grace| {
+            let backends = Arc::clone(&backends);
+            let deployer = deployer.clone();
+            let holder = holder.clone();
+            let target = RunRef {
+                run_id: run.run_id,
+                instance_id: run.instance_id.clone(),
+            };
+            let name = run.backend.clone();
+            let had = run.has_deadline;
+            async move {
+                match backends
+                    .move_run_deadline(&name, &target, deadline, grace)
+                    .await
+                {
+                    Ok(DeadlineSet::Armed) => {
+                        // The first timer that was armed for the run is
+                        // the moment its row may say that it has a
+                        // deadline (C141(1)).
+                        if !had {
+                            deployer.record_deadline_of(target.run_id, &holder).await;
+                        }
+                        Ok(())
+                    }
+                    // Not started yet, or over: nothing holds a deadline,
+                    // so nothing is recorded (C151(1)). The next round
+                    // asks again.
+                    Ok(DeadlineSet::NotGoing) => Ok(()),
+                    Err(error) => {
+                        // Said each round, so that a node whose deadlines
+                        // are refused is not silent (L2 of the review).
+                        tracing::warn!(
+                            run = %target.run_id,
+                            backend = %name,
+                            "the deadline of the run was not moved: {}",
                             error.message
                         );
                         Err(error.to_string())

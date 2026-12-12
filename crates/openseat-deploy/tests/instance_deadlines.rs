@@ -161,3 +161,187 @@ async fn a_refused_deadline_is_asked_for_again_in_the_next_round() {
     assert_eq!(round.failed, 0, "{round:?}");
     assert!(!calls_for(&hub, space).is_empty());
 }
+
+/// A `Placement` that gives every place, for the tests that need only that
+/// the Hub asks for places among nodes (so that an instance of a space on
+/// one node must have a deadline).
+struct AlwaysYes;
+
+impl openseat_types::ports::Placement for AlwaysYes {
+    fn claim<'a>(
+        &'a self,
+        _space: SpaceId,
+        _version: openseat_types::id::VersionId,
+        _wanted: i64,
+        _limits: openseat_types::ports::PlaceLimits,
+        _reason: openseat_types::ports::ClaimReason,
+        _user: Option<openseat_types::id::UserId>,
+    ) -> openseat_types::ports::PortFuture<
+        'a,
+        openseat_types::error::Result<openseat_types::ports::Claimed>,
+    > {
+        Box::pin(async { Ok(openseat_types::ports::Claimed::Yes) })
+    }
+
+    fn give_back<'a>(
+        &'a self,
+        _space: SpaceId,
+        _version: openseat_types::id::VersionId,
+        _wanted: i64,
+        _user: Option<openseat_types::id::UserId>,
+    ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shrink<'a>(
+        &'a self,
+        _space: SpaceId,
+        _version: openseat_types::id::VersionId,
+        _wanted: i64,
+        _min: u32,
+        _user: Option<openseat_types::id::UserId>,
+    ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn restamp<'a>(
+        &'a self,
+        _space: SpaceId,
+        _version: openseat_types::id::VersionId,
+        _from: i64,
+        _to: i64,
+        _max: u32,
+    ) -> openseat_types::ports::PortFuture<
+        'a,
+        openseat_types::error::Result<openseat_types::ports::Restamped>,
+    > {
+        Box::pin(async { Ok(openseat_types::ports::Restamped::Stale) })
+    }
+
+    fn declare<'a>(
+        &'a self,
+        _space: SpaceId,
+        _wanted: i64,
+        _min: u32,
+    ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn compare<'a>(
+        &'a self,
+        _running: &'a [openseat_types::ports::RunningPlaces],
+    ) -> openseat_types::ports::PortFuture<
+        'a,
+        openseat_types::error::Result<Vec<openseat_types::ports::Dropped>>,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// A one-node space that ran before the Hub asked for places among nodes,
+/// on a backend that has no deadline to give: its instance is unarmed.
+async fn unarmed_one_node_instance(moving: bool) -> (Hub, SpaceId, openseat_types::id::InstanceId) {
+    let hub = hub_with_deadlines(moving).await;
+    let space = deploy_space(&hub, "unarmed", Some("one")).await;
+    let ran = hub.instances(space, InstanceState::Ready);
+    assert_eq!(ran.len(), 1);
+    assert!(calls_for(&hub, space).is_empty(), "never armed");
+    hub.dispatcher.place_with(
+        std::sync::Arc::new(AlwaysYes),
+        std::sync::Arc::new(|_, _| {}),
+    );
+    (hub, space, ran[0].clone())
+}
+
+fn stops_of(hub: &Hub, instance: &openseat_types::id::InstanceId) -> Vec<Duration> {
+    hub.fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Stop {
+                instance: id,
+                grace,
+            } if &id == instance => Some(grace),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [5.2d3, M-3] The round of extensions stops an instance of a space on
+/// one node that was never armed on a backend that cannot arm one, with no
+/// grace, and does so before it reads the runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_round_stops_an_unarmed_instance_on_a_backend_that_cannot_arm() {
+    let (hub, space, instance) = unarmed_one_node_instance(false).await;
+    let me = hub.deployer.node_id();
+    hub.deployer
+        .extend_deadlines(&me, SENT, GRACE)
+        .await
+        .unwrap();
+    hub.until("the instance is stopped", || async {
+        hub.instances(space, InstanceState::Ready).is_empty()
+            && !stops_of(&hub, &instance).is_empty()
+    })
+    .await;
+    assert_eq!(stops_of(&hub, &instance), vec![Duration::ZERO]);
+    // Nothing is left to stop.
+    assert_eq!(hub.deployer.stop_unarmable_instances(), 0);
+}
+
+/// [5.2d3, M-3] A backend that can arm but is refused the first deadline
+/// of an instance that never had one: the instance is stopped, not left
+/// to run without a deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unarmed_instance_whose_arming_is_refused_in_a_round_is_stopped() {
+    let (hub, space, instance) = unarmed_one_node_instance(false).await;
+    let mut caps = Backend::capabilities(&hub.fake);
+    caps.moving_deadline = true;
+    hub.fake.set_capabilities(caps);
+    hub.fake
+        .fail_deadlines(Some(openseat_types::error::Error::new(
+            openseat_types::error::ErrorCode::InstanceLost,
+            "scripted fault",
+        )));
+    let me = hub.deployer.node_id();
+    let round = hub
+        .deployer
+        .extend_deadlines(&me, SENT, GRACE)
+        .await
+        .unwrap();
+    assert!(round.failed > 0, "{round:?}");
+    hub.until("the instance is stopped", || async {
+        hub.instances(space, InstanceState::Ready).is_empty()
+            && !stops_of(&hub, &instance).is_empty()
+    })
+    .await;
+    assert_eq!(stops_of(&hub, &instance), vec![Duration::ZERO]);
+}
+
+/// [5.2d3, M-3] One that was armed before keeps running when a later
+/// extension is refused: only a never-armed instance is stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_armed_instance_whose_extension_is_refused_is_not_stopped() {
+    let hub = hub_with_deadlines(true).await;
+    let space = deploy_space(&hub, "armed", Some("one")).await;
+    hub.dispatcher.place_with(
+        std::sync::Arc::new(AlwaysYes),
+        std::sync::Arc::new(|_, _| {}),
+    );
+    let ran = hub.instances(space, InstanceState::Ready);
+    assert_eq!(ran.len(), 1);
+    hub.fake
+        .fail_deadlines(Some(openseat_types::error::Error::new(
+            openseat_types::error::ErrorCode::InstanceLost,
+            "scripted fault",
+        )));
+    let me = hub.deployer.node_id();
+    let round = hub
+        .deployer
+        .extend_deadlines(&me, SENT, GRACE)
+        .await
+        .unwrap();
+    assert!(round.failed > 0, "{round:?}");
+    hub.breathe().await;
+    assert_eq!(hub.instances(space, InstanceState::Ready), ran);
+    assert!(stops_of(&hub, &ran[0]).is_empty());
+}

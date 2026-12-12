@@ -978,14 +978,23 @@ async fn run_effect(flying: InFlight, effect: Effect) {
                 let armed = result.is_ok() && first_deadline(&ctx, &spec, &instance).await;
                 if result.is_ok() && !armed && must_be_armed(&ctx, &spec) {
                     let target = openseat_exec::InstanceRef::new(instance.clone());
-                    let _ = ctx
-                        .backend
-                        .stop(&target, spec.settings.stop_grace.as_std())
-                        .await;
+                    // The stop's own answer goes into the failure the event
+                    // carries. The instance stays on the books, and so does
+                    // its place, until a stop is confirmed: the crash path
+                    // stops it again.
+                    let message = match ctx.backend.stop(&target, std::time::Duration::ZERO).await {
+                        Ok(()) => "the instance of a space on one node could not be given a \
+                                   deadline, and was stopped"
+                            .to_owned(),
+                        Err(e) => format!(
+                            "the instance of a space on one node could not be given a \
+                             deadline, and its stop failed ({}); it is stopped again",
+                            e.message
+                        ),
+                    };
                     result = Err(openseat_types::Error::new(
                         ErrorCode::BackendRuntimeUnavailable,
-                        "the instance of a space on one node could not be given a deadline, \
-                         and was stopped",
+                        message,
                     ));
                 }
                 Outcome::Started {

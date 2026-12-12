@@ -2267,3 +2267,65 @@ async fn an_instance_of_a_space_whose_spec_cannot_be_read_is_held_not_stopped() 
     assert_eq!(h2.d.host_instances(), 1);
     h2.check(app.space);
 }
+
+/// [5.2d3, M-2, M-4] A node that must not run an instance stops it at once
+/// with no grace; the instance is on the node's books until the stop is
+/// confirmed, so a stop that fails is not taken for an end.
+#[tokio::test]
+async fn an_instance_stopped_for_a_rejoin_is_on_the_books_until_its_stop_is_confirmed() {
+    let h = Hub::new();
+    let app = App::request();
+    let instance = deployed(&h, &app, "h1").await;
+    use std::sync::atomic::Ordering;
+    h.backend.stop_fails.store(true, Ordering::SeqCst);
+    assert!(h.d.stop_instance_now(app.space, &instance));
+    h.run(secs(3)).await;
+    assert!(h.d.instance_present(app.space, &instance));
+    assert!(
+        h.d.live_instances_with_nodes()
+            .iter()
+            .any(|(space, id, _)| *space == app.space && *id == instance)
+    );
+    h.backend.stop_fails.store(false, Ordering::SeqCst);
+    h.run(secs(5)).await;
+    assert!(!h.d.instance_present(app.space, &instance));
+    // With no grace, as a crash is stopped.
+    let graces: Vec<_> = h
+        .fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            openseat_exec::fake::Call::Stop { grace, .. } => Some(grace),
+            _ => None,
+        })
+        .collect();
+    assert!(!graces.is_empty());
+    assert!(graces.iter().all(|g| g.is_zero()), "{graces:?}");
+}
+
+/// [5.2d3, M-4] An instance that crashed is on the books, and listed for
+/// the comparison with the holder, until its stop is confirmed.
+#[tokio::test]
+async fn a_crashed_instance_is_listed_until_it_is_retired() {
+    let h = Hub::new();
+    let app = App::request();
+    let instance = deployed(&h, &app, "h1").await;
+    use std::sync::atomic::Ordering;
+    h.backend.stop_fails.store(true, Ordering::SeqCst);
+    let target = openseat_exec::InstanceRef::new(instance.clone());
+    assert!(h.fake.kill(&target, 1));
+    h.run(secs(10)).await;
+    assert_eq!(
+        h.state_of(app.space, &instance),
+        Some(InstanceState::Crashed)
+    );
+    assert!(
+        h.d.live_instances_with_nodes()
+            .iter()
+            .any(|(_, id, _)| *id == instance),
+        "a crashed instance is not listed"
+    );
+    h.backend.stop_fails.store(false, Ordering::SeqCst);
+    h.run(secs(10)).await;
+    assert!(!h.d.instance_present(app.space, &instance));
+}

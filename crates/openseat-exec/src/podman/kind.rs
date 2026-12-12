@@ -1931,6 +1931,12 @@ impl PodmanBackend {
     }
 
     async fn start_inner(&self, live: &Live, spec: &InstanceSpec) -> Result<InstanceRef> {
+        // Taken at once, so that a start that fails on the way leaves none.
+        let first_deadline = self
+            .first_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&spec.instance_id.to_string());
         let instance = InstanceRef::new(spec.instance_id.clone());
         // Made before anything, so no crash of the application
         // (C148(1)); one start is the test of the refusal (C149(1)).
@@ -2060,11 +2066,6 @@ impl PodmanBackend {
         // The Hub's socket, bound by the Hub before the start: given to
         // the space alone (C91, C134(7)), adoption included.
         let socket_dir = self.host.trees.run_h.join(&id);
-        let first_deadline = self
-            .first_deadlines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id);
         let given = {
             let socket_dir = socket_dir.clone();
             maint::blocking(move || -> std::io::Result<bool> {

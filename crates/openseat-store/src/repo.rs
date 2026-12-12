@@ -1809,6 +1809,14 @@ pub trait PlacementRepo: Send + Sync {
     fn holder_of(&self, space: SpaceId)
     -> impl Future<Output = StoreResult<Option<NodeId>>> + Send;
 
+    /// What the space's own settings say of `capacity.nodes`; `None` when
+    /// they say nothing or the space is not there. The installation's and
+    /// the content type's defaults are not known to the store (C75).
+    fn own_nodes_of(
+        &self,
+        space: SpaceId,
+    ) -> impl Future<Output = StoreResult<Option<openseat_types::settings::Nodes>>> + Send;
+
     /// The spaces whose holder is `node`, in the order of their ids (C75).
     fn spaces_held_by(
         &self,

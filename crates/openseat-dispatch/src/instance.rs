@@ -112,6 +112,9 @@ pub(crate) struct Instance {
     /// stopped with the stop grace, so that what it was answering can be
     /// answered to the end.
     pub ends_gently: bool,
+    /// Stopped with no grace, as a crash is (C75, piece 5.2d3): the node
+    /// that must not run it does not wait for it to end gently.
+    pub quick_stop: bool,
     /// The user it was started for (`identity = "start"`). Only this
     /// user's requests are ever sent to it.
     pub user: Option<UserId>,
@@ -256,6 +259,7 @@ impl SpaceCore {
             backend: spec.backend.clone(),
             want_tail: false,
             ends_gently: false,
+            quick_stop: false,
             user: bound.as_ref().map(|b| b.user),
             place: if places { Place::Asked } else { Place::None },
             armed: false,
@@ -393,7 +397,9 @@ impl SpaceCore {
         // crashed for its health checks is another matter: its process
         // may run and be half-way through an answer, which a visitor
         // would get cut off. It is asked to end first, like any other.
-        let grace = if instance.state == InstanceState::Crashed && !instance.ends_gently {
+        let grace = if instance.quick_stop
+            || (instance.state == InstanceState::Crashed && !instance.ends_gently)
+        {
             Duration::ZERO
         } else {
             self.spec_of(instance)

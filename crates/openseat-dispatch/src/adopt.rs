@@ -461,6 +461,7 @@ impl Dispatcher {
                     backend: found.backend.clone(),
                     want_tail: false,
                     ends_gently: false,
+                    quick_stop: false,
                     // The binding is what the instance itself carries.
                     user: found.metadata.user_id,
                     // An instance of the spec the space wants has, or

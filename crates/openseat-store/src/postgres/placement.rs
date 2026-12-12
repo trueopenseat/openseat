@@ -1014,6 +1014,19 @@ impl PlacementRepo for PgStore {
             .map(NodeId))
     }
 
+    async fn own_nodes_of(&self, space: SpaceId) -> StoreResult<Option<Nodes>> {
+        let settings = self
+            .fetch_opt(
+                sql(SETTINGS_OF_SPACE).bind(space.to_string()),
+                settings_from,
+            )
+            .await?;
+        match settings {
+            Some(settings) => rules::own_nodes(&settings),
+            None => Ok(None),
+        }
+    }
+
     async fn spaces_held_by(&self, node: &NodeId) -> StoreResult<Vec<SpaceId>> {
         self.fetch_list(sql(SPACES_HELD_BY).bind(node.as_str()), |row| {
             parsed(row, "space_id")
