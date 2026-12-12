@@ -12,6 +12,8 @@
 //! Python at `/usr/local/bin/python3`. Without them [`start`] says so and
 //! gives nothing, and the test passes.
 
+#![allow(dead_code)]
+
 use crate::cluster::{Cluster, ClusterOptions, Needs, NodeOptions, RuntimeDir, StartNodes};
 use crate::{common, types_dir};
 use std::collections::BTreeMap;
@@ -120,6 +122,12 @@ pub struct Setup {
 
 /// `nodes` real nodes behind `front`. `None` where the test cannot run.
 pub fn start(test: &str, nodes: usize, front: Front) -> Option<Setup> {
+    start_with_slots(test, nodes, front, 4)
+}
+
+/// As [`start`], with `slots` slots an instance of the space has: a test
+/// with many browsers on one node sets more than the default 4.
+pub fn start_with_slots(test: &str, nodes: usize, front: Front, slots: u32) -> Option<Setup> {
     if !cfg!(feature = "cluster-preview") {
         eprintln!("skipped: {test}: this build admits one member (C90)");
         return None;
@@ -158,7 +166,12 @@ pub fn start(test: &str, nodes: usize, front: Front) -> Option<Setup> {
         <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
     )
     .unwrap();
-    std::fs::write(types.path().join("plainsocket.star"), TYPE).unwrap();
+    let wanted = format!("slots_per_instance = {slots}");
+    std::fs::write(
+        types.path().join("plainsocket.star"),
+        TYPE.replace("slots_per_instance = 4", &wanted),
+    )
+    .unwrap();
     for node in cluster.nodes() {
         let config = std::fs::read_to_string(node.config_path()).unwrap();
         // `cluster.balancer_cookie` stays unset: neither balancer lets the
@@ -193,6 +206,11 @@ impl Setup {
     /// Deploys the space `name` through the first node, with
     /// `capacity.nodes` as given.
     pub fn deploy_with(&self, name: &str, nodes: &str) {
+        self.deploy_sized(name, nodes, 1, 4);
+    }
+
+    /// As [`Setup::deploy_with`], with the instances a node may run.
+    pub fn deploy_sized(&self, name: &str, nodes: &str, min: u32, max: u32) {
         let dir: PathBuf = self.cluster.dir().join("projects").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("serve.py"), SERVER).unwrap();
@@ -202,7 +220,7 @@ impl Setup {
             dir.join("openseat.toml"),
             format!(
                 "schema_version = 1\n[space]\nname = \"{name}\"\ntype = \"plainsocket\"\n\n\
-                 [capacity]\nmin_instances = 1\nmax_instances = 4\nnodes = \"{nodes}\"\n"
+                 [capacity]\nmin_instances = {min}\nmax_instances = {max}\nnodes = \"{nodes}\"\n"
             ),
         )
         .unwrap();

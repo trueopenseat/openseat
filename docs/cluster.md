@@ -418,14 +418,32 @@ says whether the node answers at all, and stays `200` for a node that
 drains.
 
 *   **Application Load Balancer.** Use `/.openseat-hub/ready` as the health
-    check. An ALB takes `404` as unhealthy and moves even sticky
-    browsers away, which is how a drain ends there: its visitors are moved
-    when the next request arrives, and a WebSocket is closed when the
-    instance stops. Use a deadline that gives a drain the time that moving
-    takes.
+    check. An ALB takes `404` as unhealthy, as it takes `503`, and moves even
+    sticky browsers away. Its draining node therefore goes in steps: until
+    the failed checks have taken the node out (two of them, at the
+    interval you set), the ALB still sends it new visitors and keeps the
+    ones it has; once the node is out, new visitors go to the other nodes,
+    and each visitor the node had is moved to another node at its next
+    request, once, with no failed request. A WebSocket that is open is not
+    moved: the ALB leaves a connection that is open to a target that fails
+    its checks alone (the project's tests show it with the harness's
+    ALB-like mode, not with a real ALB), so it stays open until its
+    instance stops (when it has no more work), or at the latest until the
+    node stops. Deregistering the target is another matter: its connections
+    end after the deregistration delay. The Hub does not keep a
+    visitor on a draining node behind an ALB, as it does behind a
+    balancer that reads `404` as "keep the browsers"; use a deadline that
+    gives a drain the time that the checks and the moving take.
 *   **Traefik.** Use `/.openseat-hub/serving` as the health check of the
-    service, so that Traefik keeps its sticky cookie on a node that
-    drains and sends it no new visitors only once the node is stopped.
+    service. It stays `200` while the node drains, so Traefik, which knows
+    only up and down, sends the node new visitors and keeps its sticky ones
+    until the node is out of its file: the drain does not change what
+    Traefik does. To take the node out, delete its `url` line from the
+    file after you have drained it (the file is watched). From then on new
+    visitors go to the other nodes and each visitor the node had is moved
+    to another node at its next request, once, with no failed request; a
+    WebSocket that is open stays open until its instance stops or the node
+    stops.
 
 ## Looking at the members
 
@@ -1162,8 +1180,9 @@ What every balancer must do:
     it: `/.openseat-hub/ready` answers `200` on a node that serves, `503`
     on one that is not active or whose database was not reached within
     `access.max_stale`, and `404` on one that is draining; these answer on
-    any host name and need no sign-in. ALB and Traefik count a `404` as
-    down, like a `503`;
+    any host name and need no sign-in. An ALB counts a `404` as down, like a
+    `503`; Traefik reads `/.openseat-hub/serving`, where a draining node
+    answers `200` ([What a balancer reads](#what-a-balancer-reads));
 *   send `X-Forwarded-For` and `X-Forwarded-Proto`, and have its address in
     `server.trusted_proxies`, which takes addresses and ranges
     (`10.0.1.0/24`): a peer inside any entry is believed for those headers.
