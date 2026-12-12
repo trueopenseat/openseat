@@ -479,7 +479,13 @@ impl OwnServer {
         let Some(mut child) = self.child.take() else {
             return;
         };
+        let processes = with_children(child.id());
         signal(child.id(), rustix::process::Signal::QUIT);
+        // A process that the test froze takes the signal when it runs
+        // again, and ends at once.
+        for pid in processes {
+            signal(pid, rustix::process::Signal::CONT);
+        }
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             if child
@@ -962,6 +968,34 @@ impl Database {
         primary.admin_sql("postgres", "SELECT pg_reload_conf()::text AS done");
         waited("the standby did not become synchronous", "sync");
         inner.standby = Some(Box::new(standby));
+    }
+
+    /// Freezes the first server's process that sends the log to the
+    /// standby (`SIGSTOP`), so that what the server commits from now on
+    /// does not reach the standby: a write that a node then sees
+    /// acknowledged was either held back by synchronous commit until the
+    /// log is sent, or is lost with the server. Ended by
+    /// [`Database::crash`], which lets the frozen process see the crash.
+    pub fn lag_standby(&self) {
+        let inner = self.inner();
+        let Kind::Own(primary) = &inner.kind else {
+            panic!("the database has no server of the harness's own");
+        };
+        let root = primary.child.as_ref().expect("the server runs").id();
+        let senders: Vec<u32> = with_children(root)
+            .into_iter()
+            .filter(|pid| {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .map(|bytes| String::from_utf8_lossy(&bytes).contains("walsender"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(
+            senders.len(),
+            1,
+            "the server has one process that sends the log to the standby: {senders:?}"
+        );
+        signal(senders[0], rustix::process::Signal::STOP);
     }
 
     /// Whether a standby has been added and not promoted.

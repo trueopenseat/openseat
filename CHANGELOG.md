@@ -8,6 +8,21 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### 5.2e2: the database restarted and failed over (tests)
+
+- Tests only. `tests/cluster_database.rs` restarts the database under load
+  (each node's entries, leases and runs agree with it afterwards), fails over
+  to a standby (a base backup streaming from the first server with
+  synchronous commit; the first is crashed, the standby promoted and the
+  relays moved within 30 s: no failed request, no member ended, no
+  acknowledged write missing in a sweep of every table's ids), and fails over
+  to a server whose clock is two minutes ahead with one node stopped 20 s
+  before (its runs are not `lost` before the wait has passed on the test's
+  clock). The harness gained a standby, a crash, a promotion and relays that
+  can be led to another port. The program needs `pg_basebackup` and
+  `pg_ctl` beside the server's programs, and `libfaketime` for the third
+  test; `OPENSEAT_REQUIRE_CLUSTER=1` makes a missing one a failure.
+
 ### 5.2e1: the supported balancers (ALB and Traefik), sticky sessions
 
 - The supported balancers of a cluster are an AWS Application Load Balancer

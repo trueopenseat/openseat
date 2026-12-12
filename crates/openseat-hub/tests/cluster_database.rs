@@ -21,9 +21,18 @@
 //!
 //! The load, in every test: visitors at each node ask a service of three
 //! instances for a page with a token; one writer at each node creates
-//! groups and asks for runs of a quick job, and notes each answer that
-//! acknowledged a row with the row's id; a reader asks each node for
-//! `/ready`; two jobs write lines throughout.
+//! groups and tokens and asks for runs of a quick job, and notes each
+//! answer that acknowledged a row with the row's id; a reader asks each
+//! node for `/ready`; jobs write lines throughout. The sweep reads every
+//! table's ids; the runs of the quick job are counted and not swept, as
+//! a space keeps only so many finished runs.
+//!
+//! The failover test makes the standby lag: the first server's process
+//! that sends the log is frozen for four seconds before the crash. With
+//! synchronous commit the writes of those seconds wait and are not
+//! acknowledged; with asynchronous commit they would be acknowledged
+//! and lost, which the sweep shows (checked by making the commit
+//! asynchronous).
 //!
 //! **A choice where the plan is silent.** "The pass conditions of the
 //! 90-second line" (C27, CUJ-K4) are taken as: no failed request to the
@@ -508,7 +517,7 @@ impl Load {
                             )
                         }));
                         record(&seen, "groups", 201, asked);
-                        if turn % 2 == 0 {
+                        if turn.is_multiple_of(2) {
                             let asked =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     client.request(
@@ -522,7 +531,7 @@ impl Load {
                                 }));
                             record(&seen, "tokens", 201, asked);
                         }
-                        if turn % 3 == 0 {
+                        if turn.is_multiple_of(3) {
                             let asked =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     client.request(
@@ -904,10 +913,16 @@ fn a_failover_to_a_standby_loses_no_acknowledged_write_and_ends_no_member() {
     std::thread::sleep(Duration::from_secs(15));
     let units_before = stable_units(&cluster, &all);
 
+    // The standby lags: for four seconds the log does not leave the first
+    // server, and the nodes go on writing. With synchronous commit each of these writes
+    // waits for it and is not acknowledged; with asynchronous commit it
+    // would be acknowledged and lost with the first server.
     let began = Instant::now();
+    cluster.database().lag_standby();
+    std::thread::sleep(Duration::from_secs(4));
     cluster.database().crash();
     // Nobody is told; the operator needs a while to see it.
-    std::thread::sleep(Duration::from_secs(15));
+    std::thread::sleep(Duration::from_secs(11));
     let units_during = stable_units(&cluster, &all);
     cluster.database().promote();
     cluster.database().open_relays();
