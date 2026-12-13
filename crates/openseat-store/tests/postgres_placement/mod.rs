@@ -293,8 +293,13 @@ async fn sixteen_claims(guarded: bool) {
     if !guarded {
         store.without_guard("claim_place");
     }
-    // After the fourth statement a claim has read the counted entries.
-    let held_at = Point::AfterStatement(4);
+    // A claim's statements that are not guards are: the placement row, the
+    // space, the member's own entries, the member's state, and fifth the
+    // counted entries. Held after the fifth, a claim has read the entries
+    // and written nothing. (Held after the fourth, as this test once did,
+    // a claim read them only after it was released, and it raced the
+    // commits of the others: it saw some of them, and was refused.)
+    let held_at = Point::AfterStatement(5);
     let mut pauses = Vec::new();
     for _ in 0..(if guarded { 1 } else { 16 }) {
         pauses.push(store.pause("claim_place", held_at));
