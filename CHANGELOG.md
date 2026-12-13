@@ -20,8 +20,9 @@ See the status and the known limitations in the [README](./README.md).
   node. The review's page names the node, the deadline and what draining
   does, and its agreement makes the drain of `POST
   /api/v1/admin/nodes/{name}/drain` with the route's own guards and words
-  (`node.not_drainable`; a node that drains already is refused at preparation
-  with `node.draining`). A node that changed in between refuses the review
+  (`node.not_drainable`; a node that drains already, or is not active, is
+  refused at preparation with `node.not_drainable`). A node that is another
+  start of its name, or was drained by another in between, refuses the review
   (`review.object_changed`).
 
 ### Fix: a restart right after an activation on PostgreSQL

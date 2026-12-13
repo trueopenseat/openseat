@@ -226,9 +226,9 @@ plain reads of the Hub and need none; their changes are reviews all the same.
     that there is no way back (the API has no undrain). The Hub makes the
     drain of `POST /api/v1/admin/nodes/{name}/drain`, with the route's own
     guards and in its words (`node.not_drainable` on SQLite, for a node that is
-    no member, for one that ended and for the last active node;
-    `node.draining` when the node drains already, which is refused when the
-    review is prepared). No button is offered for the node that is the only
+    no member, for one that ended or is not active yet, and for the last
+    active node; a node that drains already is refused when the review is
+    prepared with `node.not_drainable`, in words that say since when). No button is offered for the node that is the only
     active member, nor for one that is not active. At the agreement the Hub
     refuses with `review.object_changed` a node that is another start of its
     name, or no longer active.

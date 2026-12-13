@@ -2419,9 +2419,8 @@ function nodeNotes(n) {
         notes.push(visible(cut(w, 200)));
     }
     for (const v of n.unavailable_versions ?? []) {
-        const which = v.space === undefined || v.number === undefined
-            ? "a version"
-            : "version " + String(v.number) + " of " + visible(cut(v.space, 60));
+        const number = v.number === undefined ? "a version" : "version " + String(v.number);
+        const which = v.space === undefined ? number : number + " of " + visible(cut(v.space, 60));
         notes.push("Cannot run " +
             which +
             (v.not_understood === undefined ? "." : ": a newer release wrote its " + visible(cut(v.not_understood, 60)) + ", which this release cannot read."));

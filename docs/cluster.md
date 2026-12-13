@@ -340,7 +340,8 @@ deadline or none, that makes this same drain as the administrator after the
 password and the node's name, with the guards above and their words. The
 screen shows a node that drains with `drained_at` and its deadline, and the
 versions a node lists and cannot start. A node that drains already is
-refused when the review is prepared (`node.draining`); the drain is not
+refused when the review is prepared (`node.not_drainable`, with the time it
+began); the drain is not
 undone from the screen either.
 
 Within one heartbeat (5 seconds) the node is `draining`, and from then on

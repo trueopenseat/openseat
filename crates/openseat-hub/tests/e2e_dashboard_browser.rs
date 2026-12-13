@@ -1095,6 +1095,9 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
         .unwrap_or_default();
     let second_node = (hub.app.store.kind() != openseat_store::DatabaseKind::Sqlite)
         .then(|| join_second_node(&hub, "node-b"));
+    if second_node.is_some() {
+        publish_unavailable(&hub, "node-b");
+    }
     let seen = drive(
         "dashboard_server.cjs",
         &json!({
@@ -1196,6 +1199,15 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
             "the second node is listed: {seen}"
         );
         assert_eq!(seen["drain_offered_for_this"], 1, "{seen}");
+        let nodes = text("nodes_screen");
+        assert!(nodes.contains("Cannot run version 1 of docs."), "{seen}");
+        assert!(
+            nodes.contains(
+                "Cannot run version 2 of docs: a newer release wrote its plan, which this \
+                 release cannot read."
+            ),
+            "{seen}"
+        );
         let review = text("drain_review");
         assert!(
             review.contains("The node node-b is drained: it leaves the balancer"),
@@ -1303,6 +1315,62 @@ fn join_second_node(hub: &PlainHub, name: &str) -> String {
         store.activate_member(&id).await.unwrap();
     });
     name.to_owned()
+}
+
+/// The node `name` publishes two versions of a space `docs` it cannot start;
+/// the plan of the second is one this release cannot read.
+fn publish_unavailable(hub: &PlainHub, name: &str) {
+    use openseat_store::conformance::{bundle, version};
+    use openseat_store::repo::{DeploymentRepo, MemberRepo, SpaceRepo};
+    use openseat_types::project::Visibility;
+    let space_id = hub.add_space("docs", "admin", Visibility::Private, None, "", 1);
+    hub.runtime.block_on(async {
+        let store = &hub.app.store;
+        let space = store.space(space_id).await.unwrap().unwrap();
+        let bundle = bundle(&space, &"a".repeat(64));
+        store.insert_bundle(&bundle).await.unwrap();
+        let (one, two) = (version(&bundle), version(&bundle));
+        store.insert_version(&one).await.unwrap();
+        store.insert_version(&two).await.unwrap();
+        let table = std::fs::read_to_string(
+            hub.dir
+                .path()
+                .join(openseat_store::testing_postgres::TABLE_FILE),
+        )
+        .unwrap();
+        let schema = table
+            .lines()
+            .find_map(|l| l.strip_prefix("schema = \""))
+            .and_then(|l| l.strip_suffix('"'))
+            .expect("the schema of the test database");
+        let server = openseat_store::testing_postgres::server().unwrap();
+        let mut conn = server
+            .admin(openseat_store::testing_postgres::DATABASE)
+            .await;
+        sqlx::query(&format!(
+            "UPDATE \"{schema}\".versions SET plan = '{{\"kind\":\"from_the_next_release\"}}' \
+             WHERE id = '{}'",
+            two.id
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let published = json!({
+            "storage": "answers",
+            "can_start": true,
+            "unavailable": [one.id.to_string(), two.id.to_string()],
+        })
+        .to_string();
+        let id = store
+            .members_named(name)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(member, _)| member.id)
+            .next()
+            .unwrap();
+        store.beat(&id, Some(&published)).await.unwrap();
+    });
 }
 
 /// A space of the given kind and type, put straight into the store, with

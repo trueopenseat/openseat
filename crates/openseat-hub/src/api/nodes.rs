@@ -265,6 +265,27 @@ fn only_active(name: &str) -> Error {
     )
 }
 
+fn not_active(name: &str) -> Error {
+    Error::new(
+        ErrorCode::NodeNotDrainable,
+        format!(
+            "The node `{name}` is not active: only an active node drains. Wait \
+             until `openseat admin nodes` shows it as active."
+        ),
+    )
+}
+
+fn changed_since(name: &str) -> Error {
+    Error::new(
+        ErrorCode::ReviewObjectChanged,
+        format!(
+            "The node {} changed after this review was prepared, so the review makes nothing \
+             of what it shows. Prepare the change again.",
+            super::reviews::visible(name)
+        ),
+    )
+}
+
 /// What a drain of a node looks at before it writes (§7): the member of
 /// that name that is not ended, and how many other members are active.
 pub struct Drainable {
@@ -302,6 +323,10 @@ pub async fn check_drainable(app: &App, name: &str) -> ApiResult<Drainable> {
             .into())
         };
     };
+    // Only an active member drains; one that drains answers as it stands.
+    if !matches!(member.state, MemberState::Active | MemberState::Draining) {
+        return Err(not_active(name).into());
+    }
     let others_active = app
         .store
         .members()
@@ -333,7 +358,7 @@ pub async fn drain(
     Json(body): Json<DrainRequest>,
 ) -> ApiResult<Response> {
     caller.require_admin()?;
-    let node = drain_node(&app, &name, body.deadline).await?;
+    let node = drain_node(&app, &name, body.deadline, None).await?;
     Ok(ok(&node))
 }
 
@@ -344,9 +369,18 @@ pub async fn drain_node(
     app: &App,
     name: &str,
     deadline: Option<openseat_types::units::Duration>,
+    expect: Option<&openseat_store::model::NodeId>,
 ) -> ApiResult<NodeStatus> {
     let Drainable { member, .. } = check_drainable(app, name).await?;
     let id = member.id.clone();
+    // A review drains the start of the node it noted, and only while that
+    // start is still active: another start, or a drain that came first, is
+    // a change since (DB-38).
+    if let Some(expected) = expect
+        && (*expected != id || member.state != MemberState::Active)
+    {
+        return Err(changed_since(name).into());
+    }
     if member.state != MemberState::Draining {
         let now = app.store.database_now().await?;
         let deadline = deadline.map(|after| {
@@ -364,14 +398,12 @@ pub async fn drain_node(
                 return Err(only_active(name).into());
             }
             if now.is_none_or(|member| member.state != MemberState::Draining) {
-                return Err(Error::new(
-                    ErrorCode::NodeNotDrainable,
-                    format!(
-                        "The node `{name}` is not active: only an active node drains. Wait \
-                         until `openseat admin nodes` shows it as active."
-                    ),
-                )
-                .into());
+                return Err(not_active(name).into());
+            }
+            // Drained by another between the check and the write: a review
+            // did not make the drain it shows (its deadline).
+            if expect.is_some() {
+                return Err(changed_since(name).into());
             }
         } else {
             let _ = crate::membership::record_node_event(

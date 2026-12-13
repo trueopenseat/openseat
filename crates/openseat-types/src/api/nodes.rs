@@ -219,10 +219,11 @@ pub struct NodeStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnavailableVersion {
     pub version_id: VersionId,
-    /// The space the version is of, and its number there; absent when the
-    /// version or its space is gone.
+    /// The space the version is of; absent when its space is gone, or the
+    /// version is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// Its number in that space; absent only when the version is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number: Option<u32>,
     /// Set when a newer release wrote the version and this one cannot read

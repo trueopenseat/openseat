@@ -2153,14 +2153,18 @@ async fn create_admin(
             let found = super::nodes::check_drainable(app, name).await?;
             // The route answers a node that drains as it stands; a review
             // of a change that is made already makes nothing, so it is
-            // refused, in the words of the code the work refused by a
-            // draining node has.
+            // refused.
             if found.member.state == openseat_store::model::MemberState::Draining {
+                let since = found
+                    .member
+                    .drained_at
+                    .map(|at| format!(" since {}", openseat_types::api::Timestamp::from_millis(at)))
+                    .unwrap_or_default();
                 return Err(Error::new(
-                    ErrorCode::NodeDraining,
+                    ErrorCode::NodeNotDrainable,
                     format!(
-                        "The node {} drains already: a drain keeps its deadline and is not \
-                         undone.",
+                        "The node {} drains already{since}: a drain keeps its deadline and is \
+                         not undone.",
                         visible(name)
                     ),
                 )
@@ -2539,23 +2543,12 @@ async fn perform_admin(
         Stored::NodeDrain {
             name, id, deadline, ..
         } => {
-            // The member the review noted: still running, still the same
-            // start, still active. The drain is then the route's own, with
-            // its guards, and its refusal is the route's.
-            use openseat_store::repo::MemberRepo;
-            let gone = || changed(&format!("The node {}", visible(name)));
-            let rows = app.store.members_named(name).await?;
-            let member = rows
-                .into_iter()
-                .map(|(member, _)| member)
-                .find(|member| !member.state.is_ended())
-                .filter(|member| {
-                    member.id.as_str() == id
-                        && member.state == openseat_store::model::MemberState::Active
-                })
-                .ok_or_else(gone)?;
-            let _ = member;
-            super::nodes::drain_node(app, name, *deadline)
+            // The member the review noted: the same start, still active.
+            // The drain is then the route's own, with its guards, and its
+            // refusal is the route's; a change since is checked with the
+            // write.
+            let noted = openseat_store::model::NodeId(id.clone());
+            super::nodes::drain_node(app, name, *deadline, Some(&noted))
                 .await
                 .map_err(error_of)?;
             Ok(Done::Made)
