@@ -8,7 +8,7 @@ use openseat_deploy::SettingsOutcome;
 use openseat_dispatch::InstanceState;
 use openseat_exec::fake::Behaviour;
 use openseat_store::model::{ChangeKind, ChangeState, Space, Version};
-use openseat_store::repo::{AccessRepo, DeploymentRepo, IntegrationRepo};
+use openseat_store::repo::{AccessRepo, DeploymentRepo, IntegrationRepo, PlacementRepo};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::InstanceId;
 use openseat_types::settings::SpaceSettings;
@@ -1180,6 +1180,124 @@ async fn a_restart_replaces_the_instances_with_fresh_ones_of_the_same_spec() {
     let again = hub.deployer.wait_change(change.id).await.unwrap();
     assert_eq!(again.state, ChangeState::Succeeded);
     assert_eq!(hub.deployer.change_error(&again), None);
+}
+
+/// A `Placement` that holds the store's rule of the `wanted` number alone
+/// (C99): a claim made with a number that is not the space's row's is
+/// refused as stale, any other is given.
+struct Numbered {
+    store: std::sync::Arc<TestStore>,
+}
+
+impl openseat_types::ports::Placement for Numbered {
+    fn claim<'a>(
+        &'a self,
+        space: openseat_types::id::SpaceId,
+        _version: openseat_types::id::VersionId,
+        wanted: i64,
+        _limits: openseat_types::ports::PlaceLimits,
+        _reason: openseat_types::ports::ClaimReason,
+        _user: Option<openseat_types::id::UserId>,
+    ) -> openseat_types::ports::PortFuture<
+        'a,
+        openseat_types::error::Result<openseat_types::ports::Claimed>,
+    > {
+        Box::pin(async move {
+            let rows = self.store.wanted_of(&[space]).await?;
+            let row = rows.first().map_or(wanted, |(_, number)| *number);
+            Ok(if row == wanted {
+                openseat_types::ports::Claimed::Yes
+            } else {
+                openseat_types::ports::Claimed::Stale { wanted: row }
+            })
+        })
+    }
+
+    fn give_back<'a>(
+        &'a self,
+        _space: openseat_types::id::SpaceId,
+        _version: openseat_types::id::VersionId,
+        _wanted: i64,
+        _user: Option<openseat_types::id::UserId>,
+    ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn shrink<'a>(
+        &'a self,
+        _space: openseat_types::id::SpaceId,
+        _version: openseat_types::id::VersionId,
+        _wanted: i64,
+        _min: u32,
+        _user: Option<openseat_types::id::UserId>,
+    ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn restamp<'a>(
+        &'a self,
+        _space: openseat_types::id::SpaceId,
+        _version: openseat_types::id::VersionId,
+        _from: i64,
+        _to: i64,
+        _max: u32,
+    ) -> openseat_types::ports::PortFuture<
+        'a,
+        openseat_types::error::Result<openseat_types::ports::Restamped>,
+    > {
+        Box::pin(async { Ok(openseat_types::ports::Restamped::Moved { left: 0 }) })
+    }
+
+    fn declare<'a>(
+        &'a self,
+        _space: openseat_types::id::SpaceId,
+        _wanted: i64,
+        _min: u32,
+    ) -> openseat_types::ports::PortFuture<'a, openseat_types::error::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn compare<'a>(
+        &'a self,
+        _running: &'a [openseat_types::ports::RunningPlaces],
+    ) -> openseat_types::ports::PortFuture<
+        'a,
+        openseat_types::error::Result<Vec<openseat_types::ports::Dropped>>,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// [C99, C144(2)] Where places are asked for among nodes, the activation
+/// of a deployment raises the space's `wanted` number after its instance
+/// was started with the number before, and the node's spec keeps the old
+/// number until its poll moves it. A restart right after is not refused
+/// as stale, which would end it as a host without room: its instance is
+/// started from the spec built again from the database, with the
+/// number the row has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_right_after_an_activation_claims_with_the_number_the_activation_wrote() {
+    let hub = Hub::new().await;
+    hub.dispatcher.place_with(
+        std::sync::Arc::new(Numbered {
+            store: std::sync::Arc::clone(&hub.store),
+        }),
+        std::sync::Arc::new(|_, _| {}),
+    );
+    hub.deployer.number_specs();
+    let (space, version) = deployed(&hub, "").await;
+    let first = only_ready(&hub, &space);
+    // The node's spec has the number its instance was claimed with; the
+    // activation moved the row's on.
+    let row = hub.store.wanted_of(&[space.id]).await.unwrap()[0].1;
+    let in_hand = hub.dispatcher.numbered_spaces();
+    assert_eq!(in_hand.len(), 1, "{in_hand:?}");
+    assert!(in_hand[0].1 < row, "{in_hand:?} against {row}");
+    let change = hub.deployer.restart(space.id, hub.user).await.unwrap();
+    hub.succeeded(&change).await;
+    replaced(&hub, &space, &first).await;
+    hub.assert_serving(space.id, &version).await;
+    assert_eq!(hub.dispatcher.numbered_spaces(), vec![(space.id, row)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
