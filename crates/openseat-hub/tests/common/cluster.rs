@@ -239,6 +239,18 @@ pub fn verdict(needs: Needs, facts: &Facts) -> Verdict {
 /// terminal says why it is skipped; where the variable for it is `1`,
 /// the test fails with that reason instead.
 pub fn can_run(test: &str, needs: Needs) -> bool {
+    // The nodes of the harness are started with the knob that lets a node
+    // run without a deadline, which only a build with the test hooks
+    // reads (a release does not). The tests of a node in a namespace, which
+    // the `host` job runs in a build without them, do not rely on it.
+    if !cfg!(feature = "test-hooks") && !needs.root {
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: {test}: this build has no test hooks; a build with the feature \
+             `test-hooks` runs it"
+        );
+        return false;
+    }
     match verdict(needs, &Facts::here()) {
         Verdict::Run => true,
         Verdict::Skip(why) => {

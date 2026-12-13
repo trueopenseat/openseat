@@ -58,9 +58,9 @@ allow_insecure_cookies = false
 # The name of this node among the Hubs that share one PostgreSQL database:
 # 1 to 40 lower-case letters, digits and "-". A name belongs to one host.
 # Default on PostgreSQL: the host's own name in lower case, with "-" for
-# every other character, cut to 40 characters; on SQLite "local". This
-# release serves a database with one node; the name is what `openseat
-# admin nodes` and the messages show. See docs/cluster.md.
+# every other character, cut to 40 characters; on SQLite "local". The name
+# is what `openseat admin nodes` and the messages show. See
+# docs/cluster.md.
 #   [node]
 #   name = "hub-1"
 # The directory of the lock file member.lock, which a Hub holds for its

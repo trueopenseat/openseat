@@ -9,8 +9,9 @@ The Hub records itself as a member, proves at a start that the Hub before
 it on the same host has ended, and sends a heartbeat on PostgreSQL. A
 node that is started beside a running one of another name joins as a
 further member; there is no feature to turn on and no limit of two. A
-SQLite installation has one node (see
-[`storage.database_in_use`](./troubleshooting.md#storagedatabase_in_use)).
+SQLite installation has one node: a second Hub on the same database is
+refused with `node.name_taken` (the same runtime directory) or
+`storage.database_unavailable` (the same file).
 Several nodes were tried on one machine only.
 
 Nothing has to be configured. A Hub with the configuration of the
@@ -45,7 +46,7 @@ ways:
 | `left` | `stopped` | The Hub was stopped by the stop signal, and nothing it started went on running. |
 | `left` | `stopped_running` | The Hub was stopped by the stop signal, and instances or runs went on without it. |
 | `gone` | `succeeded` | A later start on the same host took over from it. |
-| `gone` | `silent` | Its heartbeat stopped for longer than `cluster.node_timeout`, and the janitor of another member, a start, or a command declared it gone. In this release any start does so, whatever its node's name: it serves a database with one node. |
+| `gone` | `silent` | Its heartbeat stopped for longer than `cluster.node_timeout`, and the janitor of another member, a start, or a command declared it gone. On PostgreSQL the janitor of another member does so, or a start of the same node name; a start of another name leaves the row to the janitor. On SQLite, where there is no janitor, a start does so whatever its node's name. |
 
 A Hub that is killed leaves its row as it was. The next start decides
 what becomes of it.

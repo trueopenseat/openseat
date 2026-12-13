@@ -122,7 +122,7 @@ makes a second one.
 
 ## Two Hubs on one database
 
-One Hub at a time serves a database in this release. Each Hub joins the
+Several Hubs may serve one PostgreSQL database. Each Hub joins the
 database as a *member* when it starts: a row in the table `nodes`, with
 the node's name, the Hub's process and a mark of its host. While it runs
 it sends a heartbeat every 5 seconds, timed by the database's own clock

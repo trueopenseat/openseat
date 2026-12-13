@@ -4,11 +4,10 @@
 //!
 //! The nodes are real Hubs on one database and one data directory, each
 //! with the directory of its lock set by `node.runtime_dir`. They need a
-//! build with the feature `test-hooks`: a build without it admits
-//! one member (C90), and has neither the stand-in layer in front of a
-//! Hub's calls on its data directory nor the given mount table
-//! (C117(9)). Without the feature each test writes one line and passes;
-//! the `cluster` job of CI builds with it.
+//! build with the feature `test-hooks`: a build without it has neither
+//! the stand-in layer in front of a Hub's calls on its data directory nor
+//! the given mount table (C117(9)). Without the feature each test writes
+//! one line and passes; the `cluster` job of CI builds with it.
 //!
 //! What stands in for a real network file system here:
 //!

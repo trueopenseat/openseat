@@ -1480,14 +1480,9 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
     }
     // Whether a Hub started here now could join.
     let same_name = live.iter().any(|(member, _)| member.name == name);
-    let others = live.iter().any(|(member, _)| member.name != name);
     let answer = if held_by.is_some() {
         "no: a Hub runs with this runtime directory; a second one is refused with \
          node.name_taken"
-            .to_owned()
-    } else if membership::ALONE && others {
-        "no: another node is a member, and this release admits one node at a time \
-         (storage.database_in_use)"
             .to_owned()
     } else if same_name {
         format!(

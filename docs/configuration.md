@@ -159,7 +159,8 @@ with [`node.filesystem`](./troubleshooting.md#nodefilesystem). A Hub that cannot
 the directory or lock the file refuses to start with
 [`node.runtime_dir`](./troubleshooting.md#noderuntime_dir).
 
-This release serves a database with one node. The name is what
+On PostgreSQL several nodes may serve one database, each with a name of
+its own; on SQLite the Hub is the only node. The name is what
 `openseat admin nodes`, `openseat admin status` and the messages show.
 
 ## `[cluster]`
@@ -175,9 +176,9 @@ node. Every key must be equal on every node.
 | `poll_interval` | `2s` | `500ms` to `1m` | How often a node looks for changes and queued runs. |
 | `balancer_cookie` | unset | 1 to 64 letters, digits, `-`, `_`; begins with a letter | The cookie the balancer in front of the nodes keeps a browser on a node by, whose value is the node's name. With `content.mode = "subdomain"` a node that does not hold a space sends a browser to the holder by it; see [A space on one node](./cluster.md#a-space-on-one-node). Leave it unset behind AWS Elastic Load Balancing or Traefik, whose cookie the Hub cannot set. Compared between nodes. |
 
-With one node only `node_timeout` has an effect: a Hub that starts with a
-name whose row was written in another boot of the host waits until that
-row's heartbeat is this old.
+On SQLite, with one node, only `node_timeout` has an effect: a Hub that
+starts with a name whose row was written in another boot of the host
+waits until that row's heartbeat is this old.
 
 ## `[content]`
 
@@ -339,7 +340,7 @@ The most a space may ask for, and the budget of the host.
 | `concurrent_uploads` | integer | `32` | Uploads the Hub takes at once of each kind, of everyone. One more is refused with `auth.throttled`. Each upload in progress holds a thread that unpacks or checks the archive as it arrives. At least `uploads_per_user`. See [Uploads](#uploads). |
 | `upload_time` | duration | `"2h"` | The longest an upload may take, start to end. Beyond it: `request.timeout` (408), and what arrived is removed. From 1 minute to 24 hours. It applies to `openseat deploy` too. The Hub warns at start, and does not refuse, when `bundle_size` divided by `upload_time` is above 1 MiB a second: a bundle of the largest size then needs a faster link than that. |
 | `upload_min_per_minute` | size | `"64KiB"` | The least an upload must send in each minute after its first; in the first minute some bytes must come. A slower upload is ended with `request.timeout`, and what arrived is removed. At least 1 byte, at most `bundle_size`. |
-| `concurrent_runs` | integer | `4` | Runs of jobs across the server at once. Further runs wait; spaces take turns. With several nodes on one database (in no release yet) it is a limit of each node. |
+| `concurrent_runs` | integer | `4` | Runs of jobs across the server at once. Further runs wait; spaces take turns. With several nodes on one database it is a limit of each node. |
 | `runs_per_space` | integer | `2` | Runs of one space at once, for a space with `concurrency = "allow"`. |
 | `run_queue` | integer | `10` | Runs of one space that may wait. A request beyond it is refused with `run.queue_full`. |
 | `run_timeout` | duration | `"6h"` | The longest `[job] run_timeout` a space may set. |

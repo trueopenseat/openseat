@@ -1709,9 +1709,7 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
     // Among several members the socket of a run is bound by the member
     // its row names: the run is on that node (C124). The runs of ended
     // members are looked at as before: this node may take them back.
-    let elsewhere: HashSet<String> = if crate::membership::ALONE {
-        HashSet::new()
-    } else {
+    let elsewhere: HashSet<String> = {
         let me = app.holding.member().map(|member| member.id());
         match openseat_store::repo::MemberRepo::members(&app.store).await {
             Ok(members) => members

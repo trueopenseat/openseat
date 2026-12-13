@@ -29,6 +29,21 @@ See the status and the known limitations in the [README](./README.md).
   `test-serial`, and `cargo xtask check-deps` refuses a normal dependency
   that turns it on. The cluster tests build with `test-hooks`
   (`test-hooks,test-serial` for `cluster_upgrade`).
+- What a start puts right follows the database, not the build: on SQLite,
+  where the lock on the database file keeps the Hub the only member and no
+  janitor exists, a start takes the work of every earlier row whatever its
+  node name (a container created again under a new host name no longer
+  leaves its runs `running` for good); on PostgreSQL the work of ended
+  members of other names is the janitor's. The unreachable code of the
+  rule "alone" is removed from the Hub (`ALONE`, the 35 seconds' wait, the
+  check's and `check --upgrade`'s answers about it). The store keeps the
+  rule as a primitive that its own tests use.
+- A second Hub on a SQLite database is refused with `node.name_taken` (the
+  runtime directory of the first) or `storage.database_unavailable` (the
+  same file with a runtime directory of its own); the documents say so.
+- A cluster test program skips cleanly in a build without `test-hooks`
+  (the harness's nodes are started with the knob that a release does not
+  read).
 - The documents no longer call clustering a preview. The lines marked "two
   hosts" and the host-level tests were not run for this release; they are
   listed in [docs/cluster.md](./docs/cluster.md).

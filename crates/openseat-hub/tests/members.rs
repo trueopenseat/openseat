@@ -522,6 +522,137 @@ fn the_lock_is_in_the_directory_that_node_runtime_dir_names() {
     assert!(second.all().contains("node.name_taken"), "{}", second.all());
 }
 
+/// A bash job space, deployed with the CLI: its script writes a line to
+/// `ticks` every 0.2 s until `gate` exists.
+fn ticking_job(hub: &Hub, space: &str, ticks: &std::path::Path, gate: &std::path::Path) {
+    let dir = hub.dir.path().join("projects").join(space);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("main.sh"),
+        format!(
+            "#!/bin/bash\nwhile [ ! -e {gate} ]; do echo tick >> {ticks}; sleep 0.2; done\n\
+             echo done\n",
+            gate = gate.display(),
+            ticks = ticks.display()
+        ),
+    )
+    .unwrap();
+    let init = hub.cli("admin", Some(&dir), &["init"], None);
+    assert_eq!(init.code, 0, "{}", init.all());
+    let deployed = hub.cli("admin", Some(&dir), &["deploy"], None);
+    assert_eq!(deployed.code, 0, "{}", deployed.all());
+}
+
+fn run_state(hub: &Hub, token: &str, id: &str) -> String {
+    let reply = hub.api("GET", &format!("/api/v1/runs/{id}"), Some(token), None);
+    reply.json()["state"].as_str().unwrap_or("").to_owned()
+}
+
+/// [5.2e2, C90, C116(2)] On SQLite the lock on the database file keeps the
+/// Hub the only member and no janitor exists, so a start takes the work
+/// of an earlier row whatever its node name. A container that is created
+/// again with another host name, and so another default node name, must
+/// not leave the runs of the Hub before it `running` for good.
+#[test]
+fn a_sqlite_hub_restarted_under_another_node_name_takes_back_the_run_the_earlier_one_left() {
+    if on_postgres() {
+        eprintln!("skipped: SQLite only: this is the SQLite Hub's own rule");
+        return;
+    }
+    let mut hub = Hub::new();
+    let path = hub.config_path();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("[node]\nname = \"first\"\n\n{text}")).unwrap();
+    let token = admin(&mut hub);
+    let ticks = hub.dir.path().join("ticks");
+    let gate = hub.dir.path().join("gate");
+    ticking_job(&hub, "ticking", &ticks, &gate);
+    let reply = hub.api("POST", "/api/v1/spaces/ticking/runs", Some(&token), None);
+    assert_eq!(reply.status, 202, "{}", reply.text());
+    let run = reply.json()["id"].as_str().unwrap().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while run_state(&hub, &token, &run) != "running" {
+        assert!(
+            Instant::now() < deadline,
+            "the run never ran: {}",
+            hub.log()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    hub.kill();
+    // The Hub that comes back has another node name.
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace("name = \"first\"", "name = \"second\"")).unwrap();
+    hub.start();
+    let listed = nodes(&hub, &token);
+    assert!(
+        listed.iter().any(|node| text_of(node, "name") == "second"),
+        "{listed:?}"
+    );
+    // This start looks after the run of the Hub before, whatever that
+    // Hub's node name was: the job goes on (the process backend finds its
+    // process), and when it ends the run ends with it. Where a start did
+    // not take the run, its row stayed `running` for good.
+    assert_eq!(run_state(&hub, &token, &run), "running", "{}", hub.log());
+    std::fs::write(&gate, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let state = run_state(&hub, &token, &run);
+        if !state.is_empty() && state != "running" {
+            // The process backend of the tests cannot be sure that the job
+            // of an earlier Hub finished well, and says `lost`.
+            assert!(["succeeded", "lost"].contains(&state.as_str()), "{state}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the run of the Hub before is still {state:?} after its job ended: {}",
+            hub.log()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn text_of(node: &serde_json::Value, key: &str) -> String {
+    node[key].as_str().unwrap_or("").to_owned()
+}
+
+/// [5.2e2] A second Hub on the database file of a running Hub, with a
+/// runtime directory of its own, is refused with
+/// `storage.database_unavailable`, which says that another process has the
+/// database: the lock on the file is the first's. (With the first's
+/// runtime directory the refusal is `node.name_taken`, as tested above.)
+#[test]
+fn a_second_sqlite_hub_with_a_runtime_directory_of_its_own_is_refused() {
+    if on_postgres() {
+        eprintln!("skipped: SQLite only: this is the SQLite Hub's own rule");
+        return;
+    }
+    let mut hub = Hub::new();
+    let token = admin(&mut hub);
+    let before = nodes(&hub, &token);
+    with_runtime_dir(&hub, &hub.dir.path().join("second-run"));
+    let started = Instant::now();
+    let second = hub.operator(&["serve"]);
+    assert!(started.elapsed() < Duration::from_secs(60));
+    assert_ne!(second.code, 0, "{}", second.all());
+    assert!(
+        second.all().contains("storage.database_unavailable"),
+        "{}",
+        second.all()
+    );
+    assert!(
+        second.all().contains("another process has the database"),
+        "{}",
+        second.all()
+    );
+    assert_eq!(
+        steady(nodes(&hub, &token)).len(),
+        steady(before).len(),
+        "no row was made"
+    );
+}
+
 /// [C116(3)] A Hub that cannot make the directory of its lock, or cannot
 /// lock the file, refuses to start with `node.runtime_dir`, names the
 /// path, and joins nothing.

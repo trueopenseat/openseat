@@ -457,13 +457,12 @@ jobs:
           # The Hub's library tests of the database (C57(7), C58(5)).
           cargo test --locked -p openseat-hub --lib database::tests
           # Timed against the lease's 20 and 30 seconds: one test at a time.
+          # Built with default features and no test feature: the test of three
+          # members (5.2e2) runs here as a release is built.
           cargo test --locked -p openseat-hub --test e2e_postgres -- --test-threads=1
           # One Hub as a member, as a release is built: without the
           # feature `test-hooks` (C116(6)). Timed as well.
           cargo test --locked -p openseat-hub --test members -- --test-threads=1
-          # Three members in a build with default features and no test
-          # feature (5.2e2): nothing keeps a second or a third member out.
-          cargo test --locked -p openseat-hub --test e2e_postgres three_nodes_on_one_database_are_all_active_and_each_lists_the_three -- --test-threads=1
           # `db copy` and the backup on PostgreSQL (5.1-D1); the restore
           # needs the client programs above, and fails without them.
           OPENSEAT_REQUIRE_CLIENTS=1 cargo test --locked -p openseat-hub --test db_copy

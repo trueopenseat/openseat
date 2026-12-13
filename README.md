@@ -552,12 +552,11 @@ and fails unless that test ran.
 Without it, and without a server and the programs, one test fails and
 says what is missing.
 
-What the harness shows today is limited by the Hub. Until the pieces of
-stage 5.2 that follow, one node at a time serves a database: a second Hub
-waits 35 seconds and stops with `storage.database_in_use`. So each fault
-is tested with one node, the balancer with stand-in nodes, and three
-nodes one after another. The harness runs nodes on the testing backend
-(`process`) only.
+The harness starts several nodes on one database, with the test hooks
+that a build with the feature `test-hooks` has (a stand-in for a file
+system that misbehaves, a mount table that a file adds to, a node without
+a deadline of runs). A release does not read the variables of those
+hooks. The harness runs nodes on the testing backend (`process`) only.
 
 ## The dependency rule
 
