@@ -4,8 +4,7 @@
 //!
 //! The nodes are real Hubs on one database and one data directory, each
 //! with the directory of its lock set by `node.runtime_dir`. They need a
-//! build with the feature `cluster-preview`, as a build without it
-//! admits one member (C90), the database of the harness, and Python at
+//! build with the feature `test-hooks`, the database of the harness, and Python at
 //! `/usr/local/bin/python3`. Without them each test writes one line and
 //! passes. The space is a service of an operator's content type with a
 //! `python_uv` environment, as the planner demands of a service (a
@@ -92,10 +91,6 @@ Server(sys.argv[1], Handler).serve_forever()
 /// content types, all started; `None` where the test cannot run. The
 /// directory of types is returned to be kept for the test's length.
 fn three_nodes(test: &str) -> Option<(Cluster, String, tempfile::TempDir)> {
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return None;
-    }
     if !cluster::can_run(
         test,
         Needs {

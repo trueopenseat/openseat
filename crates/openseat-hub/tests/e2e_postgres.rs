@@ -319,75 +319,6 @@ fn declare_gone(db: &TestDatabase, id: &str) {
     sql(db, "DELETE FROM node_beats WHERE node_id = $1", id);
 }
 
-/// [5.2a2, C90] In a build without `cluster-preview`: a second Hub of
-/// another name on the same database waits 35 s and stops with
-/// `storage.database_in_use` naming the first; no row of it is left that
-/// is not ended; the first serves throughout. After a clean stop of the
-/// first the second starts at once. In a build with the feature the
-/// second joins beside the first, on the first's data directory and
-/// with a runtime directory of its own, as nodes of one database must
-/// (piece 5.2b1).
-#[test]
-fn a_second_hub_of_another_name_waits_then_refuses_and_a_clean_stop_lets_it_in_at_once() {
-    let Some(server) = server("a_second_hub_of_another_name_waits") else {
-        return;
-    };
-    let db = fresh(server);
-    let mut first = named(hub_on(&db, server.port, ""), "a");
-    // The administrator is made before the Hub starts: `init-admin` is
-    // refused while one runs.
-    let token = cfg!(feature = "cluster-preview").then(|| admin(&mut first));
-    if token.is_none() {
-        first.start();
-    }
-    let mut second = named(hub_on(&db, server.port, ""), "b");
-    if let Some(token) = token {
-        confirm_several_nodes(&first, &token);
-        let mut second = beside(second, &first);
-        second.start();
-        let live = live_members(&db);
-        assert_eq!(live.len(), 2, "{live:?}");
-        assert!(
-            live.iter().all(|m| m.state == MemberState::Active),
-            "{live:?}"
-        );
-        return;
-    }
-    let started = Instant::now();
-    second.launch();
-    let status = second
-        .ended_within(Duration::from_secs(60))
-        .expect("the second Hub gives up");
-    let waited = started.elapsed();
-    assert!(!status.success());
-    assert!(waited >= Duration::from_secs(34), "{waited:?}");
-    // The spec's 35 s of waiting, and the start of the process (C58(5)).
-    assert!(waited < Duration::from_secs(40), "{waited:?}");
-    let log = second.log();
-    assert!(log.contains("storage.database_in_use"), "{log}");
-    assert!(log.contains("`a`"), "the first is named: {log}");
-    assert!(log.contains("pid"), "its process is named: {log}");
-    // No row of the second is left that is not ended.
-    let live = live_members(&db);
-    assert_eq!(live.len(), 1, "{live:?}");
-    assert_eq!(live[0].name, "a");
-    assert_eq!(live[0].state, MemberState::Active);
-    // The first went on serving throughout.
-    assert_eq!(ready(&first), 200);
-
-    first.stop();
-    let left = members(&db);
-    assert_eq!(left[0].state, MemberState::Left, "{left:?}");
-    assert_eq!(left[0].ended_why, Some(EndedWhy::Stopped), "{left:?}");
-    let started = Instant::now();
-    second.start();
-    assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "after a clean stop the database is free at once: {:?}",
-        started.elapsed()
-    );
-}
-
 /// After a start that succeeded an earlier Hub with the run `run` under
 /// way: the job's process was not stopped and writes on. Where the
 /// backend takes up the runs of an earlier Hub (`systemd`, `podman`), the
@@ -740,19 +671,9 @@ fn own_runtime_dir(hub: &Hub) {
     .unwrap();
 }
 
-/// Whether the Hubs of this build admit several members; if not, one
-/// line says that `test` is skipped.
-fn several_members(test: &str) -> bool {
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!(
-            "skipped: {test}: this build admits one member (C90); a build with the feature \
-             `cluster-preview` runs it"
-        );
-    }
-    cfg!(feature = "cluster-preview")
-}
-
-/// [5.2a2] Three nodes on one database all become `active`, and
+/// [5.2a2, 5.2e2, C90] Three nodes on one database all become `active`, in
+/// a build with default features and no test feature (nothing keeps a
+/// second or a third member out, the rule "alone" being gone), and
 /// `openseat admin nodes` lists them from each. The nodes share one data
 /// directory, and each has a directory of its own for its lock: since
 /// piece 5.2b1 a node with a data directory of its own is refused, and
@@ -763,9 +684,6 @@ fn three_nodes_on_one_database_are_all_active_and_each_lists_the_three() {
     let Some(server) = server(test) else {
         return;
     };
-    if !several_members(test) {
-        return;
-    }
     let db = fresh(server);
     let mut a = named(hub_on(&db, server.port, ""), "a");
     own_runtime_dir(&a);
@@ -823,9 +741,6 @@ fn a_hub_whose_name_has_a_fresh_row_of_another_boot_waits_and_joins_once_the_row
     let Some(server) = server(test) else {
         return;
     };
-    if !several_members(test) {
-        return;
-    }
     let db = fresh(server);
     let mut first = named(hub_on(&db, server.port, ""), "x");
     first.start();
@@ -1224,119 +1139,6 @@ fn beat_age(db: &TestDatabase, id: &str) -> Duration {
             .join()
             .unwrap()
     })
-}
-
-/// [5.2a2, C90, C116(6)] The hard rule with a first Hub that lives but is
-/// silent, in a build without `cluster-preview`. The first is cut off
-/// from the database with a job running. A second Hub gets in only once
-/// the first's heartbeat is `cluster.node_timeout` old by the database's
-/// clock, never before; it ends the first's row as `gone`. The first,
-/// when it reaches the database again, finds that it may not rejoin and
-/// leaves with `storage.database_in_use`. Nothing the first was asked
-/// after its deadline was written.
-#[test]
-fn a_hub_that_lives_but_is_silent_is_taken_over_only_once_its_hold_ran_out_and_then_leaves() {
-    let test = "a_hub_that_lives_but_is_silent";
-    let Some(server) = server(test) else {
-        return;
-    };
-    if cfg!(feature = "cluster-preview") {
-        eprintln!(
-            "skipped: {test}: a build with the feature `cluster-preview` admits a second \
-             member beside the first"
-        );
-        return;
-    }
-    const NODE_TIMEOUT: Duration = Duration::from_secs(30);
-    let db = fresh(server);
-    let proxy = Proxy::start(server);
-    let mut first = named(hub_on(&db, proxy.port, ""), "a");
-    let token = admin(&mut first);
-    let ticks = first.dir.path().join("ticks");
-    let gate = first.dir.path().join("gate");
-    ticking_job(&first, "ticking", &ticks, &gate);
-    run_job(&first, &token, "ticking");
-    assert!(
-        until(Duration::from_secs(60), || lines(&ticks) > 0).is_some(),
-        "the job runs"
-    );
-    let before = live_members(&db);
-    assert_eq!(before.len(), 1, "{before:?}");
-    let earlier = before[0].id.clone();
-    // The packets stop. The last heartbeat that arrived is read after
-    // that: how long the first's hold still lasts by the server's clock.
-    proxy.set(HOLD);
-    let cut = Instant::now();
-    std::thread::sleep(Duration::from_millis(500));
-    let read = Instant::now();
-    let left = NODE_TIMEOUT.saturating_sub(beat_age(&db, earlier.as_str()));
-    let mut second = with_keys_of(named(hub_on(&db, server.port, ""), "b"), &first);
-    second.launch();
-
-    // From 20 s after the cut no write of the first's is sent, nor is any
-    // work started.
-    std::thread::sleep(Duration::from_secs(21).saturating_sub(cut.elapsed()));
-    let (late_user, took) = create_user(&first, &token, "late");
-    assert_ne!(late_user.status, 201, "{}", late_user.text());
-    assert!(took <= Duration::from_secs(36), "{took:?}");
-    let late_run = first.api("POST", "/api/v1/spaces/ticking/runs", Some(&token), None);
-    assert_ne!(late_run.status, 202, "{}", late_run.text());
-    assert_eq!(live(&first), 200);
-    assert_eq!(ready(&first), 200);
-
-    // The second gets in once the hold ran out, never before.
-    let mut taken = None;
-    while cut.elapsed() < Duration::from_secs(80) {
-        if members(&db).iter().any(|m| m.id != earlier) {
-            taken = Some(read.elapsed());
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    let taken = taken.unwrap_or_else(|| panic!("the second Hub never joined: {}", second.log()));
-    assert!(
-        taken + Duration::from_millis(500) >= left,
-        "the second joined {taken:?} after the first's hold was read to last {left:?}"
-    );
-    let rows = members(&db);
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0].id, earlier);
-    assert_eq!(rows[0].state, MemberState::Gone, "{rows:?}");
-    assert_eq!(rows[0].ended_why, Some(EndedWhy::Silent), "{rows:?}");
-    // The job kept running all along.
-    let at = lines(&ticks);
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(lines(&ticks) > at, "the job was stopped");
-
-    // Packets flow again: the first may not rejoin beside the second,
-    // and leaves.
-    proxy.set(PASS);
-    let status = first
-        .ended_within(Duration::from_secs(30))
-        .expect("the first Hub leaves");
-    assert!(!status.success());
-    let log = first.log();
-    assert!(log.contains("storage.database_in_use"), "{log}");
-    assert!(
-        until(Duration::from_secs(40), || ready(&second) == 200).is_some(),
-        "{}",
-        second.log()
-    );
-    let live_now = live_members(&db);
-    assert_eq!(live_now.len(), 1, "one member serves: {live_now:?}");
-    assert_eq!(live_now[0].name, "b");
-    // Nothing the first was asked after its deadline was written.
-    let users = on_database(&db, async |store| {
-        use openseat_store::repo::UserRepo;
-        store.user_by_name("late").await.unwrap()
-    });
-    assert!(users.is_none(), "a write of the cut-off Hub landed");
-    assert_eq!(
-        runs_of(&db, "ticking"),
-        1,
-        "a run was started after the cut"
-    );
-    open_gate(&gate, &ticks);
 }
 
 fn copy_tree(from: &Path, to: &Path) {

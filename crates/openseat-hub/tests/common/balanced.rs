@@ -8,7 +8,7 @@
 //! `/ws` is a WebSocket that sends every text message back with that
 //! number before it.
 //!
-//! Needs the feature `cluster-preview`, the database of the harness, and
+//! Needs the feature `test-hooks`, the database of the harness, and
 //! Python at `/usr/local/bin/python3`. Without them [`start`] says so and
 //! gives nothing, and the test passes.
 
@@ -128,10 +128,6 @@ pub fn start(test: &str, nodes: usize, front: Front) -> Option<Setup> {
 /// As [`start`], with `slots` slots an instance of the space has: a test
 /// with many browsers on one node sets more than the default 4.
 pub fn start_with_slots(test: &str, nodes: usize, front: Front, slots: u32) -> Option<Setup> {
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return None;
-    }
     if !crate::cluster::can_run(
         test,
         Needs {

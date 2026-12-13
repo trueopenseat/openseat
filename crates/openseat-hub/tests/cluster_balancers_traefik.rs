@@ -5,7 +5,7 @@
 //!
 //! The test needs a `traefik` binary (see `common/traefik.rs`, which runs
 //! it). It needs besides what the other cluster tests need: a build with
-//! the feature `cluster-preview`, the database of the harness, and Python
+//! the feature `test-hooks`, the database of the harness, and Python
 //! at `/usr/local/bin/python3`.
 //!
 //! The health check of the documented file names `/.openseat-hub/serving`,

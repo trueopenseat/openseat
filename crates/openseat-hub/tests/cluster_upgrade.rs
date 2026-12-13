@@ -10,7 +10,7 @@
 //! compares by (the previous release, this one, one two away), and the
 //! migration of "the new release" is a row in `schema_migrations` that
 //! this binary does not know, written with the serial of the release that
-//! added it. The tests need a build with the features `cluster-preview`
+//! added it. The tests need a build with the features `test-hooks`
 //! and `test-serial`, the database of the harness, and Python at
 //! `/usr/local/bin/python3`; without them each test writes one line and
 //! passes.
@@ -32,8 +32,8 @@ const NEW: u32 = 11;
 const TWO_AWAY: u32 = NEW - 2;
 
 fn three_nodes(test: &str) -> Option<Cluster> {
-    if !cfg!(feature = "cluster-preview") || !cfg!(feature = "test-serial") {
-        eprintln!("skipped: {test}: needs the features cluster-preview and test-serial");
+    if !cfg!(feature = "test-hooks") || !cfg!(feature = "test-serial") {
+        eprintln!("skipped: {test}: needs the features test-hooks and test-serial");
         return None;
     }
     if !cluster::can_run(

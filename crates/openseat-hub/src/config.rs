@@ -394,8 +394,13 @@ pub fn deploy_config(config: &HubConfig) -> DeployConfig {
 /// The deployer's configuration, for the member `node`.
 pub fn deploy_config_for(config: &HubConfig, node: &str) -> DeployConfig {
     let mut deploy = DeployConfig::from_hub(config, node);
-    // What a start puts right follows the build's rule (C90, C116(2)).
-    deploy.one_member = crate::membership::ALONE;
+    // What a start puts right follows the database (C90, C116(2)). On
+    // SQLite the lock on the database file keeps the Hub the only member,
+    // so a start takes the work of every ended row whatever its name (it
+    // may be the Hub's own, restarted under another node name) and no
+    // janitor is there to do it. On PostgreSQL the members of other
+    // names are the janitor's.
+    deploy.one_member = config.database.kind == openseat_types::config::DatabaseKind::Sqlite;
     // The address a space is told and shown includes the port of a
     // development listener.
     deploy.address = match config.content.mode {
@@ -909,5 +914,31 @@ mod extension_tests {
         } else {
             assert!(problem.unwrap().contains("no Posit Connect extension"));
         }
+    }
+}
+
+#[cfg(test)]
+mod one_member_tests {
+    use super::*;
+    use openseat_types::config::DatabaseKind;
+
+    /// [5.2e2, C90, C116(2)] A start takes the work of every ended row
+    /// whatever its name where the lock on the database file keeps the
+    /// Hub the only member (SQLite; no janitor exists there), and leaves
+    /// the work of ended members of other names to the janitor on
+    /// PostgreSQL.
+    #[test]
+    fn a_start_takes_every_ended_rows_work_on_sqlite_and_leaves_other_names_to_the_janitor_on_postgres()
+     {
+        let text = "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+                    data_dir = \"/tmp/d\"\nkeys_dir = \"/tmp/k\"\n\
+                    [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                    [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n";
+        let mut config = HubConfig::parse(text).unwrap();
+        assert_eq!(config.database.kind, DatabaseKind::Sqlite);
+        assert!(deploy_config_for(&config, "a").one_member);
+        assert!(deploy_config(&config).one_member);
+        config.database.kind = DatabaseKind::Postgres;
+        assert!(!deploy_config_for(&config, "a").one_member);
     }
 }

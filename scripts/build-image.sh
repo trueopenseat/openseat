@@ -93,11 +93,11 @@ context="$work/context"
 mkdir -p "$context" "$out"
 out="$(cd "$out" && pwd)"
 
-# No release is built with the feature `cluster-preview` of openseat-hub
-# (stage 5.2, C90): a Hub built with it admits several nodes on one
-# database, which is not finished. The feature compiles in this marker.
-if grep -qa 'OPENSEAT-CLUSTER-PREVIEW-BUILD' "$bin/openseat-hub"; then
-    die "$bin/openseat-hub was built with the feature cluster-preview (the marker OPENSEAT-CLUSTER-PREVIEW-BUILD); build it without"
+# No release is built with the feature `test-hooks` of openseat-hub
+# (stage 5.2, piece 5.2e2): a Hub built with it reads the variables of the
+# tests of several nodes. The feature compiles in this marker.
+if grep -qa 'OPENSEAT-TEST-HOOKS-BUILD' "$bin/openseat-hub"; then
+    die "$bin/openseat-hub was built with the feature test-hooks (the marker OPENSEAT-TEST-HOOKS-BUILD); build it without"
 fi
 
 # Nor with the feature `test-serial` (stage 5.2, piece 5.2e2): a Hub built

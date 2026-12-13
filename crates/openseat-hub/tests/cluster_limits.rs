@@ -4,8 +4,7 @@
 //!
 //! The nodes are real Hubs on one database and one data directory, each
 //! with the directory of its lock set by `node.runtime_dir`. They need a
-//! build with the feature `cluster-preview`, as a build without it
-//! admits one member (C90), the database of the harness, and Python at
+//! build with the feature `test-hooks`, the database of the harness, and Python at
 //! `/usr/local/bin/python3`. Without them each test writes one line and
 //! passes. The space is a service of an operator's content type with a
 //! `python_uv` environment, as the planner demands of a service (a
@@ -92,10 +91,6 @@ fn three_nodes_for(
     test: &str,
     without_deadline: bool,
 ) -> Option<(Cluster, String, tempfile::TempDir)> {
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return None;
-    }
     if !cluster::can_run(
         test,
         Needs {
@@ -143,7 +138,7 @@ fn three_nodes_for(
     }
     if !without_deadline {
         for node in cluster.nodes() {
-            node.set_env("OPENSEAT_PREVIEW_ONE_NODE_WITHOUT_DEADLINE", "");
+            node.set_env("OPENSEAT_TEST_ONE_NODE_WITHOUT_DEADLINE", "");
         }
     }
     let token = cluster.first_admin(0);

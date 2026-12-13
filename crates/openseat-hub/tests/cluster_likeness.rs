@@ -3,8 +3,8 @@
 //! has been active longest, in an item that must be equal, is refused with
 //! `node.mismatch` naming the item. A difference that is only shown is
 //! not. They need a PostgreSQL server (`OPENSEAT_TEST_POSTGRES`) and the
-//! feature `cluster-preview`; without a server a test says so and passes.
-#![cfg(feature = "cluster-preview")]
+//! feature `test-hooks`; without a server a test says so and passes.
+#![cfg(feature = "test-hooks")]
 
 use openseat_hub::membership::{Facts, Membership, RuntimeLock};
 use openseat_store::HubStore;

@@ -1237,15 +1237,23 @@ command; none is an answer to a request.
 
 HTTP none. Fault: operator.
 
-Another Hub uses the same PostgreSQL database: another node is a member
-of it, and its heartbeat is fresh. The message names the node, its
-member and its process. This release serves a database with one node. A
-starting Hub waits up to 35 seconds for the other to end; this code
-means it was still there after that wait. The operator stops the other
-Hub, or points this one at a database of its own. A Hub stopped cleanly
-ends its member at once. One that was killed is taken over at once by
-the next start on the same host; from another host, the start waits
-until the heartbeat is 30 seconds old (`cluster.node_timeout`).
+A command that needs the database alone (a copy, a restore, an import)
+found a member with a fresh heartbeat, or a Hub of a release before 5.2
+uses the database. The message names the node, its member and its
+process. Nodes of this release that start beside one another do not meet
+this code. The operator stops the Hub on every node, or points the
+command at a database of its own. A Hub stopped cleanly ends its member
+at once. One that was killed leaves its row: a command waits for it as
+[Commands that need the database
+alone](./cluster.md#commands-that-need-the-database-alone) says. The next
+start on the same host takes over from the killed Hub at once; a start of
+the same node name from another host is refused with
+[`node.name_taken`](#nodename_taken) while the row's heartbeat is fresh.
+
+A second Hub on the same SQLite database is not given this code. With the
+first Hub's runtime directory it is refused with `node.name_taken`; with a
+runtime directory of its own, on the same database file, with
+`storage.database_unavailable` ("another process has the database").
 
 The same code is given when a command holds the `hub` lease while a Hub
 starts: the Hub waits up to 35 seconds for the command to end.
@@ -1459,8 +1467,7 @@ member starts nothing for that user and answers their requests with this
 code; other users are not affected. It happens when the same user
 arrives a second way, from another device, while a balancer keeps
 browsers on their node. It belongs to serving one database from several
-nodes, which is not in any release: a Hub built for one node never
-answers it. See "A user's own instance" in
+nodes: a Hub on SQLite, which is the only node, never answers it. See "A user's own instance" in
 [cluster.md](./cluster.md#where-instances-run).
 
 ### `node.space_elsewhere`

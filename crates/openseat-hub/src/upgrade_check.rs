@@ -30,9 +30,6 @@ pub struct Binary {
     /// The migrations it applies: number and the serial of the release
     /// that added each.
     pub migrations: Vec<(i64, u32)>,
-    /// The rule "alone" is on in this build (C90): it admits no second
-    /// member.
-    pub alone: bool,
     /// The name of the configured node. Its own live row, left by the
     /// process that this start replaces, is not "another member".
     pub node: Option<String>,
@@ -105,13 +102,6 @@ pub fn assess(binary: &Binary, facts: &DatabaseFacts) -> Verdict {
             }
             None => {}
         }
-    }
-    if binary.alone && others > 0 {
-        can_join = false;
-        let _ = writeln!(
-            text,
-            "  this build admits one member only (C90); it would not join beside another"
-        );
     }
     let _ = writeln!(
         text,
@@ -233,7 +223,6 @@ fn this_binary(sqlite: bool, node: Option<String>) -> Binary {
             .into_iter()
             .map(|n| (n, releases::release_of(n)))
             .collect(),
-        alone: crate::membership::ALONE,
         node,
     }
 }
@@ -346,7 +335,6 @@ mod tests {
             migrations: (1..=last)
                 .map(|n| (n, if n > 34 { serial } else { 1 }))
                 .collect(),
-            alone: false,
             node: None,
         }
     }
@@ -422,19 +410,16 @@ mod tests {
     }
 
     #[test]
-    fn the_rule_alone_keeps_a_second_member_out() {
-        let mut one = binary(1, 34);
-        one.alone = true;
+    fn a_second_member_does_not_keep_the_binary_out() {
+        let one = binary(1, 34);
         let verdict = assess(&one, &facts(34, vec![member("first", 1)]));
-        assert!(!verdict.can_join);
-        assert!(verdict.text.contains("admits one member only"));
+        assert!(verdict.can_join, "{}", verdict.text);
         assert!(assess(&one, &facts(34, vec![])).can_join);
     }
 
     #[test]
     fn the_configured_nodes_own_live_row_is_not_another_member() {
         let mut one = binary(1, 34);
-        one.alone = true;
         one.node = Some("first".to_owned());
         // Its own row of a release two behind does not stop it either.
         let mut mine = binary(5, 34);
@@ -443,12 +428,12 @@ mod tests {
         assert!(verdict.can_join, "{}", verdict.text);
         assert!(verdict.text.contains("this node"), "{}", verdict.text);
         assert!(assess(&mine, &facts(34, vec![member("first", 1)])).can_join);
-        // Another member still counts.
+        // Another member of the same release does not stop it either.
         let verdict = assess(
             &one,
             &facts(34, vec![member("first", 1), member("second", 1)]),
         );
-        assert!(!verdict.can_join, "{}", verdict.text);
+        assert!(verdict.can_join, "{}", verdict.text);
     }
 
     #[test]

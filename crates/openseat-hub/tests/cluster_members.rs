@@ -5,8 +5,7 @@
 //!
 //! Three real nodes on a database server of the harness's own, each with
 //! the lock in a directory of its own (`node.runtime_dir`). The tests
-//! need a build with the feature `cluster-preview`, as a build without
-//! admits one member (C90), and the server programs on the machine; a
+//! need a build with the feature `test-hooks`, and the server programs on the machine; a
 //! test that lacks them writes one line that says so and passes, unless
 //! `OPENSEAT_REQUIRE_CLUSTER=1`.
 
@@ -27,10 +26,6 @@ const CLUSTER: &str = "\n[cluster]\nnode_timeout = \"25s\"\nrun_grace = \"2m\"\n
 /// Three nodes on a database of the harness's own, none started, each
 /// with the short `[cluster]` times; `None` where the test cannot run.
 fn three_nodes(test: &str) -> Option<Cluster> {
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return None;
-    }
     if !cluster::can_run(
         test,
         Needs {
