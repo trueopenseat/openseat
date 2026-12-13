@@ -75,6 +75,41 @@ pub fn list(root: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// Whether a unit may be started with its Hub socket directory `dir`:
+/// either there is no directory (a unit without a Hub socket), or it holds
+/// the Hub socket, which the Hub binds before it asks for the unit
+/// (`Backend::hub_socket_dir`). The systemd backend's helper refuses a
+/// directory without it; the `process` kind refuses it the same way, so
+/// that a caller that leaves the socket out fails on every kind.
+pub fn check_before_start(dir: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_dir() => return Ok(()),
+        Ok(_) => {}
+    }
+    let socket = dir.join(openseat_types::paths::HUB_SOCKET_NAME);
+    match std::fs::symlink_metadata(&socket) {
+        Ok(meta) if std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()) => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "`{}` in the unit's Hub socket directory is not a socket",
+                openseat_types::paths::HUB_SOCKET_NAME
+            ),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "the unit's Hub socket directory has no socket `{}`; the Hub binds it before it \
+                 asks for the unit",
+                openseat_types::paths::HUB_SOCKET_NAME
+            ),
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 /// The user of this process: whom a unit of the `process` and `fake`
 /// backends runs as.
 pub fn own_uid() -> u32 {
@@ -119,5 +154,23 @@ mod tests {
         assert!(make(&root, "file").is_err());
         remove(&root, "file").unwrap();
         assert!(!root.join("file").exists());
+    }
+
+    #[test]
+    fn a_unit_starts_only_with_no_directory_or_one_that_holds_the_hub_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("h");
+        check_before_start(&root.join("none")).unwrap();
+        let dir = make(&root, "abcdefghijkl").unwrap();
+        let err = check_before_start(&dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        std::fs::write(dir.join(openseat_types::paths::HUB_SOCKET_NAME), b"").unwrap();
+        assert!(check_before_start(&dir).is_err());
+        std::fs::remove_file(dir.join(openseat_types::paths::HUB_SOCKET_NAME)).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(
+            dir.join(openseat_types::paths::HUB_SOCKET_NAME),
+        )
+        .unwrap();
+        check_before_start(&dir).unwrap();
     }
 }

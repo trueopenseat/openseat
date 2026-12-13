@@ -394,6 +394,13 @@ impl Backend for ProcessBackend {
                  must give one",
             ));
         };
+        // The Hub binds the unit's Hub socket before it asks for the unit;
+        // a directory without it is refused, as the systemd backend's
+        // helper refuses it.
+        let hub_dir = self.layout.hub_socket_dir(&spec.instance_id);
+        openseat_types::shared::files::call(move || crate::hub_dir::check_before_start(&hub_dir))
+            .await
+            .map_err(|e| io_error(&format!("cannot start `{instance}`"), &e))?;
         let dir = self.run_dir(&instance);
         // One guarded call that is awaited (stage 5, C128(4)): making
         // the directory holds no thread of the runtime.
