@@ -1270,24 +1270,37 @@ pub async fn a_draining_member_counts_for_no_minimum<S: Store>(store: &S) {
     );
 }
 
-/// What a member publishes when it has the spec of `spaces` (C160(2)).
-fn publishing(spaces: &[SpaceId]) -> String {
+/// What a member publishes: the spaces it has a spec of, whether it can
+/// start instances, and the versions it cannot start (C166).
+fn publishing(spaces: &[SpaceId], can_start: bool, unavailable: &[VersionId]) -> String {
     let ids: Vec<String> = spaces.iter().map(ToString::to_string).collect();
-    serde_json::json!({ "specs": ids, "can_start": true }).to_string()
+    let versions: Vec<String> = unavailable.iter().map(ToString::to_string).collect();
+    serde_json::json!({ "specs": ids, "can_start": can_start, "unavailable": versions }).to_string()
 }
 
-async fn publishes<S: Store>(store: &S, member: &Member, spaces: &[SpaceId]) {
+async fn publishes<S: Store>(
+    store: &S,
+    member: &Member,
+    spaces: &[SpaceId],
+    can_start: bool,
+    unavailable: &[VersionId],
+) {
     store
-        .beat(&member.id, Some(&publishing(spaces)))
+        .beat(
+            &member.id,
+            Some(&publishing(spaces, can_start, unavailable)),
+        )
         .await
         .unwrap();
 }
 
-/// [C160(2)] A claim for the minimum, by a node that holds more of the
-/// space's instances than an active member that has its spec and is not
-/// draining, is refused while the space has been short for less than 30
-/// seconds; a member without the spec, a draining one and a space whose
-/// minimum is claimed after the 30 seconds do not hold it back.
+/// [C166] A claim for the minimum, by a node that holds more of the
+/// space's instances than an active member that can start instances and
+/// is not draining, is refused while the space has been short for less
+/// than 30 seconds. A member that has no spec of the space yet is waited
+/// for; one that reports the version unavailable, one that cannot start
+/// instances, a draining one, and a claim made after the 30 seconds do
+/// not hold it back.
 pub async fn the_minimum_is_spread_one_place_per_node<S: Store>(store: &S) {
     let alpha = first(store, "alpha").await;
     let beta = further(store, "beta", &alpha).await;
@@ -1304,6 +1317,7 @@ pub async fn the_minimum_is_spread_among<S: Store>(store: &S, members: [Member; 
     let [alpha, beta, gamma, delta] = members;
     let site = a_space(store, "site").await;
     let other = a_space(store, "other").await;
+    let late = a_space(store, "late").await;
     let one = VersionId::new();
     let limits = (6, 3);
     let minimum = ClaimReason::Minimum;
@@ -1312,11 +1326,12 @@ pub async fn the_minimum_is_spread_among<S: Store>(store: &S, members: [Member; 
         claim.short_for_ms = short_for_ms;
         claim
     };
-    // Alpha, beta and delta have the spec of the site; gamma has none.
-    publishes(store, &alpha, &[site, other]).await;
-    publishes(store, &beta, &[site, other]).await;
-    publishes(store, &gamma, &[other]).await;
-    publishes(store, &delta, &[site]).await;
+    // Alpha has the spec of the site; beta has none yet, and can start
+    // instances; gamma reports the version unavailable; delta drains.
+    publishes(store, &alpha, &[site], true, &[]).await;
+    publishes(store, &beta, &[], true, &[]).await;
+    publishes(store, &gamma, &[site], true, &[one]).await;
+    publishes(store, &delta, &[site], true, &[]).await;
     assert!(store.drain_member(&delta.id, None).await.unwrap());
 
     // Alpha holds nothing, as every other: it claims at once.
@@ -1327,8 +1342,9 @@ pub async fn the_minimum_is_spread_among<S: Store>(store: &S, members: [Member; 
             .unwrap(),
         Claimed::Yes
     );
-    // Alpha holds one and beta none: alpha waits, for the whole of the
-    // 30 seconds and not a millisecond less.
+    // Alpha holds one and beta none: alpha waits for beta, though beta
+    // has no spec of the site, for the whole of the 30 seconds and not a
+    // millisecond less.
     for waited in [0, 1, 29_999] {
         assert_eq!(
             store
@@ -1353,8 +1369,9 @@ pub async fn the_minimum_is_spread_among<S: Store>(store: &S, members: [Member; 
             .unwrap(),
         Claimed::Yes
     );
-    // Alpha and beta hold one each. Gamma has no spec of the site, and
-    // delta is draining: neither holds alpha back, though each holds none.
+    // Alpha and beta hold one each. Gamma reports the version unavailable
+    // and delta is draining: neither holds alpha back, though each holds
+    // none.
     assert_eq!(
         store
             .claim_place(&asked_after(&alpha, site, 0))
@@ -1364,43 +1381,48 @@ pub async fn the_minimum_is_spread_among<S: Store>(store: &S, members: [Member; 
     );
     assert_eq!(counts_at(store, site, 0).await, 3);
 
+    // Gamma can start no instance now, though the version is not
+    // unavailable to it: it does not hold alpha back either.
+    publishes(store, &gamma, &[site, other], false, &[]).await;
+    for node in [&alpha, &beta, &alpha] {
+        assert_eq!(
+            store
+                .claim_place(&asked_after(node, other, 0))
+                .await
+                .unwrap(),
+            Claimed::Yes,
+            "{}",
+            node.name
+        );
+    }
+    assert_eq!(counts_at(store, other, 0).await, 3);
+
     // After the 30 seconds any node may claim, as before.
     assert_eq!(
         store
-            .claim_place(&asked_after(&alpha, other, 0))
+            .claim_place(&asked_after(&alpha, late, 0))
             .await
             .unwrap(),
         Claimed::Yes
     );
     assert_eq!(
         store
-            .claim_place(&asked_after(&alpha, other, 0))
+            .claim_place(&asked_after(&alpha, late, 0))
             .await
             .unwrap(),
         Claimed::Full
     );
     assert_eq!(
         store
-            .claim_place(&asked_after(&alpha, other, 30_000))
+            .claim_place(&asked_after(&alpha, late, 30_000))
             .await
             .unwrap(),
         Claimed::Yes
     );
     // Only a claim for the minimum is spread: demand is not.
-    let mut demand = asked(&alpha, other, one, 0, limits, ClaimReason::Demand);
+    let mut demand = asked(&alpha, late, one, 0, limits, ClaimReason::Demand);
     demand.short_for_ms = 0;
     assert_eq!(store.claim_place(&demand).await.unwrap(), Claimed::Yes);
-    // And a space whose members publish nothing of it is not spread.
-    let bare = a_space(store, "bare").await;
-    for _ in 0..2 {
-        assert_eq!(
-            store
-                .claim_place(&asked_after(&alpha, bare, 0))
-                .await
-                .unwrap(),
-            Claimed::Yes
-        );
-    }
 }
 
 /// [C75, C157, 5.2d3] The holder of a space whose member is ended is freed

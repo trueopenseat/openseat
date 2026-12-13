@@ -1692,8 +1692,9 @@ pub trait PlacementRepo: Send + Sync {
     /// * [`ClaimReason::Minimum`]: as `Demand`, and `Full` also when the
     ///   minimum is met, or the node is `draining`, or, while
     ///   `short_for_ms` is under 30 seconds, the node holds more of the
-    ///   space's current instances than an active member that publishes
-    ///   the spec of the space (`specs`) and is not draining (C160(2)).
+    ///   space's current instances than an active member that is not
+    ///   draining and can start the version: it publishes `can_start` and
+    ///   does not name the version `unavailable` (C166).
     /// * [`ClaimReason::Candidate`]: `Full` only when all entries have
     ///   reached twice the maximum.
     ///
