@@ -334,6 +334,16 @@ takes the same, with an optional `deadline` as text such as `"30s"`, and
 answers the node as `admin nodes` shows it. Asked again for a node that
 already drains, it answers the same and keeps the first deadline.
 
+The dashboard's Nodes screen drains a node too (`dashboard.md`): its
+**Drain** button prepares a strong review of the kind `node_drain`, with the
+deadline or none, that makes this same drain as the administrator after the
+password and the node's name, with the guards above and their words. The
+screen shows a node that drains with `drained_at` and its deadline, and the
+versions a node lists and cannot start. A node that drains already is
+refused when the review is prepared (`node.not_drainable`, with the time it
+began); the drain is not
+undone from the screen either.
+
 Within one heartbeat (5 seconds) the node is `draining`, and from then on
 it:
 

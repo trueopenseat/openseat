@@ -21,6 +21,7 @@ dashboard's token, and no review can be made for it.
 | `group_create`, `group_members`, `group_delete` | "The group *name* is created with the members ...", "gains *x*", "loses *y*", "is deleted, with its memberships and the access rules of spaces that name it" | Strong |
 | `integration_create`, `integration_update`, `integration_delete` | "The integration *name* is registered (template, kind, scopes; its client secret is sealed and never shown)", "changes: display name from *old* to *new*, scopes ..., the client secret is replaced", "is deleted, with its *n* connection(s), the attachments of spaces to it and the Git sources of spaces through it" | Strong |
 | `backend_state` | "The backend *name* changes from *old* to *new*" and what it holds: whether it is the default, and that its instances and runs are stopped | Strong |
+| `node_drain` | "The node *name* is drained: it leaves the balancer, its instances end as others take their place, and no new work starts there", how many other nodes are active, the deadline or that there is none, and that there is no way back | Strong |
 | `secret_set` | The name of the secret, that its value is sealed and never shown, and that the instances receive it as an environment variable | Strong |
 | `secret_delete` | The name of the secret | Confirm |
 | `settings` of the launch command, its environment, the network, the identity a space is given, what it passes on, the connect identity | The same words | Strong |

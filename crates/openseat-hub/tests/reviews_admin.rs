@@ -1560,3 +1560,469 @@ fn an_administrator_demoted_or_disabled_before_agreeing_makes_none_of_the_integr
         }
     }
 }
+
+// ---- DB-38: a node is drained by a review ----------------------------------
+
+impl World {
+    fn on_sqlite(&self) -> bool {
+        self.hub.app.store.kind() == openseat_store::DatabaseKind::Sqlite
+    }
+
+    /// Makes a second member of the cluster named `name`, active, beside the
+    /// Hub's own (a database of the cluster is needed). Its id.
+    fn join_node(&self, name: &str) -> String {
+        self.join_node_as(name, true)
+    }
+
+    /// As `join_node`; with `activate` false the member stays `joining`.
+    fn join_node_as(&self, name: &str, activate: bool) -> String {
+        use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, NodeId, Release};
+        use openseat_store::repo::MemberRepo;
+        let store = &self.hub.app.store;
+        let me = self.hub.app.holding.member().expect("the Hub is a member");
+        self.hub.runtime.block_on(async {
+            let id = NodeId::new();
+            let joined = store
+                .join_member(
+                    &NewMember {
+                        id: id.clone(),
+                        name: name.to_owned(),
+                        release: Release {
+                            text: "test".to_owned(),
+                            serial: openseat_types::release::SERIAL,
+                        },
+                        platform: "test".to_owned(),
+                        fingerprints: std::collections::BTreeMap::new(),
+                        host: HostMark {
+                            boot_id: format!("boot-of-{name}"),
+                            lock_dev: 1,
+                            lock_ino: 2,
+                            pid: 4242,
+                            process_started: 1,
+                        },
+                        proof: "test".to_owned(),
+                    },
+                    &JoinRule {
+                        node_timeout: std::time::Duration::from_secs(30),
+                        succeeds: None,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
+            if activate {
+                let admin = store.user_by_name("admin").await.unwrap().unwrap();
+                store.confirm_several_nodes(admin.id).await.unwrap();
+                store.witness_member(&id, &me.id()).await.unwrap();
+                store.activate_member(&id).await.unwrap();
+            }
+            id.as_str().to_owned()
+        })
+    }
+
+    fn node(&self, name: &str) -> Value {
+        let reply = self.admin_api("GET", "/api/v1/admin/nodes", None);
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        reply.json()["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == name)
+            .unwrap_or_else(|| panic!("no node {name}: {}", reply.text()))
+            .clone()
+    }
+
+    fn own_node(&self) -> String {
+        self.hub
+            .app
+            .holding
+            .member()
+            .expect("the Hub is a member")
+            .name()
+            .to_owned()
+    }
+}
+
+#[test]
+fn a_node_is_drained_by_a_review_that_says_what_draining_does() {
+    let w = world();
+    if w.on_sqlite() {
+        return;
+    }
+    let _ = w.join_node("node-b");
+    assert_eq!(w.node("node-b")["state"], "active");
+    // With a deadline.
+    let id = w.prepared(json!({ "kind": "node_drain", "name": "node-b", "deadline": "30m" }));
+    assert_eq!(w.row(&id).space_name, "node-b");
+    let text = w.page(&id).text();
+    assert!(
+        text.contains("change the node <strong>node-b</strong>"),
+        "{text}"
+    );
+    assert!(
+        text.contains("The node node-b is drained: it leaves the balancer, its instances end as others take their place, and no new work starts there."),
+        "{text}"
+    );
+    assert!(text.contains("1 other node(s) are active now"), "{text}");
+    assert!(
+        text.contains("What is still running on it 30m after you agree is stopped."),
+        "{text}"
+    );
+    assert!(text.contains("There is no way back"), "{text}");
+    assert!(text.contains("type the name of the node"), "{text}");
+    assert_eq!(
+        w.node("node-b")["state"],
+        "active",
+        "preparing makes nothing"
+    );
+    assert_eq!(w.agree(&id, "node-b").status, 303);
+    let node = w.node("node-b");
+    assert_eq!(node["state"], "draining", "{node}");
+    assert!(node["drained_at"].is_string(), "{node}");
+    assert!(node["drain_deadline"].is_string(), "{node}");
+    assert_eq!(w.events_of("node.draining").len(), 1);
+    // The review is used up.
+    assert_eq!(w.agree(&id, "node-b").status, 409);
+}
+
+#[test]
+fn a_drain_without_a_deadline_says_so_and_sets_none() {
+    let w = world();
+    if w.on_sqlite() {
+        return;
+    }
+    let _ = w.join_node("node-b");
+    let id = w.prepared(json!({ "kind": "node_drain", "name": "node-b" }));
+    let text = w.page(&id).text();
+    assert!(text.contains("There is no deadline"), "{text}");
+    assert_eq!(w.agree(&id, "node-b").status, 303);
+    let node = w.node("node-b");
+    assert_eq!(node["state"], "draining", "{node}");
+    assert!(node.get("drain_deadline").is_none(), "{node}");
+    // A deadline that is no duration is no review.
+    let reply = w.prepare(json!({ "kind": "node_drain", "name": "node-b", "deadline": "soon" }));
+    assert_eq!(reply.status, 400, "{}", reply.text());
+}
+
+#[test]
+fn what_the_drain_route_refuses_is_refused_when_the_review_is_prepared() {
+    let w = world();
+    let own = w.own_node();
+    if w.on_sqlite() {
+        // One node and no cluster: the route's own words.
+        let reply = w.prepare(json!({ "kind": "node_drain", "name": own }));
+        assert_eq!(reply.status, 409, "{}", reply.text());
+        assert_eq!(code_of(&reply), "node.not_drainable");
+        assert!(reply.text().contains("SQLite"), "{}", reply.text());
+        return;
+    }
+    let route = |name: &str| {
+        w.admin_api(
+            "POST",
+            &format!("/api/v1/admin/nodes/{name}/drain"),
+            Some("{}"),
+        )
+    };
+    // A name that is no member.
+    let reply = w.prepare(json!({ "kind": "node_drain", "name": "nowhere" }));
+    assert_eq!(reply.status, 404, "{}", reply.text());
+    assert_eq!(code_of(&reply), route("nowhere").json()["code"]);
+    // The last active member: the route's words, the route's code.
+    let reply = w.prepare(json!({ "kind": "node_drain", "name": own }));
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert_eq!(code_of(&reply), "node.not_drainable");
+    let api = route(&own);
+    assert_eq!(api.status, 409, "{}", api.text());
+    assert_eq!(reply.json()["message"], api.json()["message"]);
+    assert!(
+        reply.text().contains("the only active node"),
+        "{}",
+        reply.text()
+    );
+    // A node that drains already is not drained again.
+    let _ = w.join_node("node-b");
+    assert_eq!(route("node-b").status, 200);
+    let reply = w.prepare(json!({ "kind": "node_drain", "name": "node-b" }));
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert_eq!(code_of(&reply), "node.not_drainable");
+    assert!(
+        reply.text().contains("drains already since "),
+        "{}",
+        reply.text()
+    );
+    assert!(!reply.text().contains("\"id\""), "{}", reply.text());
+    // A node that is not active yet is refused as the route refuses it.
+    let _ = w.join_node_as("node-j", false);
+    let reply = w.prepare(json!({ "kind": "node_drain", "name": "node-j" }));
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert_eq!(code_of(&reply), "node.not_drainable");
+    assert!(reply.text().contains("is not active"), "{}", reply.text());
+    assert_eq!(reply.json()["message"], route("node-j").json()["message"]);
+    // A node that ended has no member that runs.
+    let ended = w.join_node("node-c");
+    w.hub.runtime.block_on(async {
+        use openseat_store::repo::MemberRepo;
+        assert!(
+            w.hub
+                .app
+                .store
+                .leave_member(&openseat_store::model::NodeId(ended), false)
+                .await
+                .unwrap()
+        );
+    });
+    let reply = w.prepare(json!({ "kind": "node_drain", "name": "node-c" }));
+    assert_eq!(reply.status, 409, "{}", reply.text());
+    assert_eq!(code_of(&reply), "node.not_drainable");
+    assert_eq!(reply.json()["message"], route("node-c").json()["message"]);
+}
+
+#[test]
+fn a_node_that_drained_or_became_the_last_active_in_between_refuses_its_review() {
+    let w = world();
+    if w.on_sqlite() {
+        return;
+    }
+    let own = w.own_node();
+    let _ = w.join_node("node-b");
+    let route = |name: &str| {
+        w.admin_api(
+            "POST",
+            &format!("/api/v1/admin/nodes/{name}/drain"),
+            Some(&json!({ "deadline": "1h" }).to_string()),
+        )
+    };
+    // Another administrator drains it first: the review makes nothing and
+    // the deadline of that drain stays.
+    let id = w.prepared(json!({ "kind": "node_drain", "name": "node-b", "deadline": "5m" }));
+    let first = route("node-b");
+    assert_eq!(first.status, 200, "{}", first.text());
+    let failed = w.agree(&id, "node-b");
+    assert_eq!(failed.status, 409, "{}", failed.text());
+    assert!(
+        failed.text().contains("changed after this review"),
+        "{}",
+        failed.text()
+    );
+    assert_eq!(
+        w.node("node-b")["drain_deadline"],
+        first.json()["drain_deadline"]
+    );
+    // The other node is drained meanwhile, and the node of the review is
+    // the last that is active: the route's refusal, in its words.
+    let w2 = world();
+    let own2 = w2.own_node();
+    let _ = w2.join_node("node-d");
+    let id = w2.prepared(json!({ "kind": "node_drain", "name": "node-d" }));
+    let drained = w2.admin_api(
+        "POST",
+        &format!("/api/v1/admin/nodes/{own2}/drain"),
+        Some("{}"),
+    );
+    assert_eq!(drained.status, 200, "{}", drained.text());
+    let failed = w2.agree(&id, "node-d");
+    assert_eq!(failed.status, 409, "{}", failed.text());
+    assert!(
+        failed.text().contains("the only active node"),
+        "{}",
+        failed.text()
+    );
+    assert_eq!(w2.node("node-d")["state"], "active");
+    let _ = own;
+}
+
+#[test]
+fn the_drain_review_is_for_an_administrator_with_a_fresh_sign_in_and_for_nobody_else() {
+    let w = world();
+    let _ = w.hub.person("lee", "publisher");
+    let lee = token_of(&w.hub, &w.hub.cookie_of("lee"), "lee-1");
+    let change = json!({ "kind": "node_drain", "name": "node-b" });
+    let body = json!({ "changes": [change.clone()], "return_to": "/" });
+    let reply = call(&w.hub, "POST", "/api/v1/reviews", &lee, Some(&body));
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert_eq!(code_of(&reply), "auth.forbidden");
+    for (mark, age) in [('a', Some(16 * MINUTE)), ('b', None)] {
+        let cookie = cookie_aged(&w.hub, "admin", mark, age);
+        let token = token_of(&w.hub, &cookie, &format!("t-{mark}"));
+        let reply = call(&w.hub, "POST", "/api/v1/reviews", &token, Some(&body));
+        assert_eq!(reply.status, 403, "{}", reply.text());
+        assert_eq!(code_of(&reply), "auth.fresh_signin_required");
+    }
+    // A token of the person's own makes no review, and the route stays
+    // refused to the dashboard's token.
+    let reply = w.hub.api(
+        "POST",
+        "/api/v1/reviews",
+        Some(&w.hub.admin),
+        Some(&body.to_string()),
+    );
+    assert_eq!(code_of(&reply), "auth.review_required");
+    let reply = call(
+        &w.hub,
+        "POST",
+        "/api/v1/admin/nodes/node-b/drain",
+        &w.token,
+        Some(&json!({})),
+    );
+    assert_eq!(code_of(&reply), "auth.review_required");
+}
+
+#[test]
+fn an_administrator_demoted_or_disabled_before_agreeing_drains_nothing() {
+    let w = world();
+    if w.on_sqlite() {
+        return;
+    }
+    let _ = w.join_node("node-b");
+    for (who, how) in [
+        ("boss", json!({ "role": "viewer" })),
+        ("chief", json!({ "disabled": true })),
+    ] {
+        let _ = w.hub.person(who, "admin");
+        let cookie = w.hub.cookie_of(who);
+        let token = token_of(&w.hub, &cookie, &format!("{who}-1"));
+        let body = json!({
+            "changes": [{ "kind": "node_drain", "name": "node-b" }], "return_to": "/"
+        });
+        let made = call(&w.hub, "POST", "/api/v1/reviews", &token, Some(&body));
+        assert_eq!(made.status, 201, "{}", made.text());
+        let id = made.json()["id"].as_str().unwrap().to_owned();
+        let revision = w.user(who).unwrap().revision.to_string();
+        let patched = common::http(
+            w.hub.port,
+            "PATCH",
+            &w.hub.host(),
+            &format!("/api/v1/users/{who}"),
+            &[
+                ("Authorization", &format!("Bearer {}", w.hub.admin)),
+                ("Content-Type", "application/json"),
+                ("If-Match", &revision),
+            ],
+            Some(how.to_string().as_bytes()),
+        );
+        assert_eq!(patched.status, 200, "{}", patched.text());
+        let reply = agree(&w.hub, &cookie, &id, PASSWORD, "node-b");
+        if who == "boss" {
+            assert_eq!(reply.status, 403, "{who}: {}", reply.text());
+        } else {
+            assert_eq!(reply.status, 303, "{who}: {}", reply.text());
+        }
+        assert_eq!(w.node("node-b")["state"], "active", "{who} drained it");
+    }
+}
+
+#[test]
+fn another_start_of_the_node_since_refuses_the_review_and_drains_nothing() {
+    let w = world();
+    if w.on_sqlite() {
+        return;
+    }
+    let old = w.join_node("node-b");
+    let id = w.prepared(json!({ "kind": "node_drain", "name": "node-b" }));
+    // The start the review noted ends, and the node starts again under the
+    // same name: another member, active.
+    w.hub.runtime.block_on(async {
+        use openseat_store::repo::MemberRepo;
+        assert!(
+            w.hub
+                .app
+                .store
+                .leave_member(&openseat_store::model::NodeId(old.clone()), false)
+                .await
+                .unwrap()
+        );
+    });
+    let new = w.join_node("node-b");
+    assert_ne!(old, new);
+    let failed = w.agree(&id, "node-b");
+    assert_eq!(failed.status, 409, "{}", failed.text());
+    assert!(
+        failed.text().contains("changed after this review"),
+        "{}",
+        failed.text()
+    );
+    let nodes = w.admin_api("GET", "/api/v1/admin/nodes", None).json();
+    let running: Vec<&Value> = nodes["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["name"] == "node-b" && n["state"] != "left")
+        .collect();
+    assert_eq!(running.len(), 1, "{nodes}");
+    assert_eq!(running[0]["id"], new.as_str());
+    assert_eq!(running[0]["state"], "active", "{nodes}");
+}
+
+#[test]
+fn the_versions_a_node_cannot_start_are_listed_with_space_number_and_what_is_not_understood() {
+    use openseat_store::conformance::{bundle, version};
+    use openseat_store::repo::{DeploymentRepo, MemberRepo, SpaceRepo};
+    use openseat_types::project::Visibility;
+    let w = world();
+    if w.on_sqlite() {
+        return;
+    }
+    let node = w.join_node("node-b");
+    let space_id = w
+        .hub
+        .add_space("docs", "admin", Visibility::Private, None, "", 1);
+    let (ordinary, odd) = w.hub.runtime.block_on(async {
+        let store = &w.hub.app.store;
+        let space = store.space(space_id).await.unwrap().unwrap();
+        let bundle = bundle(&space, &"a".repeat(64));
+        store.insert_bundle(&bundle).await.unwrap();
+        let one = version(&bundle);
+        let two = version(&bundle);
+        store.insert_version(&one).await.unwrap();
+        store.insert_version(&two).await.unwrap();
+        // The next release wrote the second one's plan.
+        let table = std::fs::read_to_string(
+            w.hub
+                .dir
+                .path()
+                .join(openseat_store::testing_postgres::TABLE_FILE),
+        )
+        .unwrap();
+        let schema = table
+            .lines()
+            .find_map(|l| l.strip_prefix("schema = \""))
+            .and_then(|l| l.strip_suffix('"'))
+            .expect("the schema of the test database");
+        let server = openseat_store::testing_postgres::server().unwrap();
+        let mut conn = server
+            .admin(openseat_store::testing_postgres::DATABASE)
+            .await;
+        sqlx::query(&format!(
+            "UPDATE \"{schema}\".versions SET plan = '{{\"kind\":\"from_the_next_release\"}}' \
+             WHERE id = '{}'",
+            two.id
+        ))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let published = json!({
+            "storage": "answers",
+            "can_start": true,
+            "unavailable": [one.id.to_string(), two.id.to_string()],
+        })
+        .to_string();
+        store
+            .beat(&openseat_store::model::NodeId(node), Some(&published))
+            .await
+            .unwrap();
+        (one.id.to_string(), two.id.to_string())
+    });
+    let listed = w.node("node-b");
+    let items = listed["unavailable_versions"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{listed}");
+    let by = |id: &str| items.iter().find(|v| v["version_id"] == id).unwrap();
+    let (one, two) = (by(&ordinary), by(&odd));
+    assert_eq!(one["space"], "docs", "{listed}");
+    assert_eq!(one["number"], 1, "{listed}");
+    assert!(one.get("not_understood").is_none(), "{listed}");
+    assert_eq!(two["space"], "docs", "{listed}");
+    assert_eq!(two["number"], 2, "{listed}");
+    assert_eq!(two["not_understood"], "plan", "{listed}");
+    // A node that published none lists none.
+    assert!(w.node(&w.own_node()).get("unavailable_versions").is_none());
+}
