@@ -1005,8 +1005,8 @@ impl Placement for NodePlaces {
                     ClaimReason::Candidate => within_twice,
                     ClaimReason::Demand => within_twice && current < limits.max,
                     ClaimReason::Minimum => {
-                        // C160(2): spread for 30 seconds, as the store's
-                        // rules do among nodes that all have the spec.
+                        // C166: spread for 30 seconds, as the store's
+                        // rules do among nodes that all can start.
                         let mine = inner.of_current(space, self.id.as_str());
                         let spread = short_for_ms < 30_000
                             && inner.nodes.iter().any(|node| {

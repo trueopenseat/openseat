@@ -238,9 +238,8 @@ pub struct Published {
     /// must be exact.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<SpacePublished>,
-    /// The spaces the node has a spec of (C160(2)): the store compares a
-    /// claim for a space's minimum with the active members that publish
-    /// the space here.
+    /// The spaces the node has a spec of (C160(2)). Since C166 the store's
+    /// spread of a minimum reads `can_start` and `unavailable` instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub specs: Vec<SpaceId>,
     /// Whether the node can still start instances within its host

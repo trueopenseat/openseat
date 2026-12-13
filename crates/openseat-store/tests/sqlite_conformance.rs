@@ -184,7 +184,7 @@ async fn a_cleaning_names_the_deployments_it_failed() {
     .await;
 }
 
-/// [C160(2)] The spread of a minimum reads the active members and what
+/// [C166] The spread of a minimum reads the active members and what
 /// they publish on SQLite too. A join here ends every other member, so
 /// four members are made active again by hand, through a connection of
 /// the test's own.

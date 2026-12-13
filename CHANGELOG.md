@@ -8,6 +8,18 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### C166: the spread of a minimum waits for every member that can start
+
+- A claim for a space's minimum, by a node that holds more of the space's
+  instances than another active, not draining member, is refused for the
+  first 30 seconds when that member can start instances: it publishes
+  `can_start` and does not name the version among those it cannot start.
+  Whether the member already has the space's spec no longer counts (C166,
+  replacing that part of C160(2)). A member gets the spec only at its own
+  look or a request, a look and a heartbeat after the others, so one node
+  could take two places of a minimum of three on three nodes and the third
+  never got one.
+
 ### 5.2e2: the database restarted and failed over (tests)
 
 - Tests only. `tests/cluster_database.rs` restarts the database under load

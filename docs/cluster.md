@@ -835,10 +835,13 @@ instances there are. On SQLite the Hub is alone and decides by itself.
     the first 30 seconds that a space is below its minimum (counted by the
     node, from its first look that found it so, and again after a break of
     more than two looks), a node that holds more of the space's instances
-    than an active member that has the space's spec, and is not draining,
-    is refused. After the 30 seconds any node may take a place, so a node
-    that cannot take its place delays the minimum by 30 seconds at most.
-    Each node publishes the spaces it has a spec of with its heartbeat.
+    than an active member that can start instances, and is not draining,
+    is refused. A member can start instances when its heartbeat says so
+    and does not name the space's version as one it cannot start; whether
+    it already has the space's spec does not matter, since a node gets
+    the spec only when it looks or is asked. After the 30 seconds any node
+    may take a place, so a node that cannot take its place delays the
+    minimum by 30 seconds at most.
     After a node is lost, the other nodes make up the number within
     about a minute. A member that is `draining` does not count towards
     the minimum, so that others start before it stops.
