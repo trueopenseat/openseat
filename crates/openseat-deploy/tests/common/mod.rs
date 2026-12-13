@@ -576,9 +576,9 @@ pub async fn join_node(store: &openseat_store::HubStore) {
     join_member_as(store, &config().node_id, "node-1", true).await;
 }
 
-/// Makes `id` a member of the name `name`, `active`. With `alone`, by
-/// the rule of a build that admits one member.
-pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &str, alone: bool) {
+/// Makes `id` a member of the name `name`, `active`. With `first`, the
+/// only member: it needs no confirmation or witness.
+pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &str, first: bool) {
     use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, NodeId, Release};
     use openseat_store::repo::MemberRepo;
     let id = NodeId(id.to_owned());
@@ -604,14 +604,13 @@ pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &s
             },
             &JoinRule {
                 node_timeout: Duration::from_secs(30),
-                alone,
                 succeeds: None,
             },
         )
         .await
         .unwrap();
     assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
-    if !alone {
+    if !first {
         // A further member waits for the confirmation of C98 and for a
         // witness; only an active member takes a run (piece 5.2e1).
         store

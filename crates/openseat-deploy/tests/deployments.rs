@@ -454,7 +454,6 @@ async fn join_succeeding(
             },
             &JoinRule {
                 node_timeout: Duration::from_secs(30),
-                alone: true,
                 succeeds: Some(NodeId(earlier.to_owned())),
             },
         )

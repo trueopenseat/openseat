@@ -2086,8 +2086,6 @@ pub struct LeaseHeld {
 pub struct JoinRule {
     /// A heartbeat older than this, by the database's clock, is stale.
     pub node_timeout: Duration,
-    /// C90: join only when no other member is left that is not ended.
-    pub alone: bool,
     /// The row the caller has the proof of C93 for.
     pub succeeds: Option<NodeId>,
 }
@@ -2102,9 +2100,6 @@ pub enum JoinRefused {
     Changed,
     /// Another member of the name is not ended and its heartbeat is fresh.
     NameHeld(Box<Member>, Beat),
-    /// The rule "alone": a member of another name is not ended and its
-    /// heartbeat is fresh.
-    NotAlone(Box<Member>),
     /// A member that is not ended is of a release more than one behind
     /// this one: its serial.
     Behind { serial: u32 },

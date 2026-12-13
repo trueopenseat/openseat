@@ -755,7 +755,6 @@ async fn join_beside(hub: &Hub, id: &str, ino: u64) {
             },
             &JoinRule {
                 node_timeout: Duration::from_secs(30),
-                alone: false,
                 succeeds: None,
             },
         )

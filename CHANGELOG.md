@@ -22,6 +22,20 @@ See the status and the known limitations in the [README](./README.md).
   `a_restart_right_after_an_activation_claims_with_the_number_the_activation_wrote`
   shows it on both databases.
 
+### Clean-up: three leftovers of the cluster work
+
+- The store's join rule "alone" (`JoinRule.alone`) and its refusal
+  `JoinRefused::NotAlone` are removed, with the conformance checks that
+  tested only them. The Hub has not used the rule since C165, and SQLite
+  still ends every earlier member on a join.
+- The `specs` list that a node published with its heartbeat (C160(2)) is
+  removed: nothing read it since C166. It is a part of the published text,
+  not a column, so no migration; a node of the release before still
+  publishes it and the reader ignores it.
+- The PostgreSQL test of sixteen claims without the placement lock is
+  deterministic: it holds each claim after the read of the entries, not
+  before it.
+
 ### 5.2e2 (last change): several members in a release build
 
 - The rule "alone" (C90) is removed: the joining transaction is passed

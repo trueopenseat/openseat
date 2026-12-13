@@ -657,16 +657,14 @@ async fn join_in(
         )
         .await?;
     }
-    // 4 and 5. The other members that are not ended: those of this name,
-    // and with the rule "alone" those of every name. A stale one is
-    // ended; a fresh one keeps this node out.
+    // 4 and 5. The other members of this name that are not ended. A stale
+    // one is ended; a fresh one keeps this node out.
     let others = tx
         .all(sql(NOT_ENDED).bind(new.name.as_str()), member_and_beat_from)
         .await?;
     let timeout = ms(rule.node_timeout);
     for (other, _) in others {
-        let same_name = other.name == new.name;
-        if !same_name && !rule.alone {
+        if other.name != new.name {
             continue;
         }
         tx.lock_member_alone(other.id.as_str()).await?;
@@ -687,11 +685,7 @@ async fn join_in(
             .await?
         {
             Some((member, Some(beat))) if !member.state.is_ended() => {
-                return refused(if same_name {
-                    JoinRefused::NameHeld(Box::new(member), beat)
-                } else {
-                    JoinRefused::NotAlone(Box::new(member))
-                });
+                return refused(JoinRefused::NameHeld(Box::new(member), beat));
             }
             _ => {}
         }
