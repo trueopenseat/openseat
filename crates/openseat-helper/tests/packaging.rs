@@ -70,7 +70,7 @@ fn removing_the_package_stops_every_kind_of_unit_the_helper_starts() {
 }
 
 #[test]
-fn an_upgrade_restarts_the_helper_and_the_hub_in_that_order_and_stops_no_unit() {
+fn an_upgrade_restarts_the_helper_and_the_hub_in_that_order_and_stops_only_the_old_helper() {
     // What tests/e2e/upgrade.sh sees on a host, as far as the files say it.
     // The old package's `prerm upgrade` does nothing: instances keep running.
     let prerm = packaged("deb/prerm");
@@ -79,18 +79,24 @@ fn an_upgrade_restarts_the_helper_and_the_hub_in_that_order_and_stops_no_unit() 
         .find(|line| line.starts_with("upgrade"))
         .expect("prerm has a branch for an upgrade");
     assert_eq!(upgrade.trim(), "upgrade | failed-upgrade) ;;");
-    // The new package's postinst restarts the two services, and those only;
-    // and openseat-pam's socket where the operator enabled it.
+    // The new package's postinst stops the old helper (socket-activated, it
+    // would keep serving), restarts its socket, then the Hub; and
+    // openseat-pam's socket where the operator enabled it. It stops no other
+    // unit.
     let postinst = packaged("deb/postinst");
-    let restarts: Vec<&str> = postinst
+    let actions: Vec<&str> = postinst
         .lines()
         .map(str::trim)
-        .filter(|line| line.contains("restart") && line.starts_with("systemctl"))
+        .filter(|line| {
+            line.starts_with("systemctl") && (line.contains("restart") || line.contains(" stop "))
+        })
         .collect();
     assert_eq!(
-        restarts,
+        actions,
         [
-            "systemctl try-restart openseat-helper.service openseat-hub.service",
+            "systemctl stop openseat-helper.service || true",
+            "systemctl restart openseat-helper.socket ||",
+            "systemctl try-restart openseat-hub.service",
             "systemctl restart openseat-pam.socket ||"
         ]
     );
