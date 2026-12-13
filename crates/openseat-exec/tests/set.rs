@@ -893,6 +893,17 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
             )
             .await,
         ),
+        // Told to the backend of the space before an instance's start
+        // (C75); a backend this Hub does not have is told nothing.
+        "deadline_before_start" => {
+            set.deadline_before_start(
+                route.named,
+                &instance.instance_id,
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(120),
+            );
+            Answer::Nothing
+        }
         // Asked of the backend of a run found gone (C151(3)).
         "start_record_lasts" => answer(set.start_record_lasts(&run).await),
         other => panic!(
@@ -988,7 +999,10 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         }
         // A deadline is moved for a backend this Hub has; one it does not
         // have is skipped, and nothing is asked of any other (C91).
-        if op == "move_run_deadline" || op == "move_instance_deadline" {
+        if op == "move_run_deadline"
+            || op == "move_instance_deadline"
+            || op == "deadline_before_start"
+        {
             assert_eq!(got, Answer::Nothing, "{op}");
             continue;
         }

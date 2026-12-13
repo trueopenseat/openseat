@@ -717,21 +717,19 @@ pub async fn ends_an_instance_at_its_moving_deadline<B: Backend>(backend: &B, ha
     let ahead = |seconds: u64| super::runs::boot_now() + Duration::from_secs(seconds);
     let grace = super::runs::DEADLINE_GRACE;
     // The directory of the instance's Hub socket is where a kind that
-    // reads a deadline from a file has it; the Hub makes it before every
-    // start.
+    // reads a deadline from a file has it; the Hub makes it, and binds the
+    // socket in it, before every start (`Backend::hub_socket_dir`). The
+    // listener is kept while the instance runs, as the Hub keeps it.
     let start = |flags: &'static [&'static str]| async move {
         let spec = harness.spec(flags);
-        backend
-            .hub_socket_dir(spec.space_id, &spec.instance_id)
-            .await
-            .expect("the Hub socket directory");
+        let hub_socket = bind_hub_socket(backend, spec.space_id, &spec.instance_id).await;
         let instance = backend.start(spec).await.expect("start");
         wait_ready(backend, &instance, READY).await;
-        instance
+        (instance, hub_socket)
     };
 
     // A deadline that comes.
-    let instance = start(&[]).await;
+    let (instance, _hub_socket) = start(&[]).await;
     let answer = backend
         .move_instance_deadline(&instance, ahead(4), grace)
         .await
@@ -766,7 +764,7 @@ pub async fn ends_an_instance_at_its_moving_deadline<B: Backend>(backend: &B, ha
         .expect("stop");
 
     // A deadline moved on before it comes: not stopped at the first.
-    let instance = start(&[]).await;
+    let (instance, _hub_socket) = start(&[]).await;
     backend
         .move_instance_deadline(&instance, ahead(4), grace)
         .await
@@ -810,4 +808,21 @@ pub async fn ends_an_instance_at_its_moving_deadline<B: Backend>(backend: &B, ha
             .unwrap(),
         DeadlineSet::NotGoing
     );
+}
+
+/// Makes the unit's Hub socket directory and binds the Hub socket in it,
+/// as the Hub does before it asks for a unit that has one; a kind may
+/// refuse to start a unit whose directory has no socket (the systemd
+/// backend's helper does, and so does the `process` kind).
+pub async fn bind_hub_socket<B: Backend>(
+    backend: &B,
+    space: SpaceId,
+    instance: &InstanceId,
+) -> std::os::unix::net::UnixListener {
+    let place = backend
+        .hub_socket_dir(space, instance)
+        .await
+        .expect("the Hub socket directory");
+    std::os::unix::net::UnixListener::bind(place.dir.join(openseat_types::paths::HUB_SOCKET_NAME))
+        .expect("bind the Hub socket")
 }
