@@ -1275,8 +1275,7 @@ pub async fn a_draining_member_counts_for_no_minimum<S: Store>(store: &S) {
 fn publishing(spaces: &[SpaceId], can_start: bool, unavailable: &[VersionId]) -> String {
     let ids: Vec<String> = spaces.iter().map(ToString::to_string).collect();
     let versions: Vec<String> = unavailable.iter().map(ToString::to_string).collect();
-    serde_json::json!({ "specs": ids, "can_start": can_start, "unavailable": versions })
-        .to_string()
+    serde_json::json!({ "specs": ids, "can_start": can_start, "unavailable": versions }).to_string()
 }
 
 async fn publishes<S: Store>(
