@@ -803,7 +803,7 @@ impl Dispatcher {
         }
         let shared = match &change {
             Change::Spec(..) => self.find_or_create(space),
-            Change::Restart(_) => match self.find(space) {
+            Change::Restart(..) => match self.find(space) {
                 Some(shared) => shared,
                 None => return ChangeHandle::done(Ok(())),
             },
@@ -832,7 +832,18 @@ impl Dispatcher {
     /// spec, by the same sequence as a changed spec. Ends a crash
     /// back-off at once.
     pub fn restart(&self, space: SpaceId, gate: Gate) -> ChangeHandle {
-        self.change(space, Change::Restart(gate))
+        self.change(space, Change::Restart(None, gate))
+    }
+
+    /// As [`Dispatcher::restart`], with `spec` in place of the spec the
+    /// space has: the same space's spec built again from the database.
+    /// Where places are asked for among nodes, the space's `wanted` number
+    /// may have moved on since the spec in hand was given (an activation
+    /// raises it after its instance started), and a claim with the old
+    /// number is refused as stale (C99). A space that has no spec here
+    /// runs nothing, and nothing is restarted.
+    pub fn restart_with(&self, space: SpaceId, spec: WantedSpec, gate: Gate) -> ChangeHandle {
+        self.change(space, Change::Restart(Some(Arc::new(spec)), gate))
     }
 
     /// Stops one instance now, without draining. Its sessions close; the

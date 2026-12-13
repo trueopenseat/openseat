@@ -432,7 +432,23 @@ impl<S: Store + 'static> Deployer<S> {
                     return Err(not_deployed(&space).into());
                 };
                 let startup = self.startup_timeout(&space.settings, &version)?;
-                let handle = inner.dispatcher.restart(space.id, Gate::ReadyFirst);
+                // Where places are asked for among nodes, the spec in hand
+                // may carry a number the row has left: an activation raises
+                // it after its instance started, and the poll moves the
+                // spec only later. The restart's instance is claimed with
+                // the spec built again, number first (C99, C144(2)).
+                let numbering = inner.numbering.load(std::sync::atomic::Ordering::SeqCst);
+                let fresh = if numbering {
+                    self.wanted_spec(space.id).await?
+                } else {
+                    None
+                };
+                let handle = match fresh {
+                    Some(spec) => inner
+                        .dispatcher
+                        .restart_with(space.id, spec, Gate::ReadyFirst),
+                    None => inner.dispatcher.restart(space.id, Gate::ReadyFirst),
+                };
                 self.rollout(space.id, handle, startup).await
             }
             Work::Settings { patch, made, force } => {

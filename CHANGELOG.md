@@ -8,6 +8,20 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Fix: a restart right after an activation on PostgreSQL
+
+- On a database of a cluster a restart no longer fails with
+  `node.at_capacity` when it comes right after a deployment, a rollback
+  or a stored change of settings. Such a write raises the space's `wanted`
+  number after the instance was started, and the node's spec keeps the old
+  number until its next poll; the restart reused that spec, its claim was
+  refused as stale (C99), and the refusal ended the restart as a host
+  without room. The restart now starts its instance from the spec built
+  again from the database, number first (C144(2)). A single Hub on
+  PostgreSQL met it in `e2e_fastapi`; the deployer's test
+  `a_restart_right_after_an_activation_claims_with_the_number_the_activation_wrote`
+  shows it on both databases.
+
 ### 5.2e2 (last change): several members in a release build
 
 - The rule "alone" (C90) is removed: the joining transaction is passed

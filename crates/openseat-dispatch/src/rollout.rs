@@ -15,8 +15,10 @@ use tokio::sync::oneshot;
 /// A change asked of a space.
 pub(crate) enum Change {
     Spec(Arc<WantedSpec>, Gate),
-    /// The same spec again, on fresh instances.
-    Restart(Gate),
+    /// The same spec again, on fresh instances: the one the space has,
+    /// or the one given, built again from the database where the space's
+    /// number may have moved on since (C99).
+    Restart(Option<Arc<WantedSpec>>, Gate),
 }
 
 pub(crate) enum Phase {
@@ -94,8 +96,8 @@ impl SpaceCore {
         }
         let (spec, gate, restart) = match change {
             Change::Spec(spec, gate) => (spec, gate, false),
-            Change::Restart(gate) => match &self.current {
-                Some(spec) => (Arc::clone(spec), gate, true),
+            Change::Restart(given, gate) => match &self.current {
+                Some(spec) => (given.unwrap_or_else(|| Arc::clone(spec)), gate, true),
                 None => return ChangeHandle::done(Ok(())),
             },
         };
