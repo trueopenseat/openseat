@@ -109,13 +109,7 @@ async fn a_join_removes_ended_rows_older_than_a_day_and_no_younger_one() {
     );
     let hub: openseat_store::HubStore = store.clone().into();
     let openseat_store::HeldMember::Held(hold) = hub
-        .hold_member(
-            &new_member("hub"),
-            &JoinRule {
-                alone: true,
-                ..rule()
-            },
-        )
+        .hold_member(&new_member("hub"), &JoinRule { ..rule() })
         .await
         .unwrap()
     else {

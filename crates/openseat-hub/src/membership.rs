@@ -2089,7 +2089,6 @@ async fn try_join(
     let case = case_of(&rows, mark, wait, now);
     let rule = JoinRule {
         node_timeout,
-        alone: false,
         succeeds: match &case {
             StartCase::Succeed(earlier) => Some(earlier.clone()),
             _ => None,
@@ -2149,12 +2148,6 @@ async fn try_join(
                 ),
             ),
         ),
-        // The store answers this only to a join that asks for the rule
-        // "alone", which the Hub never does.
-        JoinRefused::NotAlone(member) => Tried::Refused(Refusal::new(
-            ErrorCode::StorageDatabaseInUse,
-            format!("the database is in use by {}", described(&member)),
-        )),
         JoinRefused::Behind { serial } => Tried::Refused(Refusal::new(
             ErrorCode::NodeMismatch,
             format!(

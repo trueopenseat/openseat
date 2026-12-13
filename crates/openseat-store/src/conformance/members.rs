@@ -53,7 +53,6 @@ pub fn new_member(name: &str) -> NewMember {
 pub fn rule() -> JoinRule {
     JoinRule {
         node_timeout: Duration::from_secs(30),
-        alone: false,
         succeeds: None,
     }
 }
@@ -1227,23 +1226,12 @@ pub async fn joining_beside_other_members<S: Store>(store: &S) {
     assert_eq!(store.member(&second.id).await.unwrap(), None);
     assert_eq!(stored(store, &alpha.id).await.state, MemberState::Joining);
 
-    // With the rule "alone", a member of another name with a fresh
-    // heartbeat keeps the node out, and nothing is written.
-    let beta = new_member("beta");
-    let alone = JoinRule {
-        alone: true,
-        ..rule()
-    };
-    let Joined::Refused(JoinRefused::NotAlone(other)) =
-        store.join_member(&beta, &alone).await.unwrap()
+    // A member of another name joins beside the other.
+    let Joined::Member(beta) = store
+        .join_member(&new_member("beta"), &rule())
+        .await
+        .unwrap()
     else {
-        panic!("the node is not alone");
-    };
-    assert_eq!(other.id, alpha.id);
-    assert_eq!(store.member(&beta.id).await.unwrap(), None);
-    assert_eq!(store.members().await.unwrap().len(), 1);
-    // Without it, the node joins beside the other.
-    let Joined::Member(beta) = store.join_member(&beta, &rule()).await.unwrap() else {
         panic!("a member of another name joins");
     };
     assert!(beat_of(store, &beta.id).await.is_some());
@@ -1295,28 +1283,6 @@ pub async fn joining_beside_other_members<S: Store>(store: &S) {
             .unwrap(),
         vec![alpha.id.clone()]
     );
-
-    // With "alone", every stale member is ended, whatever its name.
-    a_moment().await;
-    let last = new_member("omega");
-    let alone_and_stale = JoinRule {
-        alone: true,
-        ..stale
-    };
-    let Joined::Member(last) = store.join_member(&last, &alone_and_stale).await.unwrap() else {
-        panic!("the stale members are ended");
-    };
-    for (member, beat) in store.members().await.unwrap() {
-        if member.id == last.id {
-            assert_eq!(member.state, MemberState::Joining);
-            assert!(beat.is_some());
-        } else {
-            assert_eq!(member.state, MemberState::Gone, "{}", member.name);
-            assert_eq!(member.ended_why, Some(EndedWhy::Silent));
-            assert!(member.last_beat_at.is_some());
-            assert_eq!(beat, None);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------
@@ -1337,12 +1303,8 @@ pub async fn one_hub_on_its_database<S: Store>(store: &S) {
 
     // The Hub's name was changed between two starts.
     let beta = new_member("beta");
-    let alone = JoinRule {
-        alone: true,
-        ..rule()
-    };
-    let Joined::Member(beta) = store.join_member(&beta, &alone).await.unwrap() else {
-        panic!("the join never answers NotAlone here");
+    let Joined::Member(beta) = store.join_member(&beta, &rule()).await.unwrap() else {
+        panic!("the join is never refused here");
     };
     let ended = stored(store, &alpha.id).await;
     assert_eq!(ended.state, MemberState::Gone);
