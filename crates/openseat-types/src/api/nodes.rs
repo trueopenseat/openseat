@@ -3,6 +3,7 @@
 //! /admin/nodes/{name}/drain` starts a drain (piece 5.2e1).
 
 use super::{Method, Route, Timestamp, path};
+use crate::id::VersionId;
 use crate::units::Duration;
 use serde::{Deserialize, Serialize};
 
@@ -185,6 +186,10 @@ pub struct NodeStatus {
     /// command gave a deadline (piece 5.2e1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drain_deadline: Option<Timestamp>,
+    /// For a node that drains: when it was drained, by the database's
+    /// clock (DB-38). Kept when the node is declared gone and rejoins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drained_at: Option<Timestamp>,
     /// For a node that drains: whether it reported having no instance,
     /// run or build in its last heartbeat. Absent for any other node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +199,11 @@ pub struct NodeStatus {
     /// ended member, and for a node that published none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instances: Option<u32>,
+    /// The versions the node listed in its last heartbeat as ones it
+    /// cannot start (`node.version_unavailable`), with why when the node
+    /// does not understand them (DB-38). Absent for an ended member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_versions: Vec<UnavailableVersion>,
     /// The items in which the node differs from the active node that has
     /// been a member longest (stage 5, §6). Absent for that node, for a
     /// node that is alike, and for an ended member.
@@ -203,6 +213,25 @@ pub struct NodeStatus {
     /// ended member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub likeness: Option<NodeLikeness>,
+}
+
+/// A version a node lists and cannot start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnavailableVersion {
+    pub version_id: VersionId,
+    /// The space the version is of; absent when its space is gone, or the
+    /// version is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    /// Its number in that space; absent only when the version is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u32>,
+    /// Set when a newer release wrote the version and this one cannot read
+    /// its plan, settings or parameters (`Version.not_understood`): the
+    /// first column it cannot read. Absent when the node lacks something
+    /// else, a backend or an image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_understood: Option<String>,
 }
 
 /// How a node's likeness to the cluster stands (stage 5, §6, C136(2)).

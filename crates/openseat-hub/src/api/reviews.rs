@@ -308,6 +308,18 @@ pub enum Stored {
         spaces: u64,
         instances: u32,
     },
+    /// A node drained (DB-38), on the member the review noted: its id, and
+    /// how many other members were active and how many instances it
+    /// published then.
+    NodeDrain {
+        name: String,
+        id: String,
+        #[serde(default)]
+        deadline: Option<openseat_types::units::Duration>,
+        others_active: u64,
+        #[serde(default)]
+        instances: Option<u32>,
+    },
 }
 
 /// What a review of a new integration shows of it: all of the request but
@@ -413,6 +425,7 @@ impl Stored {
                 (ObjectKind::Integration, name)
             }
             Stored::BackendState { name, .. } => (ObjectKind::Backend, name),
+            Stored::NodeDrain { name, .. } => (ObjectKind::Node, name),
             _ => return None,
         };
         Some(ReviewObject {
@@ -1528,7 +1541,8 @@ pub async fn create(
             | ReviewChange::IntegrationCreate { .. }
             | ReviewChange::IntegrationUpdate { .. }
             | ReviewChange::IntegrationDelete { .. }
-            | ReviewChange::BackendState { .. } => {
+            | ReviewChange::BackendState { .. }
+            | ReviewChange::NodeDrain { .. } => {
                 return Err(bad(
                     "a change of an account, a group, an integration or a backend is the only \
                      change of its review, and names no space",
@@ -2133,8 +2147,60 @@ async fn create_admin(
                 row.revision,
             )
         }
+        ReviewChange::NodeDrain { name, deadline } => {
+            // What the route refuses before it writes: SQLite, a name that
+            // is no member, an ended member, the last active member.
+            let found = super::nodes::check_drainable(app, name).await?;
+            // The route answers a node that drains as it stands; a review
+            // of a change that is made already makes nothing, so it is
+            // refused.
+            if found.member.state == openseat_store::model::MemberState::Draining {
+                let since = found
+                    .member
+                    .drained_at
+                    .map(|at| format!(" since {}", openseat_types::api::Timestamp::from_millis(at)))
+                    .unwrap_or_default();
+                return Err(Error::new(
+                    ErrorCode::NodeNotDrainable,
+                    format!(
+                        "The node {} drains already{since}: a drain keeps its deadline and is \
+                         not undone.",
+                        visible(name)
+                    ),
+                )
+                .into());
+            }
+            use openseat_store::repo::MemberRepo;
+            let instances = app
+                .store
+                .members()
+                .await?
+                .into_iter()
+                .find(|(m, _)| m.id == found.member.id)
+                .and_then(|(_, beat)| beat)
+                .and_then(|beat| beat.published)
+                .filter(|text| crate::shared::Published::publishes_spaces(text))
+                .map(|text| {
+                    crate::shared::Published::read(Some(&text))
+                        .spaces
+                        .iter()
+                        .flat_map(|space| space.versions.iter())
+                        .fold(0_u32, |sum, (_, count)| sum.saturating_add(*count))
+                });
+            (
+                Stored::NodeDrain {
+                    name: name.clone(),
+                    id: found.member.id.as_str().to_owned(),
+                    deadline: *deadline,
+                    others_active: found.others_active as u64,
+                    instances,
+                },
+                name.clone(),
+                0,
+            )
+        }
         _ => unreachable!(
-            "only a change of an account, a group, an integration or a backend comes here"
+            "only a change of an account, a group, an integration, a backend or a node comes here"
         ),
     };
     // Every one is strong: an account that cannot prove is told now, with
@@ -2472,6 +2538,19 @@ async fn perform_admin(
                 }
                 e
             })?;
+            Ok(Done::Made)
+        }
+        Stored::NodeDrain {
+            name, id, deadline, ..
+        } => {
+            // The member the review noted: the same start, still active.
+            // The drain is then the route's own, with its guards, and its
+            // refusal is the route's; a change since is checked with the
+            // write.
+            let noted = openseat_store::model::NodeId(id.clone());
+            super::nodes::drain_node(app, name, *deadline, Some(&noted))
+                .await
+                .map_err(error_of)?;
             Ok(Done::Made)
         }
         _ => {
@@ -2958,6 +3037,39 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                         }
                     }
                     .to_owned(),
+                );
+            }
+            Stored::NodeDrain {
+                name,
+                deadline,
+                others_active,
+                instances,
+                ..
+            } => {
+                lines.push(format!(
+                    "The node {} is drained: it leaves the balancer, its instances end as \
+                     others take their place, and no new work starts there.",
+                    visible(name)
+                ));
+                lines.push(match instances {
+                    Some(n) => format!(
+                        "{others_active} other node(s) are active now; this one runs {n} \
+                         instance(s)."
+                    ),
+                    None => format!("{others_active} other node(s) are active now."),
+                });
+                lines.push(match deadline {
+                    Some(after) => {
+                        format!("What is still running on it {after} after you agree is stopped.")
+                    }
+                    None => "There is no deadline: the node waits for what runs on it to end, \
+                         without end."
+                        .to_owned(),
+                });
+                lines.push(
+                    "There is no way back: a drained node is stopped and started again as a \
+                     new member."
+                        .to_owned(),
                 );
             }
         }
@@ -3857,7 +3969,8 @@ pub async fn perform(
             | Stored::IntegrationCreate { .. }
             | Stored::IntegrationUpdate { .. }
             | Stored::IntegrationDelete { .. }
-            | Stored::BackendState { .. } => Err(bad(
+            | Stored::BackendState { .. }
+            | Stored::NodeDrain { .. } => Err(bad(
                 "a change of an account, a group, an integration or a backend is a review of \
                  its own",
             )),
@@ -4009,10 +4122,11 @@ mod tests {
             ReviewChange::IntegrationUpdate { .. } => "integration_update",
             ReviewChange::IntegrationDelete { .. } => "integration_delete",
             ReviewChange::BackendState { .. } => "backend_state",
+            ReviewChange::NodeDrain { .. } => "node_drain",
         }
     }
 
-    const ALL_KINDS: [&str; 31] = [
+    const ALL_KINDS: [&str; 32] = [
         "settings",
         "secret_set",
         "secret_delete",
@@ -4044,6 +4158,7 @@ mod tests {
         "integration_update",
         "integration_delete",
         "backend_state",
+        "node_drain",
     ];
 
     /// Every route the dashboard's token may not use, as the table of
@@ -4198,10 +4313,7 @@ mod tests {
                 "types::nodes::CONFIRM",
                 none("an administrator's change of the Hub"),
             ),
-            (
-                "types::nodes::DRAIN",
-                none("an administrator's change of the Hub"),
-            ),
+            ("types::nodes::DRAIN", Words::Of(Strong, &["node_drain"])),
             ("t_mail::PUT", Words::Of(Confirm, &["mail_set"])),
             (
                 "t_mail::ME",
@@ -4572,6 +4684,44 @@ mod tests {
             backend.contains("its instances and runs are stopped"),
             "{backend}"
         );
+        let drain = one(Stored::NodeDrain {
+            name: "node-b".into(),
+            id: "n1".into(),
+            deadline: Some(openseat_types::units::Duration::from_mins(30)),
+            others_active: 2,
+            instances: Some(4),
+        });
+        assert!(
+            drain.starts_with(
+                "The node node-b is drained: it leaves the balancer, its instances end as \
+                 others take their place, and no new work starts there. 2 other node(s) are \
+                 active now; this one runs 4 instance(s). What is still running on it 30m \
+                 after you agree is stopped."
+            ),
+            "{drain}"
+        );
+        let open = one(Stored::NodeDrain {
+            name: "node-b".into(),
+            id: "n1".into(),
+            deadline: None,
+            others_active: 1,
+            instances: None,
+        });
+        assert!(open.contains("There is no deadline"), "{open}");
+        assert_eq!(
+            Stored::NodeDrain {
+                name: "node-b".into(),
+                id: "n1".into(),
+                deadline: None,
+                others_active: 1,
+                instances: None,
+            }
+            .object(),
+            Some(ReviewObject {
+                kind: ObjectKind::Node,
+                name: "node-b".into()
+            })
+        );
         // Every one has an object, which the page names and the person types.
         assert_eq!(
             Stored::BackendState {
@@ -4747,6 +4897,13 @@ mod tests {
                         integration_kind: IntegrationKind::User,
                         connections: 0,
                         spaces: Vec::new(),
+                    },
+                    "node_drain" => Stored::NodeDrain {
+                        name: "n".into(),
+                        id: "i".into(),
+                        deadline: None,
+                        others_active: 1,
+                        instances: None,
                     },
                     "backend_state" => Stored::BackendState {
                         name: "b".into(),

@@ -131,6 +131,19 @@ run([], async (browser, out, step) => {
   await part('Nodes', 'Nodes');
   await page.getByText('(this node)').waitFor();
   out.nodes_screen = await view();
+  if (input.second_node) {
+    // A node beside this one: a drain is offered for both, by a review, with a
+    // deadline; the node left is then the only active one and is offered none.
+    out.drain_offered_for_this = await page.getByRole('button', { name: 'Drain ' + input.own_node }).count();
+    await page.locator('#drain-deadline').fill('1h');
+    await page.getByRole('button', { name: 'Drain ' + input.second_node }).click();
+    await agree('drain_review', input.second_node);
+    await back();
+    await page.getByText('Draining since').waitFor();
+    out.nodes_after_drain = await view();
+    out.drain_buttons_after = await page.getByRole('button', { name: /^Drain / }).count();
+    step('a node is drained by a review');
+  }
   await part('Images', 'Images');
   out.images_screen = await view();
   await part('Content types', 'Content types and interpreters');
