@@ -474,7 +474,8 @@ Not tested:
     against the real programs. The dispatcher's own tests cover it with a
     fake backend.
 *   More than one Hub process. An alias made on one node would reach
-    another only after `access.cache_ttl`; this release runs one node.
+    another only after `access.cache_ttl`; the cluster tests did not try
+    it.
 
 ## Changes on the Hub's own pages
 

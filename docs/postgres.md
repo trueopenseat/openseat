@@ -122,7 +122,7 @@ makes a second one.
 
 ## Two Hubs on one database
 
-One Hub at a time serves a database in this release. Each Hub joins the
+Several Hubs may serve one PostgreSQL database. Each Hub joins the
 database as a *member* when it starts: a row in the table `nodes`, with
 the node's name, the Hub's process and a mark of its host. While it runs
 it sends a heartbeat every 5 seconds, timed by the database's own clock
@@ -130,9 +130,9 @@ so that the hosts' clocks do not matter. [cluster.md](./cluster.md) says
 what a member is and what an operator sees of it.
 
 *   **A second Hub** of another node, started while the first runs,
-    waits up to 35 seconds for the first to end and then refuses to start
-    with `storage.database_in_use`, naming the first's node and process.
-    It leaves no row of its own that is not ended.
+    joins as a further member beside it (see [cluster.md](./cluster.md)).
+    A second Hub of the same node name waits until the first's row is
+    ended or its heartbeat has run out.
 *   **A second Hub with the same runtime directory**, so on the same
     host with the same configuration, is refused at once with
     `node.name_taken`: every Hub holds a lock on `member.lock` in its

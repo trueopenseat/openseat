@@ -746,9 +746,9 @@ responses.
 
 Nodes are now also compared in `defaults.capacity.nodes` and in the
 operator's content type definitions (the name and a digest of each file).
-A cluster of the preview that recorded its members without these items
+A cluster of an earlier build of this stage that recorded its members without these items
 refuses a node of this build, with `node.mismatch`, until the members that
-are running are ended: stop every node of the preview, then start them
+are running are ended: stop every node of such a cluster, then start them
 again on the new build. Definition files must be identical on every node,
 and a `content-types reload` is refused where the other nodes have others.
 

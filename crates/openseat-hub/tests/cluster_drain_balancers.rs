@@ -62,7 +62,7 @@
 //! WebSocket is that an ALB does not close an upgraded connection to a
 //! target that fails its checks.
 //!
-//! They need a build with the feature `cluster-preview`, the database of the
+//! They need a build with the feature `test-hooks`, the database of the
 //! harness, and Python at `/usr/local/bin/python3`; the Traefik line also
 //! the binary. Without them each test writes one line and passes.
 

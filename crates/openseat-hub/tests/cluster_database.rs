@@ -12,8 +12,7 @@
 //! crashes the first server, promotes the standby, and leads the relays
 //! to it.
 //!
-//! They need a build with the feature `cluster-preview`, as a build
-//! without it admits one member (C90), the server's programs of
+//! They need a build with the feature `test-hooks`, the server's programs of
 //! PostgreSQL with `pg_basebackup` and `pg_ctl`, the time-shifting
 //! library for the third test, and Python at `/usr/local/bin/python3`.
 //! Without them each test writes one line and passes; with
@@ -134,10 +133,6 @@ Server(sys.argv[1], Handler).serve_forever()
 /// test adds a standby with the clock that many seconds ahead, so the
 /// machine must have what that needs. `None` where the test cannot run.
 fn cluster_of(test: &str, standby: Option<u64>) -> Option<(Cluster, tempfile::TempDir)> {
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return None;
-    }
     if !cluster::can_run(
         test,
         Needs {

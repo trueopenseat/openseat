@@ -12,11 +12,12 @@
 //! five seconds on the hold's own connection; and, once the Hub's checks
 //! are over, the activation.
 //!
-//! **One member only** (C90). A build without the feature
-//! `cluster-preview` joins with the rule "alone": while another member
-//! with a fresh heartbeat exists that this process cannot succeed, it
-//! waits 35 seconds and stops with `storage.database_in_use`. No release
-//! is built with the feature.
+//! **Several members** (C90, removed by piece 5.2e2). The joining
+//! transaction was given a rule "alone" until then (while another member
+//! with a fresh heartbeat exists that this process cannot succeed, wait
+//! 35 seconds and stop with `storage.database_in_use`); every build now
+//! passes it as false, so a build admits several members. The store
+//! keeps the rule as a primitive that its own tests use.
 //!
 //! **Rejoining** (C92). A Hub whose heartbeat answers "gone" was declared
 //! gone. It is the same process, with what it runs still in its memory.
@@ -54,10 +55,9 @@ const BEAT_RETRY: Duration = Duration::from_secs(1);
 /// After how long since the last heartbeat that succeeded was sent the
 /// Hub starts no work; the store sends no write past then (C96).
 pub const STOP_WORK_AFTER: Duration = openseat_store::hold::MEMBER_WRITES_FOR;
-/// How long a joining Hub waits for a command's lease, and, under the
-/// rule "alone", for another member to end (C90): as the second Hub of
-/// 5.1 waited for the `hub` lease.
-pub const ALONE_WAIT: Duration = crate::database::START_WAIT;
+/// How long a joining Hub waits for a command's lease: as the second Hub
+/// of 5.1 waited for the `hub` lease.
+pub const COMMAND_WAIT: Duration = crate::database::START_WAIT;
 /// How long a joining Hub waits for a fresh row of its own name, which
 /// it cannot succeed, to become stale (C106).
 pub const NAME_WAIT: Duration = Duration::from_secs(45);
@@ -68,11 +68,6 @@ const REJOIN_PATIENCE: Duration = Duration::from_secs(3600);
 /// How often a rejoin makes the checks of the shared directory again
 /// while the directory does not answer (C123(2)).
 const CHECK_AGAIN: Duration = Duration::from_secs(5);
-
-/// Whether this build joins with the rule "alone" (C90): every build but
-/// one made with the feature `cluster-preview`, which only the tests and
-/// the cluster harness use.
-pub const ALONE: bool = !cfg!(feature = "cluster-preview");
 
 /// The wait of §4 for a run grace: after it, what a node that went silent
 /// ran has been stopped by its deadlines. A row that ended as `silent`
@@ -522,8 +517,8 @@ pub struct Facts {
     /// For example `ubuntu 24.04 x86_64`.
     pub platform: String,
     pub lock: RuntimeLock,
-    /// How long the start waits for a command's lease and, under the
-    /// rule "alone", for another member: [`ALONE_WAIT`] for a Hub.
+    /// How long the start waits for a command's lease: [`COMMAND_WAIT`]
+    /// for a Hub.
     pub wait: Duration,
     /// The Hub's directories: the member's file is written below the
     /// data directory (C104).
@@ -670,8 +665,6 @@ enum Tried {
 enum Waiting {
     /// A command holds the `hub` lease.
     Command,
-    /// Another member keeps this one out under the rule "alone".
-    Alone,
     /// A fresh row of this node's name that it cannot succeed.
     Name,
     /// The database did not answer.
@@ -692,14 +685,14 @@ impl Membership {
         if let Some(warning) = suspended_warning() {
             tracing::warn!("{warning}");
         }
-        // The marker is in the message so that it is in the binary of
+        // The markers are in the messages so that they are in the binary of
         // such a build, and of no other: `scripts/build-release.sh` and
         // `scripts/build-image.sh` refuse a Hub that has it.
-        #[cfg(feature = "cluster-preview")]
+        #[cfg(feature = "test-hooks")]
         tracing::warn!(
-            "OPENSEAT-CLUSTER-PREVIEW-BUILD: this Hub was built with the feature \
-             `cluster-preview`, which no release has. Several nodes may serve one database, and \
-             that is not finished: NOT FOR PRODUCTION"
+            "OPENSEAT-TEST-HOOKS-BUILD: this Hub was built with the feature `test-hooks`, \
+             which no release has. It reads the variables of the tests of several nodes: NOT \
+             FOR PRODUCTION"
         );
         #[cfg(feature = "test-serial")]
         tracing::warn!(
@@ -2011,7 +2004,7 @@ async fn join_as(
         fingerprints,
     } = own;
     let rejoin = start_wait.is_none();
-    let start_wait = start_wait.unwrap_or(ALONE_WAIT);
+    let start_wait = start_wait.unwrap_or(COMMAND_WAIT);
     let started = std::time::Instant::now();
     let mut said = false;
     loop {
@@ -2033,8 +2026,8 @@ async fn join_as(
         let limit = match waiting {
             // A rejoining node finds another member in its place: it
             // leaves at once.
-            Waiting::Alone | Waiting::Name if rejoin => Duration::ZERO,
-            Waiting::Command | Waiting::Alone => start_wait,
+            Waiting::Name if rejoin => Duration::ZERO,
+            Waiting::Command => start_wait,
             // A caller that waits for nothing does not wait for a name.
             Waiting::Name => NAME_WAIT.min(start_wait.saturating_mul(2)),
             // A node that rejoins keeps asking while the database is
@@ -2096,7 +2089,7 @@ async fn try_join(
     let case = case_of(&rows, mark, wait, now);
     let rule = JoinRule {
         node_timeout,
-        alone: ALONE,
+        alone: false,
         succeeds: match &case {
             StartCase::Succeed(earlier) => Some(earlier.clone()),
             _ => None,
@@ -2144,20 +2137,6 @@ async fn try_join(
                 format!("the rows of the node `{name}` changed while it joined"),
             ),
         ),
-        // Under the rule "alone" a member that keeps this one out is the
-        // other Hub of 5.1, whatever its name: 35 s, then the same code.
-        JoinRefused::NameHeld(member, _) if ALONE => Tried::Wait(
-            Waiting::Alone,
-            Refusal::new(
-                ErrorCode::StorageDatabaseInUse,
-                format!(
-                    "the database is in use by {}: another Hub uses this database. Stop the \
-                     other Hub, or wait until its heartbeat has stopped for {} s",
-                    described(&member),
-                    node_timeout.as_secs()
-                ),
-            ),
-        ),
         JoinRefused::NameHeld(member, _) => Tried::Wait(
             Waiting::Name,
             Refusal::new(
@@ -2170,18 +2149,12 @@ async fn try_join(
                 ),
             ),
         ),
-        JoinRefused::NotAlone(member) => Tried::Wait(
-            Waiting::Alone,
-            Refusal::new(
-                ErrorCode::StorageDatabaseInUse,
-                format!(
-                    "the database is in use by {}: this release serves a database with one \
-                     node. Stop the other Hub, or wait until its heartbeat has stopped for {} s",
-                    described(&member),
-                    node_timeout.as_secs()
-                ),
-            ),
-        ),
+        // The store answers this only to a join that asks for the rule
+        // "alone", which the Hub never does.
+        JoinRefused::NotAlone(member) => Tried::Refused(Refusal::new(
+            ErrorCode::StorageDatabaseInUse,
+            format!("the database is in use by {}", described(&member)),
+        )),
         JoinRefused::Behind { serial } => Tried::Refused(Refusal::new(
             ErrorCode::NodeMismatch,
             format!(

@@ -12,7 +12,7 @@
 //!     browser on its node, a node taken out moves its browsers, the Hub
 //!     believes TLS from the balancer when `server.trusted_proxies` holds
 //!     its range, and `openseat-hub check` warns of a space on one node.
-//!     These need a build with the feature `cluster-preview`, the database
+//!     These need a build with the feature `test-hooks`, the database
 //!     of the harness, and Python at `/usr/local/bin/python3`. Without
 //!     them each test writes one line and passes.
 
@@ -462,10 +462,6 @@ fn says_tls(cluster: &Cluster) -> bool {
 #[test]
 fn the_hub_believes_tls_from_the_balancer_when_trusted_proxies_holds_its_range() {
     let test = "the_hub_believes_tls_from_the_balancer";
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return;
-    }
     if !cluster::can_run(
         test,
         Needs {
@@ -506,10 +502,6 @@ fn the_hub_believes_tls_from_the_balancer_when_trusted_proxies_holds_its_range()
 #[test]
 fn a_clients_own_forwarded_host_through_the_alb_mode_routes_only_where_the_hub_believes_it() {
     let test = "a_clients_own_forwarded_host_through_the_alb_mode";
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return;
-    }
     if !cluster::can_run(
         test,
         Needs {

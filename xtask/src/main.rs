@@ -152,6 +152,9 @@ const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
     // The serial a binary compares releases by, from the environment: the
     // upgrade tests (5.2e2).
     ("openseat-types", "test-serial"),
+    // The hooks of the tests of several nodes: a stand-in storage layer, a
+    // mount table that a file adds to, a node without a deadline (5.2e2).
+    ("openseat-hub", "test-hooks"),
 ];
 
 /// The names that only the code of a backend kind may use (C37, C53): the

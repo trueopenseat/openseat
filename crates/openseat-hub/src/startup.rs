@@ -1127,8 +1127,8 @@ async fn build_app(
             // backend that has no deadline (the harness has only the process
             // backend). A release has no such build and no such variable:
             // its nodes fail closed (C141(1), piece 5.2d3).
-            #[cfg(feature = "cluster-preview")]
-            if std::env::var_os("OPENSEAT_PREVIEW_ONE_NODE_WITHOUT_DEADLINE")
+            #[cfg(feature = "test-hooks")]
+            if std::env::var_os("OPENSEAT_TEST_ONE_NODE_WITHOUT_DEADLINE")
                 .is_some_and(|v| !v.is_empty())
             {
                 dispatcher.allow_one_node_without_deadline();
@@ -1709,9 +1709,7 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
     // Among several members the socket of a run is bound by the member
     // its row names: the run is on that node (C124). The runs of ended
     // members are looked at as before: this node may take them back.
-    let elsewhere: HashSet<String> = if crate::membership::ALONE {
-        HashSet::new()
-    } else {
+    let elsewhere: HashSet<String> = {
         let me = app.holding.member().map(|member| member.id());
         match openseat_store::repo::MemberRepo::members(&app.store).await {
             Ok(members) => members

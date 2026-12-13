@@ -720,7 +720,7 @@ In `[limits]` of `hub.toml`; see
 | `output_size` | `"1GiB"` | The largest output accepted. |
 | `output_files` | `50000` | The most files and directories in an output. |
 
-With several nodes on one database (stage 5.2, in no release yet),
+With several nodes on one database (stage 5.2),
 `concurrency`, `runs_per_space` and `run_queue` hold for the space
 across all nodes: the database decides each request and each start, so
 thirty requests that reach three nodes at once give the same answers as

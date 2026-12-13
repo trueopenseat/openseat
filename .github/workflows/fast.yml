@@ -57,8 +57,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Lint the Hub without the Connect extension
         run: cargo clippy -p openseat-hub --no-default-features --all-targets --locked -- -D warnings
-      - name: Lint the Hub with the cluster preview
-        run: cargo clippy -p openseat-hub --features cluster-preview --all-targets --locked -- -D warnings
+      - name: Lint the Hub with the test hooks
+        run: cargo clippy -p openseat-hub --features test-hooks --all-targets --locked -- -D warnings
       - name: Dependency rule
         run: cargo xtask check-deps
       - name: Kind-neutral code

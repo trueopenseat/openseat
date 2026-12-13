@@ -4,8 +4,7 @@
 //!
 //! The nodes are real Hubs on one database and one data directory, each
 //! with the directory of its lock set by `node.runtime_dir`. They need a
-//! build with the feature `cluster-preview`, as a build without it
-//! admits one member (C90), and the database of the harness. Without
+//! build with the feature `test-hooks`, and the database of the harness. Without
 //! them each test writes one line and passes.
 //!
 //! The second round of the piece (5.2d1b) follows the run of a node
@@ -33,10 +32,6 @@ const REQUESTS: usize = 30;
 /// run three of a space at once: that they never run more than two is
 /// the limit of the space, which no node can keep alone.
 fn three_nodes(test: &str) -> Option<(Cluster, String)> {
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return None;
-    }
     if !cluster::can_run(
         test,
         Needs {
@@ -271,10 +266,6 @@ const WAIT: Duration = Duration::from_secs(160);
 /// Two nodes with the short `[cluster]` times, both started; `None`
 /// where the test cannot run.
 fn two_nodes(test: &str) -> Option<(Cluster, String)> {
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return None;
-    }
     if !cluster::can_run(
         test,
         Needs {

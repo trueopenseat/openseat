@@ -5,8 +5,7 @@
 //!
 //! The nodes are real Hubs on one database and one data directory, each
 //! with the directory of its lock set by `node.runtime_dir`. They need a
-//! build with the feature `cluster-preview`, as a build without it
-//! admits one member (C90), the database of the harness, and Python at
+//! build with the feature `test-hooks`, the database of the harness, and Python at
 //! `/usr/local/bin/python3`. Without them each test writes one line and
 //! passes.
 
@@ -102,10 +101,6 @@ fn cluster_of(test: &str, nodes: usize) -> Option<(Cluster, tempfile::TempDir)> 
 /// [`cluster_of`], with the harness's balancer in front of the nodes
 /// when `balancer`; the nodes then name the balancer's own cookie.
 fn cluster_with(test: &str, nodes: usize, balancer: bool) -> Option<(Cluster, tempfile::TempDir)> {
-    if !cfg!(feature = "cluster-preview") {
-        eprintln!("skipped: {test}: this build admits one member (C90)");
-        return None;
-    }
     if !cluster::can_run(
         test,
         Needs {

@@ -457,9 +457,11 @@ jobs:
           # The Hub's library tests of the database (C57(7), C58(5)).
           cargo test --locked -p openseat-hub --lib database::tests
           # Timed against the lease's 20 and 30 seconds: one test at a time.
+          # Built with default features and no test feature: the test of three
+          # members (5.2e2) runs here as a release is built.
           cargo test --locked -p openseat-hub --test e2e_postgres -- --test-threads=1
           # One Hub as a member, as a release is built: without the
-          # feature `cluster-preview` (C116(6)). Timed as well.
+          # feature `test-hooks` (C116(6)). Timed as well.
           cargo test --locked -p openseat-hub --test members -- --test-threads=1
           # `db copy` and the backup on PostgreSQL (5.1-D1); the restore
           # needs the client programs above, and fails without them.
@@ -480,10 +482,11 @@ jobs:
   # installed here with the time-shifting library (C112).
   # OPENSEAT_REQUIRE_CLUSTER makes a test fail, not skip, when its database,
   # the programs or the library are missing. The Hub is built with the
-  # feature `cluster-preview` (piece 5.2a2): such a Hub admits several
-  # members on one database, and the tests of several Hubs on one database
-  # (`e2e_postgres.rs`) run here with it. No release is built with it: the
-  # scripts that build the package and the image refuse its marker.
+  # feature `test-hooks` (piece 5.2e2): the stand-in layer, the extra mount
+  # table and the node without a deadline that the tests of several nodes
+  # use. Every build admits several members on one database (C90 is
+  # removed). No release is built with the feature: the scripts that build
+  # the package and the image refuse its marker.
   # Each node has a runtime directory of its own through `[node]
   # runtime_dir` (C116(3)), so the tests of several nodes with one data
   # directory run here, without root. The tests that need root, which are
@@ -590,7 +593,7 @@ jobs:
       - name: Build the tests
         run: |
           cargo build --locked -p openseat-cli
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_likeness --test cluster_runs --test cluster_limits --test cluster_changes --test cluster_one --test cluster_drain --test cluster_drain_balancers --test cluster_balancers_alb --test cluster_balancers_traefik --test cluster_database --no-run
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_harness --test e2e_postgres --test members --test cluster_storage --test cluster_members --test cluster_likeness --test cluster_runs --test cluster_limits --test cluster_changes --test cluster_one --test cluster_drain --test cluster_drain_balancers --test cluster_balancers_alb --test cluster_balancers_traefik --test cluster_database --no-run
       - name: Wait for the server
         run: |
           for _ in $(seq 60); do
@@ -670,29 +673,29 @@ jobs:
       # Timed against leases and delays: one test at a time.
       - name: Test the cluster harness
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_harness
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_harness
           -- --test-threads=1
       # Several Hubs on one database, each with a data directory of its
       # own, and one Hub as a member (piece 5.2a2); three nodes and the
       # janitor (piece 5.2a3).
       - name: Test the members
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test e2e_postgres --test members
+          cargo test --locked -p openseat-hub --features test-hooks --test e2e_postgres --test members
           --test cluster_members -- --test-threads=1
       # The likeness of the nodes (piece 5.2b3): a node that differs in
       # what must be equal stays joining, and a difference that is only
       # shown joins.
       - name: Test the likeness of the nodes
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_likeness
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_likeness
           -- --test-threads=1
       # The shared data directory (piece 5.2b1a): the checks before a
       # member is active, the node seen by another, and a directory that
-      # stands still behind the stand-in layer of a preview build. Timed
+      # stands still behind the stand-in layer of a build with the test hooks. Timed
       # against the 30 seconds of the state "stuck".
       - name: Test the shared directory
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_storage
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_storage
           -- --test-threads=1
       # The limits of a space's runs with requests at three nodes at once
       # (piece 5.2d1a, line H1), and the run of a node that went silent
@@ -700,46 +703,46 @@ jobs:
       # timeout or the wait of 160 s, about 12 minutes together.
       - name: Test the runs of a cluster
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_runs
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_runs
           -- --test-threads=1
       # The places of a space's minimum across three nodes (piece 5.2c1):
       # a node that is stopped, and one that rejoins.
       - name: Test the places of a space
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_limits
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_limits
           -- --test-threads=1
       # Changes, what the nodes publish, and a user's own instance on one
       # node (piece 5.2c2).
       - name: Test the changes of a space
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_changes
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_changes
           -- --test-threads=1
       # A space on one node, its holder, and the confirmation of a second
       # node (piece 5.2c3).
       - name: Test a space on one node
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_one
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_one
           -- --test-threads=1
       # The supported balancers (piece 5.2e1): the harness's balancer as an
       # ALB behaves, with the check's warning and the TLS the Hub believes;
       # and a real Traefik with the documented files.
       - name: Test the harness's balancer as an ALB
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_balancers_alb
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_balancers_alb
           -- --test-threads=1
       - name: Test Traefik in front of the nodes
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_balancers_traefik
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_balancers_traefik
           -- --test-threads=1
       # Readiness and draining a node (piece 5.2e1).
       - name: Test draining a node
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_drain
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_drain
           -- --test-threads=1
       # The drain lines behind the ALB-like mode and a real Traefik.
       - name: Test draining a node behind the supported balancers
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_drain_balancers
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_drain_balancers
           -- --test-threads=1
       # The database restarted and failed over (piece 5.2e2): a primary and
       # a standby with streaming replication and synchronous commit,
@@ -747,17 +750,17 @@ jobs:
       # above; the third test needs the time-shifting library.
       - name: Test the database restarted and failed over
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview --test cluster_database
+          cargo test --locked -p openseat-hub --features test-hooks --test cluster_database
           -- --test-threads=1
       # Upgrades across one release (piece 5.2e2): a build with the feature
       # `test-serial` stands for the release before.
       - name: Build the upgrade test
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview,test-serial
+          cargo test --locked -p openseat-hub --features test-hooks,test-serial
           --test cluster_upgrade --no-run
       - name: Test upgrades across one release
         run: >-
-          cargo test --locked -p openseat-hub --features cluster-preview,test-serial
+          cargo test --locked -p openseat-hub --features test-hooks,test-serial
           --test cluster_upgrade -- --test-threads=1
       - name: The server's log
         if: failure()
@@ -886,7 +889,7 @@ jobs:
       # backend, as the runner's user, against a database server that the
       # test starts from the server programs on the machine.
       # OPENSEAT_REQUIRE_CLUSTER_ROOT makes the test fail, not skip, when it
-      # is not root. Built without the feature `cluster-preview`, as the
+      # is not root. Built without the feature `test-hooks`, as the
       # host tests build the Hub, and then with it (piece 5.2a2). The
       # tests of several nodes at once need no namespace and no root
       # (C116(3)): they run in the `cluster` job. The tests of the harness
@@ -929,7 +932,7 @@ jobs:
           run_as_root "" \
             a_node_in_a_namespace_of_its_own_sees_no_process_of_the_test \
             a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused
-          run_as_root "--features cluster-preview" \
+          run_as_root "--features test-hooks" \
             a_second_hub_with_the_name_of_a_running_one_in_a_namespace_of_its_own_is_refused
       # OPENSEAT_TEST_SHADOW_MODE: one test of openseat-pam makes
       # /etc/shadow mode 0000 for one attempt, as on Rocky; the script puts
