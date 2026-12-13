@@ -80,9 +80,9 @@ const BOUND_COUNTED: &str = "SELECT b.node_id FROM bound_instances b
                AND n.cleaned_at IS NULL))";
 
 /// The members that are active, with what they publish: the claimant of a
-/// minimum is compared with those among them that have the spec (C160(2)).
-/// A draining member is not `active`. The published texts are read as
-/// text and parsed by `rules::has_spec`, not in SQL: a text that is not
+/// minimum is compared with those among them that can start the version
+/// (C166). A draining member is not `active`. The published texts are read
+/// as text and parsed by `rules::can_start`, not in SQL: a text that is not
 /// JSON must not fail a claim, and a claim reads them only when the spread
 /// may refuse it (`Facts::spread_matters`).
 const ACTIVE_PEERS: &str = "SELECT n.id AS node_id, b.published
@@ -533,14 +533,15 @@ async fn facts_in(tx: &mut Tx<'_>, space: &str, node: &str, user: Option<&str>) 
 }
 
 /// The active members that the spread of a minimum compares the claimant
-/// with (C160(2)), read under the placement row's lock.
-async fn peers_in(tx: &mut Tx<'_>, space: &str) -> TxResult<Vec<rules::Peer>> {
+/// with (C166), read under the placement row's lock: whether each can
+/// start `version`.
+async fn peers_in(tx: &mut Tx<'_>, version: &str) -> TxResult<Vec<rules::Peer>> {
     let rows = tx.all(sql(ACTIVE_PEERS), peer_from).await?;
     Ok(rows
         .into_iter()
         .map(|(id, published)| rules::Peer {
             id,
-            has_spec: rules::has_spec(published.as_deref(), space),
+            can_start: rules::can_start(published.as_deref(), version),
         })
         .collect())
 }
@@ -589,7 +590,7 @@ async fn claim_in(tx: &mut Tx<'_>, claim: &PlaceClaim) -> TxResult<End<Claimed>>
     tx.guard_placement(&space).await?;
     let mut facts = facts_in(tx, &space, node, user.as_deref()).await?;
     if facts.spread_matters(claim) {
-        facts.peers = peers_in(tx, &space).await?;
+        facts.peers = peers_in(tx, &claim.version.to_string()).await?;
     }
     let verdict = rules::claim(&facts, claim);
     if verdict.minimum.is_none() && verdict.holder.is_none() && verdict.answer != Claimed::Yes {

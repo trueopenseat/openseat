@@ -78,29 +78,35 @@ pub(crate) struct Held {
 
 /// How long a space that is below its minimum is spread one place per
 /// node: before this, a node that holds more of its instances than an
-/// active member that has its spec is refused (C160(2)).
+/// active member that can start instances is refused (C166).
 pub(crate) const SPREAD_MS: u64 = 30_000;
 
 /// An active member that is not draining, as far as the spread of a
-/// minimum reads it (C160(2)).
+/// minimum reads it (C166).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Peer {
     pub id: String,
-    /// The member publishes that it has the space's spec: [`has_spec`].
-    pub has_spec: bool,
+    /// The member can start an instance of the claimed version:
+    /// [`can_start`].
+    pub can_start: bool,
 }
 
-/// Whether the text a member publishes with its heartbeat names `space`
-/// among the spaces it has a spec of (`specs`). A text that is absent or
-/// cannot be read names none.
-pub(crate) fn has_spec(published: Option<&str>, space: &str) -> bool {
+/// Whether the text a member publishes with its heartbeat says that it
+/// can start instances (`can_start`) and does not name `version` among
+/// the versions it cannot start (`unavailable`) (C166). Whether it has
+/// the space's spec does not matter: a member gets the spec only when
+/// its own poll or a request asks for it, a poll and a heartbeat later
+/// than the claimant, and the spread is for exactly that member. A text
+/// that is absent or cannot be read says that it cannot.
+pub(crate) fn can_start(published: Option<&str>, version: &str) -> bool {
     let Some(serde_json::Value::Object(fields)) =
         published.and_then(|text| serde_json::from_str(text).ok())
     else {
         return false;
     };
-    matches!(fields.get("specs"), Some(serde_json::Value::Array(items))
-        if items.iter().any(|item| item.as_str() == Some(space)))
+    let unavailable = matches!(fields.get("unavailable"), Some(serde_json::Value::Array(items))
+        if items.iter().any(|item| item.as_str() == Some(version)));
+    fields.get("can_start") == Some(&serde_json::Value::Bool(true)) && !unavailable
 }
 
 /// What a decision reads under the lock.
@@ -146,13 +152,12 @@ impl Facts {
     }
 
     /// Whether the claimant holds more of the space's instances than an
-    /// active member that has the space's spec and is not draining
-    /// (C160(2)).
+    /// active member that can start instances and is not draining (C166).
     fn holds_more_than_a_peer(&self, node: &str, wanted: i64) -> bool {
         let mine = self.of_node(node, wanted);
         self.peers
             .iter()
-            .filter(|peer| peer.has_spec && peer.id != node)
+            .filter(|peer| peer.can_start && peer.id != node)
             .any(|peer| self.of_node(&peer.id, wanted) < mine)
     }
 
@@ -306,7 +311,7 @@ pub(crate) fn claim(facts: &Facts, claim: &PlaceClaim) -> Verdict<Claimed> {
                 && facts.standing != Some(MemberState::Draining)
                 && facts.staying_at(row.wanted) < min
                 // A space below its minimum is spread one place per
-                // node for a while (C160(2)).
+                // node for a while (C166).
                 && !(claim.short_for_ms < SPREAD_MS
                     && facts.holds_more_than_a_peer(claim.node.as_str(), row.wanted))
         }
@@ -454,10 +459,10 @@ mod tests {
         }
     }
 
-    fn peer(id: &str, has_spec: bool) -> Peer {
+    fn peer(id: &str, can_start: bool) -> Peer {
         Peer {
             id: id.to_owned(),
-            has_spec,
+            can_start,
         }
     }
 
@@ -673,8 +678,8 @@ mod tests {
         assert_eq!((verdict.answer, verdict.holder), (Claimed::Full, None));
     }
 
-    /// [C160(2)] A claim for the minimum by a node that holds more than
-    /// an active member that has the spec is refused for 30 seconds.
+    /// [C166] A claim for the minimum by a node that holds more than an
+    /// active member that can start instances is refused for 30 seconds.
     #[test]
     fn a_minimum_is_spread_for_thirty_seconds() {
         let mut claimed = asked(1, 4, 3, ClaimReason::Minimum);
@@ -696,8 +701,8 @@ mod tests {
         // The node that holds none claims at once.
         claimed.node = NodeId("b".to_owned());
         assert_eq!(claim(&state, &claimed).answer, Claimed::Yes);
-        // Members that have no spec, and those that are not peers, are
-        // not waited for.
+        // Members that cannot start an instance, and those that are not
+        // peers, are not waited for.
         claimed.node = NodeId("a".to_owned());
         state.peers = vec![peer("a", true), peer("b", false)];
         assert_eq!(claim(&state, &claimed).answer, Claimed::Yes);
@@ -708,15 +713,24 @@ mod tests {
         assert_eq!(claim(&state, &demand).answer, Claimed::Yes);
     }
 
+    /// [C166] A member can start an instance of a version when it says it
+    /// can start instances and does not name the version as one it
+    /// cannot start; whether it has the space's spec does not matter.
     #[test]
-    fn what_a_member_publishes_names_the_specs_it_has() {
-        assert!(has_spec(
-            Some(r#"{"specs":["s1","s2"],"can_start":true}"#),
-            "s2"
+    fn what_a_member_publishes_says_whether_it_can_start_the_version() {
+        assert!(can_start(Some(r#"{"can_start":true}"#), "v1"));
+        assert!(can_start(
+            Some(r#"{"specs":[],"can_start":true,"unavailable":["v2"]}"#),
+            "v1"
         ));
-        assert!(!has_spec(Some(r#"{"specs":["s1"]}"#), "s2"));
-        assert!(!has_spec(Some(r#"{"can_start":true}"#), "s2"));
-        assert!(!has_spec(Some("not json"), "s2"));
-        assert!(!has_spec(None, "s2"));
+        assert!(!can_start(
+            Some(r#"{"can_start":true,"unavailable":["v2","v1"]}"#),
+            "v1"
+        ));
+        assert!(!can_start(Some(r#"{"can_start":false}"#), "v1"));
+        assert!(!can_start(Some(r#"{"specs":["s1"]}"#), "v1"));
+        assert!(!can_start(Some(r#"{"can_start":"yes"}"#), "v1"));
+        assert!(!can_start(Some("not json"), "v1"));
+        assert!(!can_start(None, "v1"));
     }
 }

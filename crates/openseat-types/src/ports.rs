@@ -607,8 +607,8 @@ pub enum ClaimReason {
     /// once the minimum is met: of two nodes that both saw one missing,
     /// one adds. Also refused while the space has been below its minimum
     /// for less than 30 seconds and the node holds more of its instances
-    /// than an active member that has its spec and is not draining
-    /// (C160(2)).
+    /// than an active member that can start instances and is not draining
+    /// (C166).
     Minimum,
     /// The first instance of a change, started before the change is
     /// written. Refused only when all instances of the space have reached
@@ -695,7 +695,7 @@ pub trait Placement: Send + Sync {
     /// As [`Placement::claim`], for a start that the poll for spaces
     /// below their minimum asked for: `short_for_ms` is how long this
     /// node has been told that the space is below its minimum without a
-    /// break (C160(2)). A `Placement` that does not spread the minimum
+    /// break (C166). A `Placement` that does not spread the minimum
     /// ignores it, and so does the default.
     #[allow(clippy::too_many_arguments)]
     fn claim_after<'a>(

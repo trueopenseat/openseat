@@ -556,7 +556,7 @@ async fn a_space_below_its_minimum_gets_an_instance_after_the_wait() {
     assert!(matches!(waiting.await.unwrap(), Acquired::Granted(_)));
 }
 
-/// [C160(2)] The nodes' polls are not aligned, and a space below its
+/// [C166] The nodes' polls are not aligned, and a space below its
 /// minimum is spread one place per node: the node that was told first
 /// does not take a second while another that has the spec holds none,
 /// until the space has been short for 30 seconds.
@@ -614,7 +614,7 @@ async fn a_minimum_is_spread_over_nodes_whose_polls_are_not_aligned() {
     assert_eq!(places.current(app.space), 3);
 }
 
-/// [C160(2)] A node that cannot get the others to take their places
+/// [C166] A node that cannot get the others to take their places
 /// waits for them at most 30 seconds of the space being short; a break of
 /// the polls longer than two of them starts the 30 seconds again.
 #[tokio::test]
@@ -673,7 +673,7 @@ async fn a_node_that_holds_more_waits_thirty_seconds_for_the_others() {
     assert_eq!(minimum(&places).last(), Some(&Claimed::Yes));
 }
 
-/// [C160(2)] A node publishes the spaces it has a spec of only where
+/// [C166] A node publishes the spaces it has a spec of only where
 /// their minimum is above 0.
 #[tokio::test]
 async fn only_spaces_with_a_minimum_are_published_as_having_a_spec() {
@@ -687,7 +687,7 @@ async fn only_spaces_with_a_minimum_are_published_as_having_a_spec() {
     assert_eq!(hub.d.spaces_with_spec(), vec![kept.space]);
 }
 
-/// [C160(2)] A space that is below its minimum again, a few seconds
+/// [C166] A space that is below its minimum again, a few seconds
 /// after the minimum was met, is spread anew: the node's count of how
 /// long it has been short is forgotten when its poll finds the minimum
 /// met, and does not run on from the earlier shortage.
