@@ -877,12 +877,8 @@ pub async fn a_member_that_leaves<S: Store>(store: &S) {
 
     // The next start of the Hub of this database, or the janitor of a
     // cluster, cleans it; here a join that ends it does.
-    let alone = JoinRule {
-        alone: true,
-        ..rule()
-    };
     let Joined::Member(beta) = store
-        .join_member(&new_member("beta"), &alone)
+        .join_member(&new_member("beta"), &rule())
         .await
         .unwrap()
     else {
