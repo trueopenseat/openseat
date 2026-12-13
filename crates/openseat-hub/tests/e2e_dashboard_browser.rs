@@ -1085,6 +1085,16 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
     let hub = PlainHub::start(ON);
     let cookie = hub.cookie_of("admin");
     let secret = "TOPSECRET-typed-in-the-form";
+    // On a database of the cluster a second node is a member, so that a drain
+    // is offered for it; on SQLite there is one node and none is offered.
+    let own_node = hub
+        .app
+        .holding
+        .member()
+        .map(|member| member.name().to_owned())
+        .unwrap_or_default();
+    let second_node = (hub.app.store.kind() != openseat_store::DatabaseKind::Sqlite)
+        .then(|| join_second_node(&hub, "node-b"));
     let seen = drive(
         "dashboard_server.cjs",
         &json!({
@@ -1094,6 +1104,8 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
             "password": plain_hub::PASSWORD,
             "secret": secret,
             "backend": "testing",
+            "own_node": own_node,
+            "second_node": second_node,
         }),
         String::new,
     );
@@ -1178,6 +1190,30 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
         "{seen}"
     );
     assert!(text("nodes_screen").contains("(this node)"), "{seen}");
+    if second_node.is_some() {
+        assert!(
+            text("nodes_screen").contains("node-b"),
+            "the second node is listed: {seen}"
+        );
+        assert_eq!(seen["drain_offered_for_this"], 1, "{seen}");
+        let review = text("drain_review");
+        assert!(
+            review.contains("The node node-b is drained: it leaves the balancer"),
+            "{seen}"
+        );
+        assert!(review.contains("1h after you agree is stopped"), "{seen}");
+        assert!(review.contains("type the name of the node"), "{seen}");
+        let after = text("nodes_after_drain");
+        assert!(after.contains("Draining since"), "{seen}");
+        assert!(after.contains("what is left stops at"), "{seen}");
+        assert!(after.contains("The only active node"), "{seen}");
+        assert_eq!(seen["drain_buttons_after"], 0, "{seen}");
+    } else {
+        assert!(
+            text("nodes_screen").contains("The only active node: it cannot be drained."),
+            "{seen}"
+        );
+    }
     assert!(text("images_screen").contains("Images"), "{seen}");
     assert!(
         text("types_screen").contains("Interpreters and tools"),
@@ -1223,6 +1259,50 @@ fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_serv
             "{error}"
         );
     }
+}
+
+/// A second member of the cluster, active, beside the Hub's own: its name.
+fn join_second_node(hub: &PlainHub, name: &str) -> String {
+    use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, NodeId, Release};
+    use openseat_store::repo::{MemberRepo, UserRepo};
+    let store = &hub.app.store;
+    let me = hub.app.holding.member().expect("the Hub is a member");
+    hub.runtime.block_on(async {
+        let id = NodeId::new();
+        let joined = store
+            .join_member(
+                &NewMember {
+                    id: id.clone(),
+                    name: name.to_owned(),
+                    release: Release {
+                        text: "test".to_owned(),
+                        serial: openseat_types::release::SERIAL,
+                    },
+                    platform: "test".to_owned(),
+                    fingerprints: std::collections::BTreeMap::new(),
+                    host: HostMark {
+                        boot_id: format!("boot-of-{name}"),
+                        lock_dev: 1,
+                        lock_ino: 2,
+                        pid: 4242,
+                        process_started: 1,
+                    },
+                    proof: "test".to_owned(),
+                },
+                &JoinRule {
+                    node_timeout: std::time::Duration::from_secs(30),
+                    succeeds: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(joined, Joined::Member(_)), "{joined:?}");
+        let admin = store.user_by_name("admin").await.unwrap().unwrap();
+        store.confirm_several_nodes(admin.id).await.unwrap();
+        store.witness_member(&id, &me.id()).await.unwrap();
+        store.activate_member(&id).await.unwrap();
+    });
+    name.to_owned()
 }
 
 /// A space of the given kind and type, put straight into the store, with

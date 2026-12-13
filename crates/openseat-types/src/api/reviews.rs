@@ -12,6 +12,7 @@ use crate::id::SpaceName;
 use crate::project::Visibility;
 use crate::schedule::Missed;
 use crate::settings::SpaceSettings;
+use crate::units::Duration;
 use serde::{Deserialize, Serialize};
 
 /// `POST /reviews`. Only the dashboard's token. Body [`PrepareReview`];
@@ -208,6 +209,13 @@ pub enum ReviewChange {
     /// A backend's state set (`POST /admin/backends/{name}/state`). Strong.
     /// The only change of its review.
     BackendState { name: String, state: BackendState },
+    /// A node drained (`POST /admin/nodes/{name}/drain`), with a deadline
+    /// or none (DB-38). Strong. The only change of its review.
+    NodeDrain {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<Duration>,
+    },
 }
 
 impl ReviewChange {
@@ -229,6 +237,7 @@ impl ReviewChange {
                 | Self::IntegrationUpdate { .. }
                 | Self::IntegrationDelete { .. }
                 | Self::BackendState { .. }
+                | Self::NodeDrain { .. }
         )
     }
 }
@@ -392,6 +401,11 @@ impl std::fmt::Debug for ReviewChange {
                 .field("name", name)
                 .field("state", state)
                 .finish(),
+            Self::NodeDrain { name, deadline } => f
+                .debug_struct("NodeDrain")
+                .field("name", name)
+                .field("deadline", deadline)
+                .finish(),
         }
     }
 }
@@ -445,6 +459,7 @@ pub enum ObjectKind {
     Group,
     Integration,
     Backend,
+    Node,
 }
 
 /// The account or group a review of administration is of, by kind and name.

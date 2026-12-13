@@ -8,6 +8,22 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Dashboard: nodes drained by a review (DB-38)
+
+- The Nodes screen shows a node's state in words: since when it drains
+  (`drained_at`, new in the node's answer), its deadline or that it has none,
+  whether nothing is left on it, and the versions it lists and cannot start
+  (`unavailable_versions`, new in the node's answer, with the space, the
+  number and whether a newer release wrote what this one cannot read).
+- A new strong review kind `node_drain` (an optional `deadline`): an active
+  node has a **Drain** button, shown only where there is another active
+  node. The review's page names the node, the deadline and what draining
+  does, and its agreement makes the drain of `POST
+  /api/v1/admin/nodes/{name}/drain` with the route's own guards and words
+  (`node.not_drainable`; a node that drains already is refused at preparation
+  with `node.draining`). A node that changed in between refuses the review
+  (`review.object_changed`).
+
 ### Fix: a restart right after an activation on PostgreSQL
 
 - On a database of a cluster a restart no longer fails with

@@ -213,8 +213,26 @@ plain reads of the Hub and need none; their changes are reviews all the same.
     was written fails, the review page says the state was written and the stop
     is incomplete, and what to do (prepare a stop again, or `openseat admin
     backends`).
-*   **Nodes, Images, Content types, Status.** Read-only. Nodes are not changed
-    from the dashboard because the Hub has no route that confirms one.
+*   **Nodes.** The members of the cluster, with each node's state in words:
+    for a node that drains, since when (`drained_at`), its deadline, or that
+    it has none, and whether nothing is left on it; and the versions it lists
+    and cannot start, with the space and number, and that a newer release wrote
+    what this release cannot read (`Version.not_understood`,
+    `node.version_unavailable`). An active node has a **Drain** button, which
+    prepares a review of the kind `node_drain` with the deadline typed under
+    the table (none, or a duration such as `30m`). The review's page names the
+    node and says what draining does: it leaves the balancer, its instances end
+    as others take their place, no new work starts there, the deadline, and
+    that there is no way back (the API has no undrain). The Hub makes the
+    drain of `POST /api/v1/admin/nodes/{name}/drain`, with the route's own
+    guards and in its words (`node.not_drainable` on SQLite, for a node that is
+    no member, for one that ended and for the last active node;
+    `node.draining` when the node drains already, which is refused when the
+    review is prepared). No button is offered for the node that is the only
+    active member, nor for one that is not active. At the agreement the Hub
+    refuses with `review.object_changed` a node that is another start of its
+    name, or no longer active.
+*   **Images, Content types, Status.** Read-only.
 *   **Events.** The Hub's event log, oldest first, over a window (the last 24
     hours by default) with a search over what is loaded, and **Load more**. A
     client address is never shown in an event's detail, and an event of a space

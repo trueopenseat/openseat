@@ -2347,27 +2347,16 @@ function backendActions(b, at, message) {
     return h("span", null, button("Open", "open"), " ", button("Close", "closed"), " ", button("Stop", "stopped"));
 }
 async function nodesScreen(mine, body) {
+    const at = route("admin", "nodes");
     const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
-    mount(body, h("h2", null, "Nodes"), h("p", null, "The members of the cluster; an installation with one node lists that node. Read only."), holder);
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Nodes"), h("p", null, "The members of the cluster; an installation with one node lists that node. Draining a node takes it out of the balancer: its instances end as others take their place and no new work starts there. A drain is a review on a page of the Hub, and it has no way back: a drained node is stopped and started again as a new member."), holder, message);
     try {
         const answer = await call("/api/v1/admin/nodes");
         if (stale(mine)) {
             return;
         }
-        mount(holder, answer.nodes.length === 0
-            ? h("p", null, "There are no nodes.")
-            : table(["Name", "State", "Release", "Platform", "Process", "Started", "Heartbeat", "Storage", "Instances", "Notes"], answer.nodes.map((n) => [
-                h("span", null, bdi(n.name), n.this === true ? " (this node)" : ""),
-                n.ended === undefined ? words(n.state) : words(n.state) + ", " + words(n.ended),
-                bdi(n.release),
-                bdi(n.platform),
-                String(n.pid),
-                when(n.started_at),
-                n.heartbeat_age_ms === undefined ? "" : String(Math.round(n.heartbeat_age_ms / 1000)) + " s ago",
-                n.storage === undefined ? "" : words(n.storage),
-                n.instances === undefined ? "" : String(n.instances),
-                nodeNotes(n),
-            ])));
+        mount(holder, answer.nodes.length === 0 ? h("p", null, "There are no nodes.") : nodesTable(answer.nodes, at, message));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -2375,10 +2364,67 @@ async function nodesScreen(mine, body) {
         }
     }
 }
+function nodesTable(nodes, at, message) {
+    const deadline = h("input", { type: "text", id: "drain-deadline", "aria-label": "Deadline of a drain, for example 30m or 2h; empty for none" });
+    const active = nodes.filter((n) => n.state === "active").length;
+    return h("div", null, table(["Name", "State", "Release", "Platform", "Process", "Started", "Heartbeat", "Storage", "Instances", "Notes", "Actions"], nodes.map((n) => [
+        h("span", null, bdi(n.name), n.this === true ? " (this node)" : ""),
+        nodeState(n),
+        bdi(n.release),
+        bdi(n.platform),
+        String(n.pid),
+        when(n.started_at),
+        n.heartbeat_age_ms === undefined ? "" : String(Math.round(n.heartbeat_age_ms / 1000)) + " s ago",
+        n.storage === undefined ? "" : words(n.storage),
+        n.instances === undefined ? "" : String(n.instances),
+        nodeNotes(n),
+        nodeActions(n, active, deadline, at, message),
+    ])), h("div", { class: "field" }, h("label", null, "Deadline of a drain (optional, for example 30m or 2h) ", deadline)));
+}
+function nodeState(n) {
+    if (n.ended !== undefined) {
+        return words(n.state) + ", " + words(n.ended);
+    }
+    if (n.state !== "draining") {
+        return words(n.state);
+    }
+    const parts = [n.drained_at === undefined ? "Draining" : "Draining since " + when(n.drained_at)];
+    parts.push(n.drain_deadline === undefined ? "no deadline" : "what is left stops at " + when(n.drain_deadline));
+    if (n.empty === true) {
+        parts.push("nothing is left on it");
+    }
+    return parts.join(", ");
+}
+function nodeActions(n, active, deadline, at, message) {
+    if (n.state !== "active") {
+        return h("span", null, "");
+    }
+    if (active < 2) {
+        return h("span", null, "The only active node: it cannot be drained.");
+    }
+    return on(h("button", { type: "button", "aria-label": "Drain " + visible(cut(n.name, 60)) }, "Drain"), {
+        click: () => {
+            const change = { kind: "node_drain", name: n.name };
+            const given = deadline.value.trim();
+            if (given !== "") {
+                change.deadline = given;
+            }
+            void adminReview(change, at, message);
+        },
+    });
+}
 function nodeNotes(n) {
     const notes = [];
     for (const w of n.warnings ?? []) {
         notes.push(visible(cut(w, 200)));
+    }
+    for (const v of n.unavailable_versions ?? []) {
+        const which = v.space === undefined || v.number === undefined
+            ? "a version"
+            : "version " + String(v.number) + " of " + visible(cut(v.space, 60));
+        notes.push("Cannot run " +
+            which +
+            (v.not_understood === undefined ? "." : ": a newer release wrote its " + visible(cut(v.not_understood, 60)) + ", which this release cannot read."));
     }
     for (const d of n.differences ?? []) {
         notes.push("Differs: " + visible(cut(d.item, 100)) + (d.enforced ? " (enforced)" : ""));

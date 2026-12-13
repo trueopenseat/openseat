@@ -12,9 +12,11 @@ use openseat_store::repo::MemberRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::nodes::{
     Confirmation, ConfirmationSpace, DrainRequest, NodeDifference, NodeEnded, NodeLikeness,
-    NodeState, NodeStatus, NodeStorage, NodesResponse,
+    NodeState, NodeStatus, NodeStorage, NodesResponse, UnavailableVersion,
 };
 use openseat_types::error::{Error, ErrorCode};
+use openseat_types::id::VersionId;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// How long an ended member is still listed.
@@ -46,6 +48,18 @@ pub fn listed(
     rows: Vec<(Member, Option<Beat>)>,
     now: Millis,
     this: Option<&str>,
+) -> Vec<NodeStatus> {
+    listed_with(rows, now, this, &BTreeMap::new())
+}
+
+/// [`listed`], with what is known of the versions the nodes publish as
+/// ones they cannot start (DB-38): a version not in `versions` is listed
+/// by its id alone.
+pub fn listed_with(
+    rows: Vec<(Member, Option<Beat>)>,
+    now: Millis,
+    this: Option<&str>,
+    versions: &BTreeMap<VersionId, UnavailableVersion>,
 ) -> Vec<NodeStatus> {
     // The values of the cluster are those of the active member that has
     // been one longest (§6).
@@ -134,6 +148,26 @@ pub fn listed(
         .map(
             |(member, beat, published, likeness, differences, instances)| NodeStatus {
                 likeness,
+                drained_at: member
+                    .drained_at
+                    .filter(|_| member.state == MemberState::Draining)
+                    .map(Timestamp::from_millis),
+                unavailable_versions: if member.state.is_ended() {
+                    Vec::new()
+                } else {
+                    published
+                        .unavailable
+                        .iter()
+                        .map(|id| {
+                            versions.get(id).cloned().unwrap_or(UnavailableVersion {
+                                version_id: *id,
+                                space: None,
+                                number: None,
+                                not_understood: None,
+                            })
+                        })
+                        .collect()
+                },
                 differences,
                 instances,
                 drain_deadline: member
@@ -172,8 +206,118 @@ pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Resp
     let rows = app.store.members().await?;
     let now = app.store.database_now().await?;
     let this = app.holding.member().map(|member| member.id());
-    let nodes = listed(rows, now, this.as_ref().map(|id| id.as_str()));
+    let versions = unavailable_of(&app, &rows).await;
+    let nodes = listed_with(rows, now, this.as_ref().map(|id| id.as_str()), &versions);
     Ok(ok(&NodesResponse { nodes }))
+}
+
+/// The versions the members publish as ones they cannot start, with the
+/// space and number each has and whether this release cannot read it
+/// (DB-38). A version that cannot be read is left out: it is listed by
+/// its id.
+async fn unavailable_of(
+    app: &App,
+    rows: &[(Member, Option<Beat>)],
+) -> BTreeMap<VersionId, UnavailableVersion> {
+    use openseat_store::repo::{DeploymentRepo, SpaceRepo};
+    let mut ids: Vec<VersionId> = Vec::new();
+    for (member, beat) in rows {
+        if member.state.is_ended() {
+            continue;
+        }
+        let published = Published::read(beat.as_ref().and_then(|beat| beat.published.as_deref()));
+        for id in published.unavailable {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    for id in ids {
+        let Ok(Some(version)) = app.store.version(id).await else {
+            continue;
+        };
+        let space = match app.store.space(version.space_id).await {
+            Ok(Some(space)) => Some(space.name.to_string()),
+            _ => None,
+        };
+        found.insert(
+            id,
+            UnavailableVersion {
+                version_id: id,
+                space,
+                number: u32::try_from(version.number).ok(),
+                not_understood: version.not_understood.map(str::to_owned),
+            },
+        );
+    }
+    found
+}
+
+fn only_active(name: &str) -> Error {
+    Error::new(
+        ErrorCode::NodeNotDrainable,
+        format!(
+            "The node `{name}` is the only active node: draining it would leave nothing \
+             to serve. Start another node and wait until `openseat admin nodes` shows it \
+             as active, then drain this one."
+        ),
+    )
+}
+
+/// What a drain of a node looks at before it writes (§7): the member of
+/// that name that is not ended, and how many other members are active.
+pub struct Drainable {
+    pub member: Member,
+    pub others_active: usize,
+}
+
+/// The guards of a drain that need no write, as the route applies them
+/// and as a review of a drain applies them when it is prepared (DB-38):
+/// an installation on SQLite, a name that is no member and a name whose
+/// last start ended are refused as the route refuses them
+/// (`node.not_drainable`, `request.not_found`), and so is the last active
+/// member. A node that drains is returned as it stands.
+pub async fn check_drainable(app: &App, name: &str) -> ApiResult<Drainable> {
+    if app.store.kind() == openseat_store::DatabaseKind::Sqlite {
+        return Err(Error::new(
+            ErrorCode::NodeNotDrainable,
+            "An installation on SQLite has one node and no cluster: there is nothing to drain \
+             to. Stop the Hub instead.",
+        )
+        .into());
+    }
+    let rows = app.store.members_named(name).await?;
+    let Some((member, _)) = rows.iter().find(|(member, _)| !member.state.is_ended()) else {
+        return if rows.is_empty() {
+            Err(super::not_found(&format!("node `{name}`")))
+        } else {
+            Err(Error::new(
+                ErrorCode::NodeNotDrainable,
+                format!(
+                    "The node `{name}` has no member that is running: its last start ended. \
+                     Start it, and drain it then."
+                ),
+            )
+            .into())
+        };
+    };
+    let others_active = app
+        .store
+        .members()
+        .await?
+        .iter()
+        .filter(|(other, _)| other.id != member.id && other.state == MemberState::Active)
+        .count();
+    // The last active member is not drained: nothing would serve (piece
+    // 5.2e1).
+    if member.state != MemberState::Draining && others_active == 0 {
+        return Err(only_active(name).into());
+    }
+    Ok(Drainable {
+        member: member.clone(),
+        others_active,
+    })
 }
 
 /// `POST /admin/nodes/{name}/drain` (piece 5.2e1, §7): the member of that
@@ -189,52 +333,23 @@ pub async fn drain(
     Json(body): Json<DrainRequest>,
 ) -> ApiResult<Response> {
     caller.require_admin()?;
-    if app.store.kind() == openseat_store::DatabaseKind::Sqlite {
-        return Err(Error::new(
-            ErrorCode::NodeNotDrainable,
-            "An installation on SQLite has one node and no cluster: there is nothing to drain \
-             to. Stop the Hub instead.",
-        )
-        .into());
-    }
-    let rows = app.store.members_named(&name).await?;
-    let Some((member, _)) = rows.iter().find(|(member, _)| !member.state.is_ended()) else {
-        return if rows.is_empty() {
-            Err(super::not_found(&format!("node `{name}`")))
-        } else {
-            Err(Error::new(
-                ErrorCode::NodeNotDrainable,
-                format!(
-                    "The node `{name}` has no member that is running: its last start ended. \
-                     Start it, and drain it then."
-                ),
-            )
-            .into())
-        };
-    };
+    let node = drain_node(&app, &name, body.deadline).await?;
+    Ok(ok(&node))
+}
+
+/// The drain itself, which the route and the review of a drain (DB-38)
+/// both make: the guards of [`check_drainable`], the write, and the
+/// member as it stands after.
+pub async fn drain_node(
+    app: &App,
+    name: &str,
+    deadline: Option<openseat_types::units::Duration>,
+) -> ApiResult<NodeStatus> {
+    let Drainable { member, .. } = check_drainable(app, name).await?;
     let id = member.id.clone();
     if member.state != MemberState::Draining {
-        // The last active member is not drained: nothing would serve
-        // (piece 5.2e1).
-        let others = app
-            .store
-            .members()
-            .await?
-            .iter()
-            .any(|(other, _)| other.id != id && other.state == MemberState::Active);
-        if !others {
-            return Err(Error::new(
-                ErrorCode::NodeNotDrainable,
-                format!(
-                    "The node `{name}` is the only active node: draining it would leave nothing \
-                     to serve. Start another node and wait until `openseat admin nodes` shows it \
-                     as active, then drain this one."
-                ),
-            )
-            .into());
-        }
         let now = app.store.database_now().await?;
-        let deadline = body.deadline.map(|after| {
+        let deadline = deadline.map(|after| {
             now.saturating_add(Millis::try_from(after.as_std().as_millis()).unwrap_or(Millis::MAX))
         });
         if !app.store.drain_member(&id, deadline).await? {
@@ -246,15 +361,7 @@ pub async fn drain(
             {
                 // The database refused it: another drain came first, and
                 // this node is the last that is active now.
-                return Err(Error::new(
-                    ErrorCode::NodeNotDrainable,
-                    format!(
-                        "The node `{name}` is the only active node: draining it would leave \
-                         nothing to serve. Start another node and wait until `openseat admin \
-                         nodes` shows it as active, then drain this one."
-                    ),
-                )
-                .into());
+                return Err(only_active(name).into());
             }
             if now.is_none_or(|member| member.state != MemberState::Draining) {
                 return Err(Error::new(
@@ -271,7 +378,7 @@ pub async fn drain(
                 &app.store,
                 "node.draining",
                 id.as_str(),
-                &name,
+                name,
             )
             .await;
         }
@@ -279,11 +386,11 @@ pub async fn drain(
     let rows = app.store.members().await?;
     let now = app.store.database_now().await?;
     let this = app.holding.member().map(|member| member.id());
-    let node = listed(rows, now, this.as_ref().map(|id| id.as_str()))
+    let versions = unavailable_of(app, &rows).await;
+    listed_with(rows, now, this.as_ref().map(|id| id.as_str()), &versions)
         .into_iter()
         .find(|node| node.id == id.as_str())
-        .ok_or_else(|| super::not_found(&format!("node `{name}`")))?;
-    Ok(ok(&node))
+        .ok_or_else(|| super::not_found(&format!("node `{name}`")))
 }
 
 /// The spaces that have data and set no `capacity.nodes` (C98).
