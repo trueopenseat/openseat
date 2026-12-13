@@ -1,29 +1,56 @@
 // What the driver scripts of the stage 2a browser tests share: starting
-// Chromium, and printing what was observed as one JSON object whatever
+// the browser (Chromium unless chosen otherwise), and printing what was observed as one JSON object whatever
 // happens. The Rust test decides; a script only observes.
 'use strict';
 
-const { chromium } = require('playwright');
+const playwright = require('playwright');
 
-// Starts Chromium. `hosts` are names to resolve to 127.0.0.1, and
-// `extraArgs` more switches for Chromium. No name of
-// the test resolves; all of them are this machine. A proxy named by the
-// environment must not be asked for them: Chromium sends WebSockets to
-// such a proxy even when it is told to use none, so the variables are
-// kept from it as well.
+// Which browser the scripts drive: OPENSEAT_TEST_BROWSER is chromium (the
+// default), firefox or webkit. Any other value is an error, not a fallback.
+function browserName() {
+  const name = process.env.OPENSEAT_TEST_BROWSER || 'chromium';
+  if (!['chromium', 'firefox', 'webkit'].includes(name)) {
+    throw new Error(`OPENSEAT_TEST_BROWSER=${name}: expected chromium, firefox or webkit`);
+  }
+  return name;
+}
+
+// Starts the chosen browser. `hosts` are names to resolve to 127.0.0.1,
+// and `extraArgs` more switches for Chromium (the others ignore them). No
+// name of the test resolves; all of them are this machine. A proxy named
+// by the environment must not be asked for them: Chromium sends WebSockets
+// to such a proxy even when it is told to use none, so the variables are
+// kept from every browser. Firefox maps names through its own preference;
+// WebKit has no such switch, so a test that needs names fails there.
 async function launch(hosts, out, extraArgs = []) {
+  const name = browserName();
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !/^(https?|all)_proxy$/i.test(key)));
+  if (name === 'firefox') {
+    return await playwright.firefox.launch({
+      env,
+      firefoxUserPrefs: {
+        'network.proxy.type': 0,
+        'network.dns.localDomains': hosts.join(','),
+      },
+    });
+  }
+  if (name === 'webkit') {
+    if (hosts.length > 0) {
+      throw new Error('WebKit cannot map host names to this machine; run this test in chromium or firefox');
+    }
+    return await playwright.webkit.launch({ env });
+  }
   const args = ['--no-proxy-server', ...extraArgs];
   if (hosts.length > 0) {
     args.push(`--host-resolver-rules=${hosts.map((h) => `MAP ${h} 127.0.0.1`).join(', ')}`);
   }
-  const env = Object.fromEntries(Object.entries(process.env)
-    .filter(([name]) => !/^(https?|all)_proxy$/i.test(name)));
   try {
-    return await chromium.launch({ args, env });
+    return await playwright.chromium.launch({ args, env });
   } catch (error) {
     // Chromium refuses its sandbox when it runs as root.
     out.launched_without_sandbox = String(error).split('\n')[0];
-    return await chromium.launch({ args: [...args, '--no-sandbox'], env });
+    return await playwright.chromium.launch({ args: [...args, '--no-sandbox'], env });
   }
 }
 

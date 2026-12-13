@@ -1,0 +1,43 @@
+name: browsers
+
+# The dashboard's browser tests in Firefox and WebKit (DB-21). Chromium runs
+# on every push in ci.yml; these two are heavier, so they run weekly and on
+# demand only.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Sundays, 04:41 UTC.
+    - cron: "41 4 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browsers
+  cancel-in-progress: false
+
+jobs:
+  dashboard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, webkit]
+    env:
+      CARGO_INCREMENTAL: "0"
+      OPENSEAT_TEST_BROWSER: ${{ matrix.browser }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: browsers
+      - name: Install Playwright
+        run: |
+          npm install --global playwright@1.63.0
+          echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
+          sudo env "PATH=$PATH" npx playwright install-deps ${{ matrix.browser }}
+          npx playwright install ${{ matrix.browser }}
+      - name: Dashboard browser tests
+        run: cargo test -p openseat-hub --locked --test e2e_dashboard_browser

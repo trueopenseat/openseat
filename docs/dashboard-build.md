@@ -99,5 +99,15 @@ Read only: the list of spaces, and a space's page with its status
 screens come with later pieces. Every screen has an address under `#/`.
 
 Tests: `tests/dashboard_build_rule.rs` (no browser) and
-`tests/e2e_dashboard_browser.rs` (Chromium, through Playwright;
+`tests/e2e_dashboard_browser.rs` (through Playwright; Chromium by default;
 `OPENSEAT_SKIP_BROWSER_TESTS=1` skips it and says so).
+
+The dashboard supports Chromium, Firefox and WebKit (DB-21), and its browser
+tests run in all three. `OPENSEAT_TEST_BROWSER=chromium|firefox|webkit`
+chooses the browser the scripts in `tests/browser/` drive (default
+`chromium`; any other value fails the script). The browsers need installing
+once: `npx playwright install --with-deps firefox webkit`. The workflow
+`browsers.yml` runs the dashboard tests in Firefox and WebKit weekly, not on
+every push. WebKit cannot map host names, so the tests that need names
+(host mode, sign-in against Keycloak, G-5) run in Chromium, and in Firefox
+where they need no Chromium switch.

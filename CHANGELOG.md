@@ -8,6 +8,12 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Dashboard: Firefox and WebKit (DB-21)
+
+- The dashboard's browser tests run in Firefox and WebKit as well as
+  Chromium: `OPENSEAT_TEST_BROWSER=chromium|firefox|webkit` (default
+  chromium) chooses the browser; a weekly workflow runs the other two.
+
 ### Dashboard: nodes drained by a review (DB-38)
 
 - The Nodes screen shows a node's state in words: since when it drains
