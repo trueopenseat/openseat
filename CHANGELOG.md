@@ -8,6 +8,52 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The agent's network side (stage 6, piece 6.1-A1; C27, C28, C32, C49, C51, C52, C53, C55, C62)
+
+- New crate `openseat-agent`: the agent of a content pod, as a library and
+  the binary `openseat-agent`. It listens on one port (7443 in a pod) for
+  TLS 1.3 only, both sides with certificates. Its own key and certificate
+  (P-256, two URI names: the instance and the one-time value) are made in
+  memory and never written; the binary makes itself not dumpable before
+  anything else.
+- The Hub's certificate is accepted only if an authority the agent holds
+  issued it, it is valid, it has `clientAuth`, one member name, and the
+  agent's installation id. Authorities are added and dropped while the
+  agent runs (`trust_add`, `trust_drop`); dropping one closes every
+  connection its certificates opened, and a connection is closed when its
+  Hub certificate expires.
+- yamux over the connection (the libp2p crate, whose streams keep their own
+  buffers), the control stream first, one JSON frame per message of the
+  design's table. A connection counts only when the agent has answered the
+  first message (`hello`, answered by `report`); a stream opened before
+  that gets no answer. The agent keeps the highest epoch: a lower one is
+  refused for good, and a higher one closes every lower connection at once,
+  cutting relays in flight.
+- The relay carries HTTP, streams and WebSockets to the application's Unix
+  socket, and offers a loopback port for a build's package proxy, each
+  connection a `proxy` stream to the Hub.
+- The first-contact report gives what the agent runs as (user, groups,
+  capabilities, no-new-privileges, seccomp, AppArmor label and mode,
+  read-only root, architecture) and every mount with its owner, group and
+  mode. `/proc/net` is read every 10 seconds and each listening socket
+  beyond loopback, other than the agent's own port, is reported as a
+  `listener` message.
+- The agent's side of the launcher socket: mode 0600, exactly one
+  connection and only before the environment is handed over, every other
+  closed at once. The environment goes to the launcher over the socket and
+  is on no file; `stop` and its `stop_result`, `started`, `exec_failed`,
+  `signal_refused` and `ended` are passed on, and the output is written to a
+  bounded, rotated log, synced once a second.
+- `openseat_shim::wire`: the frames of the launcher socket, shared with the
+  launcher (6.1-A2), in blocking form. The shim may depend on `rustix` and
+  `nix` only, so its JSON is written by hand.
+- `openseat_agent::testkit`: the Hub's side for tests (an authority, Hub
+  certificates with faults, a client that asserts what the agent sends in
+  each refusal case). New dependencies: `yamux`, `tokio-util`,
+  `x509-cert` and `time`, with `openseat-agent` added to `cargo xtask
+  check-deps`. `finish` and `confirm_run` answer `agent.not_ready` until
+  the pieces that use them.
+
 ### The trait for a remote kind (stage 6, piece 6.0-A; C21, C22, C23)
 
 - `Backend::connect` and `DynBackend::connect` return a boxed duplex byte

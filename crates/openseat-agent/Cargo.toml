@@ -1,0 +1,50 @@
+[package]
+name = "openseat-agent"
+description = "The agent of the Kubernetes kind: the network side of a content pod (stage 6, 6.1-A1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# The library holds everything the binary does, so that the tests drive
+# the agent in one process (and as a child for the checks of its own
+# process). `testkit` is the test client of the Hub's side: the Hub's
+# client (6.1-B) and the tests of both pieces use it.
+[lib]
+name = "openseat_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "openseat-agent"
+path = "src/main.rs"
+
+[dependencies]
+openseat-shim.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "fs", "signal", "time", "sync", "macros", "rt-multi-thread"] }
+tokio-rustls.workspace = true
+rustls.workspace = true
+yamux.workspace = true
+tokio-util.workspace = true
+rcgen.workspace = true
+x509-cert.workspace = true
+time.workspace = true
+sha2.workspace = true
+serde_json.workspace = true
+rustix = { workspace = true, features = ["process", "fs", "time", "net"] }
+base64.workspace = true
+clap.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+futures-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+tokio-tungstenite.workspace = true
+
+[lints]
+workspace = true
