@@ -12,7 +12,7 @@
 //   space      the name of the job space the person owns
 'use strict';
 
-const { run, watchConsole, endedByThePage } = require('./common.cjs');
+const { run, watchConsole, endedByThePage, enter } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -45,7 +45,7 @@ run([], async (browser, out, step) => {
     await idle();
   };
 
-  await page.goto(input.dashboard + '/');
+  await enter(page, input.dashboard + '/');
   await page.getByRole('link', { name: input.space, exact: true }).click();
   await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
   step('the space page');
@@ -164,7 +164,7 @@ run([], async (browser, out, step) => {
   step('a variant is rendered');
 
   // A space seen only through its visibility: no role, so no action button.
-  await page.goto(input.dashboard + '/');
+  await enter(page, input.dashboard + '/');
   await page.getByRole('link', { name: input.open_space, exact: true }).click();
   await page.getByRole('heading', { name: input.open_space, level: 1 }).waitFor();
   out.open_space_buttons = {};

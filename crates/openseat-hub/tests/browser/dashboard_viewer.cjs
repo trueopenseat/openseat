@@ -12,7 +12,7 @@
 //   service, document, script  the names of the three spaces
 'use strict';
 
-const { run, watchConsole } = require('./common.cjs');
+const { run, watchConsole, enter } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -25,7 +25,7 @@ run([], async (browser, out, step) => {
     const page = await context.newPage();
     watchConsole(page, out);
     page.on('pageerror', (e) => out.console_errors.push('pageerror: ' + String(e)));
-    await page.goto(input.dashboard + '/');
+    await enter(page, input.dashboard + '/');
     // The sign-in exchange ends with the page replacing its own address; a
     // later navigation must not be overtaken by that.
     await page.waitForFunction(() => location.hash.startsWith('#/'));

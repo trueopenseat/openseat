@@ -105,6 +105,18 @@ function endedByThePage(why) {
   return /ERR_ABORTED|NS_BINDING_ABORTED|cancelled|interrupted/i.test(String(why));
 }
 
+// Opens the dashboard's first address. The page sends the browser to the
+// Hub and back at once (the sign-in exchange), which Firefox reports as the
+// first navigation being interrupted by another; that is the page working,
+// and the caller waits for what it needs to see.
+async function enter(page, url) {
+  try {
+    await page.goto(url);
+  } catch (error) {
+    if (!/interrupted by another navigation/.test(String(error))) throw error;
+  }
+}
+
 // The cookies as the browser holds them.
 async function cookies(context) {
   return (await context.cookies()).map((c) => ({
@@ -117,4 +129,4 @@ async function cookies(context) {
   }));
 }
 
-module.exports = { run, watchConsole, cookies, endedByThePage };
+module.exports = { run, watchConsole, cookies, endedByThePage, enter };
