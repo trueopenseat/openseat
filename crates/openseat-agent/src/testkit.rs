@@ -366,6 +366,24 @@ impl Hub {
         Hub::over(tls, seen).await
     }
 
+    /// As [`Hub::connect`], from the source address `from` (an address of
+    /// the loopback network, such as 127.0.0.2).
+    pub async fn connect_from(
+        addr: SocketAddr,
+        from: std::net::IpAddr,
+        hub: Option<&HubIdentity>,
+        expect: Expect,
+    ) -> io::Result<Hub> {
+        let (cfg, seen) = client_config(hub, expect, Versions::Tls13);
+        let sock = tokio::net::TcpSocket::new_v4()?;
+        sock.bind(SocketAddr::new(from, 0))?;
+        let tcp = sock.connect(addr).await?;
+        let _ = mux::keep_alive(&tcp);
+        let name = ServerName::try_from("openseat-agent.invalid").expect("a name");
+        let tls = TlsConnector::from(cfg).connect(name, tcp).await?;
+        Hub::over(tls, seen).await
+    }
+
     /// yamux over an established TLS stream, and the control stream.
     pub async fn over(tls: TlsStream<TcpStream>, seen: Arc<AgentSeen>) -> io::Result<Hub> {
         let token = tokio_util::sync::CancellationToken::new();
@@ -401,7 +419,9 @@ impl Hub {
                 i
             }
         };
-        proto::write_msg(&mut self.wr, &v).await?;
+        // Not `proto::write_msg`, which stops at 1 MiB: an `env` message may
+        // be larger.
+        self.send_raw(&frame(&v)).await.map_err(ProtoError::Io)?;
         Ok(id)
     }
 

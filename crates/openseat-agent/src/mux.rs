@@ -10,7 +10,8 @@
 //!
 //! The crate sends no keep-alive pings; the connection's liveness is
 //! kept by TCP keep-alive on the socket ([`keep_alive`]): 30 s idle, then
-//! a probe every 20 s, three in all, so a peer that is gone for 90 s is
+//! a probe every 20 s, three in all, and `TCP_USER_TIMEOUT` of 90 s for
+//! data that is not acknowledged, so a peer that is gone for 90 s is
 //! noticed by either side.
 
 use std::future::poll_fn;
@@ -98,6 +99,17 @@ where
                             }
                             progressed = true;
                         }
+                        // Too many streams fails this open only; any other
+                        // error is the connection's end.
+                        Poll::Ready(Err(yamux::ConnectionError::TooManyStreams)) => {
+                            if let Some(r) = pending.take() {
+                                let _ = r.send(Err(io::Error::new(
+                                    io::ErrorKind::WouldBlock,
+                                    "too many streams",
+                                )));
+                            }
+                            progressed = true;
+                        }
                         Poll::Ready(Err(e)) => {
                             if let Some(r) = pending.take() {
                                 let _ = r.send(Err(broken(e)));
@@ -140,5 +152,7 @@ pub fn keep_alive(s: &tokio::net::TcpStream) -> io::Result<()> {
     sockopt::set_tcp_keepidle(fd, Duration::from_secs(30))?;
     sockopt::set_tcp_keepintvl(fd, Duration::from_secs(20))?;
     sockopt::set_tcp_keepcnt(fd, 3)?;
+    // Data sent and not acknowledged for 90 s ends the connection too.
+    sockopt::set_tcp_user_timeout(fd, 90_000)?;
     Ok(())
 }

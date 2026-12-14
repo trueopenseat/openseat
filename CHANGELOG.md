@@ -51,8 +51,28 @@ See the status and the known limitations in the [README](./README.md).
   certificates with faults, a client that asserts what the agent sends in
   each refusal case). New dependencies: `yamux`, `tokio-util`,
   `x509-cert` and `time`, with `openseat-agent` added to `cargo xtask
-  check-deps`. `finish` and `confirm_run` answer `agent.not_ready` until
-  the pieces that use them.
+  check-deps`. `finish` answers `agent.finish_failed` and `confirm_run`
+  answers `agent.not_ready` until the pieces that use them.
+- The epoch fence covers `env` and `stop`: both wait for the launcher under
+  their connection's token and commit only while that connection is still
+  of the highest epoch (the same lock as the admission of a higher epoch),
+  so an environment pending on a lower epoch is never delivered. The
+  environment may be 1 MiB of raw values (the environment file's limit); the
+  launcher-socket `env` frame and the Hub's `env` message may be 2 MiB,
+  every other frame is unchanged. A larger environment is refused with
+  `agent.bad_message` and does not use up the hand-over.
+- Bounds: handshakes that have shown no certificate have a small pool of
+  their own (3 s, per source address and in all), authenticated connections
+  have slots of their own; a build's proxy connections are capped well below
+  the streams of one connection, a surplus fails alone, and with no Hub
+  connection a proxy connection waits (120 s by default) for one. The
+  report lists at most 64 listening sockets and 256 mounts and counts the
+  rest; a notice that was missed through lag is sent again. The agent's own
+  listening socket is excluded by inode, not by port. A Hub certificate
+  valid for more than 7 days is refused. TCP_USER_TIMEOUT is 90 s beside
+  keep-alive. The log is written by a thread of its own, the log directory
+  is mode 0700, and the rotation is a placeholder until `openseat_shim::outlog`
+  (6.1-A2) replaces it.
 
 ### The trait for a remote kind (stage 6, piece 6.0-A; C21, C22, C23)
 

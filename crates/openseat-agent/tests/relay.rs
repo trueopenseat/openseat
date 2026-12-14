@@ -214,15 +214,19 @@ async fn a_builds_proxy_connections_become_streams_to_the_hub() {
         l.local_addr().unwrap().port()
     };
     let rig = Rig::with(move |c| c.proxy_port = Some(port)).await;
-    // No Hub connection: nothing carries the connection, which is closed.
-    let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-    let mut b = [0u8; 8];
-    let n = tokio::time::timeout(WAIT, c.read(&mut b)).await.unwrap();
-    assert!(matches!(n, Ok(0) | Err(_)));
-
-    let (mut hub, _) = rig.hub(MEMBER, 1).await;
+    // No Hub connection yet: the connection is held, not closed, until a
+    // Hub connection is admitted (then it is carried).
     let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     c.write_all(b"CONNECT pypi.org:443").await.unwrap();
+    let mut b = [0u8; 8];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), c.read(&mut b))
+            .await
+            .is_err(),
+        "the connection is held while there is no Hub"
+    );
+
+    let (mut hub, _) = rig.hub(MEMBER, 1).await;
     let mut s = tokio::time::timeout(WAIT, hub.inbound.recv())
         .await
         .unwrap()
@@ -251,4 +255,105 @@ async fn a_builds_proxy_connections_become_streams_to_the_hub() {
         .await
         .unwrap();
     assert!(s2.is_some());
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+#[tokio::test]
+async fn a_proxy_connection_with_no_hub_is_closed_after_the_wait() {
+    let port = free_port();
+    let rig = Rig::with(move |c| {
+        c.proxy_port = Some(port);
+        c.proxy_hub_wait = Duration::from_secs(1);
+    })
+    .await;
+    let start = std::time::Instant::now();
+    let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut b = [0u8; 8];
+    let n = tokio::time::timeout(WAIT, c.read(&mut b)).await.unwrap();
+    assert!(matches!(n, Ok(0) | Err(_)));
+    assert!(
+        start.elapsed() >= Duration::from_millis(900),
+        "held for the wait"
+    );
+    drop(rig);
+}
+
+#[tokio::test]
+async fn proxy_connections_beyond_the_cap_fail_alone() {
+    let port = free_port();
+    let rig = Rig::with(move |c| {
+        c.proxy_port = Some(port);
+        c.max_proxy_connections = 4;
+    })
+    .await;
+    let (mut hub, _) = rig.hub(MEMBER, 1).await;
+    let mut held = Vec::new();
+    for i in 0..4u8 {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(&[i]).await.unwrap();
+        let s = tokio::time::timeout(WAIT, hub.inbound.recv())
+            .await
+            .unwrap()
+            .expect("a stream");
+        held.push((c, s));
+    }
+    // More than the cap: each is closed, and only itself.
+    for _ in 0..40 {
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut b = [0u8; 8];
+        let n = tokio::time::timeout(WAIT, c.read(&mut b)).await.unwrap();
+        assert!(matches!(n, Ok(0) | Err(_)));
+    }
+    // The Hub connection and the held ones are alive.
+    let r = hub
+        .request(serde_json::json!({"type": "nonsense"}))
+        .await
+        .unwrap();
+    assert_eq!(r["code"], "agent.bad_message", "{r:?}");
+    let (c, s) = &mut held[0];
+    let _ = proto::read_msg(s).await.unwrap();
+    c.write_all(b"again").await.unwrap();
+    let mut got = [0u8; 6];
+    tokio::time::timeout(WAIT, s.read_exact(&mut got[..1]))
+        .await
+        .unwrap()
+        .unwrap();
+    // The cap frees a place when a connection ends.
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    c.write_all(b"x").await.unwrap();
+    assert!(
+        tokio::time::timeout(WAIT, hub.inbound.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn more_streams_than_yamux_holds_do_not_tear_the_connection_down() {
+    // 256 concurrent proxy connections with a cap well below the streams
+    // a connection holds: the surplus fails, the connection stays.
+    let port = free_port();
+    let rig = Rig::with(move |c| c.proxy_port = Some(port)).await;
+    assert!(rig.cfg.max_proxy_connections <= 128);
+    let (mut hub, _) = rig.hub(MEMBER, 1).await;
+    let mut cs = Vec::new();
+    for _ in 0..256 {
+        if let Ok(mut c) = TcpStream::connect(("127.0.0.1", port)).await {
+            let _ = c.write_all(b"x").await;
+            cs.push(c);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = hub
+        .request(serde_json::json!({"type": "nonsense"}))
+        .await
+        .unwrap();
+    assert_eq!(r["code"], "agent.bad_message", "{r:?}");
 }

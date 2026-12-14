@@ -7,10 +7,10 @@
 //! authority that vouched for its certificate and that certificate's
 //! expiry (C51), and ends the connection when any of them says so.
 
-use crate::core::{ConnEntry, Core};
+use crate::core::{AdmitError, ConnEntry, Core, PreauthGuard};
 use crate::launcher::{EnvError, StopError, stop_result_json};
 use crate::mux::{self, MuxStream};
-use crate::pki::{CertInfo, URI_MEMBER, cert_info, until};
+use crate::pki::{CertInfo, DropOutcome, URI_MEMBER, cert_info, until};
 use crate::proto::{
     self, ERR_BAD_MESSAGE, ERR_EPOCH_LOWER, ERR_FINISH_FAILED, ERR_LAUNCHER_MISSING, ERR_NOT_READY,
     ERR_VERSION, ERR_WRONG_INSTANCE,
@@ -25,12 +25,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use yamux::Mode;
 
 type Msg = Map<String, Value>;
+
+/// Messages that wait for the launcher and run at once, per connection.
+const SLOW: usize = 4;
 
 /// What the handlers of one connection share.
 struct Ctx {
@@ -69,12 +72,28 @@ fn str_of<'a>(m: &'a Msg, k: &str) -> Option<&'a str> {
 }
 
 /// Serves one accepted TCP connection to its end.
-pub async fn serve(core: Arc<Core>, acceptor: TlsAcceptor, tcp: TcpStream, conn_id: u64) {
+///
+/// `pre` is the slot of the pool of unauthenticated handshakes: it is held
+/// to the end of the TLS handshake and given back then (M1). `admitted` is
+/// the pool of authenticated connections, which peers that never get past
+/// the handshake cannot touch.
+pub async fn serve(
+    core: Arc<Core>,
+    acceptor: TlsAcceptor,
+    tcp: TcpStream,
+    conn_id: u64,
+    pre: PreauthGuard,
+    admitted: Arc<Semaphore>,
+) {
     let _ = tcp.set_nodelay(true);
     let cfg = &core.cfg;
     let tls = match tokio::time::timeout(cfg.handshake_timeout, acceptor.accept(tcp)).await {
         Ok(Ok(t)) => t,
         _ => return,
+    };
+    drop(pre);
+    let Ok(_permit) = admitted.try_acquire_owned() else {
+        return;
     };
     let peer = {
         let (_, sc) = tls.get_ref();
@@ -127,16 +146,18 @@ pub async fn serve(core: Arc<Core>, acceptor: TlsAcceptor, tcp: TcpStream, conn_
         cancel: token.clone(),
         control,
     };
-    if let Err(highest) = core.admit(conn_id, entry) {
-        let msg = format!("epoch {epoch} is lower than {highest}, which this agent has seen");
-        refuse_and_close(&mut rd, &mut wr, &refuse(ERR_EPOCH_LOWER, &msg)).await;
-        return;
+    // `admit` also judges the authority again, under the same lock: it may
+    // have been dropped while the connection was starting.
+    match core.admit(conn_id, entry) {
+        Ok(()) => {}
+        Err(AdmitError::Lower(highest)) => {
+            let msg = format!("epoch {epoch} is lower than {highest}, which this agent has seen");
+            refuse_and_close(&mut rd, &mut wr, &refuse(ERR_EPOCH_LOWER, &msg)).await;
+            return;
+        }
+        Err(AdmitError::Authority) => return,
     }
     let _forget = Forget(core.clone(), conn_id);
-    // The authority may have been dropped while the connection was starting.
-    if !core.trust.holds(&authority) {
-        return;
-    }
     // Subscribed before the report, so that nothing is missed.
     let mut bus = core.bus.subscribe();
     // A stream opened before the answer to `hello` gets no answer.
@@ -156,12 +177,8 @@ pub async fn serve(core: Arc<Core>, acceptor: TlsAcceptor, tcp: TcpStream, conn_
     report_msg["re"] = json!(hello_id);
     ctx.send(report_msg);
     // What happened that this connection did not see.
-    let replay: Vec<(&'static str, Msg)> = {
-        let s = core.status.lock().unwrap_or_else(|e| e.into_inner());
-        s.last.iter().map(|(k, v)| (*k, v.clone())).collect()
-    };
-    for (k, m) in replay {
-        ctx.send(with_type(k, m));
+    for v in current_state(&core, false) {
+        ctx.send(v);
     }
     {
         let token = token.clone();
@@ -169,8 +186,21 @@ pub async fn serve(core: Arc<Core>, acceptor: TlsAcceptor, tcp: TcpStream, conn_
             while let Some(v) =
                 tokio::select! { _ = token.cancelled() => None, v = out_rx.recv() => v }
             {
-                if proto::write_msg(&mut wr, &v).await.is_err() {
-                    break;
+                match proto::write_msg(&mut wr, &v).await {
+                    Ok(()) => {}
+                    // A message too large to send is reported, not a
+                    // silent close (M4).
+                    Err(proto::ProtoError::TooLarge(n)) => {
+                        let e = proto::error_msg(
+                            ERR_BAD_MESSAGE,
+                            &format!("a message of {n} bytes is too large to send"),
+                            v.get("re").and_then(Value::as_u64),
+                        );
+                        if proto::write_msg(&mut wr, &e).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
             let _ = wr.shutdown().await;
@@ -178,12 +208,17 @@ pub async fn serve(core: Arc<Core>, acceptor: TlsAcceptor, tcp: TcpStream, conn_
         });
     }
     // The control stream's reader: a task, since a read is not cancel-safe.
-    let (msg_tx, mut msg_rx) = mpsc::channel::<Result<Msg, proto::ProtoError>>(8);
+    // Messages are taken in order, one at a time: the fast ones (trust,
+    // unknown types) are handled where they are read; `env` and `stop`,
+    // which wait for the launcher, run apart (at most `SLOW` at once,
+    // and the read waits beyond that) and answer by `re`.
+    let (msg_tx, mut msg_rx) = mpsc::channel::<Result<(Msg, usize), proto::ProtoError>>(8);
+    let slow = Arc::new(Semaphore::new(SLOW));
     {
         let token = token.clone();
         tokio::spawn(async move {
             loop {
-                let m = tokio::select! { _ = token.cancelled() => break, m = proto::read_msg(&mut rd) => m };
+                let m = tokio::select! { _ = token.cancelled() => break, m = proto::read_msg_max(&mut rd, proto::MAX_ENV_FRAME) => m };
                 let end = m.is_err();
                 if msg_tx.send(m).await.is_err() || end {
                     break;
@@ -201,10 +236,30 @@ pub async fn serve(core: Arc<Core>, acceptor: TlsAcceptor, tcp: TcpStream, conn_
             // agent does (C51).
             _ = &mut expiry => break,
             m = msg_rx.recv() => match m {
-                Some(Ok(m)) => {
-                    let ctx = ctx.clone();
-                    let info = info.clone();
-                    tokio::spawn(async move { handle(ctx, info, m).await });
+                Some(Ok((m, len))) => {
+                    let ty = str_of(&m, "type").unwrap_or("");
+                    if ty != "env" && len > proto::MAX_FRAME {
+                        ctx.send(proto::error_msg(
+                            ERR_BAD_MESSAGE,
+                            &proto::ProtoError::TooLarge(len).to_string(),
+                            None,
+                        ));
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        break;
+                    }
+                    if ty == "env" || ty == "stop" {
+                        let permit = tokio::select! {
+                            _ = token.cancelled() => break,
+                            p = slow.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
+                        };
+                        let ctx = ctx.clone();
+                        tokio::spawn(async move {
+                            handle(ctx, m).await;
+                            drop(permit);
+                        });
+                    } else {
+                        handle(ctx.clone(), m).await;
+                    }
                 }
                 Some(Err(e)) => {
                     // Not one JSON object, or too large: the stream is no
@@ -224,12 +279,37 @@ pub async fn serve(core: Arc<Core>, acceptor: TlsAcceptor, tcp: TcpStream, conn_
             },
             ev = bus.recv() => match ev {
                 Ok((kind, m)) => ctx.send(with_type(kind, m)),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                // Notices were missed: send the current state again (M4).
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    for v in current_state(&core, true) {
+                        ctx.send(v);
+                    }
+                }
                 Err(_) => break,
             },
         }
     }
     token.cancel();
+}
+
+/// What a connection may have missed: the last `started`, `exec_failed`
+/// and `ended`, and with `with_listeners` the listening sockets (the first
+/// 64, as `listener` messages).
+fn current_state(core: &Core, with_listeners: bool) -> Vec<Value> {
+    let s = core.status.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<Value> = s
+        .last
+        .iter()
+        .map(|(k, v)| with_type(k, v.clone()))
+        .collect();
+    if with_listeners {
+        for l in s.listeners.iter().take(report::MAX_REPORT_LISTENERS) {
+            out.push(
+                json!({"type": "listener", "proto": l.proto, "address": l.address, "port": l.port}),
+            );
+        }
+    }
+    out
 }
 
 /// Sends the refusal, closes the stream, and waits (a moment) for the Hub
@@ -331,14 +411,14 @@ async fn build_report(core: &Arc<Core>) -> Value {
     v["instance"] = json!(core.cfg.instance);
     v["highest_epoch"] = json!(core.highest_epoch());
     v["listeners"] = report::listeners_json(&listeners);
+    v["listeners_truncated"] = json!(listeners.len().saturating_sub(report::MAX_REPORT_LISTENERS));
     v["launcher"] = json!(core.launcher.is_connected());
     v["env_handed"] = json!(core.launcher.env_handed());
     v
 }
 
 /// One control message after `hello`.
-async fn handle(ctx: Arc<Ctx>, info: CertInfo, m: Msg) {
-    let _ = info;
+async fn handle(ctx: Arc<Ctx>, mut m: Msg) {
     let id = u64_of(&m, "id");
     let ty = str_of(&m, "type").unwrap_or("").to_owned();
     if ty == "error" || ty == "ok" {
@@ -360,7 +440,10 @@ async fn handle(ctx: Arc<Ctx>, info: CertInfo, m: Msg) {
     }
     match ty.as_str() {
         "hello" => ctx.err(ERR_BAD_MESSAGE, "`hello` is the first message only", id),
-        "env" => handle_env(&ctx, id, &m).await,
+        "env" => {
+            handle_env(&ctx, id, &m).await;
+            clear_payload(&mut m);
+        }
         "trust_add" => match str_of(&m, "certificate") {
             Some(pem) => match ctx.core.trust.add_pem(pem) {
                 Ok(_) => ctx.ok(id),
@@ -371,24 +454,27 @@ async fn handle(ctx: Arc<Ctx>, info: CertInfo, m: Msg) {
         "trust_drop" => match str_of(&m, "fingerprint") {
             Some(fp) => {
                 let fp = fp.to_ascii_lowercase();
-                if fp == ctx.authority {
-                    ctx.err(
+                match ctx.core.drop_authority(&fp, &ctx.authority) {
+                    Err(()) => ctx.err(
                         ERR_BAD_MESSAGE,
                         "a connection cannot drop the authority that vouches for it",
                         id,
-                    );
-                } else if ctx.core.trust.holds(&fp) && ctx.core.trust.len() == 1 {
-                    ctx.err(ERR_BAD_MESSAGE, "the last authority is not dropped", id);
-                } else {
-                    ctx.core.trust.drop_authority(&fp);
-                    ctx.core.close_authority(&fp);
-                    ctx.ok(id);
+                    ),
+                    Ok(DropOutcome::Last) => {
+                        ctx.err(ERR_BAD_MESSAGE, "the last authority is not dropped", id)
+                    }
+                    Ok(_) => ctx.ok(id),
                 }
             }
             None => ctx.err(ERR_BAD_MESSAGE, "`fingerprint` is a string", id),
         },
         "stop" => match u64_of(&m, "grace_ms") {
-            Some(g) => match ctx.core.launcher.stop(g).await {
+            Some(g) => match ctx
+                .core
+                .launcher
+                .stop(&ctx.core, ctx.epoch, &ctx.token, g)
+                .await
+            {
                 Ok(r) => {
                     let mut v = stop_result_json(&r);
                     v["type"] = json!("stop_result");
@@ -401,6 +487,8 @@ async fn handle(ctx: Arc<Ctx>, info: CertInfo, m: Msg) {
                 Err(StopError::NoAnswer) => {
                     ctx.err(ERR_NOT_READY, "the launcher did not answer the stop", id)
                 }
+                // The connection was cut or replaced: nobody to tell.
+                Err(StopError::Cancelled) => {}
             },
             None => ctx.err(ERR_BAD_MESSAGE, "`grace_ms` is an unsigned integer", id),
         },
@@ -429,7 +517,8 @@ async fn handle_env(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
         ctx.err(ERR_BAD_MESSAGE, "`entries` is a list", id);
         return;
     };
-    let mut entries = Vec::with_capacity(list.len());
+    let mut entries: Vec<EnvEntry> = Vec::with_capacity(list.len());
+    let mut total = 0usize;
     for e in list {
         let name = e.get("name").and_then(Value::as_str);
         let value = e
@@ -438,6 +527,7 @@ async fn handle_env(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
             .and_then(|v| base64::engine::general_purpose::STANDARD.decode(v).ok());
         match (name, value) {
             (Some(n), Some(v)) if !n.is_empty() && !n.contains(['=', '\0']) && !v.contains(&0) => {
+                total += v.len();
                 entries.push(EnvEntry {
                     name: n.to_owned(),
                     value: v,
@@ -453,10 +543,21 @@ async fn handle_env(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
             }
         }
     }
+    // The limit is the environment file's (raw values). An environment over
+    // it is refused here, and the hand-over is not used up.
+    if total as u64 > openseat_shim::envfile::MAX_SIZE {
+        scrub(&mut entries);
+        ctx.err(
+            ERR_BAD_MESSAGE,
+            "the environment is larger than the limit of 1 MiB",
+            id,
+        );
+        return;
+    }
     match ctx
         .core
         .launcher
-        .hand_over_env(entries, ctx.core.cfg.launcher_timeout)
+        .hand_over_env(&ctx.core, ctx.epoch, &ctx.token, entries)
         .await
     {
         Ok(()) => ctx.ok(id),
@@ -464,6 +565,8 @@ async fn handle_env(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
             ctx.err(ERR_LAUNCHER_MISSING, "no launcher connected in time", id)
         }
         Err(EnvError::Refused(why)) => ctx.err(ERR_BAD_MESSAGE, &why, id),
+        // The connection was cut or replaced: nothing was handed over for it.
+        Err(EnvError::Cancelled) => {}
     }
 }
 
@@ -499,4 +602,23 @@ where
     }
     let _ = a.shutdown().await;
     let _ = b.shutdown().await;
+}
+
+fn scrub(entries: &mut [EnvEntry]) {
+    for e in entries {
+        zeroize::Zeroize::zeroize(&mut e.value);
+    }
+}
+
+/// Clears the value strings of an `env` message once they are decoded. This
+/// is what is cheap: copies the JSON parser made on the way are not
+/// tracked, so the agent does not claim more than this.
+fn clear_payload(m: &mut Msg) {
+    if let Some(Value::Array(list)) = m.get_mut("entries") {
+        for e in list {
+            if let Some(Value::String(v)) = e.get_mut("value") {
+                zeroize::Zeroize::zeroize(v);
+            }
+        }
+    }
 }

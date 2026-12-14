@@ -87,6 +87,11 @@ pub fn parse_apparmor(text: &str) -> (String, String) {
     (t.to_owned(), String::new())
 }
 
+/// The most mounts the report lists; the rest are counted.
+pub const MAX_MOUNTS: usize = 256;
+/// The most listening sockets the report lists; the rest are counted.
+pub const MAX_REPORT_LISTENERS: usize = 64;
+
 fn mount_json(m: &MountEntry) -> Value {
     let (uid, gid, mode) = match std::fs::symlink_metadata(&m.path) {
         Ok(md) => (
@@ -143,7 +148,8 @@ pub fn process_facts() -> Value {
         "apparmor": aa,
         "apparmor_mode": aa_mode,
         "readonly_root": readonly_root,
-        "mounts": mounts.iter().map(mount_json).collect::<Vec<_>>(),
+        "mounts": mounts.iter().take(MAX_MOUNTS).map(mount_json).collect::<Vec<_>>(),
+        "mounts_truncated": mounts.len().saturating_sub(MAX_MOUNTS),
         "boot_time_ms": boot_time_ms(),
     })
 }
@@ -151,6 +157,7 @@ pub fn process_facts() -> Value {
 pub fn listeners_json(l: &[Listener]) -> Value {
     Value::Array(
         l.iter()
+            .take(MAX_REPORT_LISTENERS)
             .map(|x| json!({"proto": x.proto, "address": x.address, "port": x.port}))
             .collect(),
     )
@@ -220,5 +227,40 @@ mod tests {
         let root = root.expect("a mount at /");
         assert!(root["owner_uid"].is_u64() && root["owner_gid"].is_u64());
         assert_eq!(root["mode"].as_str().unwrap().len(), 4);
+    }
+
+    /// C55: a mount's directory is reported with its own owner, group and
+    /// mode, setgid bit included, not only the root's.
+    #[test]
+    fn a_directory_with_its_own_owner_group_and_mode_is_reported() {
+        use std::os::unix::fs::{PermissionsExt, chown};
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("data");
+        std::fs::create_dir(&p).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o2770)).unwrap();
+        let (uid, gid) = if rustix::process::getuid().is_root() {
+            (4242, 4343)
+        } else {
+            (
+                rustix::process::getuid().as_raw(),
+                rustix::process::getgid().as_raw(),
+            )
+        };
+        if rustix::process::getuid().is_root() {
+            chown(&p, Some(uid), Some(gid)).unwrap();
+        } else {
+            eprintln!("skipped the distinct owner and group: not root; checked the mode only");
+        }
+        let m = MountEntry {
+            path: p.to_str().unwrap().into(),
+            fstype: "ext4".into(),
+            source: "/dev/x".into(),
+            options: "rw".into(),
+            super_options: "rw".into(),
+        };
+        let v = mount_json(&m);
+        assert_eq!(v["owner_uid"], uid);
+        assert_eq!(v["owner_gid"], gid);
+        assert_eq!(v["mode"], "2770");
     }
 }

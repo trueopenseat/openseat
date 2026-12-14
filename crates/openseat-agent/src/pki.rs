@@ -26,6 +26,10 @@ use x509_cert::ext::pkix::{ExtendedKeyUsage, SubjectAltName, name::GeneralName};
 /// The most authorities an agent holds (a rotation holds two).
 pub const MAX_AUTHORITIES: usize = 4;
 
+/// The longest life a Hub certificate may have (§4: short-lived; 24 hours
+/// by default). A longer one is refused like any other fault.
+pub const MAX_HUB_VALIDITY: Duration = Duration::from_secs(7 * 24 * 3600);
+
 const EKU_CLIENT_AUTH: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.2");
 
 pub const URI_INSTANCE: &str = "openseat:instance:";
@@ -162,6 +166,16 @@ struct Authority {
     verifier: Arc<dyn ClientCertVerifier>,
 }
 
+/// What dropping an authority did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DropOutcome {
+    /// It was not held.
+    Unknown,
+    /// It is the last one, and stays.
+    Last,
+    Dropped,
+}
+
 /// The authorities the agent trusts, changed while it runs (C27).
 pub struct Trust {
     list: RwLock<Vec<Authority>>,
@@ -205,12 +219,18 @@ impl Trust {
         Ok(fp)
     }
 
-    /// Removes an authority. Returns whether it was held.
-    pub fn drop_authority(&self, fp: &str) -> bool {
+    /// Removes an authority, unless it is the last one; the check and the
+    /// removal are one step.
+    pub fn drop_authority(&self, fp: &str) -> DropOutcome {
         let mut l = self.list.write().unwrap_or_else(|e| e.into_inner());
-        let before = l.len();
-        l.retain(|a| a.fingerprint != fp);
-        l.len() != before
+        let Some(p) = l.iter().position(|a| a.fingerprint == fp) else {
+            return DropOutcome::Unknown;
+        };
+        if l.len() == 1 {
+            return DropOutcome::Last;
+        }
+        l.remove(p);
+        DropOutcome::Dropped
     }
 
     pub fn holds(&self, fp: &str) -> bool {
@@ -294,6 +314,10 @@ impl ClientCertVerifier for HubVerifier {
         let info = cert_info(end_entity.as_ref()).map_err(|e| refuse(&e))?;
         if !info.client_auth {
             return Err(refuse("the certificate has no clientAuth key use"));
+        }
+        match info.not_after.duration_since(info.not_before) {
+            Ok(life) if life <= MAX_HUB_VALIDITY => {}
+            _ => return Err(refuse("the certificate's validity is longer than 7 days")),
         }
         match info.one(URI_INSTALLATION) {
             Some(i) if i == self.installation => {}

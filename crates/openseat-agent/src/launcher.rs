@@ -21,6 +21,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 /// How long the launcher has to say `hello` once it has connected.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -32,6 +33,8 @@ pub enum EnvError {
     LauncherMissing,
     /// The environment was handed over already, or the frame is too big.
     Refused(String),
+    /// The connection was cut or replaced by a higher epoch.
+    Cancelled,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +42,30 @@ pub enum StopError {
     LauncherMissing,
     /// No `stop_result` in time.
     NoAnswer,
+    /// The connection was cut or replaced by a higher epoch.
+    Cancelled,
+}
+
+/// Clears the values of an environment when it is dropped, on every path.
+struct Scrub(Frame);
+
+impl Drop for Scrub {
+    fn drop(&mut self) {
+        if let Frame::Env { entries } = &mut self.0 {
+            for e in entries {
+                zeroize::Zeroize::zeroize(&mut e.value);
+            }
+        }
+    }
+}
+
+/// Clears bytes when dropped.
+struct Scrubbed(Vec<u8>);
+
+impl Drop for Scrubbed {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
 }
 
 #[derive(Default)]
@@ -76,36 +103,34 @@ impl LauncherState {
             .env_handed
     }
 
-    async fn wait_connected(&self, timeout: Duration) -> bool {
-        let mut rx = self.connected.subscribe();
-        tokio::time::timeout(timeout, rx.wait_for(|c| *c))
-            .await
-            .is_ok_and(|r| r.is_ok())
-    }
-
-    fn writer(&self) -> Option<Arc<tokio::sync::Mutex<OwnedWriteHalf>>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writer
-            .clone()
-    }
-
-    /// Hands the environment to the launcher, once. Waits up to `timeout`
-    /// for the launcher to be there.
+    /// Hands the environment to the launcher, once, for the connection of
+    /// `epoch` with `token`. It waits up to the launcher timeout for the
+    /// launcher, and gives up at once if the connection is cut or a higher
+    /// epoch is admitted (C32). Whether the hand-over happens is decided
+    /// under the registry's lock, which `admit` takes too, so that an
+    /// environment of a replaced epoch is never delivered after its
+    /// successor was admitted.
     pub async fn hand_over_env(
         &self,
+        core: &Core,
+        epoch: u64,
+        token: &CancellationToken,
         entries: Vec<EnvEntry>,
-        timeout: Duration,
     ) -> Result<(), EnvError> {
-        if !self.wait_connected(timeout).await {
+        // The values are cleared on every way out of this function.
+        let frame = Scrub(Frame::Env { entries });
+        let mut bytes = Scrubbed(frame.0.encode().map_err(|e| {
+            EnvError::Refused(format!("the environment does not fit one frame: {e}"))
+        })?);
+        let mut rx = self.connected.subscribe();
+        let up = tokio::select! {
+            _ = token.cancelled() => return Err(EnvError::Cancelled),
+            r = tokio::time::timeout(core.cfg.launcher_timeout, rx.wait_for(|c| *c)) => r.is_ok_and(|r| r.is_ok()),
+        };
+        if !up {
             return Err(EnvError::LauncherMissing);
         }
-        let frame = Frame::Env { entries };
-        let bytes = frame.encode().map_err(|e| {
-            EnvError::Refused(format!("the environment does not fit one frame: {e}"))
-        })?;
-        let w = {
+        let committed = core.if_current(epoch, token, || {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if i.env_handed {
                 return Err(EnvError::Refused(
@@ -116,30 +141,39 @@ impl LauncherState {
                 return Err(EnvError::LauncherMissing);
             };
             i.env_handed = true;
-            w
+            Ok(w)
+        });
+        let w = match committed {
+            None => return Err(EnvError::Cancelled),
+            Some(r) => r?,
         };
-        let r = w.lock().await.write_all(&bytes).await;
-        let mut bytes = bytes;
-        zeroize::Zeroize::zeroize(&mut bytes);
-        if let Frame::Env { entries } = frame {
-            for mut e in entries {
-                zeroize::Zeroize::zeroize(&mut e.value);
-            }
-        }
+        let r = w.lock().await.write_all(&bytes.0).await;
+        bytes.0.fill(0);
         r.map_err(|_| EnvError::LauncherMissing)
     }
 
-    /// Tells the launcher to stop the workload and waits for what it did.
-    pub async fn stop(&self, grace_ms: u64) -> Result<StopResult, StopError> {
-        let Some(w) = self.writer() else {
-            return Err(StopError::LauncherMissing);
-        };
+    /// Tells the launcher to stop the workload and waits for what it did,
+    /// for the connection of `epoch` with `token`: nothing is sent once the
+    /// connection is replaced, and the wait ends with it.
+    pub async fn stop(
+        &self,
+        core: &Core,
+        epoch: u64,
+        token: &CancellationToken,
+        grace_ms: u64,
+    ) -> Result<StopResult, StopError> {
         let (tx, rx) = oneshot::channel();
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stops
-            .push(tx);
+        let committed = core.if_current(epoch, token, || {
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let w = i.writer.clone()?;
+            i.stops.push(tx);
+            Some(w)
+        });
+        let w = match committed {
+            None => return Err(StopError::Cancelled),
+            Some(None) => return Err(StopError::LauncherMissing),
+            Some(Some(w)) => w,
+        };
         let bytes = Frame::Stop { grace_ms }
             .encode()
             .map_err(|_| StopError::LauncherMissing)?;
@@ -149,9 +183,12 @@ impl LauncherState {
             .await
             .map_err(|_| StopError::LauncherMissing)?;
         let wait = Duration::from_millis(grace_ms) + Duration::from_secs(8);
-        match tokio::time::timeout(wait, rx).await {
-            Ok(Ok(r)) => Ok(r),
-            _ => Err(StopError::NoAnswer),
+        tokio::select! {
+            _ = token.cancelled() => Err(StopError::Cancelled),
+            r = tokio::time::timeout(wait, rx) => match r {
+                Ok(Ok(r)) => Ok(r),
+                _ => Err(StopError::NoAnswer),
+            },
         }
     }
 
@@ -180,7 +217,12 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let work = parent.join(format!(".agent-bind-{}", std::process::id()));
+    let mut r = [0u8; 8];
+    rustix::rand::getrandom(&mut r, rustix::rand::GetRandomFlags::empty())?;
+    let work = parent.join(format!(
+        ".agent-bind-{}",
+        r.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    ));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::DirBuilder::new().mode(0o700).create(&work)?;
     let tmp = work.join("s");
@@ -281,7 +323,9 @@ async fn run(core: Arc<Core>, stream: tokio::net::UnixStream) {
             Frame::Started { pid } => core.publish("started", json!({"pid": pid})),
             Frame::Out { stream, data } => {
                 if let Some(log) = &core.log {
-                    let _ = log.write(stream == wire::Stream::Errors, &data);
+                    // Waits when the writer is behind: the pressure reaches
+                    // the launcher's socket, and nothing else.
+                    log.write(stream == wire::Stream::Errors, data).await;
                 }
             }
             Frame::ExecFailed { errno, command } => {

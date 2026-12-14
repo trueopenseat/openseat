@@ -3,7 +3,7 @@
 
 use crate::config::AgentConfig;
 use crate::conn;
-use crate::core::{Core, Registry, Status};
+use crate::core::{Core, Preauth, Registry, Status};
 use crate::launcher::{self, LauncherState};
 use crate::listeners;
 use crate::logs::LogSink;
@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
@@ -131,9 +131,10 @@ pub async fn start(cfg: AgentConfig) -> io::Result<RunningAgent> {
     let log = Some(LogSink::open(cfg.log_dir.as_deref(), cfg.log_limit)?);
     let tcp = bind_agent_port(cfg.listen).await?;
     let addr = tcp.local_addr()?;
+    let own_inode = rustix::fs::fstat(&tcp).ok().map(|st| st.st_ino);
     let sock = launcher::bind(&cfg.launcher_socket)?;
 
-    let (bus, _) = broadcast::channel(64);
+    let (bus, _) = broadcast::channel(256);
     let core = Arc::new(Core {
         cfg: cfg.clone(),
         identity,
@@ -143,7 +144,8 @@ pub async fn start(cfg: AgentConfig) -> io::Result<RunningAgent> {
         bus,
         launcher: LauncherState::default(),
         log,
-        own_port: std::sync::atomic::AtomicU16::new(addr.port()),
+        own_inode,
+        hub_gen: watch::channel(0).0,
         shutdown: CancellationToken::new(),
     });
 
@@ -161,24 +163,25 @@ pub async fn start(cfg: AgentConfig) -> io::Result<RunningAgent> {
 }
 
 async fn accept_loop(core: Arc<Core>, tcp: TcpListener, acceptor: TlsAcceptor) {
-    let slots = Arc::new(Semaphore::new(core.cfg.max_connections));
+    let admitted = Arc::new(Semaphore::new(core.cfg.max_connections));
+    let pre = Preauth::new(core.cfg.max_preauth, core.cfg.max_preauth_per_ip);
     let next = AtomicU64::new(1);
     loop {
-        let (s, _) = tokio::select! {
+        let (s, peer) = tokio::select! {
             _ = core.shutdown.cancelled() => return,
             r = tcp.accept() => match r { Ok(x) => x, Err(_) => { tokio::time::sleep(std::time::Duration::from_millis(50)).await; continue } },
         };
         let _ = crate::mux::keep_alive(&s);
-        // More connections than the agent holds get nothing.
-        let Ok(permit) = slots.clone().try_acquire_owned() else {
+        // Handshakes that have shown no certificate have a small pool of
+        // their own, in all and per source address; more get nothing.
+        let Some(guard) = pre.enter(peer.ip()) else {
             drop(s);
             continue;
         };
         let id = next.fetch_add(1, Ordering::Relaxed);
-        let (core, acceptor) = (core.clone(), acceptor.clone());
+        let (core, acceptor, admitted) = (core.clone(), acceptor.clone(), admitted.clone());
         tokio::spawn(async move {
-            conn::serve(core, acceptor, s, id).await;
-            drop(permit);
+            conn::serve(core, acceptor, s, id, guard, admitted).await;
         });
     }
 }
@@ -186,7 +189,9 @@ async fn accept_loop(core: Arc<Core>, tcp: TcpListener, acceptor: TlsAcceptor) {
 /// Reads `/proc/net` at the start and then every `listener_poll`, and
 /// passes on each listening socket that is new (C62).
 async fn scan_loop(core: Arc<Core>) {
-    let own = core.own_port.load(Ordering::Relaxed);
+    let own = core.own_inode;
+    // What has been passed on, at most `MAX_NEW_PER_SCAN` new ones a scan;
+    // the rest follow on the next scans.
     let mut known: Vec<listeners::Listener> = Vec::new();
     let mut tick = tokio::time::interval(core.cfg.listener_poll);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -195,27 +200,42 @@ async fn scan_loop(core: Arc<Core>) {
         let now = tokio::task::spawn_blocking(move || listeners::scan(own))
             .await
             .unwrap_or_default();
-        for l in now.iter().filter(|l| !known.contains(l)) {
-            core.publish(
-                "listener",
-                json!({"proto": l.proto, "address": l.address, "port": l.port}),
-            );
+        // The state first, then the notices, so that a connection that
+        // starts in between sees the report with the listener or the
+        // notice, never neither (L4).
+        let fresh: Vec<listeners::Listener> = now
+            .iter()
+            .filter(|l| !known.contains(l))
+            .take(MAX_NEW_PER_SCAN)
+            .cloned()
+            .collect();
+        {
+            let mut st = core.status.lock().unwrap_or_else(|e| e.into_inner());
+            st.listeners = now.clone();
+            for l in &fresh {
+                let _ = core.bus.send((
+                    "listener",
+                    match json!({"proto": l.proto, "address": l.address, "port": l.port}) {
+                        serde_json::Value::Object(m) => m,
+                        _ => Default::default(),
+                    },
+                ));
+            }
         }
-        core.status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .listeners = now.clone();
-        known = now;
+        known.retain(|k| now.contains(k));
+        known.extend(fresh);
     }
 }
+
+/// The most `listener` notices one scan sends.
+const MAX_NEW_PER_SCAN: usize = 64;
 
 async fn sync_loop(core: Arc<Core>) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         tokio::select! { _ = core.shutdown.cancelled() => return, _ = tick.tick() => {} }
-        if core.log.is_some() {
-            let c = core.clone();
-            let _ = tokio::task::spawn_blocking(move || c.log.as_ref().map(LogSink::sync)).await;
+        if let Some(l) = &core.log {
+            l.request_sync();
         }
     }
 }
@@ -223,15 +243,24 @@ async fn sync_loop(core: Arc<Core>) {
 /// A build's connections to the package proxy: each becomes a `proxy`
 /// stream on the newest connection of the highest epoch (§4).
 async fn proxy_loop(core: Arc<Core>, l: TcpListener) {
+    // Well below the streams of one connection, so that a build cannot use
+    // them up and tear the connection down (M3).
+    let slots = Arc::new(Semaphore::new(core.cfg.max_proxy_connections));
     loop {
         let s: TcpStream = tokio::select! {
             _ = core.shutdown.cancelled() => return,
             r = l.accept() => match r { Ok((s, _)) => s, Err(_) => continue },
         };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(s);
+            continue;
+        };
         let core = core.clone();
         tokio::spawn(async move {
-            // No connection of the Hub: nothing to carry it to.
-            let Some((control, token)) = core.newest_control() else {
+            let _permit = permit;
+            // With no connection of the Hub, the build's connection waits
+            // for one, up to `proxy_hub_wait`.
+            let Some((control, token)) = wait_for_hub(&core).await else {
                 return;
             };
             let Ok(mut stream) = control.open_stream().await else {
@@ -243,5 +272,20 @@ async fn proxy_loop(core: Arc<Core>, l: TcpListener) {
             }
             conn::copy(&token, stream, s).await;
         });
+    }
+}
+
+async fn wait_for_hub(core: &Arc<Core>) -> Option<(crate::mux::Control, CancellationToken)> {
+    let mut rx = core.hub_gen.subscribe();
+    let deadline = tokio::time::Instant::now() + core.cfg.proxy_hub_wait;
+    loop {
+        if let Some(h) = core.newest_control() {
+            return Some(h);
+        }
+        tokio::select! {
+            _ = core.shutdown.cancelled() => return None,
+            _ = tokio::time::sleep_until(deadline) => return None,
+            r = rx.changed() => if r.is_err() { return None },
+        }
     }
 }

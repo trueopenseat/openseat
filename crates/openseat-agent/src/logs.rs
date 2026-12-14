@@ -6,15 +6,28 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use tokio::sync::{mpsc, oneshot};
 
 /// Generations kept: the file, then `.1`, then `.2`.
 const GENERATIONS: u32 = 3;
 
+/// The log, written by a thread of its own (M5): a slow volume or a
+/// back-pressured stdout holds up that thread and, through the bounded
+/// queue, the read of the launcher's socket, and nothing else in the agent.
 pub struct LogSink {
-    inner: Mutex<Inner>,
+    tx: mpsc::Sender<Cmd>,
 }
+
+enum Cmd {
+    Data { errors: bool, data: Vec<u8> },
+    Sync,
+    Flush(oneshot::Sender<()>),
+}
+
+/// Pieces that wait for the writer at most.
+const QUEUE: usize = 64;
 
 struct Inner {
     dir: Option<PathBuf>,
@@ -30,7 +43,12 @@ pub const LOG_NAME: &str = "instance.log";
 
 impl LogSink {
     /// Opens the log in `dir` (created if missing, mode 0700), never
-    /// following a link at the file's name.
+    /// following a link at the file's name, and starts the writer thread.
+    ///
+    /// TODO(6.1-A2 merged): this rotation is a placeholder. Switch to
+    /// `openseat_shim::outlog`, which has the rotation of C30 / S4 C96
+    /// (the last bytes that hold data, three generations), once both
+    /// pieces are merged.
     pub fn open(dir: Option<&Path>, limit: u64) -> io::Result<LogSink> {
         let mut inner = Inner {
             dir: dir.map(Path::to_path_buf),
@@ -43,6 +61,7 @@ impl LogSink {
         };
         if let Some(d) = dir {
             std::fs::create_dir_all(d)?;
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
             inner.file = Some(open_log(&d.join(LOG_NAME))?);
             inner.size = inner
                 .file
@@ -51,30 +70,46 @@ impl LogSink {
                 .transpose()?
                 .unwrap_or(0);
         }
-        Ok(LogSink {
-            inner: Mutex::new(inner),
-        })
+        let (tx, mut rx) = mpsc::channel::<Cmd>(QUEUE);
+        std::thread::Builder::new()
+            .name("openseat-log".into())
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        Cmd::Data { errors, data } => {
+                            inner.echo(errors, &data);
+                            let _ = inner.append(&data);
+                        }
+                        Cmd::Sync => inner.sync(),
+                        Cmd::Flush(done) => {
+                            inner.sync();
+                            let _ = done.send(());
+                        }
+                    }
+                }
+                inner.sync();
+            })?;
+        Ok(LogSink { tx })
     }
 
-    /// Appends output. `errors` says it came from the workload's error
-    /// stream. A failure to write the file is returned and does not stop
-    /// the echo.
-    pub fn write(&self, errors: bool, data: &[u8]) -> io::Result<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.echo(errors, data);
-        g.append(data)
+    /// Queues output. `errors` says it came from the workload's error
+    /// stream. Waits while the queue is full: the pressure reaches the
+    /// launcher's socket.
+    pub async fn write(&self, errors: bool, data: Vec<u8>) {
+        let _ = self.tx.send(Cmd::Data { errors, data }).await;
     }
 
-    /// Makes what was written durable. Called once a second.
-    pub fn sync(&self) -> io::Result<()> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !g.dirty {
-            return Ok(());
-        }
-        g.dirty = false;
-        match &g.file {
-            Some(f) => f.sync_data(),
-            None => Ok(()),
+    /// Asks for a sync. Called once a second; dropped if the queue is full
+    /// (the next one follows).
+    pub fn request_sync(&self) {
+        let _ = self.tx.try_send(Cmd::Sync);
+    }
+
+    /// Waits until everything queued is written and synced.
+    pub async fn flush(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Cmd::Flush(tx)).await.is_ok() {
+            let _ = rx.await;
         }
     }
 }
@@ -89,6 +124,15 @@ fn open_log(path: &Path) -> io::Result<File> {
 }
 
 impl Inner {
+    fn sync(&mut self) {
+        if self.dirty {
+            self.dirty = false;
+            if let Some(f) = &self.file {
+                let _ = f.sync_data();
+            }
+        }
+    }
+
     fn echo(&mut self, errors: bool, data: &[u8]) {
         if self.echo_stopped {
             return;
@@ -158,22 +202,26 @@ impl Inner {
 mod tests {
     use super::*;
 
-    #[test]
-    fn output_is_kept_bounded_and_rotated() {
+    #[tokio::test]
+    async fn output_is_kept_bounded_and_rotated() {
         let d = tempfile::tempdir().unwrap();
-        let log = LogSink::open(Some(d.path()), 10).unwrap();
-        log.write(false, b"0123456789abcde").unwrap();
-        log.write(true, b"XY").unwrap();
-        log.sync().unwrap();
-        let cur = std::fs::read(d.path().join(LOG_NAME)).unwrap();
-        let g1 = std::fs::read(d.path().join(format!("{LOG_NAME}.1"))).unwrap();
+        let log = LogSink::open(Some(d.path().join("log").as_path()), 10).unwrap();
+        let dir = d.path().join("log");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o700);
+        log.write(false, b"0123456789abcde".to_vec()).await;
+        log.write(true, b"XY".to_vec()).await;
+        log.flush().await;
+        let cur = std::fs::read(dir.join(LOG_NAME)).unwrap();
+        let g1 = std::fs::read(dir.join(format!("{LOG_NAME}.1"))).unwrap();
         assert_eq!(g1, b"0123456789");
         assert_eq!(cur, b"abcdeXY");
         for i in 0..40 {
-            log.write(false, format!("line {i}\n").as_bytes()).unwrap();
+            log.write(false, format!("line {i}\n").into_bytes()).await;
         }
-        assert!(d.path().join(format!("{LOG_NAME}.2")).exists());
-        assert!(!d.path().join(format!("{LOG_NAME}.3")).exists());
+        log.flush().await;
+        assert!(dir.join(format!("{LOG_NAME}.2")).exists());
+        assert!(!dir.join(format!("{LOG_NAME}.3")).exists());
     }
 
     #[test]

@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const USER: &str = "ostest";
@@ -78,6 +79,8 @@ struct Run {
     auth: TestAuthority,
     _tmp: tempfile::TempDir,
     runner: Vec<String>,
+    /// Everything the agent wrote to its own stdout and stderr.
+    output: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Drop for Run {
@@ -136,12 +139,26 @@ fn spawn_agent() -> Result<Run, String> {
     let mut all: Vec<&str> = args.to_vec();
     all.extend(["--authority", &pem]);
     let mut cmd = command(&runner, bin.to_str().unwrap(), &all);
-    cmd.stderr(Stdio::piped()).stdout(Stdio::null());
+    cmd.stderr(Stdio::piped()).stdout(Stdio::piped());
     let mut child = cmd.spawn().expect("the agent starts");
     let pid = child.id();
     let mut lines = BufReader::new(child.stderr.take().unwrap());
+    let output = Arc::new(Mutex::new(Vec::<u8>::new()));
     let mut line = String::new();
     lines.read_line(&mut line).unwrap();
+    output.lock().unwrap().extend_from_slice(line.as_bytes());
+    {
+        let (mut out, sink) = (child.stdout.take().unwrap(), output.clone());
+        std::thread::spawn(move || {
+            let mut b = [0u8; 4096];
+            while let Ok(n) = std::io::Read::read(&mut out, &mut b) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&b[..n]);
+            }
+        });
+    }
     // `openseat-agent: listening on 127.0.0.1:PORT fingerprint HEX`
     let rest = line
         .split("listening on ")
@@ -150,10 +167,12 @@ fn spawn_agent() -> Result<Run, String> {
     let mut it = rest.split_whitespace();
     let addr: SocketAddr = it.next().unwrap().parse().unwrap();
     let fingerprint = it.nth(1).unwrap().to_owned();
-    // Keep draining the agent's own output.
+    // Keep draining the agent's own output, and keep it.
+    let sink = output.clone();
     std::thread::spawn(move || {
         let mut s = String::new();
         while lines.read_line(&mut s).unwrap_or(0) > 0 {
+            sink.lock().unwrap().extend_from_slice(s.as_bytes());
             s.clear();
         }
     });
@@ -166,6 +185,7 @@ fn spawn_agent() -> Result<Run, String> {
         auth,
         _tmp: tmp,
         runner,
+        output,
     })
 }
 
@@ -344,6 +364,15 @@ async fn the_environment_is_on_no_file() {
         Err(_) => {
             println!("the agent's descriptors are not visible to this user (as they should not be)")
         }
+    }
+    // Nor in what the agent wrote to its own stdout and stderr (M6).
+    {
+        let out = run.output.lock().unwrap();
+        assert!(!out.is_empty(), "the agent's own output was captured");
+        assert!(
+            !contains(&out, needle),
+            "the secret is in the agent's output"
+        );
     }
     if let Ok(env) = std::fs::read(format!("/proc/{}/environ", run.pid)) {
         assert!(!contains(&env, needle));

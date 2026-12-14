@@ -158,11 +158,18 @@ async fn a_bad_environment_is_refused() {
             .unwrap();
         assert_eq!(r["code"], "agent.bad_message", "{name}: {r:?}");
     }
-    // One entry above the launcher socket's frame size.
+    // Raw values above the environment file's 1 MiB are refused, and the
+    // refusal does not use up the hand-over.
     let _l = rig.launcher().await;
-    let big = vec![b'x'; 70_000];
+    let big = vec![b'x'; 1024 * 1024 + 1];
     let r = hub
         .request(json!({"type": "env", "entries": [{"name": "BIG", "value": b64(&big)}]}))
+        .await
+        .unwrap();
+    assert_eq!(r["code"], "agent.bad_message", "{r:?}");
+    let half = vec![b'y'; 600 * 1024];
+    let r = hub
+        .request(json!({"type": "env", "entries": [{"name": "A", "value": b64(&half)}, {"name": "B", "value": b64(&half)}]}))
         .await
         .unwrap();
     assert_eq!(r["code"], "agent.bad_message", "{r:?}");
@@ -439,9 +446,11 @@ async fn a_listener_beyond_loopback_is_reported_within_ten_seconds() {
         (m["proto"].clone(), m["address"].clone()),
         (json!("tcp"), json!("0.0.0.0"))
     );
+    // The design bound: one poll (10 s) plus the time one scan takes, which
+    // is a few milliseconds; half a second of slack covers a loaded host.
     assert!(
-        start.elapsed() <= Duration::from_secs(11),
-        "within 10 s ({:?})",
+        start.elapsed() <= Duration::from_secs(10) + Duration::from_millis(500),
+        "within 10 s plus one scan ({:?})",
         start.elapsed()
     );
     let m = hub
@@ -469,4 +478,26 @@ async fn a_listener_beyond_loopback_is_reported_within_ten_seconds() {
         "the agent's own port is not reported"
     );
     drop((exposed, loopback, udp));
+}
+
+#[tokio::test]
+async fn an_environment_of_one_mebibyte_goes_through_end_to_end() {
+    let rig = Rig::new().await;
+    let (mut hub, _) = rig.hub(MEMBER, 1).await;
+    let mut l = rig.launcher().await;
+    let big = vec![b'z'; 1024 * 1024];
+    // The frame is larger than the socket's buffer: read it as it is written.
+    let id = hub
+        .send(json!({"type": "env", "entries": [{"name": "BIG", "value": b64(&big)}]}))
+        .await
+        .unwrap();
+    let Frame::Env { entries } = read_launcher_frame(&mut l).await.unwrap() else {
+        panic!("not env")
+    };
+    assert_eq!(entries[0].value.len(), 1024 * 1024);
+    let r = hub
+        .recv_where(WAIT, |m| m.get("re").and_then(|v| v.as_u64()) == Some(id))
+        .await
+        .unwrap();
+    assert_eq!(msg_type(&r), "ok", "{r:?}");
 }

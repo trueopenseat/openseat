@@ -40,12 +40,25 @@ pub struct AgentConfig {
     pub launcher_timeout: Duration,
     /// How often `/proc/net` is read (C62).
     pub listener_poll: Duration,
-    /// From the first byte to the end of the TLS handshake.
+    /// From the first byte to the end of the TLS handshake. A peer that has
+    /// not yet shown a certificate holds a slot of the small pool of
+    /// unauthenticated handshakes for at most this long.
     pub handshake_timeout: Duration,
+    /// Unauthenticated handshakes at once, in all (M1).
+    pub max_preauth: usize,
+    /// Of them, from one source address.
+    pub max_preauth_per_ip: usize,
     /// From the handshake to the first message.
     pub hello_timeout: Duration,
-    /// Connections at once (handshaking or open).
+    /// Authenticated connections at once. They have slots of their own, so
+    /// that peers that never get past the handshake cannot take them.
     pub max_connections: usize,
+    /// Connections of a build to the package proxy at once. Well below the
+    /// streams one yamux connection holds, so that they cannot use them up.
+    pub max_proxy_connections: usize,
+    /// How long a build's proxy connection waits for a connection of the Hub
+    /// when the agent has none, before it is closed.
+    pub proxy_hub_wait: Duration,
 }
 
 impl AgentConfig {
@@ -68,9 +81,13 @@ impl AgentConfig {
             proxy_port: None,
             launcher_timeout: Duration::from_secs(60),
             listener_poll: Duration::from_secs(10),
-            handshake_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(3),
+            max_preauth: 16,
+            max_preauth_per_ip: 4,
             hello_timeout: Duration::from_secs(10),
             max_connections: 32,
+            max_proxy_connections: 64,
+            proxy_hub_wait: Duration::from_secs(120),
         }
     }
 }

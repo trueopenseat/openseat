@@ -89,6 +89,14 @@ async fn a_certificate_that_breaks_a_rule_gets_nothing() {
             },
         ),
         (
+            "validity longer than 7 days",
+            HubCertSpec {
+                valid_from_secs: -3600,
+                valid_until_secs: 8 * 24 * 3600,
+                ..base.clone()
+            },
+        ),
+        (
             "two members",
             HubCertSpec {
                 extra_uris: vec!["openseat:member:other".into()],
@@ -279,7 +287,7 @@ async fn hostile_frames_on_the_control_stream_end_the_connection() {
     let frames: Vec<(&str, Vec<u8>)> = vec![
         (
             "oversize length",
-            (2u32 * 1024 * 1024).to_be_bytes().to_vec(),
+            (3u32 * 1024 * 1024).to_be_bytes().to_vec(),
         ),
         ("not JSON", [&5u32.to_be_bytes()[..], b"hello"].concat()),
         ("a JSON array", [&2u32.to_be_bytes()[..], b"[]"].concat()),

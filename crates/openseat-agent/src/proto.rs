@@ -13,6 +13,12 @@ pub const VERSION: u64 = 1;
 /// The most a frame holds.
 pub const MAX_FRAME: usize = 1024 * 1024;
 
+/// The most an `env` message holds: the environment's raw values are at
+/// most 1 MiB, which base64 and JSON bring to under 2 MiB. After `hello`
+/// the connection reads frames up to this size, and refuses any other
+/// message above [`MAX_FRAME`].
+pub const MAX_ENV_FRAME: usize = 2 * 1024 * 1024;
+
 pub const ERR_EPOCH_LOWER: &str = "agent.epoch_lower";
 pub const ERR_WRONG_INSTANCE: &str = "agent.wrong_instance";
 pub const ERR_BAD_MESSAGE: &str = "agent.bad_message";
@@ -54,6 +60,14 @@ impl From<io::Error> for ProtoError {
 /// Reads one frame's raw bytes. The length is judged before anything is
 /// allocated for it.
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, ProtoError> {
+    read_frame_max(r, MAX_FRAME).await
+}
+
+/// As [`read_frame`], with another limit.
+pub async fn read_frame_max<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> Result<Vec<u8>, ProtoError> {
     let mut h = [0u8; 4];
     let mut got = 0;
     while got < 4 {
@@ -68,7 +82,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, Prot
         got += n;
     }
     let len = u32::from_be_bytes(h) as usize;
-    if len > MAX_FRAME {
+    if len > max {
         return Err(ProtoError::TooLarge(len));
     }
     let mut buf = Vec::new();
@@ -81,9 +95,21 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>, Prot
 
 /// Reads one message: a frame that is one JSON object.
 pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Map<String, Value>, ProtoError> {
-    let buf = read_frame(r).await?;
-    match serde_json::from_slice::<Value>(&buf) {
-        Ok(Value::Object(m)) => Ok(m),
+    read_msg_max(r, MAX_FRAME).await.map(|(m, _)| m)
+}
+
+/// As [`read_msg`], with another limit; also returns the frame's size.
+/// The bytes read are cleared once parsed: an environment passes here.
+pub async fn read_msg_max<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> Result<(Map<String, Value>, usize), ProtoError> {
+    let mut buf = read_frame_max(r, max).await?;
+    let n = buf.len();
+    let parsed = serde_json::from_slice::<Value>(&buf);
+    zeroize::Zeroize::zeroize(&mut buf);
+    match parsed {
+        Ok(Value::Object(m)) => Ok((m, n)),
         Ok(_) => Err(ProtoError::Bad("a frame is one JSON object".into())),
         Err(e) => Err(ProtoError::Bad(format!("not JSON: {e}"))),
     }
