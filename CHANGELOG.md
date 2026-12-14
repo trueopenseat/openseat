@@ -8,6 +8,17 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Isolation check of the host tests, and the `tar` entry (C156, C167)
+
+- A unit test fixes that the root of the Hub socket directories
+  (`Layout::hub_socket_root`) follows the namespace's runtime directory.
+  The directory `h/u1` that the end-of-run check found under
+  `/run/openseat` was not made by a test or by the product: it is made, as
+  the installed Hub's user, by section Z of `tests/research/podman-step0b.sh`
+  (a rehearsal of the installed layout); it is not part of the host tests.
+- `docs/troubleshooting.md` names the effect of `RestrictSUIDSGID=yes` on a
+  GNU `tar` that needs `openat2` (Ubuntu 26.04) and the way round (C167).
+
 ### A namespace for the systemd kind: host tests beside an installed Hub (C156)
 
 - New key `isolation.namespace` (absent by default; 1-8 small letters or

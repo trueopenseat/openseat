@@ -578,6 +578,29 @@ mod tests {
         assert_eq!(layout.prefix(), &prefix);
     }
 
+    /// The root of the Hub socket directories is below the installation's
+    /// own runtime directory: a namespace never reaches `/run/openseat/h`
+    /// (C156(5)).
+    #[test]
+    fn the_hub_socket_root_follows_the_namespace() {
+        let instance = InstanceId::new();
+        let default = Layout::for_prefix("/d", &Prefix::default());
+        assert_eq!(default.hub_socket_root(), Path::new("/run/openseat/h"));
+        for name in ["t", "hostile", "t1"] {
+            let layout = Layout::for_prefix("/d", &namespaced(name));
+            let root = Path::new("/run")
+                .join(format!("openseat-ns-{name}"))
+                .join("h");
+            assert_eq!(layout.hub_socket_root(), root);
+            assert_eq!(
+                layout.hub_socket_dir(&instance),
+                root.join(instance.as_str())
+            );
+            assert!(layout.hub_socket(&instance).starts_with(&root));
+            assert!(!layout.hub_socket(&instance).starts_with("/run/openseat/"));
+        }
+    }
+
     /// A name of each kind round-trips under its own prefix and is not the
     /// Hub's under any other: the default's, and two namespaces.
     #[test]
