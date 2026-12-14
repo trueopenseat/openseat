@@ -1247,7 +1247,6 @@ mod tests {
         assert!(!sockets.is_bound(&relayed));
         let refused = ask_pinned(&sockets, &relayed, GET_SPACE).await.unwrap_err();
         assert_eq!(refused, PinnedRefusal::NotBound);
-        // A local socket still refuses another user's connection.
         sockets.release(&local);
     }
 

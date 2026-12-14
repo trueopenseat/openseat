@@ -34,7 +34,9 @@ See the status and the known limitations in the [README](./README.md).
   `image_pull_secrets`, `pod_template_file`, `start_timeout_floor`, and
   the required `max_instances` and `max_memory`) are read and checked. A
   Hub with such an entry does not start yet: the kind is built by a later
-  piece of stage 6.
+  piece of stage 6. The default of `require` for the kind (design §1) is
+  applied by piece 6.1-D1, with the kind. A `kubernetes` backend must
+  declare the whole remote set, and two entries may not share a namespace.
 
 ### R document fixtures refreshed; the other browser programs choose a browser
 

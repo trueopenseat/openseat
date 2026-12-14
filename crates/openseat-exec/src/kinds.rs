@@ -288,6 +288,9 @@ pub fn check_declarations(kind: BackendKind, caps: &Capabilities) -> Result<(), 
                 refused.push("`location = remote` needs `listen = tcp`, to the agent");
             }
         } else {
+            refused.push(
+                "kind `kubernetes` must declare `location = remote`, `listen = tcp` and `storage = volume`",
+            );
             if tcp {
                 refused.push("`listen = tcp` needs `location = remote`");
             }
@@ -384,7 +387,9 @@ mod tests {
         for kind in OTHER_KINDS {
             assert!(check_declarations(kind, &accepted).is_ok());
         }
-        assert!(check_declarations(BackendKind::Kubernetes, &accepted).is_ok());
+        // `kubernetes` must declare the whole set: the bare one is refused.
+        let err = check_declarations(BackendKind::Kubernetes, &accepted).unwrap_err();
+        assert!(err.contains("must declare `location = remote`"), "{err}");
     }
 
     #[test]

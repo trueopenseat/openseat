@@ -1007,7 +1007,8 @@ pub struct BackendConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publishers: Vec<String>,
     /// The protections it must have. Without it a `systemd` entry takes
-    /// `isolation.require` and any other kind requires none.
+    /// `isolation.require` and any other kind requires none (the default
+    /// of a `kubernetes` entry, design §1, is applied by piece 6.1-D1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require: Option<Vec<Protection>>,
     /// The budget of a kind that counts its own capacity: instances.
@@ -1063,7 +1064,9 @@ pub const KUBERNETES_BUILD_UIDS: (u32, u32) = (170_000, 170_999);
 /// The default `start_timeout_floor` of a `kubernetes` entry.
 pub const KUBERNETES_START_TIMEOUT_FLOOR: Duration = Duration::from_mins(3);
 
-/// The largest base pod definition (C16), in bytes.
+/// The largest base pod definition (C16), in bytes. Enforced where the
+/// file is read, by the kind (piece 6.1-D1); the configuration only checks
+/// the path.
 pub const KUBERNETES_POD_TEMPLATE_MAX: u64 = 64 * 1024;
 
 impl BackendConfig {
@@ -1096,7 +1099,10 @@ impl BackendConfig {
         self.space_uids.unwrap_or(KUBERNETES_SPACE_UIDS)
     }
 
-    /// The build ids of a `kubernetes` entry, its own or the default.
+    /// The build ids of a `kubernetes` entry, its own or the default. Two
+    /// entries default to the same range, so the allocator of build ids in
+    /// piece 6.1 must count across every `kubernetes` entry of the Hub
+    /// (C18), not within one.
     pub fn kubernetes_build_uids(&self) -> (u32, u32) {
         self.build_uids.unwrap_or(KUBERNETES_BUILD_UIDS)
     }
@@ -2681,24 +2687,30 @@ fn is_path_segment(text: &str) -> bool {
 
 /// Whether `name` is a plain system user name: lower-case letters, digits,
 /// `-` and `_`, starting with a letter, at most 32 characters.
+/// A DNS label as the cluster takes it: lower-case letters, digits and
+/// `-`, at most 63 characters, not starting or ending with `-`.
+fn is_dns_label(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    edge(bytes.first())
+        && edge(bytes.last())
+        && name.len() <= 63
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// A DNS subdomain, for a claim or a secret: labels apart by `.`, each a
+/// label, at most 253 characters in all.
+fn is_dns_name(name: &str) -> bool {
+    name.len() <= 253 && name.split('.').all(is_dns_label)
+}
+
 /// Whether `name` can name a backend, or an image of one: a label of a
 /// host name in lower case. Lower-case letters, digits and single `-`, at
 /// most 63 bytes, starting with a letter and ending with a letter or a
 /// digit, so that it is never read as an option and never differs from
 /// another name by case alone.
-/// A name the cluster accepts for a namespace, a claim or a secret: a DNS
-/// subdomain.
-fn is_dns_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    edge(bytes.first())
-        && edge(bytes.last())
-        && name.len() <= 253
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
-}
-
 pub fn is_backend_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     matches!(bytes.first(), Some(b'a'..=b'z'))
@@ -4086,6 +4098,7 @@ impl HubConfig {
     /// passes here is refused at start until then.
     fn validate_kubernetes(&self) -> Check {
         let mut space_uids = None;
+        let mut namespaces = std::collections::HashSet::new();
         for backend in &self.backends {
             let key = format!("backends[{}]", backend.name);
             if backend.kind != BackendKind::Kubernetes {
@@ -4114,17 +4127,23 @@ impl HubConfig {
                     "is required for a backend of kind `kubernetes`",
                 )?;
             }
-            for (field, value) in [
-                ("namespace", backend.namespace.as_deref()),
-                ("volume_claim", backend.volume_claim.as_deref()),
-            ] {
-                let value = value.unwrap_or_default();
-                ensure(
-                    is_dns_name(value),
-                    &format!("{key}.{field}"),
-                    "must be a name the cluster accepts: lower-case letters, digits, `-` and `.`, starting and ending with a letter or a digit, at most 253 characters",
-                )?;
-            }
+            let namespace = backend.namespace.as_deref().unwrap_or_default();
+            ensure(
+                is_dns_label(namespace),
+                &format!("{key}.namespace"),
+                "must be a name the cluster accepts for a namespace: lower-case letters, digits and `-`, at most 63 characters, not starting or ending with `-`",
+            )?;
+            // One backend, one namespace (C28).
+            ensure(
+                namespaces.insert(namespace),
+                &format!("{key}.namespace"),
+                "is the namespace of another `kubernetes` backend; one backend has one namespace",
+            )?;
+            ensure(
+                is_dns_name(backend.volume_claim.as_deref().unwrap_or_default()),
+                &format!("{key}.volume_claim"),
+                "must be a name the cluster accepts: DNS labels of lower-case letters, digits and `-` apart by `.`, at most 253 characters",
+            )?;
             for secret in &backend.image_pull_secrets {
                 ensure(
                     is_dns_name(secret),
@@ -7247,6 +7266,17 @@ path = "/usr/bin/python3.12"
             kubernetes("")
         );
         HubConfig::parse(&second).unwrap();
+        // One backend, one namespace (C28); a namespace is a label.
+        refused(
+            &second.replace("namespace = \"two\"", "namespace = \"openseat-content\""),
+            "backends[k8s-two].namespace",
+            "another `kubernetes` backend",
+        );
+        refused(
+            &kubernetes("").replace("openseat-content", "a.b"),
+            "backends[k8s].namespace",
+            "namespace",
+        );
         refused(
             &format!("{second}space_uids = [200000, 200100]\n"),
             "backends[k8s-two].space_uids",
