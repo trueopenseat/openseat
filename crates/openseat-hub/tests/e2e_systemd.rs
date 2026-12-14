@@ -234,7 +234,7 @@ fn ready_instance(hub: &Hub, space: &str) -> String {
 /// Hub's nor root, in the network namespace its own network unit holds.
 /// Returns the unit's user.
 fn assert_sandboxed_unit(host: &HubConfig, instance: &str) -> u32 {
-    let unit = common::host_unit('i', &instance);
+    let unit = common::host_unit('i', instance);
     let shown = systemctl(&[
         "show",
         &unit,
@@ -280,7 +280,7 @@ fn assert_sandboxed_unit(host: &HubConfig, instance: &str) -> u32 {
 fn delete_space(hub: &Hub, space: &str, instance: &str) {
     hub.cli("admin", None, &["delete", "--space", space, "--yes"], None)
         .ok();
-    let unit = common::host_unit('i', &instance);
+    let unit = common::host_unit('i', instance);
     hub.wait_for(
         "the deleted space's unit to stop",
         Duration::from_secs(60),
@@ -1620,7 +1620,7 @@ fn each_user_is_served_from_a_unit_of_their_own_that_survives_a_restart_of_the_h
     )
     .ok();
     for instance in &instances {
-        let unit = common::host_unit('i', &instance);
+        let unit = common::host_unit('i', instance);
         hub.wait_for("the units to stop", Duration::from_secs(60), || {
             let state = systemctl(&["show", &unit, "-p", "ActiveState", "-p", "LoadState"]);
             (state.contains("ActiveState=inactive") || state.contains("LoadState=not-found"))
