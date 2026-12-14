@@ -2,7 +2,7 @@
 //! into a backend. Nothing else names a kind's type or matches on its
 //! `BackendKind`.
 
-use crate::backend::{Capabilities, ListenMode, Location, Protection, Storage};
+use crate::backend::{Capabilities, Capacity, FileWork, ListenMode, Location, Protection, Storage};
 use crate::env::{BuildSettings, BuildSlots};
 use crate::process::ProcessBackend;
 use crate::process::ProcessOptions;
@@ -67,8 +67,9 @@ pub fn helper_socket(
 fn served_by_helper(kind: BackendKind) -> bool {
     match kind {
         BackendKind::Systemd => true,
-        // The kind talks to Podman's socket; the helper has no part in it.
-        BackendKind::Process | BackendKind::Podman => false,
+        // The kind talks to Podman's socket, and the other to a cluster's
+        // API and the agents in its pods; the helper has no part in either.
+        BackendKind::Process | BackendKind::Podman | BackendKind::Kubernetes => false,
         #[cfg(feature = "test-kind")]
         BackendKind::Test => false,
     }
@@ -80,8 +81,9 @@ fn served_by_helper(kind: BackendKind) -> bool {
 pub fn runs_as_hub_user(entry: &BackendConfig) -> bool {
     match entry.kind {
         BackendKind::Process => true,
-        // Containers run under the runtime user's id mapping (C76).
-        BackendKind::Systemd | BackendKind::Podman => false,
+        // Containers run under the runtime user's id mapping (C76), and
+        // pods under the ids of the entry's ranges (stage 6, C18).
+        BackendKind::Systemd | BackendKind::Podman | BackendKind::Kubernetes => false,
         #[cfg(feature = "test-kind")]
         BackendKind::Test => false,
     }
@@ -92,7 +94,10 @@ pub fn runs_as_hub_user(entry: &BackendConfig) -> bool {
 /// test builds. Never in a release build.
 pub fn given_by_test(entry: &BackendConfig) -> bool {
     match entry.kind {
-        BackendKind::Systemd | BackendKind::Process | BackendKind::Podman => false,
+        BackendKind::Systemd
+        | BackendKind::Process
+        | BackendKind::Podman
+        | BackendKind::Kubernetes => false,
         #[cfg(feature = "test-kind")]
         BackendKind::Test => true,
     }
@@ -168,6 +173,15 @@ pub fn make(
             podman_settings(config, entry, layout, builds, slots, observe, run_log_limit)?,
             records,
         )),
+        // Configured and checked since piece 6.0-A; the kind itself is
+        // built in piece 6.1-D1.
+        BackendKind::Kubernetes => {
+            return Err(format!(
+                "the backend `{}` is of kind `kubernetes`, which this build configures but \
+                 cannot run yet (built in 6.1-D1)",
+                entry.name
+            ));
+        }
         // The kind that only test builds have is never built here: the
         // test gives its fake (`startup::build_with_backends`).
         #[cfg(feature = "test-kind")]
@@ -179,7 +193,7 @@ pub fn make(
             ));
         }
     };
-    check_declarations(&backend.capabilities())
+    check_declarations(entry.kind, &backend.capabilities())
         .map_err(|why| format!("the backend `{}`: {why}", entry.name))?;
     Ok(backend)
 }
@@ -230,11 +244,17 @@ pub fn podman_settings(
     })
 }
 
-/// Refuses what a kind may declare but this stage cannot serve: a backend
-/// that runs elsewhere, instances that listen over TCP, and storage the
-/// backend mounts. Names each.
-pub fn check_declarations(caps: &Capabilities) -> Result<(), String> {
-    let mut refused = Vec::new();
+/// Refuses what a kind may declare but the Hub cannot serve for it: a
+/// backend that runs elsewhere, instances that listen over TCP, and
+/// storage the backend mounts. Names each.
+///
+/// The three belong to the `kubernetes` kind (stage 6, C23) and to it
+/// alone, and only together: `location = remote` needs `storage = volume`,
+/// `capacity = own`, `file_work = workload` and `listen_modes` with `tcp`
+/// (to the agent), and `listen = tcp` and `storage = volume` need
+/// `location = remote`. Every other kind is refused all three, by name.
+pub fn check_declarations(kind: BackendKind, caps: &Capabilities) -> Result<(), String> {
+    let mut refused: Vec<&str> = Vec::new();
     let left_out: Vec<&str> = Protection::ALL
         .into_iter()
         .filter(|p| caps.report(*p).is_none())
@@ -250,14 +270,44 @@ pub fn check_declarations(caps: &Capabilities) -> Result<(), String> {
     if caps.listen_modes.is_empty() {
         refused.push("no way to listen: an instance must listen somewhere the Hub connects to");
     }
-    if caps.location == Location::Remote {
-        refused.push("`location = remote`: only backends on the Hub's own host are served");
-    }
-    if caps.listen_modes.contains(&ListenMode::Tcp) {
-        refused.push("`listen = tcp`: instances listen on a Unix socket only");
-    }
-    if caps.storage == Storage::Volume {
-        refused.push("`storage = volume`: only directories on the Hub's host are served");
+    let remote = caps.location == Location::Remote;
+    let tcp = caps.listen_modes.contains(&ListenMode::Tcp);
+    let volume = caps.storage == Storage::Volume;
+    if kind == BackendKind::Kubernetes {
+        if remote {
+            if !volume {
+                refused.push("`location = remote` needs `storage = volume`");
+            }
+            if caps.capacity != Capacity::Own {
+                refused.push("`location = remote` needs `capacity = own`");
+            }
+            if caps.file_work != FileWork::Workload {
+                refused.push("`location = remote` needs `file_work = workload`");
+            }
+            if !tcp {
+                refused.push("`location = remote` needs `listen = tcp`, to the agent");
+            }
+        } else {
+            refused.push(
+                "kind `kubernetes` must declare `location = remote`, `listen = tcp` and `storage = volume`",
+            );
+            if tcp {
+                refused.push("`listen = tcp` needs `location = remote`");
+            }
+            if volume {
+                refused.push("`storage = volume` needs `location = remote`");
+            }
+        }
+    } else {
+        if remote {
+            refused.push("`location = remote`: only backends on the Hub's own host are served");
+        }
+        if tcp {
+            refused.push("`listen = tcp`: instances listen on a Unix socket only");
+        }
+        if volume {
+            refused.push("`storage = volume`: only directories on the Hub's host are served");
+        }
     }
     if refused.is_empty() {
         Ok(())
@@ -283,32 +333,121 @@ mod tests {
         Arc::new(crate::set::MemoryRecords::new())
     }
 
+    /// The three values of C23 on a declaration that would otherwise be
+    /// served.
+    fn remote_set() -> Capabilities {
+        let mut caps = caps();
+        caps.location = Location::Remote;
+        caps.storage = Storage::Volume;
+        caps.capacity = Capacity::Own;
+        caps.file_work = FileWork::Workload;
+        caps.listen_modes = vec![ListenMode::Tcp];
+        caps
+    }
+
+    const OTHER_KINDS: [BackendKind; 3] = [
+        BackendKind::Systemd,
+        BackendKind::Process,
+        BackendKind::Podman,
+    ];
+
     #[test]
-    fn remote_tcp_and_volume_are_refused_by_name_and_the_rest_is_accepted() {
-        assert!(check_declarations(&caps()).is_ok());
+    fn remote_tcp_and_volume_are_refused_by_name_for_every_kind_but_kubernetes() {
+        for kind in OTHER_KINDS {
+            assert!(check_declarations(kind, &caps()).is_ok());
 
-        let mut remote = caps();
-        remote.location = Location::Remote;
-        let err = check_declarations(&remote).unwrap_err();
-        assert!(err.contains("location = remote"), "{err}");
+            let mut remote = caps();
+            remote.location = Location::Remote;
+            let err = check_declarations(kind, &remote).unwrap_err();
+            assert!(err.contains("location = remote"), "{err}");
 
-        let mut tcp = caps();
-        tcp.listen_modes.push(ListenMode::Tcp);
-        let err = check_declarations(&tcp).unwrap_err();
-        assert!(err.contains("listen = tcp"), "{err}");
+            let mut tcp = caps();
+            tcp.listen_modes.push(ListenMode::Tcp);
+            let err = check_declarations(kind, &tcp).unwrap_err();
+            assert!(err.contains("listen = tcp"), "{err}");
 
-        let mut volume = caps();
-        volume.storage = Storage::Volume;
-        let err = check_declarations(&volume).unwrap_err();
-        assert!(err.contains("storage = volume"), "{err}");
+            let mut volume = caps();
+            volume.storage = Storage::Volume;
+            let err = check_declarations(kind, &volume).unwrap_err();
+            assert!(err.contains("storage = volume"), "{err}");
 
-        // What a kind may declare in this stage.
+            // The whole set is no better for them: all three are named.
+            let err = check_declarations(kind, &remote_set()).unwrap_err();
+            for named in ["location = remote", "listen = tcp", "storage = volume"] {
+                assert!(err.contains(named), "{err}");
+            }
+        }
+
+        // What a kind may declare.
         let mut accepted = caps();
         accepted.file_work = FileWork::Workload;
         accepted.output = Output::Stream;
         accepted.capacity = Capacity::Own;
         accepted.platforms = vec!["an-image".into()];
-        assert!(check_declarations(&accepted).is_ok());
+        for kind in OTHER_KINDS {
+            assert!(check_declarations(kind, &accepted).is_ok());
+        }
+        // `kubernetes` must declare the whole set: the bare one is refused.
+        let err = check_declarations(BackendKind::Kubernetes, &accepted).unwrap_err();
+        assert!(err.contains("must declare `location = remote`"), "{err}");
+    }
+
+    #[test]
+    fn the_three_values_are_accepted_as_a_set_for_kubernetes_and_each_alone_is_refused() {
+        let kubernetes = BackendKind::Kubernetes;
+        assert!(check_declarations(kubernetes, &remote_set()).is_ok());
+        // Listening on a Unix socket as well as to the agent is no harm.
+        let mut both = remote_set();
+        both.listen_modes.push(ListenMode::Unix);
+        assert!(check_declarations(kubernetes, &both).is_ok());
+
+        // Each alone.
+        let mut remote = caps();
+        remote.location = Location::Remote;
+        let err = check_declarations(kubernetes, &remote).unwrap_err();
+        for needs in [
+            "storage = volume",
+            "capacity = own",
+            "file_work = workload",
+            "listen = tcp",
+        ] {
+            assert!(err.contains(needs), "{err}");
+        }
+        let mut tcp = caps();
+        tcp.listen_modes.push(ListenMode::Tcp);
+        let err = check_declarations(kubernetes, &tcp).unwrap_err();
+        assert!(
+            err.contains("`listen = tcp` needs `location = remote`"),
+            "{err}"
+        );
+        let mut volume = caps();
+        volume.storage = Storage::Volume;
+        let err = check_declarations(kubernetes, &volume).unwrap_err();
+        assert!(
+            err.contains("`storage = volume` needs `location = remote`"),
+            "{err}"
+        );
+
+        // The set with one of its four companions missing.
+        let mut no_volume = remote_set();
+        no_volume.storage = Storage::Path;
+        assert!(check_declarations(kubernetes, &no_volume).is_err());
+        let mut no_own = remote_set();
+        no_own.capacity = Capacity::Host;
+        assert!(check_declarations(kubernetes, &no_own).is_err());
+        let mut no_workload = remote_set();
+        no_workload.file_work = FileWork::Backend;
+        assert!(check_declarations(kubernetes, &no_workload).is_err());
+        let mut no_tcp = remote_set();
+        no_tcp.listen_modes = vec![ListenMode::Unix];
+        assert!(check_declarations(kubernetes, &no_tcp).is_err());
+
+        // The rest of the checks still hold for it.
+        let mut short = remote_set();
+        short
+            .protections
+            .retain(|r| r.protection != Protection::DistinctIdentity);
+        assert!(check_declarations(kubernetes, &short).is_err());
     }
 
     #[test]
@@ -376,6 +515,33 @@ mod tests {
         );
     }
 
+    /// [6.0-A] `kubernetes` is configured and checked, and refused at
+    /// start until piece 6.1-D1 builds it, as `podman` was.
+    #[test]
+    fn a_kubernetes_entry_is_refused_until_the_kind_is_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        let entry: BackendConfig =
+            toml::from_str("name = \"here\"\nkind = \"kubernetes\"").unwrap();
+        assert_eq!(entry.kind, BackendKind::Kubernetes);
+        let refused = make(
+            &HubConfig::default(),
+            &entry,
+            &layout,
+            BuildSettings::default(),
+            &BuildSlots::new(2),
+            records(),
+            false,
+            openseat_types::spec::RUN_LOG_LIMIT,
+        )
+        .err()
+        .unwrap();
+        assert!(refused.contains("built in 6.1-D1"), "{refused}");
+        assert!(refused.contains("`here`"), "{refused}");
+        assert!(!runs_as_hub_user(&entry) && !given_by_test(&entry));
+        assert!(!served_by_helper(entry.kind));
+    }
+
     #[test]
     fn what_each_kind_is_placed_as() {
         let entry = |kind: &str| -> BackendConfig {
@@ -414,14 +580,14 @@ mod tests {
         short
             .protections
             .retain(|r| r.protection != Protection::DistinctIdentity);
-        let err = check_declarations(&short).unwrap_err();
+        let err = check_declarations(BackendKind::Process, &short).unwrap_err();
         assert!(err.contains("no state for distinct_identity"), "{err}");
         // And read on its own, it is not protected.
         assert!(short.unprotected());
 
         let mut deaf = caps();
         deaf.listen_modes.clear();
-        let err = check_declarations(&deaf).unwrap_err();
+        let err = check_declarations(BackendKind::Process, &deaf).unwrap_err();
         assert!(err.contains("no way to listen"), "{err}");
     }
 

@@ -1063,7 +1063,7 @@ async fn bound_space(
     for n in 0..units {
         let dir = f.dir.path().join(format!("unit-{n}"));
         std::fs::create_dir_all(&dir).unwrap();
-        let place = openseat_exec::HubSocketPlace {
+        let place = openseat_exec::HubSocketPlace::Local {
             peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
             dir,
         };
@@ -1253,7 +1253,7 @@ async fn the_owners_token_needs_every_unit_of_the_space_made_from_the_approved_s
     // not know: every socket of the space is refused while either lasts.
     let dir = f.dir.path().join("other-unit");
     std::fs::create_dir_all(&dir).unwrap();
-    let place = openseat_exec::HubSocketPlace {
+    let place = openseat_exec::HubSocketPlace::Local {
         peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
         dir,
     };
@@ -1375,7 +1375,7 @@ async fn a_run_with_values_is_judged_against_the_owner_of_the_moment() {
     let (space, _, state) = owner_job(&f, 0).await;
     let dir = f.dir.path().join("run-unit");
     std::fs::create_dir_all(&dir).unwrap();
-    let place = openseat_exec::HubSocketPlace {
+    let place = openseat_exec::HubSocketPlace::Local {
         peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
         dir,
     };
@@ -1506,7 +1506,7 @@ async fn a_variant_run_whose_values_no_longer_hold_withholds_the_owners_token() 
         .unwrap();
     let dir = f.dir.path().join("variant-unit");
     std::fs::create_dir_all(&dir).unwrap();
-    let place = openseat_exec::HubSocketPlace {
+    let place = openseat_exec::HubSocketPlace::Local {
         peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
         dir,
     };
@@ -1788,7 +1788,7 @@ async fn a_variant_added_by_a_collaborator_needs_the_owners_approval() {
         |answer: (u16, serde_json::Value)| (answer.0, answer.1["code"].as_str().map(str::to_owned));
     let dir = f.dir.path().join("variant-units");
     std::fs::create_dir_all(&dir).unwrap();
-    let place = openseat_exec::HubSocketPlace {
+    let place = openseat_exec::HubSocketPlace::Local {
         peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
         dir,
     };
@@ -1931,7 +1931,7 @@ async fn an_approval_on_one_backend_does_not_release_the_owners_token_on_another
     let version = on_a.active_version_id.unwrap();
     let dir = f.dir.path().join("moved-units");
     std::fs::create_dir_all(&dir).unwrap();
-    let place = openseat_exec::HubSocketPlace {
+    let place = openseat_exec::HubSocketPlace::Local {
         peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
         dir,
     };

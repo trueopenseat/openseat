@@ -13,9 +13,9 @@
 //! * `s`: the socket the instance listens on.
 
 use crate::backend::{
-    Backend, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec, Established,
-    ExitReason, FileWork, HubSocketPlace, InstanceRef, ListedInstance, ListenMode, Location,
-    LogSink, Output, ProbeResult, RunRef, Status, Storage, io_error, unknown_instance,
+    Backend, BoxStream, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
+    Established, ExitReason, FileWork, HubSocketPlace, InstanceRef, ListedInstance, ListenMode,
+    Location, LogSink, Output, ProbeResult, RunRef, Status, Storage, io_error, unknown_instance,
 };
 use crate::connect::{self, Owner};
 use crate::env::{BuildSettings, EnvBuilder, LocalRunner};
@@ -37,7 +37,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::UnixStream;
 
 /// The first line of everything that shows this backend's state.
 pub const TESTING_ONLY_WARNING: &str = "TESTING ONLY: content is not isolated";
@@ -460,7 +459,7 @@ impl Backend for ProcessBackend {
         probe::probe_socket(&dir, SOCKET_NAME, Owner::Own, check).await
     }
 
-    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+    async fn connect(&self, instance: &InstanceRef) -> Result<BoxStream> {
         let dir = self.run_dir(instance);
         if !dir.exists() {
             return Err(unknown_instance(instance));
@@ -473,6 +472,7 @@ impl Backend for ProcessBackend {
                     format!("cannot connect to instance `{instance}`: {e}"),
                 )
             })
+            .map(crate::backend::boxed)
     }
 
     async fn logs(
@@ -553,10 +553,7 @@ impl Backend for ProcessBackend {
         // Every process runs as the Hub's own user here.
         let dir = crate::hub_dir::make(&self.layout.hub_socket_root(), instance.as_str())
             .map_err(|e| io_error("cannot create the unit's Hub socket directory", &e))?;
-        Ok(HubSocketPlace {
-            dir,
-            peer_uid: crate::hub_dir::own_uid(),
-        })
+        Ok(HubSocketPlace::local(dir, crate::hub_dir::own_uid()))
     }
 
     async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
@@ -1186,7 +1183,10 @@ mod tests {
         assert_eq!(caps.output, Output::File);
         assert_eq!(caps.file_work, FileWork::Backend);
         assert_eq!(caps.capacity, Capacity::Host);
-        assert!(crate::kinds::check_declarations(&caps).is_ok());
+        assert!(
+            crate::kinds::check_declarations(openseat_types::config::BackendKind::Process, &caps)
+                .is_ok()
+        );
         assert_eq!(Backend::establish(&backend).await.unwrap(), caps);
         assert_eq!(Backend::kind_version(&backend), "");
 

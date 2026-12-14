@@ -15,7 +15,23 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::UnixStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+
+/// A duplex byte stream to an instance's listener (C21). A kind on the
+/// Hub's host gives its `UnixStream`; a remote kind gives a relayed stream
+/// that is no socket at all.
+pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin + fmt::Debug {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin + fmt::Debug> Stream for T {}
+
+/// The one stream type of `connect`, in the typed and the erased interface
+/// (C21).
+pub type BoxStream = Box<dyn Stream>;
+
+/// Boxes a stream.
+pub fn boxed<S: Stream + 'static>(stream: S) -> BoxStream {
+    Box::new(stream)
+}
 
 /// A protection a backend may provide. The meanings are those of the core
 /// specification, section 8.
@@ -1096,14 +1112,42 @@ pub struct LastEstablished {
 }
 
 /// Where a unit's Hub socket goes, and whose connections it takes
-/// (stage 2b, S2B-24).
+/// (stage 2b, S2B-24; stage 6, C22).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HubSocketPlace {
-    /// The directory, made by the Hub's user. The unit sees it at the same
-    /// path; the Hub binds the socket in it.
-    pub dir: PathBuf,
-    /// The user a connecting process must be: the space's user.
-    pub peer_uid: u32,
+pub enum HubSocketPlace {
+    /// A socket on the Hub's host, in a directory of its own.
+    Local {
+        /// The directory, made by the Hub's user. The unit sees it at the
+        /// same path; the Hub binds the socket in it.
+        dir: PathBuf,
+        /// The user a connecting process must be: the space's user.
+        peer_uid: u32,
+    },
+    /// No directory and no user: a remote kind's unit reaches the Hub
+    /// through the connection the Hub opened to it, and the Hub binds
+    /// nothing. The Hub's client for the kind takes each stream the unit
+    /// opens to the server's entry for a pinned stream, with the instance
+    /// that connection is pinned to (C22).
+    Relayed,
+}
+
+impl HubSocketPlace {
+    /// A place on the Hub's host.
+    pub fn local(dir: impl Into<PathBuf>, peer_uid: u32) -> Self {
+        Self::Local {
+            dir: dir.into(),
+            peer_uid,
+        }
+    }
+
+    /// The directory and the user of a local place; `None` for a relayed
+    /// one.
+    pub fn as_local(&self) -> Option<(&Path, u32)> {
+        match self {
+            Self::Local { dir, peer_uid } => Some((dir, *peer_uid)),
+            Self::Relayed => None,
+        }
+    }
 }
 
 /// The answer to `move_run_deadline` (C151(1)).
@@ -1161,7 +1205,7 @@ pub trait Backend: Send + Sync + 'static {
     ) -> impl Future<Output = ProbeResult> + Send;
 
     /// A new connection to the instance's listener.
-    fn connect(&self, instance: &InstanceRef) -> impl Future<Output = Result<UnixStream>> + Send;
+    fn connect(&self, instance: &InstanceRef) -> impl Future<Output = Result<BoxStream>> + Send;
 
     /// The instance's output from a byte offset. With `follow` the stream
     /// stays open and yields lines as they are written.
@@ -1463,7 +1507,7 @@ pub trait DynBackend: Send + Sync + 'static {
         instance: &'a InstanceRef,
         check: &'a Check,
     ) -> BoxFuture<'a, ProbeResult>;
-    fn connect<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<UnixStream>>;
+    fn connect<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<BoxStream>>;
     fn logs<'a>(
         &'a self,
         instance: &'a InstanceRef,
@@ -1556,7 +1600,7 @@ impl<T: Backend> DynBackend for T {
     ) -> BoxFuture<'a, ProbeResult> {
         Box::pin(Backend::probe(self, instance, check))
     }
-    fn connect<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<UnixStream>> {
+    fn connect<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<BoxStream>> {
         Box::pin(Backend::connect(self, instance))
     }
     fn logs<'a>(

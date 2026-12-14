@@ -886,6 +886,11 @@ pub enum BackendKind {
     /// and checked from piece 4.3-D; the kind itself is built by piece
     /// 4.3-F, and until then such an entry is refused at start.
     Podman,
+    /// Pods in a Kubernetes cluster, reached through an agent in each pod
+    /// (stage 6). Parsed and checked from piece 6.0-A; the kind itself is
+    /// built by piece 6.1-D1, and until then such an entry is refused at
+    /// start.
+    Kubernetes,
     /// A backend whose implementation a test gives (stage 4). Only test
     /// builds have it, through the feature `test-kind`; a release refuses
     /// it as an unknown kind.
@@ -900,6 +905,7 @@ impl BackendKind {
             BackendKind::Systemd => "systemd",
             BackendKind::Process => "process",
             BackendKind::Podman => "podman",
+            BackendKind::Kubernetes => "kubernetes",
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => "test",
         }
@@ -920,7 +926,8 @@ impl BackendKind {
             BackendKind::Systemd | BackendKind::Podman => true,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => false,
-            BackendKind::Process => false,
+            // Until piece 6.3-B: the agent holds the deadline then.
+            BackendKind::Process | BackendKind::Kubernetes => false,
         }
     }
 
@@ -929,7 +936,10 @@ impl BackendKind {
     /// one side here.
     pub const fn is_test(self) -> bool {
         match self {
-            BackendKind::Systemd | BackendKind::Process | BackendKind::Podman => false,
+            BackendKind::Systemd
+            | BackendKind::Process
+            | BackendKind::Podman
+            | BackendKind::Kubernetes => false,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => true,
         }
@@ -945,7 +955,7 @@ impl BackendKind {
     pub const fn ran_earlier_stages(self) -> bool {
         match self {
             BackendKind::Systemd => true,
-            BackendKind::Process | BackendKind::Podman => false,
+            BackendKind::Process | BackendKind::Podman | BackendKind::Kubernetes => false,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => true,
         }
@@ -956,7 +966,7 @@ impl BackendKind {
     pub const fn uses_helper(self) -> bool {
         match self {
             BackendKind::Systemd => true,
-            BackendKind::Process | BackendKind::Podman => false,
+            BackendKind::Process | BackendKind::Podman | BackendKind::Kubernetes => false,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => false,
         }
@@ -968,6 +978,8 @@ impl BackendKind {
     pub const fn uses_host_limits(self) -> bool {
         match self {
             BackendKind::Systemd | BackendKind::Process | BackendKind::Podman => true,
+            // The cluster's quota is the operator's to give (C25).
+            BackendKind::Kubernetes => false,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => false,
         }
@@ -995,7 +1007,8 @@ pub struct BackendConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publishers: Vec<String>,
     /// The protections it must have. Without it a `systemd` entry takes
-    /// `isolation.require` and any other kind requires none.
+    /// `isolation.require` and any other kind requires none (the default
+    /// of a `kubernetes` entry, design §1, is applied by piece 6.1-D1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require: Option<Vec<Protection>>,
     /// The budget of a kind that counts its own capacity: instances.
@@ -1009,9 +1022,110 @@ pub struct BackendConfig {
     /// refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub podman: Option<PodmanConfig>,
+    /// `kubernetes` entries only (stage 6, §1): the namespace of content
+    /// pods, not the Hub's own (C28). Required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// The claim, in that namespace, of the shared volume. Required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_claim: Option<String>,
+    /// The image of the agent and the launcher, by digest (C26). Required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_image: Option<String>,
+    /// `amd64` or `arm64`: a node selector on every pod (C41). Required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    /// The ids of spaces, first and last, both included; the same on every
+    /// `kubernetes` entry (C18). Default [`KUBERNETES_SPACE_UIDS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_uids: Option<(u32, u32)>,
+    /// The ids of builds, first and last: one for each running build.
+    /// Default [`KUBERNETES_BUILD_UIDS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_uids: Option<(u32, u32)>,
+    /// Names of pull secrets in the content namespace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_pull_secrets: Vec<String>,
+    /// A base pod definition (C16), at most 64 KiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_template_file: Option<PathBuf>,
+    /// The least value of a space's `startup_timeout` on this backend.
+    /// Default [`KUBERNETES_START_TIMEOUT_FLOOR`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_timeout_floor: Option<Duration>,
 }
 
+/// The default `space_uids` of a `kubernetes` entry.
+pub const KUBERNETES_SPACE_UIDS: (u32, u32) = (100_000, 165_535);
+
+/// The default `build_uids` of a `kubernetes` entry.
+pub const KUBERNETES_BUILD_UIDS: (u32, u32) = (170_000, 170_999);
+
+/// The default `start_timeout_floor` of a `kubernetes` entry.
+pub const KUBERNETES_START_TIMEOUT_FLOOR: Duration = Duration::from_mins(3);
+
+/// The largest base pod definition (C16), in bytes. Enforced where the
+/// file is read, by the kind (piece 6.1-D1); the configuration only checks
+/// the path.
+pub const KUBERNETES_POD_TEMPLATE_MAX: u64 = 64 * 1024;
+
 impl BackendConfig {
+    /// An entry with every key a kind may add left out, for the entries
+    /// that are made in code: `..BackendConfig::unset()` fills the rest.
+    pub const fn unset() -> Self {
+        Self {
+            name: String::new(),
+            kind: BackendKind::Systemd,
+            default: false,
+            publishers: Vec::new(),
+            require: None,
+            max_instances: None,
+            max_memory: None,
+            podman: None,
+            namespace: None,
+            volume_claim: None,
+            agent_image: None,
+            architecture: None,
+            space_uids: None,
+            build_uids: None,
+            image_pull_secrets: Vec::new(),
+            pod_template_file: None,
+            start_timeout_floor: None,
+        }
+    }
+
+    /// The space ids of a `kubernetes` entry, its own or the default.
+    pub fn kubernetes_space_uids(&self) -> (u32, u32) {
+        self.space_uids.unwrap_or(KUBERNETES_SPACE_UIDS)
+    }
+
+    /// The build ids of a `kubernetes` entry, its own or the default. Two
+    /// entries default to the same range, so the allocator of build ids in
+    /// piece 6.1 must count across every `kubernetes` entry of the Hub
+    /// (C18), not within one.
+    pub fn kubernetes_build_uids(&self) -> (u32, u32) {
+        self.build_uids.unwrap_or(KUBERNETES_BUILD_UIDS)
+    }
+
+    /// The keys that only a `kubernetes` entry takes, by name, for those
+    /// this entry gives.
+    pub fn kubernetes_keys_given(&self) -> Vec<&'static str> {
+        [
+            ("namespace", self.namespace.is_some()),
+            ("volume_claim", self.volume_claim.is_some()),
+            ("agent_image", self.agent_image.is_some()),
+            ("architecture", self.architecture.is_some()),
+            ("space_uids", self.space_uids.is_some()),
+            ("build_uids", self.build_uids.is_some()),
+            ("image_pull_secrets", !self.image_pull_secrets.is_empty()),
+            ("pod_template_file", self.pod_template_file.is_some()),
+            ("start_timeout_floor", self.start_timeout_floor.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(key, given)| given.then_some(key))
+        .collect()
+    }
+
     /// The settings of a `podman` entry, its own or the defaults; `None`
     /// for an entry of another kind.
     pub fn podman_settings(&self) -> Option<PodmanConfig> {
@@ -1029,6 +1143,11 @@ impl BackendConfig {
                 format!("{:?} {:?}", podman.space_uids, podman.build_uids)
             }
             BackendKind::Systemd => format!("{:?}", isolation.uid_range),
+            BackendKind::Kubernetes => format!(
+                "{:?} {:?}",
+                self.kubernetes_space_uids(),
+                self.kubernetes_build_uids()
+            ),
             _ => String::new(),
         }
     }
@@ -2115,6 +2234,7 @@ fn one_systemd_backend() -> Vec<BackendConfig> {
         max_instances: None,
         max_memory: None,
         podman: None,
+        ..BackendConfig::unset()
     }]
 }
 
@@ -2567,6 +2687,25 @@ fn is_path_segment(text: &str) -> bool {
 
 /// Whether `name` is a plain system user name: lower-case letters, digits,
 /// `-` and `_`, starting with a letter, at most 32 characters.
+/// A DNS label as the cluster takes it: lower-case letters, digits and
+/// `-`, at most 63 characters, not starting or ending with `-`.
+fn is_dns_label(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    edge(bytes.first())
+        && edge(bytes.last())
+        && name.len() <= 63
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// A DNS subdomain, for a claim or a secret: labels apart by `.`, each a
+/// label, at most 253 characters in all.
+fn is_dns_name(name: &str) -> bool {
+    name.len() <= 253 && name.split('.').all(is_dns_label)
+}
+
 /// Whether `name` can name a backend, or an image of one: a label of a
 /// host name in lower case. Lower-case letters, digits and single `-`, at
 /// most 63 bytes, starting with a letter and ending with a letter or a
@@ -2652,6 +2791,7 @@ impl HubConfig {
         self.validate_backends()?;
         self.validate_images()?;
         self.validate_podman()?;
+        self.validate_kubernetes()?;
         self.validate_safeguards()?;
         self.validate_database()?;
         self.validate_cluster()
@@ -3951,6 +4091,132 @@ impl HubConfig {
         Ok(())
     }
 
+    /// The `kubernetes` entries (stage 6, §1, C18, C25): the keys only
+    /// such an entry takes, those it must give, and ranges of ids that are
+    /// well formed, apart, the same on every entry and large enough for
+    /// the builds. The kind itself is built by piece 6.1-D1; an entry that
+    /// passes here is refused at start until then.
+    fn validate_kubernetes(&self) -> Check {
+        let mut space_uids = None;
+        let mut namespaces = std::collections::HashSet::new();
+        for backend in &self.backends {
+            let key = format!("backends[{}]", backend.name);
+            if backend.kind != BackendKind::Kubernetes {
+                if let Some(given) = backend.kubernetes_keys_given().first() {
+                    return Err(fail(
+                        &format!("{key}.{given}"),
+                        format!(
+                            "is only for a backend of kind `kubernetes`, and this one is of kind `{}`; remove it",
+                            backend.kind
+                        ),
+                    ));
+                }
+                continue;
+            }
+            for (field, given) in [
+                ("namespace", backend.namespace.is_some()),
+                ("volume_claim", backend.volume_claim.is_some()),
+                ("agent_image", backend.agent_image.is_some()),
+                ("architecture", backend.architecture.is_some()),
+                ("max_instances", backend.max_instances.is_some()),
+                ("max_memory", backend.max_memory.is_some()),
+            ] {
+                ensure(
+                    given,
+                    &format!("{key}.{field}"),
+                    "is required for a backend of kind `kubernetes`",
+                )?;
+            }
+            let namespace = backend.namespace.as_deref().unwrap_or_default();
+            ensure(
+                is_dns_label(namespace),
+                &format!("{key}.namespace"),
+                "must be a name the cluster accepts for a namespace: lower-case letters, digits and `-`, at most 63 characters, not starting or ending with `-`",
+            )?;
+            // One backend, one namespace (C28).
+            ensure(
+                namespaces.insert(namespace),
+                &format!("{key}.namespace"),
+                "is the namespace of another `kubernetes` backend; one backend has one namespace",
+            )?;
+            ensure(
+                is_dns_name(backend.volume_claim.as_deref().unwrap_or_default()),
+                &format!("{key}.volume_claim"),
+                "must be a name the cluster accepts: DNS labels of lower-case letters, digits and `-` apart by `.`, at most 253 characters",
+            )?;
+            for secret in &backend.image_pull_secrets {
+                ensure(
+                    is_dns_name(secret),
+                    &format!("{key}.image_pull_secrets"),
+                    &format!(
+                        "`{}` is not a name the cluster accepts",
+                        secret.escape_default()
+                    ),
+                )?;
+            }
+            let image = backend.agent_image.as_deref().unwrap_or_default();
+            ensure(
+                image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
+                    !name.is_empty()
+                        && !name.contains(char::is_whitespace)
+                        && digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                }),
+                &format!("{key}.agent_image"),
+                "must name the image by its digest: `registry.example.com/openseat/agent@sha256:` and 64 hexadecimal digits",
+            )?;
+            ensure(
+                matches!(backend.architecture.as_deref(), Some("amd64" | "arm64")),
+                &format!("{key}.architecture"),
+                "must be `amd64` or `arm64`",
+            )?;
+            let (space, build) = (
+                backend.kubernetes_space_uids(),
+                backend.kubernetes_build_uids(),
+            );
+            for (field, (first, last)) in [("space_uids", space), ("build_uids", build)] {
+                ensure(
+                    first >= 1 && first <= last,
+                    &format!("{key}.{field}"),
+                    "must be two ids, first and last, both at least 1 and the first not above the last",
+                )?;
+            }
+            ensure(
+                space.1 < build.0 || build.1 < space.0,
+                &format!("{key}.build_uids"),
+                "must not overlap `space_uids`: a build and a space would share a user id",
+            )?;
+            ensure(
+                u64::from(self.builds.concurrent) <= u64::from(build.1 - build.0) + 1,
+                &format!("{key}.build_uids"),
+                &format!(
+                    "holds {} ids, and `builds.concurrent` is {}: every running build needs an id of its own",
+                    u64::from(build.1 - build.0) + 1,
+                    self.builds.concurrent
+                ),
+            )?;
+            // The ids belong to the Hub, not to an entry (C18).
+            ensure(
+                *space_uids.get_or_insert(space) == space,
+                &format!("{key}.space_uids"),
+                "must be the same on every `kubernetes` backend of this Hub",
+            )?;
+            if let Some(path) = &backend.pod_template_file {
+                absolute(&format!("{key}.pod_template_file"), path)?;
+            }
+            ensure(
+                backend
+                    .start_timeout_floor
+                    .is_none_or(|d| d.as_millis() > 0),
+                &format!("{key}.start_timeout_floor"),
+                "must be more than 0",
+            )?;
+        }
+        Ok(())
+    }
+
     /// The `podman` entries (stage 4.3, C76, C81, C87, C100, C116(3)): at
     /// most one, with its settings, an image, and limits whose containers
     /// fit what the Hub can list.
@@ -4455,6 +4721,15 @@ static FALLBACK_BACKEND: BackendConfig = BackendConfig {
     max_instances: None,
     max_memory: None,
     podman: None,
+    namespace: None,
+    volume_claim: None,
+    agent_image: None,
+    architecture: None,
+    space_uids: None,
+    build_uids: None,
+    image_pull_secrets: Vec::new(),
+    pod_template_file: None,
+    start_timeout_floor: None,
 };
 
 impl From<&HubConfig> for OperatorLimits {
@@ -5066,6 +5341,7 @@ path = "/usr/bin/python3.12"
                 max_instances: None,
                 max_memory: None,
                 podman: None,
+                ..BackendConfig::unset()
             }]
         );
         assert!(config.warnings().is_empty());
@@ -6430,10 +6706,11 @@ path = "/usr/bin/python3.12"
 
     #[test]
     fn a_backend_kind_or_key_of_a_later_stage_is_refused() {
-        // `podman` is known since stage 4.3: a kind no stage plans stands in.
+        // `podman` is known since stage 4.3 and `kubernetes` since stage 6:
+        // a kind no stage plans stands in.
         refused(
-            &backends("[[backends]]\nname = \"c\"\nkind = \"kubernetes\"\ndefault = true\n"),
-            "kubernetes",
+            &backends("[[backends]]\nname = \"c\"\nkind = \"nomad\"\ndefault = true\n"),
+            "nomad",
             "unknown variant",
         );
         refused(
@@ -6856,6 +7133,180 @@ path = "/usr/bin/python3.12"
         assert_eq!(settings.build_uids, (1100, 1199));
         assert_eq!(settings.api_timeout, Duration::from_secs(30));
         assert_eq!(settings.accept_version.as_deref(), Some("5.4.2"));
+    }
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A `kubernetes` entry beside the default `systemd` one, with `more`
+    /// lines in the entry.
+    fn kubernetes(more: &str) -> String {
+        format!(
+            "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\n\n\
+             [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\nnamespace = \"openseat-content\"\n\
+             volume_claim = \"openseat-data\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{DIGEST}\"\n\
+             architecture = \"amd64\"\nmax_instances = 200\nmax_memory = \"512GiB\"\n{more}\n"
+        )
+    }
+
+    /// The same entry with the line that starts with `key` taken out.
+    fn kubernetes_without(key: &str) -> String {
+        kubernetes("")
+            .lines()
+            .filter(|line| !line.starts_with(key))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_kubernetes_entry_and_its_keys_are_read_with_their_defaults() {
+        let config = HubConfig::parse(&kubernetes("")).unwrap();
+        let entry = config.backend("k8s").unwrap();
+        assert_eq!(entry.kind, BackendKind::Kubernetes);
+        assert_eq!(entry.kind.as_str(), "kubernetes");
+        assert!(!entry.kind.testing_only() && !entry.kind.is_test());
+        assert!(!entry.kind.uses_helper() && !entry.kind.ran_earlier_stages());
+        assert!(!entry.kind.uses_host_limits() && !entry.kind.can_set_deadline());
+        assert_eq!(entry.namespace.as_deref(), Some("openseat-content"));
+        assert_eq!(entry.volume_claim.as_deref(), Some("openseat-data"));
+        assert_eq!(entry.architecture.as_deref(), Some("amd64"));
+        assert_eq!(entry.max_instances, Some(200));
+        assert_eq!(entry.max_memory, Some(ByteSize::from_gib(512)));
+        assert_eq!(entry.kubernetes_space_uids(), (100_000, 165_535));
+        assert_eq!(entry.kubernetes_build_uids(), (170_000, 170_999));
+        assert_eq!(entry.start_timeout_floor, None);
+        assert_eq!(
+            config
+                .backend("default")
+                .unwrap()
+                .kubernetes_keys_given()
+                .len(),
+            0
+        );
+        // Written out and read again, it is the same.
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+
+        let config = HubConfig::parse(&kubernetes(
+            "space_uids = [200000, 200100]\nbuild_uids = [300000, 300009]\n\
+             image_pull_secrets = [\"regcred\"]\npod_template_file = \"/etc/openseat/pod.yaml\"\n\
+             start_timeout_floor = \"5m\"",
+        ))
+        .unwrap();
+        let entry = config.backend("k8s").unwrap();
+        assert_eq!(entry.kubernetes_space_uids(), (200_000, 200_100));
+        assert_eq!(entry.kubernetes_build_uids(), (300_000, 300_009));
+        assert_eq!(entry.image_pull_secrets, ["regcred"]);
+        assert_eq!(entry.start_timeout_floor, Some(Duration::from_mins(5)));
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn a_kubernetes_entry_without_a_required_key_or_with_a_bad_one_is_refused() {
+        for key in [
+            "namespace",
+            "volume_claim",
+            "agent_image",
+            "architecture",
+            "max_instances",
+            "max_memory",
+        ] {
+            refused(
+                &kubernetes_without(key),
+                &format!("backends[k8s].{key}"),
+                "required",
+            );
+        }
+        refused(
+            &kubernetes("").replace("amd64", "riscv"),
+            "backends[k8s].architecture",
+            "amd64",
+        );
+        refused(
+            &kubernetes("").replace("@sha256:", ":"),
+            "backends[k8s].agent_image",
+            "digest",
+        );
+        refused(
+            &kubernetes("").replace("openseat-content", "Open Seat"),
+            "backends[k8s].namespace",
+            "name the cluster accepts",
+        );
+        refused(
+            &kubernetes("space_uids = [5, 1]"),
+            "backends[k8s].space_uids",
+            "first and last",
+        );
+        refused(
+            &kubernetes("space_uids = [100, 200]\nbuild_uids = [150, 250]"),
+            "backends[k8s].build_uids",
+            "overlap",
+        );
+        refused(
+            &kubernetes("build_uids = [170000, 170000]\n[builds]\nconcurrent = 2"),
+            "backends[k8s].build_uids",
+            "builds.concurrent",
+        );
+        refused(
+            &kubernetes("pod_template_file = \"pod.yaml\""),
+            "backends[k8s].pod_template_file",
+            "absolute",
+        );
+        refused(
+            &kubernetes("start_timeout_floor = \"0s\""),
+            "backends[k8s].start_timeout_floor",
+            "more than 0",
+        );
+        // The ids belong to the Hub: a second entry may not differ.
+        let second = format!(
+            "{}\n[[backends]]\nname = \"k8s-two\"\nkind = \"kubernetes\"\nnamespace = \"two\"\n\
+             volume_claim = \"two\"\nagent_image = \"registry.example.com/a@sha256:{DIGEST}\"\n\
+             architecture = \"arm64\"\nmax_instances = 5\nmax_memory = \"1GiB\"\n",
+            kubernetes("")
+        );
+        HubConfig::parse(&second).unwrap();
+        // One backend, one namespace (C28); a namespace is a label.
+        refused(
+            &second.replace("namespace = \"two\"", "namespace = \"openseat-content\""),
+            "backends[k8s-two].namespace",
+            "another `kubernetes` backend",
+        );
+        refused(
+            &kubernetes("").replace("openseat-content", "a.b"),
+            "backends[k8s].namespace",
+            "namespace",
+        );
+        refused(
+            &format!("{second}space_uids = [200000, 200100]\n"),
+            "backends[k8s-two].space_uids",
+            "same on every",
+        );
+    }
+
+    #[test]
+    fn the_keys_of_a_kubernetes_entry_are_refused_on_any_other_kind() {
+        let text = format!(
+            "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\nnamespace = \"x\"\n"
+        );
+        refused(
+            &text,
+            "backends[default].namespace",
+            "only for a backend of kind `kubernetes`",
+        );
+        let text = format!(
+            "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"process\"\ndefault = true\nspace_uids = [1, 2]\n"
+        );
+        refused(&text, "backends[default].space_uids", "kubernetes");
+        // `max_instances` stays refused for the kinds that count in `[limits]`.
+        let text = format!(
+            "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\nmax_instances = 3\n"
+        );
+        refused(
+            &text,
+            "backends[default].max_instances",
+            "counts in [limits]",
+        );
     }
 
     #[test]

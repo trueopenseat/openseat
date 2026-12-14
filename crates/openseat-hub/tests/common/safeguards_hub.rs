@@ -363,7 +363,7 @@ impl Fixture {
         let state = openseat_deploy::approval::unit_digest(&space, version);
         let dir = self.dir.join(format!("unit-{}", space.name));
         std::fs::create_dir_all(&dir).unwrap();
-        let place = openseat_exec::HubSocketPlace {
+        let place = openseat_exec::HubSocketPlace::Local {
             peer_uid: std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&dir).unwrap()),
             dir,
         };

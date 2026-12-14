@@ -27,7 +27,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::UnixStream;
 
 /// The fake backend with two faults a test can switch on: a status that
 /// cannot be read, and a stop that fails.
@@ -78,7 +77,7 @@ impl Backend for Scripted {
     async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
         Backend::probe(&self.fake, instance, check).await
     }
-    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+    async fn connect(&self, instance: &InstanceRef) -> Result<openseat_exec::BoxStream> {
         Backend::connect(&self.fake, instance).await
     }
     async fn logs(

@@ -811,12 +811,13 @@ of kind `systemd`.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | text | none, required | Lower-case letters, digits and single `-`, starting with a letter and ending with a letter or a digit, at most 63 characters, unique. |
-| `kind` | `"systemd"`, `"podman"` or `"process"` | none, required | See below. At most one entry may be of kind `systemd`, and at most one of kind `podman`. |
+| `kind` | `"systemd"`, `"podman"`, `"kubernetes"` or `"process"` | none, required | See below. At most one entry may be of kind `systemd`, and at most one of kind `podman`. |
 | `default` | true or false | `false` | The backend of a space that names none. Exactly one entry must have `default = true`, also when there is only one entry. |
 | `require` | list of protections | `[isolation] require` for `systemd`, none otherwise | The protections this backend must report, in place of `[isolation] require`. A `systemd` entry may not have it when `[isolation] require` is written too: keep one of the two. In effect from this release. |
 | `publishers` | list of group names | empty: everyone who may deploy | The Hub groups whose members may deploy to it. The default backend takes none. A deployment by anyone else, also a later deployment, a rollback or a followed deployment, fails with `403` `backend.not_allowed`. For a deployment by a rebuild, the space's owner is checked. |
-| `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd`, `podman` and `process`, which count in `[limits]`; `max_instances` is at least 1 and `max_memory` more than 0. |
+| `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd`, `podman` and `process`, which count in `[limits]`; required for `kubernetes`, whose quota is the operator's. `max_instances` is at least 1 and `max_memory` more than 0. |
 | `podman` | table | the defaults below | Only on an entry of kind `podman`. See [`[backends.podman]`](#backendspodman). |
+| `namespace`, `volume_claim`, `agent_image`, `architecture`, `space_uids`, `build_uids`, `image_pull_secrets`, `pod_template_file`, `start_timeout_floor` | see below | see below | Only on an entry of kind `kubernetes`. See [the keys of a `kubernetes` entry](#the-keys-of-a-kubernetes-entry). |
 
 ```toml
 [[backends]]
@@ -843,6 +844,42 @@ Kinds:
     setup --print` takes its socket and runtime user from it; a Hub with a
     `podman` entry does not start yet, as the kind itself comes in a later
     release of stage 4.3.
+*   `kubernetes`: each instance runs in a pod of a Kubernetes cluster
+    (stage 6). This release reads and checks the entry's keys; a Hub with
+    a `kubernetes` entry does not start yet, as the kind itself comes in a
+    later piece of stage 6.
+
+### The keys of a `kubernetes` entry
+
+The keys sit in the entry itself, as the example shows. A key that is not
+listed as optional is required, and any of them on an entry of another kind
+is refused.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `namespace` | text | required | The namespace content pods run in. Not the Hub's own. A name the cluster accepts (lower-case letters, digits, `-` and `.`). |
+| `volume_claim` | text | required | The claim, in that namespace, of the shared volume. |
+| `agent_image` | text | required | The image of the agent and the launcher, by digest: `...@sha256:` and 64 hexadecimal digits. |
+| `architecture` | `"amd64"` or `"arm64"` | required | The node architecture of every pod. |
+| `space_uids` | two numbers, first and last | `[100000, 165535]` | The user ids of spaces. The same on every `kubernetes` entry of the Hub. |
+| `build_uids` | two numbers, first and last | `[170000, 170999]` | The user ids of builds, one for each running build: `[builds] concurrent` may not exceed their number, and they may not overlap `space_uids`. |
+| `image_pull_secrets` | list of text | none | Names of pull secrets in the content namespace. |
+| `pod_template_file` | absolute path | none | A base pod definition. |
+| `start_timeout_floor` | duration | `"3m"` | The least `startup_timeout` of a space on this backend. |
+| `max_instances`, `max_memory` | integer, size | required | The most instances (builds and runs among them) and the most memory, as the sum of the pods' limits, this backend may have at once. |
+
+```toml
+[[backends]]
+name = "k8s"
+kind = "kubernetes"
+default = true
+namespace = "openseat-content"
+volume_claim = "openseat-data"
+agent_image = "registry.example.com/openseat/agent@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+architecture = "amd64"
+max_instances = 200
+max_memory = "512GiB"
+```
 
 ### `[backends.podman]`
 

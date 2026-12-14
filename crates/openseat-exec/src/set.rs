@@ -29,9 +29,10 @@
 //! on every backend.
 
 use crate::backend::{
-    BoxFuture, Capabilities, Capacity, Check, DynBackend, EnvironmentRef, EnvironmentSpec,
-    Environments, FoundImage, HubSocketPlace, ImageUse, InstanceRef, ListedInstance, LogSink,
-    ProbeResult, Protection, ReplaceCheck, RunRef, Status, Work, unknown_instance,
+    BoxFuture, BoxStream, Capabilities, Capacity, Check, DynBackend, EnvironmentRef,
+    EnvironmentSpec, Environments, FoundImage, HubSocketPlace, ImageUse, InstanceRef,
+    ListedInstance, LogSink, ProbeResult, Protection, ReplaceCheck, RunRef, Status, Work,
+    unknown_instance,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::Error as BackendError;
@@ -45,7 +46,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::net::UnixStream;
 
 /// How many forgotten instances are still found.
 const FORGOTTEN: usize = 4096;
@@ -1521,7 +1521,7 @@ impl Backends {
         }
     }
 
-    pub async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+    pub async fn connect(&self, instance: &InstanceRef) -> Result<BoxStream> {
         self.of_instance(&instance.instance_id)?
             .backend
             .connect(instance)

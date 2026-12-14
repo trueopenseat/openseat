@@ -41,7 +41,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use tokio::sync::watch;
 
 pub const PYTHON: &str = "/usr/local/bin/python3";
@@ -277,7 +276,7 @@ impl Backend for Scripted {
     async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
         Backend::probe(&self.fake, instance, check).await
     }
-    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+    async fn connect(&self, instance: &InstanceRef) -> Result<openseat_exec::BoxStream> {
         Backend::connect(&self.fake, instance).await
     }
     async fn logs(
