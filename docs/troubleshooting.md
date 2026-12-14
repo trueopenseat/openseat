@@ -3037,3 +3037,20 @@ proxy must send `X-Forwarded-Proto` and be listed in
 The path of the instance's socket is longer than Linux allows. With the
 `process` backend the socket is under `<data_dir>/run`. Use a shorter
 `server.data_dir`.
+
+### A GNU tar unpacks nothing on the systemd kind
+
+On the `systemd` kind the units of builds, runs and instances keep
+`RestrictSUIDSGID=yes`, so that content cannot make set-user-id files that
+outlive the unit. Under it systemd makes `openat2` fail with `ENOSYS`. A GNU
+`tar` that opens every member with `openat2` and does not fall back (the
+one of Ubuntu 26.04) then unpacks nothing: it ends with an error for each
+member, or with none, and the directory stays empty. Content that calls
+such a `tar` itself, in a build, a run or an instance, fails this way.
+
+The Hub's own restore of R packages is not affected: on the `systemd` kind it
+unpacks with R's `untar` (`renv.tar.exe = ""`). The way round for content is
+another unpacker (R's `untar`, Python's `tarfile`, `bsdtar` or `unzip`
+on an archive of the other format), or the `podman` kind, whose filter has no
+such rule. The restriction is kept on purpose: removing it for one tool
+would open it for every space.
