@@ -40,6 +40,7 @@ use crate::model::{
     NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked,
     SpaceHook, SpaceNotify,
 };
+use crate::model::{MemberPod, RemoteInstance};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -52,8 +53,8 @@ use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
-    ForeignBundleId, GrantId, GroupId, HookId, IntegrationId, MailId, OutputId, RebuildId, RunId,
-    SessionId, SpaceId, TokenId, UserId, VersionId,
+    ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId, OutputId,
+    RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -1155,6 +1156,17 @@ forward! {
         fn versions_stored() -> StoreResult<bool>;
         fn forget_images(backend: &str, on_host: &[String]) -> StoreResult<u64>;
         fn images_needed() -> StoreResult<Vec<String>>;
+    }
+    RemoteRepo {
+        fn insert_remote_instance(row: &RemoteInstance) -> StoreResult<bool>;
+        fn remote_instance(id: &InstanceId) -> StoreResult<Option<RemoteInstance>>;
+        fn remote_instances(backend: Option<&str>, open_only: bool) -> StoreResult<Vec<RemoteInstance>>;
+        fn update_remote_instance(row: &RemoteInstance) -> StoreResult<bool>;
+        fn take_remote_instance(id: &InstanceId, member_id: &str, owner_name: &str, epoch: i64) -> StoreResult<Option<RemoteInstance>>;
+        fn highest_remote_epoch() -> StoreResult<i64>;
+        fn delete_ended_remote_instances(ended_before: Millis) -> StoreResult<u64>;
+        fn set_member_pod(row: &MemberPod) -> StoreResult<()>;
+        fn member_pod(member_id: &str) -> StoreResult<Option<MemberPod>>;
     }
     DashboardRepo {
         fn insert_dashboard_code(code: &DashboardCode) -> StoreResult<()>;

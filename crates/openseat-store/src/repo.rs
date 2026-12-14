@@ -43,6 +43,7 @@ use crate::model::{
     SpaceNotify,
 };
 use crate::model::{DeploymentEnd, EndedDeployment};
+use crate::model::{MemberPod, RemoteInstance};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -50,8 +51,8 @@ use openseat_types::api::runs::RunState;
 use openseat_types::event::Event;
 use openseat_types::id::{
     AddressId, BundleId, ChangeId, ConnectionId, DeliveryId, DeploymentId, EnvironmentId, EventId,
-    ForeignBundleId, GrantId, GroupId, HookId, IntegrationId, MailId, OutputId, RebuildId, RunId,
-    SessionId, SpaceId, TokenId, UserId, VersionId,
+    ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId, OutputId,
+    RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
 };
 use openseat_types::{Error, ErrorCode};
 use std::collections::BTreeMap;
@@ -3381,6 +3382,62 @@ pub trait ImageRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
+/// The instances of a remote kind and where each Hub member runs (stage 6,
+/// piece 6.1-B; §6, C32, C33).
+pub trait RemoteRepo: Send + Sync {
+    /// Records an instance before its pod is made. `false` when the id is
+    /// already stored: an id is used once.
+    fn insert_remote_instance(
+        &self,
+        row: &RemoteInstance,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    fn remote_instance(
+        &self,
+        id: &InstanceId,
+    ) -> impl Future<Output = StoreResult<Option<RemoteInstance>>> + Send;
+    /// The rows of a backend (of every backend with `None`), those not
+    /// closed only with `open_only`, whichever member holds them; oldest
+    /// first.
+    fn remote_instances(
+        &self,
+        backend: Option<&str>,
+        open_only: bool,
+    ) -> impl Future<Output = StoreResult<Vec<RemoteInstance>>> + Send;
+    /// Writes the columns that change in the life of an instance: its
+    /// state, what was learned of the pod, what the agent confirmed, the
+    /// exit, the finish and the reason. The row must still have `row`'s
+    /// holder and epoch (the stored ones, which the caller read): `false`
+    /// when the row has moved to another holder or is gone, and nothing is
+    /// written.
+    fn update_remote_instance(
+        &self,
+        row: &RemoteInstance,
+    ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// Gives an instance to a new holder with a higher epoch, in one step
+    /// (C32): `Some` with the stored row when the stored epoch was lower,
+    /// `None` when it was not, or the row is gone or closed.
+    fn take_remote_instance(
+        &self,
+        id: &InstanceId,
+        member_id: &str,
+        owner_name: &str,
+        epoch: i64,
+    ) -> impl Future<Output = StoreResult<Option<RemoteInstance>>> + Send;
+    /// The highest epoch any row holds (0 with none).
+    fn highest_remote_epoch(&self) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// Removes the rows closed before `ended_before`; how many went.
+    fn delete_ended_remote_instances(
+        &self,
+        ended_before: Millis,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Records where a member runs; its one row is replaced.
+    fn set_member_pod(&self, row: &MemberPod) -> impl Future<Output = StoreResult<()>> + Send;
+    fn member_pod(
+        &self,
+        member_id: &str,
+    ) -> impl Future<Output = StoreResult<Option<MemberPod>>> + Send;
+}
+
 /// What deletions and moves still have to remove (C126): rows of their
 /// own, written in the same step as the change that leaves them, and each
 /// deleted once what it names is gone.
@@ -3484,6 +3541,7 @@ pub trait Store:
     + ImageRepo
     + RemainsRepo
     + PlacementRepo
+    + RemoteRepo
 {
 }
 
@@ -3518,6 +3576,7 @@ impl<T> Store for T where
         + ImageRepo
         + RemainsRepo
         + PlacementRepo
+        + RemoteRepo
 {
 }
 

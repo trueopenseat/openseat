@@ -41,6 +41,7 @@ mod placement;
 mod providers;
 mod rebuilds;
 mod remains;
+mod remote;
 mod report;
 mod reviews;
 mod runs;

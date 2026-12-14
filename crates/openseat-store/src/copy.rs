@@ -95,15 +95,20 @@ impl TableSpec {
 /// record of them, and a lease belongs to the database it was taken in
 /// (C50). So do the members of a cluster, their heartbeats and where the
 /// instances of a space are placed, the builds and the caches they claim: the Hubs that start on the target
-/// join it anew.
-pub const NOT_COPIED: [&str; 9] = [
+/// join it anew. So do the pods of a remote kind and where each member
+/// runs (stage 6, 6.1-B): a row names a member of the source, and the pods
+/// it describes are found again by the Hub that starts on the target (§6,
+/// "Finding pods again").
+pub const NOT_COPIED: [&str; 11] = [
     "bound_instances",
     "cache_claims",
     "environment_builds",
     "leases",
+    "member_pods",
     "node_beats",
     "nodes",
     "placement_entries",
+    "remote_instances",
     "schema_migrations",
     "space_placement",
 ];

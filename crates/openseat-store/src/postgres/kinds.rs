@@ -587,6 +587,12 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         Guard::First(remains::LOCK_UID_OF_REMAINS),
     ),
     ("update_rebuild_space_remains", Kind::R, Guard::None),
+    // remote.rs
+    ("insert_remote_instance", Kind::R, Guard::None),
+    ("update_remote_instance", Kind::R, Guard::None),
+    ("take_remote_instance", Kind::R, Guard::None),
+    ("delete_ended_remote_instances", Kind::R, Guard::None),
+    ("set_member_pod", Kind::R, Guard::None),
     // placement.rs: every decision about a space's entries is made under
     // the lock of the space's placement row, made if absent (C84, C99).
     (

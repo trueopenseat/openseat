@@ -19,6 +19,7 @@ pub mod notify;
 pub mod placement;
 pub mod races;
 pub mod remains;
+pub mod remote;
 pub mod runs;
 pub mod saml;
 pub mod schedules;
@@ -514,6 +515,7 @@ where
     .await;
     boxed(races::one_rebuild_of_many_started_at_once, &open().await).await;
     boxed(races::backends_recorded_at_once, &open().await).await;
+    boxed(remote::two_takes_at_once_have_one_winner, &open().await).await;
     boxed(images::container_uids_are_the_lowest_free, &open().await).await;
     boxed(
         images::a_deleted_space_s_id_is_held_until_it_is_released,
@@ -542,6 +544,22 @@ where
         &open().await,
     )
     .await;
+    boxed(
+        remote::a_row_is_recorded_first_and_changes_under_its_holder,
+        &open().await,
+    )
+    .await;
+    boxed(
+        remote::a_new_holder_takes_a_row_with_a_higher_epoch,
+        &open().await,
+    )
+    .await;
+    boxed(
+        remote::rows_are_listed_and_ended_rows_go_by_age,
+        &open().await,
+    )
+    .await;
+    boxed(remote::a_member_s_pod_is_one_row, &open().await).await;
     boxed(members::one_member_from_join_to_leave, &open().await).await;
     boxed(
         members::fingerprints_are_recorded_after_the_join,
