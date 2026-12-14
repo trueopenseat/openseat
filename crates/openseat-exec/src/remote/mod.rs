@@ -3,4 +3,5 @@
 pub mod authority;
 pub mod cluster;
 pub mod link;
+pub mod machine;
 pub mod records;

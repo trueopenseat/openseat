@@ -194,6 +194,7 @@ const KIND_CODE: &[&str] = &[
     "crates/openseat-exec/src/systemd/",
     "crates/openseat-exec/src/fake.rs",
     "crates/openseat-exec/src/fake_remote.rs",
+    "crates/openseat-exec/src/host_pod.rs",
     "crates/openseat-exec/src/kinds.rs",
     "crates/openseat-types/src/config.rs",
     "crates/openseat-types/src/helper_protocol.rs",

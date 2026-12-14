@@ -281,7 +281,10 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, v: &Value, max: usize) ->
         zeroize::Zeroize::zeroize(&mut body);
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("a message of {} bytes is above the limit of {max}", body.len()),
+            format!(
+                "a message of {} bytes is above the limit of {max}",
+                body.len()
+            ),
         ));
     }
     let mut out = Vec::with_capacity(4 + body.len());
@@ -321,7 +324,8 @@ impl AgentLink {
             .with_custom_certificate_verifier(verifier.clone())
             .with_client_auth_cert(vec![p.identity.cert.clone()], p.identity.private_key())
             .map_err(|e| LinkError::Protocol(e.to_string()))?;
-        let rejected = |v: &AgentVerifier| v.rejected.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let rejected =
+            |v: &AgentVerifier| v.rejected.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         let tcp = match tokio::time::timeout(p.connect_timeout, TcpStream::connect(p.addr)).await {
             Ok(Ok(t)) => t,
@@ -644,4 +648,3 @@ pub fn backoff(base: Duration, max: Duration, refusals: u32) -> Duration {
     let n = refusals.saturating_sub(1).min(16);
     base.saturating_mul(1u32 << n).min(max)
 }
-

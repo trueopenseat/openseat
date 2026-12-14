@@ -1,0 +1,764 @@
+//! The host-pod kind: a test-only remote kind whose pods are processes of
+//! the host (stage 6, piece 6.1-B).
+//!
+//! A "pod" is an `openseat-agent` and a launcher (`shim exec`) that are
+//! processes of this host, on a loopback address; the cluster is
+//! [`HostPodCluster`], which makes, finds and deletes them as a cluster
+//! does, and which can fail as one does ([`Faults`]). [`HostPodBackend`]
+//! is a `Backend` over the remote kind's machine
+//! ([`crate::remote::machine::Remote`]), so that the neutral cases run on
+//! the Hub's side of the agent exactly as they will on a real cluster.
+//!
+//! Test-only: the feature `host-pod` is on in tests only, and nothing here
+//! isolates content from the host.
+
+use crate::backend::{
+    Backend, BoxFuture, BoxStream, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
+    Environments, FileWork, FoundImage, HubSocketPlace, ImageUse, InstanceRef, LastEstablished,
+    ListedInstance, ListenMode, Location, LogSink, ProbeResult, ReplaceCheck, RunRef, Status,
+    Storage,
+};
+use crate::env::{BuildSettings, ResolveRequest, Resolved};
+use crate::logs::LogStream;
+use crate::process::ProcessBackend;
+use crate::remote::authority::HubCredentials;
+use crate::remote::cluster::{
+    Cluster, ClusterError, LABEL_BACKEND, LABEL_INSTALLATION, Pod, PodList, PodPlan, PodShape,
+    Terminated, Waiting,
+};
+use crate::remote::machine::{Remote, RemoteConfig};
+use crate::remote::records::{Holders, RemoteRecords};
+use openseat_types::error::{Error, Result};
+use openseat_types::helper_protocol::ProbeCheck;
+use openseat_types::id::{BuildId, InstanceId, SpaceId};
+use openseat_types::paths::Layout;
+use openseat_types::plan::{EnvironmentPlan, PlanStep};
+use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+
+/// The kind's name in its declarations.
+pub const KIND: &str = "host-pod";
+
+/// What the fake cluster does wrong, on request.
+#[derive(Clone, Debug, Default)]
+pub struct Faults {
+    /// Every create is refused with this text (admission, rights).
+    pub refuse_creates: Option<String>,
+    /// The next create makes the pod and then answers that the API did not
+    /// answer, as a lost answer does.
+    pub lose_next_create_answer: bool,
+    /// Every call fails as an API that cannot be reached.
+    pub unavailable: bool,
+    /// Lists are cut: `complete` is false.
+    pub incomplete_lists: bool,
+    /// The pod is admitted with a container the plan lacks.
+    pub mutate_shape: bool,
+    /// Pods stay pending with this reason and nothing runs.
+    pub unschedulable: Option<String>,
+    /// Deletes fail as an API that cannot be reached.
+    pub fail_delete: bool,
+}
+
+struct Entry {
+    pod: Pod,
+    run_dir: PathBuf,
+    agent_pid: Option<u32>,
+    launcher_pid: Option<u32>,
+}
+
+#[derive(Default)]
+struct State {
+    pods: BTreeMap<String, Entry>,
+    faults: Faults,
+}
+
+/// A cluster whose pods are processes of this host.
+pub struct HostPodCluster {
+    agent: PathBuf,
+    shim: PathBuf,
+    state: Arc<Mutex<State>>,
+    next: AtomicU64,
+}
+
+impl std::fmt::Debug for HostPodCluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostPodCluster").finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// The binaries a host pod runs: named by `OPENSEAT_AGENT_BINARY` and
+/// `OPENSEAT_SHIM_BINARY`, or found beside the test's own executable (the
+/// target directory), where `cargo build -p openseat-agent -p
+/// openseat-shim` puts them.
+pub fn find_binary(env: &str, name: &str) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(env) {
+        return Some(PathBuf::from(p));
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(cli) = std::env::var_os("OPENSEAT_CLI_BINARY")
+        && let Some(d) = Path::new(&cli).parent()
+    {
+        dirs.push(d.to_path_buf());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut d = exe.parent();
+        for _ in 0..3 {
+            if let Some(x) = d {
+                dirs.push(x.to_path_buf());
+                d = x.parent();
+            }
+        }
+    }
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+}
+
+impl HostPodCluster {
+    pub fn new(agent: PathBuf, shim: PathBuf) -> HostPodCluster {
+        HostPodCluster {
+            agent,
+            shim,
+            state: Arc::new(Mutex::new(State::default())),
+            next: AtomicU64::new(1),
+        }
+    }
+
+    /// The cluster with the binaries found as [`find_binary`] does.
+    pub fn from_env() -> Option<HostPodCluster> {
+        Some(HostPodCluster::new(
+            find_binary("OPENSEAT_AGENT_BINARY", "openseat-agent")?,
+            find_binary("OPENSEAT_SHIM_BINARY", "shim")?,
+        ))
+    }
+
+    pub fn set_faults(&self, f: Faults) {
+        lock(&self.state).faults = f;
+    }
+
+    pub fn faults(&self) -> Faults {
+        lock(&self.state).faults.clone()
+    }
+
+    /// The pods now, as the cluster has them.
+    pub fn pods(&self) -> Vec<Pod> {
+        lock(&self.state)
+            .pods
+            .values()
+            .map(|e| e.pod.clone())
+            .collect()
+    }
+
+    /// Kills a pod's agent, as a node's failure would, and leaves the pod
+    /// as the cluster has it.
+    pub fn kill_agent(&self, name: &str) {
+        let pid = lock(&self.state).pods.get(name).and_then(|e| e.agent_pid);
+        if let Some(pid) = pid {
+            kill_tree(pid);
+        }
+    }
+
+    /// Removes a pod as the cluster does when its node is lost: nothing is
+    /// asked of it.
+    pub fn vanish(&self, name: &str) {
+        let entry = lock(&self.state).pods.remove(name);
+        if let Some(e) = entry {
+            destroy(&e);
+        }
+    }
+
+    /// Makes a pod that no row names, as one left by a Hub that is gone.
+    pub async fn stray(&self, plan: &PodPlan) -> std::result::Result<Pod, ClusterError> {
+        self.make(plan).await
+    }
+
+    async fn make(&self, plan: &PodPlan) -> std::result::Result<Pod, ClusterError> {
+        let uid = format!("host-{}", self.next.fetch_add(1, Ordering::Relaxed));
+        let mut shape = plan.shape.clone();
+        let faults = self.faults();
+        if faults.mutate_shape {
+            shape.containers.push("injected".to_owned());
+        }
+        let mut pod = Pod {
+            name: plan.name.clone(),
+            uid,
+            labels: plan.labels.clone(),
+            created_ms: now_ms(),
+            address: None,
+            agent_running: false,
+            terminated: None,
+            shape,
+            waiting: None,
+        };
+        if let Some(why) = faults.unschedulable {
+            pod.waiting = Some(Waiting::Unschedulable(why));
+            lock(&self.state).pods.insert(
+                plan.name.clone(),
+                Entry {
+                    pod: pod.clone(),
+                    run_dir: plan.run_dir.clone(),
+                    agent_pid: None,
+                    launcher_pid: None,
+                },
+            );
+            return Ok(pod);
+        }
+        let io = |e: std::io::Error| ClusterError::Unavailable(e.to_string());
+        std::fs::create_dir_all(&plan.run_dir).map_err(io)?;
+        std::fs::create_dir_all(&plan.log_dir).map_err(io)?;
+        let mut agent = Command::new(&self.agent);
+        agent
+            .env_clear()
+            .arg("--instance")
+            .arg(&plan.instance_id)
+            .arg("--nonce")
+            .arg(&plan.nonce)
+            .arg("--installation")
+            .arg(&plan.installation);
+        for pem in &plan.authorities {
+            agent.arg("--authority").arg(pem);
+        }
+        agent
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--app-socket")
+            .arg(&plan.app_socket)
+            .arg("--launcher-socket")
+            .arg(plan.run_dir.join("agent.sock"))
+            .arg("--log-dir")
+            .arg(&plan.log_dir)
+            .arg("--launcher-timeout")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut agent = agent.spawn().map_err(io)?;
+        let agent_pid = agent.id();
+        let stderr = agent
+            .stderr
+            .take()
+            .ok_or_else(|| ClusterError::Unavailable("no stderr".into()))?;
+        let mut lines = BufReader::new(stderr).lines();
+        let address = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(rest) = line.strip_prefix("openseat-agent: listening on ") {
+                    let addr = rest.split_whitespace().next()?;
+                    return addr.parse::<SocketAddr>().ok();
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(address) = address else {
+            if let Some(pid) = agent_pid {
+                kill_tree(pid);
+            }
+            return Err(ClusterError::Unavailable("the agent did not start".into()));
+        };
+        // The rest of the agent's output is read and dropped, so that its
+        // pipe never fills.
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+        let state = self.state.clone();
+        let name = plan.name.clone();
+        tokio::spawn(async move {
+            let _ = agent.wait().await;
+            if let Some(e) = lock(&state).pods.get_mut(&name) {
+                e.pod.agent_running = false;
+            }
+        });
+
+        let mut launcher = Command::new(&self.shim);
+        launcher
+            .env_clear()
+            .arg("exec")
+            .arg("--socket")
+            .arg(plan.run_dir.join("agent.sock"))
+            .arg("--agent-wait")
+            .arg("30")
+            .arg("--")
+            .args(&plan.command)
+            .current_dir(&plan.workdir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut launcher: Child = launcher.spawn().map_err(io)?;
+        let launcher_pid = launcher.id();
+        let state = self.state.clone();
+        let name = plan.name.clone();
+        tokio::spawn(async move {
+            let status = launcher.wait().await;
+            let code = match &status {
+                Ok(s) => {
+                    use std::os::unix::process::ExitStatusExt;
+                    s.code()
+                        .map(i64::from)
+                        .or_else(|| s.signal().map(|n| 128 + i64::from(n)))
+                        .unwrap_or(1)
+                }
+                Err(_) => 1,
+            };
+            if let Some(e) = lock(&state).pods.get_mut(&name) {
+                e.pod.terminated = Some(Terminated {
+                    code,
+                    reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
+                    finished_ms: now_ms(),
+                });
+            }
+        });
+        pod.address = Some(address);
+        pod.agent_running = true;
+        lock(&self.state).pods.insert(
+            plan.name.clone(),
+            Entry {
+                pod: pod.clone(),
+                run_dir: plan.run_dir.clone(),
+                agent_pid,
+                launcher_pid,
+            },
+        );
+        Ok(pod)
+    }
+}
+
+/// The processes below a process, and the process.
+fn tree(root: u32) -> Vec<u32> {
+    let mut parents: Vec<(u32, u32)> = Vec::new();
+    if let Ok(dir) = std::fs::read_dir("/proc") {
+        for e in dir.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(rest) = text.rfind(')').map(|i| &text[i + 1..]) else {
+                continue;
+            };
+            if let Some(ppid) = rest
+                .split_ascii_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                parents.push((pid, ppid));
+            }
+        }
+    }
+    let mut out = vec![root];
+    let mut i = 0;
+    while i < out.len() {
+        let p = out[i];
+        for (pid, ppid) in &parents {
+            if *ppid == p && !out.contains(pid) {
+                out.push(*pid);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn kill_tree(root: u32) {
+    for pid in tree(root).into_iter().rev() {
+        if pid > 1
+            && let Some(p) = rustix::process::Pid::from_raw(pid as i32)
+        {
+            let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+fn destroy(e: &Entry) {
+    // The launcher first: with it gone nothing restarts the workload.
+    if let Some(pid) = e.launcher_pid {
+        kill_tree(pid);
+    }
+    if let Some(pid) = e.agent_pid {
+        kill_tree(pid);
+    }
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(&e.run_dir).is_ok() || !e.run_dir.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+impl Cluster for HostPodCluster {
+    fn create<'a>(
+        &'a self,
+        plan: &'a PodPlan,
+    ) -> BoxFuture<'a, std::result::Result<Pod, ClusterError>> {
+        Box::pin(async move {
+            let faults = self.faults();
+            if faults.unavailable {
+                return Err(ClusterError::Unavailable("the API does not answer".into()));
+            }
+            if let Some(m) = faults.refuse_creates {
+                return Err(ClusterError::Refused(m));
+            }
+            if lock(&self.state).pods.contains_key(&plan.name) {
+                return Err(ClusterError::Exists);
+            }
+            let pod = self.make(plan).await?;
+            if faults.lose_next_create_answer {
+                lock(&self.state).faults.lose_next_create_answer = false;
+                return Err(ClusterError::Unavailable("the answer was lost".into()));
+            }
+            Ok(pod)
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Option<Pod>, ClusterError>> {
+        Box::pin(async move {
+            let s = lock(&self.state);
+            if s.faults.unavailable {
+                return Err(ClusterError::Unavailable("the API does not answer".into()));
+            }
+            Ok(s.pods.get(name).map(|e| e.pod.clone()))
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        installation: &'a str,
+        backend: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<PodList, ClusterError>> {
+        Box::pin(async move {
+            let s = lock(&self.state);
+            if s.faults.unavailable {
+                return Err(ClusterError::Unavailable("the API does not answer".into()));
+            }
+            let pods = s
+                .pods
+                .values()
+                .filter(|e| {
+                    e.pod.labels.get(LABEL_INSTALLATION).map(String::as_str) == Some(installation)
+                        && e.pod.labels.get(LABEL_BACKEND).map(String::as_str) == Some(backend)
+                })
+                .map(|e| e.pod.clone())
+                .collect();
+            Ok(PodList {
+                pods,
+                complete: !s.faults.incomplete_lists,
+            })
+        })
+    }
+
+    fn delete<'a>(
+        &'a self,
+        name: &'a str,
+        uid: Option<&'a str>,
+    ) -> BoxFuture<'a, std::result::Result<(), ClusterError>> {
+        Box::pin(async move {
+            let entry = {
+                let mut s = lock(&self.state);
+                if s.faults.unavailable || s.faults.fail_delete {
+                    return Err(ClusterError::Unavailable("the API does not answer".into()));
+                }
+                match s.pods.get(name) {
+                    None => return Ok(()),
+                    Some(e) if uid.is_some_and(|u| u != e.pod.uid) => {
+                        return Err(ClusterError::Changed);
+                    }
+                    Some(_) => {}
+                }
+                s.pods.remove(name)
+            };
+            if let Some(e) = entry {
+                tokio::task::spawn_blocking(move || destroy(&e))
+                    .await
+                    .map_err(|e| ClusterError::Unavailable(e.to_string()))?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The host-pod kind as a backend: instances through the remote machine,
+/// everything else as the `process` kind does it, as `fake_remote` does.
+pub struct HostPodBackend {
+    inner: ProcessBackend,
+    remote: Remote,
+    layout: Layout,
+    relays: Arc<Mutex<BTreeSet<InstanceId>>>,
+}
+
+impl std::fmt::Debug for HostPodBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostPodBackend").finish_non_exhaustive()
+    }
+}
+
+/// Where a host pod's log is: outside the runtime directory, which is
+/// removed with the pod.
+fn log_dir(layout: &Layout, id: &InstanceId) -> PathBuf {
+    layout.instance_logs().join(format!("{id}.pod"))
+}
+
+impl HostPodBackend {
+    pub fn new(
+        layout: Layout,
+        builds: BuildSettings,
+        cluster: Arc<HostPodCluster>,
+        records: Arc<dyn RemoteRecords>,
+        holders: Arc<dyn Holders>,
+        creds: HubCredentials,
+        cfg: RemoteConfig,
+    ) -> Self {
+        let for_logs = layout.clone();
+        let remote = Remote::new(cfg, cluster, records, holders, creds, move |id| {
+            log_dir(&for_logs, id).join(openseat_agent::logs::LOG_NAME)
+        });
+        Self {
+            inner: ProcessBackend::new(layout.clone(), builds),
+            remote,
+            layout,
+            relays: Arc::default(),
+        }
+    }
+
+    pub fn remote(&self) -> &Remote {
+        &self.remote
+    }
+
+    fn relays(&self) -> std::sync::MutexGuard<'_, BTreeSet<InstanceId>> {
+        lock(&self.relays)
+    }
+
+    fn plan(&self, spec: &InstanceSpec) -> PodPlan {
+        let uid = rustix::process::getuid().as_raw();
+        let id = &spec.instance_id;
+        PodPlan {
+            name: String::new(),
+            instance_id: id.to_string(),
+            labels: BTreeMap::new(),
+            nonce: String::new(),
+            installation: String::new(),
+            authorities: Vec::new(),
+            uid,
+            command: spec.command.clone(),
+            workdir: spec.workdir.clone(),
+            app_socket: self.layout.instance_socket(id),
+            run_dir: self.layout.instance_run_dir(id),
+            log_dir: log_dir(&self.layout, id),
+            shape: PodShape {
+                containers: vec!["agent".to_owned(), "app".to_owned()],
+                volumes: Vec::new(),
+                uid,
+                fixed: BTreeMap::new(),
+            },
+            expected: crate::remote::cluster::Expected {
+                uid: Some(uid),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+impl Backend for HostPodBackend {
+    fn capabilities(&self) -> Capabilities {
+        let mut caps = self.inner.capabilities();
+        KIND.clone_into(&mut caps.kind);
+        caps.location = Location::Remote;
+        caps.listen_modes = vec![ListenMode::Tcp];
+        caps.storage = Storage::Volume;
+        caps.capacity = Capacity::Own;
+        caps.file_work = FileWork::Workload;
+        caps.moving_deadline = false;
+        caps
+    }
+    async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
+        self.inner.prepare(spec, log).await
+    }
+    async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
+        let plan = self.plan(&spec);
+        let id = spec.instance_id.clone();
+        self.remote.start(&spec, plan).await?;
+        Ok(InstanceRef::new(id))
+    }
+    async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
+        self.remote.stop(&instance.instance_id, grace).await
+    }
+    async fn list(&self) -> Result<Vec<ListedInstance>> {
+        self.remote.list().await
+    }
+    async fn status(&self, instance: &InstanceRef) -> Result<Status> {
+        self.remote.status(&instance.instance_id).await
+    }
+    async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
+        self.remote.probe(&instance.instance_id, check).await
+    }
+    async fn connect(&self, instance: &InstanceRef) -> Result<BoxStream> {
+        self.remote.connect(&instance.instance_id).await
+    }
+    async fn logs(&self, instance: &InstanceRef, from: u64, follow: bool) -> Result<LogStream> {
+        self.remote.logs(&instance.instance_id, from, follow).await
+    }
+    async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
+        self.inner.prepare_space(space).await
+    }
+    async fn remove_space(&self, space: SpaceId) -> Result<()> {
+        self.inner.remove_space(space).await
+    }
+    async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
+        self.inner.start_run(spec).await
+    }
+    async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
+        self.inner.run_status(run).await
+    }
+    async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
+        self.inner.run_was_started(run).await
+    }
+    fn start_record_lasts(&self) -> bool {
+        self.inner.start_record_lasts()
+    }
+    fn runtime_refusal(&self) -> Option<String> {
+        self.inner.runtime_refusal()
+    }
+    async fn retry_runtime(&self) -> Result<()> {
+        self.inner.retry_runtime().await
+    }
+    fn runtime_test(&self) -> bool {
+        self.inner.runtime_test()
+    }
+    async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
+        self.inner.stop_run(run, grace).await
+    }
+    async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
+        self.inner.finish_run(run, keep_output).await
+    }
+    async fn remove_run(&self, run: &RunRef) -> Result<()> {
+        self.relays().remove(&run.instance_id);
+        self.inner.remove_run(run).await
+    }
+    async fn hub_socket_dir(
+        &self,
+        _space: SpaceId,
+        instance: &InstanceId,
+    ) -> Result<HubSocketPlace> {
+        self.relays().insert(instance.clone());
+        Ok(HubSocketPlace::Relayed)
+    }
+    async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
+        self.relays().remove(instance);
+        Ok(())
+    }
+    async fn hub_socket_dirs(&self) -> Result<Vec<InstanceId>> {
+        Ok(self.relays().iter().cloned().collect())
+    }
+    async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
+        self.inner.space_data_empty(space).await
+    }
+    async fn hand_over_space(&self, space: SpaceId) -> Result<()> {
+        self.inner.hand_over_space(space).await
+    }
+    async fn take_space(&self, space: SpaceId) -> Result<PathBuf> {
+        self.inner.take_space(space).await
+    }
+    async fn space_data_size(&self, space: SpaceId) -> Result<Option<u64>> {
+        self.inner.space_data_size(space).await
+    }
+    async fn room_for_move(&self, bytes: u64) -> Result<()> {
+        self.inner.room_for_move(bytes).await
+    }
+    fn move_refusal(&self, asked: &str, space: SpaceId, error: Error) -> Error {
+        self.inner.move_refusal(asked, space, error)
+    }
+    async fn establish(&self) -> Result<Capabilities> {
+        Ok(self.capabilities())
+    }
+    async fn housekeeping(&self) -> Result<()> {
+        self.remote.settle().await?;
+        self.inner.housekeeping().await
+    }
+    fn kind_version(&self) -> String {
+        format!("{KIND} {}", self.inner.kind_version())
+    }
+    async fn establish_needed(&self, last: Option<LastEstablished>) -> bool {
+        self.inner.establish_needed(last).await
+    }
+    fn attempts(&self) -> Option<Vec<ProbeCheck>> {
+        self.inner.attempts()
+    }
+    async fn images(&self) -> Result<Vec<FoundImage>> {
+        self.inner.images().await
+    }
+    async fn unreadable_notes(&self) -> Vec<String> {
+        self.inner.unreadable_notes().await
+    }
+}
+
+impl Environments for HostPodBackend {
+    fn plan(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+    ) -> Result<EnvironmentSpec> {
+        self.inner.plan(plan, bundle_dir, space)
+    }
+    fn plan_with_steps(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[PlanStep],
+        bundle: &str,
+    ) -> Result<EnvironmentSpec> {
+        self.inner
+            .plan_with_steps(plan, bundle_dir, space, steps, bundle)
+    }
+    fn plan_on_image(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space: SpaceId,
+        steps: &[PlanStep],
+        bundle: &str,
+        image: &ImageUse,
+    ) -> Result<EnvironmentSpec> {
+        self.inner
+            .plan_on_image(plan, bundle_dir, space, steps, bundle, image)
+    }
+    fn platform_changed(&self, key: &str) -> Option<bool> {
+        self.inner.platform_changed(key)
+    }
+    fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>> {
+        self.inner.remove(key, still_unused)
+    }
+    fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
+        self.inner.heal(key)
+    }
+    fn heal_bare(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
+        self.inner.heal_bare()
+    }
+    fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
+        Environments::resolve(&self.inner, request, log)
+    }
+    fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
+        Environments::discard_resolution(&self.inner, id)
+    }
+}

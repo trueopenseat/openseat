@@ -91,7 +91,9 @@ mod mem {
         /// A copy of every row.
         pub fn rows(&self) -> Vec<RemoteInstance> {
             let mut rows: Vec<_> = self.lock().rows.values().cloned().collect();
-            rows.sort_by(|a, b| (a.started_at, a.id.to_string()).cmp(&(b.started_at, b.id.to_string())));
+            rows.sort_by(|a, b| {
+                (a.started_at, a.id.to_string()).cmp(&(b.started_at, b.id.to_string()))
+            });
             rows
         }
     }

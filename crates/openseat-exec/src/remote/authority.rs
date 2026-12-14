@@ -301,6 +301,14 @@ impl AuthoritySet {
             .collect()
     }
 
+    /// The fingerprint of the authority whose certificate is this PEM.
+    pub fn fingerprint_of_pem(&self, pem: &str) -> Option<String> {
+        self.entries
+            .iter()
+            .find(|k| k.pem() == pem)
+            .map(|k| k.fingerprint().to_owned())
+    }
+
     pub fn find(&self, fingerprint: &str) -> Option<&Arc<AuthorityKey>> {
         self.entries.iter().find(|a| a.fingerprint() == fingerprint)
     }

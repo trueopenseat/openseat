@@ -29,14 +29,16 @@ pub mod env;
 pub mod error;
 pub mod fake;
 pub mod fake_remote;
+#[cfg(feature = "host-pod")]
+pub mod host_pod;
 pub mod hub_dir;
 pub mod kinds;
 pub mod logs;
 pub mod podman;
-pub mod remote;
 pub mod probe;
 mod proc;
 pub mod process;
+pub mod remote;
 pub mod runs;
 pub mod set;
 pub mod systemd;
