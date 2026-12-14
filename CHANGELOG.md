@@ -8,6 +8,14 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The shim's library holds `exec`, `signals` and `sweep` (piece 6.0-B)
+
+- The shim's modes `exec` and `relay`, the signal handling and the reaper
+  moved from the binary into `openseat-shim`'s library, with their tests
+  and no change of behaviour, so that the Kubernetes agent's launcher can
+  be the same code (C26 of the stage 6 design). The binary is a thin user
+  of the library.
+
 ### R document fixtures refreshed; the other browser programs choose a browser
 
 - The lockfiles of the R document fixtures (`quarto-r`, `rmarkdown` and the

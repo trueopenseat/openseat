@@ -25,9 +25,9 @@
 //! (`sweep`).
 
 use crate::json;
-use crate::signals::{self, Group};
-use crate::sweep;
 use nix::sys::signal::Signal;
+use openseat_shim::signals::{self, Group};
+use openseat_shim::sweep;
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::process::{WaitId, WaitIdOptions};
 use std::ffi::OsString;

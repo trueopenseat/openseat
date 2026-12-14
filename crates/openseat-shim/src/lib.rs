@@ -17,20 +17,32 @@
 //! *   [`walk`]: the tree rules, and removing and finishing a tree;
 //! *   [`exit`]: the exit record, and its reading as claims (C94);
 //! *   [`relay`]: the relay of a build to its proxy, moved here from
-//!     `openseat-helper` behind a seam for the helper's own checks (C107).
+//!     `openseat-helper` behind a seam for the helper's own checks (C107);
+//! *   [`exec`]: the modes `exec` and `relay` themselves, as functions of
+//!     their arguments, so that the launcher of the Kubernetes agent is
+//!     the same code as the shim's `exec` mode (C26);
+//! *   [`signals`]: the signals blocked, passed on to the workload's
+//!     group and unblocked again, and the closing of inherited
+//!     descriptors;
+//! *   [`sweep`]: the shim as the reaper of its descendants, and the
+//!     ending of every process it leaves.
 //!
 //! Everything here reads trees, archives and files that content wrote.
 //! So nothing follows a link, nothing resolves a path string twice, no
 //! special file is opened, no device or set-id file is created, nothing is
 //! allocated from a size or a count that content chose, and every refusal
-//! names the entry. The library uses `rustix` only; the program also uses
-//! `nix` for signals and descriptors.
+//! names the entry. The library uses `rustix` and, for [`exec`],
+//! [`signals`] and [`sweep`], `nix` with the features `signal` and
+//! `process` (C82); the library holds no `unsafe`.
 
 pub mod archive;
 pub mod envfile;
+pub mod exec;
 pub mod exit;
 mod names;
 pub mod relay;
+pub mod signals;
+pub mod sweep;
 pub mod walk;
 pub mod watch;
 
