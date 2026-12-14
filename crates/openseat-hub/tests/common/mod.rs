@@ -22,7 +22,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use openseat_types::config::HubConfig;
-use openseat_types::paths::DEFAULT_CONFIG_FILE;
+use openseat_types::paths::Prefix;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -315,7 +315,9 @@ pub fn safeguards_need_sqlite(what: &str) -> bool {
 pub fn host_config() -> HubConfig {
     let path = std::env::var_os("OPENSEAT_HOST_CONFIG")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE));
+        .unwrap_or_else(|| {
+            panic!("set OPENSEAT_HOST_CONFIG to the test configuration (no default, C156)")
+        });
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
             "cannot read the helper's configuration {}: {e}. Set OPENSEAT_HOST_CONFIG",
@@ -323,6 +325,34 @@ pub fn host_config() -> HubConfig {
         )
     });
     HubConfig::parse(&text).unwrap_or_else(|e| panic!("{}: {}", path.display(), e.message))
+}
+
+/// The prefix of the host configuration's namespace. A configuration
+/// without `isolation.namespace` is refused: the tests never use the
+/// default prefix's names, which an installation may hold.
+pub fn host_prefix() -> Prefix {
+    let config = host_config();
+    assert!(
+        config.isolation.namespace.is_some(),
+        "the host tests refuse a configuration without `isolation.namespace`"
+    );
+    config.isolation.prefix()
+}
+
+/// The unit of `kind` (`i`, `r`, `b`, `p` or `n`) and `id` in the host
+/// configuration's prefix: `<prefix>-<kind>-<id>.service`.
+pub fn host_unit(kind: char, id: &str) -> String {
+    format!("{}-{kind}-{id}.service", host_prefix().name())
+}
+
+/// The pattern of the units of `kind` in the host configuration's prefix.
+pub fn host_pattern(kind: char) -> String {
+    format!("{}-{kind}-*", host_prefix().name())
+}
+
+/// The helper socket of the host configuration's prefix.
+pub fn host_helper_socket() -> PathBuf {
+    host_prefix().helper_socket()
 }
 
 /// The control-group controllers limits need and this host lacks.
@@ -450,7 +480,7 @@ pub fn hub_config_with(
         "[server]\nhub_host = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n\
          data_dir = \"{}\"\nkeys_dir = \"{}\"\nallow_insecure_cookies = true\n\n\
          [content]\n{content}\n\
-         [isolation]\nuid_range = [{}, {}]\n{require}\n\
+         [isolation]\nuid_range = [{}, {}]\nnamespace = \"{}\"\n{require}\n\
          [node]\nruntime_dir = \"{}\"\n\n\
          [tools]\nuv = \"{}\"\nrenv_version = \"{}\"\n\n\
          [repositories]\n{repository}r_platform = \"{}\"\nallowed_hosts = [{}]\n\n\
@@ -461,6 +491,7 @@ pub fn hub_config_with(
         host.server.keys_dir.display(),
         host.isolation.uid_range[0],
         host.isolation.uid_range[1],
+        host_prefix().namespace().expect("a namespace"),
         test_lock_dir().display(),
         host.tools.uv.display(),
         host.tools.renv_version,
@@ -777,8 +808,8 @@ pub fn delete_spaces_at(port: u16, host: &str, token: &str) {
                 "--plain",
                 "--no-legend",
                 "--state=active,activating,deactivating",
-                "openseat-i-*",
-                "openseat-r-*",
+                &host_pattern('i'),
+                &host_pattern('r'),
             ])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())

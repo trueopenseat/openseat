@@ -37,7 +37,6 @@
 mod common;
 
 use common::{ADMIN_PASSWORD, Hub, host_config, missing_controllers, project};
-use openseat_types::helper_protocol::HELPER_SOCKET;
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -253,9 +252,14 @@ fn missing() -> Option<String> {
     if !Path::new("/run/systemd/system").is_dir() {
         return Some("systemd is not this machine's service manager".to_owned());
     }
-    if !Path::new(HELPER_SOCKET).exists() {
+    if std::env::var_os("OPENSEAT_HOST_CONFIG").is_none() {
+        return Some("OPENSEAT_HOST_CONFIG names no test configuration".to_owned());
+    }
+    let socket = common::host_helper_socket();
+    if !socket.exists() {
         return Some(format!(
-            "openseat-helper is not listening on {HELPER_SOCKET}"
+            "openseat-helper is not listening on {}",
+            socket.display()
         ));
     }
     if !Path::new(PODMAN_SOCKET).exists() {

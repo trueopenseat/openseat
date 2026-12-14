@@ -406,7 +406,11 @@ fail. They do not skip themselves, because a security test that is silently
 skipped looks like one that passed. Setting the variable to `1` says by
 name that they are not run; each then reports that it was skipped.
 
-`scripts/host-tests.sh` runs them, as root. Without an argument it boots
+`scripts/host-tests.sh` runs them, as root, beside an installed Hub if one
+is there: its units, sockets and directories are those of the namespaces
+`t` and `hostile` (`isolation.namespace`, C156), it runs the tests' Hubs as
+the user `ostest-hub`, and it fails if the default prefix's units or
+`/run/openseat` changed. Without an argument it boots
 systemd in private PID and mount namespaces (`scripts/boot-systemd-ns.sh`),
 for machines whose own PID 1 is not systemd; with `--on-host` it uses a
 normally booted test host. Where the kernel's list of control-group

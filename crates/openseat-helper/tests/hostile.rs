@@ -25,7 +25,7 @@ use openseat_types::helper_protocol::{
     Response, UnitInfo, UnitState, encode_frame, read_frame,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
-use openseat_types::paths::{build_unit, instance_unit};
+use openseat_types::paths::Prefix;
 use openseat_types::settings::Network;
 use openseat_types::spec::Limits;
 use openseat_types::units::ByteSize;
@@ -35,6 +35,15 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// The names of the default prefix, as most of these tests use them.
+fn instance_unit(id: &InstanceId) -> String {
+    Prefix::default().instance_unit(id)
+}
+
+fn build_unit(id: BuildId) -> String {
+    Prefix::default().build_unit(id)
+}
 
 const HUB: Owner = Owner {
     uid: 60001,
@@ -284,6 +293,7 @@ fn host() -> Host {
         netns_dir: "/nonexistent/netns".into(),
         // Any program that exists: the fake systemd runs nothing.
         pasta: "/proc/self/exe".into(),
+        prefix: Prefix::default(),
     }
 }
 
@@ -309,6 +319,16 @@ impl World {
 
     /// A world whose helper has a changed policy.
     fn with(change: impl FnOnce(&mut Policy)) -> Self {
+        Self::built(None, change)
+    }
+
+    /// A world whose helper owns the prefix of `isolation.namespace`
+    /// (C156): its fake systemd lists and sweeps that prefix's units.
+    fn namespaced(namespace: &str) -> Self {
+        Self::built(Some(namespace), |_| {})
+    }
+
+    fn built(namespace: Option<&str>, change: impl FnOnce(&mut Policy)) -> Self {
         assert!(
             rustix::process::getuid().is_root(),
             "the helper's hostile tests must run as root: they change the owner of files"
@@ -332,9 +352,26 @@ impl World {
                 chown(&entry, HUB);
             }
         }
-        let config = HubConfig::parse(&CONFIG.replace("DATA", data.to_str().unwrap())).unwrap();
-        let mut policy =
-            Policy::from_config(&config, &run, &accounts(), "openseat", host()).unwrap();
+        let mut text = CONFIG.replace("DATA", data.to_str().unwrap());
+        if let Some(namespace) = namespace {
+            text = text.replace(
+                "uid_range = [61184, 61187]",
+                &format!("uid_range = [61184, 61187]\nnamespace = \"{namespace}\""),
+            );
+        }
+        let config = HubConfig::parse(&text).unwrap();
+        let prefix = Prefix::new(namespace).unwrap();
+        let mut policy = Policy::from_config(
+            &config,
+            &run,
+            &accounts(),
+            "openseat",
+            Host {
+                prefix: prefix.clone(),
+                ..host()
+            },
+        )
+        .unwrap();
         // Accounts of unit users go to the test's directory, not to `/run`.
         policy.userdb = dir.path().join("userdb");
         policy.host.netns_dir = dir.path().join("netns");
@@ -362,7 +399,7 @@ impl World {
         std::fs::write(&policy.getent, FAKE_GETENT).unwrap();
         std::fs::set_permissions(&policy.getent, std::fs::Permissions::from_mode(0o755)).unwrap();
         change(&mut policy);
-        let systemd = Arc::new(FakeSystemd::new());
+        let systemd = Arc::new(FakeSystemd::with_prefix(prefix));
         let (log, records) = Log::memory();
         let script = Script::default();
         let probe_starts = Starts::default();
@@ -1224,8 +1261,6 @@ fn serve_refuses_the_testing_backend_whatever_socket_it_is_given() {
         .arg(&config)
         .arg("--socket")
         .arg(&socket)
-        .arg("--run-dir")
-        .arg(dir.path().join("run"))
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&output.stderr);
@@ -2952,7 +2987,9 @@ fn the_first_program_of_a_unit_runs_nothing_where_a_directory_is_not_the_one_che
 // ---------------------------------------------------------------------
 
 use openseat_types::id::RunId;
-use openseat_types::paths::run_unit;
+fn run_unit(id: &InstanceId) -> String {
+    Prefix::default().run_unit(id)
+}
 use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
 
 const TOOL: &str = "/opt/quarto/1.11.9/bin";
@@ -5573,7 +5610,7 @@ fn a_hand_over_removes_the_account_before_it_frees_the_id_and_under_the_lock() {
     fill_space(&world, &data);
     let uid = world.uid_of(&data);
     let userdb = world.helper.policy().userdb.clone();
-    openseat_helper::users::ensure_account(&userdb, uid).unwrap();
+    openseat_helper::users::ensure_account(&userdb, &Prefix::default(), uid).unwrap();
     let account = userdb.join(format!("{uid}.user"));
     assert!(account.exists());
     let seen = Arc::new(Mutex::new(None));
@@ -5600,7 +5637,7 @@ fn a_half_given_neutral_form_goes_with_its_space_and_a_take_of_nothing_makes_not
     fill_space(&world, &data);
     let uid = world.uid_of(&data);
     let userdb = world.helper.policy().userdb.clone();
-    openseat_helper::users::ensure_account(&userdb, uid).unwrap();
+    openseat_helper::users::ensure_account(&userdb, &Prefix::default(), uid).unwrap();
     // The Hub's time is over part way through the walk.
     let moving = neutral(&world, space);
     let m = moving.clone();
@@ -5664,7 +5701,7 @@ fn a_busy_space_is_answered_busy_and_a_walk_whose_caller_left_is_finished_when_a
     let data = world.prepare_space(space);
     let user = fill_space(&world, &data);
     let userdb = world.helper.policy().userdb.clone();
-    openseat_helper::users::ensure_account(&userdb, user.uid).unwrap();
+    openseat_helper::users::ensure_account(&userdb, &Prefix::default(), user.uid).unwrap();
     let before = shape(&data);
 
     // The Hub's time is over part way through a hand-over: the walk stops
@@ -6933,7 +6970,7 @@ fn now_ms() -> u64 {
 fn a_deadline_is_armed_for_what_is_left_on_the_timers_own_clock() {
     let world = World::new();
     let instance = InstanceId::new();
-    let unit = openseat_types::paths::run_unit(&instance);
+    let unit = run_unit(&instance);
     going(&world, &unit, UnitState::Active);
     *world.timers.now.lock().unwrap() = Duration::from_secs(10_000);
     let deadline_ms = now_ms() + 30_000;
@@ -6970,7 +7007,7 @@ fn a_deadline_is_armed_for_what_is_left_on_the_timers_own_clock() {
 #[test]
 fn a_second_deadline_of_a_unit_stops_the_earlier_timers() {
     let world = World::new();
-    let unit = openseat_types::paths::run_unit(&InstanceId::new());
+    let unit = run_unit(&InstanceId::new());
     going(&world, &unit, UnitState::Active);
     for _ in 0..2 {
         world.done(Operation::SetDeadline {
@@ -6999,7 +7036,7 @@ fn a_second_deadline_of_a_unit_stops_the_earlier_timers() {
 #[test]
 fn a_deadline_is_refused_beyond_the_grace_for_a_foreign_unit_and_for_a_unit_not_going() {
     let world = World::new();
-    let unit = openseat_types::paths::run_unit(&InstanceId::new());
+    let unit = run_unit(&InstanceId::new());
     going(&world, &unit, UnitState::Active);
     world.refused(
         Operation::SetDeadline {
@@ -7038,8 +7075,8 @@ fn a_deadline_is_refused_beyond_the_grace_for_a_foreign_unit_and_for_a_unit_not_
     }
     // A unit of the right form that was never there, and one that ended:
     // there is nothing to stop, and no timer is made for it.
-    let never = openseat_types::paths::run_unit(&InstanceId::new());
-    let ended = openseat_types::paths::run_unit(&InstanceId::new());
+    let never = run_unit(&InstanceId::new());
+    let ended = run_unit(&InstanceId::new());
     going(&world, &ended, UnitState::Exited);
     for unit in [never, ended] {
         world.refused(
@@ -7517,4 +7554,294 @@ fn the_slots_of_units_are_empty_after_concurrent_armings_and_after_a_panic() {
         openseat_helper::deadline::unit_locks_kept("openseat-r-5-"),
         0
     );
+}
+
+// ---------------------------------------------------------------------
+// One prefix per helper (C156).
+
+fn unit_info(name: &str) -> UnitInfo {
+    UnitInfo {
+        unit: name.to_owned(),
+        state: UnitState::Active,
+        exit_code: None,
+        signal: None,
+        oom_killed: false,
+    }
+}
+
+/// The units of three installations on one host, as systemd holds them.
+fn plant_three_prefixes(world: &World) -> (Vec<String>, Vec<String>) {
+    let mine = world.helper.policy().layout.prefix().clone();
+    let (default, other) = (Prefix::default(), Prefix::new(Some("hostile")).unwrap());
+    let id = InstanceId::new();
+    let build = BuildId::new();
+    let own = vec![mine.instance_unit(&id), mine.build_unit(build)];
+    let foreign = vec![
+        default.instance_unit(&id),
+        default.build_unit(build),
+        other.instance_unit(&id),
+        other.build_unit(build),
+        other.run_unit(&id),
+        "openseat-ns-hostile-n-i-abcdefghijkl.service".to_owned(),
+    ];
+    for name in own.iter().chain(&foreign) {
+        world.systemd.insert(unit_info(name), None);
+    }
+    (own, foreign)
+}
+
+#[test]
+fn a_helper_lists_only_the_units_of_its_own_prefix() {
+    for namespace in ["t", "hostile"] {
+        let world = World::namespaced(namespace);
+        let (own, _) = plant_three_prefixes(&world);
+        let Reply::Units { units } = world.done(Operation::List) else {
+            panic!()
+        };
+        let mut got: Vec<String> = units.into_iter().map(|u| u.unit).collect();
+        got.sort();
+        let mut want = own;
+        want.sort();
+        assert_eq!(got, want, "{namespace}");
+    }
+    // The default helper lists the default prefix's units, and a
+    // namespace's units are none of its own.
+    let world = World::new();
+    let (own, _) = plant_three_prefixes(&world);
+    let Reply::Units { units } = world.done(Operation::List) else {
+        panic!()
+    };
+    assert_eq!(units.len(), own.len());
+    assert!(units.iter().all(|u| !u.unit.contains("-ns-")));
+}
+
+#[test]
+fn a_unit_of_another_prefix_is_refused_as_a_name_and_nothing_is_asked_of_systemd() {
+    let world = World::namespaced("t");
+    let (own, foreign) = plant_three_prefixes(&world);
+    let calls = world.systemd.calls().len();
+    for name in foreign.iter().filter(|n| !n.contains("-n-")) {
+        world.refused(
+            Operation::Stop {
+                unit: name.clone(),
+                grace_ms: 0,
+            },
+            Invalid,
+            "not one of the Hub's",
+        );
+        world.refused(
+            Operation::UnitStatus { unit: name.clone() },
+            Invalid,
+            "not one of the Hub's",
+        );
+        world.refused(
+            Operation::SetDeadline {
+                unit: name.clone(),
+                deadline_ms: 1,
+                grace_ms: 120_000,
+            },
+            Invalid,
+            "not a run, a build or an instance",
+        );
+    }
+    // Neither stopped, nor looked at, nor armed.
+    assert_eq!(world.systemd.calls().len(), calls);
+    assert!(world.timers.armed.lock().unwrap().is_empty());
+    let mut left = world.systemd.units();
+    left.sort();
+    let mut all: Vec<String> = own.iter().chain(&foreign).cloned().collect();
+    all.sort();
+    assert_eq!(left, all);
+    // Its own units answer.
+    let Reply::Unit { unit } = world.done(Operation::UnitStatus {
+        unit: own[0].clone(),
+    }) else {
+        panic!()
+    };
+    assert_eq!(unit.unit, own[0]);
+    world.done(Operation::Stop {
+        unit: own[1].clone(),
+        grace_ms: 0,
+    });
+    assert!(!world.systemd.units().contains(&own[1]));
+    // The default helper refuses a namespace's name the same way.
+    let world = World::new();
+    let id = InstanceId::new();
+    world.refused(
+        Operation::Stop {
+            unit: Prefix::new(Some("t")).unwrap().instance_unit(&id),
+            grace_ms: 0,
+        },
+        Invalid,
+        "not one of the Hub's",
+    );
+}
+
+#[test]
+fn an_instance_of_a_namespace_is_named_by_its_prefix_in_every_unit_and_path() {
+    let world = World::namespaced("t");
+    let instance = Instance::new(&world);
+    world.done(allow(&instance));
+    let names: Vec<String> = world
+        .started()
+        .iter()
+        .map(|s| s.unit.name.clone())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            format!("openseat-ns-t-n-i-{}.service", instance.id),
+            format!("openseat-ns-t-i-{}.service", instance.id),
+        ]
+    );
+    // A deadline is armed for it, by a timer of that prefix that tells
+    // the program the namespace.
+    world.systemd.set_active_state(&names[1], "active", false);
+    world.done(Operation::SetDeadline {
+        unit: names[1].clone(),
+        deadline_ms: u64::try_from(openseat_helper::deadline::boot_now().as_millis()).unwrap()
+            + 10_000,
+        grace_ms: 120_000,
+    });
+    let armed = world.timers.armed.lock().unwrap();
+    assert_eq!(armed.len(), 1);
+    assert!(
+        armed[0].unit.starts_with("dl-openseat-ns-t-i-"),
+        "{}",
+        armed[0].unit
+    );
+    assert_eq!(armed[0].program.last().map(String::as_str), Some("t"));
+    drop(armed);
+    world.done(Operation::Stop {
+        unit: names[1].clone(),
+        grace_ms: 0,
+    });
+    assert!(world.systemd.units().is_empty());
+}
+
+#[test]
+fn the_sweep_of_networks_leaves_another_prefixs_units_and_namespaces_alone() {
+    let world = World::namespaced("t");
+    let netns = world.helper.policy().host.netns_dir.clone();
+    std::fs::create_dir_all(&netns).unwrap();
+    // Network units of the other installations, whose instances are
+    // unknown to this systemd view, and a namespace file of each kind.
+    let foreign = [
+        "openseat-n-i-abcdefghijkl.service",
+        "openseat-ns-hostile-n-i-abcdefghijkl.service",
+    ];
+    for name in foreign {
+        world.systemd.insert(unit_info(name), None);
+    }
+    // In this helper's own directory: an orphan of its own, which goes,
+    // and a name whose stem is another prefix's, which stays.
+    let orphan = netns.join("i-orphan000000");
+    std::fs::write(&orphan, "").unwrap();
+    for other in ["ns-hostile-i-abcdefghijkl", "n-i-abc"] {
+        std::fs::write(netns.join(other), "").unwrap();
+    }
+    assert_eq!(world.helper.sweep_networks(), 1);
+    assert!(!orphan.exists());
+    for kept in ["ns-hostile-i-abcdefghijkl", "n-i-abc"] {
+        assert!(netns.join(kept).exists(), "{kept}");
+    }
+    let mut left = world.systemd.units();
+    left.sort();
+    assert_eq!(left, foreign);
+    assert_eq!(world.helper.sweep_networks(), 0);
+    // The default helper does not take a namespace's name for a stem.
+    let world = World::new();
+    let netns = world.helper.policy().host.netns_dir.clone();
+    std::fs::create_dir_all(&netns).unwrap();
+    std::fs::write(netns.join("ns-t-i-abcdefghijkl"), "").unwrap();
+    assert_eq!(world.helper.sweep_networks(), 0);
+    assert!(netns.join("ns-t-i-abcdefghijkl").exists());
+}
+
+/// C156(3): the helper's configuration and the prefix it was given are
+/// one; a mismatch is a start that does not happen.
+#[test]
+fn a_prefix_that_is_not_the_configurations_is_refused() {
+    let config = HubConfig::parse(
+        &CONFIG
+            .replace("DATA", "/var/lib/openseat")
+            .replace("[isolation]", "[isolation]\nnamespace = \"t\""),
+    )
+    .unwrap();
+    let err = Policy::from_config(
+        &config,
+        Path::new("/run/x"),
+        &accounts(),
+        "openseat",
+        host(),
+    )
+    .unwrap_err();
+    assert!(err.contains("openseat-ns-t"), "{err}");
+}
+
+/// C156(4): the account of another installation is foreign by the rule
+/// that exists, whatever the two ranges: its id is never chosen, by the
+/// default helper or by a namespace's.
+#[test]
+fn an_id_another_installations_account_holds_is_never_chosen() {
+    for (namespace, theirs) in [
+        (None, "openseat-ns-t-u"),
+        (Some("t"), "openseat-u"),
+        (Some("t"), "openseat-ns-hostile-u"),
+    ] {
+        let world = World::built(namespace, |_| {});
+        let lines: String = (FIRST_ID..=LAST_ID - 1)
+            .map(|id| format!("{theirs}{id}:x:{id}:{id}::/:/usr/sbin/nologin\n"))
+            .collect();
+        std::fs::write(world.helper.policy().getent.with_file_name("passwd"), lines).unwrap();
+        let data = world.prepare_space(SpaceId::new());
+        assert_eq!(world.uid_of(&data), LAST_ID, "{namespace:?} {theirs}");
+        match world.call(Operation::PrepareSpace {
+            space_id: SpaceId::new(),
+        }) {
+            Outcome::Error { message, .. } => assert!(message.contains("in use"), "{message}"),
+            Outcome::Ok { reply } => panic!("another installation's id was chosen: {reply:?}"),
+        }
+    }
+}
+
+/// C156(4): `restore-accounts` holds the space whose id another
+/// installation's record holds, and writes nothing over that record.
+#[test]
+fn restoring_the_accounts_holds_a_space_whose_id_another_installation_s_record_holds() {
+    let world = World::new();
+    let instance = Instance::new(&world);
+    let other = Instance::new(&world);
+    let uid = world.uid_of(&instance.data_dir);
+    let userdb = world.helper.policy().userdb.clone();
+    // The accounts are gone, as after a reboot; another installation's
+    // helper wrote its own for the same id first.
+    std::fs::remove_dir_all(&userdb).unwrap();
+    let theirs = Prefix::new(Some("t")).unwrap();
+    openseat_helper::users::ensure_account(&userdb, &theirs, uid).unwrap();
+    let problems = world.helper.restore_accounts();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("another installation"), "{problems:?}");
+    assert!(
+        problems[0].contains(&format!("space {}", instance.space)),
+        "{problems:?}"
+    );
+    // Their links are as they were; the helper wrote none of its own for
+    // that id, and wrote the other space's.
+    assert_eq!(
+        std::fs::read_link(userdb.join(format!("{uid}.user"))).unwrap(),
+        Path::new(&format!("openseat-ns-t-u{uid}.user"))
+    );
+    assert!(!userdb.join(format!("openseat-u{uid}.user")).exists());
+    assert!(has_account(&world, world.uid_of(&other.data_dir)));
+    // Held until an operator has acted.
+    world.refused(
+        instance.start(),
+        HelperErrorCode::Refused,
+        "until an operator has acted",
+    );
+    world.done(other.start());
+    // The other installation's links survive the helper's own removals.
+    openseat_helper::users::remove_account(&userdb, &Prefix::default(), uid);
+    assert!(userdb.join(format!("{uid}.user")).exists());
 }

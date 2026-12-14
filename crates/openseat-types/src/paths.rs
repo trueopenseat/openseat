@@ -38,6 +38,9 @@ pub struct Layout {
     /// Where the member's lock is, when it is not in `run_dir`
     /// (`node.runtime_dir`, C116(3)).
     lock_dir: Option<PathBuf>,
+    /// The names of the `systemd` kind's units, accounts and sockets
+    /// (C156): the default prefix unless `isolation.namespace` is set.
+    prefix: Prefix,
 }
 
 impl Default for Layout {
@@ -52,7 +55,27 @@ impl Layout {
             data_dir: data_dir.into(),
             run_dir: run_dir.into(),
             lock_dir: None,
+            prefix: Prefix::default(),
         }
+    }
+
+    /// The layout of an installation with `prefix` whose runtime
+    /// directory is the prefix's own, `/run/P` (C156(5)).
+    pub fn for_prefix(data_dir: impl Into<PathBuf>, prefix: &Prefix) -> Self {
+        Self::new(data_dir, prefix.run_dir()).with_prefix(prefix.clone())
+    }
+
+    /// The same layout with the names of `prefix`. The runtime directory
+    /// does not move.
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: Prefix) -> Self {
+        self.prefix = prefix;
+        self
+    }
+
+    /// The prefix of the installation's unit, account and socket names.
+    pub fn prefix(&self) -> &Prefix {
+        &self.prefix
     }
 
     /// The same layout with the member's lock in `dir`
@@ -294,19 +317,179 @@ pub const RUN_RESULT_DIR_NAME: &str = "result";
 /// The file a run's unit leaves when it ends.
 pub const RUN_RESULT_FILE_NAME: &str = "result";
 
-/// The systemd unit of a run.
-pub fn run_unit(instance: &InstanceId) -> String {
-    format!("openseat-r-{instance}.service")
+/// The longest `isolation.namespace`.
+pub const NAMESPACE_MAX_LEN: usize = 8;
+
+/// Why `text` is not a namespace (C156(1)): one to eight small letters and
+/// digits, the first a letter. `None` when it is one.
+pub fn namespace_problem(text: &str) -> Option<&'static str> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > NAMESPACE_MAX_LEN {
+        return Some("must be 1 to 8 characters long");
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return Some("must start with a small letter");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Some("may hold only small letters and digits");
+    }
+    None
 }
 
-/// The systemd unit of an instance.
-pub fn instance_unit(instance: &InstanceId) -> String {
-    format!("openseat-i-{instance}.service")
+/// The one prefix of an installation of the `systemd` kind on a host
+/// (C156): `openseat` without `isolation.namespace`, and
+/// `openseat-ns-<namespace>` with it. Every name and path of the kind that
+/// the host sees is made from it: the units `P-i-`, `P-r-`, `P-b-`, `P-p-`
+/// and `P-n-`, the deadline timers `dl-P-`, the unit users `P-u<id>`, the
+/// runtime directory `/run/P`, the network namespaces `/run/P-netns` and
+/// the helper's socket `/run/P-helper/helper.sock`. Without a namespace
+/// each is what it was before the key existed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Prefix {
+    namespace: Option<String>,
 }
 
-/// The systemd unit of an environment build.
-pub fn build_unit(build: BuildId) -> String {
-    format!("openseat-b-{build}.service")
+/// The first part of every name of the default prefix.
+const BASE_NAME: &str = "openseat";
+
+impl Prefix {
+    /// The prefix of `namespace`, or the default one for `None`.
+    pub fn new(namespace: Option<&str>) -> Result<Self, String> {
+        if let Some(text) = namespace
+            && let Some(problem) = namespace_problem(text)
+        {
+            return Err(format!("the namespace `{text}` {problem}"));
+        }
+        Ok(Self {
+            namespace: namespace.map(str::to_owned),
+        })
+    }
+
+    /// The namespace, if there is one.
+    pub fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
+    }
+
+    /// P: `openseat`, or `openseat-ns-<namespace>`.
+    pub fn name(&self) -> String {
+        match &self.namespace {
+            Some(namespace) => format!("{BASE_NAME}-ns-{namespace}"),
+            None => BASE_NAME.to_owned(),
+        }
+    }
+
+    /// The start of the name of every unit of one kind (`i`, `r`, `b`, `p`
+    /// or `n`): `P-<kind>-`.
+    pub fn kind_start(&self, kind: char) -> String {
+        format!("{}-{kind}-", self.name())
+    }
+
+    /// The runtime directory, `/run/P`.
+    pub fn run_dir(&self) -> PathBuf {
+        Path::new("/run").join(self.name())
+    }
+
+    /// Where the network namespaces are bound, `/run/P-netns`.
+    pub fn netns_dir(&self) -> PathBuf {
+        Path::new("/run").join(format!("{}-netns", self.name()))
+    }
+
+    /// The directory of the helper's socket, `/run/P-helper`. Directly
+    /// under `/run`, where only root makes entries (C156(2)).
+    pub fn helper_socket_dir(&self) -> PathBuf {
+        Path::new("/run").join(format!("{}-helper", self.name()))
+    }
+
+    /// The helper's socket, `/run/P-helper/helper.sock`. Derived, never
+    /// configured: no setting can send a Hub to a socket another user made.
+    pub fn helper_socket(&self) -> PathBuf {
+        self.helper_socket_dir().join("helper.sock")
+    }
+
+    /// The name of a unit user's account, `P-u<id>`.
+    pub fn account_name(&self, id: u32) -> String {
+        format!("{}-u{id}", self.name())
+    }
+
+    /// What every deadline timer of this prefix starts with, `dl-P-`.
+    pub fn timer_start(&self) -> String {
+        format!("dl-{}-", self.name())
+    }
+
+    /// The systemd pattern of every service of this prefix, `P-*.service`,
+    /// and of one kind, `P-<kind>-*.service`. A namespace's units do not
+    /// match the default's pattern of a kind, and the default's pattern
+    /// `openseat-*` is all of them: `every_unit` collects ids in use, and
+    /// more is safer.
+    pub fn kind_pattern(&self, kind: char) -> String {
+        format!("{}*.service", self.kind_start(kind))
+    }
+
+    /// The systemd unit of a run.
+    pub fn run_unit(&self, instance: &InstanceId) -> String {
+        format!("{}{instance}.service", self.kind_start('r'))
+    }
+
+    /// The systemd unit of an instance.
+    pub fn instance_unit(&self, instance: &InstanceId) -> String {
+        format!("{}{instance}.service", self.kind_start('i'))
+    }
+
+    /// The systemd unit of an environment build.
+    pub fn build_unit(&self, build: BuildId) -> String {
+        format!("{}{build}.service", self.kind_start('b'))
+    }
+
+    /// The instance id of a unit name of the form [`Self::instance_unit`]
+    /// makes, or the run's of [`Self::run_unit`]'s.
+    pub fn instance_of_unit(&self, unit: &str) -> Option<InstanceId> {
+        self.id_of(unit, 'i', |id: &InstanceId| self.instance_unit(id))
+    }
+
+    /// The instance id of a run's unit name.
+    pub fn run_of_unit(&self, unit: &str) -> Option<InstanceId> {
+        self.id_of(unit, 'r', |id: &InstanceId| self.run_unit(id))
+    }
+
+    fn id_of<T: std::str::FromStr>(
+        &self,
+        unit: &str,
+        kind: char,
+        again: impl Fn(&T) -> String,
+    ) -> Option<T> {
+        let id = unit
+            .strip_prefix(&self.kind_start(kind))?
+            .strip_suffix(".service")?
+            .parse::<T>()
+            .ok()?;
+        (again(&id) == unit).then_some(id)
+    }
+
+    /// Whether a unit name is that of a run of this prefix.
+    pub fn is_run_unit(&self, unit: &str) -> bool {
+        self.run_of_unit(unit).is_some()
+    }
+
+    /// Whether a unit name is that of an instance of this prefix.
+    pub fn is_instance_unit(&self, unit: &str) -> bool {
+        self.instance_of_unit(unit).is_some()
+    }
+
+    /// Whether a unit name is that of a build of this prefix.
+    pub fn is_build_unit(&self, unit: &str) -> bool {
+        self.id_of(unit, 'b', |id: &BuildId| self.build_unit(*id))
+            .is_some()
+    }
+
+    /// Whether a unit name is one of this installation's Hub: an
+    /// instance's, a build's or a run's, of this prefix and no other. A
+    /// unit of another prefix is not the Hub's (C156(3)).
+    pub fn is_hub_unit(&self, unit: &str) -> bool {
+        self.is_run_unit(unit) || self.is_instance_unit(unit) || self.is_build_unit(unit)
+    }
 }
 
 fn is_component(text: &str) -> bool {
@@ -316,6 +499,142 @@ fn is_component(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn namespaced(namespace: &str) -> Prefix {
+        Prefix::new(Some(namespace)).unwrap()
+    }
+
+    /// The upgrade test (C156(8)): without the key every derived name and
+    /// path is what it was before the key existed.
+    #[test]
+    fn without_a_namespace_every_name_and_path_is_what_it_was() {
+        let prefix = Prefix::default();
+        let (instance, build) = (InstanceId::new(), BuildId::new());
+        assert_eq!(prefix.name(), "openseat");
+        assert_eq!(prefix.run_dir(), Path::new(DEFAULT_RUN_DIR));
+        assert_eq!(prefix.netns_dir(), Path::new("/run/openseat-netns"));
+        assert_eq!(
+            prefix.helper_socket(),
+            Path::new(crate::helper_protocol::HELPER_SOCKET)
+        );
+        assert_eq!(prefix.account_name(61300), "openseat-u61300");
+        assert_eq!(prefix.timer_start(), "dl-openseat-");
+        assert_eq!(
+            prefix.instance_unit(&instance),
+            format!("openseat-i-{instance}.service")
+        );
+        assert_eq!(
+            prefix.run_unit(&instance),
+            format!("openseat-r-{instance}.service")
+        );
+        assert_eq!(
+            prefix.build_unit(build),
+            format!("openseat-b-{build}.service")
+        );
+        for (kind, pattern) in [
+            ('i', "openseat-i-*.service"),
+            ('b', "openseat-b-*.service"),
+            ('n', "openseat-n-*.service"),
+        ] {
+            assert_eq!(prefix.kind_pattern(kind), pattern);
+        }
+        assert_eq!(prefix.kind_start('p'), "openseat-p-");
+        assert_eq!(Layout::default().prefix(), &prefix);
+        assert_eq!(
+            Layout::for_prefix("/d", &prefix),
+            Layout::new("/d", DEFAULT_RUN_DIR)
+        );
+    }
+
+    #[test]
+    fn a_namespace_prefixes_every_name_and_path() {
+        let prefix = namespaced("t1");
+        let (instance, build) = (InstanceId::new(), BuildId::new());
+        assert_eq!(prefix.namespace(), Some("t1"));
+        assert_eq!(prefix.name(), "openseat-ns-t1");
+        assert_eq!(prefix.run_dir(), Path::new("/run/openseat-ns-t1"));
+        assert_eq!(prefix.netns_dir(), Path::new("/run/openseat-ns-t1-netns"));
+        assert_eq!(
+            prefix.helper_socket(),
+            Path::new("/run/openseat-ns-t1-helper/helper.sock")
+        );
+        assert_eq!(prefix.account_name(61300), "openseat-ns-t1-u61300");
+        assert_eq!(prefix.timer_start(), "dl-openseat-ns-t1-");
+        assert_eq!(
+            prefix.instance_unit(&instance),
+            format!("openseat-ns-t1-i-{instance}.service")
+        );
+        assert_eq!(
+            prefix.run_unit(&instance),
+            format!("openseat-ns-t1-r-{instance}.service")
+        );
+        assert_eq!(
+            prefix.build_unit(build),
+            format!("openseat-ns-t1-b-{build}.service")
+        );
+        assert_eq!(prefix.kind_pattern('i'), "openseat-ns-t1-i-*.service");
+        let layout = Layout::for_prefix("/d", &prefix);
+        assert_eq!(layout.run_dir(), Path::new("/run/openseat-ns-t1"));
+        assert_eq!(layout.prefix(), &prefix);
+    }
+
+    /// A name of each kind round-trips under its own prefix and is not the
+    /// Hub's under any other: the default's, and two namespaces.
+    #[test]
+    fn a_unit_name_is_the_hubs_under_its_own_prefix_alone() {
+        let prefixes = [Prefix::default(), namespaced("t"), namespaced("hostile")];
+        let (instance, build) = (InstanceId::new(), BuildId::new());
+        for (at, own) in prefixes.iter().enumerate() {
+            let names = [
+                own.instance_unit(&instance),
+                own.run_unit(&instance),
+                own.build_unit(build),
+            ];
+            assert_eq!(own.instance_of_unit(&names[0]), Some(instance.clone()));
+            assert_eq!(own.run_of_unit(&names[1]), Some(instance.clone()));
+            assert!(own.is_instance_unit(&names[0]) && own.is_run_unit(&names[1]));
+            assert!(own.is_build_unit(&names[2]));
+            for name in &names {
+                assert!(own.is_hub_unit(name), "{name}");
+                for (other_at, other) in prefixes.iter().enumerate() {
+                    if other_at != at {
+                        assert!(!other.is_hub_unit(name), "{name} is not {}'s", other.name());
+                    }
+                }
+            }
+            // A kind is not another kind.
+            assert!(!own.is_run_unit(&names[0]) && !own.is_instance_unit(&names[1]));
+        }
+        // A namespace that is named like a kind does not take the
+        // default's units, nor the reverse.
+        let i = namespaced("i");
+        assert!(!i.is_hub_unit(&Prefix::default().instance_unit(&instance)));
+        assert!(!Prefix::default().is_hub_unit(&i.instance_unit(&instance)));
+    }
+
+    #[test]
+    fn the_rules_of_a_namespace() {
+        for good in ["t", "h1", "hostile", "a1b2c3d4", "x0"] {
+            assert!(Prefix::new(Some(good)).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "1a",
+            "A",
+            "ab-c",
+            "ab_c",
+            "abcdefghi",
+            "a.b",
+            "ä",
+            "a b",
+            "-a",
+            "a/b",
+            "../x",
+        ] {
+            assert!(Prefix::new(Some(bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(Prefix::new(None).unwrap(), Prefix::default());
+    }
 
     #[test]
     fn the_record_of_a_runs_start_names_the_run_and_its_instance_id() {
@@ -380,7 +699,10 @@ mod tests {
         let socket = Layout::default().instance_socket(&id);
         assert_eq!(socket, PathBuf::from(format!("/run/openseat/i/{id}/s")));
         assert!(socket.as_os_str().len() < 107);
-        assert_eq!(instance_unit(&id), format!("openseat-i-{id}.service"));
+        assert_eq!(
+            Prefix::default().instance_unit(&id),
+            format!("openseat-i-{id}.service")
+        );
     }
 
     #[test]
@@ -406,7 +728,10 @@ mod tests {
             l.run_result_dir(&id),
             PathBuf::from(format!("/run/openseat/r/{id}/result"))
         );
-        assert_eq!(run_unit(&id), format!("openseat-r-{id}.service"));
+        assert_eq!(
+            Prefix::default().run_unit(&id),
+            format!("openseat-r-{id}.service")
+        );
         assert_eq!(l.run_logs(), Path::new("/var/lib/openseat/logs/runs"));
     }
 

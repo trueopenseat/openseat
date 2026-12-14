@@ -26,7 +26,6 @@ use common::{
     ADMIN_PASSWORD, Hub, computed_by_shiny, host_config, hub_config, missing_controllers, project,
 };
 use openseat_types::config::HubConfig;
-use openseat_types::helper_protocol::HELPER_SOCKET;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -41,9 +40,14 @@ fn missing() -> Option<String> {
     if !Path::new("/run/systemd/system").is_dir() {
         return Some("systemd is not this machine's service manager".to_owned());
     }
-    if !Path::new(HELPER_SOCKET).exists() {
+    if std::env::var_os("OPENSEAT_HOST_CONFIG").is_none() {
+        return Some("OPENSEAT_HOST_CONFIG names no test configuration".to_owned());
+    }
+    let socket = common::host_helper_socket();
+    if !socket.exists() {
         return Some(format!(
-            "openseat-helper is not listening on {HELPER_SOCKET}"
+            "openseat-helper is not listening on {}",
+            socket.display()
         ));
     }
     None
@@ -230,7 +234,7 @@ fn ready_instance(hub: &Hub, space: &str) -> String {
 /// Hub's nor root, in the network namespace its own network unit holds.
 /// Returns the unit's user.
 fn assert_sandboxed_unit(host: &HubConfig, instance: &str) -> u32 {
-    let unit = format!("openseat-i-{instance}.service");
+    let unit = common::host_unit('i', instance);
     let shown = systemctl(&[
         "show",
         &unit,
@@ -257,11 +261,12 @@ fn assert_sandboxed_unit(host: &HubConfig, instance: &str) -> u32 {
     assert!(shown.contains("UMask=0007"), "{shown}");
     assert!(
         shown.contains(&format!(
-            "NetworkNamespacePath=/run/openseat-netns/i-{instance}"
+            "NetworkNamespacePath={}/i-{instance}",
+            common::host_prefix().netns_dir().display()
         )),
         "{shown}"
     );
-    let network_unit = format!("openseat-n-i-{instance}.service");
+    let network_unit = common::host_unit('n', &format!("i-{instance}"));
     assert!(shown.contains(&network_unit), "{shown}");
     assert!(
         systemctl(&["show", &network_unit, "-p", "ActiveState"]).contains("ActiveState=active"),
@@ -275,7 +280,7 @@ fn assert_sandboxed_unit(host: &HubConfig, instance: &str) -> u32 {
 fn delete_space(hub: &Hub, space: &str, instance: &str) {
     hub.cli("admin", None, &["delete", "--space", space, "--yes"], None)
         .ok();
-    let unit = format!("openseat-i-{instance}.service");
+    let unit = common::host_unit('i', instance);
     hub.wait_for(
         "the deleted space's unit to stop",
         Duration::from_secs(60),
@@ -486,7 +491,7 @@ fn a_fastapi_space_is_deployed_and_served_from_a_unit_of_the_systemd_backend() {
             refused.all()
         );
         assert!(
-            systemctl(&["list-units", "--no-legend", "openseat-i-*"])
+            systemctl(&["list-units", "--no-legend", &common::host_pattern('i')])
                 .trim()
                 .is_empty(),
             "a refused deployment started a unit"
@@ -541,7 +546,7 @@ fn a_fastapi_space_is_deployed_and_served_from_a_unit_of_the_systemd_backend() {
 
     // The instance is a unit of systemd, running as a user of the range
     // that is neither the Hub's nor root.
-    let unit = format!("openseat-i-{instance}.service");
+    let unit = common::host_unit('i', &instance);
     let shown = systemctl(&[
         "show",
         &unit,
@@ -566,11 +571,12 @@ fn a_fastapi_space_is_deployed_and_served_from_a_unit_of_the_systemd_backend() {
     let network = systemctl(&["show", &unit, "-p", "NetworkNamespacePath", "-p", "BindsTo"]);
     assert!(
         network.contains(&format!(
-            "NetworkNamespacePath=/run/openseat-netns/i-{instance}"
+            "NetworkNamespacePath={}/i-{instance}",
+            common::host_prefix().netns_dir().display()
         )),
         "{network}"
     );
-    let network_unit = format!("openseat-n-i-{instance}.service");
+    let network_unit = common::host_unit('n', &format!("i-{instance}"));
     assert!(network.contains(&network_unit), "{network}");
     assert!(
         systemctl(&["show", &network_unit, "-p", "ActiveState"]).contains("ActiveState=active"),
@@ -745,7 +751,8 @@ fn python_is_at_least(version: &str, major: u32, minor: u32) -> bool {
 
 /// An instance's socket, as the Hub's user sees it.
 fn socket_of(instance: &str) -> std::fs::Metadata {
-    let path = Path::new(openseat_types::paths::DEFAULT_RUN_DIR)
+    let path = common::host_prefix()
+        .run_dir()
         .join("i")
         .join(instance)
         .join(openseat_types::paths::SOCKET_NAME);
@@ -1123,7 +1130,7 @@ fn start_run(hub: &Hub, space: &str) -> String {
             "list-units",
             "--no-legend",
             "--state=active",
-            "openseat-r-*",
+            &common::host_pattern('r'),
         ]);
         (!active.trim().is_empty() || run_record(hub, &id)["state"] != "running").then_some(())
     });
@@ -1205,7 +1212,7 @@ fn a_script_runs_in_a_unit_and_its_end_is_recorded_also_when_the_hub_was_stopped
         "list-units",
         "--no-legend",
         "--state=active",
-        "openseat-r-*",
+        &common::host_pattern('r'),
     ]);
     assert!(units.trim().is_empty(), "{units}");
     hub.start();
@@ -1254,7 +1261,7 @@ fn on_sqlite_a_run_has_no_moving_deadline_and_goes_on_while_the_hub_is_stopped_b
         "list-units",
         "--no-legend",
         "--state=active",
-        "openseat-r-*",
+        &common::host_pattern('r'),
     ]);
     assert!(!units.trim().is_empty(), "the run's unit was stopped");
     let timers = systemctl(&["list-timers", "--all", "--no-legend", "dl-*"]);
@@ -1311,7 +1318,7 @@ fn on_postgres_a_run_whose_hub_was_killed_is_stopped_at_its_deadline_and_recorde
             "list-units",
             "--no-legend",
             "--state=active",
-            "openseat-r-*",
+            &common::host_pattern('r'),
         ]);
         if units.trim().is_empty() {
             ended = true;
@@ -1333,7 +1340,7 @@ fn instance_timers(instance: &str) -> String {
         "list-timers",
         "--all",
         "--no-legend",
-        &format!("dl-openseat-i-{instance}-*"),
+        &format!("dl-{}-i-{instance}-*", common::host_prefix().name()),
     ])
 }
 
@@ -1414,7 +1421,7 @@ fn on_postgres_the_instance_of_a_space_on_one_node_whose_hub_was_killed_is_stopp
     hub.wait_for("a timer of a deadline", Duration::from_secs(70), || {
         (!instance_timers(&instance).trim().is_empty()).then_some(())
     });
-    let unit = format!("openseat-i-{instance}.service");
+    let unit = common::host_unit('i', &instance);
 
     hub.kill();
     let killed = Instant::now();
@@ -1613,7 +1620,7 @@ fn each_user_is_served_from_a_unit_of_their_own_that_survives_a_restart_of_the_h
     )
     .ok();
     for instance in &instances {
-        let unit = format!("openseat-i-{instance}.service");
+        let unit = common::host_unit('i', instance);
         hub.wait_for("the units to stop", Duration::from_secs(60), || {
             let state = systemctl(&["show", &unit, "-p", "ActiveState", "-p", "LoadState"]);
             (state.contains("ActiveState=inactive") || state.contains("LoadState=not-found"))
@@ -1948,7 +1955,7 @@ fn active_run_unit() -> Option<String> {
         "--no-legend",
         "--plain",
         "--state=active",
-        "openseat-r-*",
+        &common::host_pattern('r'),
     ])
     .lines()
     .find_map(|line| line.split_whitespace().next().map(str::to_owned))
@@ -2290,7 +2297,7 @@ fn a_type_with_a_warm_up_and_a_health_check_is_warmed_first_and_an_unhealthy_uni
     assert_eq!(replaced["counts"]["/warm"], 1, "{replaced}");
     let new_instance = replaced["instance"].as_str().unwrap().to_owned();
     assert_sandboxed_unit(&host, &new_instance);
-    let old_unit = format!("openseat-i-{instance}.service");
+    let old_unit = common::host_unit('i', &instance);
     hub.wait_for(
         "the unhealthy unit to be gone",
         Duration::from_secs(60),
@@ -2576,7 +2583,7 @@ fn each_unit_reaches_its_own_hub_socket_and_no_other_spaces_unit_does() {
     // path, and not through /proc/<pid>/root of the unit that has it.
     let pid = systemctl(&[
         "show",
-        &format!("openseat-i-{instance}.service"),
+        &common::host_unit('i', &instance),
         "-p",
         "MainPID",
         "--value",

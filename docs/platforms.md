@@ -110,7 +110,9 @@ helper runs, is on the `systemd` backend: `e2e_systemd`, `e2e_pam` and the
 neutral suite. The Hub's tests elsewhere run as an unprivileged user: in
 the `check` job of `ci.yml` every crate's tests but those of
 `openseat-helper` run as the runner's own user, and the helper's as root. Running the Hub's tests as root, or on a machine where
-`/run/openseat-helper` or `/run/openseat-pam` exists, fails every test
+`/run/openseat-helper` or `/run/openseat-pam` exists (the host tests of
+`scripts/host-tests.sh` use `/run/openseat-ns-t-helper`, and do not count),
+fails every test
 that starts a Hub on the testing backend, with the refusal as its
 message.
 

@@ -8,6 +8,43 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### A namespace for the systemd kind: host tests beside an installed Hub (C156)
+
+- New key `isolation.namespace` (absent by default; 1-8 small letters or
+  digits, starting with a letter; checked when the configuration loads).
+  With it every name of the systemd kind derives from the prefix
+  `openseat-ns-<namespace>` instead of `openseat`: the units
+  `<prefix>-i-`, `-r-`, `-b-`, `-p-` and `-n-`, the deadline timers
+  `dl-<prefix>-...`, the unit users `<prefix>-u<id>`, the runtime
+  directory `/run/<prefix>`, the directory of network namespaces
+  `/run/<prefix>-netns` and the helper's socket
+  `/run/<prefix>-helper/helper.sock`. Without the key every name is what it
+  was, byte for byte. The key is for tests and is in `hub.toml.example`
+  commented; the package's units, socket, tmpfiles and configuration are
+  unchanged. The key is not part of the helper protocol and not compared
+  between the nodes of a cluster (it names this node's units).
+- The helper owns exactly one prefix, the one its configuration names: it
+  refuses another prefix's unit names, and lists, stops, gives a deadline
+  to and sweeps none of another's units. It refuses to start when the
+  socket it is to serve is not its prefix's. Its option `--run-dir` is
+  removed: the runtime directory follows from the prefix. Another
+  installation's account records are foreign, its `<id>.user` links are
+  neither replaced nor removed, and `restore-accounts` holds the space of
+  an id that another installation's record holds. `openseat-hub check`
+  names the namespace and its names when one is set.
+- `scripts/host-tests.sh` runs in the namespaces `t` and `hostile`, with the
+  user `ostest-hub` for the tests' Hubs, and no longer refuses to run while
+  the packaged services are active: it stops, resets and empties only
+  `openseat-ns-*` units and its own `/run` directories, takes user id ranges
+  outside an installed `isolation.uid_range`, and fails if the units of the
+  default prefix (with their InvocationID) or the entries of `/run/openseat`
+  changed during the run. The host tests' support code takes the socket
+  and runtime directory from the configuration, refuses one without a
+  namespace, and has no default configuration file.
+- A lint (`cargo xtask check-kinds`) allows the literals `openseat-i-`,
+  `openseat-r-` and `openseat-b-` only in the types' naming code and the
+  code of the backend kinds.
+
 ### Dashboard: Firefox and WebKit (DB-21)
 
 - The dashboard's browser tests run in Firefox and WebKit as well as

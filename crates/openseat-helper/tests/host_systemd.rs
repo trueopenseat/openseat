@@ -24,7 +24,7 @@ use openseat_types::helper_protocol::{
     Procedure, Reply, Request, UnitInfo, UnitState,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, RunId, SpaceId};
-use openseat_types::paths::{build_unit, instance_unit, run_unit};
+use openseat_types::paths::Prefix;
 use openseat_types::settings::Network;
 use openseat_types::spec::{Limits, OutputTree, RunEnd, RunStatus};
 use openseat_types::units::ByteSize;
@@ -86,6 +86,10 @@ fn chown_tree(path: &Path, owner: Owner) {
 
 struct World {
     dir: tempfile::TempDir,
+    /// The world's own prefix, `h<first id>` (C156(6)): its units,
+    /// accounts, runtime directory, network namespaces and socket share
+    /// nothing with an installed Hub's or another world's.
+    prefix: Prefix,
     data: PathBuf,
     run: PathBuf,
     helper: Helper,
@@ -124,6 +128,18 @@ impl World {
         uv: Option<&str>,
         build_env: Vec<(String, String)>,
     ) -> Self {
+        Self::named(first_id, first_id, last_id, uv, build_env)
+    }
+
+    /// As [`World::with_range`], named `h<name_id>`: two worlds whose
+    /// ranges overlap have two names (C156(8)).
+    fn named(
+        name_id: u32,
+        first_id: u32,
+        last_id: u32,
+        uv: Option<&str>,
+        build_env: Vec<(String, String)>,
+    ) -> Self {
         // On the real filesystem: units bind these paths by name.
         let dir = tempfile::Builder::new()
             .prefix("openseat-host-test")
@@ -139,12 +155,14 @@ impl World {
         {
             let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
             assert!(
-                !taken.contains(&first_id),
-                "the range that starts at {first_id} is used by another test of this program"
+                !taken.contains(&name_id),
+                "the world named `h{name_id}` is used by another test of this program"
             );
-            taken.push(first_id);
+            taken.push(name_id);
         }
-        let run = PathBuf::from(format!("/run/openseat-ht-{first_id}"));
+        let namespace = format!("h{name_id}");
+        let prefix = Prefix::new(Some(&namespace)).unwrap();
+        let run = prefix.run_dir();
         let _ = std::fs::remove_dir_all(&run);
         for sub in [
             "bundles",
@@ -182,7 +200,7 @@ impl World {
         let config_text = format!(
             "[server]\nhub_host = \"hub.example.com\"\ndata_dir = \"{}\"\nkeys_dir = \"{}\"\n\
              [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n\
-             [isolation]\nuid_range = [{first_id}, {}]\n\
+             [isolation]\nuid_range = [{first_id}, {}]\nnamespace = \"{namespace}\"\n\
              [limits]\ncpu = 4\nmemory = \"4GiB\"\npids = 512\n\
              output_size = \"4MiB\"\noutput_files = 200\n\
              [builds]\ncpu = 2\nmemory = \"1GiB\"\ntimeout = \"2m\"\n\
@@ -208,16 +226,18 @@ impl World {
                 launcher: PathBuf::from(env!("CARGO_BIN_EXE_openseat-helper")),
                 addresses: host::addresses().unwrap(),
                 build_env,
-                netns_dir: PathBuf::from(format!("/run/openseat-ht-{first_id}-netns")),
+                netns_dir: prefix.netns_dir(),
                 pasta: openseat_helper::unit::PASTA.into(),
+                prefix: prefix.clone(),
             },
         )
         .unwrap();
         policy.uid_range = (first_id, last_id);
         let (log, records) = Log::memory();
-        let bus = Bus::connect().expect("the system bus of a host with systemd");
+        let bus = Bus::connect(prefix.clone()).expect("the system bus of a host with systemd");
         Self {
             helper: Helper::new(policy, Box::new(bus), log),
+            prefix,
             dir,
             data,
             run,
@@ -233,12 +253,29 @@ impl World {
         }
     }
 
+    fn instance_unit(&self, id: &InstanceId) -> String {
+        self.prefix.instance_unit(id)
+    }
+
+    fn run_unit(&self, id: &InstanceId) -> String {
+        self.prefix.run_unit(id)
+    }
+
+    fn build_unit(&self, id: BuildId) -> String {
+        self.prefix.build_unit(id)
+    }
+
+    /// The network unit of the unit with this stem, `i-<instance>`.
+    fn network_unit(&self, stem: &str) -> String {
+        format!("{}{stem}.service", self.prefix.kind_start('n'))
+    }
+
     fn call(&self, operation: Operation) -> Outcome {
         // What it makes is ended when the world is dropped.
         let made = match &operation {
-            Operation::StartInstance { instance_id, .. } => Some(instance_unit(instance_id)),
-            Operation::StartRun { instance_id, .. } => Some(run_unit(instance_id)),
-            Operation::StartBuild { build_id, .. } => Some(build_unit(*build_id)),
+            Operation::StartInstance { instance_id, .. } => Some(self.instance_unit(instance_id)),
+            Operation::StartRun { instance_id, .. } => Some(self.run_unit(instance_id)),
+            Operation::StartBuild { build_id, .. } => Some(self.build_unit(*build_id)),
             _ => None,
         };
         if let Some(unit) = made {
@@ -341,7 +378,7 @@ impl World {
         std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         chown_tree(&run_dir, HUB);
         self.done(Operation::PrepareSpace { space_id: space });
-        self.units.borrow_mut().push(instance_unit(&instance));
+        self.units.borrow_mut().push(self.instance_unit(&instance));
         let operation = Operation::StartInstance {
             instance_id: instance.clone(),
             space_id: space,
@@ -428,8 +465,11 @@ impl Drop for World {
         // host may have accounts of its own (C130(6)).
         let userdb = &self.helper.policy().userdb;
         for id in self.accounts.borrow().iter() {
-            if userdb.join(format!("openseat-u{id}.user")).exists() {
-                openseat_helper::users::remove_account(userdb, *id);
+            if userdb
+                .join(format!("{}.user", self.prefix.account_name(*id)))
+                .exists()
+            {
+                openseat_helper::users::remove_account(userdb, &self.prefix, *id);
             }
         }
         let _ = std::fs::remove_dir_all(&self.run);
@@ -487,7 +527,7 @@ fn an_instance_runs_as_its_spaces_user_and_its_secret_is_in_no_property() {
     assert!(Path::new(&format!("/run/userdb/{owner}.user")).exists());
 
     // Nothing systemd shows about the unit, to anyone, holds the secret.
-    let unit = instance_unit(&instance);
+    let unit = world.instance_unit(&instance);
     let shown = systemctl(&["show", &unit]);
     assert!(shown.contains(&format!("User={owner}")), "{shown}");
     assert!(!shown.contains(SECRET), "the secret is a unit property");
@@ -538,7 +578,11 @@ fn a_unit_systemd_cannot_set_up_is_an_error_not_a_started_instance() {
         policy
     };
     let (log, records) = Log::memory();
-    world.helper = Helper::new(policy, Box::new(Bus::connect().unwrap()), log);
+    world.helper = Helper::new(
+        policy,
+        Box::new(Bus::connect(world.prefix.clone()).unwrap()),
+        log,
+    );
     world.records = records;
 
     let (instance, _, operation) = world.instance("echo must-not-run\n", Network::Deny);
@@ -546,7 +590,7 @@ fn a_unit_systemd_cannot_set_up_is_an_error_not_a_started_instance() {
     assert_eq!(code, HelperErrorCode::Failed);
     assert!(message.contains("status 217"), "{message}");
     assert!(message.contains("libnss-systemd"), "{message}");
-    assert!(world.status(&instance_unit(&instance)).is_none());
+    assert!(world.status(&world.instance_unit(&instance)).is_none());
     assert!(!world.instance_log(&instance).contains("must-not-run"));
 }
 
@@ -655,7 +699,7 @@ print("outside=" + tcp("192.0.2.1", 443), flush=True)
     )
     .unwrap();
     chown_tree(&build_dir, HUB);
-    let unit = build_unit(build);
+    let unit = world.build_unit(build);
     world.units.borrow_mut().push(unit.clone());
 
     // Without the socket of its proxy a build is not started.
@@ -913,12 +957,14 @@ fn the_probe_attempts_every_forbidden_action_and_reports_what_this_host_really_d
             .is_none(),
         "a probe's runtime directory is left"
     );
+    let probes = format!("{}*", world.prefix.kind_start('p'));
+    let probe_networks = format!("{}p-*", world.prefix.kind_start('n'));
     let units = systemctl(&[
         "list-units",
         "--all",
         "--no-legend",
-        "openseat-p-*",
-        "openseat-n-p-*",
+        &probes,
+        &probe_networks,
     ]);
     assert!(units.trim().is_empty(), "{units}");
     assert_eq!(
@@ -1163,10 +1209,10 @@ fn an_instance_with_network_access_reaches_the_outside_and_nothing_of_the_host_o
     expected.sort();
     assert_eq!(namespaces(&world), expected);
     for (instance, stem) in [&first, &second].iter().zip(&stems) {
-        let network = format!("openseat-n-{stem}.service");
+        let network = world.network_unit(stem);
         assert_eq!(systemctl(&["is-active", &network]).trim(), "active");
         world.done(Operation::Stop {
-            unit: instance_unit(instance),
+            unit: world.instance_unit(instance),
             grace_ms: 0,
         });
         assert_ne!(systemctl(&["is-active", &network]).trim(), "active");
@@ -1174,7 +1220,7 @@ fn an_instance_with_network_access_reaches_the_outside_and_nothing_of_the_host_o
     assert_eq!(namespaces(&world), Vec::<String>::new());
     let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     assert!(
-        !mounts.contains("openseat-ht-60600-netns"),
+        !mounts.contains(&world.prefix.netns_dir().display().to_string()),
         "a namespace is still bound:\n{mounts}"
     );
 }
@@ -1370,7 +1416,7 @@ fn an_instance_with_network_access_reaches_the_outside_over_ipv6_and_nothing_of_
         );
     }
     world.done(Operation::Stop {
-        unit: instance_unit(&instance),
+        unit: world.instance_unit(&instance),
         grace_ms: 0,
     });
     assert_eq!(namespaces(&world), Vec::<String>::new());
@@ -1387,8 +1433,8 @@ fn an_instance_ends_with_its_network_and_a_network_left_behind_is_swept() {
     // pasta ends unexpectedly: the instance does not go on without its
     // network unit.
     let (crashed, _, _) = network_instance(&world, &[], &name);
-    let unit = instance_unit(&crashed);
-    let network = format!("openseat-n-i-{crashed}.service");
+    let unit = world.instance_unit(&crashed);
+    let network = world.network_unit(&format!("i-{crashed}"));
     systemctl(&["kill", "--signal=KILL", &network]);
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -1412,13 +1458,13 @@ fn an_instance_ends_with_its_network_and_a_network_left_behind_is_swept() {
     // An instance's unit disappears without the helper being asked (as
     // when an operator stops it by hand): its network unit is left.
     let (gone, _, _) = network_instance(&world, &[], &name);
-    let network = format!("openseat-n-i-{gone}.service");
-    systemctl(&["stop", &instance_unit(&gone)]);
-    systemctl(&["reset-failed", &instance_unit(&gone)]);
+    let network = world.network_unit(&format!("i-{gone}"));
+    systemctl(&["stop", &world.instance_unit(&gone)]);
+    systemctl(&["reset-failed", &world.instance_unit(&gone)]);
     assert_eq!(systemctl(&["is-active", &network]).trim(), "active");
     // A running instance, which the sweep must leave alone.
     let (kept, kept_port, _) = network_instance(&world, &[], &format!("{name}-kept"));
-    let kept_network = format!("openseat-n-i-{kept}.service");
+    let kept_network = world.network_unit(&format!("i-{kept}"));
 
     // What a helper does when it starts.
     assert_eq!(world.helper.sweep_networks(), 1);
@@ -1426,7 +1472,7 @@ fn an_instance_ends_with_its_network_and_a_network_left_behind_is_swept() {
     assert_eq!(systemctl(&["is-active", &kept_network]).trim(), "active");
     assert_eq!(namespaces(&world), [format!("i-{kept}")]);
     assert_eq!(
-        world.status(&instance_unit(&kept)).map(|i| i.state),
+        world.status(&world.instance_unit(&kept)).map(|i| i.state),
         Some(UnitState::Active)
     );
     assert!(kept_port > 0);
@@ -1436,7 +1482,7 @@ fn an_instance_ends_with_its_network_and_a_network_left_behind_is_swept() {
     let (twice, _, operation) = world.instance("echo up\nexec sleep 300\n", Network::Allow);
     world.done(operation.clone());
     world.wait_for_log(&twice, "up");
-    let twice_network = format!("openseat-n-i-{twice}.service");
+    let twice_network = world.network_unit(&format!("i-{twice}"));
     let since = systemctl(&[
         "show",
         &twice_network,
@@ -1484,7 +1530,7 @@ fn an_instance_ends_with_its_network_and_a_network_left_behind_is_swept() {
     assert!(!mounts().contains("i-leftbehind000"), "still mounted");
     // The unit that removed it is gone too.
     assert_eq!(
-        systemctl(&["is-active", "openseat-n-i-leftbehind000.service"]).trim(),
+        systemctl(&["is-active", &world.network_unit("i-leftbehind000")]).trim(),
         "inactive"
     );
     assert_eq!(systemctl(&["is-active", &kept_network]).trim(), "active");
@@ -1526,8 +1572,11 @@ fn a_unit_whose_start_is_still_queued_is_reported_as_starting_not_as_ended() {
     let mut queued_seen = 0;
     const ROUNDS: usize = 20;
     for round in 0..ROUNDS {
+        // A unit of a prefix of its own, never one an installed Hub looks
+        // at.
         let unit = format!(
-            "openseat-p-{:08x}{round:04x}-queued.service",
+            "{}{:08x}{round:04x}-queued.service",
+            Prefix::new(Some("htq")).unwrap().kind_start('p'),
             std::process::id()
         );
         let path = unit_object_path(&unit);
@@ -1593,7 +1642,7 @@ fn a_unit_whose_start_is_still_queued_is_reported_as_starting_not_as_ended() {
             info.state
         );
         // And the helper's own question, a moment later, agrees.
-        let bus = Bus::connect().unwrap();
+        let bus = Bus::connect(Prefix::new(Some("htq")).unwrap()).unwrap();
         let record = openseat_helper::systemd::Systemd::status(&bus, &unit)
             .unwrap()
             .expect("the unit is known");
@@ -1730,7 +1779,7 @@ fn a_directory_swapped_for_a_link_while_an_instance_starts_never_shows_another_d
         },
         _ => unreachable!(),
     };
-    let unit = instance_unit(&instance);
+    let unit = world.instance_unit(&instance);
 
     let mut swapping = swapper(&[(&bundle, &victim_bundle), (&run_dir, &victim_run)]);
     let (mut started, mut refused) = (0, 0);
@@ -1832,7 +1881,7 @@ fn a_directory_swapped_for_a_link_while_a_build_runs_never_shows_another_directo
     let build_user = std::fs::metadata(&env).unwrap().uid();
     std::fs::write(env.join("marker"), "own-env\n").unwrap();
     std::os::unix::fs::lchown(env.join("marker"), Some(build_user), Some(build_user)).unwrap();
-    let unit = build_unit(build);
+    let unit = world.build_unit(build);
     world.units.borrow_mut().push(unit.clone());
     let start = Operation::StartBuild {
         steps: Vec::new(),
@@ -1953,7 +2002,7 @@ impl HostRun {
         chown_tree(&scratch, HUB);
         chown_tree(&run_dir, HUB);
         world.done(Operation::PrepareSpace { space_id: space });
-        world.units.borrow_mut().push(run_unit(&instance));
+        world.units.borrow_mut().push(world.run_unit(&instance));
         Self {
             id,
             instance,
@@ -2157,7 +2206,7 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
     );
     assert!(before.elapsed() < Duration::from_secs(30));
     assert!(
-        !systemctl(&["is-active", &run_unit(&slow.instance)]).starts_with("active"),
+        !systemctl(&["is-active", &world.run_unit(&slow.instance)]).starts_with("active"),
         "the unit is gone"
     );
     let (_, output) = slow.finish(&world, true);
@@ -2170,7 +2219,7 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(stopped.status(&world), RunStatus::Running);
     world.done(Operation::Stop {
-        unit: run_unit(&stopped.instance),
+        unit: world.run_unit(&stopped.instance),
         grace_ms: 0,
     });
     let status = stopped.ended(&world);
@@ -2197,7 +2246,7 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
     cut_off.start(&world, Duration::from_secs(60));
     assert_eq!(cut_off.ended(&world), SUCCESS);
     let _ = std::process::Command::new("systemctl")
-        .args(["reset-failed", &run_unit(&cut_off.instance)])
+        .args(["reset-failed", &world.run_unit(&cut_off.instance)])
         .status();
     std::fs::remove_dir_all(&cut_off.run_dir).unwrap();
     assert_eq!(cut_off.status(&world), RunStatus::Lost);
@@ -2240,7 +2289,7 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
     // lost, and its directories are not touched under an instance id
     // that nothing confirms. With its record it is removed.
     let _ = std::process::Command::new("systemctl")
-        .args(["reset-failed", &run_unit(&empty.instance)])
+        .args(["reset-failed", &world.run_unit(&empty.instance)])
         .status();
     std::fs::remove_dir_all(&empty.run_dir).unwrap();
     let whole = std::fs::read_to_string(&record).unwrap();
@@ -2284,7 +2333,7 @@ fn a_run_goes_to_its_end_in_a_unit_of_the_spaces_user_and_its_output_is_handed_o
     assert_eq!(two.ended(&world), SUCCESS);
     for run in [&one, &two] {
         let _ = std::process::Command::new("systemctl")
-            .args(["reset-failed", &run_unit(&run.instance)])
+            .args(["reset-failed", &world.run_unit(&run.instance)])
             .status();
         std::fs::remove_dir_all(&run.run_dir).unwrap();
     }
@@ -2772,7 +2821,7 @@ fn systemd_never_gives_a_dynamic_user_an_id_the_helper_chose() {
     // not the helper.
     let entry = getent_passwd(chosen);
     assert!(
-        entry.starts_with(&format!("openseat-u{chosen}:")),
+        entry.starts_with(&format!("{}:", world.prefix.account_name(chosen))),
         "{entry:?}"
     );
     // The same name again, and many others: never the helper's id.
@@ -2786,7 +2835,7 @@ fn systemd_never_gives_a_dynamic_user_an_id_the_helper_chose() {
     world.done(Operation::RemoveSpace { space_id: space });
     world.spaces.borrow_mut().clear();
     assert!(
-        !getent_passwd(chosen).starts_with(&format!("openseat-u{chosen}:")),
+        !getent_passwd(chosen).starts_with(&format!("{}:", world.prefix.account_name(chosen))),
         "the account went with the space"
     );
 }
@@ -2814,10 +2863,10 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
     let id = std::fs::metadata(&path).unwrap().uid();
     world.accounts.borrow_mut().push(id);
     let userdb = Path::new("/run/userdb");
-    let record = userdb.join(format!("openseat-u{id}.user"));
+    let record = userdb.join(format!("{}.user", world.prefix.account_name(id)));
     assert!(record.exists());
     // As after a reboot: the accounts are gone, the data is there.
-    openseat_helper::users::remove_account(userdb, id);
+    openseat_helper::users::remove_account(userdb, &world.prefix, id);
     assert!(!record.exists());
 
     let config = world.dir.path().join("hub.toml");
@@ -2840,10 +2889,9 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
                     format!("{}\n", line.replace("/var/lib/openseat", &data_dir))
                 } else if line.starts_with("ExecStart=") {
                     format!(
-                        "ExecStart={} restore-accounts --config {} --hub-user nobody --run-dir {}\n",
+                        "ExecStart={} restore-accounts --config {} --hub-user nobody\n",
                         env!("CARGO_BIN_EXE_openseat-helper"),
                         config.display(),
-                        world.run.display()
                     )
                 } else if line == "ProtectHome=yes" {
                     "ProtectHome=read-only\n".to_owned()
@@ -2935,7 +2983,7 @@ fn the_early_unit_writes_the_accounts_before_a_dynamic_user_can_start() {
         record.exists(),
         "restore-accounts did not write the account"
     );
-    assert!(getent_passwd(id).starts_with(&format!("openseat-u{id}:")));
+    assert!(getent_passwd(id).starts_with(&format!("{}:", world.prefix.account_name(id))));
 
     // A service with a dynamic user, with the default dependencies, is
     // ordered after sysinit.target.
@@ -3015,7 +3063,7 @@ fn boot_ms() -> u64 {
 fn set_deadline(world: &World, run: &HostRun, ahead: Duration) -> Instant {
     let at = Instant::now() + ahead;
     world.done(Operation::SetDeadline {
-        unit: run_unit(&run.instance),
+        unit: world.run_unit(&run.instance),
         deadline_ms: boot_ms() + u64::try_from(ahead.as_millis()).unwrap(),
         grace_ms: 120_000,
     });
@@ -3086,7 +3134,7 @@ fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
         deadline = set_deadline(&world, &run, Duration::from_secs(12));
         // The timer of the earlier arming goes when the next is made.
         assert_eq!(
-            deadline_timers(&run_unit(&run.instance)).len(),
+            deadline_timers(&world.run_unit(&run.instance)).len(),
             1,
             "one timer for the unit"
         );
@@ -3102,7 +3150,7 @@ fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
         run.run_dir.join("result/deadline").exists(),
         "the mark is beside the result"
     );
-    assert!(deadline_timers(&run_unit(&run.instance)).is_empty());
+    assert!(deadline_timers(&world.run_unit(&run.instance)).is_empty());
     run.finish(&world, false);
     run.remove(&world);
 
@@ -3118,7 +3166,7 @@ fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
         systemctl(&[command]);
         assert_eq!(run.status(&world), RunStatus::Running, "after the {what}");
         assert_eq!(
-            deadline_timers(&run_unit(&run.instance)).len(),
+            deadline_timers(&world.run_unit(&run.instance)).len(),
             1,
             "the timer is there after the {what}"
         );
@@ -3168,12 +3216,12 @@ fn a_run_is_stopped_at_its_moving_deadline_and_its_result_says_deadline() {
     assert!(!slow.run_dir.join("result/deadline").exists());
     // A unit that is gone is given no timer.
     let (code, message) = world.error(Operation::SetDeadline {
-        unit: run_unit(&slow.instance),
+        unit: world.run_unit(&slow.instance),
         deadline_ms: boot_ms() + 5_000,
         grace_ms: 120_000,
     });
     assert_eq!(code, HelperErrorCode::NotFound, "{message}");
-    assert!(deadline_timers(&run_unit(&slow.instance)).is_empty());
+    assert!(deadline_timers(&world.run_unit(&slow.instance)).is_empty());
     slow.finish(&world, false);
     slow.remove(&world);
 }
@@ -3193,7 +3241,7 @@ fn an_instance_is_stopped_at_its_moving_deadline() {
         world.instance("echo ready\nexec sleep 300\n", Network::Deny);
     world.done(operation);
     world.wait_for_log(&instance, "ready");
-    let unit = instance_unit(&instance);
+    let unit = world.instance_unit(&instance);
     let first = Instant::now();
     let mut deadline = first + Duration::from_secs(12);
     for _ in 0..3 {
@@ -3238,7 +3286,7 @@ fn a_run_that_ends_by_itself_between_the_mark_and_the_stop_keeps_its_own_end() {
         "echo started\nsleep 2\necho done > \"$OUT/index.html\"\n",
     );
     run.start(&world, Duration::from_secs(60));
-    let unit = run_unit(&run.instance);
+    let unit = world.run_unit(&run.instance);
     let result_dir = run.run_dir.join("result");
     // The program of the deadline's timer, with its stop held until the
     // run has ended by itself.
@@ -3301,10 +3349,11 @@ fn after_a_helper_killed_between_a_timer_and_the_stop_of_the_earlier_one_one_tim
     let world = World::new(60800, None, Vec::new());
     let run = HostRun::new(&world, "echo started\nsleep 300\n");
     run.start(&world, Duration::from_secs(300));
-    let unit = run_unit(&run.instance);
+    let unit = world.run_unit(&run.instance);
     let helper = env!("CARGO_BIN_EXE_openseat-helper");
     let program = openseat_helper::deadline::deadline_program(
         helper,
+        &world.prefix,
         &unit,
         run.run_dir.join("result").to_str(),
     );
@@ -3351,7 +3400,7 @@ fn a_deadline_is_refused_for_a_unit_that_is_not_the_hubs_and_for_one_beyond_the_
     let world = World::new(58900, None, Vec::new());
     let run = HostRun::new(&world, "echo started\nsleep 300\n");
     run.start(&world, Duration::from_secs(300));
-    let unit = run_unit(&run.instance);
+    let unit = world.run_unit(&run.instance);
     for name in ["sshd.service", "systemd-journald.service", "dbus.service"] {
         let (code, _) = world.error(Operation::SetDeadline {
             unit: name.to_owned(),
@@ -3375,4 +3424,76 @@ fn a_deadline_is_refused_for_a_unit_that_is_not_the_hubs_and_for_one_beyond_the_
     run.ended(&world);
     run.finish(&world, false);
     run.remove(&world);
+}
+
+/// C156: two helpers on one host, each with a namespace of its own and
+/// overlapping ranges of unit users. Each starts an instance of its own;
+/// each lists only its own; neither stops, looks at or gives a deadline
+/// to the other's; and the two instances run as different users.
+#[test]
+fn two_namespaces_with_overlapping_ranges_share_no_unit_and_no_user() {
+    if !should_run() {
+        return;
+    }
+    // The same two ids for both, as two installations with the default
+    // range would have.
+    let one = World::named(58700, 58700, 58701, None, Vec::new());
+    let two = World::named(58701, 58700, 58701, None, Vec::new());
+    assert_ne!(one.prefix, two.prefix);
+    let sleeper = "echo started\nsleep 300\n";
+    let (first, _, start_one) = one.instance(sleeper, Network::Deny);
+    let (second, _, start_two) = two.instance(sleeper, Network::Deny);
+    one.done(start_one);
+    two.done(start_two);
+    let unit_one = one.instance_unit(&first);
+    let unit_two = two.instance_unit(&second);
+    assert_ne!(unit_one, unit_two);
+    assert!(unit_one.starts_with("openseat-ns-h58700-i-"), "{unit_one}");
+    assert!(unit_two.starts_with("openseat-ns-h58701-i-"), "{unit_two}");
+    let listed = |world: &World| -> Vec<String> {
+        let Reply::Units { units } = world.done(Operation::List) else {
+            panic!()
+        };
+        units.into_iter().map(|u| u.unit).collect()
+    };
+    assert_eq!(listed(&one), std::slice::from_ref(&unit_one));
+    assert_eq!(listed(&two), std::slice::from_ref(&unit_two));
+    // Each runs as the id its helper chose, and the ids differ.
+    let user_of = |unit: &str| {
+        systemctl(&["show", "-p", "User", "--value", unit])
+            .trim()
+            .to_owned()
+    };
+    let (user_one, user_two) = (user_of(&unit_one), user_of(&unit_two));
+    assert!(!user_one.is_empty() && !user_two.is_empty());
+    assert_ne!(user_one, user_two, "one id was given to both installations");
+    // The other's unit is not a name: no stop, no status, no deadline.
+    for (world, theirs) in [(&one, &unit_two), (&two, &unit_one)] {
+        let (code, message) = world.error(Operation::Stop {
+            unit: theirs.clone(),
+            grace_ms: 0,
+        });
+        assert_eq!(code, HelperErrorCode::Invalid, "{message}");
+        assert!(world.status(theirs).is_none());
+        let (code, _) = world.error(Operation::SetDeadline {
+            unit: theirs.clone(),
+            deadline_ms: boot_ms() + 5_000,
+            grace_ms: 120_000,
+        });
+        assert_eq!(code, HelperErrorCode::Invalid);
+        assert!(deadline_timers(theirs).is_empty());
+    }
+    assert_eq!(systemctl(&["is-active", &unit_one]).trim(), "active");
+    assert_eq!(systemctl(&["is-active", &unit_two]).trim(), "active");
+    // Each stops its own.
+    one.done(Operation::Stop {
+        unit: unit_one.clone(),
+        grace_ms: 0,
+    });
+    assert_ne!(systemctl(&["is-active", &unit_one]).trim(), "active");
+    assert_eq!(systemctl(&["is-active", &unit_two]).trim(), "active");
+    two.done(Operation::Stop {
+        unit: unit_two,
+        grace_ms: 0,
+    });
 }

@@ -11,6 +11,7 @@
 //! suspension. A suspension while the timer is armed is what the trial
 //! decides; this function does not.
 
+use openseat_types::paths::Prefix;
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::{Condvar, Mutex};
@@ -76,24 +77,23 @@ pub enum UnitKind {
     Instance,
 }
 
-/// The kind of unit `name` is, if it is one the Hub made. The rule of
-/// what a unit of the Hub is stays in one place, `is_hub_unit` of the
-/// protocol, which the request is checked with before it gets here: a
-/// name that one takes and this refuses would be a deadline that is
-/// never armed (L7 of the review). Nothing else may be given a deadline.
-pub fn unit_kind(name: &str) -> Option<UnitKind> {
-    if !openseat_types::helper_protocol::is_hub_unit(name) {
+/// The kind of unit `name` is, if it is one `prefix`'s Hub made. The rule
+/// of what a unit of the Hub is stays in one place, `Prefix::is_hub_unit`,
+/// which the request is checked with before it gets here: a name that one
+/// takes and this refuses would be a deadline that is never armed (L7 of
+/// the review). Nothing else may be given a deadline, and no unit of
+/// another prefix (C156(3)).
+pub fn unit_kind(prefix: &Prefix, name: &str) -> Option<UnitKind> {
+    if !prefix.is_hub_unit(name) {
         return None;
     }
-    let stem = name.strip_suffix(".service")?;
-    if let Some(id) = stem.strip_prefix("openseat-r-") {
-        return Some(UnitKind::Run(id.parse().ok()?));
+    if let Some(id) = prefix.run_of_unit(name) {
+        return Some(UnitKind::Run(id));
     }
-    if stem.starts_with("openseat-b-") {
+    if prefix.is_build_unit(name) {
         return Some(UnitKind::Build);
     }
-    stem.starts_with("openseat-i-")
-        .then_some(UnitKind::Instance)
+    prefix.is_instance_unit(name).then_some(UnitKind::Instance)
 }
 
 /// What the base asks systemd to run. The trial replaces the caller, not
@@ -108,14 +108,24 @@ pub struct TimerPlan {
 }
 
 /// What the timer of `service` starts: this program's `deadline` command,
-/// with the run's result directory, or `-` for a unit that is no run's.
-pub fn deadline_program(helper: &str, service: &str, result_dir: Option<&str>) -> Vec<String> {
-    vec![
+/// with the run's result directory, or `-` for a unit that is no run's,
+/// and the namespace of a helper that has one: the program has no
+/// configuration, and names the one prefix it may stop units of. The
+/// timer of the default prefix has no such argument, as it never had.
+pub fn deadline_program(
+    helper: &str,
+    prefix: &Prefix,
+    service: &str,
+    result_dir: Option<&str>,
+) -> Vec<String> {
+    let mut program = vec![
         helper.to_owned(),
         crate::run::DEADLINE_COMMAND.to_owned(),
         service.to_owned(),
         result_dir.unwrap_or("-").to_owned(),
-    ]
+    ];
+    program.extend(prefix.namespace().map(str::to_owned));
+    program
 }
 
 pub fn timer_plan(
@@ -653,7 +663,12 @@ mod tests {
             102,
             "a fraction rounds up"
         );
-        let program = deadline_program("/usr/lib/openseat/helper", "openseat-r-1.service", None);
+        let program = deadline_program(
+            "/usr/lib/openseat/helper",
+            &Prefix::default(),
+            "openseat-r-1.service",
+            None,
+        );
         let plan = timer_plan(
             "openseat-r-1.service",
             now,
@@ -681,8 +696,23 @@ mod tests {
 
     #[test]
     fn a_run_unit_has_its_result_directory_in_the_program() {
-        let program = deadline_program("/h", "openseat-r-abc.service", Some("/run/x/r/abc/result"));
+        let program = deadline_program(
+            "/h",
+            &Prefix::default(),
+            "openseat-r-abc.service",
+            Some("/run/x/r/abc/result"),
+        );
         assert_eq!(program[3], "/run/x/r/abc/result");
+        // The default prefix's timer has no more arguments than it always
+        // had; a namespace's names its namespace (C156(3)).
+        assert_eq!(program.len(), 4);
+        let namespaced = deadline_program(
+            "/h",
+            &Prefix::new(Some("t")).unwrap(),
+            "openseat-ns-t-r-abc.service",
+            None,
+        );
+        assert_eq!(namespaced[2..], ["openseat-ns-t-r-abc.service", "-", "t"]);
     }
 
     #[test]
@@ -696,7 +726,7 @@ mod tests {
             &host,
             "openseat-i-1.service",
             15_000,
-            deadline_program("/h", "openseat-i-1.service", None),
+            deadline_program("/h", &Prefix::default(), "openseat-i-1.service", None),
         )
         .unwrap();
         let started = host.started.lock().unwrap().clone();
@@ -708,14 +738,20 @@ mod tests {
     #[test]
     fn only_a_unit_of_the_hub_is_given_a_deadline() {
         use openseat_types::id::{BuildId, InstanceId};
-        use openseat_types::paths::{build_unit, instance_unit, run_unit};
+        let prefix = Prefix::default();
         let id = InstanceId::new();
-        assert_eq!(unit_kind(&run_unit(&id)), Some(UnitKind::Run(id.clone())));
         assert_eq!(
-            unit_kind(&build_unit(BuildId::new())),
+            unit_kind(&prefix, &prefix.run_unit(&id)),
+            Some(UnitKind::Run(id.clone()))
+        );
+        assert_eq!(
+            unit_kind(&prefix, &prefix.build_unit(BuildId::new())),
             Some(UnitKind::Build)
         );
-        assert_eq!(unit_kind(&instance_unit(&id)), Some(UnitKind::Instance));
+        assert_eq!(
+            unit_kind(&prefix, &prefix.instance_unit(&id)),
+            Some(UnitKind::Instance)
+        );
         for refused in [
             "sshd.service",
             "openseat-r-.service",
@@ -725,7 +761,34 @@ mod tests {
             "openseat-x-abc.service",
             "",
         ] {
-            assert_eq!(unit_kind(refused), None, "{refused:?}");
+            assert_eq!(unit_kind(&prefix, refused), None, "{refused:?}");
+        }
+    }
+
+    /// C156(3): a unit of another prefix is given no deadline, whichever
+    /// way round.
+    #[test]
+    fn a_unit_of_another_prefix_is_given_no_deadline() {
+        use openseat_types::id::{BuildId, InstanceId};
+        let (default, one, two) = (
+            Prefix::default(),
+            Prefix::new(Some("t")).unwrap(),
+            Prefix::new(Some("hostile")).unwrap(),
+        );
+        let id = InstanceId::new();
+        let prefixes = [&default, &one, &two];
+        for own in prefixes {
+            let names = [
+                own.run_unit(&id),
+                own.instance_unit(&id),
+                own.build_unit(BuildId::new()),
+            ];
+            for name in &names {
+                assert!(unit_kind(own, name).is_some(), "{name}");
+                for other in prefixes.into_iter().filter(|other| *other != own) {
+                    assert_eq!(unit_kind(other, name), None, "{name} for {}", other.name());
+                }
+            }
         }
     }
 
@@ -849,17 +912,16 @@ mod tests {
     /// name it refuses has one.
     #[test]
     fn the_helper_and_the_protocol_agree_on_what_a_unit_of_the_hub_is() {
-        use openseat_types::helper_protocol::is_hub_unit;
         use openseat_types::id::{BuildId, InstanceId};
-        use openseat_types::paths::{build_unit, instance_unit, run_unit};
+        let prefix = Prefix::default();
         let ids = InstanceId::new();
         for taken in [
-            run_unit(&ids),
-            instance_unit(&ids),
-            build_unit(BuildId::new()),
+            prefix.run_unit(&ids),
+            prefix.instance_unit(&ids),
+            prefix.build_unit(BuildId::new()),
         ] {
-            assert!(is_hub_unit(&taken), "{taken}");
-            assert!(unit_kind(&taken).is_some(), "{taken}");
+            assert!(prefix.is_hub_unit(&taken), "{taken}");
+            assert!(unit_kind(&prefix, &taken).is_some(), "{taken}");
         }
         for name in [
             "openseat-r-abcdefghijkl.service",
@@ -869,7 +931,11 @@ mod tests {
             "openseat-r-abcdefghijkl-.service",
             "dl-openseat-r-1-7.timer",
         ] {
-            assert_eq!(is_hub_unit(name), unit_kind(name).is_some(), "{name}");
+            assert_eq!(
+                prefix.is_hub_unit(name),
+                unit_kind(&prefix, name).is_some(),
+                "{name}"
+            );
         }
     }
 }
