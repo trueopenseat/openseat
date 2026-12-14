@@ -29,7 +29,7 @@ use crate::runs;
 use helper_client::{HelperClient, HelperError};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, SpaceId};
-use openseat_types::paths::{Layout, SOCKET_NAME, build_unit, instance_unit, run_unit};
+use openseat_types::paths::{Layout, SOCKET_NAME};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use protocol::{
     ENV_FILE_NAME, HelperErrorCode, Operation, ProbeCheck, ProbeOutcome, ProbeScope, Procedure,
@@ -450,16 +450,6 @@ pub fn undecided(checks: &[ProbeCheck]) -> Vec<Protection> {
         .collect()
 }
 
-/// The id of the instance a unit name belongs to.
-fn instance_of_unit(unit: &str) -> Option<InstanceId> {
-    let id: InstanceId = unit
-        .strip_prefix("openseat-i-")?
-        .strip_suffix(".service")?
-        .parse()
-        .ok()?;
-    (instance_unit(&id) == unit).then_some(id)
-}
-
 impl Backend for SystemdBackend {
     fn capabilities(&self) -> Capabilities {
         let mut caps = Capabilities::uniform("systemd", &Established::Tested);
@@ -576,7 +566,7 @@ impl Backend for SystemdBackend {
     }
 
     async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
-        let unit = instance_unit(&instance.instance_id);
+        let unit = self.client.prefix().instance_unit(&instance.instance_id);
         match self.client.stop(&unit, grace).await {
             Ok(()) => {}
             Err(e) if e.is_not_found() => {}
@@ -593,7 +583,7 @@ impl Backend for SystemdBackend {
         let mut listed = Vec::new();
         for info in &units {
             // Build units and anything else are not instances.
-            let Some(id) = instance_of_unit(&info.unit) else {
+            let Some(id) = self.client.prefix().instance_of_unit(&info.unit) else {
                 continue;
             };
             listed.push(ListedInstance {
@@ -620,7 +610,7 @@ impl Backend for SystemdBackend {
     }
 
     async fn status(&self, instance: &InstanceRef) -> Result<Status> {
-        let unit = instance_unit(&instance.instance_id);
+        let unit = self.client.prefix().instance_unit(&instance.instance_id);
         match self.client.unit_status(&unit).await {
             Ok(info) => Ok(self.status_of(&instance.instance_id, &info)),
             Err(e) if e.is_not_found() => {
@@ -780,7 +770,11 @@ impl Backend for SystemdBackend {
         deadline: Duration,
         grace: Duration,
     ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
-        self.arm_unit(run_unit(&run.instance_id), deadline, grace)
+        self.arm_unit(
+            self.client.prefix().run_unit(&run.instance_id),
+            deadline,
+            grace,
+        )
     }
 
     /// The same timer, for the instance's unit: the helper arms it on a
@@ -792,7 +786,11 @@ impl Backend for SystemdBackend {
         deadline: Duration,
         grace: Duration,
     ) -> impl Future<Output = Result<crate::backend::DeadlineSet>> + Send {
-        self.arm_unit(instance_unit(&instance.instance_id), deadline, grace)
+        self.arm_unit(
+            self.client.prefix().instance_unit(&instance.instance_id),
+            deadline,
+            grace,
+        )
     }
 
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
@@ -918,7 +916,11 @@ impl Backend for SystemdBackend {
     }
 
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
-        match self.client.stop(&run_unit(&run.instance_id), grace).await {
+        match self
+            .client
+            .stop(&self.client.prefix().run_unit(&run.instance_id), grace)
+            .await
+        {
             Err(e) if !e.is_not_found() => Err(e.into()),
             _ => Ok(()),
         }
@@ -962,7 +964,7 @@ async fn discard_build(
     id: openseat_types::id::BuildId,
     key: String,
 ) -> Result<()> {
-    let unit = build_unit(id);
+    let unit = client.prefix().build_unit(id);
     // A stop can arrive before the helper has started the unit, which
     // then runs and makes the removal refuse: stop and remove again, a
     // few times, before giving up until the next call.
@@ -1072,7 +1074,7 @@ impl BuildRunner for HelperRunner {
                 e.into()
             });
         }
-        let unit = build_unit(job.build_id);
+        let unit = self.client.prefix().build_unit(job.build_id);
         let deadline = Instant::now() + job.timeout;
         let outcome = loop {
             match self.client.unit_status(&unit).await {
@@ -1163,7 +1165,7 @@ impl BuildRunner for HelperRunner {
             cleanup().await;
             return Err(e.into());
         }
-        let unit = build_unit(job.build_id);
+        let unit = self.client.prefix().build_unit(job.build_id);
         let deadline = Instant::now() + job.timeout;
         let outcome = loop {
             match self.client.unit_status(&unit).await {
@@ -1477,8 +1479,18 @@ mod tests {
     use crate::conformance::test_spec;
     use crate::env::{BuildStep, LocalRunner};
     use openseat_types::id::BuildId;
+    use openseat_types::paths::Prefix;
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Mutex;
+
+    /// The names of the default prefix, which these tests' backends use.
+    fn instance_unit(id: &InstanceId) -> String {
+        Prefix::default().instance_unit(id)
+    }
+
+    fn build_unit(id: BuildId) -> String {
+        Prefix::default().build_unit(id)
+    }
 
     // Nothing here ran against systemd. The stand-in helper keeps units in
     // a map and answers as the protocol says a helper would.

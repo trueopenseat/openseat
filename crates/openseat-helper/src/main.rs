@@ -2,11 +2,11 @@
 //! caller check, request loop.
 //!
 //! ```text
-//! openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] [--run-dir DIR]
+//! openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME]
 //! openseat-helper [mounted DIRECTORY... --] launch -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] probe-inside ROLE [KEY=VALUE]...
-//! openseat-helper restore-accounts [--config FILE] [--hub-user NAME] [--run-dir DIR]
+//! openseat-helper restore-accounts [--config FILE] [--hub-user NAME]
 //! ```
 //!
 //! `restore-accounts` writes the account of every id the helper's data
@@ -15,7 +15,10 @@
 //!
 //! The first form serves the Hub's requests. The socket comes from
 //! `openseat-helper.socket` (socket activation); `--socket` binds a path
-//! instead, for tests. The second form is the first program of an
+//! instead, for tests. Either way it must be the path of the helper's own
+//! prefix, `/run/P-helper/helper.sock`, which the configuration's
+//! `isolation.namespace` decides (C156(3)); the runtime directory is the
+//! prefix's too. The second form is the first program of an
 //! instance's unit; see `launch`. The third wraps each command of a build
 //! unit; see `relay`. The fourth is the program of a probe unit; see
 //! `probe`. The helper starts all three itself, never a user, and puts
@@ -33,7 +36,7 @@ use openseat_helper::server::{self, ServerLimits};
 use openseat_helper::systemd::Bus;
 use openseat_helper::unit::Host;
 use openseat_types::config::HubConfig;
-use openseat_types::paths::{DEFAULT_CONFIG_FILE, DEFAULT_RUN_DIR};
+use openseat_types::paths::{DEFAULT_CONFIG_FILE, Prefix};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -89,18 +92,16 @@ fn host_warnings(pasta: &std::path::Path) -> Vec<String> {
     warnings
 }
 
-const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME] \
-     [--run-dir DIR]\n       openseat-helper [mounted DIRECTORY... --] launch -- COMMAND \
+const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME]\n       \
+     openseat-helper [mounted DIRECTORY... --] launch -- COMMAND \
      [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- \
      COMMAND [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] probe-inside ROLE \
-     [KEY=VALUE]...\n       openseat-helper restore-accounts [--config FILE] [--hub-user NAME] \
-     [--run-dir DIR]";
+     [KEY=VALUE]...\n       openseat-helper restore-accounts [--config FILE] [--hub-user NAME]";
 
 struct Options {
     config: PathBuf,
     socket: Option<PathBuf>,
     hub_user: String,
-    run_dir: PathBuf,
 }
 
 fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
@@ -108,7 +109,6 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> 
         config: DEFAULT_CONFIG_FILE.into(),
         socket: None,
         hub_user: "openseat".to_owned(),
-        run_dir: DEFAULT_RUN_DIR.into(),
     };
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
@@ -118,7 +118,6 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> 
         match arg.to_str() {
             Some("--config") => options.config = value("--config")?.into(),
             Some("--socket") => options.socket = Some(value("--socket")?.into()),
-            Some("--run-dir") => options.run_dir = value("--run-dir")?.into(),
             Some("--hub-user") => {
                 options.hub_user = value("--hub-user")?
                     .into_string()
@@ -135,18 +134,47 @@ fn options(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> 
     Ok(options)
 }
 
-/// The socket to serve: the one systemd passed, or the path given.
-fn listener(options: &Options, hub: openseat_helper::files::Owner) -> Result<UnixListener, String> {
+/// The socket to serve: the one systemd passed, or the path given. It
+/// must be the path of the helper's own prefix and no other (C156(3)):
+/// the Hub of that prefix looks there, and a helper on another path would
+/// serve a Hub that is not meant for it.
+fn listener(
+    options: &Options,
+    prefix: &Prefix,
+    hub: openseat_helper::files::Owner,
+) -> Result<UnixListener, String> {
+    let own = prefix.helper_socket();
     let Some(path) = &options.socket else {
         let mut passed = listenfd::ListenFd::from_env();
         return match passed.take_unix_listener(0) {
-            Ok(Some(listener)) => Ok(listener),
+            Ok(Some(listener)) => {
+                let bound = listener.local_addr().ok();
+                let bound = bound.as_ref().and_then(|a| a.as_pathname());
+                if bound == Some(own.as_path()) {
+                    Ok(listener)
+                } else {
+                    Err(wrong_socket(prefix, bound))
+                }
+            }
             Ok(None) => Err("no socket was passed by systemd. Start the helper through \
                  `openseat-helper.socket`, or give `--socket PATH` for an experiment"
                 .to_owned()),
             Err(e) => Err(format!("the socket passed by systemd cannot be used: {e}")),
         };
     };
+    if path != &own {
+        return Err(wrong_socket(prefix, Some(path)));
+    }
+    // Its directory, when nothing made it: root's, and the Hub's group may
+    // enter it, as the package's tmpfiles.d makes `/run/openseat-helper`.
+    if let Some(dir) = path.parent()
+        && std::fs::symlink_metadata(dir).is_err()
+    {
+        std::fs::create_dir(dir)
+            .and_then(|()| std::os::unix::fs::chown(dir, Some(0), Some(hub.gid)))
+            .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750)))
+            .map_err(|e| format!("cannot make `{}`: {e}", dir.display()))?;
+    }
     // A socket left by an earlier run. Only a socket is removed.
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         use std::os::unix::fs::FileTypeExt;
@@ -165,16 +193,19 @@ fn listener(options: &Options, hub: openseat_helper::files::Owner) -> Result<Uni
     Ok(listener)
 }
 
-/// Where the network namespaces of instances are bound: beside the
-/// runtime directory, `/run/openseat-netns` for `/run/openseat`, and not
-/// inside it, because the runtime directory belongs to the Hub's user.
-fn netns_dir(run_dir: &std::path::Path) -> PathBuf {
-    let mut name = run_dir
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "openseat".into());
-    name.push("-netns");
-    run_dir.with_file_name(name)
+/// Why a socket that is not the prefix's is refused.
+fn wrong_socket(prefix: &Prefix, got: Option<&std::path::Path>) -> String {
+    format!(
+        "the socket to serve is {} and the helper of the prefix `{}` serves `{}` only (the \
+         configuration's `isolation.namespace` decides it; the packaged `openseat-helper.socket` \
+         is the default prefix's)",
+        got.map_or_else(
+            || "not a path".to_owned(),
+            |path| format!("`{}`", path.display())
+        ),
+        prefix.name(),
+        prefix.helper_socket().display()
+    )
 }
 
 /// The policy of the configuration, as the helper serves it: the same
@@ -184,6 +215,7 @@ fn policy(options: &Options, addresses: Vec<openseat_helper::unit::Net>) -> Resu
         .map_err(|e| format!("cannot read `{}`: {e}", options.config.display()))?;
     let config = HubConfig::parse(&text)
         .map_err(|e| format!("`{}`: {}", options.config.display(), e.message))?;
+    let prefix = config.isolation.prefix();
     // Before any socket is bound, whichever: systemd's or `--socket`'s.
     openseat_helper::request::refuse_testing_backend(&config)
         .map_err(|e| format!("`{}`: {e}", options.config.display()))?;
@@ -192,15 +224,16 @@ fn policy(options: &Options, addresses: Vec<openseat_helper::unit::Net>) -> Resu
         std::env::current_exe().map_err(|e| format!("cannot find the helper's own path: {e}"))?;
     Policy::from_config(
         &config,
-        &options.run_dir,
+        &prefix.run_dir(),
         &accounts,
         &options.hub_user,
         Host {
             launcher,
             addresses,
             build_env: openseat_helper::unit::build_variables(std::env::vars()),
-            netns_dir: netns_dir(&options.run_dir),
+            netns_dir: prefix.netns_dir(),
             pasta: openseat_helper::unit::PASTA.into(),
+            prefix: prefix.clone(),
         },
     )
 }
@@ -230,8 +263,8 @@ fn serve(options: &Options, log: &Log) -> Result<(), String> {
     // Before anything is served: instances with network access need the
     // directory and the resolver file.
     network::prepare_dir(&policy.host.netns_dir)?;
-    let listener = listener(options, policy.hub)?;
-    let bus = Bus::connect().map_err(|e| e.to_string())?;
+    let listener = listener(options, policy.layout.prefix(), policy.hub)?;
+    let bus = Bus::connect(policy.layout.prefix().clone()).map_err(|e| e.to_string())?;
     let systemd = bus.version();
     log.write(&Record::new(
         Event::Startup,
@@ -356,14 +389,25 @@ fn main() -> ExitCode {
         args.next();
         // The program of a deadline's timer: systemd runs it, as root. It
         // makes the mark beside the run's result, and stops the unit.
-        let (Some(unit), Some(dir), None) = (args.next(), args.next(), args.next()) else {
+        let (Some(unit), Some(dir)) = (args.next(), args.next()) else {
             eprintln!(
-                "openseat-helper: `deadline` takes the unit and the result directory, or -\n{USAGE}"
+                "openseat-helper: `deadline` takes the unit and the result directory, or -, \
+                 and the namespace of a helper that has one\n{USAGE}"
             );
             return ExitCode::from(2);
         };
+        // The namespace of the helper that armed the timer: a helper owns
+        // one prefix and this program stops units of that one only.
+        let namespace = args.next().map(|n| n.to_string_lossy().into_owned());
+        let prefix = match Prefix::new(namespace.as_deref()) {
+            Ok(prefix) if args.next().is_none() => prefix,
+            _ => {
+                eprintln!("openseat-helper: `deadline` is not given a namespace\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
         let unit = unit.to_string_lossy().into_owned();
-        if openseat_helper::deadline::unit_kind(&unit).is_none() {
+        if openseat_helper::deadline::unit_kind(&prefix, &unit).is_none() {
             eprintln!("openseat-helper: `{unit}` is not a unit of the Hub");
             return ExitCode::from(2);
         }
@@ -420,5 +464,56 @@ fn main() -> ExitCode {
             log.write(&Record::new(Event::Startup, format!("not started: {why}")));
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(socket: &std::path::Path) -> Options {
+        Options {
+            config: DEFAULT_CONFIG_FILE.into(),
+            socket: Some(socket.to_path_buf()),
+            hub_user: "openseat".to_owned(),
+        }
+    }
+
+    /// C156(3): the helper refuses to serve a socket that is not its own
+    /// prefix's, and binds nothing when it does.
+    #[test]
+    fn a_socket_that_is_not_the_prefix_s_is_refused_and_not_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = openseat_helper::files::Owner { uid: 1, gid: 1 };
+        let elsewhere = dir.path().join("helper.sock");
+        let prefixes = [Prefix::default(), Prefix::new(Some("t")).unwrap()];
+        for prefix in &prefixes {
+            let err = listener(&options(&elsewhere), prefix, hub).unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "serves `{}` only",
+                    prefix.helper_socket().display()
+                )),
+                "{err}"
+            );
+            assert!(!elsewhere.exists(), "the socket was bound");
+        }
+        // Another prefix's own path is no better.
+        for (prefix, other) in [(&prefixes[0], &prefixes[1]), (&prefixes[1], &prefixes[0])] {
+            let err = listener(&options(&other.helper_socket()), prefix, hub).unwrap_err();
+            assert!(err.contains(&prefix.name()), "{err}");
+            assert!(err.contains("isolation.namespace"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_run_dir_option_is_gone() {
+        let args = ["--run-dir", "/run/x"].map(OsString::from);
+        let err = options_of(args).err().unwrap();
+        assert!(err.contains("unknown argument `--run-dir`"), "{err}");
+    }
+
+    fn options_of(args: [OsString; 2]) -> Result<Options, String> {
+        super::options(args.into_iter())
     }
 }

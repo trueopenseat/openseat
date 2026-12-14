@@ -26,7 +26,7 @@ use openseat_types::helper_protocol::{
 use openseat_types::id::{BundleId, InstanceId, RunId};
 use openseat_types::paths::{
     RUN_OUTPUT_NAME, RUN_RESULT_DIR_NAME, RUN_RESULT_FILE_NAME, RUN_STARTED_FILE_NAME,
-    RUN_STARTED_MAX_BYTES, RUN_WORK_NAME, parse_run_started, run_started_text, run_unit,
+    RUN_STARTED_MAX_BYTES, RUN_WORK_NAME, parse_run_started, run_started_text,
 };
 use openseat_types::settings::Network;
 use openseat_types::spec::{OutputTree, RunEnd, RunFinished, RunStatus};
@@ -752,7 +752,7 @@ impl Helper {
         if let Some(status) = self.read_result(instance)? {
             return Ok(lasting(status));
         }
-        let unit = run_unit(instance);
+        let unit = self.policy.layout.prefix().run_unit(instance);
         let record = self.systemd.status(&unit)?;
         // The unit may have ended between the two looks.
         if let Some(status) = self.read_result(instance)? {
@@ -911,7 +911,7 @@ impl Helper {
         let policy = &self.policy;
         let layout = &policy.layout;
         let data = self.data_root()?;
-        let name = run_unit(instance_id);
+        let name = self.policy.layout.prefix().run_unit(instance_id);
         if self.systemd.status(&name)?.is_some() {
             return Err(Refusal::refused(format!(
                 "the unit `{name}` exists already; a run is started once"
@@ -1139,7 +1139,7 @@ impl Helper {
         instance: &InstanceId,
         keep_output: bool,
     ) -> Done<Reply> {
-        let unit = run_unit(instance);
+        let unit = self.policy.layout.prefix().run_unit(instance);
         // The check looks at every file once: nothing may still write.
         let deadline = Instant::now() + FINISH_WAIT;
         while self
@@ -1289,7 +1289,7 @@ impl Helper {
     }
 
     pub(crate) fn remove_run(&self, run: RunId, instance: &InstanceId) -> Done<Reply> {
-        let unit = run_unit(instance);
+        let unit = self.policy.layout.prefix().run_unit(instance);
         if self
             .systemd
             .status(&unit)?

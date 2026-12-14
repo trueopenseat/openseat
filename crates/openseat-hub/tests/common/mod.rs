@@ -22,7 +22,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use openseat_types::config::HubConfig;
-use openseat_types::paths::DEFAULT_CONFIG_FILE;
+use openseat_types::paths::Prefix;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -315,7 +315,9 @@ pub fn safeguards_need_sqlite(what: &str) -> bool {
 pub fn host_config() -> HubConfig {
     let path = std::env::var_os("OPENSEAT_HOST_CONFIG")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE));
+        .unwrap_or_else(|| {
+            panic!("set OPENSEAT_HOST_CONFIG to the test configuration (no default, C156)")
+        });
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
         panic!(
             "cannot read the helper's configuration {}: {e}. Set OPENSEAT_HOST_CONFIG",
@@ -323,6 +325,23 @@ pub fn host_config() -> HubConfig {
         )
     });
     HubConfig::parse(&text).unwrap_or_else(|e| panic!("{}: {}", path.display(), e.message))
+}
+
+/// The prefix of the host configuration's namespace. A configuration
+/// without `isolation.namespace` is refused: the tests never use the
+/// default prefix's names, which an installation may hold.
+pub fn host_prefix() -> Prefix {
+    let config = host_config();
+    assert!(
+        config.isolation.namespace.is_some(),
+        "the host tests refuse a configuration without `isolation.namespace`"
+    );
+    config.isolation.prefix()
+}
+
+/// The helper socket of the host configuration's prefix.
+pub fn host_helper_socket() -> PathBuf {
+    host_prefix().helper_socket()
 }
 
 /// The control-group controllers limits need and this host lacks.

@@ -15,7 +15,7 @@ fn records_are_readable_by_everyone_whatever_the_umask() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let db = dir.path().join("userdb");
-    ensure_account(&db, 61310).unwrap();
+    ensure_account(&db, &openseat_types::paths::Prefix::default(), 61310).unwrap();
     assert_eq!(mode(&db), 0o755, "the directory is made 0755");
     for name in ["openseat-u61310.user", "openseat-u61310.group"] {
         assert_eq!(mode(&db.join(name)), 0o644, "{name}");
@@ -24,7 +24,7 @@ fn records_are_readable_by_everyone_whatever_the_umask() {
     // made readable when the account is written again.
     let user = db.join("openseat-u61310.user");
     std::fs::set_permissions(&user, std::fs::Permissions::from_mode(0o600)).unwrap();
-    ensure_account(&db, 61310).unwrap();
+    ensure_account(&db, &openseat_types::paths::Prefix::default(), 61310).unwrap();
     assert_eq!(mode(&user), 0o644);
     rustix::process::umask(before);
 }

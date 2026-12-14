@@ -433,6 +433,25 @@ pub struct IsolationConfig {
     pub uid_range: [u32; 2],
     /// Protections that must be present.
     pub require: Vec<Protection>,
+    /// The name of a second installation on this host (C156): one to eight
+    /// small letters and digits, the first a letter. Every name and path of
+    /// the `systemd` kind (units, accounts, the runtime directory, the
+    /// network namespaces, the helper's socket) then carries it, so that
+    /// installations of the host share none. Absent, as it is on every
+    /// production host: the names of an installation without it. For the
+    /// host tests; the Hub and the helper read it from this file and the
+    /// helper's protocol has no field for it. Not compared between the
+    /// nodes of a cluster: it is the node's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+impl IsolationConfig {
+    /// The prefix of the names the `systemd` kind makes (C156(2)). The
+    /// namespace was checked when the configuration was read.
+    pub fn prefix(&self) -> crate::paths::Prefix {
+        crate::paths::Prefix::new(self.namespace.as_deref()).unwrap_or_default()
+    }
 }
 
 // An array would be read from a longer list without complaint.
@@ -451,6 +470,7 @@ impl Default for IsolationConfig {
         Self {
             uid_range: [61184, 65519],
             require: Protection::ALL.to_vec(),
+            namespace: None,
         }
     }
 }
@@ -3050,6 +3070,17 @@ impl HubConfig {
                 &format!("lists `{protection}` twice"),
             )?;
             seen.push(*protection);
+        }
+        if let Some(namespace) = &self.isolation.namespace
+            && let Some(problem) = crate::paths::namespace_problem(namespace)
+        {
+            return Err(fail(
+                "isolation.namespace",
+                format!(
+                    "`{namespace}` {problem}, for example \"t\"; leave the key out on a host \
+                     with one installation"
+                ),
+            ));
         }
         Ok(())
     }
@@ -5729,6 +5760,54 @@ path = "/usr/bin/python3.12"
         );
         refused(&range(-5, 2000), "line", "");
         refused(&range(1000, 4_294_967_296), "line", "");
+    }
+
+    /// C156(1): the key is absent by default, and a value that cannot be
+    /// part of a unit name, an account name and a path is refused when the
+    /// configuration is read.
+    #[test]
+    fn the_namespace_is_absent_by_default_and_checked_at_load() {
+        let none = HubConfig::parse(MINIMAL).unwrap();
+        assert_eq!(none.isolation.namespace, None);
+        assert_eq!(none.isolation.prefix(), crate::paths::Prefix::default());
+        let ns = |value: &str| with("isolation", &format!("namespace = \"{value}\""));
+        for good in ["t", "hostile", "h12", "abcdefg1"] {
+            let config = HubConfig::parse(&ns(good)).unwrap();
+            assert_eq!(config.isolation.namespace.as_deref(), Some(good));
+            assert_eq!(
+                config.isolation.prefix().name(),
+                format!("openseat-ns-{good}")
+            );
+        }
+        refused(&ns(""), "isolation.namespace", "1 to 8");
+        refused(&ns("abcdefghi"), "isolation.namespace", "1 to 8");
+        refused(
+            &ns("1t"),
+            "isolation.namespace",
+            "start with a small letter",
+        );
+        refused(&ns("T"), "isolation.namespace", "start with a small letter");
+        refused(
+            &ns("a-b"),
+            "isolation.namespace",
+            "only small letters and digits",
+        );
+        refused(
+            &ns("a_b"),
+            "isolation.namespace",
+            "only small letters and digits",
+        );
+        refused(
+            &ns("a/b"),
+            "isolation.namespace",
+            "only small letters and digits",
+        );
+        refused(
+            &ns("tä"),
+            "isolation.namespace",
+            "only small letters and digits",
+        );
+        refused(&with("isolation", "namespace = 5"), "line", "");
     }
 
     #[test]

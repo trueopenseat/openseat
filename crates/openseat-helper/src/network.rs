@@ -269,7 +269,7 @@ impl Helper {
     /// the background and then could not open the namespace. `None` while
     /// it runs, and for a unit without a network.
     pub(crate) fn network_ended(&self, main_unit: &str, since: SystemTime) -> Option<String> {
-        let network = unit::network_unit(main_unit)?;
+        let network = unit::network_unit(&self.policy.host.prefix, main_unit)?;
         let record = self.systemd.status(&network).ok()??;
         if !matches!(record.info.state, UnitState::Failed | UnitState::Exited) {
             return None;
@@ -285,7 +285,7 @@ impl Helper {
     /// Stops the network unit of `main_unit`, if there is one, waits
     /// until it is gone, and makes sure its namespace went with it.
     pub(crate) fn network_down(&self, main_unit: &str) {
-        let Some(network) = unit::network_unit(main_unit) else {
+        let Some(network) = unit::network_unit(&self.policy.host.prefix, main_unit) else {
             return;
         };
         if matches!(self.systemd.status(&network), Ok(Some(_))) {
@@ -388,7 +388,7 @@ impl Helper {
             if !description.starts_with(&mine) {
                 continue;
             }
-            let Some(main) = unit::main_unit_of(&network) else {
+            let Some(main) = unit::main_unit_of(&self.policy.host.prefix, &network) else {
                 continue;
             };
             if matches!(self.systemd.status(&main), Ok(None)) {
@@ -413,10 +413,10 @@ impl Helper {
             })
             .unwrap_or_default();
         for name in names {
-            let Some(main) = unit::main_unit_of_namespace(&name) else {
+            let Some(main) = unit::main_unit_of_namespace(&self.policy.host.prefix, &name) else {
                 continue;
             };
-            let Some(network) = unit::network_unit(&main) else {
+            let Some(network) = unit::network_unit(&self.policy.host.prefix, &main) else {
                 continue;
             };
             if matches!(self.systemd.status(&main), Ok(None))

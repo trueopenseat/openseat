@@ -20,6 +20,7 @@
 //! up, and where `systemd-userdbd` is not running `nss-systemd` reads the
 //! records itself, as that process.
 
+use openseat_types::paths::Prefix;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -28,13 +29,8 @@ use std::time::{Duration, Instant};
 /// Where systemd reads drop-in user records that last until reboot.
 pub const DEFAULT_USERDB_DIR: &str = "/run/userdb";
 
-/// The account name of a unit user.
-pub fn account_name(id: u32) -> String {
-    format!("openseat-u{id}")
-}
-
-fn user_record(id: u32) -> String {
-    let name = account_name(id);
+fn user_record(prefix: &Prefix, id: u32) -> String {
+    let name = prefix.account_name(id);
     format!(
         "{{\"userName\":\"{name}\",\"uid\":{id},\"gid\":{id},\"realName\":\"True Open Seat unit \
          user\",\"homeDirectory\":\"/\",\"shell\":\"/usr/sbin/nologin\",\"disposition\":\
@@ -42,8 +38,8 @@ fn user_record(id: u32) -> String {
     )
 }
 
-fn group_record(id: u32) -> String {
-    let name = account_name(id);
+fn group_record(prefix: &Prefix, id: u32) -> String {
+    let name = prefix.account_name(id);
     format!("{{\"groupName\":\"{name}\",\"gid\":{id},\"disposition\":\"system\"}}\n")
 }
 
@@ -211,21 +207,39 @@ fn write_file(dir: &Path, name: &str, content: &str) -> std::io::Result<()> {
     })
 }
 
+/// Makes the link `name` point to `to`, where there is none. A link that
+/// already does is left as it is. Anything else at `name` is another
+/// installation's, or not the helper's at all, and is never replaced
+/// (C156(4)).
 fn link(dir: &Path, name: &str, to: &str) -> std::io::Result<()> {
     let target = dir.join(name);
-    if std::fs::read_link(&target).is_ok_and(|have| have == Path::new(to)) {
-        return Ok(());
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => {
+            return if std::fs::read_link(&target).is_ok_and(|have| have == Path::new(to)) {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("`{name}` is not this helper's link"),
+                ))
+            };
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let temporary = temporary_name(dir, name);
     std::os::unix::fs::symlink(to, &temporary)?;
-    std::fs::rename(&temporary, &target).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })
+    // `rename` would replace what a writer made since the look above; a
+    // hard link does not (the lock on the accounts orders the helpers
+    // that write, so this is for a writer that holds none).
+    let made = std::fs::hard_link(&temporary, &target);
+    let _ = std::fs::remove_file(&temporary);
+    made
 }
 
 /// The four names of one account: the records by name and the links by id.
-fn names(id: u32) -> [String; 4] {
-    let name = account_name(id);
+fn names(prefix: &Prefix, id: u32) -> [String; 4] {
+    let name = prefix.account_name(id);
     [
         format!("{name}.user"),
         format!("{name}.group"),
@@ -234,13 +248,34 @@ fn names(id: u32) -> [String; 4] {
     ]
 }
 
+/// The record that `<id>.user` or `<id>.group` stands for, when it is not
+/// this helper's: the name it points to (or `(not a link)`). `None` where
+/// there is no such entry or it is this helper's own link. The id is
+/// another installation's then, whatever the two ranges are (C156(4)).
+pub fn held_by_other(dir: &Path, prefix: &Prefix, id: u32) -> Option<String> {
+    let [user, group, user_link, group_link] = names(prefix, id);
+    for (link, own) in [(user_link, user), (group_link, group)] {
+        let path = dir.join(&link);
+        if std::fs::symlink_metadata(&path).is_err() {
+            continue;
+        }
+        match std::fs::read_link(&path) {
+            Ok(to) if to == Path::new(&own) => {}
+            Ok(to) => return Some(to.to_string_lossy().into_owned()),
+            Err(_) => return Some(format!("{link} (not a link)")),
+        }
+    }
+    None
+}
+
 /// Makes sure the account of a unit user exists. The directory is root's
-/// and only root can write to it; it is created when missing.
-pub fn ensure_account(dir: &Path, id: u32) -> Result<(), String> {
+/// and only root can write to it; it is created when missing. Refuses an
+/// id that another installation's record holds, and writes nothing then.
+pub fn ensure_account(dir: &Path, prefix: &Prefix, id: u32) -> Result<(), String> {
     if id == 0 {
         return Err("no account is written for id 0".to_owned());
     }
-    let [user, group, user_link, group_link] = names(id);
+    let [user, group, user_link, group_link] = names(prefix, id);
     let all = || -> std::io::Result<()> {
         make_dir(dir)?;
         let meta = std::fs::symlink_metadata(dir)?;
@@ -250,8 +285,13 @@ pub fn ensure_account(dir: &Path, id: u32) -> Result<(), String> {
                 "it is not a directory of root that only root can write to",
             ));
         }
-        write_file(dir, &user, &user_record(id))?;
-        write_file(dir, &group, &group_record(id))?;
+        if let Some(other) = held_by_other(dir, prefix, id) {
+            return Err(std::io::Error::other(format!(
+                "the id is held by another installation's record, `{other}`"
+            )));
+        }
+        write_file(dir, &user, &user_record(prefix, id))?;
+        write_file(dir, &group, &group_record(prefix, id))?;
         link(dir, &user_link, &user)?;
         link(dir, &group_link, &group)
     };
@@ -263,10 +303,18 @@ pub fn ensure_account(dir: &Path, id: u32) -> Result<(), String> {
     })
 }
 
-/// Removes the account of a unit user. Missing files are not an error.
-pub fn remove_account(dir: &Path, id: u32) {
-    for name in names(id) {
-        let _ = std::fs::remove_file(dir.join(name));
+/// Removes the account of a unit user: this helper's records, and the
+/// links by id only where they point at them. Missing files are not an
+/// error; another installation's link is left (C156(4)).
+pub fn remove_account(dir: &Path, prefix: &Prefix, id: u32) {
+    let [user, group, user_link, group_link] = names(prefix, id);
+    let _ = std::fs::remove_file(dir.join(&user));
+    let _ = std::fs::remove_file(dir.join(&group));
+    for (link, own) in [(user_link, user), (group_link, group)] {
+        let path = dir.join(link);
+        if std::fs::read_link(&path).is_ok_and(|to| to == Path::new(&own)) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -283,7 +331,7 @@ mod tests {
     fn an_account_is_two_records_and_two_links_by_id() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("userdb");
-        ensure_account(&db, 61300).unwrap();
+        ensure_account(&db, &Prefix::default(), 61300).unwrap();
         let user: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(db.join("openseat-u61300.user")).unwrap(),
         )
@@ -308,11 +356,72 @@ mod tests {
             Path::new("openseat-u61300.group")
         );
         // Asking again changes nothing and leaves no temporary file.
-        ensure_account(&db, 61300).unwrap();
+        ensure_account(&db, &Prefix::default(), 61300).unwrap();
         assert_eq!(std::fs::read_dir(&db).unwrap().count(), 4);
-        remove_account(&db, 61300);
+        remove_account(&db, &Prefix::default(), 61300);
         assert_eq!(std::fs::read_dir(&db).unwrap().count(), 0);
-        remove_account(&db, 61300);
+        remove_account(&db, &Prefix::default(), 61300);
+    }
+
+    fn namespaced(namespace: &str) -> Prefix {
+        Prefix::new(Some(namespace)).unwrap()
+    }
+
+    /// C156(4): the account of another prefix is another installation's:
+    /// its id is held, its links are neither replaced nor removed, and
+    /// this helper's own are as they were.
+    #[test]
+    fn another_prefixs_record_makes_the_id_foreign_and_its_links_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("userdb");
+        let (theirs, mine) = (namespaced("t"), Prefix::default());
+        ensure_account(&db, &theirs, 61310).unwrap();
+        assert_eq!(held_by_other(&db, &theirs, 61310), None);
+        assert_eq!(
+            held_by_other(&db, &mine, 61310).as_deref(),
+            Some("openseat-ns-t-u61310.user")
+        );
+        // Neither written over nor given.
+        let err = ensure_account(&db, &mine, 61310).unwrap_err();
+        assert!(err.contains("another installation"), "{err}");
+        assert_eq!(
+            std::fs::read_link(db.join("61310.user")).unwrap(),
+            Path::new("openseat-ns-t-u61310.user")
+        );
+        assert!(!db.join("openseat-u61310.user").exists());
+        // Not removed: the other's records and links all stay.
+        remove_account(&db, &mine, 61310);
+        assert_eq!(std::fs::read_dir(&db).unwrap().count(), 4);
+        assert_eq!(
+            std::fs::read_link(db.join("61310.group")).unwrap(),
+            Path::new("openseat-ns-t-u61310.group")
+        );
+        // The same, the other way round, and the owner can still remove.
+        remove_account(&db, &theirs, 61310);
+        assert_eq!(std::fs::read_dir(&db).unwrap().count(), 0);
+        ensure_account(&db, &mine, 61310).unwrap();
+        assert!(ensure_account(&db, &theirs, 61310).is_err());
+        // Two accounts of different ids live side by side.
+        ensure_account(&db, &theirs, 61311).unwrap();
+        remove_account(&db, &mine, 61310);
+        assert!(db.join("61311.user").exists());
+        assert_eq!(std::fs::read_dir(&db).unwrap().count(), 4);
+    }
+
+    /// A link by id that is a plain file, or points anywhere that is not
+    /// this helper's record, is not replaced either.
+    #[test]
+    fn a_link_that_is_not_this_helpers_is_never_replaced_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = Prefix::default();
+        std::fs::write(dir.path().join("61312.user"), "theirs").unwrap();
+        assert!(ensure_account(dir.path(), &prefix, 61312).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("61312.user")).unwrap(),
+            "theirs"
+        );
+        remove_account(dir.path(), &prefix, 61312);
+        assert!(dir.path().join("61312.user").exists());
     }
 
     /// A temporary name of another writer (another process, or an earlier
@@ -323,7 +432,7 @@ mod tests {
         for name in ["openseat-u61303.user", "61303.user"] {
             std::fs::write(dir.path().join(format!(".{name}.new")), "theirs").unwrap();
         }
-        ensure_account(dir.path(), 61303).unwrap();
+        ensure_account(dir.path(), &Prefix::default(), 61303).unwrap();
         for name in ["openseat-u61303.user", "61303.user"] {
             assert_eq!(
                 std::fs::read_to_string(dir.path().join(format!(".{name}.new"))).unwrap(),
@@ -420,7 +529,7 @@ mod tests {
         let outside = dir.path().join("outside");
         std::fs::write(&outside, "untouched").unwrap();
         std::os::unix::fs::symlink(&outside, dir.path().join("openseat-u61301.user")).unwrap();
-        ensure_account(dir.path(), 61301).unwrap();
+        ensure_account(dir.path(), &Prefix::default(), 61301).unwrap();
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "untouched");
         assert!(
             std::fs::symlink_metadata(dir.path().join("openseat-u61301.user"))
@@ -428,7 +537,7 @@ mod tests {
                 .file_type()
                 .is_file()
         );
-        assert!(ensure_account(dir.path(), 0).is_err());
+        assert!(ensure_account(dir.path(), &Prefix::default(), 0).is_err());
     }
 
     #[test]
@@ -436,7 +545,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        let err = ensure_account(dir.path(), 61302).unwrap_err();
+        let err = ensure_account(dir.path(), &Prefix::default(), 61302).unwrap_err();
         assert!(err.contains("only root can write"), "{err}");
     }
 }

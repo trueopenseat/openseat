@@ -10,6 +10,7 @@ use openseat_types::error::{Error, ErrorCode};
 use openseat_types::helper_protocol::MIN_DEADLINE_GRACE_MS;
 use openseat_types::helper_protocol::stop_wait;
 use openseat_types::id::{InstanceId, RunId, SpaceId};
+use openseat_types::paths::Prefix;
 use openseat_types::spec::{RunFinished, RunStatus};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,6 +135,9 @@ pub struct HelperClient {
     socket: PathBuf,
     timeout: Duration,
     next_id: AtomicU64,
+    /// The names of the installation's units: the stop time of a unit
+    /// depends on its kind.
+    prefix: Prefix,
 }
 
 impl Default for HelperClient {
@@ -149,7 +153,21 @@ impl HelperClient {
             // Stopping a unit waits for its grace period; see `stop`.
             timeout: Duration::from_secs(30),
             next_id: AtomicU64::new(1),
+            prefix: Prefix::default(),
         }
+    }
+
+    /// A client of the helper of `prefix`, at that prefix's socket and no
+    /// other: the path is derived, never configured (C156(2)).
+    pub fn for_prefix(prefix: &Prefix) -> Self {
+        let mut client = Self::new(prefix.helper_socket());
+        client.prefix = prefix.clone();
+        client
+    }
+
+    /// The prefix whose helper this client talks to.
+    pub fn prefix(&self) -> &Prefix {
+        &self.prefix
     }
 
     #[must_use]
@@ -194,7 +212,7 @@ impl HelperClient {
     /// `false`. Any other failure, the helper not answering among them,
     /// says nothing about the helper and is the error (C141(1)).
     pub async fn can_set_deadline(&self) -> std::result::Result<bool, HelperError> {
-        let unit = openseat_types::paths::run_unit(&InstanceId::new());
+        let unit = self.prefix.run_unit(&InstanceId::new());
         match self
             .set_deadline(unit, 0, Duration::from_millis(MIN_DEADLINE_GRACE_MS))
             .await
@@ -343,7 +361,7 @@ impl HelperClient {
     /// other request gets.
     pub fn stop_limit(&self, unit: &str, grace: Duration) -> Duration {
         grace
-            .saturating_add(stop_wait(unit))
+            .saturating_add(stop_wait(&self.prefix, unit))
             .saturating_add(self.timeout)
     }
 
@@ -657,14 +675,38 @@ mod tests {
     #[test]
     fn a_stop_is_given_more_than_the_helpers_wait() {
         let client = HelperClient::new("/nonexistent");
-        let run = openseat_types::paths::run_unit(&InstanceId::new());
+        let prefix = Prefix::default();
+        let run = prefix.run_unit(&InstanceId::new());
         for (unit, wait) in [(UNIT, 13), (run.as_str(), 55)] {
-            assert_eq!(stop_wait(unit), Duration::from_secs(wait));
+            assert_eq!(stop_wait(&prefix, unit), Duration::from_secs(wait));
             for grace in [Duration::ZERO, Duration::from_secs(10)] {
                 let limit = client.stop_limit(unit, grace);
-                assert_eq!(limit, grace + stop_wait(unit) + Duration::from_secs(30));
+                assert_eq!(
+                    limit,
+                    grace + stop_wait(&prefix, unit) + Duration::from_secs(30)
+                );
             }
         }
+    }
+
+    /// C156(2): the client of a prefix connects to that prefix's socket,
+    /// and its run units get the run's wait.
+    #[test]
+    fn a_client_of_a_prefix_has_its_socket_and_its_run_units() {
+        let default = HelperClient::default();
+        assert_eq!(default.socket, Path::new(HELPER_SOCKET));
+        let prefix = Prefix::new(Some("t")).unwrap();
+        let client = HelperClient::for_prefix(&prefix);
+        assert_eq!(
+            client.socket,
+            Path::new("/run/openseat-ns-t-helper/helper.sock")
+        );
+        let run = prefix.run_unit(&InstanceId::new());
+        assert_eq!(
+            client.stop_limit(&run, Duration::ZERO),
+            stop_wait(&prefix, &run) + Duration::from_secs(30)
+        );
+        assert_eq!(stop_wait(&prefix, &run), Duration::from_secs(55));
     }
 
     #[tokio::test]

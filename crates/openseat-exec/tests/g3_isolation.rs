@@ -644,12 +644,12 @@ impl HostileBuild {
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let config = openseat_types::config::HubConfig::parse(&text)
             .unwrap_or_else(|e| panic!("{path}: {}", e.message));
+        // The second helper's runtime directory and socket are those of
+        // its own namespace (C156); a configuration without one is refused.
+        let prefix = host::prefix_of(&config);
         HostileBuild {
-            layout: Layout::new(
-                &config.server.data_dir,
-                var("OPENSEAT_HOST_HOSTILE_RUN_DIR"),
-            ),
-            socket: PathBuf::from(var("OPENSEAT_HOST_HOSTILE_SOCKET")),
+            layout: Layout::for_prefix(&config.server.data_dir, &prefix),
+            socket: prefix.helper_socket(),
             config,
         }
     }

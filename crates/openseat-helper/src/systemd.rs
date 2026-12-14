@@ -14,7 +14,8 @@
 //! the unit's first program runs or systemd failed to set the unit up.
 
 use crate::unit::{Handles, Unit, render};
-use openseat_types::helper_protocol::{UnitInfo, UnitState, is_hub_unit, is_run_unit, stop_wait};
+use openseat_types::helper_protocol::{UnitInfo, UnitState, stop_wait};
+use openseat_types::paths::Prefix;
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -99,8 +100,11 @@ impl UnitTimes {
 
 pub const SIGTERM: i32 = 15;
 
-/// What `list` asks systemd for: instances and builds.
-pub const LIST_PATTERNS: [&str; 2] = ["openseat-i-*.service", "openseat-b-*.service"];
+/// What `list` asks systemd for: the instances and builds of `prefix`
+/// (C156(3)); a unit of another prefix does not match.
+pub fn list_patterns(prefix: &Prefix) -> [String; 2] {
+    [prefix.kind_pattern('i'), prefix.kind_pattern('b')]
+}
 
 /// What `every_unit` asks systemd for: every service whose name starts as
 /// the helper names every unit it starts. A unit of a kind added later is
@@ -146,7 +150,7 @@ pub trait Systemd: Send + Sync {
     fn reset_failed(&self, unit: &str) -> Result<()>;
     /// One unit, or `None` when systemd does not know it.
     fn status(&self, unit: &str) -> Result<Option<UnitRecord>>;
-    /// The Hub's instance and build units ([`LIST_PATTERNS`]), and no
+    /// The Hub's instance and build units ([`list_patterns`]), and no
     /// other: what the Hub is answered when it asks for its units.
     fn list(&self) -> Result<Vec<UnitRecord>>;
     /// Every unit the helper may have started ([`UNITS_PATTERN`]): of any
@@ -261,6 +265,7 @@ fn running(state: UnitState) -> bool {
 /// `poll` is how often the unit is looked at while waiting.
 pub fn stop_with_grace(
     systemd: &dyn Systemd,
+    prefix: &Prefix,
     unit: &str,
     grace: Duration,
     poll: Duration,
@@ -290,7 +295,7 @@ pub fn stop_with_grace(
     // The longest systemd can take to stop the unit, and a margin
     // (`stop_wait` says what systemd does with the unit's stop time). The
     // Hub's client allows this, the grace and the rest of the request.
-    let wait = stop_wait(unit);
+    let wait = stop_wait(prefix, unit);
     let deadline = Instant::now() + wait;
     loop {
         match systemd.status(unit)? {
@@ -309,7 +314,7 @@ pub fn stop_with_grace(
     // record of how the run ended, when its result was not written
     // (C128(3)). `finish_run` resets it once the end is recorded, and
     // `remove_run` in any case.
-    if !is_run_unit(unit) {
+    if !prefix.is_run_unit(unit) {
         let _ = systemd.reset_failed(unit);
     }
     Ok(())
@@ -399,12 +404,14 @@ pub struct Bus {
     connection: zbus::blocking::Connection,
     /// The running systemd's version, read once: units are built for it.
     version: u32,
+    /// The one prefix the helper owns: what it lists is its own.
+    prefix: Prefix,
 }
 
 impl Bus {
     /// Connects, and learns which systemd this is. Fails on one older
     /// than `unit::MINIMUM_SYSTEMD`.
-    pub fn connect() -> Result<Self> {
+    pub fn connect(prefix: Prefix) -> Result<Self> {
         let connection = zbus::blocking::Connection::system().map_err(|e| {
             SystemdError::Failed(format!(
                 "cannot connect to the system bus: {e}. The helper needs systemd as the \
@@ -431,6 +438,7 @@ impl Bus {
         Ok(Self {
             connection,
             version,
+            prefix,
         })
     }
 
@@ -749,7 +757,8 @@ impl Systemd for Bus {
 
     fn networks(&self) -> Result<Vec<(String, String)>> {
         let states: Vec<&str> = Vec::new();
-        let patterns = vec!["openseat-n-*.service"];
+        let pattern = self.prefix.kind_pattern('n');
+        let patterns = vec![pattern.as_str()];
         let reply = self.call("ListUnitsByPatterns", &(states, patterns))?;
         let rows: Vec<Listed> = reply
             .body()
@@ -764,9 +773,10 @@ impl Systemd for Bus {
 
     fn list(&self) -> Result<Vec<UnitRecord>> {
         let mut records = Vec::new();
-        for row in self.listed(LIST_PATTERNS.to_vec())? {
+        let patterns = list_patterns(&self.prefix);
+        for row in self.listed(patterns.iter().map(String::as_str).collect())? {
             // The pattern is systemd's; the exact form is checked here.
-            if is_hub_unit(&row.0) {
+            if self.prefix.is_hub_unit(&row.0) {
                 records.push(self.record(&row.0, &row.6)?);
             }
         }
@@ -803,11 +813,12 @@ pub mod fake {
     //! A systemd that records what it is asked and keeps units in memory.
 
     use super::{
-        LIST_PATTERNS, Result, SIGTERM, Systemd, SystemdError, UNITS_PATTERN, UnitRecord,
-        UnitTimes, matches_pattern,
+        Result, SIGTERM, Systemd, SystemdError, UNITS_PATTERN, UnitRecord, UnitTimes,
+        list_patterns, matches_pattern,
     };
     use crate::unit::{Handles, Unit, Value, render};
     use openseat_types::helper_protocol::{UnitInfo, UnitState};
+    use openseat_types::paths::Prefix;
     use std::collections::BTreeMap;
     use std::os::unix::fs::FileExt;
     use std::sync::Mutex;
@@ -861,11 +872,21 @@ pub mod fake {
     #[derive(Default)]
     pub struct FakeSystemd {
         state: Mutex<State>,
+        prefix: Prefix,
     }
 
     impl FakeSystemd {
         pub fn new() -> Self {
             Self::default()
+        }
+
+        /// A systemd whose helper owns `prefix`: what it lists and
+        /// reports as networks is that prefix's, as `Bus`'s is.
+        pub fn with_prefix(prefix: Prefix) -> Self {
+            Self {
+                prefix,
+                ..Self::default()
+            }
         }
 
         fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1149,10 +1170,10 @@ pub mod fake {
                 .units
                 .values()
                 .filter(|record| {
-                    LIST_PATTERNS
+                    list_patterns(&self.prefix)
                         .iter()
                         .any(|pattern| matches_pattern(pattern, &record.info.unit))
-                        && openseat_types::helper_protocol::is_hub_unit(&record.info.unit)
+                        && self.prefix.is_hub_unit(&record.info.unit)
                 })
                 .cloned()
                 .collect())
@@ -1181,7 +1202,7 @@ pub mod fake {
             Ok(state
                 .units
                 .keys()
-                .filter(|name| name.starts_with("openseat-n-"))
+                .filter(|name| name.starts_with(self.prefix.kind_start('n').as_str()))
                 .map(|name| {
                     let description = state
                         .started
@@ -1302,38 +1323,71 @@ mod tests {
         assert!(!matches_pattern("abc", "abcd"));
     }
 
-    /// Every kind of unit the helper starts is among what `every_unit`
-    /// asks systemd for; the fake's `start` holds every other start to
-    /// the same (C117).
+    /// Every kind of unit the helper starts, under any prefix, is among
+    /// what `every_unit` asks systemd for; the fake's `start` holds every
+    /// other start to the same (C117).
     #[test]
     fn every_kind_of_unit_is_seen_by_every_unit() {
         use openseat_types::id::{BuildId, InstanceId};
-        use openseat_types::paths::{build_unit, instance_unit, run_unit};
         let instance = "abcdefghijkl".parse::<InstanceId>().unwrap();
-        let main = instance_unit(&instance);
-        let names = [
-            main.clone(),
-            build_unit(BuildId::new()),
-            run_unit(&instance),
-            crate::unit::network_unit(&main).unwrap(),
-            "openseat-p-0123456789ab-first.service".to_owned(),
-        ];
-        for name in names {
-            assert!(matches_pattern(UNITS_PATTERN, &name), "{name}");
-        }
-        for name in [instance_unit(&instance), build_unit(BuildId::new())] {
+        for prefix in [Prefix::default(), Prefix::new(Some("t")).unwrap()] {
+            let main = prefix.instance_unit(&instance);
+            let names = [
+                main.clone(),
+                prefix.build_unit(BuildId::new()),
+                prefix.run_unit(&instance),
+                crate::unit::network_unit(&prefix, &main).unwrap(),
+                format!("{}0123456789ab-first.service", prefix.kind_start('p')),
+            ];
+            for name in names {
+                assert!(matches_pattern(UNITS_PATTERN, &name), "{name}");
+            }
+            let patterns = list_patterns(&prefix);
+            for name in [
+                prefix.instance_unit(&instance),
+                prefix.build_unit(BuildId::new()),
+            ] {
+                assert!(patterns.iter().any(|p| matches_pattern(p, &name)), "{name}");
+            }
+            // A run is not among what the Hub is listed, and is among
+            // every unit.
             assert!(
-                LIST_PATTERNS.iter().any(|p| matches_pattern(p, &name)),
-                "{name}"
+                !patterns
+                    .iter()
+                    .any(|p| matches_pattern(p, &prefix.run_unit(&instance)))
             );
         }
-        // A run is not among what the Hub is listed, and is among every
-        // unit.
-        assert!(
-            !LIST_PATTERNS
-                .iter()
-                .any(|p| matches_pattern(p, &run_unit(&instance)))
-        );
+    }
+
+    /// C156(3): the patterns of one prefix match no unit of another.
+    #[test]
+    fn the_patterns_of_one_prefix_match_no_unit_of_another() {
+        use openseat_types::id::{BuildId, InstanceId};
+        let instance = "abcdefghijkl".parse::<InstanceId>().unwrap();
+        let prefixes = [
+            Prefix::default(),
+            Prefix::new(Some("t")).unwrap(),
+            Prefix::new(Some("hostile")).unwrap(),
+            Prefix::new(Some("i")).unwrap(),
+        ];
+        for own in &prefixes {
+            let names = [
+                own.instance_unit(&instance),
+                own.build_unit(BuildId::new()),
+                crate::unit::network_unit(own, &own.instance_unit(&instance)).unwrap(),
+            ];
+            for other in prefixes.iter().filter(|other| *other != own) {
+                let mut patterns = list_patterns(other).to_vec();
+                patterns.push(other.kind_pattern('n'));
+                for name in &names {
+                    assert!(
+                        !patterns.iter().any(|p| matches_pattern(p, name)),
+                        "{name} matches a pattern of {}",
+                        other.name()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1363,7 +1417,7 @@ mod tests {
         use openseat_types::id::InstanceId;
         let fake = FakeSystemd::new();
         let instance = "abcdefghijkl".parse::<InstanceId>().unwrap();
-        let run = openseat_types::paths::run_unit(&instance);
+        let run = Prefix::default().run_unit(&instance);
         for (name, state) in [
             (UNIT.to_owned(), UnitState::Exited),
             (run.clone(), UnitState::Active),
@@ -1421,7 +1475,14 @@ mod tests {
     fn a_unit_is_asked_first_and_then_stopped_and_forgotten() {
         let fake = FakeSystemd::new();
         active(&fake);
-        stop_with_grace(&fake, UNIT, Duration::from_secs(5), POLL).unwrap();
+        stop_with_grace(
+            &fake,
+            &Prefix::default(),
+            UNIT,
+            Duration::from_secs(5),
+            POLL,
+        )
+        .unwrap();
         assert_eq!(
             fake.calls(),
             [
@@ -1439,7 +1500,14 @@ mod tests {
         active(&fake);
         fake.ignore_sigterm();
         let before = Instant::now();
-        stop_with_grace(&fake, UNIT, Duration::from_millis(60), POLL).unwrap();
+        stop_with_grace(
+            &fake,
+            &Prefix::default(),
+            UNIT,
+            Duration::from_millis(60),
+            POLL,
+        )
+        .unwrap();
         assert!(before.elapsed() >= Duration::from_millis(60));
         assert_eq!(fake.calls()[1], Call::Stop(UNIT.into()));
         assert!(fake.units().is_empty());
@@ -1449,7 +1517,7 @@ mod tests {
     fn no_grace_means_no_asking() {
         let fake = FakeSystemd::new();
         active(&fake);
-        stop_with_grace(&fake, UNIT, Duration::ZERO, POLL).unwrap();
+        stop_with_grace(&fake, &Prefix::default(), UNIT, Duration::ZERO, POLL).unwrap();
         assert_eq!(fake.calls()[0], Call::Stop(UNIT.into()));
     }
 
@@ -1458,7 +1526,14 @@ mod tests {
         let fake = FakeSystemd::new();
         active(&fake);
         fake.set_state(UNIT, UnitState::Failed, Some(3));
-        stop_with_grace(&fake, UNIT, Duration::from_secs(5), POLL).unwrap();
+        stop_with_grace(
+            &fake,
+            &Prefix::default(),
+            UNIT,
+            Duration::from_secs(5),
+            POLL,
+        )
+        .unwrap();
         assert_eq!(
             fake.calls(),
             [Call::Stop(UNIT.into()), Call::ResetFailed(UNIT.into())]
@@ -1472,7 +1547,7 @@ mod tests {
     #[test]
     fn a_stop_does_not_reset_a_run_unit_that_failed() {
         let fake = FakeSystemd::new();
-        let run = openseat_types::paths::run_unit(&openseat_types::id::InstanceId::new());
+        let run = Prefix::default().run_unit(&openseat_types::id::InstanceId::new());
         fake.insert(
             UnitInfo {
                 unit: run.clone(),
@@ -1484,7 +1559,14 @@ mod tests {
             Some(61200),
         );
         fake.set_ended(&run, Some(1), None, "exit-code", Some((2, 9)));
-        stop_with_grace(&fake, &run, Duration::from_secs(5), POLL).unwrap();
+        stop_with_grace(
+            &fake,
+            &Prefix::default(),
+            &run,
+            Duration::from_secs(5),
+            POLL,
+        )
+        .unwrap();
         assert_eq!(fake.calls(), [Call::Stop(run.clone())]);
         let kept = fake.status(&run).unwrap().unwrap();
         assert_eq!(kept.info.exit_code, Some(1));
@@ -1495,16 +1577,16 @@ mod tests {
     /// it, and four for any other unit.
     #[test]
     fn the_wait_for_a_stop_covers_every_stage_of_it() {
-        let run = openseat_types::paths::run_unit(&openseat_types::id::InstanceId::new());
-        assert_eq!(stop_wait(&run), Duration::from_secs(55));
-        assert_eq!(stop_wait(UNIT), Duration::from_secs(13));
+        let run = Prefix::default().run_unit(&openseat_types::id::InstanceId::new());
+        assert_eq!(stop_wait(&Prefix::default(), &run), Duration::from_secs(55));
+        assert_eq!(stop_wait(&Prefix::default(), UNIT), Duration::from_secs(13));
     }
 
     #[test]
     fn stopping_an_unknown_unit_is_not_found() {
         let fake = FakeSystemd::new();
         assert!(matches!(
-            stop_with_grace(&fake, UNIT, Duration::ZERO, POLL),
+            stop_with_grace(&fake, &Prefix::default(), UNIT, Duration::ZERO, POLL),
             Err(SystemdError::NotFound(_))
         ));
         assert!(fake.calls().is_empty());

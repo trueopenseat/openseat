@@ -12,27 +12,42 @@
 //! else. `scripts/host-tests.sh` arranges all of it.
 //!
 //! *   `OPENSEAT_HOST_CONFIG`: the configuration file the helper was
-//!     started with (default `/etc/openseat/hub.toml`). Its data directory
-//!     is used: run host tests on a test host, not on one in service.
+//!     started with; required, there is no default, so that a test never
+//!     reaches an installation's file. It must set `isolation.namespace`
+//!     (C156): the helper socket and the runtime directory are those of
+//!     that prefix, and a configuration without one is refused. Its data
+//!     directory is used.
 
 #![allow(dead_code)]
 
 use openseat_exec::env::BuildSettings;
 use openseat_exec::systemd::SystemdBackend;
 use openseat_exec::systemd::helper_client::HelperClient;
-use openseat_exec::systemd::protocol::HELPER_SOCKET;
 use openseat_types::config::HubConfig;
-use openseat_types::paths::{DEFAULT_CONFIG_FILE, DEFAULT_RUN_DIR, Layout};
+use openseat_types::paths::{Layout, Prefix};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const SKIP_VARIABLE: &str = "OPENSEAT_SKIP_HOST_TESTS";
 pub const CONFIG_VARIABLE: &str = "OPENSEAT_HOST_CONFIG";
 
+/// The configuration the tests use. There is no default: a fallback to an
+/// installation's file would aim the tests at its names.
 pub fn config_path() -> PathBuf {
     std::env::var_os(CONFIG_VARIABLE)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_FILE))
+        .unwrap_or_else(|| panic!("set {CONFIG_VARIABLE} to the test configuration"))
+}
+
+/// The prefix of the configuration's namespace. A configuration without
+/// one is refused: the tests never run in the default namespace.
+pub fn prefix_of(config: &HubConfig) -> Prefix {
+    assert!(
+        config.isolation.namespace.is_some(),
+        "the host tests refuse a configuration without `isolation.namespace`: they must \
+         never use the default prefix's names"
+    );
+    config.isolation.prefix()
 }
 
 /// Why this machine cannot run the host tests, or `None` when it can.
@@ -41,9 +56,19 @@ pub fn missing() -> Option<String> {
     if !Path::new("/run/systemd/system").is_dir() {
         return Some("systemd is not this machine's service manager".to_owned());
     }
-    if !Path::new(HELPER_SOCKET).exists() {
+    let Some(path) = std::env::var_os(CONFIG_VARIABLE).map(PathBuf::from) else {
+        return Some(format!("{CONFIG_VARIABLE} names no test configuration"));
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Some(format!("cannot read the configuration {}", path.display()));
+    };
+    let config =
+        HubConfig::parse(&text).unwrap_or_else(|e| panic!("{}: {}", path.display(), e.message));
+    let socket = prefix_of(&config).helper_socket();
+    if !socket.exists() {
         return Some(format!(
-            "openseat-helper is not listening on {HELPER_SOCKET}"
+            "openseat-helper is not listening on {}",
+            socket.display()
         ));
     }
     None
@@ -96,7 +121,8 @@ impl Host {
         });
         let config =
             HubConfig::parse(&text).unwrap_or_else(|e| panic!("{}: {}", path.display(), e.message));
-        let layout = Layout::new(&config.server.data_dir, DEFAULT_RUN_DIR);
+        let prefix = prefix_of(&config);
+        let layout = Layout::for_prefix(&config.server.data_dir, &prefix);
         let owner = std::fs::metadata(layout.data_dir())
             .unwrap_or_else(|e| panic!("the data directory cannot be read: {e}"))
             .uid();
@@ -142,7 +168,7 @@ impl Host {
     pub fn backend(&self) -> SystemdBackend {
         SystemdBackend::new(
             self.layout.clone(),
-            HelperClient::default(),
+            HelperClient::for_prefix(self.layout.prefix()),
             self.build_settings(),
         )
     }

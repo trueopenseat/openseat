@@ -26,7 +26,6 @@ use common::{
     ADMIN_PASSWORD, Hub, computed_by_shiny, host_config, hub_config, missing_controllers, project,
 };
 use openseat_types::config::HubConfig;
-use openseat_types::helper_protocol::HELPER_SOCKET;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -41,9 +40,14 @@ fn missing() -> Option<String> {
     if !Path::new("/run/systemd/system").is_dir() {
         return Some("systemd is not this machine's service manager".to_owned());
     }
-    if !Path::new(HELPER_SOCKET).exists() {
+    if std::env::var_os("OPENSEAT_HOST_CONFIG").is_none() {
+        return Some("OPENSEAT_HOST_CONFIG names no test configuration".to_owned());
+    }
+    let socket = common::host_helper_socket();
+    if !socket.exists() {
         return Some(format!(
-            "openseat-helper is not listening on {HELPER_SOCKET}"
+            "openseat-helper is not listening on {}",
+            socket.display()
         ));
     }
     None
@@ -745,7 +749,8 @@ fn python_is_at_least(version: &str, major: u32, minor: u32) -> bool {
 
 /// An instance's socket, as the Hub's user sees it.
 fn socket_of(instance: &str) -> std::fs::Metadata {
-    let path = Path::new(openseat_types::paths::DEFAULT_RUN_DIR)
+    let path = common::host_prefix()
+        .run_dir()
         .join("i")
         .join(instance)
         .join(openseat_types::paths::SOCKET_NAME);

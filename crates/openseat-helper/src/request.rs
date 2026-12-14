@@ -41,12 +41,10 @@ use crate::users;
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
     ENV_FILE_NAME, HelperErrorCode, OLDEST_PROTOCOL_VERSION, Operation, Outcome, PROTOCOL_VERSION,
-    Procedure, Reply, Request, Response, ValidationContext, is_hub_unit, is_supported_version,
+    Procedure, Reply, Request, Response, ValidationContext, is_supported_version,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
-use openseat_types::paths::{
-    BUILD_PROXY_SOCKET_NAME, Layout, SOCKET_NAME, build_unit, instance_unit, run_unit,
-};
+use openseat_types::paths::{BUILD_PROXY_SOCKET_NAME, Layout, Prefix, SOCKET_NAME};
 use openseat_types::spec::Limits;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -137,6 +135,15 @@ impl Policy {
         host: Host,
     ) -> Result<Self, String> {
         refuse_testing_backend(config)?;
+        let prefix = config.isolation.prefix();
+        if host.prefix != prefix {
+            return Err(format!(
+                "the helper was given the prefix `{}` and the configuration's \
+                 `isolation.namespace` makes it `{}`",
+                host.prefix.name(),
+                prefix.name()
+            ));
+        }
         let Some((uid, gid)) = accounts.user(hub_user) else {
             return Err(format!(
                 "there is no user `{hub_user}` in /etc/passwd; install the package's \
@@ -180,7 +187,7 @@ impl Policy {
             .map(|i| i.path.clone())
             .collect();
         Ok(Self {
-            layout: Layout::new(&config.server.data_dir, run_dir),
+            layout: Layout::new(&config.server.data_dir, run_dir).with_prefix(prefix),
             run_dir: run_dir.to_path_buf(),
             hub: Owner { uid, gid },
             uid_range: (first, last),
@@ -419,9 +426,9 @@ fn key_component(key: &str) -> &OsStr {
     OsStr::new(key)
 }
 
-fn subject(operation: &Operation) -> Option<String> {
+fn subject(prefix: &Prefix, operation: &Operation) -> Option<String> {
     Some(match operation {
-        Operation::StartInstance { instance_id, .. } => instance_unit(instance_id),
+        Operation::StartInstance { instance_id, .. } => prefix.instance_unit(instance_id),
         Operation::StartBuild { build_id, .. }
         | Operation::StartResolve {
             resolve_id: build_id,
@@ -429,11 +436,11 @@ fn subject(operation: &Operation) -> Option<String> {
         }
         | Operation::PrepareBuild { build_id, .. }
         | Operation::RemoveBuild { build_id, .. }
-        | Operation::FinishBuild { build_id, .. } => build_unit(*build_id),
+        | Operation::FinishBuild { build_id, .. } => prefix.build_unit(*build_id),
         // Only a name of the right form is worth a line; anything else is
         // shortened so that a caller cannot write what it likes to the log.
         Operation::Stop { unit, .. } | Operation::UnitStatus { unit } => {
-            if is_hub_unit(unit) {
+            if prefix.is_hub_unit(unit) {
                 unit.clone()
             } else {
                 format!("(not a unit of the Hub, {} bytes)", unit.len())
@@ -447,10 +454,10 @@ fn subject(operation: &Operation) -> Option<String> {
         Operation::StartRun { instance_id, .. }
         | Operation::RunStatus { instance_id, .. }
         | Operation::FinishRun { instance_id, .. }
-        | Operation::RemoveRun { instance_id, .. } => run_unit(instance_id),
+        | Operation::RemoveRun { instance_id, .. } => prefix.run_unit(instance_id),
         Operation::ProbeShared { scratch } => format!("trial {scratch}"),
         Operation::SetDeadline { unit, .. } => {
-            if is_hub_unit(unit) {
+            if prefix.is_hub_unit(unit) {
                 unit.clone()
             } else {
                 format!("(not a unit of the Hub, {} bytes)", unit.len())
@@ -633,7 +640,7 @@ impl Helper {
             peer_pid: caller.pid,
             request: Some(request.id),
             operation: Some(operation.name()),
-            subject: subject(operation),
+            subject: subject(&self.policy.layout.prefix(), operation),
             message,
         });
         Response {
@@ -670,7 +677,7 @@ impl Helper {
                     .list()?
                     .into_iter()
                     .map(|record| record.info)
-                    .filter(|info| is_hub_unit(&info.unit))
+                    .filter(|info| self.policy.layout.prefix().is_hub_unit(&info.unit))
                     .collect();
                 Ok(Reply::Units { units })
             }
@@ -737,9 +744,10 @@ impl Helper {
             ));
         }
         // Only a unit of the Hub's own: an instance, a build or a run.
-        let kind = crate::deadline::unit_kind(unit).ok_or_else(|| {
-            Refusal::invalid("a deadline is set on a run, build or instance unit of the Hub")
-        })?;
+        let kind =
+            crate::deadline::unit_kind(self.policy.layout.prefix(), unit).ok_or_else(|| {
+                Refusal::invalid("a deadline is set on a run, build or instance unit of the Hub")
+            })?;
         // A timer is bound to a unit that goes: for one that is not going
         // there is nothing to stop, and a timer made for it would be a
         // stray one. This is also how a Hub asks whether the helper can
@@ -779,6 +787,7 @@ impl Helper {
         })?;
         let program = crate::deadline::deadline_program(
             helper,
+            self.policy.layout.prefix(),
             unit,
             result_dir.as_deref().and_then(|dir| dir.to_str()),
         );
@@ -916,13 +925,14 @@ impl Helper {
     /// the lock file on the accounts while it writes (C128(11)).
     pub(crate) fn account(&self, user: Owner) -> Done<()> {
         let _accounts = self.lock_accounts(&format!("writing the account of id {}", user.uid))?;
-        users::ensure_account(&self.policy.userdb, user.uid).map_err(Refusal::failed)
+        users::ensure_account(&self.policy.userdb, self.policy.layout.prefix(), user.uid)
+            .map_err(Refusal::failed)
     }
 
     /// Removes the account of `uid`, under the lock file on the accounts.
     pub(crate) fn remove_account(&self, uid: u32) -> Done<()> {
         let _accounts = self.lock_accounts(&format!("removing the account of id {uid}"))?;
-        users::remove_account(&self.policy.userdb, uid);
+        users::remove_account(&self.policy.userdb, self.policy.layout.prefix(), uid);
         Ok(())
     }
 
@@ -936,7 +946,7 @@ impl Helper {
                 self.log.write(&Record::new(Event::Failed, refusal.message));
                 None
             });
-        users::remove_account(&self.policy.userdb, uid);
+        users::remove_account(&self.policy.userdb, self.policy.layout.prefix(), uid);
     }
 
     pub(crate) fn open_log(&self, data: &OwnedFd, directory: &str, name: String) -> Done<OwnedFd> {
@@ -1037,7 +1047,7 @@ impl Helper {
         // An instance with network access gets a network namespace of its
         // own first. One that is still known to systemd keeps the network
         // it has: it must be stopped before it is started again.
-        let name = instance_unit(instance_id);
+        let name = self.policy.layout.prefix().instance_unit(instance_id);
         let with_network = *network == openseat_types::settings::Network::Allow;
         if with_network {
             if self.systemd.status(&name)?.is_some() {
@@ -1449,6 +1459,7 @@ impl Helper {
     fn stop(&self, unit: &str, grace_ms: u64) -> Done<Reply> {
         let stopped = stop_with_grace(
             self.systemd.as_ref(),
+            self.policy.layout.prefix(),
             unit,
             Duration::from_millis(grace_ms),
             self.poll,
@@ -1460,10 +1471,7 @@ impl Helper {
         // An instance can write to its runtime directory. What it left
         // there is removed here, because the Hub's user could not remove
         // another user's directories.
-        if let Some(instance) = unit
-            .strip_prefix("openseat-i-")
-            .and_then(|rest| rest.strip_suffix(".service"))
-            .and_then(|id| id.parse::<InstanceId>().ok())
+        if let Some(instance) = self.policy.layout.prefix().instance_of_unit(unit)
             && let Err(refusal) = self.clean_run_dir(&instance)
         {
             self.log.write(&Record {
@@ -1501,7 +1509,10 @@ impl Helper {
         // The socket the instance listened on is expected there.
         let removal =
             files::remove_foreign(&run, self.policy.hub.uid, Some(OsStr::new(SOCKET_NAME)))?;
-        self.note_removal(&instance_unit(instance), &removal);
+        self.note_removal(
+            &self.policy.layout.prefix().instance_unit(instance),
+            &removal,
+        );
         Ok(())
     }
 
@@ -1609,7 +1620,37 @@ fn restore_accounts_locked(policy: &Policy) -> Vec<String> {
                 }
             ));
         }
-        if let Err(e) = users::ensure_account(&policy.userdb, id) {
+        // An id that another installation's record holds is a collision
+        // too, whatever the two ranges (C156(4)): it is reported and the
+        // spaces that hold it are held back, as for a dynamic user; no
+        // account is written over the other's.
+        if let Some(record) = users::held_by_other(&policy.userdb, policy.layout.prefix(), id) {
+            let note = format!(
+                "the record `{record}` of another installation on this host holds id {id}, \
+                 which this space's data holds (found {})",
+                utc(std::time::SystemTime::now())
+            );
+            let held = match hold_spaces_of(&data, id, &note) {
+                Ok(held) => held,
+                Err(refusal) => {
+                    problems.push(refusal.message);
+                    Vec::new()
+                }
+            };
+            problems.push(format!(
+                "another installation's record `{record}` holds id {id}, which the helper's \
+                 data holds; nothing of {} starts until an operator has acted: give the two \
+                 installations ranges (`isolation.uid_range`) that do not overlap, or remove \
+                 the other's account",
+                if held.is_empty() {
+                    "the trees that hold it".to_owned()
+                } else {
+                    format!("space {}", held.join(", space "))
+                }
+            ));
+            continue;
+        }
+        if let Err(e) = users::ensure_account(&policy.userdb, policy.layout.prefix(), id) {
             problems.push(e);
         }
     }
@@ -1771,7 +1812,8 @@ impl Helper {
                 break;
             }
             let foreign =
-                ids::foreign_accounts(&self.policy.getent, &batch).map_err(Refusal::failed)?;
+                ids::foreign_accounts(&self.policy.getent, self.policy.layout.prefix(), &batch)
+                    .map_err(Refusal::failed)?;
             for id in batch.into_iter().filter(|id| !foreign.contains(id)) {
                 if found.len() == count {
                     break;
@@ -1781,10 +1823,11 @@ impl Helper {
                 // systemd's list, not for the questions to the name
                 // service (C130(4)).
                 let _accounts = self.lock_accounts(&format!("writing the account of id {id}"))?;
-                users::ensure_account(&self.policy.userdb, id).map_err(Refusal::failed)?;
+                users::ensure_account(&self.policy.userdb, self.policy.layout.prefix(), id)
+                    .map_err(Refusal::failed)?;
                 let dynamic = ids::dynamic_ids(&self.policy.dynamic_uid_dir);
                 if !dynamic.as_ref().is_ok_and(|dynamic| !dynamic.contains(&id)) {
-                    users::remove_account(&self.policy.userdb, id);
+                    users::remove_account(&self.policy.userdb, self.policy.layout.prefix(), id);
                     dynamic.map_err(Refusal::failed)?;
                     continue;
                 }
@@ -1932,7 +1975,7 @@ impl Helper {
         use openseat_types::helper_protocol::UnitState;
         Ok(self
             .systemd
-            .status(&build_unit(build))?
+            .status(&self.policy.layout.prefix().build_unit(build))?
             .is_some_and(|r| matches!(r.info.state, UnitState::Activating | UnitState::Active)))
     }
 
@@ -1962,9 +2005,9 @@ impl Helper {
                 "the build's unit is still running; stop it first",
             ));
         }
-        self.release(&build_unit(build));
+        self.release(&self.policy.layout.prefix().build_unit(build));
         let data = self.data_root()?;
-        let subject = build_unit(build);
+        let subject = self.policy.layout.prefix().build_unit(build);
         let mut found = self.remove_unfinished(&data, key, &subject)?;
         match files::open_dir(&data, OsStr::new("builds")) {
             Ok(builds) => {
@@ -2003,7 +2046,7 @@ impl Helper {
                  after its build ended",
             ));
         }
-        self.release(&build_unit(build));
+        self.release(&self.policy.layout.prefix().build_unit(build));
         let data = self.data_root()?;
         let builds = files::open_dir(&data, OsStr::new("builds"))?;
         let name = build.to_string();
@@ -2016,7 +2059,7 @@ impl Helper {
                 "the environment directory does not belong to this build",
             ));
         }
-        let subject = build_unit(build);
+        let subject = self.policy.layout.prefix().build_unit(build);
         let handed = files::hand_over(&envs, key_component(key), self.policy.hub, Modes::ReadOnly);
         if let Err(error) = handed {
             // A tree that was refused may be partly changed and is not
