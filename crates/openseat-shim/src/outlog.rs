@@ -310,6 +310,20 @@ impl BoundedLog {
         Ok(())
     }
 
+    /// A second handle on the file, when something was written since the
+    /// last sync, and the log is taken as synced: the handle is synced by
+    /// the caller without the log's lock, so that appends do not wait for
+    /// the disk (the file keeps its inode when it is rotated, so the handle
+    /// stays the log's file). `None` when nothing was written.
+    pub fn sync_handle(&mut self) -> io::Result<Option<std::fs::File>> {
+        if !self.dirty {
+            return Ok(None);
+        }
+        let handle = self.file.try_clone()?;
+        self.dirty = false;
+        Ok(Some(handle))
+    }
+
     /// Makes what was written reach the disk.
     pub fn sync(&mut self) -> io::Result<()> {
         if self.dirty {
@@ -399,6 +413,25 @@ impl Drop for BoundedLog {
     }
 }
 
+/// Takes a handle on the file under the lock and syncs it after the lock is
+/// released: an append never waits for an `fsync`. When the sync fails the
+/// log is marked dirty again.
+fn sync_outside_the_lock(log: &Mutex<BoundedLog>) -> io::Result<()> {
+    let handle = log
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .sync_handle()?;
+    if let Some(handle) = handle
+        && let Err(e) = handle.sync_data()
+    {
+        log.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dirty = true;
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// A log that several threads write and that a thread of its own syncs once
 /// a [`SYNC_EVERY`]. When the last handle is dropped the thread syncs once
 /// more and ends.
@@ -427,10 +460,7 @@ impl SharedLog {
                         rx.recv_timeout(every),
                         Err(mpsc::RecvTimeoutError::Disconnected)
                     );
-                    let mut log = syncing
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if let Err(e) = log.sync() {
+                    if let Err(e) = sync_outside_the_lock(&syncing) {
                         eprintln!("openseat: the log cannot be synced: {e}");
                     }
                     if ending {
@@ -454,9 +484,9 @@ impl SharedLog {
         self.lock().append(data)
     }
 
-    /// Syncs now.
+    /// Syncs now, without holding the lock while the disk is written.
     pub fn sync(&self) -> io::Result<()> {
-        self.lock().sync()
+        sync_outside_the_lock(&self.log)
     }
 
     pub fn len(&self) -> u64 {
@@ -656,6 +686,21 @@ mod tests {
         assert!(BoundedLog::open(open_dir(tmp.path()), "dir", Bound::BUILD).is_err());
         assert!(BoundedLog::open(open_dir(tmp.path()), "a/b", Bound::BUILD).is_err());
         assert!(BoundedLog::open(open_dir(tmp.path()), "..", Bound::BUILD).is_err());
+    }
+
+    #[test]
+    fn a_sync_handle_is_given_once_per_write_and_appends_go_on_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut log = BoundedLog::open(open_dir(tmp.path()), "log", Bound::SERVICE).unwrap();
+        assert!(log.sync_handle().unwrap().is_none());
+        log.append(b"one\n").unwrap();
+        let handle = log.sync_handle().unwrap().expect("something was written");
+        assert!(log.sync_handle().unwrap().is_none());
+        // The log is written while the handle is not yet synced.
+        log.append(b"two\n").unwrap();
+        handle.sync_data().unwrap();
+        assert!(log.sync_handle().unwrap().is_some());
+        assert_eq!(read(tmp.path(), "log"), b"one\ntwo\n");
     }
 
     #[test]

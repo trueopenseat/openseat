@@ -22,8 +22,9 @@
 //! 3. a workload's `PTRACE_ATTACH` on PID 1 fails, and `/proc/1/environ`
 //!    cannot be read;
 //!
-//! and under a profile that is the same text without the rule for signals,
-//! that the launcher reports the refused signal on its socket (`EPERM`),
+//! and under a profile that is the same text without the rules that let a
+//! container's processes signal one another, after a control that shows that
+//! the kernel mediates signals at all, that the launcher reports the refused signal on its socket (`EPERM`),
 //! in `signal_refused` and in `stop_result`.
 //!
 //! The container's runtime may stack the label with `unconfined`
@@ -52,6 +53,13 @@ fn missing() -> Option<String> {
     }
     if !Path::new("/sys/kernel/security/apparmor/profiles").exists() {
         return Some("AppArmor is not enabled in this kernel".to_owned());
+    }
+    if !Path::new("/sys/kernel/security/apparmor/features/signal").exists() {
+        return Some(
+            "the kernel's AppArmor does not mediate signals \
+             (/sys/kernel/security/apparmor/features/signal is not there)"
+                .to_owned(),
+        );
     }
     for tool in ["apparmor_parser", "unshare", "setpriv"] {
         if Command::new(tool)
@@ -117,9 +125,17 @@ impl Loaded {
         let dir = tempfile::tempdir().unwrap();
         let mut names = Vec::new();
         let text = profile_text();
+        // Without the comments (the header says what the rules are) and
+        // without the rules that let a container's processes signal one
+        // another; the `abi` line stays, so that the variant is compiled
+        // for the same features.
         let without: String = text
             .lines()
-            .filter(|l| !l.trim_start().starts_with("signal (send,receive) peer="))
+            .filter(|l| {
+                let l = l.trim_start();
+                !l.starts_with("signal (send,receive) peer=")
+                    && !(l.starts_with('#') && !l.starts_with("#include"))
+            })
             .map(|l| format!("{l}\n"))
             .collect::<String>()
             .replace(
@@ -368,6 +384,12 @@ fn under_the_profile_a_workload_cannot_trace_pid_1_or_read_its_environment() {
     }
     let _profiles = Loaded::new();
     // `ptrace(PTRACE_ATTACH, 1)` from Perl, where `syscall` is by number.
+    // Note on what this case shows: the launcher makes itself not dumpable,
+    // and a process that is not dumpable cannot be attached to by one that
+    // lacks CAP_SYS_PTRACE, so this attach is refused for that reason before
+    // the profile's rule for tracing is asked. The case shows that the
+    // launcher cannot be traced and read; the profile's rule for tracing is
+    // checked by its text (`the_packaged_profile_widens_signals_only`).
     let number = match std::env::consts::ARCH {
         "x86_64" => 101,
         "aarch64" => 117,
@@ -408,6 +430,27 @@ fn under_a_profile_without_the_rule_for_signals_the_launcher_reports_the_refused
     }
     let _profiles = Loaded::new();
     for label in available(PROFILE_WITHOUT_SIGNALS, test) {
+        // The control: the profile does refuse a workload's signal to its
+        // own child. If it does not, mediation of signals is not in force
+        // on this machine and the case below would prove nothing.
+        {
+            let agent = Agent::new();
+            let script = "sleep 100 & p=$!; if kill $p 2>/dev/null; then echo mediation=absent; \
+                          else echo mediation=refused; fi; kill -9 $p 2>/dev/null; exit 0";
+            let mut l = launcher(&label, &agent, &[], &["/bin/sh", "-c", script]);
+            let mut c = agent.accept();
+            c.env(&[]);
+            let frames = c.until_ended();
+            let out = String::from_utf8(out_of(&frames, Stream::Output)).unwrap();
+            assert!(
+                !out.contains("mediation=absent") && out.contains("mediation=refused"),
+                "{label}: signal mediation is not enforced under {PROFILE_WITHOUT_SIGNALS} \
+                 on this machine (a signal between the workload's own processes was not \
+                 refused), so this test cannot show the launcher's report: {out}"
+            );
+            let _ = l.kill();
+            wait_within(&mut l, SHORT);
+        }
         let agent = Agent::new();
         let dir = shared();
         let pidfile = dir.path().join("pid");
@@ -470,43 +513,102 @@ fn under_a_profile_without_the_rule_for_signals_the_launcher_reports_the_refused
     }
 }
 
-/// The packaged text itself: one change from containerd's profile, the
-/// signal rule naming both labels, and no wider rule for tracing (C49).
+/// containerd's default profile as `contrib/apparmor/template.go` of
+/// containerd v2.0.4 renders it for the name `openseat-content-1`, with the
+/// daemon's profile rendered as `unconfined` (the way containerd renders it
+/// when its own process is unconfined) and without the optional rule for
+/// RootlessKit. Empty lines, comments and the `abi` line are not compared.
+const CONTAINERD_V2_0_4: &str = r#"
+#include <tunables/global>
+profile openseat-content-1 flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  network,
+  capability,
+  file,
+  umount,
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  signal (receive) peer=crun,
+  signal (receive) peer=unconfined,
+  signal (send,receive) peer=openseat-content-1,
+  deny @{PROC}/* w,
+  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9]*}/** w,
+  deny @{PROC}/sys/[^k]** w,
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/mem rwklx,
+  deny @{PROC}/kmem rwklx,
+  deny @{PROC}/kcore rwklx,
+  deny mount,
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+  ptrace (trace,tracedby,read,readby) peer=openseat-content-1,
+}
+"#;
+
+/// The rules of a profile text: trimmed, without trailing comments, empty
+/// lines, comment lines and the `abi` line.
+fn rules_of(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.split(" # ").next().unwrap_or(l))
+        .map(|l| l.trim().to_owned())
+        .filter(|l| {
+            !l.is_empty()
+                && !(l.starts_with('#') && !l.starts_with("#include"))
+                && !l.starts_with("abi ")
+        })
+        .collect()
+}
+
+/// The packaged text itself: containerd's, line by line, with the one added
+/// rule for signals (both labels) and no wider rule for tracing (C49).
 /// Needs no AppArmor, so it runs everywhere.
 #[test]
 fn the_packaged_profile_widens_signals_only() {
     let text = profile_text();
-    let rules: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.starts_with('#'))
+    let mut rules = rules_of(&text);
+    let added = "signal (send,receive) peer=openseat-content-1//&unconfined,";
+    let at: Vec<usize> = rules
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| (l == added).then_some(i))
         .collect();
-    assert!(
-        rules.contains(&"profile openseat-content-1 flags=(attach_disconnected,mediate_deleted) {")
-    );
+    assert_eq!(at.len(), 1, "the added rule is there exactly once");
+    rules.remove(at[0]);
+    // The rules runc's and crun's TERM and KILL need are kept.
     for rule in [
+        "signal (receive) peer=runc,",
+        "signal (receive) peer=crun,",
         "signal (receive) peer=unconfined,",
-        "signal (send,receive) peer=openseat-content-1,",
-        "signal (send,receive) peer=openseat-content-1//&unconfined,",
     ] {
-        assert!(rules.contains(&rule), "the profile lacks `{rule}`");
+        assert!(
+            rules.iter().any(|l| l == rule),
+            "the profile lacks `{rule}`"
+        );
     }
+    assert_eq!(
+        rules,
+        rules_of(CONTAINERD_V2_0_4),
+        "the packaged profile differs from containerd's other than by the added rule"
+    );
+    assert!(
+        text.lines().any(|l| l.trim() == "abi <abi/3.0>,"),
+        "the profile names its abi"
+    );
     // Tracing: one rule, for the unstacked label only.
-    let ptrace: Vec<&&str> = rules.iter().filter(|l| l.starts_with("ptrace")).collect();
+    let ptrace: Vec<&String> = rules.iter().filter(|l| l.starts_with("ptrace")).collect();
     assert_eq!(
         ptrace,
-        [&"ptrace (trace,read,tracedby,readby) peer=openseat-content-1,"],
+        ["ptrace (trace,tracedby,read,readby) peer=openseat-content-1,"],
         "the rule for tracing is not widened"
     );
-    // No other peer is named anywhere, and nothing is unconfined but the
-    // receiving of signals from privileged processes.
     for line in &rules {
-        if line.contains("peer=") {
-            assert!(
-                line.contains("peer=openseat-content-1") || line.contains("peer=unconfined"),
-                "{line}"
-            );
-        }
         assert!(!line.contains("flags=(unconfined"), "{line}");
     }
     assert!(!text.contains("shareProcessNamespace"));

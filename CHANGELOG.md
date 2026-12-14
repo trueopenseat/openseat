@@ -41,12 +41,39 @@ See the status and the known limitations in the [README](./README.md).
   directory and the agent's own, and the check that the second is not
   reachable from the application's container). Nothing is written through a
   link or followed.
-- `packaging/kubernetes/openseat-content-1.apparmor`: containerd's default
-  profile with the rule for signals among a container's own processes
-  naming both `openseat-content-1` and `openseat-content-1//&unconfined`.
-  The rule for tracing is not widened. The host test
-  `host_launcher_apparmor` loads it and shows the cases of C49 on a machine
-  with AppArmor; it is skipped by name where `OPENSEAT_SKIP_HOST_TESTS=1`.
+- Reporting is by one writer thread and a bounded queue. When the agent does
+  not read output for 5 s the launcher drops only `out` frames, counts the
+  bytes, and says one line (in its own output and as an `errors` frame) when
+  sending goes on; `stop_result` and `signal_refused` go before queued
+  output, are never dropped and have no timeout, and the read half of the
+  socket is never closed, so a `stop` works after any stall. The connection
+  is closed for writing only when a write fails. The output log syncs
+  without holding the lock that appends take.
+- `stop_result` is truthful: `term_sent` and `kill_sent` are true only when a
+  process was sent that signal (not merely not refused); a stop that comes
+  after the workload ended is answered `{false, false, true}`. Each signal is
+  sent once (as the first process of the pid namespace one `kill(-1)`;
+  otherwise one `killpg`, and the first process only if it left its group).
+- The start reports its own failures: a helper that dies or fails before
+  `execve` (or does not answer in 60 s) is `exec_failed` with `ESTART`,
+  `ESTARTTIMEOUT` or the failing call's errno, never `started`.
+- A `stop` that comes before `env` is answered `stop_result{ended: true}`
+  and then `ended{code: 143}`, the chosen mark of a stop that found nothing
+  to stop. A grace longer than one hour is capped to one hour, and the
+  launcher says the capped value. The values of the environment held by the
+  launcher are overwritten after the start (the wire reader's frame buffer
+  and the standard library's copy cannot be reached).
+- `packaging/kubernetes/openseat-content-1.apparmor`: containerd v2.0.4's
+  default profile for containers (the daemon's profile rendered as
+  `unconfined`; the rules for `runc` and `crun`, which the runtime's own
+  `TERM` and `KILL` need, kept), `abi <abi/3.0>` so that signals are mediated
+  whatever the parser's default, and ONE added rule for signals among the
+  processes of the label `openseat-content-1//&unconfined`. The rule for
+  tracing is not widened. A test compares the text line by line with
+  containerd's rendering. The host test `host_launcher_apparmor` loads it
+  and shows the cases of C49 on a machine with AppArmor, after a control
+  that shows that signals are mediated; it is skipped by name where
+  `OPENSEAT_SKIP_HOST_TESTS=1`.
 
 ### The trait for a remote kind (stage 6, piece 6.0-A; C21, C22, C23)
 

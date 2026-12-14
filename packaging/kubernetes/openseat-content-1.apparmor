@@ -9,29 +9,38 @@
 # carries a version: a changed text gets a new number, so a node never holds
 # two texts under one name.
 #
-# This is containerd's default profile for containers, with ONE change: the
-# rule that allows signals among a container's own processes names both
-# `openseat-content-1` and `openseat-content-1//&unconfined`. On the node of
-# Step 0 the runtime's default label is a stack,
-# `cri-containerd.apparmor.d//&unconfined`, and the default profile allows
-# signals only to the unstacked label, so no process of a container could
-# signal another: the launcher could not stop its workload at its deadline,
-# and applications could not signal their own children (worker pools, a
-# shell's jobs). Under this profile every case of that experiment held, with
-# no denial logged.
+# This is containerd's default profile for containers as containerd v2.0.4
+# renders it (contrib/apparmor/template.go; the same rules are in v1.6 and
+# v1.7), with the daemon's profile rendered as `unconfined` as containerd
+# does when its own process is unconfined, and with ONE rule added: the
+# line `signal (send,receive) peer=openseat-content-1//&unconfined,`.
+# Everything else, runc's and crun's rules for signals included (the
+# runtime's own TERM and KILL when a pod is deleted need them), is
+# containerd's text, which the packaging test compares line by line.
 #
-# The rule for tracing is NOT widened (C49 (1)): a workload cannot trace its
-# own children under this text any more than under the default one. If the
-# launcher needs tracing in `read` mode later, the rule is widened for that
-# mode only, and the profile gets a new number.
+# Why the rule: on the node of Step 0 the runtime's default label is a
+# stack, `cri-containerd.apparmor.d//&unconfined`, and the default profile
+# allows signals only to the unstacked label, so no process of a container
+# could signal another: the launcher could not stop its workload at its
+# deadline, and applications could not signal their own children (worker
+# pools, a shell's jobs). Under this profile every case of that experiment
+# held, with no denial logged.
 #
-# The profile has not been parsed or loaded on an AppArmor host from this
-# repository yet; the host tests `host_launcher_apparmor` of the shim do it
-# (see `crates/openseat-shim/tests/host_launcher_apparmor.rs`), and are run
-# on a machine that has AppArmor.
+# The rule for tracing is NOT widened (C49 (1)): it names the unstacked
+# label only, as containerd's does. If the launcher needs tracing in `read`
+# mode later, the rule is widened for that mode only, and the profile gets
+# a new number.
+#
+# `abi <abi/3.0>` pins the policy features the text is compiled with, so
+# that mediation of signals does not depend on the parser's default on the
+# node (containerd's own profile names it the same way where the file
+# exists). The host test `host_launcher_apparmor` of the shim loads this
+# text and shows the cases of C49 on a machine with AppArmor.
 #
 # Loaded by hand:
 #   apparmor_parser -r openseat-content-1.apparmor
+
+abi <abi/3.0>,
 
 #include <tunables/global>
 
@@ -43,20 +52,20 @@ profile openseat-content-1 flags=(attach_disconnected,mediate_deleted) {
   capability,
   file,
   umount,
-
-  # Allow signals from privileged profiles (the kubelet's runtime, which
-  # kills a container from outside) and from within the same profile.
-  #
-  # The one change from containerd's text: the container's processes carry
-  # the label of this profile stacked with `unconfined`, and `kill` between
-  # two of them must be allowed for either label.
+  # Host (privileged) processes may send signals to container processes.
   signal (receive) peer=unconfined,
+  # runc may send signals to container processes.
+  signal (receive) peer=runc,
+  # crun may send signals to container processes.
+  signal (receive) peer=crun,
+  # Manager may send signals to container processes.
+  signal (receive) peer=unconfined,
+  # Container processes may send signals amongst themselves.
   signal (send,receive) peer=openseat-content-1,
+  # The one rule added to containerd's text: and among processes that carry
+  # the label stacked with `unconfined`, which is the label a runtime gives
+  # them (C49).
   signal (send,receive) peer=openseat-content-1//&unconfined,
-
-  # Allow certain ptrace operations, among the same profile only: as in
-  # containerd's text, and not widened to the stacked label.
-  ptrace (trace,read,tracedby,readby) peer=openseat-content-1,
 
   deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
   # deny write to files not in /proc/<number>/** or /proc/sys/**
@@ -78,4 +87,8 @@ profile openseat-content-1 flags=(attach_disconnected,mediate_deleted) {
   deny /sys/firmware/** rwklx,
   deny /sys/devices/virtual/powercap/** rwklx,
   deny /sys/kernel/security/** rwklx,
+
+  # allow processes within the container to trace each other,
+  # provided all other LSM and yama setting allow it.
+  ptrace (trace,tracedby,read,readby) peer=openseat-content-1,
 }

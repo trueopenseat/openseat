@@ -60,7 +60,7 @@
 //! process in it.
 
 use crate::exec::{GRACE, Options};
-use crate::signals::{self, Group, Refused};
+use crate::signals::{self, Group, Refused, Sent};
 use crate::sweep;
 use crate::watch::{self, Measured, TREE_LIMIT_STATUS};
 use crate::wire;
@@ -85,9 +85,10 @@ pub const AGENT_WAIT: Duration = Duration::from_secs(300);
 /// is not yet listening.
 const CONNECT_EVERY: Duration = Duration::from_millis(50);
 
-/// How long one write to the agent may wait. An agent that does not read
-/// holds the workload's output no longer than this; the connection is then
-/// dropped, as one that went away.
+/// How long the workload's output may wait for room in the queue to the
+/// agent. An agent that does not read holds the output no longer than this;
+/// the output is then dropped and counted until the agent reads again. The
+/// connection itself is kept: control frames still pass.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most output bytes in one `out` frame: a frame holds at most 64 KiB,
@@ -101,10 +102,20 @@ const OUTPUT_END: Duration = Duration::from_secs(10);
 /// How long after `KILL` a `stop` waits for the workload to be seen ended.
 const KILL_WAIT: Duration = Duration::from_secs(2);
 
-/// The longest grace a `stop` may ask for.
+/// How long the start of the workload may take to answer.
+const START_WAIT: Duration = Duration::from_secs(60);
+
+/// The longest grace a `stop` may ask for: one hour. A longer grace is
+/// capped to it, and the launcher says the capped value in its output (and
+/// in its own log) when it does, so that a pod is not held longer than that
+/// by one `stop`.
 const MAX_STOP_GRACE: Duration = Duration::from_secs(3600);
 
-/// The status of a workload that was stopped before it started.
+/// The status of a workload that was stopped before it started: a `stop`
+/// that comes before `env` is answered `stop_result{ended: true}` and then
+/// `ended{code: 143}` (128 + TERM), the chosen mark of a stop that was
+/// carried out before there was anything to stop; the frames have no field
+/// that says more.
 const STOPPED_BEFORE_START: u8 = 143;
 
 /// The internal mode that starts the workload and reports what the kernel
@@ -114,61 +125,134 @@ pub const START_MODE: &str = "start-reporting";
 // --------------------------------------------------------------------------
 // What the agent's socket carries, as this program sees it.
 
-/// The launcher's side of the socket. Writes are shared by every thread
-/// that reports; a failed or timed-out write ends the connection for good
-/// (a frame cut in two cannot be mended), and what comes after is dropped.
+/// How much output may wait to be written to the agent: eight frames.
+const MAX_QUEUED_OUT: usize = 8 * OUT_CHUNK;
+
+/// How long the end waits for the last frames to be written.
+const DRAIN: Duration = Duration::from_secs(10);
+
+/// What waits to be written, and how the writing goes.
+#[derive(Default)]
+struct Queue {
+    /// `StopResult` and `SignalRefused`: written before whatever waits in
+    /// `ordered`, so that a stop is answered while output waits.
+    priority: std::collections::VecDeque<wire::Frame>,
+    /// Everything else, in the order it was made.
+    ordered: std::collections::VecDeque<wire::Frame>,
+    /// Bytes of `Out` frames in `ordered`.
+    out_bytes: usize,
+    /// A write failed: nothing more is written, what comes is dropped.
+    dead: bool,
+    /// The output was dropped for lack of room and nothing has been
+    /// written since: what comes is dropped at once.
+    stalled: bool,
+    /// Bytes dropped since the last line that said so.
+    dropped: u64,
+    /// The writer has nothing in hand.
+    idle: bool,
+}
+
+/// The launcher's side of the socket. One thread writes, so that a slow
+/// agent holds nothing but the output: the workload's output waits in a
+/// bounded queue and, when the agent has not taken it for [`WRITE_TIMEOUT`],
+/// is dropped and counted until the agent reads again (one line says how
+/// much). A frame of control (`stop_result`, `signal_refused`) goes before
+/// the output that waits, is never dropped, and never has a timeout: the
+/// connection is closed for writing only when a write fails, and its reading
+/// half is never closed, so a `stop` still arrives after any stall.
 #[derive(Clone)]
 struct Reporter {
     inner: Arc<ReporterInner>,
 }
 
 struct ReporterInner {
-    socket: Mutex<Option<UnixStream>>,
-    /// Bytes of output dropped because the agent could not take them.
+    queue: Mutex<Queue>,
+    /// Told when the queue changes: to the writer (something to write) and
+    /// to those that wait (room, or the queue empty).
+    changed: Condvar,
+    /// Bytes of output dropped in all.
     lost: std::sync::atomic::AtomicU64,
 }
 
 impl Reporter {
     fn new(socket: UnixStream) -> Reporter {
-        let _ = socket.set_write_timeout(Some(WRITE_TIMEOUT));
-        Reporter {
-            inner: Arc::new(ReporterInner {
-                socket: Mutex::new(Some(socket)),
-                lost: std::sync::atomic::AtomicU64::new(0),
+        let inner = Arc::new(ReporterInner {
+            queue: Mutex::new(Queue {
+                idle: true,
+                ..Queue::default()
             }),
+            changed: Condvar::new(),
+            lost: std::sync::atomic::AtomicU64::new(0),
+        });
+        let writer = Arc::clone(&inner);
+        let started = std::thread::Builder::new()
+            .name("agent-writer".to_owned())
+            .spawn(move || writer.write_all(socket));
+        if started.is_err() {
+            eprintln!("openseat-launcher: cannot start the thread that writes to the agent");
+            inner.lock().dead = true;
         }
+        Reporter { inner }
     }
 
+    /// A frame that keeps its place among the others. Returns whether it
+    /// was queued (not when the connection is dead).
     fn send(&self, frame: &wire::Frame) -> bool {
-        let mut guard = self
-            .inner
-            .socket
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(socket) = guard.as_mut() else {
+        let mut q = self.inner.lock();
+        if q.dead {
             return false;
-        };
-        match wire::write_frame(socket, frame) {
-            Ok(()) => true,
-            Err(_) => {
-                let _ = socket.shutdown(std::net::Shutdown::Both);
-                *guard = None;
-                false
-            }
         }
+        q.ordered.push_back(frame.clone());
+        self.inner.changed.notify_all();
+        true
     }
 
-    /// One piece of the workload's output; counted as lost when the agent
-    /// cannot take it.
+    /// A frame of control: written before the output that waits.
+    fn send_priority(&self, frame: &wire::Frame) -> bool {
+        let mut q = self.inner.lock();
+        if q.dead {
+            return false;
+        }
+        q.priority.push_back(frame.clone());
+        self.inner.changed.notify_all();
+        true
+    }
+
+    /// One piece of the workload's output. It waits for room for up to
+    /// [`WRITE_TIMEOUT`]; after that it is dropped and counted, and so is
+    /// all that comes until the agent takes something again.
     fn out(&self, stream: wire::Stream, bytes: &[u8]) {
         for part in bytes.chunks(OUT_CHUNK) {
-            if !self.send(&wire::Frame::Out {
-                stream,
-                data: part.to_vec(),
-            }) {
-                self.inner
-                    .lost
-                    .fetch_add(part.len() as u64, Ordering::Relaxed);
+            let started = Instant::now();
+            let mut q = self.inner.lock();
+            loop {
+                if q.dead || q.stalled {
+                    q.dropped += part.len() as u64;
+                    self.inner
+                        .lost
+                        .fetch_add(part.len() as u64, Ordering::Relaxed);
+                    break;
+                }
+                if q.out_bytes + part.len() <= MAX_QUEUED_OUT {
+                    q.out_bytes += part.len();
+                    q.ordered.push_back(wire::Frame::Out {
+                        stream,
+                        data: part.to_vec(),
+                    });
+                    self.inner.changed.notify_all();
+                    break;
+                }
+                let left = WRITE_TIMEOUT.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    q.stalled = true;
+                    continue;
+                }
+                q = self
+                    .inner
+                    .changed
+                    .wait_timeout(q, left)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .0;
             }
         }
     }
@@ -194,11 +278,93 @@ impl Reporter {
                 r.target.as_str(),
                 r.errno
             );
-            self.send(&wire::Frame::SignalRefused(wire::SignalRefused {
+            self.send_priority(&wire::Frame::SignalRefused(wire::SignalRefused {
                 signal: signal_name(r.signal),
                 target: r.target.as_str().to_owned(),
                 errno: errno_name(r.errno as i32),
             }));
+        }
+    }
+
+    /// Waits until everything queued is written, the connection is dead, or
+    /// `limit` has passed.
+    fn drain(&self, limit: Duration) {
+        let until = Instant::now() + limit;
+        let mut q = self.inner.lock();
+        while !q.dead && !(q.priority.is_empty() && q.ordered.is_empty() && q.idle) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            q = self
+                .inner
+                .changed
+                .wait_timeout(q, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+    }
+}
+
+impl ReporterInner {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The writer thread: one frame at a time, the frames of control first.
+    /// A write that fails ends the connection for writing, and the reading
+    /// half is left alone.
+    fn write_all(&self, mut socket: UnixStream) {
+        loop {
+            let frame = {
+                let mut q = self.lock();
+                loop {
+                    if q.dead {
+                        return;
+                    }
+                    if let Some(f) = q.priority.pop_front().or_else(|| q.ordered.pop_front()) {
+                        q.idle = false;
+                        break f;
+                    }
+                    q.idle = true;
+                    self.changed.notify_all();
+                    q = self
+                        .changed
+                        .wait(q)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            };
+            let result = wire::write_frame(&mut socket, &frame);
+            let mut q = self.lock();
+            if let wire::Frame::Out { data, .. } = &frame {
+                q.out_bytes = q.out_bytes.saturating_sub(data.len());
+            }
+            if result.is_err() {
+                // A frame may have been cut: nothing more can be written.
+                q.dead = true;
+                let _ = socket.shutdown(std::net::Shutdown::Write);
+                self.changed.notify_all();
+                return;
+            }
+            if q.stalled || q.dropped > 0 {
+                // The agent reads again. One line says what was lost.
+                q.stalled = false;
+                let dropped = std::mem::take(&mut q.dropped);
+                if dropped > 0 {
+                    let line = format!(
+                        "openseat-launcher: {dropped} bytes of output were dropped while the \
+                         agent did not read\n"
+                    );
+                    eprint!("{line}");
+                    q.priority.push_back(wire::Frame::Out {
+                        stream: wire::Stream::Errors,
+                        data: line.into_bytes(),
+                    });
+                }
+            }
+            self.changed.notify_all();
         }
     }
 }
@@ -246,9 +412,12 @@ pub fn errno_name(raw: i32) -> String {
 /// launcher what the kernel answered when it cannot. The launcher gave it a
 /// socket as standard input; the program is started with `/dev/null` there.
 /// Before that, a copy of the socket is made that closes by itself when the
-/// program is executed: the launcher then reads the end of the socket and
-/// knows that the program started. When it is not executed, the error's name
-/// is written to the copy first, one line.
+/// program is executed. The helper writes the line `start` to the copy just
+/// before the program is executed, and the launcher takes the end of the
+/// socket after that line as the program started. A failure, the helper's own
+/// before the program or the kernel's answer to it, is written as the line
+/// `fail <ERRNO>`; an end without the line `start` (the helper died) is a
+/// failure too, and so is no answer at all (the launcher's timeout).
 ///
 /// The program is searched in `PATH` and executed with `execve`, so that
 /// the answer is the kernel's alone: the C library's `execvp` may run a file
@@ -268,9 +437,17 @@ pub fn start_reporting(args: &[OsString]) -> u8 {
     let report = match rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdin(), 3) {
         Ok(report) => report,
         Err(e) => {
+            // Nothing can be said to the launcher: it reads the end of the
+            // channel without a word as a failed start.
             eprintln!("openseat-shim: cannot keep the report channel: {e}");
             return 126;
         }
+    };
+    let mut report = std::fs::File::from(report);
+    let mut fail = |what: &str, e: rustix::io::Errno| -> u8 {
+        eprintln!("openseat-shim: {what}: {e}");
+        let _ = writeln!(report, "fail {}", errno_name(e.raw_os_error()));
+        126
     };
     let null = match rustix::fs::open(
         "/dev/null",
@@ -278,23 +455,21 @@ pub fn start_reporting(args: &[OsString]) -> u8 {
         rustix::fs::Mode::empty(),
     ) {
         Ok(null) => null,
-        Err(e) => {
-            eprintln!("openseat-shim: cannot open /dev/null: {e}");
-            return 126;
-        }
+        Err(e) => return fail("cannot open /dev/null", e),
     };
     if let Err(e) = rustix::stdio::dup2_stdin(&null) {
-        eprintln!("openseat-shim: cannot give the command /dev/null: {e}");
-        return 126;
+        return fail("cannot give the command /dev/null", e);
     }
     drop(null);
     if let Err(e) = nix::sys::signal::SigSet::empty().thread_set_mask() {
-        eprintln!("openseat-shim: cannot unblock the signals: {e}");
-        return 126;
+        return fail(
+            "cannot unblock the signals",
+            rustix::io::Errno::from_raw_os_error(e as i32),
+        );
     }
+    let _ = report.write_all(b"start\n");
     let errno = exec_searching(program, rest);
-    let mut report = std::fs::File::from(report);
-    let _ = writeln!(report, "{}", errno_name(errno as i32));
+    let _ = writeln!(report, "fail {}", errno_name(errno as i32));
     drop(report);
     if errno == nix::errno::Errno::ENOENT {
         127
@@ -383,9 +558,20 @@ struct Stopped {
     refused: Vec<Refused>,
 }
 
+/// Sends `signal` once to everything of the workload: the group, and, where
+/// the launcher is not the first process, the processes that left it. The
+/// answer says whether any process was sent it.
+fn signal_everything(group: &Group, signal: nix::sys::signal::Signal) -> Sent {
+    let mut sent = group.send_checked(signal);
+    sent.merge(sweep::signal_others_checked(signal, group.leader()));
+    sent
+}
+
 /// Carries out one `stop`: `TERM` to the group (and, as the first process,
 /// to every other process of the container, as at the deadline), then
-/// `KILL` when `grace` has passed and the workload has not ended.
+/// `KILL` when `grace` has passed and the workload has not ended. A flag of
+/// the answer is true only when a process was sent that signal. A workload
+/// that has ended already is answered as `{false, false, true}`.
 fn carry_out_stop(
     grace: Duration,
     group: &Group,
@@ -394,15 +580,14 @@ fn carry_out_stop(
     kill_wait: Duration,
 ) -> Stopped {
     let mut done = Stopped::default();
-    let note = |refused: Vec<Refused>, done: &mut Stopped| {
-        reporter.refused(&refused);
-        let sent = refused.is_empty();
-        done.refused.extend(refused);
-        sent
-    };
-    let mut refused = group.send_checked(nix::sys::signal::Signal::SIGTERM);
-    refused.extend(sweep::signal_all_checked(nix::sys::signal::Signal::SIGTERM));
-    done.term_sent = note(refused, &mut done);
+    if lock(sync).ended {
+        done.ended = true;
+        return done;
+    }
+    let sent = signal_everything(group, nix::sys::signal::Signal::SIGTERM);
+    reporter.refused(&sent.refused);
+    done.term_sent = sent.any;
+    done.refused.extend(sent.refused);
     let wait = |limit: Duration| {
         let deadline = Instant::now() + limit;
         let mut state = lock(sync);
@@ -423,9 +608,10 @@ fn carry_out_stop(
         done.ended = true;
         return done;
     }
-    let mut refused = group.send_checked(nix::sys::signal::Signal::SIGKILL);
-    refused.extend(sweep::signal_all_checked(nix::sys::signal::Signal::SIGKILL));
-    done.kill_sent = note(refused, &mut done);
+    let sent = signal_everything(group, nix::sys::signal::Signal::SIGKILL);
+    reporter.refused(&sent.refused);
+    done.kill_sent = sent.any;
+    done.refused.extend(sent.refused);
     done.ended = wait(kill_wait);
     done
 }
@@ -434,15 +620,9 @@ fn carry_out_stop(
 /// launcher reaches, each refusal reported: the launcher's own deadline and
 /// the watch of the trees.
 fn end_workload(group: &Group, reporter: &Reporter) {
-    reporter.refused(&group.send_checked(nix::sys::signal::Signal::SIGTERM));
-    reporter.refused(&sweep::signal_all_checked(
-        nix::sys::signal::Signal::SIGTERM,
-    ));
+    reporter.refused(&signal_everything(group, nix::sys::signal::Signal::SIGTERM).refused);
     std::thread::sleep(GRACE);
-    reporter.refused(&group.send_checked(nix::sys::signal::Signal::SIGKILL));
-    reporter.refused(&sweep::signal_all_checked(
-        nix::sys::signal::Signal::SIGKILL,
-    ));
+    reporter.refused(&signal_everything(group, nix::sys::signal::Signal::SIGKILL).refused);
 }
 
 // --------------------------------------------------------------------------
@@ -537,6 +717,21 @@ fn wait_for(leader: Pid, group: &Group) -> Option<rustix::process::WaitStatus> {
     }
 }
 
+/// Overwrites the bytes of the values, so that they do not stay in the
+/// memory this process gives back (L4). The compiler is kept from dropping
+/// the writes.
+fn wipe(vars: Vec<(OsString, OsString)>) {
+    for (name, value) in vars {
+        wipe_bytes(name.into_vec());
+        wipe_bytes(value.into_vec());
+    }
+}
+
+fn wipe_bytes(mut bytes: Vec<u8>) {
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
 /// Waits for `env`, answering a `stop` that comes first. `Ok(None)` is a
 /// stop: the workload is not started.
 fn await_environment(
@@ -555,6 +750,7 @@ fn await_environment(
                         || value.contains(&0)
                     {
                         reporter.say("a variable of the environment has a name or a value that cannot be used, and is left out");
+                        wipe_bytes(value);
                         continue;
                     }
                     vars.push((OsString::from(name), OsString::from_vec(value)));
@@ -562,7 +758,7 @@ fn await_environment(
                 return Ok(Some(vars));
             }
             Ok(Some(wire::Frame::Stop { .. })) => {
-                reporter.send(&wire::Frame::StopResult(wire::StopResult {
+                reporter.send_priority(&wire::Frame::StopResult(wire::StopResult {
                     ended: true,
                     ..wire::StopResult::default()
                 }));
@@ -612,6 +808,8 @@ pub fn run(options: &Options) -> u8 {
             return 126;
         }
     };
+    // Whatever way the launcher ends, what was queued is written first.
+    let _drain = DrainOnDrop(reporter.clone());
     let hello = wire::Frame::Hello {
         version: wire::VERSION,
         pid: u32::try_from(rustix::process::getpid().as_raw_nonzero().get()).unwrap_or(0),
@@ -655,13 +853,21 @@ pub fn run(options: &Options) -> u8 {
             command.env(kept, value);
         }
     }
-    command.envs(vars);
+    for (name, value) in &vars {
+        command.env(name, value);
+    }
     command
         .stdin(Stdio::from(OwnedFd::from(status_there)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = match command.spawn() {
+    let spawned = command.spawn();
+    // The launcher's own copies of the values are cleared; what `Command`
+    // held is dropped (and not cleared: the standard library gives no way)
+    // with `command` just below; the frame's own buffer belongs to the wire
+    // module and is not reached from here.
+    wipe(vars);
+    let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
             reporter.say(&format!("cannot run `{}`: {e}", program.to_string_lossy()));
@@ -683,20 +889,32 @@ pub fn run(options: &Options) -> u8 {
         return end_before_start(&reporter, 126);
     };
 
-    // What the start answered: nothing (the program was executed) or the
-    // name of the error.
+    // What the start answered: the line `start` and then the end of the
+    // channel (the program was executed), or `fail <ERRNO>`.
     let mut answer = String::new();
-    {
+    let read = {
         let here = status_here;
-        let _ = here.set_read_timeout(Some(Duration::from_secs(60)));
-        let _ = here.take(256).read_to_string(&mut answer);
-    }
+        let _ = here.set_read_timeout(Some(START_WAIT));
+        here.take(256).read_to_string(&mut answer)
+    };
     let group = Arc::new(Group::default());
     group.set(leader.as_raw_nonzero().get());
-    let answer = answer.trim();
-    if !answer.is_empty() {
-        // Not executed: the process ends at once with 126 or 127. It is
-        // the workload's first process and is reaped here.
+    let failure: Option<String> = match (read, answer.trim()) {
+        (Err(_), _) => Some("ESTARTTIMEOUT".to_owned()),
+        (Ok(_), "start") => None,
+        (Ok(_), told) => Some(
+            told.lines()
+                .find_map(|line| line.strip_prefix("fail "))
+                .map_or_else(|| "ESTART".to_owned(), str::to_owned),
+        ),
+    };
+    if let Some(answer) = failure {
+        // Not executed: the helper ends at once with 126 or 127 (or it
+        // never answered and is ended here). It is the workload's first
+        // process and is reaped here.
+        if answer == "ESTARTTIMEOUT" {
+            group.send(nix::sys::signal::Signal::SIGKILL);
+        }
         let status = wait_for(leader, &group);
         sweep::end_all();
         let code = status
@@ -707,7 +925,7 @@ pub fn run(options: &Options) -> u8 {
             program.to_string_lossy()
         ));
         reporter.send(&wire::Frame::ExecFailed {
-            errno: answer.to_owned(),
+            errno: answer,
             command: program.to_string_lossy().into_owned(),
         });
         reporter.send(&wire::Frame::Ended(wire::Ended {
@@ -748,9 +966,16 @@ pub fn run(options: &Options) -> u8 {
                     match wire::read_frame(&mut socket) {
                         Ok(Some(wire::Frame::Stop { grace_ms })) => {
                             lock(&sync).stopping = true;
-                            let grace = Duration::from_millis(grace_ms).min(MAX_STOP_GRACE);
+                            let asked = Duration::from_millis(grace_ms);
+                            let grace = asked.min(MAX_STOP_GRACE);
+                            if grace < asked {
+                                reporter.say(&format!(
+                                    "the grace of the stop, {grace_ms} ms, is capped to {} ms",
+                                    grace.as_millis()
+                                ));
+                            }
                             let done = carry_out_stop(grace, &group, &reporter, &sync, KILL_WAIT);
-                            reporter.send(&wire::Frame::StopResult(wire::StopResult {
+                            reporter.send_priority(&wire::Frame::StopResult(wire::StopResult {
                                 term_sent: done.term_sent,
                                 kill_sent: done.kill_sent,
                                 ended: done.ended,
@@ -923,6 +1148,15 @@ pub fn run(options: &Options) -> u8 {
     status
 }
 
+/// Waits at the end of the launcher for the frames queued to be written.
+struct DrainOnDrop(Reporter);
+
+impl Drop for DrainOnDrop {
+    fn drop(&mut self) {
+        self.0.drain(DRAIN);
+    }
+}
+
 /// Ends the launcher before the workload ran, telling the agent.
 fn end_before_start(reporter: &Reporter, status: u8) -> u8 {
     reporter.send(&wire::Frame::Ended(wire::Ended {
@@ -953,5 +1187,82 @@ mod tests {
         );
         assert_eq!(errno_name(rustix::io::Errno::PERM.raw_os_error()), "EPERM");
         assert_eq!(errno_name(9999), "E9999");
+    }
+
+    fn quiet_reporter() -> Reporter {
+        let (here, _there) = UnixStream::pair().unwrap();
+        Reporter::new(here)
+    }
+
+    #[test]
+    fn a_stop_after_the_end_answers_nothing_sent_and_ended() {
+        let sync: Sync = Arc::default();
+        lock(&sync).ended = true;
+        let group = Group::default();
+        group.set(1);
+        let done = carry_out_stop(
+            Duration::from_secs(5),
+            &group,
+            &quiet_reporter(),
+            &sync,
+            Duration::from_millis(10),
+        );
+        assert_eq!(
+            done,
+            Stopped {
+                term_sent: false,
+                kill_sent: false,
+                ended: true,
+                refused: Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn a_stop_with_nothing_to_signal_does_not_claim_a_signal_sent() {
+        let sync: Sync = Arc::default();
+        let group = Group::default();
+        let done = carry_out_stop(
+            Duration::from_millis(10),
+            &group,
+            &quiet_reporter(),
+            &sync,
+            Duration::from_millis(10),
+        );
+        assert!(!done.term_sent && !done.kill_sent && !done.ended);
+    }
+
+    #[test]
+    fn control_frames_pass_a_reader_that_does_not_read_output() {
+        let (here, there) = UnixStream::pair().unwrap();
+        let reporter = Reporter::new(here);
+        // Far more than the socket and the queue hold, from a thread: the
+        // output is dropped after the timeout, and not the control frame.
+        let out = reporter.clone();
+        let filler = std::thread::spawn(move || {
+            let chunk = vec![b'x'; OUT_CHUNK];
+            for _ in 0..200 {
+                out.out(wire::Stream::Output, &chunk);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        reporter.send_priority(&wire::Frame::StopResult(wire::StopResult {
+            ended: true,
+            ..wire::StopResult::default()
+        }));
+        let mut there = there;
+        let mut got_result = false;
+        there
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        while let Ok(Some(frame)) = wire::read_frame(&mut there) {
+            if matches!(frame, wire::Frame::StopResult(_)) {
+                got_result = true;
+                break;
+            }
+        }
+        assert!(got_result);
+        drop(there);
+        let _ = filler.join();
     }
 }

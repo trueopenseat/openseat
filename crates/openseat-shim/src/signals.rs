@@ -87,41 +87,94 @@ impl Group {
     /// them. The lock is held while it is sent, so that [`Group::clear`]
     /// waits for it.
     pub fn send(&self, signal: Signal) {
-        let _ = self.send_checked(signal);
-    }
-
-    /// As [`Group::send`], and says each signal the system refused (`EPERM`
-    /// from a profile that does not let processes of one container signal
-    /// one another, C49), so that the launcher can report it. A process
-    /// that is gone (`ESRCH`) is not a refusal.
-    pub fn send_checked(&self, signal: Signal) -> Vec<Refused> {
-        let mut refused = Vec::new();
         let group = self.lock();
         if let Some(leader) = *group {
             let pid = nix::unistd::Pid::from_raw(leader);
-            note(
-                &mut refused,
-                signal,
-                Target::Group,
-                nix::sys::signal::killpg(pid, signal),
-            );
-            note(
-                &mut refused,
-                signal,
-                Target::Leader,
-                nix::sys::signal::kill(pid, signal),
-            );
+            let _ = nix::sys::signal::killpg(pid, signal);
+            let _ = nix::sys::signal::kill(pid, signal);
             if crate::sweep::is_init() {
-                note(
-                    &mut refused,
-                    signal,
-                    Target::Others,
-                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), signal),
-                );
+                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), signal);
             }
         }
-        refused
     }
+
+    /// The launcher's send (stage 6): each process is sent `signal` once,
+    /// and the answer says whether any send succeeded and each signal the
+    /// system refused (`EPERM` from a profile that does not let processes
+    /// of one container signal one another, C49). As the first process of
+    /// a pid namespace that is one `kill(-1)`, which reaches the group, its
+    /// first process and every other process; otherwise one `killpg` of
+    /// the group, and the first process by itself only when it left the
+    /// group. A process that is gone (`ESRCH`) is neither a send nor a
+    /// refusal. The lock is held while it is sent.
+    pub fn send_checked(&self, signal: Signal) -> Sent {
+        let group = self.lock();
+        match *group {
+            Some(leader) => send_once(&RealKiller, leader, crate::sweep::is_init(), signal),
+            None => Sent::default(),
+        }
+    }
+
+    /// The process the group belongs to, while there is one.
+    pub fn leader(&self) -> Option<i32> {
+        *self.lock()
+    }
+}
+
+/// What the system answered to a send of a signal to everything it names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    /// At least one process was sent the signal.
+    pub any: bool,
+    /// Each send the system refused.
+    pub refused: Vec<Refused>,
+}
+
+impl Sent {
+    /// Adds what `other` answered.
+    pub fn merge(&mut self, other: Sent) {
+        self.any |= other.any;
+        self.refused.extend(other.refused);
+    }
+}
+
+/// The calls that send a signal, so that the tests can see which are made.
+pub(crate) trait Killer {
+    fn killpg(&self, group: i32, signal: Signal) -> nix::Result<()>;
+    fn kill(&self, pid: i32, signal: Signal) -> nix::Result<()>;
+    /// The process group `pid` is in now.
+    fn group_of(&self, pid: i32) -> Option<i32>;
+}
+
+pub(crate) struct RealKiller;
+
+impl Killer for RealKiller {
+    fn killpg(&self, group: i32, signal: Signal) -> nix::Result<()> {
+        nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), signal)
+    }
+    fn kill(&self, pid: i32, signal: Signal) -> nix::Result<()> {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal)
+    }
+    fn group_of(&self, pid: i32) -> Option<i32> {
+        nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid)))
+            .ok()
+            .map(nix::unistd::Pid::as_raw)
+    }
+}
+
+pub(crate) fn send_once(k: &dyn Killer, leader: i32, init: bool, signal: Signal) -> Sent {
+    let mut sent = Sent::default();
+    if init {
+        note(&mut sent, signal, Target::Others, k.kill(-1, signal));
+        return sent;
+    }
+    note(&mut sent, signal, Target::Group, k.killpg(leader, signal));
+    // The first process, only when the group did not reach it: it left the
+    // group (or the group's answer was "no such process").
+    if k.group_of(leader) != Some(leader) {
+        note(&mut sent, signal, Target::Leader, k.kill(leader, signal));
+    }
+    sent
 }
 
 /// Whom a signal was sent to.
@@ -155,20 +208,18 @@ pub struct Refused {
     pub errno: nix::errno::Errno,
 }
 
-/// Keeps a refusal: `EPERM` only. A process that is gone is not one, and
-/// nothing else is something a profile does.
-pub(crate) fn note(
-    refused: &mut Vec<Refused>,
-    signal: Signal,
-    target: Target,
-    result: nix::Result<()>,
-) {
-    if let Err(errno @ nix::errno::Errno::EPERM) = result {
-        refused.push(Refused {
+/// Keeps what the system answered: a send, or a refusal (`EPERM` only: a
+/// process that is gone is not one, and nothing else is something a
+/// profile does).
+pub(crate) fn note(sent: &mut Sent, signal: Signal, target: Target, result: nix::Result<()>) {
+    match result {
+        Ok(()) => sent.any = true,
+        Err(errno @ nix::errno::Errno::EPERM) => sent.refused.push(Refused {
             signal,
             target,
             errno,
-        });
+        }),
+        Err(_) => {}
     }
 }
 
@@ -205,9 +256,9 @@ where
             loop {
                 match set.wait() {
                     Ok(signal) => {
-                        let refused = group.send_checked(signal);
-                        if !refused.is_empty() {
-                            on_refused(refused);
+                        let sent = group.send_checked(signal);
+                        if !sent.refused.is_empty() {
+                            on_refused(sent.refused);
                         }
                     }
                     Err(_) => return,
@@ -304,5 +355,83 @@ pub fn start(args: &[OsString]) -> u8 {
         127
     } else {
         126
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Records the calls, and answers as told.
+    struct Fake {
+        calls: RefCell<Vec<String>>,
+        /// The group the leader is in.
+        leader_group: Option<i32>,
+    }
+
+    impl Killer for Fake {
+        fn killpg(&self, group: i32, signal: Signal) -> nix::Result<()> {
+            self.calls
+                .borrow_mut()
+                .push(format!("killpg {group} {signal}"));
+            Ok(())
+        }
+        fn kill(&self, pid: i32, signal: Signal) -> nix::Result<()> {
+            self.calls.borrow_mut().push(format!("kill {pid} {signal}"));
+            Ok(())
+        }
+        fn group_of(&self, _pid: i32) -> Option<i32> {
+            self.leader_group
+        }
+    }
+
+    fn calls(init: bool, leader_group: Option<i32>) -> Vec<String> {
+        let fake = Fake {
+            calls: RefCell::default(),
+            leader_group,
+        };
+        let sent = send_once(&fake, 40, init, Signal::SIGTERM);
+        assert!(sent.any && sent.refused.is_empty());
+        fake.calls.into_inner()
+    }
+
+    /// L2: a signal reaches each process once.
+    #[test]
+    fn a_signal_is_sent_once() {
+        // As the first process: one `kill(-1)`, nothing else.
+        assert_eq!(calls(true, Some(40)), ["kill -1 SIGTERM"]);
+        // Otherwise: the group, and not the first process, which is in it.
+        assert_eq!(calls(false, Some(40)), ["killpg 40 SIGTERM"]);
+        // The first process that left its group is sent it by itself.
+        assert_eq!(
+            calls(false, Some(77)),
+            ["killpg 40 SIGTERM", "kill 40 SIGTERM"]
+        );
+        assert_eq!(calls(false, None), ["killpg 40 SIGTERM", "kill 40 SIGTERM"]);
+    }
+
+    #[test]
+    fn nothing_to_signal_is_not_a_send_and_a_refusal_is_not_one_either() {
+        let group = Group::default();
+        assert_eq!(group.send_checked(Signal::SIGTERM), Sent::default());
+        let mut sent = Sent::default();
+        note(
+            &mut sent,
+            Signal::SIGTERM,
+            Target::Group,
+            Err(nix::errno::Errno::ESRCH),
+        );
+        assert_eq!(sent, Sent::default());
+        note(
+            &mut sent,
+            Signal::SIGTERM,
+            Target::Group,
+            Err(nix::errno::Errno::EPERM),
+        );
+        assert!(!sent.any);
+        assert_eq!(sent.refused.len(), 1);
+        note(&mut sent, Signal::SIGTERM, Target::Leader, Ok(()));
+        assert!(sent.any);
     }
 }

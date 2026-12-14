@@ -358,6 +358,34 @@ fn a_stop_before_the_environment_starts_nothing() {
 }
 
 #[test]
+fn a_stop_still_works_after_the_agent_did_not_read_for_longer_than_the_write_timeout() {
+    let agent = Agent::new();
+    let mut launcher = agent
+        .command(&[], &["/bin/sh", "-c", "exec yes x"])
+        .spawn()
+        .unwrap();
+    let mut c = agent.accept();
+    c.env(&[]);
+    assert!(matches!(c.next(), Frame::Started { .. }));
+    // The agent reads nothing while the workload writes without end, for
+    // longer than the launcher waits for room.
+    c.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::thread::sleep(openseat_shim::launcher::WRITE_TIMEOUT + Duration::from_secs(2));
+    c.send(&Frame::Stop { grace_ms: 2_000 });
+    c.paused.store(false, std::sync::atomic::Ordering::SeqCst);
+    let frames_until_result = |c: &mut Connected| c.until(|f| matches!(f, Frame::StopResult(_)));
+    let Frame::StopResult(r) = frames_until_result(&mut c) else {
+        unreachable!()
+    };
+    assert!(r.term_sent && r.ended, "{r:?}");
+    let e = ended(&c.until_ended());
+    assert_eq!(e.signal, Some(15), "{e:?}");
+    wait_within(&mut launcher, SHORT);
+    let said = stderr_of(&mut launcher);
+    assert!(said.contains("dropped"), "{said}");
+}
+
+#[test]
 fn a_socket_that_goes_away_does_not_stop_the_workload() {
     let agent = Agent::new();
     let done = tempfile::tempdir().unwrap();
@@ -450,6 +478,7 @@ fn a_launcher_waits_for_an_agent_that_binds_late() {
         stream: stream.try_clone().unwrap(),
         frames: channel().1,
         seen: Vec::new(),
+        paused: Default::default(),
     };
     let mut reader = stream;
     reader.set_read_timeout(Some(SHORT)).unwrap();

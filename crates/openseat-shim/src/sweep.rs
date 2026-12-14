@@ -105,32 +105,39 @@ pub fn descendants() -> Vec<(i32, u64)> {
 /// `pidfd_open` (before Linux 5.3) the start time is read just before
 /// `kill`, which leaves the short time between the two.
 ///
-/// The answer is the system's when it refused the signal (`EPERM`, C49):
-/// `Ok(())` when the signal was sent, or the process was gone or another
-/// one.
-fn send_checked(pid: i32, start: u64, signal: Signal) -> nix::Result<()> {
+/// The answer is `Ok(true)` when the signal was sent, `Ok(false)` when the
+/// process was gone or another one, and the system's when it refused the
+/// signal (`EPERM`, C49).
+fn send_checked(pid: i32, start: u64, signal: Signal) -> nix::Result<bool> {
     let Some(id) = rustix::process::Pid::from_raw(pid) else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(by_number) = rustix::process::Signal::from_named_raw(signal as i32) else {
-        return Ok(());
+        return Ok(false);
     };
     match rustix::process::pidfd_open(id, rustix::process::PidfdFlags::empty()) {
         Ok(pidfd) => {
             if start_time(pid) == Some(start) {
-                return rustix::process::pidfd_send_signal(&pidfd, by_number)
-                    .map_err(|e| nix::errno::Errno::from_raw(e.raw_os_error()));
+                return match rustix::process::pidfd_send_signal(&pidfd, by_number) {
+                    Ok(()) => Ok(true),
+                    Err(Errno::SRCH) => Ok(false),
+                    Err(e) => Err(nix::errno::Errno::from_raw(e.raw_os_error())),
+                };
             }
-            Ok(())
+            Ok(false)
         }
         Err(Errno::NOSYS) => {
             if start_time(pid) == Some(start) {
-                return nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
+                return match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal) {
+                    Ok(()) => Ok(true),
+                    Err(nix::errno::Errno::ESRCH) => Ok(false),
+                    Err(e) => Err(e),
+                };
             }
-            Ok(())
+            Ok(false)
         }
         // Gone already.
-        Err(_) => Ok(()),
+        Err(_) => Ok(false),
     }
 }
 
@@ -138,32 +145,42 @@ fn send_checked(pid: i32, start: u64, signal: Signal) -> nix::Result<()> {
 /// as the first process, every other process of the namespace; else
 /// every descendant, each only while it is the process that was listed.
 pub fn signal_all(signal: Signal) {
-    let _ = signal_all_checked(signal);
-}
-
-/// As [`signal_all`], and says each signal the system refused (`EPERM`,
-/// C49).
-pub fn signal_all_checked(signal: Signal) -> Vec<crate::signals::Refused> {
-    use crate::signals::{Target, note};
-    let mut refused = Vec::new();
     if is_init() {
-        note(
-            &mut refused,
-            signal,
-            Target::Others,
-            nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), signal),
-        );
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), signal);
     } else {
         for (pid, start) in descendants() {
-            note(
-                &mut refused,
-                signal,
-                Target::Others,
-                send_checked(pid, start, signal),
-            );
+            let _ = send_checked(pid, start, signal);
         }
     }
-    refused
+}
+
+/// The launcher's send to what the group did not reach (stage 6), where
+/// the shim is not the first process: each descendant that is not in the
+/// group `except` is sent the signal once, only while it is the process that
+/// was listed. As the first process nothing is sent here: the group's own
+/// send is a `kill(-1)`. The answer says whether any send succeeded and each
+/// refusal (`EPERM`, C49).
+pub fn signal_others_checked(signal: Signal, except: Option<i32>) -> crate::signals::Sent {
+    use crate::signals::{Sent, Target, note};
+    let mut sent = Sent::default();
+    if is_init() {
+        return sent;
+    }
+    for (pid, start) in descendants() {
+        if except.is_some_and(|group| {
+            pid == group
+                || nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid)))
+                    .is_ok_and(|g| g.as_raw() == group)
+        }) {
+            continue;
+        }
+        match send_checked(pid, start, signal) {
+            Ok(true) => note(&mut sent, signal, Target::Others, Ok(())),
+            Ok(false) => {}
+            Err(e) => note(&mut sent, signal, Target::Others, Err(e)),
+        }
+    }
+    sent
 }
 
 /// Reaps every child that has ended, without waiting. Returns whether a

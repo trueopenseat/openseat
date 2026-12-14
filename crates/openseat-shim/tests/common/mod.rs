@@ -33,6 +33,8 @@ pub struct Connected {
     pub stream: UnixStream,
     pub frames: Receiver<Result<Frame, String>>,
     pub seen: Vec<Frame>,
+    /// While true, the agent reads no frame (a slow agent).
+    pub paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Agent {
@@ -73,8 +75,13 @@ impl Agent {
         stream.set_read_timeout(Some(SHORT)).unwrap();
         let (tx, frames) = channel();
         let mut reader = stream.try_clone().unwrap();
+        let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pausing = std::sync::Arc::clone(&paused);
         std::thread::spawn(move || {
             loop {
+                while pausing.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 match wire::read_frame(&mut reader) {
                     Ok(Some(frame)) => {
                         if tx.send(Ok(frame)).is_err() {
@@ -93,6 +100,7 @@ impl Agent {
             stream,
             frames,
             seen: Vec::new(),
+            paused,
         };
         match connected.next() {
             Frame::Hello { version, pid } => {
