@@ -535,6 +535,11 @@ mod tests {
             // And the build's log, written to the socket the Hub listens
             // on for it (C138(1)), when `--log` names one.
             "openseat-shim/src/exec.rs",
+            // The `kubernetes` kind's pod, never the Hub: the launcher's one
+            // connection to the agent's socket (C53), and the agent's relay
+            // to the application's socket, both inside the pod.
+            "openseat-shim/src/launcher.rs",
+            "openseat-agent/src/conn.rs",
         ];
         let needles = [
             "UnixStream::connect",
