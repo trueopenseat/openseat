@@ -44,7 +44,8 @@
 //! the workload's group and, as at the launcher's own deadline,
 //! `KILL` when `grace_ms` has passed. It answers `stop_result`: whether
 //! `TERM` and `KILL` were sent, whether the workload ended, and the first
-//! signal the system refused. A signal the system refuses (`EPERM`: the
+//! signal the system refused. A signal the system refuses (`EPERM`, or `EACCES`, which
+//! AppArmor answers: the
 //! AppArmor profile of the pod lacks the rule for signals among a
 //! container's own processes, C49) is reported in `signal_refused` each time,
 //! with the signal, the target and the error, so that the cause is visible

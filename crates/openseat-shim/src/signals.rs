@@ -100,7 +100,7 @@ impl Group {
 
     /// The launcher's send (stage 6): each process is sent `signal` once,
     /// and the answer says whether any send succeeded and each signal the
-    /// system refused (`EPERM` from a profile that does not let processes
+    /// system refused (`EPERM` or `EACCES` from a profile that does not let processes
     /// of one container signal one another, C49). As the first process of
     /// a pid namespace that is one `kill(-1)`, which reaches the group, its
     /// first process and every other process; otherwise one `killpg` of
@@ -208,17 +208,20 @@ pub struct Refused {
     pub errno: nix::errno::Errno,
 }
 
-/// Keeps what the system answered: a send, or a refusal (`EPERM` only: a
-/// process that is gone is not one, and nothing else is something a
-/// profile does).
+/// Keeps what the system answered: a send, or a refusal: `EPERM`, or
+/// `EACCES`, which is what AppArmor answers to a signal its profile denies
+/// (the kernel returns the audit error of the denial). A process that is
+/// gone is not a refusal, and nothing else is something a profile does.
 pub(crate) fn note(sent: &mut Sent, signal: Signal, target: Target, result: nix::Result<()>) {
     match result {
         Ok(()) => sent.any = true,
-        Err(errno @ nix::errno::Errno::EPERM) => sent.refused.push(Refused {
-            signal,
-            target,
-            errno,
-        }),
+        Err(errno @ (nix::errno::Errno::EPERM | nix::errno::Errno::EACCES)) => {
+            sent.refused.push(Refused {
+                signal,
+                target,
+                errno,
+            })
+        }
         Err(_) => {}
     }
 }
@@ -244,7 +247,7 @@ pub fn pass_on(group: Arc<Group>) -> std::io::Result<()> {
 }
 
 /// As [`pass_on`], and hands each signal the system refused to send
-/// (`EPERM`, C49) to `on_refused`, for the launcher's report.
+/// (`EPERM` or `EACCES`, C49) to `on_refused`, for the launcher's report.
 pub fn pass_on_reporting<F>(group: Arc<Group>, on_refused: F) -> std::io::Result<()>
 where
     F: Fn(Vec<Refused>) + Send + 'static,
@@ -431,6 +434,15 @@ mod tests {
         );
         assert!(!sent.any);
         assert_eq!(sent.refused.len(), 1);
+        // AppArmor's denial is EACCES, and is named as such.
+        note(
+            &mut sent,
+            Signal::SIGKILL,
+            Target::Group,
+            Err(nix::errno::Errno::EACCES),
+        );
+        assert_eq!(sent.refused.len(), 2);
+        assert_eq!(sent.refused[1].errno, nix::errno::Errno::EACCES);
         note(&mut sent, Signal::SIGTERM, Target::Leader, Ok(()));
         assert!(sent.any);
     }

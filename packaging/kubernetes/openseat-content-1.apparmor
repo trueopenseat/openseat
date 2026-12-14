@@ -31,6 +31,9 @@
 # say. That name does not match the stacked label, so the added rule
 # matters for the stacked label only, which is the label pods run under.
 #
+# A signal this profile denies is answered `EACCES` (AppArmor's), not
+# `EPERM`; the launcher reports either one in `signal_refused`.
+#
 # The rule for tracing is NOT widened (C49 (1)): it names the unstacked
 # label only, as containerd's does. If the launcher needs tracing in `read`
 # mode later, the rule is widened for that mode only, and the profile gets

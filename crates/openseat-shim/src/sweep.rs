@@ -107,7 +107,7 @@ pub fn descendants() -> Vec<(i32, u64)> {
 ///
 /// The answer is `Ok(true)` when the signal was sent, `Ok(false)` when the
 /// process was gone or another one, and the system's when it refused the
-/// signal (`EPERM`, C49).
+/// signal (`EPERM`, or `EACCES` as AppArmor answers, C49).
 fn send_checked(pid: i32, start: u64, signal: Signal) -> nix::Result<bool> {
     let Some(id) = rustix::process::Pid::from_raw(pid) else {
         return Ok(false);
@@ -159,7 +159,7 @@ pub fn signal_all(signal: Signal) {
 /// group `except` is sent the signal once, only while it is the process that
 /// was listed. As the first process nothing is sent here: the group's own
 /// send is a `kill(-1)`. The answer says whether any send succeeded and each
-/// refusal (`EPERM`, C49).
+/// refusal (`EPERM` or `EACCES`, C49).
 pub fn signal_others_checked(signal: Signal, except: Option<i32>) -> crate::signals::Sent {
     use crate::signals::{Sent, Target, note};
     let mut sent = Sent::default();

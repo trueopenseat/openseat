@@ -499,7 +499,7 @@ fn under_a_profile_without_the_rule_for_signals_the_launcher_reports_the_refused
         assert!(
             r.refused
                 .iter()
-                .any(|x| x.signal == "TERM" && x.errno == "EPERM"),
+                .any(|x| x.signal == "TERM" && (x.errno == "EPERM" || x.errno == "EACCES")),
             "{label}: {r:?}"
         );
         let reported: Vec<_> = c
@@ -511,9 +511,9 @@ fn under_a_profile_without_the_rule_for_signals_the_launcher_reports_the_refused
             })
             .collect();
         assert!(
-            reported
-                .iter()
-                .any(|s| s.signal == "TERM" && s.target == "group" && s.errno == "EPERM"),
+            reported.iter().any(|s| s.signal == "TERM"
+                && s.target == "group"
+                && (s.errno == "EPERM" || s.errno == "EACCES")),
             "{label}: {reported:?}"
         );
         // The pod's deletion ends it, from outside the profile.

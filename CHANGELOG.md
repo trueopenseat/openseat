@@ -49,6 +49,8 @@ See the status and the known limitations in the [README](./README.md).
   socket is never closed, so a `stop` works after any stall. The connection
   is closed for writing only when a write fails. The output log syncs
   without holding the lock that appends take.
+- `signal_refused` and `stop_result.refused` carry `EPERM` or `EACCES`: AppArmor
+  answers a denied signal with `EACCES`.
 - `stop_result` is truthful: `term_sent` and `kill_sent` are true only when a
   process was sent that signal (not merely not refused); a stop that comes
   after the workload ended is answered `{false, false, true}`. Each signal is
