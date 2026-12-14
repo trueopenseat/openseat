@@ -29,6 +29,16 @@
 //! *   [`wire`]: the frames of the launcher–agent socket of the Kubernetes
 //!     kind (stage 6, §4 "Messages"), with their JSON written by hand.
 //!
+//! and, for the content pods of the `kubernetes` kind (stage 6), what the
+//! launcher and the agent share:
+//!
+//! *   [`layout`]: the two directories of a pod, the shared one and the
+//!     agent's own;
+//! *   [`outlog`]: the instance's log, bounded, rotated and synced (C30);
+//! *   [`deadline`]: a run's deadline as time left on `CLOCK_BOOTTIME`
+//!     from the last confirmation (C36), and the mark it leaves;
+//! *   [`finish`]: the finishing checks of stages 1 and 2a (C30).
+//!
 //! Everything here reads trees, archives and files that content wrote.
 //! So nothing follows a link, nothing resolves a path string twice, no
 //! special file is opened, no device or set-id file is created, nothing is
@@ -38,10 +48,15 @@
 //! `process` (C82); the library holds no `unsafe`.
 
 pub mod archive;
+pub mod deadline;
 pub mod envfile;
 pub mod exec;
 pub mod exit;
+pub mod finish;
+pub mod launcher;
+pub mod layout;
 mod names;
+pub mod outlog;
 pub mod relay;
 pub mod signals;
 pub mod sweep;

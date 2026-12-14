@@ -442,6 +442,48 @@ pub fn check(tree: BorrowedFd<'_>, limits: Limits) -> Result<Summary, Refusal> {
     visit(tree, limits, &mut |_| Ok(()))
 }
 
+/// A regular file of a tree, as [`list_files`] names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    /// Its names from the top of the tree, joined by `/`; each is text.
+    pub path: String,
+    /// Its size when the walk saw it.
+    pub size: u64,
+}
+
+/// Checks the tree by the rules and lists its regular files with their
+/// sizes, in the order of the walk. Changes nothing and opens no file but
+/// directories. A name that is not text is refused, so that the list can be
+/// read back as paths. The list is as long as the number of entries the
+/// limits allow at most, so its memory is bounded by them.
+pub fn list_files(
+    tree: BorrowedFd<'_>,
+    limits: Limits,
+) -> Result<(Summary, Vec<FileEntry>), Refusal> {
+    let mut files = Vec::new();
+    let summary = visit(tree, limits, &mut |entry| {
+        if entry.kind != Kind::File {
+            return Ok(());
+        }
+        let mut path = String::new();
+        for (n, part) in entry.path.iter().enumerate() {
+            let Ok(part) = std::str::from_utf8(part) else {
+                return Err(entry.refuse("has a name that is not text"));
+            };
+            if n > 0 {
+                path.push('/');
+            }
+            path.push_str(part);
+        }
+        files.push(FileEntry {
+            path,
+            size: size_of(entry.stat),
+        });
+        Ok(())
+    })?;
+    Ok((summary, files))
+}
+
 /// Opens a regular file of the tree that a walk accepted, for reading,
 /// and checks that it is still that file.
 pub(crate) fn open_file(entry: &Entry<'_>) -> Result<OwnedFd, Refusal> {

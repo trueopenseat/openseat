@@ -79,6 +79,80 @@ to a newcomer (the oldest is cancelled; IPv6 sources count by /64); more
 refuses its own open at the limit; the launcher socket refuses `env` and
 `stop` frames at the header.
 
+### The launcher side of the agent (stage 6, piece 6.1-A2; C26, C30, C36, C49, C53, C58)
+
+- `shim exec --socket <agent.sock>` is the launcher of a content pod: it
+  connects once to the agent (retrying up to `--agent-wait`, 300 s by
+  default), takes the environment from the agent's `env` frame and keeps it
+  nowhere else, starts the workload with the signal, sweep and watch code of
+  the `podman` kind's `exec`, passes its output and errors as `out` frames,
+  and ends with the workload's status after an `ended` frame. `--env`,
+  `--log`, `--exit` and `--deadline-file` are not taken with `--socket`;
+  without it `exec` is unchanged. The launcher marks itself not dumpable.
+- A `stop` frame (C53) sends `TERM` to the workload's group and, as the
+  first process of the container, to every other process; `KILL` follows
+  when the grace has passed. The answer, `stop_result`, says whether each was
+  sent, whether the workload ended, and every signal the system refused. A
+  refused signal (`EPERM`, a profile without the rule for signals among a
+  container's processes) is also sent as `signal_refused` each time and
+  said on the container's output, so the cause is visible. If the socket
+  closes, the launcher goes on and drops the output; it does not stop the
+  workload by itself. Its own `--deadline` and `--watch` work as in `exec`.
+- A command that cannot be executed is `exec_failed` with the kernel's
+  answer by name: `ENOEXEC` for a binary of another architecture (C58),
+  `ENOENT`, `EACCES`. The program is searched in `PATH` and run with
+  `execve`, so the C library's fallback to a shell cannot hide it.
+- The library gains what the agent uses: `outlog` (the instance's log in the
+  agent's own directory, bounded and rotated as S4 C96 says, cut with one
+  line for a build or a run, synced once a second, and the same cut for the
+  pod's own output), `deadline` (a run's deadline as time left on
+  `CLOCK_BOOTTIME` from the last confirmation, and the mark `deadline`),
+  `finish` (the finishing checks of stages 1 and 2a, with the list of a
+  run's files and sizes, and a typed refusal kind), `layout` (the shared
+  directory and the agent's own, and the check that the second is not
+  reachable from the application's container). Nothing is written through a
+  link or followed.
+- Reporting is by one writer thread and a bounded queue. When the agent does
+  not read output for 5 s the launcher drops only `out` frames, counts the
+  bytes, and says one line (in its own output and as an `errors` frame) when
+  sending goes on; `stop_result` and `signal_refused` go before queued
+  output, are never dropped and have no timeout, and the read half of the
+  socket is never closed, so a `stop` works after any stall. The connection
+  is closed for writing only when a write fails. The output log syncs
+  without holding the lock that appends take.
+- `signal_refused` and `stop_result.refused` carry `EPERM` or `EACCES`: AppArmor
+  answers a denied signal with `EACCES`.
+- `stop_result` is truthful: `term_sent` and `kill_sent` are true only when a
+  process was sent that signal (not merely not refused); a stop that comes
+  after the workload ended is answered `{false, false, true}`. Each signal is
+  sent once (as the first process of the pid namespace one `kill(-1)`;
+  otherwise one `killpg`, and the first process only if it left its group).
+- The start reports its own failures: a helper that dies or fails before
+  `execve` (or does not answer in 60 s) is `exec_failed` with `ESTART`,
+  `ESTARTTIMEOUT` or the failing call's errno, never `started`. `ESTART`
+  and `ESTARTTIMEOUT` are the launcher's own start faults, not faults of the
+  image.
+- A `stop` that comes before `env` is answered `stop_result{ended: true}`
+  and then `ended{code: 143}`, the chosen mark of a stop that found nothing
+  to stop. A grace longer than one hour is capped to one hour, and the
+  launcher says the capped value. The values of the environment held by the
+  launcher are overwritten after the start (the wire reader's frame buffer
+  and the standard library's copy cannot be reached).
+- `packaging/kubernetes/openseat-content-1.apparmor`: containerd v2.0.4's
+  default profile for containers (the daemon's profile rendered as
+  `unconfined`; the rules for `runc` and `crun`, which the runtime's own
+  `TERM` and `KILL` need, kept) with two deliberate changes: `abi <abi/3.0>,`
+  (containerd's own text has none; it makes signals mediated whatever the
+  parser's default, and needs `apparmor_parser` 3.0 or later: the 2.13 of
+  Ubuntu 20.04 and Debian 11 rejects it, and the node is then not labelled)
+  and ONE added rule for signals among the
+  processes of the label `openseat-content-1//&unconfined`. The rule for
+  tracing is not widened. A test compares the text line by line with
+  containerd's rendering. The host test `host_launcher_apparmor` loads it
+  and shows the cases of C49 on a machine with AppArmor, after a control
+  that shows that signals are mediated; it is skipped by name where
+  `OPENSEAT_SKIP_HOST_TESTS=1`.
+
 ### The trait for a remote kind (stage 6, piece 6.0-A; C21, C22, C23)
 
 - `Backend::connect` and `DynBackend::connect` return a boxed duplex byte
