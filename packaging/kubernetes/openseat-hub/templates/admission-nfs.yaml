@@ -1,15 +1,19 @@
 {{- /*
 C54, the second precondition of NFS without root squashing: a rule over the
-whole cluster, not the content namespace. A pod anywhere with an inline
-`nfs` volume (or a CSI volume with a `server` attribute) naming the shared
-volume's server could act on it as any user, root included, once a node
-masquerades its traffic; and so could a persistent volume naming it, other
-than the chart's own two. The Hub cannot read this rule (it has no
+whole cluster, not the content namespace. It is an allow-list. A pod
+anywhere that mounts NFS by an inline volume could act on the export as any
+user, root included, once a node masquerades its traffic; and so could a
+persistent volume of type NFS, or of an NFS CSI driver, that names the
+server. The server is not matched by its name: an address has many spellings
+(decimal, hexadecimal, a trailing dot, an IPv6 form) and a name can point
+anywhere, so every NFS volume is refused except the chart's own two, the
+exact servers of `nfsGuard.allowedOtherServers` and the persistent volumes
+of `nfsGuard.allowedVolumes`. The Hub cannot read this rule (it has no
 cluster-scoped right), so `check` shows it as a precondition, not verified.
 */ -}}
-{{- if and .Values.nfsGuard.enabled (ne (include "openseat.nfsServers" .) "[]") }}
+{{- if .Values.nfsGuard.enabled }}
 {{- $full := include "openseat.fullname" . }}
-{{- $servers := include "openseat.nfsServers" . }}
+{{- $g := .Values.nfsGuard }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -26,11 +30,10 @@ spec:
         resources: ["pods"]
   validations:
     - expression: |-
-        !has(object.spec.volumes) || !object.spec.volumes.exists(v,
-          (has(v.nfs) && v.nfs.server in {{ $servers }}) ||
-          (has(v.csi) && has(v.csi.volumeAttributes) && 'server' in v.csi.volumeAttributes &&
-            v.csi.volumeAttributes['server'] in {{ $servers }}))
-      message: "a pod may not mount the shared NFS export by an inline volume: the claim of the chart is the only way (C54)"
+        !has(object.spec.volumes) || object.spec.volumes.all(v,
+          (!has(v.nfs) || v.nfs.server in {{ toJson $g.allowedOtherServers }}) &&
+          (!has(v.csi) || !(v.csi.driver in {{ toJson $g.csiDrivers }})))
+      message: "a pod may not mount NFS by an inline volume: use a claim (C54)"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -59,9 +62,9 @@ spec:
         resources: ["persistentvolumes"]
   validations:
     - expression: |-
-        !((has(object.spec.nfs) && object.spec.nfs.server in {{ $servers }}) ||
-          (has(object.spec.csi) && has(object.spec.csi.volumeAttributes) && 'server' in object.spec.csi.volumeAttributes &&
-            object.spec.csi.volumeAttributes['server'] in {{ $servers }})) ||
+        (!has(object.spec.nfs) && !(has(object.spec.csi) && object.spec.csi.driver in {{ toJson $g.csiDrivers }})) ||
+        object.metadata.name in {{ toJson $g.allowedVolumes }} ||
+        (has(object.spec.nfs) && object.spec.nfs.server in {{ toJson $g.allowedOtherServers }}) ||
         (has(object.spec.claimRef) && has(object.spec.claimRef.namespace) && has(object.spec.claimRef.name) &&
           ((object.metadata.name == '{{ include "openseat.pvContent" . }}' &&
               object.spec.claimRef.namespace == '{{ .Values.content.namespace }}' &&
@@ -69,7 +72,7 @@ spec:
            (object.metadata.name == '{{ include "openseat.pvHub" . }}' &&
               object.spec.claimRef.namespace == '{{ .Release.Namespace }}' &&
               object.spec.claimRef.name == '{{ include "openseat.hubClaim" . }}')))
-      message: "a persistent volume may not name the shared NFS export except the two the chart makes for the Hub's and the content namespace (C54)"
+      message: "a persistent volume of NFS or of an NFS CSI driver is refused unless it is one of the chart's two, or listed in nfsGuard.allowedVolumes or by an exact server in nfsGuard.allowedOtherServers (C54)"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

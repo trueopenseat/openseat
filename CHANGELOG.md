@@ -43,14 +43,22 @@ See the status and the known limitations in the [README](./README.md).
 - `tests/cluster/kubernetes/chart-tests.sh`: installs the chart into a pair
   of test namespaces on a real cluster and shows one `PASS`, `FAIL` or `SKIP`
   line for each item of the proof, then a summary; it removes what it made.
-  Run against a Kubernetes 1.37.4 API server and controller manager (no
-  nodes) it passed every case that needs no node.
+  It has run on a single-node k3s 1.37.3 cluster with AppArmor and on a
+  Kubernetes 1.37.4 API server and controller manager.
 - `docs/kubernetes.md`: installing; NFS without root squashing and its
   preconditions, with the firewall rule that drops forwarded traffic to the
   server; the agent's CPU; what the network rules do not cover; loading the
-  profile and labelling the nodes. The Hub does not read the keys
-  `apparmor_profile` and `agent_cpu_limit` yet: the chart writes them only
-  when they are not the defaults.
+  profile and labelling the nodes.
+- The NFS rule is an allow-list: every inline NFS volume, NFS persistent
+  volume and NFS-CSI volume is refused except the chart's two and what
+  `nfsGuard.allowedOtherServers` and `nfsGuard.allowedVolumes` name. The mount
+  rule admits one exact sub-path form for each directory of the layout.
+  More rules: `runAsGroup`, the seccomp profile, host namespaces and
+  privileges, `supplementalGroupsPolicy`, no runtime class.
+- `openseat-types`: `[server] state_dir` (where `hub.db` is; default
+  `data_dir`), and the `kubernetes` entry's `apparmor_profile` (default
+  `openseat-content-1`) and `agent_cpu_limit` (a Kubernetes quantity of at
+  least one CPU), parsed and checked.
 
 ### The agent's network side (stage 6, piece 6.1-A1; C27, C28, C32, C49, C51, C52, C53, C55, C62)
 

@@ -34,6 +34,8 @@ kind: PersistentVolumeClaim
 metadata:
   name: {{ .Values.content.volumeClaim }}
   namespace: {{ .Values.content.namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
   labels:
     {{- include "openseat.labels" . | nindent 4 }}
 spec:
@@ -71,6 +73,8 @@ kind: PersistentVolumeClaim
 metadata:
   name: {{ include "openseat.hubClaim" . }}
   namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
   labels:
     {{- include "openseat.labels" . | nindent 4 }}
 spec:

@@ -16,6 +16,7 @@ data:
     hub_host = {{ $h.hubHost | quote }}
     listen = "0.0.0.0:{{ $h.listenPort }}"
     data_dir = {{ $h.dataDir | quote }}
+    state_dir = {{ $h.stateDir | quote }}
     keys_dir = {{ include "openseat.keysDir" . | quote }}
     trusted_proxies = {{ toJson $h.trustedProxies }}
     {{- with $h.serverExtra }}
@@ -54,7 +55,7 @@ data:
     apparmor_profile = {{ $c.apparmorProfile | quote }}
     {{- end }}
     {{- if $c.agentCpuLimit }}
-    agent_cpu_limit = {{ toString $c.agentCpuLimit }}
+    agent_cpu_limit = {{ toString $c.agentCpuLimit | quote }}
     {{- end }}
     {{- with $c.extraBackendConfig }}
     {{- . | nindent 4 }}

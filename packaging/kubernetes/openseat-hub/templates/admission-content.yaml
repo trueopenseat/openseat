@@ -91,7 +91,7 @@ spec:
         variables.containers.all(c, !has(c.volumeMounts) ||
           c.volumeMounts.all(m, !has(m.subPathExpr) &&
             (!(m.name in variables.claimVolumes) ||
-              (has(m.subPath) && m.subPath.matches(r'{{ $c.subPathPattern }}')))))
+              (has(m.subPath) && m.subPath.matches(r'{{ $c.subPathPattern | replace "N" "[A-Za-z0-9][A-Za-z0-9._-]*" }}')))))
       message: "the shared volume is mounted only by sub-directory (subPath, never subPathExpr), under the prefixes of the design's section 5"
       reason: Forbidden
     # No secret in the environment.
@@ -100,6 +100,51 @@ spec:
           (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) &&
           (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef))))
       message: "a content pod takes no secret into its environment"
+      reason: Forbidden
+    # The one group a process runs as is the volume's, or none is set.
+    - expression: |-
+        (!has(object.spec.securityContext) || !has(object.spec.securityContext.runAsGroup) ||
+          object.spec.securityContext.runAsGroup == {{ $c.volumeGroup }}) &&
+        variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.runAsGroup) ||
+          c.securityContext.runAsGroup == {{ $c.volumeGroup }})
+      message: "runAsGroup, where set, is the volume's group {{ $c.volumeGroup }}"
+      reason: Forbidden
+    {{- if semverCompare ">=1.33.0-0" .Capabilities.KubeVersion.Version }}
+    # Supplementary groups are the pod's own, not those the image adds.
+    - expression: |-
+        !has(object.spec.securityContext) || !has(object.spec.securityContext.supplementalGroupsPolicy) ||
+        object.spec.securityContext.supplementalGroupsPolicy == 'Strict'
+      message: "supplementalGroupsPolicy, where set, is Strict"
+      reason: Forbidden
+    {{- end }}
+    # The runtime's default system-call filter, at pod level, and the same
+    # or none in a container.
+    - expression: |-
+        has(object.spec.securityContext) && has(object.spec.securityContext.seccompProfile) &&
+        object.spec.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+        variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.seccompProfile) ||
+          c.securityContext.seccompProfile.type == 'RuntimeDefault')
+      message: "the seccomp profile of every container is RuntimeDefault, set at pod level"
+      reason: Forbidden
+    # The cluster's Pod Security level says these too; they are repeated here
+    # so that the rules hold if the namespace's labels are changed.
+    - expression: |-
+        (!has(object.spec.hostNetwork) || !object.spec.hostNetwork) &&
+        (!has(object.spec.hostPID) || !object.spec.hostPID) &&
+        (!has(object.spec.hostIPC) || !object.spec.hostIPC)
+      message: "a content pod uses no host namespace"
+      reason: Forbidden
+    - expression: |-
+        variables.containers.all(c, has(c.securityContext) &&
+          has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false &&
+          (!has(c.securityContext.privileged) || !c.securityContext.privileged) &&
+          (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)) &&
+          (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default'))
+      message: "every container sets allowPrivilegeEscalation: false, is not privileged, adds no capability and keeps the default procMount"
+      reason: Forbidden
+    - expression: |-
+        !has(object.spec.runtimeClassName) || object.spec.runtimeClassName in {{ toJson $c.allowedRuntimeClasses }}
+      message: "a content pod names no runtime class{{ if $c.allowedRuntimeClasses }} but those of content.allowedRuntimeClasses{{ end }}"
       reason: Forbidden
     # The configured AppArmor profile only, at pod and container level (C49).
     - expression: |-

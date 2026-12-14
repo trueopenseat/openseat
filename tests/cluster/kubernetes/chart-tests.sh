@@ -100,7 +100,9 @@ aa_name=openseat-content-1
 aa_label="apparmor.openseat.io/$aa_name"
 node=
 loaded_by_us=no
-labelled_by_us=no
+node_touched=no
+orig_present=no
+orig_value=
 
 # --- Cleanup, whatever happens ------------------------------------------
 cleanup() {
@@ -110,7 +112,14 @@ cleanup() {
         echo "INFO kept: release $rel, namespaces $ns_hub $ns_content $ns_other (work $work)"
     else
         kubectl delete pod --all -n "$ns_content" --wait=false >/dev/null 2>&1
-        [ -n "$node" ] && [ "$labelled_by_us" = yes ] && kubectl label node "$node" "$aa_label-" >/dev/null 2>&1
+        if [ -n "$node" ] && [ "$node_touched" = yes ]; then
+            # Put the node's label back as it was before the test.
+            if [ "$orig_present" = yes ]; then
+                kubectl label node "$node" "$aa_label=$orig_value" --overwrite >/dev/null 2>&1
+            else
+                kubectl label node "$node" "$aa_label-" >/dev/null 2>&1
+            fi
+        fi
         [ "$loaded_by_us" = yes ] && "$loader" --unload "$profile_file" >/dev/null 2>&1
         helm uninstall "$rel" -n "$ns_hub" >/dev/null 2>&1
         kubectl delete namespace "$ns_hub" "$ns_content" "$ns_other" --wait=true --timeout=120s >/dev/null 2>&1
@@ -143,6 +152,9 @@ storage:
   nfs:
     server: "$nfs_server"
     path: "$nfs_path"
+nfsGuard:
+  allowedOtherServers: ["198.51.100.77"]
+  allowedVolumes: ["$rel-allowed-pv"]
 EOF
 cat >"$work/hub-values.yaml" <<EOF
 hub:
@@ -160,6 +172,8 @@ else
 fi
 
 kc create namespace "$ns_hub" >/dev/null 2>&1
+# The Hub's namespace is labelled Pod Security restricted (docs/kubernetes.md).
+kc label namespace "$ns_hub" pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null 2>&1
 kc create namespace "$ns_other" >/dev/null 2>&1
 if out=$(helm install "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" 2>&1); then
     ok "helm install into the namespace pair"
@@ -196,8 +210,8 @@ ${P_SPEC-}
     runAsNonRoot: true
 ${P_RUNASUSER-    runAsUser: ${P_UID:-$uid}}
     supplementalGroups: [${P_GROUP:-$group}]
-    seccompProfile:
-      type: RuntimeDefault
+${P_SECCOMP-    seccompProfile:
+      type: RuntimeDefault}
 ${P_APPARMOR-    appArmorProfile:
       type: Localhost
       localhostProfile: $aa_name}
@@ -263,18 +277,22 @@ v_claim_whole() {
     P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: openseat-data')
     P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data')
 }
-v_claim_sub_ok() {
-    P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: openseat-data')
-    P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data\n      subPath: spaces/s1/data')
-}
-v_claim_sub_other() {
-    P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: openseat-data')
-    P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data\n      subPath: etc/passwd-dir')
-}
-v_claim_sub_deep() {
-    P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: openseat-data')
-    P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data\n      subPath: spaces/s1/data/evil')
-}
+claim_volume() { P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: openseat-data'); }
+sub_path() { claim_volume; P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data\n      subPath: %s' "$1"); }
+v_sub_spaces_data() { sub_path spaces/s1/data; }
+v_sub_bundle() { sub_path bundles/s1/b1; }
+v_sub_env() { sub_path envs/0123abcd.2; }
+v_sub_log() { sub_path logs/instances/i1.log; }
+v_sub_run_output() { sub_path runs/r1/output; }
+v_sub_run_work() { sub_path runs/r1/work; }
+v_sub_other() { sub_path etc/passwd-dir; }
+v_sub_deep() { sub_path spaces/s1/data/evil; }
+v_sub_space_whole() { sub_path spaces/s1; }
+v_sub_logs_whole() { sub_path logs/instances; }
+v_sub_run_whole() { sub_path runs/r1; }
+v_sub_env_data() { sub_path envs/0123abcd/data; }
+v_sub_dotdot() { sub_path spaces/../s1/data; }
+v_sub_root() { sub_path ''; }
 v_claim_expr() {
     P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: openseat-data')
     P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data\n      subPathExpr: $(POD_NAME)')
@@ -303,6 +321,44 @@ v_fsgroup() { P_POD_SC='    fsGroup: 99000'; }
 v_fsgroup_policy() { P_POD_SC=$(printf '    fsGroup: 99000\n    fsGroupChangePolicy: OnRootMismatch'); }
 v_hostusers_false() { P_SPEC='  hostUsers: false'; }
 v_hostpid() { P_SPEC='  hostPID: true'; }
+v_hostnetwork() { P_SPEC='  hostNetwork: true'; }
+v_group_run() { P_POD_SC='    runAsGroup: 12345'; }
+v_group_run_container() { P_CSC='      runAsGroup: 0'; }
+v_group_run_ok() { P_POD_SC="    runAsGroup: $group"; }
+v_policy_strict() { P_POD_SC='    supplementalGroupsPolicy: Strict'; }
+v_policy_merge() { P_POD_SC='    supplementalGroupsPolicy: Merge'; }
+v_seccomp_unconfined() { P_SECCOMP=$(printf '    seccompProfile:\n      type: Unconfined'); }
+v_seccomp_localhost() { P_SECCOMP=$(printf '    seccompProfile:\n      type: Localhost\n      localhostProfile: x.json'); }
+v_seccomp_none() { P_SECCOMP=' '; }
+v_seccomp_container() { P_CSC=$(printf '      seccompProfile:\n        type: Unconfined'); }
+v_uid_container() { P_CSC='      runAsUser: 5'; }
+v_init_uid() { P_SPEC='  initContainers:
+  - name: init
+    image: '$image'
+    command: ["true"]
+    securityContext:
+      runAsUser: 5
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]'; }
+v_env_from_secret() { P_CEXTRA=$(printf '    envFrom:\n    - secretRef:\n        name: x'); }
+v_no_escalation_flag() { P_CSC='      allowPrivilegeEscalation: true'; }
+v_projected() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: p\n    projected:\n      sources:\n      - serviceAccountToken:\n          path: t\n          expirationSeconds: 3600')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: p\n      mountPath: /p')
+}
+v_configmap() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: c\n    configMap:\n      name: x')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: c\n      mountPath: /c')
+}
+v_csi() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: c\n    csi:\n      driver: csi.example.com')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: c\n      mountPath: /c')
+}
+v_image_volume() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: i\n    image:\n      reference: registry.example.com/openseat-allowed/x@sha256:%s' "$digest64")
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: i\n      mountPath: /i')
+}
 v_hostpath() {
     P_VOLUMES=$(printf '  volumes:\n  - name: h\n    hostPath:\n      path: /\n      type: Directory')
     P_MOUNTS=$(printf '    volumeMounts:\n    - name: h\n      mountPath: /h')
@@ -440,7 +496,13 @@ fi
 admitted "a pod that meets every rule is admitted (administrator)" admin v_good
 admitted "a pod that meets every rule is admitted (the Hub's account)" hub v_good
 admitted "an image of an allowed repository by digest is admitted" admin v_image_allowed
-admitted "a sub-directory of the claim under a prefix of section 5 is admitted" admin v_claim_sub_ok
+admitted "layout: spaces/<space>/data is admitted" admin v_sub_spaces_data
+admitted "layout: bundles/<space>/<bundle> is admitted" hub v_sub_bundle
+admitted "layout: envs/<tree> is admitted" admin v_sub_env
+admitted "layout: logs/instances/<id>.log is admitted" admin v_sub_log
+admitted "layout: runs/<run>/output is admitted" admin v_sub_run_output
+admitted "layout: runs/<run>/work is admitted" admin v_sub_run_work
+admitted "runAsGroup of the volume's group is admitted" admin v_group_run_ok
 refused "rule: not root (Pod Security)" 'violates PodSecurity' admin v_uid0
 refused "rule: host PID (Pod Security)" 'violates PodSecurity' admin v_hostpid
 refused "rule: a host path (Pod Security)" 'violates PodSecurity' admin v_hostpath
@@ -453,8 +515,13 @@ refused "rule: an image of another repository" 'every image must be' hub v_image
 refused "rule: an image of a neighbouring repository (prefix ends with /)" 'every image must be' admin v_image_neighbour
 refused "rule: an init container with another image" 'every image must be' admin v_init_bad_image
 refused "rule: the claim mounted whole" 'mounted only by sub-directory' hub v_claim_whole
-refused "rule: a sub-directory under another prefix" 'mounted only by sub-directory' admin v_claim_sub_other
-refused "rule: a sub-directory beneath a writable directory" 'mounted only by sub-directory' admin v_claim_sub_deep
+refused "layout: a sub-directory under another prefix" 'mounted only by sub-directory' admin v_sub_other
+refused "layout: a sub-directory beneath a writable directory" 'mounted only by sub-directory' admin v_sub_deep
+refused "layout: spaces/<space> whole (a parent)" 'mounted only by sub-directory' admin v_sub_space_whole
+refused "layout: logs/instances whole (a parent)" 'mounted only by sub-directory' admin v_sub_logs_whole
+refused "layout: runs/<run> whole (a parent)" 'mounted only by sub-directory' admin v_sub_run_whole
+refused "layout: envs/<tree>/data (beneath a tree)" 'mounted only by sub-directory' admin v_sub_env_data
+refused "layout: a path with .." 'must not contain' admin v_sub_dotdot
 refused "rule: subPathExpr" 'mounted only by sub-directory' hub v_claim_expr
 refused "rule: another claim" 'only emptyDir volumes and the claim' admin v_claim_other
 refused "rule: a secret volume" 'only emptyDir volumes and the claim' hub v_secret_volume
@@ -472,6 +539,28 @@ refused "rule: shareProcessNamespace false (not set at all)" 'shareProcessNamesp
 refused "rule: fsGroup" 'fsGroup and fsGroupChangePolicy must not be set' hub v_fsgroup
 refused "rule: fsGroup with fsGroupChangePolicy" 'fsGroup and fsGroupChangePolicy must not be set' admin v_fsgroup_policy
 refused "rule: hostUsers false" 'hostUsers must not be false' hub v_hostusers_false
+refused "rule: hostNetwork" 'forbidden' admin v_hostnetwork
+refused "rule: allowPrivilegeEscalation true" 'forbidden' admin v_no_escalation_flag
+refused "rule: runAsGroup of another group (pod level)" 'runAsGroup, where set' hub v_group_run
+refused "rule: runAsGroup 0 (container level)" 'runAsGroup, where set' admin v_group_run_container
+refused "rule: a container's user id out of range under a good pod level" 'every user id must be set' admin v_uid_container
+refused "rule: an init container's user id out of range" 'every user id must be set' admin v_init_uid
+refused "rule: envFrom a secret" 'takes no secret into its environment' admin v_env_from_secret
+refused "rule: a projected service account token volume" 'only emptyDir volumes and the claim' admin v_projected
+refused "rule: a config map volume" 'only emptyDir volumes and the claim' admin v_configmap
+refused "rule: an inline CSI volume" 'only emptyDir volumes and the claim' admin v_csi
+refused "rule: an image volume" 'forbidden' admin v_image_volume
+refused "rule: seccomp unconfined at pod level" 'forbidden' admin v_seccomp_unconfined
+refused "rule: no seccomp profile at pod level" 'seccomp' admin v_seccomp_none
+refused "rule: a Localhost seccomp profile (Pod Security admits it)" 'seccomp profile of every container' admin v_seccomp_localhost
+refused "rule: seccomp unconfined at container level" 'forbidden' admin v_seccomp_container
+case "$(kc version 2>/dev/null | sed -n 's/^Server Version: v1\.\([0-9]*\).*/\1/p')" in
+''|[0-9]|1[0-9]|2[0-9]|3[0-2])
+    skipped "rule: supplementalGroupsPolicy Merge" "the cluster is older than 1.33" ;;
+*)
+    admitted "supplementalGroupsPolicy Strict is admitted" admin v_policy_strict
+    refused "rule: supplementalGroupsPolicy Merge" 'supplementalGroupsPolicy' admin v_policy_merge ;;
+esac
 
 # An ephemeral container, added by an administrator (C61). The pod it is
 # added to is a good pod that no node can take (a selector nothing meets).
@@ -498,12 +587,19 @@ if ( eval "$never"; emit_pod ) | kc create -f - >/dev/null 2>"$work/eph.err"; th
     else
         skipped "the same ephemeral container is admitted outside the content namespace (control)" "the control pod could not be made"
     fi
+    # An UPDATE is judged too: setting the image of a running pod.
+    out=$(kc patch pod target -n "$ns_content" --type=strategic -p "{\"spec\":{\"containers\":[{\"name\":\"app\",\"image\":\"registry.example.com/other/x@sha256:$digest64\"}]}}" 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'every image must be'; then
+        ok "setting another image on an existing pod (an UPDATE) is refused"
+    else
+        bad "setting another image on an existing pod (an UPDATE) is refused" "$(first_line "$out")"
+    fi
     kc delete pod target -n "$ns_content" --wait=false >/dev/null 2>&1
 else
     bad "an ephemeral container with the agent's image is refused, as an administrator" "the pod to add it to was refused: $(first_line "$(cat "$work/eph.err")")"
 fi
 
-# --- The cluster-wide rules against NFS (C54) ---------------------------------------
+# --- The cluster-wide rules against NFS (C54): an allow-list ---------------------------
 nfs_pod() { # NAMESPACE SERVER
     cat <<EOF
 apiVersion: v1
@@ -526,17 +622,27 @@ spec:
       path: /export
 EOF
 }
-out=$(nfs_pod "$ns_other" "$nfs_server" | kc create --dry-run=server -f - 2>&1)
-if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'mount the shared NFS export by an inline volume'; then
-    ok "a pod in another namespace with an inline nfs volume naming the server is refused"
-else
-    bad "a pod in another namespace with an inline nfs volume naming the server is refused" "$(first_line "$out")"
-fi
+nfs_pod_refused() { # SERVER LABEL
+    local out
+    out=$(nfs_pod "$ns_other" "$1" | kc create --dry-run=server -f - 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'mount NFS by an inline volume'; then
+        ok "an inline nfs volume naming $2 is refused"
+    else
+        bad "an inline nfs volume naming $2 is refused" "$(first_line "$out")"
+    fi
+}
+nfs_pod_refused "$nfs_server" "the server (in another namespace)"
+nfs_pod_refused "nfs-alias.example.com" "an alias name"
+nfs_pod_refused "3221225994" "the server's address in decimal"
+nfs_pod_refused "0xc000020a" "the server's address in hexadecimal"
+nfs_pod_refused "$nfs_server." "the server's address with a trailing dot"
+nfs_pod_refused "::ffff:$nfs_server" "the server's address as an IPv6 form"
+nfs_pod_refused "198.51.100.77." "an allowed server with a trailing dot (exact strings only)"
 out=$(nfs_pod "$ns_other" "198.51.100.77" | kc create --dry-run=server -f - 2>&1)
 if [ $? -eq 0 ]; then
-    ok "an inline nfs volume naming another server is admitted (control)"
+    ok "an inline nfs volume naming an exact server of nfsGuard.allowedOtherServers is admitted (control)"
 else
-    bad "an inline nfs volume naming another server is admitted (control)" "$(first_line "$out")"
+    bad "an inline nfs volume naming an exact server of nfsGuard.allowedOtherServers is admitted (control)" "$(first_line "$out")"
 fi
 pv_manifest() { # NAME SERVER [CLAIM_NAMESPACE CLAIM_NAME]
     cat <<EOF
@@ -558,24 +664,58 @@ EOF
         printf '  claimRef:\n    namespace: %s\n    name: %s\n' "$3" "$4"
     fi
 }
-out=$(pv_manifest "$rel-other-pv" "$nfs_server" | kc create --dry-run=server -f - 2>&1)
-if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'may not name the shared NFS export'; then
-    ok "a persistent volume naming the server is refused"
-else
-    bad "a persistent volume naming the server is refused" "$(first_line "$out")"
-fi
+pv_csi_manifest() { # NAME ATTRIBUTE_KEY
+    cat <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: $1
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  csi:
+    driver: nfs.csi.k8s.io
+    volumeHandle: "$nfs_server#export#share"
+    volumeAttributes:
+      $2: "$nfs_server"
+      share: /export
+EOF
+}
+pv_refused() { # LABEL
+    local out
+    out=$(kc create --dry-run=server -f - 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'persistent volume of NFS or of an NFS CSI driver is refused'; then
+        ok "$1 is refused"
+    else
+        bad "$1 is refused" "$(first_line "$out")"
+    fi
+}
+pv_refused "a persistent volume naming the server" < <(pv_manifest "$rel-other-pv" "$nfs_server")
+pv_refused "a persistent volume naming an alias of the server" < <(pv_manifest "$rel-alias-pv" "nfs-alias.example.com")
+pv_refused "a persistent volume naming the server in decimal" < <(pv_manifest "$rel-decimal-pv" "3221225994")
+pv_refused "a persistent volume of the NFS CSI driver" < <(pv_csi_manifest "$rel-csi-pv" server)
+pv_refused "a persistent volume of the NFS CSI driver with the key spelt Server" < <(pv_csi_manifest "$rel-csi-pv2" Server)
 # The chart's own name exists already: ask by an update, not a create.
 out=$(pv_manifest "$full-content" "$nfs_server" "$ns_other" "openseat-data" | kc replace --dry-run=server -f - 2>&1)
-if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'may not name the shared NFS export'; then
+if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'persistent volume of NFS or of an NFS CSI driver is refused'; then
     ok "the chart's volume pointed at another claim is refused"
 else
     bad "the chart's volume pointed at another claim is refused" "$(first_line "$out")"
 fi
 out=$(pv_manifest "$rel-other-pv" "198.51.100.77" | kc create --dry-run=server -f - 2>&1)
 if [ $? -eq 0 ]; then
-    ok "a persistent volume naming another server is admitted (control)"
+    ok "a persistent volume naming an exact server of nfsGuard.allowedOtherServers is admitted (control)"
 else
-    bad "a persistent volume naming another server is admitted (control)" "$(first_line "$out")"
+    bad "a persistent volume naming an exact server of nfsGuard.allowedOtherServers is admitted (control)" "$(first_line "$out")"
+fi
+out=$(pv_manifest "$rel-allowed-pv" "nfs-alias.example.com" | kc create --dry-run=server -f - 2>&1)
+if [ $? -eq 0 ]; then
+    ok "a persistent volume listed in nfsGuard.allowedVolumes is admitted (control)"
+else
+    bad "a persistent volume listed in nfsGuard.allowedVolumes is admitted (control)" "$(first_line "$out")"
 fi
 
 # --- AppArmor: the profile loaded and the node labelled (C49, Q110) --------------------
@@ -584,6 +724,11 @@ if [ -n "${OPENSEAT_TEST_NODE:-}" ]; then
     node=$OPENSEAT_TEST_NODE
 elif [ "$(printf '%s\n' "$nodes" | grep -c .)" = 1 ]; then
     node=$nodes
+fi
+if [ -n "$node" ]; then
+    # What the node's label was, to put it back at the end.
+    cur=$(kc get node "$node" -o jsonpath="{.metadata.labels.apparmor\.openseat\.io/$aa_name}" 2>/dev/null)
+    if [ -n "$cur" ]; then orig_present=yes; orig_value=$cur; fi
 fi
 
 wait_phase() { # NAME SECONDS PHASE : 0 when the pod reaches the phase
@@ -594,67 +739,110 @@ wait_phase() { # NAME SECONDS PHASE : 0 when the pod reaches the phase
     done
     return 1
 }
+pod_events() { # NAME
+    kc get events -n "$ns_content" --field-selector "involvedObject.name=$1" \
+        -o jsonpath='{range .items[*]}{.reason}: {.message}{"\n"}{end}' 2>&1 | tail -n 4
+}
+
+# Each case that needs the profile sets its own precondition: loaded, and the
+# node labelled; and the case that needs it gone unloads it itself.
+profile_is_loaded() { grep -q "^$aa_name (" /sys/kernel/security/apparmor/profiles 2>/dev/null; }
+can_load=yes
+reason=
+if [ "$(id -u)" != 0 ]; then can_load=no; reason="not root"; fi
+command -v apparmor_parser >/dev/null 2>&1 || { can_load=no; reason="no apparmor_parser here"; }
+ensure_loaded() {
+    profile_is_loaded && return 0
+    printf '%s\n' "$cm" >"$work/$aa_name.apparmor"
+    if out=$("$loader" "$work/$aa_name.apparmor" 2>&1); then
+        loaded_by_us=yes
+        return 0
+    fi
+    reason="the profile did not load: $(first_line "$out")"
+    return 1
+}
+ensure_labelled() {
+    node_touched=yes
+    kc label node "$node" "$aa_label=loaded" --overwrite >/dev/null 2>&1
+}
 
 if [ -z "$node" ]; then
     skipped "on an unlabelled node no content pod is placed" "the cluster has no node, or several (name one in OPENSEAT_TEST_NODE)"
     skipped "with the profile loaded and the node labelled, a content pod starts under it" "no node to use"
+    skipped "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "no node to use"
     skipped "a node that carries the label but not the profile: the kubelet refuses the pod" "no node to use"
 else
+    node_touched=yes
     kc label node "$node" "$aa_label-" >/dev/null 2>&1
     out=$( ( P_NAME=unlabelled; emit_pod ) | kc create -f - 2>&1)
     if [ $? -ne 0 ]; then
         bad "on an unlabelled node no content pod is placed" "the pod was refused: $(first_line "$out")"
     else
-        sleep 15
+        sched=
+        for i in $(seq 1 30); do
+            sched=$(kc get events -n "$ns_content" --field-selector involvedObject.name=unlabelled,reason=FailedScheduling -o name 2>/dev/null)
+            [ -n "$sched" ] && break
+            sleep 1
+        done
         placed=$(kc get pod unlabelled -n "$ns_content" -o jsonpath='{.spec.nodeName}/{.status.phase}' 2>&1)
-        if [ "$placed" = "/Pending" ]; then
-            ok "on an unlabelled node no content pod is placed"
+        if [ "$placed" = "/Pending" ] && [ -n "$sched" ]; then
+            ok "on an unlabelled node no content pod is placed (FailedScheduling)"
         else
-            bad "on an unlabelled node no content pod is placed" "node/phase: $placed"
+            bad "on an unlabelled node no content pod is placed (FailedScheduling)" "node/phase: $placed; FailedScheduling event: ${sched:-none}"
         fi
         kc delete pod unlabelled -n "$ns_content" --wait=false >/dev/null 2>&1
     fi
 
-    can_load=yes
-    reason=
-    if [ "$(id -u)" != 0 ]; then can_load=no; reason="not root"; fi
-    command -v apparmor_parser >/dev/null 2>&1 || { can_load=no; reason="no apparmor_parser here"; }
-    if [ "$can_load" = yes ] && ! grep -q "^$aa_name (" /sys/kernel/security/apparmor/profiles 2>/dev/null; then
-        # Not loaded before: load the chart's own text, and unload at the end.
-        printf '%s\n' "$cm" >"$work/$aa_name.apparmor"
-        if out=$("$loader" "$work/$aa_name.apparmor" 2>&1); then
-            loaded_by_us=yes
-        else
-            can_load=no
-            reason="the profile did not load: $(first_line "$out")"
-        fi
-    fi
-    if [ "$can_load" = no ]; then
+    if [ "$can_load" = no ] || ! ensure_loaded; then
         skipped "with the profile loaded and the node labelled, a content pod starts under it" "$reason (run on the node, as root)"
+        skipped "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "$reason (run on the node, as root)"
         skipped "a node that carries the label but not the profile: the kubelet refuses the pod" "$reason"
     else
-        kc label node "$node" "$aa_label=loaded" --overwrite >/dev/null 2>&1 && labelled_by_us=yes
+        ensure_labelled
         out=$( ( P_NAME=started; emit_pod ) | kc create -f - 2>&1)
         if [ $? -ne 0 ]; then
             bad "with the profile loaded and the node labelled, a content pod starts under it" "the pod was refused: $(first_line "$out")"
         elif wait_phase started 180 Running; then
             label=$(kc exec started -n "$ns_content" -- cat /proc/self/attr/current 2>&1)
             case "$label" in
-            "$aa_name"*) ok "with the profile loaded and the node labelled, a content pod starts under it" ;;
+            "$aa_name"*"(enforce)"*) ok "with the profile loaded and the node labelled, a content pod starts under it" ;;
             *) bad "with the profile loaded and the node labelled, a content pod starts under it" "it runs, under: $(first_line "$label")" ;;
             esac
         else
-            ev=$(kc get events -n "$ns_content" --field-selector involvedObject.name=started -o jsonpath='{range .items[*]}{.reason}: {.message}{"\n"}{end}' 2>&1 | tail -n 3)
-            bad "with the profile loaded and the node labelled, a content pod starts under it" "not running after 180 s: $(first_line "$ev")"
+            bad "with the profile loaded and the node labelled, a content pod starts under it" "not running after 180 s: $(first_line "$(pod_events started)")"
         fi
         kc delete pod started -n "$ns_content" --wait=true --timeout=60s >/dev/null 2>&1
+
+        # A sub-directory of the export, mounted by a content pod (C54).
+        if [ "$real_nfs" = no ]; then
+            skipped "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "OPENSEAT_TEST_NFS_SERVER and OPENSEAT_TEST_NFS_PATH are not set"
+        else
+            ensure_loaded && ensure_labelled
+            v_nfs_mount() { sub_path "spaces/chart-test-$rand/data"; }
+            out=$( ( v_nfs_mount; P_NAME=nfsmount; emit_pod ) | kc create -f - 2>&1)
+            if [ $? -ne 0 ]; then
+                bad "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "refused: $(first_line "$out")"
+            elif wait_phase nfsmount 180 Running; then
+                ok "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)"
+            else
+                ev=$(pod_events nfsmount)
+                hint=
+                case "$ev" in
+                *"failed to prepare subPath"*) hint=" (this is what root squashing looks like: the export must give root to the node)" ;;
+                *"access denied"*) hint=" (the export does not allow this node's address)" ;;
+                *"apparmor"*) hint=" (the profile is not loaded)" ;;
+                esac
+                bad "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "not running after 180 s$hint: $(first_line "$ev")"
+            fi
+            kc delete pod nfsmount -n "$ns_content" --wait=true --timeout=60s >/dev/null 2>&1
+        fi
 
         if [ "$loaded_by_us" = yes ]; then
             "$loader" --unload "$work/$aa_name.apparmor" >/dev/null 2>&1 && loaded_by_us=no
             out=$( ( P_NAME=notloaded; emit_pod ) | kc create -f - 2>&1)
             sleep 20
             phase=$(kc get pod notloaded -n "$ns_content" -o jsonpath='{.status.phase}/{.status.reason}/{.status.message}' 2>&1)
-            ev=$(kc get events -n "$ns_content" --field-selector involvedObject.name=notloaded -o jsonpath='{range .items[*]}{.reason}: {.message}{"\n"}{end}' 2>&1)
+            ev=$(pod_events notloaded)
             if printf '%s %s' "$phase" "$ev" | grep -q -i apparmor; then
                 ok "a node that carries the label but not the profile: the kubelet refuses the pod"
             else
@@ -664,38 +852,6 @@ else
         else
             skipped "a node that carries the label but not the profile: the kubelet refuses the pod" "the profile was loaded before the test and is left loaded"
         fi
-    fi
-fi
-
-# --- A sub-directory of the export, mounted by a content pod (C54) -----------------------
-if [ "$real_nfs" = no ]; then
-    skipped "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "OPENSEAT_TEST_NFS_SERVER and OPENSEAT_TEST_NFS_PATH are not set"
-elif [ -z "$node" ]; then
-    skipped "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "no node to use"
-else
-    sub="spaces/chart-test-$rand"
-    v_nfs_mount() {
-        P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: openseat-data')
-        P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data\n      subPath: %s' "$sub")
-        P_APPARMOR=$(printf '    appArmorProfile:\n      type: RuntimeDefault')
-        P_NODESEL='kubernetes.io/os: linux'
-    }
-    # The profile rule admits Localhost only; the mount case runs in a pod
-    # that the policy admits, so it uses the same profile as the rest.
-    v_nfs_mount_aa() { v_nfs_mount; P_APPARMOR=$(printf '    appArmorProfile:\n      type: Localhost\n      localhostProfile: %s' "$aa_name"); P_NODESEL="$aa_label: loaded"; }
-    if [ "$labelled_by_us" = yes ]; then
-        out=$( ( v_nfs_mount_aa; P_NAME=nfsmount; emit_pod ) | kc create -f - 2>&1)
-        if [ $? -ne 0 ]; then
-            bad "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "refused: $(first_line "$out")"
-        elif wait_phase nfsmount 180 Running; then
-            ok "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)"
-        else
-            ev=$(kc get events -n "$ns_content" --field-selector involvedObject.name=nfsmount -o jsonpath='{range .items[*]}{.reason}: {.message}{"\n"}{end}' 2>&1 | tail -n 3)
-            bad "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "not running after 180 s (root squashing shows as \"failed to prepare subPath\"): $(first_line "$ev")"
-        fi
-        kc delete pod nfsmount -n "$ns_content" --wait=true --timeout=60s >/dev/null 2>&1
-    else
-        skipped "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "the node is not labelled (the AppArmor cases did not run)"
     fi
 fi
 

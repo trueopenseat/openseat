@@ -46,17 +46,6 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | 
 {{- define "openseat.pvContent" -}}{{ printf "%s-content" (include "openseat.fullname" .) }}{{- end -}}
 {{- define "openseat.pvHub" -}}{{ printf "%s-hub" (include "openseat.fullname" .) }}{{- end -}}
 
-{{/* The names of the NFS server the cluster-wide rule guards. */}}
-{{- define "openseat.nfsServers" -}}
-{{- if .Values.nfsGuard.servers -}}
-{{- toJson .Values.nfsGuard.servers -}}
-{{- else if and (eq .Values.storage.mode "nfs") .Values.storage.nfs.server -}}
-{{- toJson (list .Values.storage.nfs.server) -}}
-{{- else -}}
-[]
-{{- end -}}
-{{- end -}}
-
 {{/* The Hub's image: a digest wins over a tag. */}}
 {{- define "openseat.hubImage" -}}
 {{- if .Values.hub.image.digest -}}
@@ -83,8 +72,26 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $v.content.namespace) -}}
 {{- fail "content.namespace is not a name a namespace can have" -}}
 {{- end -}}
-{{- if not (regexMatch "^[^@\\s]+@sha256:[0-9a-f]{64}$" ($v.content.agentImage | toString)) -}}
-{{- fail "content.agentImage is required, by digest: <repository>@sha256:<64 hexadecimal digits> (C26)" -}}
+{{- range $n := list $v.content.volumeClaim (include "openseat.hubClaim" .) -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $n) -}}
+{{- fail (printf "%q is not a name the cluster accepts for a claim (DNS-1123)" $n) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $v.content.backendName) -}}
+{{- fail "content.backendName is not a DNS-1123 label" -}}
+{{- end -}}
+{{- range $n := concat $v.content.imagePullSecrets $v.content.allowedRuntimeClasses $v.nfsGuard.allowedVolumes -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $n) -}}
+{{- fail (printf "%q is not a name the cluster accepts (DNS-1123)" $n) -}}
+{{- end -}}
+{{- end -}}
+{{- range $n := $v.nfsGuard.allowedOtherServers -}}
+{{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9.:_-]*$" $n) -}}
+{{- fail (printf "nfsGuard.allowedOtherServers: %q is not a server name or address" $n) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$" ($v.content.agentImage | toString)) -}}
+{{- fail "content.agentImage is required, by digest: <repository>@sha256:<64 hexadecimal digits>, lower-case letters, digits and . _ / : - only (C26)" -}}
 {{- end -}}
 {{- if not (has $v.content.architecture (list "amd64" "arm64")) -}}
 {{- fail "content.architecture must be amd64 or arm64" -}}
@@ -107,20 +114,20 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{- fail "content.volumeGroup is the group the volume is set up for, at least 1" -}}
 {{- end -}}
 {{- if $v.content.agentCpuLimit -}}
-{{- if not (regexMatch "^[1-9][0-9]*$" (toString $v.content.agentCpuLimit)) -}}
-{{- fail "content.agentCpuLimit must be at least one CPU, a whole number such as \"1\" or \"2\" (C50)" -}}
+{{- if not (regexMatch "^([1-9][0-9]*(\\.[0-9]{1,3})?|[1-9][0-9]{3,}m)$" (toString $v.content.agentCpuLimit)) -}}
+{{- fail "content.agentCpuLimit must be a Kubernetes quantity of at least one CPU: \"1\", \"2\", \"1.5\" or \"1500m\" (C50)" -}}
 {{- end -}}
 {{- end -}}
 {{- if not (regexMatch "^(runtime-default|[A-Za-z0-9][A-Za-z0-9._-]*)$" $v.content.apparmorProfile) -}}
 {{- fail "content.apparmorProfile is runtime-default or the name of a Localhost profile (C49)" -}}
 {{- end -}}
 {{- range $p := $v.content.allowedImagePrefixes -}}
-{{- if or (not (hasSuffix "/" $p)) (contains "'" $p) -}}
-{{- fail (printf "content.allowedImagePrefixes: %q must end with / (so that a prefix cannot admit a neighbour) and hold no quote (C48)" $p) -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9._/:-]*/$" $p) -}}
+{{- fail (printf "content.allowedImagePrefixes: %q must end with / (so that a prefix cannot admit a neighbour) and hold only lower-case letters, digits and . _ / : - (C48)" $p) -}}
 {{- end -}}
 {{- end -}}
 {{- range $e := $v.content.exactImages -}}
-{{- if or (contains "'" $e) (not (regexMatch "^[^@\\s]+@sha256:[0-9a-f]{64}$" $e)) -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$" $e) -}}
 {{- fail (printf "content.exactImages: %q is not <repository>@sha256:<64 hexadecimal digits>" $e) -}}
 {{- end -}}
 {{- end -}}
@@ -130,6 +137,14 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{- if not $v.network.excludedRanges -}}
 {{- fail "network.excludedRanges must list the ranges open pods must not reach: the cluster's pod, service and node ranges, 169.254.0.0/16, the storage and the database (C14)" -}}
 {{- end -}}
+{{- if and $v.network.ipv6 (not $v.network.clusterRangesV6) -}}
+{{- fail "network.clusterRangesV6 is required with network.ipv6: list the cluster's IPv6 pod, service and node ranges, so that open pods cannot reach them" -}}
+{{- end -}}
+{{- range $r := concat $v.network.excludedRanges $v.network.extraExcludedRanges -}}
+{{- if not (regexMatch "^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}$" $r) -}}
+{{- fail (printf "network.excludedRanges: %q is not an IPv4 range in CIDR form (IPv6 ranges go in network.excludedRangesV6)" $r) -}}
+{{- end -}}
+{{- end -}}
 {{- if not (has $v.storage.mode (list "nfs" "existing")) -}}
 {{- fail "storage.mode must be nfs or existing" -}}
 {{- end -}}
@@ -137,9 +152,6 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{- if or (not $v.storage.nfs.server) (not $v.storage.nfs.path) -}}
 {{- fail "storage.nfs.server and storage.nfs.path are required with storage.mode nfs" -}}
 {{- end -}}
-{{- end -}}
-{{- if and $v.nfsGuard.enabled (eq (include "openseat.nfsServers" .) "[]") (eq $v.storage.mode "nfs") -}}
-{{- fail "nfsGuard has no server to guard" -}}
 {{- end -}}
 {{- if $v.hub.enabled -}}
 {{- if not $v.hub.hubHost -}}
@@ -161,4 +173,14 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{- else -}}
 {{- printf "%s/keys" .Values.hub.stateDir -}}
 {{- end -}}
+{{- end -}}
+
+{{/* What open pods must not reach (IPv4): the operator's list, the extra
+list, and the NFS server's own address when it is an address. */}}
+{{- define "openseat.excludedV4" -}}
+{{- $l := concat .Values.network.excludedRanges .Values.network.extraExcludedRanges -}}
+{{- if and (eq .Values.storage.mode "nfs") (regexMatch "^[0-9]{1,3}(\\.[0-9]{1,3}){3}$" (toString .Values.storage.nfs.server)) -}}
+{{- $l = append $l (printf "%s/32" .Values.storage.nfs.server) -}}
+{{- end -}}
+{{- toJson (uniq $l) -}}
 {{- end -}}

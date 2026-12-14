@@ -60,9 +60,10 @@ hub:
   # Where the shared volume is mounted in the Hub's pod: `server.data_dir`.
   # The same path is the path inside content pods (design §5).
   dataDir: /var/lib/openseat
-  # The Hub's own small block volume (the SQLite file is never on the
-  # shared volume, C29) is mounted here, and the Hub's keys are made here
-  # unless `keys.existingSecret` is given.
+  # The Hub's own small block volume is mounted here. It is
+  # `server.state_dir`: the SQLite file `hub.db` is there and never on the
+  # shared volume (C29). The Hub's keys are made here too, unless
+  # `keys.existingSecret` is given.
   stateDir: /var/lib/openseat-state
   # An existing secret in the Hub's namespace whose files are the Hub's
   # keys, mounted read-only as `server.keys_dir`. Empty: the Hub makes the
@@ -76,6 +77,16 @@ hub:
       memory: 512Mi
     limits:
       memory: 2Gi
+
+  # A NetworkPolicy for the Hub's pods: in only from the Hub's own replicas
+  # and from the ingress controller's namespace, on the Hub's port. The
+  # default namespace is where k3s runs its Traefik.
+  networkPolicy:
+    enabled: true
+    ingressNamespace: kube-system
+    # More peers (`podSelector`/`namespaceSelector` entries of a
+    # NetworkPolicy `from`), for example the monitoring system.
+    extraFrom: []
 
   nodeSelector: {}
   tolerations: []
@@ -115,8 +126,8 @@ content:
   # content pod may have (design §5). The Hub's pod has it too.
   volumeGroup: 99000
   # The CPU limit of the agent's container (C50): none by default, a
-  # request of 100 m only. At least 1 where set, for namespaces whose
-  # quota demands limits ("1", "2").
+  # request of 100 m only. A Kubernetes quantity of at least one CPU where
+  # set, for namespaces whose quota demands limits ("1", "2", "1500m").
   agentCpuLimit: ""
   imagePullSecrets: []
   # A base pod definition (C16), as the text of a file of at most 64 KiB.
@@ -141,10 +152,15 @@ content:
   allowedImagePrefixes: []
   exactImages: []
 
+  # Runtime classes a content pod may name. Empty: none (the pod must not
+  # name one).
+  allowedRuntimeClasses: []
   # The sub-directories of the shared volume a pod may mount (an RE2
-  # expression, matched against the whole `subPath`): the layout of §5,
-  # one directory at a time, never beneath a directory content can write.
-  subPathPattern: '^(bundles|envs|spaces|logs|runs)/[A-Za-z0-9][A-Za-z0-9._-]*(/(data|log|out|work|[0-9]+))?$'
+  # expression, matched against the whole `subPath`): one exact form for
+  # each directory the Hub makes for a pod (docs/kubernetes.md, "The layout
+  # of the shared volume"), never a parent that content can write beneath.
+  # `N` stands for one path component.
+  subPathPattern: '^(bundles/N/N|envs/N|spaces/N/data|logs/(instances|builds|runs)/N|runs/N/(work|output))$'
 
 # --- Network rules (C14, C15, C47, C62) ---------------------------------
 network:
@@ -167,11 +183,22 @@ network:
     - 127.0.0.0/8
   # IPv6: set both for a dual-stack or IPv6 cluster. `::/0` less
   # `excludedRangesV6` is then open to open pods.
+  # More ranges, added to the list above (your storage, your database).
+  # The NFS server's own address is added as a /32 on its own.
+  extraExcludedRanges: []
+  # IPv6: set `ipv6` for a dual-stack or IPv6 cluster, and list the
+  # cluster's own IPv6 pod, service and node ranges in `clusterRangesV6`
+  # (required then). `::/0` less these is open to open pods. NodeLocal
+  # DNS (169.254.20.10) is inside the link-local range above: open pods
+  # reach the name service only by the cluster's service address.
   ipv6: false
+  clusterRangesV6: []
   excludedRangesV6:
     - fc00::/7
     - fe80::/10
     - ::1/128
+    - 64:ff9b::/96
+    - ::ffff:0:0/96
   # The cluster's name service, which open pods may ask.
   dns:
     namespace: kube-system
@@ -184,7 +211,9 @@ storage:
   # (`nfs.server`, `nfs.path`) and the two claims (content namespace and
   # Hub's namespace). `existing`: you make both claims (the content
   # namespace's has the name `content.volumeClaim`, the Hub's the name
-  # `storage.hubClaim`); the chart makes none. The volume types tried are
+  # `storage.hubClaim`), and list their persistent volumes in
+  # `nfsGuard.allowedVolumes` if they are NFS; the chart makes none. The
+  # volume types tried are
   # in docs/kubernetes.md.
   mode: nfs
   # Name of the claim in the Hub's namespace. Empty: <fullname>-shared.
@@ -206,15 +235,23 @@ storage:
 
 # --- The cluster-wide rule against NFS (C54) -----------------------------
 nfsGuard:
-  # Names the shared volume's server: a pod in any namespace with an inline
-  # `nfs` volume (or a CSI volume with a `server` attribute) naming it, and
-  # a persistent volume naming it other than the chart's two, are refused.
-  # Both an address and a name of the server go here if the nodes could
-  # use either. Empty with `storage.mode: nfs`: the server of `storage.nfs`.
-  servers: []
-  # false removes the rule. Only for a cluster that has the same rule by
-  # other means: without it the NFS export is open to any pod (C54).
+  # An allow-list over the whole cluster: every pod with an inline `nfs`
+  # volume, every persistent volume of type `nfs`, and every inline or
+  # persistent CSI volume of a driver in `csiDrivers` is refused, except the
+  # chart's own two volumes (by name and claim) and what is listed below.
+  # Matching a server by its name cannot work (an address has many spellings
+  # and a name can point anywhere), so nothing about NFS is admitted by the
+  # server it names, except the exact strings of `allowedOtherServers`.
   enabled: true
+  csiDrivers:
+    - nfs.csi.k8s.io
+  # Other NFS servers (not the shared volume's) that pods and volumes may
+  # name, exactly as written in the volume.
+  allowedOtherServers: []
+  # Names of persistent volumes that are admitted whatever they name: the
+  # operator's own volumes for the shared volume with `storage.mode:
+  # existing`, and the volumes of other NFS or NFS-CSI storage you use.
+  allowedVolumes: []
 
 # --- The Hub's service and ingress ----------------------------------------
 service:

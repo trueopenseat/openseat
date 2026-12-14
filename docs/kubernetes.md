@@ -7,13 +7,16 @@ network rules, the Hub's rights, the claims, and the AppArmor profile of
 content pods.
 
 **Status.** This is the chart of piece 6.1-E. It was tried on a Kubernetes
-1.37 API server (the rules, the rights, the policies, the volumes, the
-Hub's workload as the API server sees it) and has a test that runs on a
-real cluster (below). The `kubernetes` kind itself, which starts the pods,
-comes in the other pieces of stage 6: a Hub with a `kubernetes` entry does
-not start yet. Only Kubernetes 1.37 has been tried; the oldest minor
-release the chart should serve (1.30, where `ValidatingAdmissionPolicy`
-became generally available) has not.
+1.37 API server and controller manager (the rules, the rights, the policies,
+the volumes, the Hub's workload as the API server sees it), and its test
+(below) has run on a single-node k3s 1.37.3 cluster with AppArmor: the
+admission rules, the profile loaded and the node labelled, a pod under the
+profile, no pod on an unlabelled node, and the NFS mount. The `kubernetes`
+kind itself, which starts the pods, comes in the other pieces of stage 6: a
+Hub with a `kubernetes` entry does not start yet. Only Kubernetes 1.37 has
+been tried; the oldest minor release the chart should serve (1.30, where
+`ValidatingAdmissionPolicy` became generally available) has not, and a
+second network plug-in has not.
 
 ## What the chart installs
 
@@ -24,14 +27,16 @@ became generally available) has not.
 | The Hub's service account, and two `Role`s with their bindings | Both namespaces | The Hub's rights (below). |
 | The namespace `content.namespace` | cluster | Content pods. The Pod Security level `restricted` (enforce, audit and warn) and labels against mesh injection (`istio-injection`, `istio.io/dataplane-mode`, `kuma.io/sidecar-injection`, and the annotation `linkerd.io/inject`). |
 | Two `ValidatingAdmissionPolicy` objects with their bindings (the rules of content pods; no ephemeral container) | cluster, bound to the content namespace | What a pod in the content namespace may be. |
-| Two `ValidatingAdmissionPolicy` objects with their bindings (the rule against NFS) | cluster, bound to every namespace | Precondition 2 of NFS without root squashing. |
+| Two `ValidatingAdmissionPolicy` objects with their bindings (the rule against NFS) | cluster, bound to every namespace | Precondition 2 of NFS without root squashing: an allow-list over every NFS volume. |
 | Two `NetworkPolicy` objects | content namespace | The network rules. |
+| A `NetworkPolicy` for the Hub's pods | Hub's namespace | In only from the Hub's replicas and the ingress controller's namespace. |
 | Two persistent volumes and two claims on one NFS export (with `storage.mode: nfs`) | cluster, both namespaces | The shared volume. |
 | A claim `state` for the Hub's own small block volume (the StatefulSet's `volumeClaimTemplates`) | Hub's namespace | What is not shared. |
 | A `ConfigMap` holding the AppArmor profile's text | Hub's namespace | The loading step (below). |
 
-It runs no privileged pod, makes no `ClusterRole` and loads nothing on the
-nodes. The Hub's keys are not made by the chart: the Hub makes them at its
+The content namespace and the claims carry `helm.sh/resource-policy: keep`:
+`helm uninstall` leaves them (and so the data) in place. It runs no
+privileged pod, makes no `ClusterRole` and loads nothing on the nodes. The Hub's keys are not made by the chart: the Hub makes them at its
 first start on its own volume, or reads a secret you name
 (`hub.keys.existingSecret`).
 
@@ -70,7 +75,15 @@ helm install openseat ./packaging/kubernetes/openseat-hub \
 ```
 
 The release's namespace is the Hub's; the chart makes the content
-namespace. `helm install` stops, and says which value, when one of these
+namespace. A chart cannot label the namespace it is installed into, so
+label the Hub's namespace with the cluster's `restricted` Pod Security level
+yourself (the Hub's pod meets it):
+
+```bash
+kubectl label namespace openseat pod-security.kubernetes.io/enforce=restricted
+```
+
+ `helm install` stops, and says which value, when one of these
 is missing or cannot be right: the agent's image by digest, the capacity
 (`content.maxInstances`, `content.maxMemory`), `hub.hubHost` and the Hub's
 image, the NFS server and path (or `storage.mode: existing`), more than
@@ -109,10 +122,42 @@ each, and a refusal names it:
 | `hostUsers` is not `false` | Ids that cannot be used, and id-mapped mounts NFS refuses |
 | No ephemeral container, as an administrator too (a policy on `pods/ephemeralcontainers`) | A container with the pod's mounts that the Hub did not plan. To look into a pod, use its node |
 
+### The layout of the shared volume
+
+The mount rule admits exactly these sub-paths of the claim, one directory
+per mount, where `<name>` is one path component of letters, digits, `.`, `_`
+and `-`, not starting with `.` or `-`. This is the contract the pod builder
+(piece 6.1-C) must follow, derived from §5 of the design and from the Hub's
+own path functions (`openseat-types`, `paths.rs`). A pod never mounts a
+parent that content can write beneath, the whole of a space, a run or a log
+directory, or a directory inside an environment's tree:
+
+| Sub-path | What | By |
+| --- | --- | --- |
+| `bundles/<space>/<bundle>` | An unpacked bundle, read-only | Service and run pods |
+| `envs/<key>` or `envs/<key>.<claim>` | An environment's tree: read-only for a service or run, read-write for a build | Every kind |
+| `spaces/<space>/data` | The space's data, read-write | Service and run pods |
+| `logs/instances/<instance>.log`, `logs/builds/<name>`, `logs/runs/<name>` | A log file or the log directory of one instance, build or run (the agent's container) | Every kind |
+| `runs/<run>/work` and `runs/<run>/output` | A run's working copy and the output of one attempt | Run pods |
+
+Not admitted: `spaces/<space>`, `runs/<run>`, `logs/instances`, `logs/<kind>`
+alone, `envs/<key>/<anything>`, `held/`, `outputs/`, `moving/`, `members/`,
+`builds/` and the database. The pattern is `content.subPathPattern`, where
+`N` stands for one `<name>`; an operator changes it only together with the
+Hub.
+
 What these rules cannot stop: a pod mounting another space's
 sub-directory, because a prefix cannot tell spaces apart. That takes the
 right to create pods in the namespace, which only the Hub and the
 cluster's administrators have.
+
+**Defence in depth.** The Pod Security level of the namespace already says
+not privileged, no host namespaces, no added capabilities and no gain of
+privilege; the policy says them again (and the seccomp profile
+`RuntimeDefault`, the `procMount`, `runAsGroup` and, from Kubernetes 1.33,
+`supplementalGroupsPolicy: Strict` where set), so that they hold if someone
+changes the namespace's labels. A pod names no runtime class, except those
+of `content.allowedRuntimeClasses` (none by default).
 
 **The Hub's rights** are these, and nothing else: in the content namespace,
 `create`, `get`, `list`, `watch` and `delete` on pods, `list` on events and
@@ -134,7 +179,16 @@ cluster's pod, service and node ranges, the link-local range (cloud
 providers serve node credentials at `169.254.169.254`, and they answered
 pods in the test), the storage behind the shared volume and the database.
 The default is the private and special-use IPv4 ranges: narrow it only for
-a reason. For a cluster with IPv6 set `network.ipv6` as well.
+a reason. `network.extraExcludedRanges` adds to it (your database, your
+storage); the NFS server's own address is added as a /32 when it is an
+address. A cluster with IPv6 sets `network.ipv6` and must list its own IPv6
+pod, service and node ranges in `network.clusterRangesV6`: the chart refuses
+to render without them. The IPv6 defaults include NAT64 (`64:ff9b::/96`) and
+IPv4-mapped (`::ffff:0:0/96`). NodeLocal DNS answers on `169.254.20.10`,
+which the link-local range excludes: open pods ask the name service by the
+cluster's service address, which the policy admits, and a cluster whose pods
+are configured to use the node-local address needs a second rule of your own
+for it.
 
 **What the rules do not cover.** Network policies do not stop the cluster's
 nodes, or pods on the host network, from connecting to any port of a content
@@ -200,22 +254,43 @@ The Hub cannot read the first two and says so each time it checks:
     leave from the node, and whoever may create them on a node can use the
     export.
 2.  **The cluster-wide rule against NFS volumes, which the chart installs
-    (`nfsGuard`).** A pod in any namespace with an inline `nfs` volume (or a
-    CSI volume with a `server` attribute) naming the server, and a persistent
-    volume naming it other than the chart's two, are refused. Name every
-    address and host name the server has in `nfsGuard.servers` if the nodes
-    could mount it by more than one. A dynamic provisioner that makes
-    volumes on the same server is refused too: give it another server.
+    (`nfsGuard`).** It is an allow-list, because a server named in a
+    volume cannot be matched: an address has many spellings (decimal,
+    hexadecimal, a trailing dot, IPv6 forms) and a name can point anywhere.
+    So a pod in any namespace with an inline `nfs` volume, a persistent
+    volume of type `nfs`, and an inline or persistent CSI volume of a driver
+    in `nfsGuard.csiDrivers` (`nfs.csi.k8s.io`) are all refused, except: the
+    chart's two volumes (matched by name and claim), the exact servers in
+    `nfsGuard.allowedOtherServers`, and the persistent volumes whose names
+    are in `nfsGuard.allowedVolumes`. A dynamic provisioner that makes
+    volumes (their names are not known beforehand) is refused: give such
+    storage another way of being admitted, or do not run it in this cluster.
+    With `storage.mode: existing`, where you make the claims, list the
+    names of the persistent volumes behind them in `allowedVolumes`.
 3.  **The mount options** `nosuid,nodev` beside `vers=4.2,hard`, which the
     chart's volumes carry.
 
 NFS with root squashing is not supported, and a type of volume that has not
-been tried is not promised. On a cluster of one node, k3s's `local-path`
+been tried is not promised. With `storage.mode: existing` the chart makes no volume or claim; you make the claim `content.volumeClaim` in the content namespace and `storage.hubClaim` (default `<release>-shared`) in the Hub's, and name their persistent volumes in `nfsGuard.allowedVolumes` if they are NFS. On a cluster of one node, k3s's `local-path`
 volume was tried, with one claim shared by pods of that node; the chart
 makes no such claim (with `storage.mode: existing` you make both claims
 yourself), and two `local-path` claims are two separate volumes, so that
 the Hub and content would not see the same files. It is for tests of the
 admission rules, not for running content.
+
+**The volume's root.** The Hub's pod sets `fsGroup` to the volume's group
+with `fsGroupChangePolicy: OnRootMismatch`, because its own block volume
+(`state`) is otherwise not writable by a non-root user. On NFS the kubelet
+changes no ownership. On a driver that does, `OnRootMismatch` compares only
+the root of the volume and recurses only when it differs, so the root of the
+shared volume must already be mode `2770`, owned by the volume's group
+(`content.volumeGroup`); otherwise the first start of the Hub re-groups and
+re-modes every file of every space. Content pods set no `fsGroup` at all.
+
+**The database.** The Hub's block volume is mounted at `hub.stateDir` and is
+`[server] state_dir`: `hub.db` is there, and the keys too unless
+`hub.keys.existingSecret` names a secret. The shared volume holds no
+database.
 
 On the volume itself, files are group-writable by the volume's group
 (`content.volumeGroup`): what keeps spaces apart is that a pod has only its
@@ -257,7 +332,9 @@ sudo packaging/kubernetes/load-apparmor-profile.sh --node NODE_NAME
 This runs `apparmor_parser -r` on the profile (version 3.0 or later; the
 2.13 of Ubuntu 20.04 and Debian 11 refuses the file, and such a node must
 not be labelled), checks that the profile is loaded in enforce mode and
-labels the node `apparmor.openseat.io/openseat-content-1=loaded`. By hand
+labels the node `apparmor.openseat.io/openseat-content-1=loaded`. The label
+needs kubectl to reach the cluster as root: use `sudo -E` (to keep
+`KUBECONFIG`) or `--kubeconfig FILE`. By hand
 the same is:
 
 ```bash
@@ -282,8 +359,8 @@ processes of one container signal one another, set
 `content.apparmorProfile: runtime-default`; the admission rule then admits
 `RuntimeDefault` only. `check` tests it either way. The profile
 `openseat-content-1` is also what `apparmor_profile` defaults to in the
-backend entry; for another name the Hub's configuration needs the key (the
-chart writes it when the value is not the default).
+backend entry; for another name the chart writes the key. The same goes for
+`agent_cpu_limit`, a Kubernetes quantity of at least one CPU.
 
 ## Testing the chart on a cluster
 
@@ -297,5 +374,5 @@ ConfigMap with `load-apparmor-profile.sh` and removes it again if it loaded
 it. `OPENSEAT_TEST_NFS_SERVER` and `OPENSEAT_TEST_NFS_PATH` name an export
 that does not squash root for the node (for the case that mounts it);
 `OPENSEAT_TEST_IMAGE` an image by digest that the node can pull;
-`OPENSEAT_TEST_NODE` the node to use on a cluster of several. See the head
+`OPENSEAT_TEST_NODE` the node to use on a cluster of several. The test restores the node's AppArmor label as it found it. See the head
 of the script.

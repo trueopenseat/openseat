@@ -10,10 +10,21 @@ The profile's text is in the ConfigMap {{ include "openseat.fullname" . }}-appar
   kubectl -n {{ .Release.Namespace }} get configmap {{ include "openseat.fullname" . }}-apparmor -o jsonpath='{.data.openseat-content-1\.apparmor}' | sudo apparmor_parser -r
   kubectl label node <node> {{ include "openseat.apparmorLabel" . }}=loaded
 
-packaging/kubernetes/load-apparmor-profile.sh does both for the node it runs on.
+packaging/kubernetes/load-apparmor-profile.sh does both for the node it runs on
+(`sudo -E`, or --kubeconfig FILE, so that kubectl finds the cluster).
+
+Label the Hub's namespace too (a chart cannot label the namespace it is installed into):
+
+  kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=restricted
 See docs/kubernetes.md for NFS without root squashing, its preconditions
 (a firewall rule on the nodes that drops forwarded traffic to the server),
 the agent's CPU and what the network rules do not cover.
+{{- if eq .Values.storage.mode "existing" }}
+
+storage.mode is existing: make the claim {{ .Values.content.volumeClaim }} in {{ .Values.content.namespace }} and the claim
+{{ include "openseat.hubClaim" . }} in {{ .Release.Namespace }}. If they are NFS volumes, the cluster-wide NFS rule
+refuses their persistent volumes unless you list the volumes' names in nfsGuard.allowedVolumes.
+{{- end }}
 {{- if not .Values.nfsGuard.enabled }}
 
 WARNING: nfsGuard.enabled is false. Unless the cluster has the same rule by other

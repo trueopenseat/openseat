@@ -61,12 +61,43 @@ spec:
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
-            except:
-              {{- toYaml .Values.network.excludedRanges | nindent 14 }}
+            except: {{ include "openseat.excludedV4" . }}
     {{- if .Values.network.ipv6 }}
     - to:
         - ipBlock:
             cidr: ::/0
-            except:
-              {{- toYaml .Values.network.excludedRangesV6 | nindent 14 }}
+            except: {{ toJson (uniq (concat .Values.network.excludedRangesV6 .Values.network.clusterRangesV6)) }}
     {{- end }}
+{{- if and .Values.hub.enabled .Values.hub.networkPolicy.enabled }}
+---
+# The Hub's own pods: in only from the ingress controller's namespace (and
+# the pods in `hub.networkPolicy.extraFrom`), on the Hub's port, and from
+# the Hub's own replicas. Nothing else in the cluster reaches the Hub.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "openseat.fullname" . }}-hub
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "openseat.selectorLabels" . | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "openseat.selectorLabels" . | nindent 14 }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.hub.networkPolicy.ingressNamespace }}
+        {{- with .Values.hub.networkPolicy.extraFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.hub.listenPort }}
+{{- end }}
