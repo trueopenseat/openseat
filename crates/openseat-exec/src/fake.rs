@@ -3,7 +3,7 @@
 
 use crate::backend::unknown_instance;
 use crate::backend::{
-    Backend, BoxFuture, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
+    Backend, BoxFuture, BoxStream, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
     Environments, Established, ExitReason, HubSocketPlace, InstanceRef, ListedInstance, LogSink,
     Output, ProbeResult, Protection, ReplaceCheck, RunRef, Status,
 };
@@ -1602,10 +1602,7 @@ impl Backend for FakeBackend {
                 format!("cannot create a Hub socket directory: {e}"),
             )
         })?;
-        Ok(HubSocketPlace {
-            dir,
-            peer_uid: crate::hub_dir::own_uid(),
-        })
+        Ok(HubSocketPlace::local(dir, crate::hub_dir::own_uid()))
     }
 
     async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
@@ -1685,7 +1682,7 @@ impl Backend for FakeBackend {
         }
     }
 
-    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+    async fn connect(&self, instance: &InstanceRef) -> Result<BoxStream> {
         let handler = {
             let mut inner = self.lock();
             inner.calls.push(Call::Connect {
@@ -1709,7 +1706,7 @@ impl Backend for FakeBackend {
             )
         })?;
         tokio::spawn(handler(instance.clone(), theirs));
-        Ok(ours)
+        Ok(crate::backend::boxed(ours))
     }
 
     async fn logs(
@@ -2904,7 +2901,10 @@ mod tests {
         let caps = Backend::capabilities(&fake);
         assert_eq!(caps.output, Output::Stream);
         assert_eq!(caps.capacity, Capacity::Own);
-        assert!(crate::kinds::check_declarations(&caps).is_ok());
+        assert!(
+            crate::kinds::check_declarations(openseat_types::config::BackendKind::Process, &caps)
+                .is_ok()
+        );
         fake.update_capabilities(|caps| caps.testing_only = true);
         fake.set_protection(
             Protection::DistinctIdentity,

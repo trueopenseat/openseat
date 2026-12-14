@@ -7,6 +7,8 @@
 //!   store records; [`kinds`]: the one place that builds a kind from its
 //!   configuration; [`error`]: what they refuse with.
 //! * [`fake`]: an in-memory backend for other crates' tests.
+//! * [`fake_remote`]: the `process` kind behind a relay, as a remote kind
+//!   is, for the tests of stage 6's trait changes.
 //! * [`process`]: the testing-only backend that runs plain child processes.
 //! * [`systemd`]: the client side of the systemd backend over the root
 //!   helper.
@@ -26,6 +28,7 @@ pub mod connect;
 pub mod env;
 pub mod error;
 pub mod fake;
+pub mod fake_remote;
 pub mod hub_dir;
 pub mod kinds;
 pub mod logs;
@@ -38,10 +41,10 @@ pub mod set;
 pub mod systemd;
 
 pub use backend::{
-    Backend, BoxFuture, Capabilities, Capacity, Check, DeadlineSet, DynBackend, EnvKind,
+    Backend, BoxFuture, BoxStream, Capabilities, Capacity, Check, DeadlineSet, DynBackend, EnvKind,
     EnvironmentHold, EnvironmentRef, EnvironmentSpec, Environments, Established, ExitReason,
     FileWork, FoundImage, HubSocketPlace, ImageUse, InstanceRef, Interpreter, LastEstablished,
     ListedInstance, ListenMode, Location, LogSink, Output, ProbeResult, Protection,
-    ProtectionReport, ReplaceCheck, RunRef, Status, Storage, Work,
+    ProtectionReport, ReplaceCheck, RunRef, Status, Storage, Stream, Work, boxed,
 };
 pub use logs::{LogLine, LogStream};

@@ -6,9 +6,9 @@ use super::HubSockets;
 use openseat_exec::env::{ResolveRequest, Resolved};
 use openseat_exec::set::KindBackend;
 use openseat_exec::{
-    BoxFuture, Capabilities, Check, DynBackend, EnvironmentRef, EnvironmentSpec, Environments,
-    FoundImage, HubSocketPlace, ImageUse, InstanceRef, ListedInstance, LogSink, LogStream,
-    ProbeResult, RunRef, Status,
+    BoxFuture, BoxStream, Capabilities, Check, DynBackend, EnvironmentRef, EnvironmentSpec,
+    Environments, FoundImage, HubSocketPlace, ImageUse, InstanceRef, ListedInstance, LogSink,
+    LogStream, ProbeResult, RunRef, Status,
 };
 use openseat_types::api::hub_socket::HUB_SOCKET_ENV;
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -21,7 +21,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::UnixStream;
 
 /// Wraps one backend of the Hub. What it adds: the unit's Hub socket, bound
 /// before the start and named in `OPENSEAT_HUB_SOCKET`, released at the
@@ -38,17 +37,23 @@ impl SocketBackend {
     }
 
     /// Makes the unit's directory and binds its socket. Returns the path
-    /// the unit is given.
+    /// the unit is given; none for a relayed place (C22), where the Hub
+    /// binds nothing and the unit's kind offers the socket itself.
     async fn open(
         &self,
         space: SpaceId,
         id: &InstanceId,
         version: VersionId,
         state: Option<String>,
-    ) -> Result<PathBuf> {
+    ) -> Result<Option<PathBuf>> {
         let place: HubSocketPlace = self.inner.hub_socket_dir(space, id).await?;
+        if matches!(place, HubSocketPlace::Relayed) {
+            self.sockets.bind_relayed(id, space, version, state);
+            return Ok(None);
+        }
         self.sockets
             .bind(&place, id, space, version, state)
+            .map(Some)
             .map_err(|e| {
                 Error::new(
                     if e.kind() == std::io::ErrorKind::StorageFull {
@@ -127,10 +132,12 @@ impl DynBackend for SocketBackend {
         Box::pin(async move {
             let id = spec.instance_id.clone();
             let socket = self.open(spec.space_id, &id, spec.version_id, None).await?;
-            spec.env.insert(
-                HUB_SOCKET_ENV.to_owned(),
-                socket.to_string_lossy().into_owned(),
-            );
+            if let Some(socket) = socket {
+                spec.env.insert(
+                    HUB_SOCKET_ENV.to_owned(),
+                    socket.to_string_lossy().into_owned(),
+                );
+            }
             let started = self.inner.start(spec).await;
             if started.is_err() {
                 self.close(&id).await;
@@ -180,7 +187,7 @@ impl DynBackend for SocketBackend {
         self.inner.probe(instance, check)
     }
 
-    fn connect<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<UnixStream>> {
+    fn connect<'a>(&'a self, instance: &'a InstanceRef) -> BoxFuture<'a, Result<BoxStream>> {
         self.inner.connect(instance)
     }
 
@@ -208,10 +215,12 @@ impl DynBackend for SocketBackend {
             let socket = self
                 .open(spec.space_id, &id, spec.version_id, state)
                 .await?;
-            spec.env.insert(
-                HUB_SOCKET_ENV.to_owned(),
-                socket.to_string_lossy().into_owned(),
-            );
+            if let Some(socket) = socket {
+                spec.env.insert(
+                    HUB_SOCKET_ENV.to_owned(),
+                    socket.to_string_lossy().into_owned(),
+                );
+            }
             let started = self.inner.start_run(spec).await;
             if started.is_err() {
                 self.close(&id).await;
@@ -514,5 +523,38 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.code, ErrorCode::RequestInvalid);
         assert_eq!(fake.asked(), ["images", "plan_on_image"]);
+    }
+
+    /// [C22] A unit of a remote kind has no socket here: the wrapper binds
+    /// the unit's context and gives the unit no path, a stream pinned to
+    /// the instance is served, and the unit's end releases it.
+    #[tokio::test]
+    async fn a_relayed_place_is_bound_without_a_socket_and_released_at_the_end() {
+        use openseat_exec::fake_remote::FakeRemoteBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = openseat_types::paths::Layout::new(dir.path().join("d"), dir.path().join("r"));
+        let remote = Arc::new(FakeRemoteBackend::new(layout, Default::default()));
+        let sockets = Arc::new(HubSockets::new());
+        let backend = SocketBackend::new(remote.clone(), Arc::clone(&sockets));
+        let (space, id) = (SpaceId::new(), InstanceId::new());
+        let opened = backend.open(space, &id, VersionId::new(), None).await;
+        assert_eq!(opened.unwrap(), None);
+        assert!(sockets.is_bound(&id));
+        assert!(!layout_has_socket_dir(dir.path()));
+        assert_eq!(remote.hub_socket_dirs().await.unwrap(), vec![id.clone()]);
+        // Adopted again after a restart of the Hub: nothing changes.
+        backend.adopt(space, &id, VersionId::new()).await;
+        assert_eq!(sockets.bound(), vec![id.clone()]);
+        // The sweep leaves the unit that is served, and the end releases it.
+        assert_eq!(backend.sweep(&HashSet::new()).await, 0);
+        backend.close(&id).await;
+        assert!(!sockets.is_bound(&id));
+        assert!(remote.hub_socket_dirs().await.unwrap().is_empty());
+    }
+
+    fn layout_has_socket_dir(root: &Path) -> bool {
+        std::fs::read_dir(root.join("r"))
+            .map(|mut entries| entries.next().is_some())
+            .unwrap_or(false)
     }
 }

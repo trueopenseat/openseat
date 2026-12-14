@@ -47,10 +47,10 @@ pub mod moving;
 pub mod runs;
 
 use crate::backend::{
-    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established, ExitReason,
-    FileWork, FoundImage, HubSocketPlace, InstanceRef, LastEstablished, ListedInstance, ListenMode,
-    Location, LogSink, Output, ProbeResult, ProtectionReport, RunRef, Status, Storage, io_error,
-    unknown_instance,
+    Backend, BoxStream, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established,
+    ExitReason, FileWork, FoundImage, HubSocketPlace, InstanceRef, LastEstablished, ListedInstance,
+    ListenMode, Location, LogSink, Output, ProbeResult, ProtectionReport, RunRef, Status, Storage,
+    io_error, unknown_instance,
 };
 use crate::connect::{self, Owner};
 use crate::logs::{self, LogStream};
@@ -81,7 +81,6 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::UnixStream;
 
 /// The keep tag of one image id (C148(3)).
 #[derive(Default)]
@@ -3772,7 +3771,7 @@ impl Backend for PodmanBackend {
         crate::probe::probe_socket(&dir, SOCKET_NAME, Owner::Uid(owner), check).await
     }
 
-    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+    async fn connect(&self, instance: &InstanceRef) -> Result<BoxStream> {
         let live = self.live()?;
         let dir = self.host.trees.run_i.join(instance.instance_id.as_str());
         if !dir.exists() {
@@ -3787,6 +3786,7 @@ impl Backend for PodmanBackend {
                     format!("cannot connect to instance `{instance}`: {e}"),
                 )
             })
+            .map(crate::backend::boxed)
     }
 
     async fn logs(
@@ -3948,10 +3948,10 @@ impl Backend for PodmanBackend {
             .await
             .map_err(|e| self.maint_error("the unit's Hub socket directory", e))?
             .map_err(|e| io_error("cannot create the unit's Hub socket directory", &e))?;
-        Ok(HubSocketPlace {
-            dir: self.host.trees.run_h.join(instance.as_str()),
-            peer_uid: host,
-        })
+        Ok(HubSocketPlace::local(
+            self.host.trees.run_h.join(instance.as_str()),
+            host,
+        ))
     }
 
     async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {

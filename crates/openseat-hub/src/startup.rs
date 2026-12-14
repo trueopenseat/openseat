@@ -770,7 +770,7 @@ pub(crate) fn make_backends(
                 run_log_limit,
             )?,
         };
-        kinds::check_declarations(&backend.capabilities())
+        kinds::check_declarations(entry.kind, &backend.capabilities())
             .map_err(|why| format!("the backend `{}`: {why}", entry.name))?;
         made.push((entry.clone(), backend));
     }
