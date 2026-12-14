@@ -1,6 +1,6 @@
 //! Sign-in through a real SAML identity provider: Keycloak, with the
 //! realms in `tests/e2e/idp/keycloak/` (stage 3c, gate G-1, piece 3c.1-C).
-//! The Hub and the CLI are the real programs; a headless Chromium plays
+//! The Hub and the CLI are the real programs; a headless browser (Chromium; Firefox with `OPENSEAT_TEST_BROWSER`) plays
 //! the person, through the Hub's pages and Keycloak's own login form
 //! (`tests/browser/saml_keycloak.cjs`).
 //!
@@ -104,6 +104,10 @@ impl Keycloak {
                 !required,
                 "{REQUIRED}=1, but the browser tests are switched off"
             );
+            return None;
+        }
+        // Keycloak is `idp.test`, a name that resolves to this machine.
+        if browser::skipped_without_names("the sign-in tests against Keycloak") {
             return None;
         }
         browser::require_playwright();
@@ -543,8 +547,8 @@ impl TlsHub {
         }
         let seen = browser::drive("saml_keycloak.cjs", &input, || self.hub.log());
         eprintln!(
-            "browser: Chromium {}, {part}: {}",
-            seen["browser"], seen["steps"]
+            "browser: {} {}, {part}: {}",
+            seen["browser_name"], seen["browser"], seen["steps"]
         );
         seen
     }

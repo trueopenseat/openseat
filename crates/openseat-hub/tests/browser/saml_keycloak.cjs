@@ -1,4 +1,5 @@
-// Drives a headless Chromium through sign-in at Keycloak by SAML: the
+// Drives a headless browser (Chromium, or Firefox with OPENSEAT_TEST_BROWSER;
+// WebKit cannot map `idp.test` and is refused) through sign-in at Keycloak by SAML: the
 // Hub's sign-in page, Keycloak's own login form, Keycloak's page that
 // posts the response back across sites, and the Hub's pages after it.
 // See sign_in_keycloak.rs, which runs one part at a time, acts between
@@ -8,7 +9,10 @@
 // The browser trusts that one certificate by its public key
 // (`--ignore-certificate-errors-spki-list`), so the Hub's pages are secure
 // pages without a certificate error, as in production: `Secure` and
-// `__Host-` cookies are kept, and `SameSite=None` applies. Keycloak is
+// `__Host-` cookies are kept, and `SameSite=None` applies. That switch is
+// Chromium's own; Firefox has no switch for one key, so there the context
+// ignores certificate errors (the pages are still https, so the cookies are
+// the same). Keycloak is
 // `idp.test`, mapped to this machine, so that its post to the Hub is
 // cross-site.
 //
@@ -30,14 +34,16 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
-const { run, watchConsole, cookies } = require('./common.cjs');
+const { run, watchConsole, cookies, browserName } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 const ACS = `${input.hub}/auth/saml/${input.provider}/acs`;
 const IDP_PREFIX = `${input.idp}/realms/`;
 
 async function newContext(browser) {
-  const options = {};
+  // Chromium trusts the certificate by its key (extraArgs below); the others
+  // cannot, and ignore certificate errors for this context.
+  const options = browserName() === 'chromium' ? {} : { ignoreHTTPSErrors: true };
   if (input.state_in && fs.existsSync(input.state_in)) {
     options.storageState = input.state_in;
   }
@@ -365,6 +371,7 @@ function spki(file) {
     .digest('base64');
 }
 
+// Chromium-only switch; the other browsers ignore extraArgs.
 const extraArgs = [`--ignore-certificate-errors-spki-list=${spki(input.cert)}`];
 
 run(['idp.test'], async (browser, out, step) => {

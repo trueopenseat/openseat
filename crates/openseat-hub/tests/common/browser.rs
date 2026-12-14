@@ -24,6 +24,19 @@ pub fn skipped() -> bool {
     skip
 }
 
+/// Whether a test that needs names resolved to this machine is left out
+/// because the browser chosen by `OPENSEAT_TEST_BROWSER` is WebKit, which
+/// has no switch for names. Said aloud, as `skipped` does.
+pub fn skipped_without_names(what: &str) -> bool {
+    let webkit = std::env::var("OPENSEAT_TEST_BROWSER").is_ok_and(|v| v == "webkit");
+    if webkit {
+        eprintln!(
+            "SKIPPED: {what} did not run: WebKit cannot map host names; use chromium or firefox."
+        );
+    }
+    webkit
+}
+
 /// Fails, naming the way out, unless Node can load Playwright.
 pub fn require_playwright() {
     let how = format!(
