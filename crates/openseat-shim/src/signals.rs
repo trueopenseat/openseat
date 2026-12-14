@@ -87,15 +87,88 @@ impl Group {
     /// them. The lock is held while it is sent, so that [`Group::clear`]
     /// waits for it.
     pub fn send(&self, signal: Signal) {
+        let _ = self.send_checked(signal);
+    }
+
+    /// As [`Group::send`], and says each signal the system refused (`EPERM`
+    /// from a profile that does not let processes of one container signal
+    /// one another, C49), so that the launcher can report it. A process
+    /// that is gone (`ESRCH`) is not a refusal.
+    pub fn send_checked(&self, signal: Signal) -> Vec<Refused> {
+        let mut refused = Vec::new();
         let group = self.lock();
         if let Some(leader) = *group {
             let pid = nix::unistd::Pid::from_raw(leader);
-            let _ = nix::sys::signal::killpg(pid, signal);
-            let _ = nix::sys::signal::kill(pid, signal);
+            note(
+                &mut refused,
+                signal,
+                Target::Group,
+                nix::sys::signal::killpg(pid, signal),
+            );
+            note(
+                &mut refused,
+                signal,
+                Target::Leader,
+                nix::sys::signal::kill(pid, signal),
+            );
             if crate::sweep::is_init() {
-                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), signal);
+                note(
+                    &mut refused,
+                    signal,
+                    Target::Others,
+                    nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), signal),
+                );
             }
         }
+        refused
+    }
+}
+
+/// Whom a signal was sent to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The workload's process group.
+    Group,
+    /// The workload's first process.
+    Leader,
+    /// Every other process of the container (the first process only), or
+    /// a descendant found in `/proc` where it is not the first.
+    Others,
+}
+
+impl Target {
+    /// The word the launcher reports (`signal_refused`): the workload's
+    /// group, or a child.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Target::Group => "group",
+            Target::Leader | Target::Others => "child",
+        }
+    }
+}
+
+/// A signal the system refused, for the report of a refused signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub signal: Signal,
+    pub target: Target,
+    pub errno: nix::errno::Errno,
+}
+
+/// Keeps a refusal: `EPERM` only. A process that is gone is not one, and
+/// nothing else is something a profile does.
+pub(crate) fn note(
+    refused: &mut Vec<Refused>,
+    signal: Signal,
+    target: Target,
+    result: nix::Result<()>,
+) {
+    if let Err(errno @ nix::errno::Errno::EPERM) = result {
+        refused.push(Refused {
+            signal,
+            target,
+            errno,
+        });
     }
 }
 
@@ -112,6 +185,31 @@ pub fn pass_on(group: Arc<Group>) -> std::io::Result<()> {
                     Ok(signal) => group.send(signal),
                     // `sigwait` fails only for a set it cannot wait for;
                     // the signals stay blocked and pending.
+                    Err(_) => return,
+                }
+            }
+        })
+        .map(drop)
+}
+
+/// As [`pass_on`], and hands each signal the system refused to send
+/// (`EPERM`, C49) to `on_refused`, for the launcher's report.
+pub fn pass_on_reporting<F>(group: Arc<Group>, on_refused: F) -> std::io::Result<()>
+where
+    F: Fn(Vec<Refused>) + Send + 'static,
+{
+    let set = passed_on();
+    std::thread::Builder::new()
+        .name("signals".to_owned())
+        .spawn(move || {
+            loop {
+                match set.wait() {
+                    Ok(signal) => {
+                        let refused = group.send_checked(signal);
+                        if !refused.is_empty() {
+                            on_refused(refused);
+                        }
+                    }
                     Err(_) => return,
                 }
             }
@@ -163,13 +261,19 @@ pub fn close_inherited() {
 /// sent to the group in between stays pending and is delivered once the
 /// mask is empty.
 pub fn unblocked(program: &OsStr) -> Command {
+    unblocked_by("start", program)
+}
+
+/// As [`unblocked`], through the internal mode `mode` (the launcher's own
+/// reports what the kernel answered when the program cannot be executed).
+pub fn unblocked_by(mode: &str, program: &OsStr) -> Command {
     let me: OsString = if std::path::Path::new("/proc/self/exe").exists() {
         "/proc/self/exe".into()
     } else {
         std::env::args_os().next().unwrap_or_default()
     };
     let mut command = Command::new(me);
-    command.arg("start").arg("--").arg(program);
+    command.arg(mode).arg("--").arg(program);
     command
 }
 

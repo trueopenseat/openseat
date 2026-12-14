@@ -104,26 +104,33 @@ pub fn descendants() -> Vec<(i32, u64)> {
 /// whose id went to another, is never signalled. On a kernel without
 /// `pidfd_open` (before Linux 5.3) the start time is read just before
 /// `kill`, which leaves the short time between the two.
-fn send(pid: i32, start: u64, signal: Signal) {
+///
+/// The answer is the system's when it refused the signal (`EPERM`, C49):
+/// `Ok(())` when the signal was sent, or the process was gone or another
+/// one.
+fn send_checked(pid: i32, start: u64, signal: Signal) -> nix::Result<()> {
     let Some(id) = rustix::process::Pid::from_raw(pid) else {
-        return;
+        return Ok(());
     };
     let Some(by_number) = rustix::process::Signal::from_named_raw(signal as i32) else {
-        return;
+        return Ok(());
     };
     match rustix::process::pidfd_open(id, rustix::process::PidfdFlags::empty()) {
         Ok(pidfd) => {
             if start_time(pid) == Some(start) {
-                let _ = rustix::process::pidfd_send_signal(&pidfd, by_number);
+                return rustix::process::pidfd_send_signal(&pidfd, by_number)
+                    .map_err(|e| nix::errno::Errno::from_raw(e.raw_os_error()));
             }
+            Ok(())
         }
         Err(Errno::NOSYS) => {
             if start_time(pid) == Some(start) {
-                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
+                return nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
             }
+            Ok(())
         }
         // Gone already.
-        Err(_) => {}
+        Err(_) => Ok(()),
     }
 }
 
@@ -131,13 +138,32 @@ fn send(pid: i32, start: u64, signal: Signal) {
 /// as the first process, every other process of the namespace; else
 /// every descendant, each only while it is the process that was listed.
 pub fn signal_all(signal: Signal) {
+    let _ = signal_all_checked(signal);
+}
+
+/// As [`signal_all`], and says each signal the system refused (`EPERM`,
+/// C49).
+pub fn signal_all_checked(signal: Signal) -> Vec<crate::signals::Refused> {
+    use crate::signals::{Target, note};
+    let mut refused = Vec::new();
     if is_init() {
-        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), signal);
+        note(
+            &mut refused,
+            signal,
+            Target::Others,
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(-1), signal),
+        );
     } else {
         for (pid, start) in descendants() {
-            send(pid, start, signal);
+            note(
+                &mut refused,
+                signal,
+                Target::Others,
+                send_checked(pid, start, signal),
+            );
         }
     }
+    refused
 }
 
 /// Reaps every child that has ended, without waiting. Returns whether a
@@ -199,10 +225,10 @@ mod tests {
             .map(|(_, start)| *start)
             .unwrap();
         assert_eq!(start_time(pid), Some(start));
-        send(pid, start.wrapping_add(1), Signal::SIGKILL);
+        let _ = send_checked(pid, start.wrapping_add(1), Signal::SIGKILL);
         std::thread::sleep(Duration::from_millis(200));
         assert!(alive(pid), "a process of another start time was signalled");
-        send(pid, start, Signal::SIGKILL);
+        send_checked(pid, start, Signal::SIGKILL).unwrap();
         let status = child.wait().unwrap();
         assert_eq!(
             std::os::unix::process::ExitStatusExt::signal(&status),

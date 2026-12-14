@@ -23,7 +23,7 @@
 //! unblocks the signals and then becomes the command. The binary is static (musl) and built with
 //! `panic = "abort"`; it is written not to panic on anything it reads.
 
-use openseat_shim::{exec, signals};
+use openseat_shim::{exec, launcher, signals};
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -99,6 +99,9 @@ fn main() -> ExitCode {
         Some("selftest") => selftest::run(rest),
         // Internal: how `exec`, `relay` and `selftest` start a command.
         Some("start") => signals::start(rest),
+        // Internal: how the launcher of a content pod starts a command and
+        // learns what the kernel answered when it cannot.
+        Some("start-reporting") => launcher::start_reporting(rest),
         _ => {
             eprintln!(
                 "openseat-shim: `{}` is not a mode; {USAGE}",
