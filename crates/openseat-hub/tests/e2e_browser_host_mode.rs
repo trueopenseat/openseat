@@ -160,7 +160,7 @@ impl TlsHub {
 
     fn drive(&self, input: &Value) -> Value {
         let seen = drive("host_mode.cjs", input, || self.hub.log());
-        eprintln!("browser: Chromium {}", seen["browser"]);
+        eprintln!("browser: {} {}", seen["browser_name"], seen["browser"]);
         seen
     }
 }
@@ -217,6 +217,9 @@ fn assert_flow(flow: &Value, callbacks: &Value, hub: &TlsHub, asked: &str) {
 #[test]
 fn over_tls_a_browser_opens_spaces_and_an_alias_in_host_mode_with_the_continue_button() {
     if skipped() {
+        return;
+    }
+    if browser::skipped_without_names("this test") {
         return;
     }
     require_playwright();
@@ -374,6 +377,9 @@ fn over_tls_a_page_on_the_content_host_cannot_get_the_viewer_s_code_in_a_browser
     if skipped() {
         return;
     }
+    if browser::skipped_without_names("this test") {
+        return;
+    }
     require_playwright();
     let hub = TlsHub::started();
     hub.deploy("per-user", KIT);
@@ -458,9 +464,12 @@ fn over_tls_a_page_on_the_content_host_cannot_get_the_viewer_s_code_in_a_browser
     assert!(
         errors.iter().any(|e| {
             let e = e.as_str().unwrap();
-            e.starts_with(&format!("Framing '{}/'", hub.origin()))
-                && e.contains("frame-ancestors 'none'")
-                && e.contains("blocked")
+            // Chromium names the framed address ("Framing '<hub>/' violates
+            // ..."); Firefox says that the page's settings blocked a
+            // resource (frame-ancestors) and names no address.
+            let says_it = e.starts_with(&format!("Framing '{}/'", hub.origin()))
+                || e.contains("Content-Security-Policy:") && e.contains("(frame-ancestors)");
+            says_it && e.contains("frame-ancestors 'none'") && e.contains("blocked")
         }),
         "the browser did not say it refused the frame: {errors:?}"
     );

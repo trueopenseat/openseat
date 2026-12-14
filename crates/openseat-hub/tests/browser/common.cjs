@@ -129,4 +129,4 @@ async function cookies(context) {
   }));
 }
 
-module.exports = { run, watchConsole, cookies, endedByThePage, enter };
+module.exports = { browserName, run, watchConsole, cookies, endedByThePage, enter };

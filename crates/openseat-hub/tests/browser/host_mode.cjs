@@ -204,8 +204,17 @@ async function attack(browser, out, step) {
     const opened = window.open(address, 'handover');
     await sleep(4000);
     results.opener_sees_closed = opened === null ? null : opened.closed;
-    await attempt('window_location', async () => opened.location.href);
-    await attempt('window_document', async () => opened.document.body.innerHTML);
+    // Chromium throws when the window was cut off from its opener; Firefox
+    // answers with an empty string, which reveals nothing: that is a refusal
+    // too (the window is closed to its opener, `opener_sees_closed`).
+    const nothing = (value) => {
+      if (value === '') {
+        throw new Error('empty: nothing can be read from the window');
+      }
+      return value;
+    };
+    await attempt('window_location', async () => nothing(opened.location.href));
+    await attempt('window_document', async () => nothing(opened.document.body.innerHTML));
     await attempt('fetch_handover', async () =>
       (await fetch(address, { credentials: 'include' })).text());
     await attempt('fetch_handover_no_cors', async () => {

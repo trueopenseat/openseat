@@ -75,7 +75,7 @@ fn a_browser_signs_in_through_a_provider_and_approves_openseat_login_on_the_devi
         }),
         || hub.log(),
     );
-    eprintln!("browser: Chromium {}", seen["browser"]);
+    eprintln!("browser: {} {}", seen["browser_name"], seen["browser"]);
 
     // --- the sign-in page, the provider and back ---
     assert_eq!(seen["sign_in_page_has_form"], true, "{seen}");
