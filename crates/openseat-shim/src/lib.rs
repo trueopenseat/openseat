@@ -25,7 +25,9 @@
 //!     group and unblocked again, and the closing of inherited
 //!     descriptors;
 //! *   [`sweep`]: the shim as the reaper of its descendants, and the
-//!     ending of every process it leaves.
+//!     ending of every process it leaves;
+//! *   [`wire`]: the frames of the launcher–agent socket of the Kubernetes
+//!     kind (stage 6, §4 "Messages"), with their JSON written by hand.
 //!
 //! Everything here reads trees, archives and files that content wrote.
 //! So nothing follows a link, nothing resolves a path string twice, no
@@ -45,6 +47,7 @@ pub mod signals;
 pub mod sweep;
 pub mod walk;
 pub mod watch;
+pub mod wire;
 
 use std::fmt;
 
