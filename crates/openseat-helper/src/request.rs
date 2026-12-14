@@ -640,7 +640,7 @@ impl Helper {
             peer_pid: caller.pid,
             request: Some(request.id),
             operation: Some(operation.name()),
-            subject: subject(&self.policy.layout.prefix(), operation),
+            subject: subject(self.policy.layout.prefix(), operation),
             message,
         });
         Response {

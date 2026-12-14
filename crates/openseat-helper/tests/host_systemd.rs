@@ -3456,8 +3456,8 @@ fn two_namespaces_with_overlapping_ranges_share_no_unit_and_no_user() {
         };
         units.into_iter().map(|u| u.unit).collect()
     };
-    assert_eq!(listed(&one), [unit_one.clone()]);
-    assert_eq!(listed(&two), [unit_two.clone()]);
+    assert_eq!(listed(&one), std::slice::from_ref(&unit_one));
+    assert_eq!(listed(&two), std::slice::from_ref(&unit_two));
     // Each runs as the id its helper chose, and the ids differ.
     let user_of = |unit: &str| {
         systemctl(&["show", "-p", "User", "--value", unit])
