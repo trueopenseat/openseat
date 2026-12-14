@@ -23,15 +23,13 @@
 //! unblocks the signals and then becomes the command. The binary is static (musl) and built with
 //! `panic = "abort"`; it is written not to panic on anything it reads.
 
+use openseat_shim::{exec, signals};
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-mod exec;
 mod maint;
 mod probe;
 mod selftest;
-mod signals;
-mod sweep;
 
 /// JSON text for the modes that print an object.
 mod json {

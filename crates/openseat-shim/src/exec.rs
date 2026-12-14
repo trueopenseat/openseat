@@ -51,7 +51,7 @@
 //! `TERM` to the group and, [`GRACE`] later, `KILL`. Each `--watch`ed
 //! tree is measured every [`WATCH_EVERY`] (or `--watch-every`, for tests),
 //! and the workload is ended the same way once one passes its limits
-//! (C140(2), [`openseat_shim::watch`]); the shim then exits with
+//! (C140(2), [`crate::watch`]); the shim then exits with
 //! [`TREE_LIMIT_STATUS`]. When the workload's
 //! first process has ended, the rest of its group is killed and, as the
 //! first process, every other process of the container; all of them are
@@ -60,12 +60,12 @@
 //! status: its exit status, or 128 plus the signal that ended it. A
 //! command that cannot be run ends the shim with 127 (not found) or 126.
 //!
+use crate::exit::{self, ExitRecord, Failure};
 use crate::signals::{self, Group};
 use crate::sweep;
+use crate::watch::{self, Measured, TREE_LIMIT_STATUS, WATCH_EVERY, Watched};
+use crate::{envfile, relay};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus};
-use openseat_shim::exit::{self, ExitRecord, Failure};
-use openseat_shim::watch::{self, Measured, TREE_LIMIT_STATUS, WATCH_EVERY, Watched};
-use openseat_shim::{envfile, relay};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitOptions};
@@ -564,7 +564,7 @@ pub fn exec(args: &[OsString]) -> u8 {
 }
 
 /// Runs `relay`: the relay beside the command, which ends as the helper's
-/// relay ends (`openseat_shim::relay::ended_with`).
+/// relay ends (`crate::relay::ended_with`).
 pub fn relay(args: &[OsString]) -> u8 {
     match options(args, true) {
         Ok(options) => relay::ended_with(run(&options), None),
