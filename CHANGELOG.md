@@ -8,6 +8,46 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The launcher side of the agent (stage 6, piece 6.1-A2; C26, C30, C36, C49, C53, C58)
+
+- `shim exec --socket <agent.sock>` is the launcher of a content pod: it
+  connects once to the agent (retrying up to `--agent-wait`, 300 s by
+  default), takes the environment from the agent's `env` frame and keeps it
+  nowhere else, starts the workload with the signal, sweep and watch code of
+  the `podman` kind's `exec`, passes its output and errors as `out` frames,
+  and ends with the workload's status after an `ended` frame. `--env`,
+  `--log`, `--exit` and `--deadline-file` are not taken with `--socket`;
+  without it `exec` is unchanged. The launcher marks itself not dumpable.
+- A `stop` frame (C53) sends `TERM` to the workload's group and, as the
+  first process of the container, to every other process; `KILL` follows
+  when the grace has passed. The answer, `stop_result`, says whether each was
+  sent, whether the workload ended, and every signal the system refused. A
+  refused signal (`EPERM`, a profile without the rule for signals among a
+  container's processes) is also sent as `signal_refused` each time and
+  said on the container's output, so the cause is visible. If the socket
+  closes, the launcher goes on and drops the output; it does not stop the
+  workload by itself. Its own `--deadline` and `--watch` work as in `exec`.
+- A command that cannot be executed is `exec_failed` with the kernel's
+  answer by name: `ENOEXEC` for a binary of another architecture (C58),
+  `ENOENT`, `EACCES`. The program is searched in `PATH` and run with
+  `execve`, so the C library's fallback to a shell cannot hide it.
+- The library gains what the agent uses: `outlog` (the instance's log in the
+  agent's own directory, bounded and rotated as S4 C96 says, cut with one
+  line for a build or a run, synced once a second, and the same cut for the
+  pod's own output), `deadline` (a run's deadline as time left on
+  `CLOCK_BOOTTIME` from the last confirmation, and the mark `deadline`),
+  `finish` (the finishing checks of stages 1 and 2a, with the list of a
+  run's files and sizes, and a typed refusal kind), `layout` (the shared
+  directory and the agent's own, and the check that the second is not
+  reachable from the application's container). Nothing is written through a
+  link or followed.
+- `packaging/kubernetes/openseat-content-1.apparmor`: containerd's default
+  profile with the rule for signals among a container's own processes
+  naming both `openseat-content-1` and `openseat-content-1//&unconfined`.
+  The rule for tracing is not widened. The host test
+  `host_launcher_apparmor` loads it and shows the cases of C49 on a machine
+  with AppArmor; it is skipped by name where `OPENSEAT_SKIP_HOST_TESTS=1`.
+
 ### The trait for a remote kind (stage 6, piece 6.0-A; C21, C22, C23)
 
 - `Backend::connect` and `DynBackend::connect` return a boxed duplex byte
