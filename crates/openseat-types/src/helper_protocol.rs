@@ -17,7 +17,7 @@
 
 use crate::config::Protection;
 use crate::id::{BuildId, InstanceId, RunId, SpaceId};
-use crate::paths::{Layout, build_unit, instance_unit, run_unit};
+use crate::paths::{Layout, Prefix};
 use crate::plan::{
     MAX_BUILD_STEPS, MAX_STEP_ARGUMENTS, MAX_STEP_TEXT, MAX_STEP_VARIABLES, PlanStep,
     step_variable_allowed,
@@ -77,7 +77,8 @@ pub const fn is_supported_version(version: u32) -> bool {
 /// The largest frame accepted, in bytes of JSON.
 pub const MAX_FRAME: usize = 1024 * 1024;
 
-/// Where the helper listens.
+/// Where the helper of the default prefix listens. The socket of another
+/// prefix is [`Prefix::helper_socket`]'s.
 pub const HELPER_SOCKET: &str = "/run/openseat-helper/helper.sock";
 
 /// The name of the environment file inside an instance's runtime directory.
@@ -584,14 +585,6 @@ fn is_within(path: &Path, dir: &Path) -> bool {
     is_plain(path) && path.starts_with(dir)
 }
 
-/// Whether a unit name is that of a run.
-pub fn is_run_unit(unit: &str) -> bool {
-    unit.strip_prefix("openseat-r-")
-        .and_then(|rest| rest.strip_suffix(".service"))
-        .and_then(|id| id.parse::<InstanceId>().ok())
-        .is_some_and(|id| run_unit(&id) == unit)
-}
-
 /// The stop time (`TimeoutStopUSec`) of a run's unit. The step that
 /// writes a run's result runs within it, and with the two seconds of an
 /// instance a slow host could end that step before it wrote the result.
@@ -606,8 +599,8 @@ pub const UNIT_STOP_TIME: std::time::Duration = std::time::Duration::from_secs(2
 pub const STOP_WAIT_MARGIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The stop time of a unit of the Hub, by its name.
-pub fn stop_time(unit: &str) -> std::time::Duration {
-    if is_run_unit(unit) {
+pub fn stop_time(prefix: &Prefix, unit: &str) -> std::time::Duration {
+    if prefix.is_run_unit(unit) {
         RUN_STOP_TIME
     } else {
         UNIT_STOP_TIME
@@ -633,28 +626,9 @@ pub fn stop_time(unit: &str) -> std::time::Duration {
 /// normally takes far less. At most it is five stop times for a run (50
 /// seconds) and four for any other unit (8 seconds). A run's time limit
 /// leads into the same stages.
-pub fn stop_wait(unit: &str) -> std::time::Duration {
-    let stages = if is_run_unit(unit) { 5 } else { 4 };
-    stop_time(unit) * stages + STOP_WAIT_MARGIN
-}
-
-/// Whether a unit name is one of the Hub's: an instance's, a build's or a
-/// run's.
-pub fn is_hub_unit(unit: &str) -> bool {
-    if is_run_unit(unit) {
-        return true;
-    }
-    let instance = unit
-        .strip_prefix("openseat-i-")
-        .and_then(|rest| rest.strip_suffix(".service"))
-        .and_then(|id| id.parse::<InstanceId>().ok())
-        .is_some_and(|id| instance_unit(&id) == unit);
-    let build = unit
-        .strip_prefix("openseat-b-")
-        .and_then(|rest| rest.strip_suffix(".service"))
-        .and_then(|id| id.parse::<BuildId>().ok())
-        .is_some_and(|id| build_unit(id) == unit);
-    instance || build
+pub fn stop_wait(prefix: &Prefix, unit: &str) -> std::time::Duration {
+    let stages = if prefix.is_run_unit(unit) { 5 } else { 4 };
+    stop_time(prefix, unit) * stages + STOP_WAIT_MARGIN
 }
 
 /// A unit's Hub socket directory is exactly the one the layout names for
@@ -998,7 +972,7 @@ impl Operation {
                 Ok(())
             }
             Operation::Stop { unit, grace_ms } => {
-                if !is_hub_unit(unit) {
+                if !ctx.layout.prefix().is_hub_unit(unit) {
                     return Err("the unit is not one of the Hub's".to_owned());
                 }
                 if *grace_ms > 24 * 60 * 60 * 1000 {
@@ -1007,7 +981,7 @@ impl Operation {
                 Ok(())
             }
             Operation::UnitStatus { unit } => {
-                if is_hub_unit(unit) {
+                if ctx.layout.prefix().is_hub_unit(unit) {
                     Ok(())
                 } else {
                     Err("the unit is not one of the Hub's".to_owned())
@@ -1114,7 +1088,7 @@ impl Operation {
                 deadline_ms: _,
                 grace_ms,
             } => {
-                if !is_hub_unit(unit) {
+                if !ctx.layout.prefix().is_hub_unit(unit) {
                     return Err(
                         "the unit is not a run, a build or an instance of the Hub".to_owned()
                     );
@@ -1465,8 +1439,10 @@ mod tests {
     #[test]
     fn only_the_hubs_units_can_be_named() {
         let build = BuildId::new();
+        let prefix = Prefix::default();
+        let is_hub_unit = |unit: &str| prefix.is_hub_unit(unit);
         assert!(is_hub_unit("openseat-i-abcdefghijkl.service"));
-        assert!(is_hub_unit(&build_unit(build)));
+        assert!(is_hub_unit(&prefix.build_unit(build)));
         for unit in [
             "sshd.service",
             "openseat-hub.service",
@@ -1477,6 +1453,9 @@ mod tests {
             "openseat-i-abcdefghijkl.socket",
             "openseat-i-../../x.service",
             "openseat-b-not-a-uuid.service",
+            // Another installation's units are not this one's (C156(3)).
+            "openseat-ns-t-i-abcdefghijkl.service",
+            "openseat-ns-t-r-abcdefghijkl.service",
             "",
         ] {
             assert!(!is_hub_unit(unit), "{unit}");
@@ -1936,11 +1915,12 @@ mod tests {
 
     #[test]
     fn a_run_unit_is_one_of_the_hubs() {
-        assert!(is_hub_unit("openseat-r-abcdefghijkl.service"));
-        assert!(is_run_unit("openseat-r-abcdefghijkl.service"));
-        assert!(!is_run_unit("openseat-i-abcdefghijkl.service"));
-        assert!(!is_hub_unit("openseat-r-ABC.service"));
-        assert!(!is_hub_unit("openseat-r-../etc/x.service"));
+        let prefix = Prefix::default();
+        assert!(prefix.is_hub_unit("openseat-r-abcdefghijkl.service"));
+        assert!(prefix.is_run_unit("openseat-r-abcdefghijkl.service"));
+        assert!(!prefix.is_run_unit("openseat-i-abcdefghijkl.service"));
+        assert!(!prefix.is_hub_unit("openseat-r-ABC.service"));
+        assert!(!prefix.is_hub_unit("openseat-r-../etc/x.service"));
     }
 
     #[test]
@@ -2278,7 +2258,7 @@ mod tests {
     /// Version 6 adds the moving deadline. It changes no earlier operation.
     #[test]
     fn set_deadline_is_of_version_six_and_names_a_unit_of_the_hub() {
-        let unit = instance_unit(&InstanceId::new());
+        let unit = Prefix::default().instance_unit(&InstanceId::new());
         let op = Operation::SetDeadline {
             unit: unit.clone(),
             deadline_ms: 1_000_000,

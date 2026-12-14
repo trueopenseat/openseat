@@ -18,7 +18,7 @@
 //! processes of other users (`hidepid=`, or a `/proc` that is not the
 //! host's), nothing that needs it is done.
 
-use crate::users;
+use openseat_types::paths::Prefix;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -438,10 +438,16 @@ pub fn dynamic_ids(dir: &Path) -> Result<BTreeSet<u32>, String> {
 }
 
 /// The ids of `ids` that the name service resolves to a user or a group
-/// the helper did not make (whose name is not `users::account_name`).
-/// `getent` is the program asked (`GETENT`, except in tests); its answer
-/// "not found" for some keys is no error, any other failure is.
-pub fn foreign_accounts(getent: &Path, ids: &[u32]) -> Result<BTreeSet<u32>, String> {
+/// the helper did not make: whose name is not the helper's own for the id
+/// (`Prefix::account_name`), so that an account of another installation
+/// is foreign too (C156(4)). `getent` is the program asked (`GETENT`,
+/// except in tests); its answer "not found" for some keys is no error, any
+/// other failure is.
+pub fn foreign_accounts(
+    getent: &Path,
+    prefix: &Prefix,
+    ids: &[u32],
+) -> Result<BTreeSet<u32>, String> {
     let mut foreign = BTreeSet::new();
     if ids.is_empty() {
         return Ok(foreign);
@@ -457,7 +463,7 @@ pub fn foreign_accounts(getent: &Path, ids: &[u32]) -> Result<BTreeSet<u32>, Str
             let Ok(id) = id.parse::<u32>() else {
                 continue;
             };
-            if ids.contains(&id) && name != users::account_name(id) {
+            if ids.contains(&id) && name != prefix.account_name(id) {
                 foreign.insert(id);
             }
         }
@@ -1064,9 +1070,12 @@ mod tests {
             eprintln!("SKIPPED: no {GETENT}");
             return;
         }
-        let foreign = foreign_accounts(Path::new(GETENT), &[0, 4_000_000_000]).unwrap();
+        let foreign =
+            foreign_accounts(Path::new(GETENT), &Prefix::default(), &[0, 4_000_000_000]).unwrap();
         assert_eq!(foreign, [0].into());
-        assert!(foreign_accounts(Path::new("/nonexistent/getent"), &[0]).is_err());
+        assert!(
+            foreign_accounts(Path::new("/nonexistent/getent"), &Prefix::default(), &[0]).is_err()
+        );
     }
 
     /// A fake `getent` in a directory of its own.
@@ -1271,17 +1280,39 @@ mod tests {
         for status in [1, 3, 127] {
             let dir = tempfile::tempdir().unwrap();
             let getent = script(dir.path(), &format!("exit {status}"));
-            let error = foreign_accounts(&getent, &[61184]).unwrap_err();
+            let error = foreign_accounts(&getent, &Prefix::default(), &[61184]).unwrap_err();
             assert!(error.contains("neither"), "{status}: {error}");
         }
         for status in [0, 2] {
             let dir = tempfile::tempdir().unwrap();
             let getent = script(dir.path(), &format!("exit {status}"));
             assert_eq!(
-                foreign_accounts(&getent, &[61184]).unwrap(),
+                foreign_accounts(&getent, &Prefix::default(), &[61184]).unwrap(),
                 BTreeSet::new()
             );
         }
+    }
+
+    /// C156(4): the account of another prefix is not this helper's name
+    /// for the id, so the id is foreign to it, and to the other the same.
+    #[test]
+    fn an_account_of_another_prefix_is_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let getent = script(
+            dir.path(),
+            "case $1 in passwd) echo 'openseat-ns-t-u61184:x:61184:61184::/:/bin/false';; \
+             group) echo 'openseat-u61185:x:61185:61185';; esac",
+        );
+        let mine = Prefix::default();
+        let theirs = Prefix::new(Some("t")).unwrap();
+        assert_eq!(
+            foreign_accounts(&getent, &mine, &[61184, 61185]).unwrap(),
+            BTreeSet::from([61184])
+        );
+        assert_eq!(
+            foreign_accounts(&getent, &theirs, &[61184, 61185]).unwrap(),
+            BTreeSet::from([61185])
+        );
     }
 
     #[test]

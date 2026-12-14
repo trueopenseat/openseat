@@ -500,11 +500,18 @@ struct Run {
     run_parent: OwnedFd,
     run_path: PathBuf,
     users: Vec<Owner>,
+    /// The helper's prefix: the probe's units are named by it (C156(2)).
+    prefix: openseat_types::paths::Prefix,
 }
 
 impl Run {
     fn unit(&self, role: Role) -> String {
-        format!("openseat-p-{}-{}.service", self.name, role.name())
+        format!(
+            "{}{}-{}.service",
+            self.prefix.kind_start('p'),
+            self.name,
+            role.name()
+        )
     }
 
     fn user(&self, role: Role) -> Owner {
@@ -567,6 +574,7 @@ impl Helper {
             run_parent,
             run_path: self.policy.run_dir.join("p"),
             users: Vec::new(),
+            prefix: self.policy.layout.prefix().clone(),
         };
         let made = (|| -> Done<()> {
             run.users = self.free_ids(&data, &name, Role::ALL.len())?;
@@ -1144,7 +1152,9 @@ impl Helper {
     /// `pasta` could then not be told from another program of the host.
     fn unit_groups(&self, unit: &str) -> Result<Vec<String>, String> {
         let mut groups = Vec::new();
-        for name in std::iter::once(unit.to_owned()).chain(unit::network_unit(unit)) {
+        for name in std::iter::once(unit.to_owned())
+            .chain(unit::network_unit(&self.policy.host.prefix, unit))
+        {
             match self.systemd.control_group(&name) {
                 Ok(Some(group)) if !group.is_empty() => groups.push(group),
                 // No such unit: a role without a network has none.

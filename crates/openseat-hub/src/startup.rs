@@ -334,6 +334,20 @@ pub fn refuse_testing_backend(
             "the socket of openseat-pam".to_owned(),
         ),
     ];
+    // The helper of this configuration's own prefix, when it has a
+    // namespace (C156): the default's are looked for all the same, as a
+    // helper of any prefix trusts the Hub's user.
+    let prefix = config.isolation.prefix();
+    if prefix.namespace().is_some() {
+        paths.push((
+            prefix.helper_socket_dir(),
+            "the directory of the socket of openseat-helper of this namespace".to_owned(),
+        ));
+        paths.push((
+            prefix.helper_socket(),
+            "the socket of openseat-helper of this namespace".to_owned(),
+        ));
+    }
     for provider in &config.auth.providers {
         if let Some(socket) = &provider.socket
             && !paths.iter().any(|(path, _)| path == socket)

@@ -11,8 +11,7 @@ use crate::set::{KindBackend, Records};
 use crate::systemd::SystemdBackend;
 use crate::systemd::helper_client::HelperClient;
 use openseat_types::config::{BackendConfig, BackendKind, HubConfig};
-use openseat_types::helper_protocol::HELPER_SOCKET;
-use openseat_types::paths::{DEFAULT_RUN_DIR, Layout};
+use openseat_types::paths::{Layout, Prefix};
 use std::sync::Arc;
 
 /// The entries of the configuration: `[[backends]]`, or without it the one
@@ -26,18 +25,20 @@ pub fn entries(config: &HubConfig) -> Vec<&BackendConfig> {
 }
 
 /// Where the Hub keeps its files. The helper serves the host's runtime
-/// directory, so a Hub with a `systemd` backend uses it; any other keeps
-/// its runtime files inside the data directory, so that an unprivileged
-/// Hub needs no `/run/openseat`.
+/// directory, `/run/P` of the configuration's prefix (C156(5)), so a Hub
+/// with a `systemd` backend uses it; any other keeps its runtime files
+/// inside the data directory, so that an unprivileged Hub needs no
+/// `/run/openseat`.
 pub fn layout(config: &HubConfig) -> Layout {
     let data = &config.server.data_dir;
     let helper = entries(config)
         .iter()
         .any(|entry| served_by_helper(entry.kind));
+    let prefix = config.isolation.prefix();
     let layout = if helper {
-        Layout::new(data, DEFAULT_RUN_DIR)
+        Layout::for_prefix(data, &prefix)
     } else {
-        Layout::new(data, data.join("run"))
+        Layout::new(data, data.join("run")).with_prefix(prefix)
     };
     // The member's lock is where `node.runtime_dir` says (C116(3)); the
     // sockets and every other runtime file stay in the runtime directory.
@@ -49,14 +50,18 @@ pub fn layout(config: &HubConfig) -> Layout {
 
 /// Whether the helper serves backends of this kind. Every kind is named:
 /// a new one does not compile until it is placed.
-/// The socket of the helper, where one of `kinds` works with it. The
-/// Hub asks the helper there for the trial as root on the data
-/// directory (stage 5, C68).
-pub fn helper_socket(kinds: impl IntoIterator<Item = BackendKind>) -> Option<std::path::PathBuf> {
+/// The socket of the helper of `prefix`, where one of `kinds` works with
+/// it. The Hub asks the helper there for the trial as root on the data
+/// directory (stage 5, C68). The path is the prefix's own, derived
+/// (C156(2)).
+pub fn helper_socket(
+    kinds: impl IntoIterator<Item = BackendKind>,
+    prefix: &Prefix,
+) -> Option<std::path::PathBuf> {
     kinds
         .into_iter()
         .any(served_by_helper)
-        .then(|| std::path::PathBuf::from(HELPER_SOCKET))
+        .then(|| prefix.helper_socket())
 }
 
 fn served_by_helper(kind: BackendKind) -> bool {
@@ -153,7 +158,7 @@ pub fn make(
         }
         BackendKind::Systemd => Arc::new(SystemdBackend::with_slots(
             layout.clone(),
-            HelperClient::new(HELPER_SOCKET),
+            HelperClient::for_prefix(layout.prefix()),
             builds,
             slots.clone(),
         )),
@@ -433,7 +438,7 @@ mod tests {
         );
         let systemd = SystemdBackend::with_slots(
             layout,
-            HelperClient::new(HELPER_SOCKET),
+            HelperClient::default(),
             BuildSettings::default(),
             slots.clone(),
         );

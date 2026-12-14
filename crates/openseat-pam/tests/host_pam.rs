@@ -84,10 +84,14 @@ fn host() -> Option<Host> {
         rustix::process::getuid().is_root(),
         "the host tests of openseat-pam run as root"
     );
+    // The user the tests' Hubs run as: `scripts/host-tests.sh` names it
+    // (C156, `ostest-hub`); without a name, the installation's `openseat`.
+    let hub_user =
+        std::env::var("OPENSEAT_PAM_HOST_HUB_USER").unwrap_or_else(|_| "openseat".into());
     let hub = Nss
-        .user("openseat")
+        .user(&hub_user)
         .unwrap()
-        .expect("the user openseat exists");
+        .unwrap_or_else(|| panic!("the user {hub_user} exists"));
     Some(Host {
         socket: socket.into(),
         config: std::env::var_os(CONFIG_VARIABLE)

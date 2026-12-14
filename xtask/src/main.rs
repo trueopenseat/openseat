@@ -382,10 +382,67 @@ fn kind_uses(path: &str, text: &str) -> (Vec<String>, BTreeMap<&'static str, usi
     (problems, used)
 }
 
+/// The beginnings of the names of the systemd kind's units (C156). Every
+/// such name derives from the prefix of `openseat_types::paths::Prefix`; a
+/// string literal that spells one out would name the default installation's
+/// units whatever `isolation.namespace` says.
+const UNIT_LITERALS: &[&str] = &["openseat-i-", "openseat-r-", "openseat-b-"];
+
+/// Where those literals may be written: the naming code of the types, and
+/// the code of the backend kinds (C37).
+const UNIT_LITERAL_CODE: &[&str] = &[
+    "crates/openseat-types/src/paths.rs",
+    // This lint names them.
+    "xtask/src/main.rs",
+];
+
+/// One message per string literal in `text` (not in a test module, not in
+/// a comment) that spells out the beginning of a unit's name, unless
+/// `path` is where that is allowed. A literal is found as the quote count
+/// before it being odd on its line; a literal that continues from an
+/// earlier line is not read.
+fn unit_literal_problems(path: &str, text: &str) -> Vec<String> {
+    let allowed = |list: &[&str]| {
+        list.iter()
+            .any(|a| path == *a || (a.ends_with('/') && path.starts_with(a)))
+    };
+    if allowed(KIND_CODE) || allowed(UNIT_LITERAL_CODE) {
+        return Vec::new();
+    }
+    let code = code_only(text);
+    let code_lines: Vec<&str> = code.lines().collect();
+    let originals: Vec<&str> = text.lines().collect();
+    let mut problems = Vec::new();
+    let mut at = 0;
+    while at < code_lines.len() {
+        if let Some(end) = test_module_end(&code_lines, at) {
+            at = end + 1;
+            continue;
+        }
+        let line = originals.get(at).copied().unwrap_or("");
+        if !line.trim_start().starts_with("//") {
+            for literal in UNIT_LITERALS {
+                for (index, _) in line.match_indices(literal) {
+                    if line[..index].matches('"').count() % 2 == 1 {
+                        problems.push(format!(
+                            "{path}:{}: the literal `{literal}` spells out a unit's name: \
+                             derive it from the prefix (`openseat_types::paths::Prefix`, C156)",
+                            at + 1
+                        ));
+                    }
+                }
+            }
+        }
+        at += 1;
+    }
+    problems
+}
+
 /// What [`kind_violations`] reports, and each exception of the file that
 /// allows more uses than the file has.
 fn kind_problems(path: &str, text: &str) -> Vec<String> {
     let (mut problems, used) = kind_uses(path, text);
+    problems.extend(unit_literal_problems(path, text));
     for (file, name, count, why) in KIND_EXCEPTIONS {
         let found = used.get(name).copied().unwrap_or(0);
         if *file == path && found < *count {
@@ -1009,6 +1066,34 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn a_unit_name_is_spelled_out_only_in_the_naming_code() {
+        let line = "let unit = \"openseat-i-abc.service\";\n";
+        for path in [
+            "crates/openseat-types/src/paths.rs",
+            "crates/openseat-types/src/helper_protocol.rs",
+            "crates/openseat-exec/src/systemd/mod.rs",
+            "crates/openseat-helper/src/unit.rs",
+        ] {
+            assert!(unit_literal_problems(path, line).is_empty(), "{path}");
+        }
+        let hub = "crates/openseat-hub/src/startup.rs";
+        for name in ["openseat-i-", "openseat-r-", "openseat-b-"] {
+            let line = format!("let unit = format!(\"{name}{{id}}.service\");\n");
+            let found = unit_literal_problems(hub, &line);
+            assert_eq!(found.len(), 1, "{name}: {found:?}");
+            assert!(found[0].starts_with(&format!("{hub}:1:")), "{found:?}");
+        }
+        // Comments, other names, and test modules are not read.
+        assert!(unit_literal_problems(hub, "// the unit \"openseat-i-x\"\n").is_empty());
+        assert!(unit_literal_problems(hub, "let a = \"openseat-p-x\";\n").is_empty());
+        assert!(unit_literal_problems(hub, "let a = 1; // openseat-i-x\n").is_empty());
+        let in_test = "#[cfg(test)]\nmod tests {\n    const A: &str = \"openseat-i-x\";\n}\n";
+        assert!(unit_literal_problems(hub, in_test).is_empty());
+        let after = format!("{in_test}const B: &str = \"openseat-b-x\";\n");
+        assert_eq!(unit_literal_problems(hub, &after).len(), 1);
     }
 
     #[test]

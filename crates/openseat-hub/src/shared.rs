@@ -563,7 +563,10 @@ pub fn layer_trial(layer: &Layer) -> Option<Finding> {
 /// The socket of the helper, where a backend that works with it is
 /// configured.
 pub fn helper_socket(config: &openseat_types::config::HubConfig) -> Option<std::path::PathBuf> {
-    openseat_exec::kinds::helper_socket(config.backends.iter().map(|backend| backend.kind))
+    openseat_exec::kinds::helper_socket(
+        config.backends.iter().map(|backend| backend.kind),
+        &config.isolation.prefix(),
+    )
 }
 
 /// What the trial "root is root" came to.

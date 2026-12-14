@@ -2995,8 +2995,20 @@ units ask systemd to run `pasta` under it. The message says which applies:
     changes a configuration file of `passt`, and an update of `passt` may
     ask about it.
 *   **The profile is loaded and `pasta` is still refused.** It allows
-    namespaces under `/run/openseat*-netns/` only; a helper started with
-    another `--run-dir` binds them elsewhere.
+    namespaces under `/run/openseat*-netns/`. A helper whose configuration
+    sets `isolation.namespace` (for tests) binds them under
+    `/run/openseat-ns-<namespace>-netns/`, which the rule covers too.
+
+### A space is held after restoring the accounts, and another installation shares the host
+
+With `isolation.namespace`, two helpers can share one host, each with its
+own prefix and its own range of user ids. The accounts of one are foreign
+to the other, and a helper never replaces or removes another installation's
+`<id>.user` link. If the ids of two ranges overlap, the helper of the
+later start finds the id held by the other installation's record: it does
+not choose it, and `restore-accounts` holds the space whose id it is, as it
+does for an id that systemd gave to a dynamic user. Give each installation
+a range of its own (`isolation.uid_range`) and restart.
 
 On one Ubuntu 26.04 host both were tried: the line added by hand to
 `usr.bin.pasta`, and then, with that line removed, the package's own

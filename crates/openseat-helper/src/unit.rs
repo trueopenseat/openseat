@@ -50,7 +50,7 @@
 use crate::files::Owner;
 use openseat_types::helper_protocol::{Procedure, RUN_STOP_TIME, UNIT_STOP_TIME};
 use openseat_types::id::{BuildId, InstanceId};
-use openseat_types::paths::{build_unit, instance_unit, run_unit};
+use openseat_types::paths::Prefix;
 use openseat_types::settings::Network;
 use openseat_types::spec::Limits;
 use std::net::IpAddr;
@@ -433,6 +433,10 @@ pub struct Host {
     pub netns_dir: PathBuf,
     /// The `pasta` program: `PASTA`, except in tests.
     pub pasta: PathBuf,
+    /// The one prefix this helper owns (C156): the names of the network
+    /// units and of their namespaces. It is the configuration's own,
+    /// which `Policy::from_config` checks.
+    pub prefix: Prefix,
 }
 
 /// The program that connects an instance's network namespace to the
@@ -488,38 +492,43 @@ pub fn resolv_conf_text(host_resolv_conf: &str) -> String {
 }
 
 /// The part of a unit's name that names its network: `i-<instance>` for
-/// `openseat-i-<instance>.service`. Only names of small letters, digits
-/// and `-` have one, so the result is always a single plain path part.
-fn network_stem(main_unit: &str) -> Option<&str> {
+/// `P-i-<instance>.service`. Only names of small letters, digits and `-`
+/// have one, so the result is always a single plain path part. A name of
+/// another prefix has none: the stem of `openseat-ns-t-i-x.service` is not
+/// the default prefix's to take (C156(3)).
+fn network_stem<'a>(prefix: &Prefix, main_unit: &'a str) -> Option<&'a str> {
     let stem = main_unit
-        .strip_prefix("openseat-")?
+        .strip_prefix(prefix.name().as_str())?
+        .strip_prefix('-')?
         .strip_suffix(".service")?;
     let plain = !stem.is_empty()
         && stem.len() <= 100
         && stem
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    (plain && !stem.starts_with("n-")).then_some(stem)
+    // `n-` is a network unit itself; `ns-` is the start of every unit of a
+    // namespace, which a prefix without one must not take for its own.
+    (plain && !stem.starts_with("n-") && !stem.starts_with("ns-")).then_some(stem)
 }
 
 /// The unit that holds the network of `main_unit`:
-/// `openseat-n-i-<instance>.service` for an instance.
-pub fn network_unit(main_unit: &str) -> Option<String> {
-    network_stem(main_unit).map(|stem| format!("openseat-n-{stem}.service"))
+/// `P-n-i-<instance>.service` for an instance.
+pub fn network_unit(prefix: &Prefix, main_unit: &str) -> Option<String> {
+    network_stem(prefix, main_unit).map(|stem| format!("{}{stem}.service", prefix.kind_start('n')))
 }
 
 /// The unit a network unit belongs to: the reverse of `network_unit`.
-pub fn main_unit_of(network_unit: &str) -> Option<String> {
+pub fn main_unit_of(prefix: &Prefix, network_unit: &str) -> Option<String> {
     let stem = network_unit
-        .strip_prefix("openseat-n-")?
+        .strip_prefix(prefix.kind_start('n').as_str())?
         .strip_suffix(".service")?;
-    let main = format!("openseat-{stem}.service");
-    network_stem(&main).is_some().then_some(main)
+    let main = format!("{}-{stem}.service", prefix.name());
+    network_stem(prefix, &main).is_some().then_some(main)
 }
 
 /// Where the network namespace of `main_unit` is bound.
 pub fn namespace_path(host: &Host, main_unit: &str) -> Option<PathBuf> {
-    network_stem(main_unit).map(|stem| host.netns_dir.join(stem))
+    network_stem(&host.prefix, main_unit).map(|stem| host.netns_dir.join(stem))
 }
 
 /// How the description of a network unit starts. The rest is the path of
@@ -581,7 +590,7 @@ fn denied_addresses(host: &Host) -> Vec<Net> {
 ///
 /// Returns `None` for a unit name that cannot have a network unit.
 pub fn network(host: &Host, main_unit: &str) -> Option<Unit> {
-    let name = network_unit(main_unit)?;
+    let name = network_unit(&host.prefix, main_unit)?;
     let path = path_text(&namespace_path(host, main_unit)?);
     let root = |program: &str, args: &[&str], ignore: bool| {
         let mut argv = vec![program.to_owned()];
@@ -730,7 +739,7 @@ pub const REMOVAL_DESCRIPTION: &str = "True Open Seat removal of the network nam
 /// own commands do, with one capability, and nothing of a request is in
 /// it.
 pub fn network_removal(host: &Host, main_unit: &str) -> Option<Unit> {
-    let name = network_unit(main_unit)?;
+    let name = network_unit(&host.prefix, main_unit)?;
     let path = path_text(&namespace_path(host, main_unit)?);
     let command = |program: &str, args: &[&str], ignore: bool| {
         let mut argv = vec![program.to_owned()];
@@ -771,11 +780,11 @@ pub fn network_removal(host: &Host, main_unit: &str) -> Option<Unit> {
 }
 
 /// The unit whose namespace an entry of `Host::netns_dir` is: for the
-/// file name `i-<instance>`, `openseat-i-<instance>.service`. `None` for
+/// file name `i-<instance>`, `P-i-<instance>.service`. `None` for
 /// every other name, such as the resolver file's.
-pub fn main_unit_of_namespace(file_name: &str) -> Option<String> {
-    let main = format!("openseat-{file_name}.service");
-    network_stem(&main).is_some().then_some(main)
+pub fn main_unit_of_namespace(prefix: &Prefix, file_name: &str) -> Option<String> {
+    let main = format!("{}-{file_name}.service", prefix.name());
+    network_stem(prefix, &main).is_some().then_some(main)
 }
 
 /// The variables a build takes from the helper's environment. The same
@@ -1064,7 +1073,7 @@ pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
     }
     let writable = vec![Bind::same(p.data.path), Bind::same(p.run_dir.path)];
 
-    let name = instance_unit(p.instance_id);
+    let name = host.prefix.instance_unit(p.instance_id);
     let resolv_conf = (p.network == Network::Allow).then(|| host.resolv_conf());
 
     let mut launch = vec!["launch".to_owned(), "--".to_owned()];
@@ -1207,7 +1216,7 @@ pub fn run(host: &Host, p: &RunParams<'_>) -> Unit {
     }
     checked.extend(p.hub_socket);
 
-    let name = run_unit(p.instance_id);
+    let name = host.prefix.run_unit(p.instance_id);
     let resolv_conf = (p.network == Network::Allow).then(|| host.resolv_conf());
     let mut launch = vec!["launch".to_owned(), "--".to_owned()];
     launch.extend(p.command.iter().cloned());
@@ -1328,7 +1337,8 @@ fn instance_network(host: &Host, network: Network, unit: &str) -> Vec<Property> 
             // Callers start units of the helper's own naming only; a name
             // without a network unit gets an empty namespace, never the
             // host's.
-            let (Some(path), Some(network_unit)) = (namespace_path(host, unit), network_unit(unit))
+            let (Some(path), Some(network_unit)) =
+                (namespace_path(host, unit), network_unit(&host.prefix, unit))
             else {
                 return vec![
                     prop("PrivateNetwork", Value::Bool(true)),
@@ -1746,7 +1756,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
     properties.extend(limits(p.cpu, p.memory_bytes, None));
     properties.extend(build_network());
     Ok(Unit {
-        name: build_unit(p.build_id),
+        name: host.prefix.build_unit(p.build_id),
         properties,
     })
 }
@@ -1914,6 +1924,7 @@ mod tests {
             ],
             build_env: Vec::new(),
             netns_dir: "/run/openseat-netns".into(),
+            prefix: Prefix::default(),
             pasta: PASTA.into(),
         }
     }
@@ -2331,11 +2342,11 @@ mod tests {
         use openseat_types::helper_protocol::{STOP_WAIT_MARGIN, stop_wait};
         let seconds = Duration::from_micros;
         assert_eq!(
-            stop_wait(&unit.name),
+            stop_wait(&Prefix::default(), &unit.name),
             seconds(10_000_000) * 5 + STOP_WAIT_MARGIN
         );
         assert_eq!(
-            stop_wait(&instance.name),
+            stop_wait(&Prefix::default(), &instance.name),
             seconds(2_000_000) * 4 + STOP_WAIT_MARGIN
         );
     }
@@ -2512,7 +2523,7 @@ mod tests {
             assert_eq!(network_removal(&host(), name), None, "{name}");
         }
         assert_eq!(
-            main_unit_of_namespace("i-abcdefghijkl").as_deref(),
+            main_unit_of_namespace(&Prefix::default(), "i-abcdefghijkl").as_deref(),
             Some("openseat-i-abcdefghijkl.service")
         );
         for name in [
@@ -2524,19 +2535,93 @@ mod tests {
             "..",
             "I-X",
         ] {
-            assert_eq!(main_unit_of_namespace(name), None, "{name}");
+            assert_eq!(
+                main_unit_of_namespace(&Prefix::default(), name),
+                None,
+                "{name}"
+            );
         }
+    }
+
+    /// C156(2) and (3): the network unit, the network namespace and the
+    /// stem all come from the prefix; a name of another prefix has none.
+    #[test]
+    fn the_network_names_come_from_the_prefix_and_no_other_prefix_has_one() {
+        let (default, one, two) = (
+            Prefix::default(),
+            Prefix::new(Some("t")).unwrap(),
+            Prefix::new(Some("hostile")).unwrap(),
+        );
+        let main = |prefix: &Prefix| format!("{}abcdefghijkl.service", prefix.kind_start('i'));
+        let host_of = |prefix: &Prefix| Host {
+            prefix: prefix.clone(),
+            netns_dir: prefix.netns_dir(),
+            ..host()
+        };
+        assert_eq!(
+            network_unit(&one, &main(&one)).as_deref(),
+            Some("openseat-ns-t-n-i-abcdefghijkl.service")
+        );
+        assert_eq!(
+            main_unit_of(&one, "openseat-ns-t-n-i-abcdefghijkl.service").as_deref(),
+            Some("openseat-ns-t-i-abcdefghijkl.service")
+        );
+        assert_eq!(
+            namespace_path(&host_of(&one), &main(&one)),
+            Some(PathBuf::from("/run/openseat-ns-t-netns/i-abcdefghijkl"))
+        );
+        assert_eq!(
+            main_unit_of_namespace(&one, "i-abcdefghijkl"),
+            Some(main(&one))
+        );
+        // Without a namespace: today's names.
+        assert_eq!(
+            namespace_path(&host_of(&default), &main(&default)),
+            Some(PathBuf::from("/run/openseat-netns/i-abcdefghijkl"))
+        );
+        for (mine, theirs) in [
+            (&default, &one),
+            (&one, &default),
+            (&one, &two),
+            (&two, &one),
+        ] {
+            let name = main(theirs);
+            assert_eq!(network_unit(mine, &name), None, "{name}");
+            assert_eq!(namespace_path(&host_of(mine), &name), None, "{name}");
+            let network = network_unit(theirs, &name).unwrap();
+            assert_eq!(main_unit_of(mine, &network), None, "{network}");
+            // Nor does a stem that is another prefix's make a main unit.
+            let stem = name
+                .strip_prefix(&format!("{}-", theirs.name()))
+                .unwrap()
+                .strip_suffix(".service")
+                .unwrap();
+            assert_ne!(
+                main_unit_of_namespace(mine, stem).as_deref(),
+                Some(name.as_str())
+            );
+        }
+        assert_eq!(
+            main_unit_of_namespace(&default, "ns-t-i-abcdefghijkl"),
+            None
+        );
+        // A namespace's unit is not a default unit with a long stem.
+        assert_eq!(network_unit(&default, "openseat-ns-t-i-x.service"), None);
     }
 
     #[test]
     fn only_the_helpers_own_unit_names_have_a_network_unit() {
         let host = host();
         assert_eq!(
-            network_unit("openseat-p-0123456789ab-first.service").as_deref(),
+            network_unit(&Prefix::default(), "openseat-p-0123456789ab-first.service").as_deref(),
             Some("openseat-n-p-0123456789ab-first.service")
         );
         assert_eq!(
-            main_unit_of("openseat-n-p-0123456789ab-first.service").as_deref(),
+            main_unit_of(
+                &Prefix::default(),
+                "openseat-n-p-0123456789ab-first.service"
+            )
+            .as_deref(),
             Some("openseat-p-0123456789ab-first.service")
         );
         assert_eq!(
@@ -2555,7 +2640,7 @@ mod tests {
             // A network unit has no network unit of its own.
             "openseat-n-i-abcdefghijkl.service",
         ] {
-            assert_eq!(network_unit(bad), None, "{bad}");
+            assert_eq!(network_unit(&Prefix::default(), bad), None, "{bad}");
             assert_eq!(namespace_path(&host, bad), None, "{bad}");
             assert!(network(&host, bad).is_none(), "{bad}");
         }
@@ -2566,7 +2651,7 @@ mod tests {
             "openseat-n-../x.service",
             "dbus.service",
         ] {
-            assert_eq!(main_unit_of(bad), None, "{bad}");
+            assert_eq!(main_unit_of(&Prefix::default(), bad), None, "{bad}");
         }
     }
 

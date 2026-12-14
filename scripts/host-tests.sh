@@ -33,10 +33,15 @@
 #   2. (without --on-host) boots systemd in namespaces with
 #      scripts/boot-systemd-ns.sh, unless one is already running;
 #   3. inside: creates the system user `openseat` if the machine has none
-#      (useradd --system), writes two test configurations into a new state
-#      directory, and starts two helpers from the build directory as
-#      transient units: the ordinary one, and one whose `tools.uv` is the
-#      hostile build step of acceptance test G-3;
+#      (useradd --system) and the test user `ostest-hub`, writes two test
+#      configurations into a new state directory, and starts two helpers
+#      from the build directory as transient units: the ordinary one, and
+#      one whose `tools.uv` is the hostile build step of acceptance test
+#      G-3. The configurations name the namespaces `t` and `hostile`
+#      (`isolation.namespace`, C156): every unit, user, directory and
+#      socket of the tests is the prefix `openseat-ns-t`'s or
+#      `openseat-ns-hostile`'s, and none is the installation's. The
+#      helpers serve the user `ostest-hub`, which runs the tests' Hubs;
 #   4. sets up openseat-pam: the test accounts (tests/e2e/host/pam-accounts.sh),
 #      the PAM services openseat-test (a copy of packaging/pam.d/openseat)
 #      and openseat-test-hang, a configuration in /etc/openseat-test-pam,
@@ -44,7 +49,7 @@
 #      units as openseat-test-pam.socket and openseat-test-pam@.service,
 #      listening on /run/openseat-pam/test.sock;
 #   5. runs the host tests of the helper and of openseat-pam as root and the
-#      others as `openseat`; then the neutral suite as `openseat`. No Hub
+#      others as `ostest-hub`; then the neutral suite as `ostest-hub`. No Hub
 #      here runs on the testing backend (`process`): with the helper's
 #      socket present it refuses to start, so e2e_pam and the neutral suite
 #      run on the systemd backend with the helper's configuration;
@@ -55,12 +60,20 @@
 #      it had before the `podman` kind (C88): the run fails, naming the path,
 #      when one differs.
 #
-# On a normally booted host (--on-host): use a test machine, not one in
-# service. The script uses the real /run/openseat, /run/openseat-helper,
-# /run/openseat-pam and /run/userdb, so the packaged openseat-helper.socket,
-# openseat-pam.socket and openseat-hub.service must be stopped first; it
-# refuses to run while they are active. The helper runs from the build
-# directory. For openseat-pam it adds host accounts named ostest-*, the
+# On a normally booted host (--on-host): the script runs beside an
+# installed Hub (C156). Everything of the systemd kind that it makes is of
+# the namespaces `t` and `hostile`: units `openseat-ns-t-*`, the runtime
+# directories /run/openseat-ns-t and /run/openseat-ns-t-netns, the helper's
+# socket /run/openseat-ns-t-helper/helper.sock, the accounts
+# openseat-ns-t-u<id>. It stops, resets and empties only those. The
+# installed units, /run/openseat and the packaged sockets are not touched;
+# before the run it records the units `openseat-*` of the default prefix
+# with their InvocationID and the entries of /run/openseat, and the run
+# fails if any changed. The shared names are /run/userdb (the helper's
+# records are named by the prefix) and /run/openseat-pam, whose test
+# socket is /run/openseat-test-pam/test.sock. The test uid ranges are
+# taken outside the `isolation.uid_range` of an installed
+# /etc/openseat/hub.toml. The helper runs from the build directory. For openseat-pam it adds host accounts named ostest-*, the
 # group ostest-analysts and two files under /etc/pam.d, and removes them at
 # the end; the run fails if an ostest- account remains. The accounts'
 # password is made at random for each run and given to the tests in
@@ -162,8 +175,8 @@ PACKAGE_PATHS='/etc/openseat root:root 755
 /run/userdb root:root 755'
 # Made at run time on the systemd kind: the helper's probe directory, the
 # Hub socket's directories. Compared when a test made them.
-RUNTIME_PATHS='/run/openseat/p root:root 711
-/run/openseat/h openseat:openseat 700'
+RUNTIME_PATHS='/run/openseat-ns-t/p root:root 711
+/run/openseat-ns-t/h ostest-hub:ostest-hub 700'
 
 # Applies the package's tmpfiles.d file as its postinst does, then compares
 # every path above. Fails naming each path that differs, and on a line of
@@ -179,17 +192,6 @@ check_package_paths() {
       bad=1
     fi
   done <<<"$PACKAGE_PATHS"
-  while read -r path owner mode; do
-    if [ -e "$path" ]; then
-      got=$(stat -c '%U:%G %a' -- "$path")
-      if [ "$got" != "$owner $mode" ]; then
-        say "FAILED: $path is $got; the helper and the Hub make it $owner $mode (C88)"
-        bad=1
-      fi
-    else
-      say "NOTE: $path was not made by this run; not compared"
-    fi
-  done <<<"$RUNTIME_PATHS"
   # Every path of the file is in the table, with the owner and mode it has there.
   while read -r line; do
     set -- $line
@@ -206,6 +208,42 @@ check_package_paths() {
   fi
   [ "$bad" = 0 ] && say "the package's paths are as they were before the podman kind"
   return "$bad"
+}
+
+# The paths the helper and the Hub made at run time, in the namespace of the
+# tests, compared while the test user still exists.
+check_runtime_paths() {
+  local bad=0 path owner mode got
+  while read -r path owner mode; do
+    if [ -e "$path" ]; then
+      got=$(stat -c '%U:%G %a' -- "$path")
+      if [ "$got" != "$owner $mode" ]; then
+        say "FAILED: $path is $got; the helper and the Hub make it $owner $mode (C88)"
+        bad=1
+      fi
+    else
+      say "NOTE: $path was not made by this run; not compared"
+    fi
+  done <<<"$RUNTIME_PATHS"
+  return "$bad"
+}
+
+# What the default prefix holds, as the installed Hub sees it (C156): its
+# units with their InvocationID and the entries of /run/openseat. The run
+# fails if this differs at its end. A unit that was not there is not in the
+# record, and one that appears would be a difference.
+default_prefix_record() {
+  local units
+  units=$(systemctl list-units --all --plain --no-legend --full 'openseat-[irbpn]-*' 2>/dev/null | awk '{print $1}' | sort || true)
+  # shellcheck disable=SC2086
+  systemctl list-timers --all --plain --no-legend 'dl-openseat-[irbpn]-*' 2>/dev/null | awk '{print $NF}' | sort || true
+  systemctl show -p Id -p ActiveState -p InvocationID $units openseat-hub.service openseat-helper.socket \
+    openseat-helper.service openseat-pam.socket 2>/dev/null || true
+  if [ -d /run/openseat ]; then
+    find /run/openseat -mindepth 1 -printf '%P %y %U:%G %m\n' 2>/dev/null | sort
+  else
+    echo "/run/openseat absent"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -225,11 +263,32 @@ if [ -n "$inner" ]; then
     say "         status 217 until libnss-systemd is installed (apt install libnss-systemd)"
   fi
 
+  # The tests run beside an installation (C156): its units are not stopped
+  # and are said so.
   for unit in openseat-helper.socket openseat-helper.service openseat-hub.service openseat-pam.socket; do
     if systemctl is-active --quiet "$unit"; then
-      die "$unit is active; stop the packaged services before running host tests on this machine"
+      say "NOTE: $unit is running; it is left alone, the tests use the namespaces t and hostile"
     fi
   done
+  hubuser=ostest-hub
+  # The uid ranges of the tests: the default one, or the first window of the
+  # same size above it that the installed configuration's `isolation.uid_range`
+  # does not touch. The two tests' helpers must never give one id to two units.
+  inst_first=; inst_last=
+  if [ -r /etc/openseat/hub.toml ]; then
+    range=$(sed -n 's/^[[:space:]]*uid_range[[:space:]]*=[[:space:]]*\[[[:space:]]*\([0-9]*\)[[:space:]]*,[[:space:]]*\([0-9]*\).*/\1 \2/p' /etc/openseat/hub.toml | head -1)
+    if [ -n "$range" ]; then read -r inst_first inst_last <<<"$range"; else inst_first=61184; inst_last=65519; fi
+  fi
+  # Both ranges, 4336 ids in all, are the default ones (61184-65519) unless
+  # the installed range touches them; then the first window above that is
+  # free of it, from 100000 on.
+  base=61184
+  while [ -n "$inst_first" ] && [ "$base" -le "$inst_last" ] && [ $((base + 4335)) -ge "$inst_first" ]; do
+    if [ "$base" = 61184 ]; then base=100000; else base=$((base + 10000)); fi
+  done
+  t_first=$base; t_last=$((base + 2815)); h_first=$((base + 2816)); h_last=$((base + 4335))
+  record_before=$(default_prefix_record)
+  say "test user id ranges $t_first-$t_last and $h_first-$h_last${inst_first:+ (outside the installed $inst_first-$inst_last)}"
 
   python=${OPENSEAT_TEST_PYTHON:-$(command -v python3.13 || command -v python3.12 || command -v python3)}
   [ -x "$python" ] || die "the Python interpreter $python (OPENSEAT_TEST_PYTHON) cannot be run"
@@ -286,18 +345,76 @@ if [ -n "$inner" ]; then
   tool quarto OPENSEAT_TEST_QUARTO
   tool pandoc OPENSEAT_TEST_PANDOC
 
+  # openseat-pam: the test units, the program, its configuration, the PAM
+  # services and the accounts.
+  pam_conf=/etc/openseat-test-pam
+  pam_bin=/usr/local/lib/openseat-test-pam
+  stop_pam() {
+    systemctl stop openseat-test-pam.socket 2>/dev/null || true
+    systemctl stop 'openseat-test-pam@*.service' 2>/dev/null || true
+    rm -f /run/systemd/system/openseat-test-pam.socket /run/systemd/system/openseat-test-pam@.service
+    systemctl daemon-reload 2>/dev/null || true
+    rm -rf "$pam_conf" "$pam_bin"
+    rm -f /etc/pam.d/openseat-test /etc/pam.d/openseat-test-hang
+    if ! "$repo/tests/e2e/host/pam-accounts.sh" remove; then
+      say "ERROR: test accounts ostest-* remain on this machine"
+      pam_left=1
+    fi
+  }
+  pam_left=0
+  # pam-accounts.sh adds and deletes host accounts only when asked so.
+  export OPENSEAT_PAM_TEST_ACCOUNTS=create-and-remove
+  # The test accounts' password, new for each run. Never printed.
+  OPENSEAT_PAM_TEST_PASSWORD="Os-$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')-1"
+  export OPENSEAT_PAM_TEST_PASSWORD
+  # The mode of /etc/shadow, which one test changes for one attempt.
+  shadow_mode=$(stat -c %a /etc/shadow)
+  # Both are put back on any exit, also when a step below fails.
+  # The directory of the member's lock is removed with them.
+  trap 'chmod "$shadow_mode" /etc/shadow; stop_all; rm -rf /run/openseat-test-lock /run/openseat-test-pam' EXIT
+
+  # Stops and resets only the units of the namespaces `t` and `hostile`
+  # (`openseat-ns-*`), never the default prefix's. The helpers stop before
+  # the test user is removed.
+  stop_all() {
+    systemctl stop openseat-test-helper.service openseat-test-hostile-helper.service 2>/dev/null || true
+    for ns in t hostile; do
+      systemctl stop "openseat-ns-$ns-i-*.service" "openseat-ns-$ns-b-*.service" "openseat-ns-$ns-p-*.service" \
+        "openseat-ns-$ns-r-*.service" 2>/dev/null || true
+      # The network units of instances; each removes its namespace as it stops.
+      systemctl stop "openseat-ns-$ns-n-*.service" 2>/dev/null || true
+      systemctl stop "dl-openseat-ns-$ns-*.timer" 2>/dev/null || true
+      systemctl reset-failed "openseat-ns-$ns-*" "dl-openseat-ns-$ns-*" 2>/dev/null || true
+    done
+    # The accounts the helpers of the two namespaces left in /run/userdb,
+    # records and links by id that point at them; no other.
+    local l
+    for l in /run/userdb/*; do
+      if [ -L "$l" ]; then
+        case "$(readlink "$l")" in openseat-ns-t-u*|openseat-ns-hostile-u*) rm -f "$l" ;; esac
+      fi
+    done
+    rm -f /run/userdb/openseat-ns-t-u* /run/userdb/openseat-ns-hostile-u*
+    stop_pam
+  }
+  stop_all
+  # The accounts of the PAM tests first: `create` removes every `ostest-`
+  # account that an earlier run left, so the test user is made after it.
+  "$repo/tests/e2e/host/pam-accounts.sh" create
+  say "creating the test user $hubuser, who runs the tests' Hubs"
+  useradd --system --no-create-home --shell /usr/sbin/nologin "$hubuser"
   install -d -m 0755 "$state" "$state/bin"
   install -m 0755 "$uv" "$state/bin/uv"
   install -m 0755 "$repo/tests/fixtures/hostile/build/build-step.py" "$state/bin/hostile-build-step"
   for data in data hostile-data; do
-    install -d -o openseat -g openseat -m 0700 "$state/$data"
+    install -d -o $hubuser -g $hubuser -m 0700 "$state/$data"
     for d in bundles envs builds spaces moving runs logs logs/instances logs/builds logs/deployments logs/runs; do
-      install -d -o openseat -g openseat -m 0700 "$state/$data/$d"
+      install -d -o $hubuser -g $hubuser -m 0700 "$state/$data/$d"
     done
   done
-  install -d -o openseat -g openseat -m 0700 "$state/keys" "$state/home"
+  install -d -o $hubuser -g $hubuser -m 0700 "$state/keys" "$state/home"
 
-  config() { # file data-dir uv first-id last-id
+  config() { # file data-dir uv first-id last-id namespace
     cat > "$1" <<TOML
 # Written by scripts/host-tests.sh for one test run. Not for an installation.
 [server]
@@ -313,6 +430,7 @@ domain = "apps.test"
 
 [isolation]
 uid_range = [$4, $5]
+namespace = "$6"
 
 [limits]
 cpu = 4
@@ -352,66 +470,31 @@ name = "systemd"
 kind = "systemd"
 default = true
 TOML
-    chown root:openseat "$1"; chmod 0640 "$1"
+    chown root:$hubuser "$1"; chmod 0640 "$1"
   }
   # Two helpers must never give the same user id to two units.
-  config "$state/hub.toml" "$state/data" "$state/bin/uv" 61184 63999
-  config "$state/hostile-build.toml" "$state/hostile-data" "$state/bin/hostile-build-step" 64000 65519
+  config "$state/hub.toml" "$state/data" "$state/bin/uv" "$t_first" "$t_last" t
+  config "$state/hostile-build.toml" "$state/hostile-data" "$state/bin/hostile-build-step" "$h_first" "$h_last" hostile
 
-  # openseat-pam: the test units, the program, its configuration, the PAM
-  # services and the accounts.
-  pam_conf=/etc/openseat-test-pam
-  pam_bin=/usr/local/lib/openseat-test-pam
-  stop_pam() {
-    systemctl stop openseat-test-pam.socket 2>/dev/null || true
-    systemctl stop 'openseat-test-pam@*.service' 2>/dev/null || true
-    rm -f /run/systemd/system/openseat-test-pam.socket /run/systemd/system/openseat-test-pam@.service
-    systemctl daemon-reload 2>/dev/null || true
-    rm -rf "$pam_conf" "$pam_bin"
-    rm -f /etc/pam.d/openseat-test /etc/pam.d/openseat-test-hang
-    if ! "$repo/tests/e2e/host/pam-accounts.sh" remove; then
-      say "ERROR: test accounts ostest-* remain on this machine"
-      pam_left=1
-    fi
-  }
-  pam_left=0
-  # pam-accounts.sh adds and deletes host accounts only when asked so.
-  export OPENSEAT_PAM_TEST_ACCOUNTS=create-and-remove
-  # The test accounts' password, new for each run. Never printed.
-  OPENSEAT_PAM_TEST_PASSWORD="Os-$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n')-1"
-  export OPENSEAT_PAM_TEST_PASSWORD
-  # The mode of /etc/shadow, which one test changes for one attempt.
-  shadow_mode=$(stat -c %a /etc/shadow)
-  # Both are put back on any exit, also when a step below fails.
-  # The directory of the member's lock is removed with them.
-  trap 'chmod "$shadow_mode" /etc/shadow; stop_pam; rm -rf /run/openseat-test-lock' EXIT
-
-  stop_all() {
-    stop_pam
-    systemctl stop openseat-test-helper.service openseat-test-hostile-helper.service 2>/dev/null || true
-    systemctl stop 'openseat-i-*.service' 'openseat-b-*.service' 'openseat-p-*.service' 'openseat-r-*.service' 2>/dev/null || true
-    # The network units of instances; each removes its namespace as it stops.
-    systemctl stop 'openseat-n-*.service' 2>/dev/null || true
-    systemctl reset-failed 'openseat-*' 2>/dev/null || true
-  }
-  stop_all
   # What an earlier run left in the runtime directories.
-  for dir in /run/openseat /run/openseat-hostile; do
+  for dir in /run/openseat-ns-t /run/openseat-ns-hostile /run/openseat-ns-t-helper /run/openseat-ns-hostile-helper \
+      /run/openseat-ns-t-netns /run/openseat-ns-hostile-netns /run/openseat-test-pam; do
     if [ -d "$dir" ]; then find "$dir" -mindepth 1 -delete 2>/dev/null || true; fi
   done
-  install -d -o openseat -g openseat -m 0711 /run/openseat /run/openseat/i /run/openseat-hostile /run/openseat-hostile/i
-  install -d -o root -g openseat -m 0750 /run/openseat-helper
+  install -d -o $hubuser -g $hubuser -m 0711 /run/openseat-ns-t /run/openseat-ns-t/i /run/openseat-ns-hostile /run/openseat-ns-hostile/i
+  install -d -o root -g $hubuser -m 0750 /run/openseat-ns-t-helper /run/openseat-ns-hostile-helper
+  install -d -o root -g $hubuser -m 0750 /run/openseat-test-pam
   # A directory of operator content types for the test that installs one.
   # The Hub refuses such a directory below one that other users may write,
   # so it cannot be under /tmp or in the checkout of another user.
   rm -rf /run/openseat-test-types
-  install -d -o openseat -g openseat -m 0755 /run/openseat-test-types
+  install -d -o $hubuser -g $hubuser -m 0755 /run/openseat-test-types
   # The directory of the member's lock of the tests' Hubs (C93): in memory,
   # as `openseat-hub check` requires of a runtime directory, and not
-  # /run/openseat itself, where the tests make and lock nothing. The tests
+  # /run/openseat-ns-t itself, where the tests make and lock nothing. The tests
   # name it with `node.runtime_dir`.
   rm -rf /run/openseat-test-lock
-  install -d -o openseat -g openseat -m 0700 /run/openseat-test-lock
+  install -d -o $hubuser -g $hubuser -m 0700 /run/openseat-test-lock
 
   helper=$target/debug/openseat-helper
   # What an operator behind a TLS-inspecting network sets on the helper's unit.
@@ -421,40 +504,40 @@ TOML
   done
   systemd-run --quiet --unit=openseat-test-helper --collect "${pass[@]}" \
     -p StandardOutput="append:$state/helper.log" -p StandardError="append:$state/helper.log" \
-    "$helper" --config "$state/hub.toml" --socket /run/openseat-helper/helper.sock
+    "$helper" --config "$state/hub.toml" --hub-user "$hubuser" --socket /run/openseat-ns-t-helper/helper.sock
   systemd-run --quiet --unit=openseat-test-hostile-helper --collect "${pass[@]}" \
     -p StandardOutput="append:$state/hostile-helper.log" -p StandardError="append:$state/hostile-helper.log" \
-    "$helper" --config "$state/hostile-build.toml" --socket /run/openseat-helper/hostile-build.sock \
-    --run-dir /run/openseat-hostile
-  for socket in helper.sock hostile-build.sock; do
-    for i in $(seq 50); do [ -S "/run/openseat-helper/$socket" ] && break; sleep 0.1; done
-    [ -S "/run/openseat-helper/$socket" ] || { tail -5 "$state"/*helper.log; stop_all; die "the helper did not start"; }
+    "$helper" --config "$state/hostile-build.toml" --hub-user "$hubuser" --socket /run/openseat-ns-hostile-helper/helper.sock
+  for socket in /run/openseat-ns-t-helper/helper.sock /run/openseat-ns-hostile-helper/helper.sock; do
+    for _ in $(seq 50); do [ -S "$socket" ] && break; sleep 0.1; done
+    [ -S "$socket" ] || { tail -5 "$state"/*helper.log; stop_all; die "the helper did not start"; }
   done
 
-  say "setting up openseat-pam: accounts, PAM services, units"
-  "$repo/tests/e2e/host/pam-accounts.sh" create
+  say "setting up openseat-pam: PAM services, units"
   install -m 0644 "$repo/packaging/pam.d/openseat" /etc/pam.d/openseat-test
   install -m 0644 "$repo/tests/e2e/host/pam.d/openseat-test-hang" /etc/pam.d/openseat-test-hang
   # Not under the checkout: the unit has ProtectHome=yes, and the checkout
   # may be under /home. Root's, as the program requires.
   install -d -o root -g root -m 0755 "$pam_conf" "$pam_bin"
   install -o root -g root -m 0755 "$target/debug/openseat-pam" "$pam_bin/openseat-pam"
-  printf '# Written by scripts/host-tests.sh for one test run.\nservice = "openseat-test"\nallowed_groups = ["ostest-analysts"]\n' \
+  printf '# Written by scripts/host-tests.sh for one test run.\nservice = "openseat-test"\nhub_user = "%s"\nallowed_groups = ["ostest-analysts"]\n' "$hubuser" \
     > "$pam_conf/pam.toml"
   chown root:root "$pam_conf/pam.toml"; chmod 0644 "$pam_conf/pam.toml"
   install -d -o root -g openseat -m 0750 /run/openseat-pam
   install -d -o root -g root -m 0700 /run/openseat-pam/u
-  sed -e 's|^ListenStream=/run/openseat-pam/pam.sock$|ListenStream=/run/openseat-pam/test.sock|' \
+  sed -e 's|^ListenStream=/run/openseat-pam/pam.sock$|ListenStream=/run/openseat-test-pam/test.sock|' \
+    -e "s|^SocketUser=openseat\$|SocketUser=$hubuser|" -e "s|^SocketGroup=openseat\$|SocketGroup=$hubuser|" \
     "$repo/packaging/openseat-pam.socket" > /run/systemd/system/openseat-test-pam.socket
   sed -e "s|^ExecStart=/usr/lib/openseat/openseat-pam --config /etc/openseat/pam.toml\$|ExecStart=$pam_bin/openseat-pam --config $pam_conf/pam.toml|" \
     "$repo/packaging/openseat-pam@.service" > /run/systemd/system/openseat-test-pam@.service
-  grep -q '^ListenStream=/run/openseat-pam/test.sock$' /run/systemd/system/openseat-test-pam.socket \
+  grep -q '^ListenStream=/run/openseat-test-pam/test.sock$' /run/systemd/system/openseat-test-pam.socket \
     || die "the socket path of openseat-pam.socket was not rewritten"
   grep -q "^ExecStart=$pam_bin/openseat-pam " /run/systemd/system/openseat-test-pam@.service \
     || die "the program's path in openseat-pam@.service was not rewritten"
   systemctl daemon-reload
   systemctl start openseat-test-pam.socket
-  export OPENSEAT_PAM_HOST_SOCKET=/run/openseat-pam/test.sock
+  export OPENSEAT_PAM_HOST_SOCKET=/run/openseat-test-pam/test.sock
+  export OPENSEAT_PAM_HOST_HUB_USER=$hubuser
   export OPENSEAT_PAM_HOST_CONFIG="$pam_conf/pam.toml"
   export OPENSEAT_PAM_HOST_UNIT=openseat-test-pam
 
@@ -469,8 +552,6 @@ TOML
 
   export OPENSEAT_HOST_CONFIG="$state/hub.toml"
   export OPENSEAT_HOST_HOSTILE_CONFIG="$state/hostile-build.toml"
-  export OPENSEAT_HOST_HOSTILE_SOCKET=/run/openseat-helper/hostile-build.sock
-  export OPENSEAT_HOST_HOSTILE_RUN_DIR=/run/openseat-hostile
   export OPENSEAT_CLI_BINARY="$target/debug/openseat"
   unset OPENSEAT_SKIP_HOST_TESTS
 
@@ -508,12 +589,23 @@ TOML
       # setpriv keeps the environment: the tests of e2e_pam read the
       # accounts' password from OPENSEAT_PAM_TEST_PASSWORD, and fail if it
       # is missing.
-      setpriv --reuid=openseat --regid=openseat --init-groups \
+      setpriv --reuid=$hubuser --regid=$hubuser --init-groups \
         env HOME="$state/home" ${backend:+OPENSEAT_TEST_BACKEND=$backend} \
         "$binary" --test-threads=1 --nocapture ${test_filter:+"$test_filter"} || failed=$((failed + 1))
     fi
   done < "$list"
+  check_runtime_paths || failed=$((failed + 1))
   stop_all
+  # The installation's names must be as they were before the run (C156).
+  record_after=$(default_prefix_record)
+  if [ "$record_before" = "$record_after" ]; then
+    say "the default prefix's units and /run/openseat are as they were before the run"
+  else
+    say "FAILED: the default prefix's units or /run/openseat changed during the run:"
+    diff <(echo "$record_before") <(echo "$record_after") || true
+    say "NOTE: a live installation's own activity (an instance started or stopped meanwhile) can cause a difference too"
+    failed=$((failed + 1))
+  fi
   check_package_paths || failed=$((failed + 1))
   say "$ran test programs run, $failed failed; state and logs are in $state"
   [ "$pam_left" = 0 ] || die "the test accounts ostest-* could not all be removed; remove them by hand"
