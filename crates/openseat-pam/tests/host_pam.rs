@@ -806,15 +806,25 @@ fn program_process(unit: &str) -> (u32, String) {
 fn a_running_instance_has_the_restrictions_of_its_unit() {
     let Some(host) = host() else { return };
     let mut holder = hold(&host);
-    // systemd names the instance of an `Accept=yes` socket
-    // `<number>-<peer's pid>-<peer's uid>`: this is the holder's. Where
-    // systemd cannot see the peer's pid (another pid namespace), the name
-    // ends `-unknown`; then the one running instance is the holder's.
-    let suffix = format!("-{}-{}.service", holder.id(), host.hub_uid);
+    // systemd names the instance of an `Accept=yes` socket after the
+    // connection's peer: `<number>-<peer's pid>-<peer's uid>` on older
+    // systemd, `<number>-<number>-<peer's pid>_<its pidfd's id>-<peer's
+    // uid>` on systemd 259. The name is systemd's, not the package's: this
+    // is the holder's in either form. Where systemd cannot see the peer's pid
+    // (another pid namespace), the name ends `-unknown`; then the one
+    // running instance is the holder's.
+    let suffix = format!("-{}.service", host.hub_uid);
+    let peer_pid = holder.id().to_string();
+    let holders = |unit: &str| {
+        unit.strip_suffix(&suffix)
+            .and_then(|rest| rest.rsplit('-').next())
+            .and_then(|peer| peer.split('_').next())
+            == Some(peer_pid.as_str())
+    };
     let deadline = Instant::now() + Duration::from_secs(3);
     let unit = loop {
         let instances = running_instances(&host);
-        if let Some(unit) = instances.iter().find(|u| u.ends_with(&suffix)) {
+        if let Some(unit) = instances.iter().find(|u| holders(u)) {
             break unit.clone();
         }
         if let [only] = instances.as_slice()
@@ -827,7 +837,8 @@ fn a_running_instance_has_the_restrictions_of_its_unit() {
         }
         assert!(
             Instant::now() < deadline,
-            "no running instance is the holder's (`*{suffix}`): {instances:?}\n{}",
+            "no running instance is the holder's (peer {peer_pid}, uid {}): {instances:?}\n{}",
+            host.hub_uid,
             unit_journal(&host, 40)
         );
         std::thread::sleep(Duration::from_millis(50));

@@ -1533,8 +1533,14 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
                  if (as.character(utils::packageVersion(\"renv\", lib.loc = lib)) != wanted) \
                  stop(\"the repository's renv_\", wanted, \".tar.gz holds another version\")"
             );
+            // `renv.tar.exe = ""`: renv unpacks with R's own `untar`, not
+            // the host's `tar`. `RestrictSUIDSGID` makes `openat2` fail
+            // with ENOSYS (systemd cannot inspect its mode), and a GNU tar
+            // that opens every member with `openat2` and does not fall back
+            // (Ubuntu 26.04's) then unpacks nothing. Not in `openseat-exec`:
+            // a container's filter has no such rule.
             let restore = format!(
-                "{agent}; library(renv, lib.loc = {bootstrap}); \
+                "{agent}; options(renv.tar.exe = \"\"); library(renv, lib.loc = {bootstrap}); \
                  renv::restore(lockfile = \"renv.lock\", library = {library}, prompt = FALSE, clean = TRUE)"
             );
             let step = |code: String| exec(&rscript, vec!["--vanilla".into(), "-e".into(), code]);

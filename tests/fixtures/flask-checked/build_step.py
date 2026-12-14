@@ -40,6 +40,13 @@ facts = {
     if _can(lambda: os.listdir(os.path.dirname(bundle)))
     else None,
     "top": sorted(os.listdir("/")),
+    # What the root's directories outside the system's hold, where they are
+    # there: no more than what leads to the paths of a build.
+    "below": {
+        name: sorted(os.listdir(os.path.join("/", name)))
+        for name in ("home", "srv", "mnt", "media")
+        if _can(lambda name=name: os.listdir(os.path.join("/", name)))
+    },
     "home": os.environ.get("HOME"),
     "proxy": os.environ.get("HTTPS_PROXY"),
     "connects_directly": _can(_connects),
