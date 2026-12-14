@@ -813,17 +813,20 @@ pub async fn ends_an_instance_at_its_moving_deadline<B: Backend>(backend: &B, ha
 /// Makes the unit's Hub socket directory and binds the Hub socket in it,
 /// as the Hub does before it asks for a unit that has one; a kind may
 /// refuse to start a unit whose directory has no socket (the systemd
-/// backend's helper does, and so does the `process` kind).
+/// backend's helper does, and so does the `process` kind). A relayed place
+/// (C22) has no directory and nothing to bind: `None`.
 pub async fn bind_hub_socket<B: Backend>(
     backend: &B,
     space: SpaceId,
     instance: &InstanceId,
-) -> std::os::unix::net::UnixListener {
+) -> Option<std::os::unix::net::UnixListener> {
     let place = backend
         .hub_socket_dir(space, instance)
         .await
         .expect("the Hub socket directory");
-    let (dir, _) = place.as_local().expect("a local Hub socket directory");
-    std::os::unix::net::UnixListener::bind(dir.join(openseat_types::paths::HUB_SOCKET_NAME))
-        .expect("bind the Hub socket")
+    let (dir, _) = place.as_local()?;
+    Some(
+        std::os::unix::net::UnixListener::bind(dir.join(openseat_types::paths::HUB_SOCKET_NAME))
+            .expect("bind the Hub socket"),
+    )
 }

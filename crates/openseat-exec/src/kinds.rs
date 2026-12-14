@@ -510,6 +510,33 @@ mod tests {
         );
     }
 
+    /// [6.0-A] `kubernetes` is configured and checked, and refused at
+    /// start until piece 6.1-D1 builds it, as `podman` was.
+    #[test]
+    fn a_kubernetes_entry_is_refused_until_the_kind_is_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        let entry: BackendConfig =
+            toml::from_str("name = \"here\"\nkind = \"kubernetes\"").unwrap();
+        assert_eq!(entry.kind, BackendKind::Kubernetes);
+        let refused = make(
+            &HubConfig::default(),
+            &entry,
+            &layout,
+            BuildSettings::default(),
+            &BuildSlots::new(2),
+            records(),
+            false,
+            openseat_types::spec::RUN_LOG_LIMIT,
+        )
+        .err()
+        .unwrap();
+        assert!(refused.contains("built in 6.1-D1"), "{refused}");
+        assert!(refused.contains("`here`"), "{refused}");
+        assert!(!runs_as_hub_user(&entry) && !given_by_test(&entry));
+        assert!(!served_by_helper(entry.kind));
+    }
+
     #[test]
     fn what_each_kind_is_placed_as() {
         let entry = |kind: &str| -> BackendConfig {

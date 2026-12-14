@@ -72,6 +72,9 @@ impl Backend for FakeRemoteBackend {
         caps.storage = Storage::Volume;
         caps.capacity = Capacity::Own;
         caps.file_work = FileWork::Workload;
+        // As the kind it stands for, until the agent holds the deadline
+        // (piece 6.3-B).
+        caps.moving_deadline = false;
         caps
     }
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {

@@ -6687,10 +6687,11 @@ path = "/usr/bin/python3.12"
 
     #[test]
     fn a_backend_kind_or_key_of_a_later_stage_is_refused() {
-        // `podman` is known since stage 4.3: a kind no stage plans stands in.
+        // `podman` is known since stage 4.3 and `kubernetes` since stage 6:
+        // a kind no stage plans stands in.
         refused(
-            &backends("[[backends]]\nname = \"c\"\nkind = \"kubernetes\"\ndefault = true\n"),
-            "kubernetes",
+            &backends("[[backends]]\nname = \"c\"\nkind = \"nomad\"\ndefault = true\n"),
+            "nomad",
             "unknown variant",
         );
         refused(
@@ -7113,6 +7114,169 @@ path = "/usr/bin/python3.12"
         assert_eq!(settings.build_uids, (1100, 1199));
         assert_eq!(settings.api_timeout, Duration::from_secs(30));
         assert_eq!(settings.accept_version.as_deref(), Some("5.4.2"));
+    }
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A `kubernetes` entry beside the default `systemd` one, with `more`
+    /// lines in the entry.
+    fn kubernetes(more: &str) -> String {
+        format!(
+            "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\n\n\
+             [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\nnamespace = \"openseat-content\"\n\
+             volume_claim = \"openseat-data\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{DIGEST}\"\n\
+             architecture = \"amd64\"\nmax_instances = 200\nmax_memory = \"512GiB\"\n{more}\n"
+        )
+    }
+
+    /// The same entry with the line that starts with `key` taken out.
+    fn kubernetes_without(key: &str) -> String {
+        kubernetes("")
+            .lines()
+            .filter(|line| !line.starts_with(key))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_kubernetes_entry_and_its_keys_are_read_with_their_defaults() {
+        let config = HubConfig::parse(&kubernetes("")).unwrap();
+        let entry = config.backend("k8s").unwrap();
+        assert_eq!(entry.kind, BackendKind::Kubernetes);
+        assert_eq!(entry.kind.as_str(), "kubernetes");
+        assert!(!entry.kind.testing_only() && !entry.kind.is_test());
+        assert!(!entry.kind.uses_helper() && !entry.kind.ran_earlier_stages());
+        assert!(!entry.kind.uses_host_limits() && !entry.kind.can_set_deadline());
+        assert_eq!(entry.namespace.as_deref(), Some("openseat-content"));
+        assert_eq!(entry.volume_claim.as_deref(), Some("openseat-data"));
+        assert_eq!(entry.architecture.as_deref(), Some("amd64"));
+        assert_eq!(entry.max_instances, Some(200));
+        assert_eq!(entry.max_memory, Some(ByteSize::from_gib(512)));
+        assert_eq!(entry.kubernetes_space_uids(), (100_000, 165_535));
+        assert_eq!(entry.kubernetes_build_uids(), (170_000, 170_999));
+        assert_eq!(entry.start_timeout_floor, None);
+        assert_eq!(
+            config
+                .backend("default")
+                .unwrap()
+                .kubernetes_keys_given()
+                .len(),
+            0
+        );
+        // Written out and read again, it is the same.
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+
+        let config = HubConfig::parse(&kubernetes(
+            "space_uids = [200000, 200100]\nbuild_uids = [300000, 300009]\n\
+             image_pull_secrets = [\"regcred\"]\npod_template_file = \"/etc/openseat/pod.yaml\"\n\
+             start_timeout_floor = \"5m\"",
+        ))
+        .unwrap();
+        let entry = config.backend("k8s").unwrap();
+        assert_eq!(entry.kubernetes_space_uids(), (200_000, 200_100));
+        assert_eq!(entry.kubernetes_build_uids(), (300_000, 300_009));
+        assert_eq!(entry.image_pull_secrets, ["regcred"]);
+        assert_eq!(entry.start_timeout_floor, Some(Duration::from_mins(5)));
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn a_kubernetes_entry_without_a_required_key_or_with_a_bad_one_is_refused() {
+        for key in [
+            "namespace",
+            "volume_claim",
+            "agent_image",
+            "architecture",
+            "max_instances",
+            "max_memory",
+        ] {
+            refused(
+                &kubernetes_without(key),
+                &format!("backends[k8s].{key}"),
+                "required",
+            );
+        }
+        refused(
+            &kubernetes("").replace("amd64", "riscv"),
+            "backends[k8s].architecture",
+            "amd64",
+        );
+        refused(
+            &kubernetes("").replace("@sha256:", ":"),
+            "backends[k8s].agent_image",
+            "digest",
+        );
+        refused(
+            &kubernetes("").replace("openseat-content", "Open Seat"),
+            "backends[k8s].namespace",
+            "name the cluster accepts",
+        );
+        refused(
+            &kubernetes("space_uids = [5, 1]"),
+            "backends[k8s].space_uids",
+            "first and last",
+        );
+        refused(
+            &kubernetes("space_uids = [100, 200]\nbuild_uids = [150, 250]"),
+            "backends[k8s].build_uids",
+            "overlap",
+        );
+        refused(
+            &kubernetes("build_uids = [170000, 170000]\n[builds]\nconcurrent = 2"),
+            "backends[k8s].build_uids",
+            "builds.concurrent",
+        );
+        refused(
+            &kubernetes("pod_template_file = \"pod.yaml\""),
+            "backends[k8s].pod_template_file",
+            "absolute",
+        );
+        refused(
+            &kubernetes("start_timeout_floor = \"0s\""),
+            "backends[k8s].start_timeout_floor",
+            "more than 0",
+        );
+        // The ids belong to the Hub: a second entry may not differ.
+        let second = format!(
+            "{}\n[[backends]]\nname = \"k8s-two\"\nkind = \"kubernetes\"\nnamespace = \"two\"\n\
+             volume_claim = \"two\"\nagent_image = \"registry.example.com/a@sha256:{DIGEST}\"\n\
+             architecture = \"arm64\"\nmax_instances = 5\nmax_memory = \"1GiB\"\n",
+            kubernetes("")
+        );
+        HubConfig::parse(&second).unwrap();
+        refused(
+            &format!("{second}space_uids = [200000, 200100]\n"),
+            "backends[k8s-two].space_uids",
+            "same on every",
+        );
+    }
+
+    #[test]
+    fn the_keys_of_a_kubernetes_entry_are_refused_on_any_other_kind() {
+        let text = format!(
+            "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\nnamespace = \"x\"\n"
+        );
+        refused(
+            &text,
+            "backends[default].namespace",
+            "only for a backend of kind `kubernetes`",
+        );
+        let text = format!(
+            "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"process\"\ndefault = true\nspace_uids = [1, 2]\n"
+        );
+        refused(&text, "backends[default].space_uids", "kubernetes");
+        // `max_instances` stays refused for the kinds that count in `[limits]`.
+        let text = format!(
+            "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\nmax_instances = 3\n"
+        );
+        refused(
+            &text,
+            "backends[default].max_instances",
+            "counts in [limits]",
+        );
     }
 
     #[test]
