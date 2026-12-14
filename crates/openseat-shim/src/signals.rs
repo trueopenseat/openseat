@@ -97,6 +97,133 @@ impl Group {
             }
         }
     }
+
+    /// The launcher's send (stage 6): each process is sent `signal` once,
+    /// and the answer says whether any send succeeded and each signal the
+    /// system refused (`EPERM` or `EACCES` from a profile that does not let processes
+    /// of one container signal one another, C49). As the first process of
+    /// a pid namespace that is one `kill(-1)`, which reaches the group, its
+    /// first process and every other process; otherwise one `killpg` of
+    /// the group, and the first process by itself only when it left the
+    /// group. A process that is gone (`ESRCH`) is neither a send nor a
+    /// refusal. The lock is held while it is sent.
+    pub fn send_checked(&self, signal: Signal) -> Sent {
+        let group = self.lock();
+        match *group {
+            Some(leader) => send_once(&RealKiller, leader, crate::sweep::is_init(), signal),
+            None => Sent::default(),
+        }
+    }
+
+    /// The process the group belongs to, while there is one.
+    pub fn leader(&self) -> Option<i32> {
+        *self.lock()
+    }
+}
+
+/// What the system answered to a send of a signal to everything it names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+    /// At least one process was sent the signal.
+    pub any: bool,
+    /// Each send the system refused.
+    pub refused: Vec<Refused>,
+}
+
+impl Sent {
+    /// Adds what `other` answered.
+    pub fn merge(&mut self, other: Sent) {
+        self.any |= other.any;
+        self.refused.extend(other.refused);
+    }
+}
+
+/// The calls that send a signal, so that the tests can see which are made.
+pub(crate) trait Killer {
+    fn killpg(&self, group: i32, signal: Signal) -> nix::Result<()>;
+    fn kill(&self, pid: i32, signal: Signal) -> nix::Result<()>;
+    /// The process group `pid` is in now.
+    fn group_of(&self, pid: i32) -> Option<i32>;
+}
+
+pub(crate) struct RealKiller;
+
+impl Killer for RealKiller {
+    fn killpg(&self, group: i32, signal: Signal) -> nix::Result<()> {
+        nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group), signal)
+    }
+    fn kill(&self, pid: i32, signal: Signal) -> nix::Result<()> {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal)
+    }
+    fn group_of(&self, pid: i32) -> Option<i32> {
+        nix::unistd::getpgid(Some(nix::unistd::Pid::from_raw(pid)))
+            .ok()
+            .map(nix::unistd::Pid::as_raw)
+    }
+}
+
+pub(crate) fn send_once(k: &dyn Killer, leader: i32, init: bool, signal: Signal) -> Sent {
+    let mut sent = Sent::default();
+    if init {
+        note(&mut sent, signal, Target::Others, k.kill(-1, signal));
+        return sent;
+    }
+    note(&mut sent, signal, Target::Group, k.killpg(leader, signal));
+    // The first process, only when the group did not reach it: it left the
+    // group (or the group's answer was "no such process").
+    if k.group_of(leader) != Some(leader) {
+        note(&mut sent, signal, Target::Leader, k.kill(leader, signal));
+    }
+    sent
+}
+
+/// Whom a signal was sent to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The workload's process group.
+    Group,
+    /// The workload's first process.
+    Leader,
+    /// Every other process of the container (the first process only), or
+    /// a descendant found in `/proc` where it is not the first.
+    Others,
+}
+
+impl Target {
+    /// The word the launcher reports (`signal_refused`): the workload's
+    /// group, or a child.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Target::Group => "group",
+            Target::Leader | Target::Others => "child",
+        }
+    }
+}
+
+/// A signal the system refused, for the report of a refused signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub signal: Signal,
+    pub target: Target,
+    pub errno: nix::errno::Errno,
+}
+
+/// Keeps what the system answered: a send, or a refusal: `EPERM`, or
+/// `EACCES`, which is what AppArmor answers to a signal its profile denies
+/// (the kernel returns the audit error of the denial). A process that is
+/// gone is not a refusal, and nothing else is something a profile does.
+pub(crate) fn note(sent: &mut Sent, signal: Signal, target: Target, result: nix::Result<()>) {
+    match result {
+        Ok(()) => sent.any = true,
+        Err(errno @ (nix::errno::Errno::EPERM | nix::errno::Errno::EACCES)) => {
+            sent.refused.push(Refused {
+                signal,
+                target,
+                errno,
+            })
+        }
+        Err(_) => {}
+    }
 }
 
 /// Starts the thread that waits for the signals of [`PASSED_ON`] and sends
@@ -112,6 +239,31 @@ pub fn pass_on(group: Arc<Group>) -> std::io::Result<()> {
                     Ok(signal) => group.send(signal),
                     // `sigwait` fails only for a set it cannot wait for;
                     // the signals stay blocked and pending.
+                    Err(_) => return,
+                }
+            }
+        })
+        .map(drop)
+}
+
+/// As [`pass_on`], and hands each signal the system refused to send
+/// (`EPERM` or `EACCES`, C49) to `on_refused`, for the launcher's report.
+pub fn pass_on_reporting<F>(group: Arc<Group>, on_refused: F) -> std::io::Result<()>
+where
+    F: Fn(Vec<Refused>) + Send + 'static,
+{
+    let set = passed_on();
+    std::thread::Builder::new()
+        .name("signals".to_owned())
+        .spawn(move || {
+            loop {
+                match set.wait() {
+                    Ok(signal) => {
+                        let sent = group.send_checked(signal);
+                        if !sent.refused.is_empty() {
+                            on_refused(sent.refused);
+                        }
+                    }
                     Err(_) => return,
                 }
             }
@@ -163,13 +315,19 @@ pub fn close_inherited() {
 /// sent to the group in between stays pending and is delivered once the
 /// mask is empty.
 pub fn unblocked(program: &OsStr) -> Command {
+    unblocked_by("start", program)
+}
+
+/// As [`unblocked`], through the internal mode `mode` (the launcher's own
+/// reports what the kernel answered when the program cannot be executed).
+pub fn unblocked_by(mode: &str, program: &OsStr) -> Command {
     let me: OsString = if std::path::Path::new("/proc/self/exe").exists() {
         "/proc/self/exe".into()
     } else {
         std::env::args_os().next().unwrap_or_default()
     };
     let mut command = Command::new(me);
-    command.arg("start").arg("--").arg(program);
+    command.arg(mode).arg("--").arg(program);
     command
 }
 
@@ -200,5 +358,92 @@ pub fn start(args: &[OsString]) -> u8 {
         127
     } else {
         126
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Records the calls, and answers as told.
+    struct Fake {
+        calls: RefCell<Vec<String>>,
+        /// The group the leader is in.
+        leader_group: Option<i32>,
+    }
+
+    impl Killer for Fake {
+        fn killpg(&self, group: i32, signal: Signal) -> nix::Result<()> {
+            self.calls
+                .borrow_mut()
+                .push(format!("killpg {group} {signal}"));
+            Ok(())
+        }
+        fn kill(&self, pid: i32, signal: Signal) -> nix::Result<()> {
+            self.calls.borrow_mut().push(format!("kill {pid} {signal}"));
+            Ok(())
+        }
+        fn group_of(&self, _pid: i32) -> Option<i32> {
+            self.leader_group
+        }
+    }
+
+    fn calls(init: bool, leader_group: Option<i32>) -> Vec<String> {
+        let fake = Fake {
+            calls: RefCell::default(),
+            leader_group,
+        };
+        let sent = send_once(&fake, 40, init, Signal::SIGTERM);
+        assert!(sent.any && sent.refused.is_empty());
+        fake.calls.into_inner()
+    }
+
+    /// L2: a signal reaches each process once.
+    #[test]
+    fn a_signal_is_sent_once() {
+        // As the first process: one `kill(-1)`, nothing else.
+        assert_eq!(calls(true, Some(40)), ["kill -1 SIGTERM"]);
+        // Otherwise: the group, and not the first process, which is in it.
+        assert_eq!(calls(false, Some(40)), ["killpg 40 SIGTERM"]);
+        // The first process that left its group is sent it by itself.
+        assert_eq!(
+            calls(false, Some(77)),
+            ["killpg 40 SIGTERM", "kill 40 SIGTERM"]
+        );
+        assert_eq!(calls(false, None), ["killpg 40 SIGTERM", "kill 40 SIGTERM"]);
+    }
+
+    #[test]
+    fn nothing_to_signal_is_not_a_send_and_a_refusal_is_not_one_either() {
+        let group = Group::default();
+        assert_eq!(group.send_checked(Signal::SIGTERM), Sent::default());
+        let mut sent = Sent::default();
+        note(
+            &mut sent,
+            Signal::SIGTERM,
+            Target::Group,
+            Err(nix::errno::Errno::ESRCH),
+        );
+        assert_eq!(sent, Sent::default());
+        note(
+            &mut sent,
+            Signal::SIGTERM,
+            Target::Group,
+            Err(nix::errno::Errno::EPERM),
+        );
+        assert!(!sent.any);
+        assert_eq!(sent.refused.len(), 1);
+        // AppArmor's denial is EACCES, and is named as such.
+        note(
+            &mut sent,
+            Signal::SIGKILL,
+            Target::Group,
+            Err(nix::errno::Errno::EACCES),
+        );
+        assert_eq!(sent.refused.len(), 2);
+        assert_eq!(sent.refused[1].errno, nix::errno::Errno::EACCES);
+        note(&mut sent, Signal::SIGTERM, Target::Leader, Ok(()));
+        assert!(sent.any);
     }
 }

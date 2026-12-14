@@ -104,6 +104,13 @@ pub struct Options {
     pub watch: Vec<Watched>,
     /// How often they are measured: [`WATCH_EVERY`] unless a test asks.
     pub watch_every: Duration,
+    /// The Kubernetes launcher (stage 6): the socket of the agent, which
+    /// gives the environment and takes the output instead of the files
+    /// `env` and `log` (see [`crate::launcher`]). With it, `env`, `log`,
+    /// `exit` and `deadline_file` are none.
+    pub agent_socket: Option<PathBuf>,
+    /// How long the launcher waits for the agent to bind its socket.
+    pub agent_wait: Duration,
     pub command: Vec<OsString>,
 }
 
@@ -120,7 +127,9 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
     } else {
         "`exec` takes --env <file> --log <file> [--deadline <secs>] \
          [--deadline-file <file>] [--exit <file>] [--watch <bytes>:<entries>:<dir>]... \
-         [--watch-every <ms>] -- <command>"
+         [--watch-every <ms>] -- <command>, or --socket <agent socket> [--agent-wait <secs>] \
+         [--deadline <secs>] [--watch <bytes>:<entries>:<dir>]... [--watch-every <ms>] \
+         -- <command>"
     };
     let Some(dashes) = args.iter().position(|a| a == "--") else {
         return Err(usage.to_owned());
@@ -156,6 +165,8 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
                 | "--watch-every"),
             ) => name,
             Some(name @ ("--socket" | "--port")) if relaying => name,
+            // The launcher of a content pod (stage 6): `exec` only.
+            Some(name @ ("--socket" | "--agent-wait")) if !relaying => name,
             _ => {
                 return Err(format!(
                     "`{mode}` does not take `{}`; {usage}",
@@ -184,12 +195,41 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
             Some(_) => Err(format!("`{name}` is not an absolute path")),
         }
     };
+    let agent_socket = if relaying { None } else { path("--socket")? };
     let env = path("--env")?;
-    if env.is_none() && !relaying {
-        return Err(format!("`--env` is missing; {usage}"));
-    }
-    let Some(log) = path("--log")? else {
-        return Err(format!("`--log` is missing; {usage}"));
+    let log = if agent_socket.is_some() {
+        // The launcher has the agent's socket in place of the files.
+        for name in ["--env", "--log", "--exit", "--deadline-file"] {
+            if get(name).is_some() {
+                return Err(format!(
+                    "`{name}` is not taken with `--socket`: the agent gives the environment and \
+                     takes the output; {usage}"
+                ));
+            }
+        }
+        PathBuf::new()
+    } else {
+        if get("--agent-wait").is_some() {
+            return Err(format!(
+                "`--agent-wait` is taken only with `--socket`; {usage}"
+            ));
+        }
+        if env.is_none() && !relaying {
+            return Err(format!("`--env` is missing; {usage}"));
+        }
+        let Some(log) = path("--log")? else {
+            return Err(format!("`--log` is missing; {usage}"));
+        };
+        log
+    };
+    let agent_wait = match get("--agent-wait") {
+        None => crate::launcher::AGENT_WAIT,
+        Some(v) => v
+            .to_str()
+            .and_then(|t| t.parse::<u64>().ok())
+            .filter(|s| (1..=MAX_DEADLINE).contains(s))
+            .map(Duration::from_secs)
+            .ok_or("`--agent-wait` is not a number of seconds from 1 to ten years")?,
     };
     let deadline = match get("--deadline") {
         None => None,
@@ -232,6 +272,8 @@ pub fn options(args: &[OsString], relaying: bool) -> Result<Options, String> {
         relay,
         watch,
         watch_every,
+        agent_socket,
+        agent_wait,
         command: command.to_vec(),
     })
 }
@@ -555,6 +597,9 @@ fn wait_for(leader: Pid, group: &Group) -> Option<rustix::process::WaitStatus> {
 /// Runs `exec`.
 pub fn exec(args: &[OsString]) -> u8 {
     match options(args, false) {
+        // The launcher of a content pod: the agent's socket in place of the
+        // files (stage 6); `run` is the `podman` kind's and is unchanged.
+        Ok(options) if options.agent_socket.is_some() => crate::launcher::run(&options),
         Ok(options) => run(&options),
         Err(why) => {
             eprintln!("openseat-shim: {why}");
