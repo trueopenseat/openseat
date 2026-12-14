@@ -400,12 +400,18 @@ fn main() -> ExitCode {
         // one prefix and this program stops units of that one only.
         let namespace = args.next().map(|n| n.to_string_lossy().into_owned());
         let prefix = match Prefix::new(namespace.as_deref()) {
-            Ok(prefix) if args.next().is_none() => prefix,
-            _ => {
-                eprintln!("openseat-helper: `deadline` is not given a namespace\n{USAGE}");
+            Ok(prefix) => prefix,
+            Err(why) => {
+                eprintln!(
+                    "openseat-helper: the namespace given to `deadline` is invalid: {why}\n{USAGE}"
+                );
                 return ExitCode::from(2);
             }
         };
+        if args.next().is_some() {
+            eprintln!("openseat-helper: `deadline` is given too many arguments\n{USAGE}");
+            return ExitCode::from(2);
+        }
         let unit = unit.to_string_lossy().into_owned();
         if openseat_helper::deadline::unit_kind(&prefix, &unit).is_none() {
             eprintln!("openseat-helper: `{unit}` is not a unit of the Hub");

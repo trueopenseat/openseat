@@ -292,8 +292,13 @@ pub fn ensure_account(dir: &Path, prefix: &Prefix, id: u32) -> Result<(), String
         }
         write_file(dir, &user, &user_record(prefix, id))?;
         write_file(dir, &group, &group_record(prefix, id))?;
-        link(dir, &user_link, &user)?;
-        link(dir, &group_link, &group)
+        // A failed link leaves nothing of this call's records behind.
+        link(dir, &user_link, &user)
+            .and_then(|()| link(dir, &group_link, &group))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(dir.join(&user));
+                let _ = std::fs::remove_file(dir.join(&group));
+            })
     };
     all().map_err(|e| {
         format!(

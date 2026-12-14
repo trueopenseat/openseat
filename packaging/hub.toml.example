@@ -127,8 +127,8 @@ enabled = false
 uid_range = [61184, 65519]
 # A name that makes every unit, user, directory and socket of the systemd
 # kind this Hub's own, beside another installation or the tests' (1-8 small
-# letters or digits, starting with a letter). Absent on an installation: the
-# names are then `openseat-*`. For tests; see docs/configuration.md.
+# letters or digits, starting with a letter). Absent on an installation:
+# the units are then `openseat-*`. For tests; see docs/configuration.md.
 # namespace = "t"
 # Protections that must be present. Shorten only on a development machine.
 require = [

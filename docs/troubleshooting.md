@@ -2995,12 +2995,11 @@ units ask systemd to run `pasta` under it. The message says which applies:
     changes a configuration file of `passt`, and an update of `passt` may
     ask about it.
 *   **The profile is loaded and `pasta` is still refused.** It allows
-    namespaces under `/run/openseat*-netns/` only. A helper whose
-    configuration sets `isolation.namespace` (for tests) binds them under
-    `/run/openseat-ns-<namespace>-netns/`, which the profile does not allow:
-    add that directory to the profile by hand, as for the default one.
+    namespaces under `/run/openseat*-netns/`. A helper whose configuration
+    sets `isolation.namespace` (for tests) binds them under
+    `/run/openseat-ns-<namespace>-netns/`, which the rule covers too.
 
-### A space is held after `restore-accounts` and another installation shares the host
+### A space is held after restoring the accounts, and another installation shares the host
 
 With `isolation.namespace`, two helpers can share one host, each with its
 own prefix and its own range of user ids. The accounts of one are foreign

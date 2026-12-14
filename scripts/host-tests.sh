@@ -49,7 +49,7 @@
 #      units as openseat-test-pam.socket and openseat-test-pam@.service,
 #      listening on /run/openseat-pam/test.sock;
 #   5. runs the host tests of the helper and of openseat-pam as root and the
-#      others as `ostest-hub`; then the neutral suite as `openseat`. No Hub
+#      others as `ostest-hub`; then the neutral suite as `ostest-hub`. No Hub
 #      here runs on the testing backend (`process`): with the helper's
 #      socket present it refuses to start, so e2e_pam and the neutral suite
 #      run on the systemd backend with the helper's configuration;
@@ -236,6 +236,7 @@ default_prefix_record() {
   local units
   units=$(systemctl list-units --all --plain --no-legend --full 'openseat-[irbpn]-*' 2>/dev/null | awk '{print $1}' | sort || true)
   # shellcheck disable=SC2086
+  systemctl list-timers --all --plain --no-legend 'dl-openseat-[irbpn]-*' 2>/dev/null | awk '{print $NF}' | sort || true
   systemctl show -p Id -p ActiveState -p InvocationID $units openseat-hub.service openseat-helper.socket \
     openseat-helper.service openseat-pam.socket 2>/dev/null || true
   if [ -d /run/openseat ]; then
@@ -385,6 +386,15 @@ if [ -n "$inner" ]; then
       systemctl stop "dl-openseat-ns-$ns-*.timer" 2>/dev/null || true
       systemctl reset-failed "openseat-ns-$ns-*" "dl-openseat-ns-$ns-*" 2>/dev/null || true
     done
+    # The accounts the helpers of the two namespaces left in /run/userdb,
+    # records and links by id that point at them; no other.
+    local l
+    for l in /run/userdb/*; do
+      if [ -L "$l" ]; then
+        case "$(readlink "$l")" in openseat-ns-t-u*|openseat-ns-hostile-u*) rm -f "$l" ;; esac
+      fi
+    done
+    rm -f /run/userdb/openseat-ns-t-u* /run/userdb/openseat-ns-hostile-u*
     stop_pam
   }
   stop_all
@@ -593,6 +603,7 @@ TOML
   else
     say "FAILED: the default prefix's units or /run/openseat changed during the run:"
     diff <(echo "$record_before") <(echo "$record_after") || true
+    say "NOTE: a live installation's own activity (an instance started or stopped meanwhile) can cause a difference too"
     failed=$((failed + 1))
   fi
   check_package_paths || failed=$((failed + 1))
