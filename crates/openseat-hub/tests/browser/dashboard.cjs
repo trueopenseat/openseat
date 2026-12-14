@@ -11,7 +11,7 @@
 //   title      the foreign text that space has as its title
 'use strict';
 
-const { run, watchConsole } = require('./common.cjs');
+const { run, watchConsole, endedByThePage } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -29,7 +29,7 @@ run([], async (browser, out, step) => {
   // aborted by design.
   page.on('requestfailed', (r) => {
     const why = (r.failure() || {}).errorText;
-    if (why !== 'net::ERR_ABORTED') out.console_errors.push('failed: ' + r.url() + ' ' + why);
+    if (!endedByThePage(why)) out.console_errors.push('failed: ' + r.url() + ' ' + why);
   });
   page.on('console', (m) => out.console_all = (out.console_all || []).concat(m.type() + ': ' + m.text()));
   out.violations = [];

@@ -87,10 +87,21 @@ function run(hosts, body, extraArgs = []) {
 // console only.
 function watchConsole(page, out) {
   page.on('console', (message) => {
-    if (message.type() === 'error') {
+    // Firefox reports, as an error of the page, that the page's policy
+    // (default-src 'none') refused the favicon its own browser asked for.
+    // The page asked for nothing; that is not what these tests look for.
+    if (message.type() === 'error' && !message.text().includes('FaviconLoader')) {
       out.console_errors.push(message.text());
     }
   });
+}
+
+// Whether a failed request was ended by the page or the browser itself (a
+// followed stream a screen change or a reload stops), as each browser says
+// it: Chromium ERR_ABORTED, Firefox NS_BINDING_ABORTED, WebKit "cancelled"
+// or "interrupted".
+function endedByThePage(why) {
+  return /ERR_ABORTED|NS_BINDING_ABORTED|cancelled|interrupted/i.test(String(why));
 }
 
 // The cookies as the browser holds them.
@@ -105,4 +116,4 @@ async function cookies(context) {
   }));
 }
 
-module.exports = { run, watchConsole, cookies };
+module.exports = { run, watchConsole, cookies, endedByThePage };

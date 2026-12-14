@@ -108,6 +108,5 @@ chooses the browser the scripts in `tests/browser/` drive (default
 `chromium`; any other value fails the script). The browsers need installing
 once: `npx playwright install --with-deps firefox webkit`. The workflow
 `browsers.yml` runs the dashboard tests in Firefox and WebKit weekly, not on
-every push. WebKit cannot map host names, so the tests that need names
-(host mode, sign-in against Keycloak, G-5) run in Chromium, and in Firefox
-where they need no Chromium switch.
+every push. WebKit cannot map host names, so a test that needs names
+(host mode, sign-in against Keycloak) runs in Chromium.

@@ -12,7 +12,7 @@
 //   space      the name of the job space the person owns
 'use strict';
 
-const { run, watchConsole } = require('./common.cjs');
+const { run, watchConsole, endedByThePage } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -28,7 +28,7 @@ run([], async (browser, out, step) => {
   page.on('pageerror', (e) => out.console_errors.push('pageerror: ' + String(e)));
   page.on('requestfailed', (r) => {
     const why = (r.failure() || {}).errorText;
-    if (why !== 'net::ERR_ABORTED') out.console_errors.push('failed: ' + r.url() + ' ' + why);
+    if (!endedByThePage(why)) out.console_errors.push('failed: ' + r.url() + ' ' + why);
   });
   // What the page asked the Hub to do, by method and path: a read is a GET.
   out.posts = [];

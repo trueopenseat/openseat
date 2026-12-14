@@ -26,6 +26,9 @@ run([], async (browser, out, step) => {
     watchConsole(page, out);
     page.on('pageerror', (e) => out.console_errors.push('pageerror: ' + String(e)));
     await page.goto(input.dashboard + '/');
+    // The sign-in exchange ends with the page replacing its own address; a
+    // later navigation must not be overtaken by that.
+    await page.waitForFunction(() => location.hash.startsWith('#/'));
     return { context, page };
   };
   const go = async (page, space) => {
