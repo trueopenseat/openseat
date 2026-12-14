@@ -9,7 +9,8 @@
 //! hands them to [`parse_header`] and [`Frame::decode`].
 //!
 //! A frame is a one-byte type, a four-byte big-endian length and the
-//! payload, at most [`MAX_PAYLOAD`] bytes (64 KiB). The payload is JSON,
+//! payload, at most [`MAX_PAYLOAD`] bytes (64 KiB; an `env` frame, up to
+//! [`MAX_ENV_PAYLOAD`], 2 MiB). The payload is JSON,
 //! except for [`Frame::Out`], whose payload is one byte for the stream
 //! (1 output, 2 errors) and then the raw bytes.
 //!
@@ -41,8 +42,22 @@ use std::io::{self, Read, Write};
 /// agent refuses a launcher whose version it does not know.
 pub const VERSION: u32 = 1;
 
-/// The most a frame's payload may hold.
+/// The most a frame's payload may hold, except for [`Frame::Env`].
 pub const MAX_PAYLOAD: usize = 64 * 1024;
+
+/// The most an `env` frame's payload may hold: the environment's raw
+/// values are at most 1 MiB (the environment file's limit), which base64
+/// and JSON bring to under 2 MiB.
+pub const MAX_ENV_PAYLOAD: usize = 2 * 1024 * 1024;
+
+/// The limit of a frame of this type.
+pub fn max_payload(ty: u8) -> usize {
+    if ty == T_ENV {
+        MAX_ENV_PAYLOAD
+    } else {
+        MAX_PAYLOAD
+    }
+}
 
 /// The bytes of a frame's header: the type and the length.
 pub const HEADER_LEN: usize = 5;
@@ -192,7 +207,7 @@ pub fn parse_header(h: &[u8; HEADER_LEN]) -> Result<(u8, usize), WireError> {
         return Err(WireError::UnknownType(ty));
     }
     let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
-    if len > MAX_PAYLOAD {
+    if len > max_payload(ty) {
         return Err(WireError::TooLarge(len));
     }
     Ok((ty, len))
@@ -288,7 +303,7 @@ impl Frame {
                 o.boolean("deadline", e.deadline).done()
             }
         };
-        if p.len() > MAX_PAYLOAD {
+        if p.len() > max_payload(self.type_byte()) {
             return Err(WireError::TooLarge(p.len()));
         }
         Ok(p.into_bytes())
@@ -306,7 +321,7 @@ impl Frame {
 
     /// Reads a payload as the frame of type `ty`.
     pub fn decode(ty: u8, payload: &[u8]) -> Result<Frame, WireError> {
-        if payload.len() > MAX_PAYLOAD {
+        if payload.len() > max_payload(ty) {
             return Err(WireError::TooLarge(payload.len()));
         }
         if ty == T_OUT {
@@ -948,10 +963,25 @@ mod tests {
         let env = Frame::Env {
             entries: vec![EnvEntry {
                 name: "A".into(),
-                value: vec![7; MAX_PAYLOAD],
+                value: vec![7; MAX_ENV_PAYLOAD],
             }],
         };
         assert!(matches!(env.encode(), Err(WireError::TooLarge(_))));
+        // An environment of 1 MiB of raw values fits its frame.
+        let env = Frame::Env {
+            entries: vec![EnvEntry {
+                name: "A".into(),
+                value: vec![7; 1024 * 1024],
+            }],
+        };
+        let b = env.encode().unwrap();
+        assert_eq!(read_frame(&mut Cursor::new(b)).unwrap(), Some(env));
+        let mut h = vec![T_ENV];
+        h.extend_from_slice(&((MAX_ENV_PAYLOAD as u32) + 1).to_be_bytes());
+        assert!(matches!(
+            read_frame(&mut Cursor::new(h)),
+            Err(WireError::TooLarge(_))
+        ));
         // Reading: the length is judged before any payload is read.
         let mut h = vec![T_OUT];
         h.extend_from_slice(&((MAX_PAYLOAD as u32) + 1).to_be_bytes());
