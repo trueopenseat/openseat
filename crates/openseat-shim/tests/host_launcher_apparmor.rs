@@ -511,8 +511,10 @@ fn under_a_profile_without_the_rule_for_signals_the_launcher_reports_the_refused
             })
             .collect();
         assert!(
+            // As process 1 the launcher signals everything with kill(-1),
+            // which it names "child"; otherwise the group comes first.
             reported.iter().any(|s| s.signal == "TERM"
-                && s.target == "group"
+                && (s.target == "group" || s.target == "child")
                 && (s.errno == "EPERM" || s.errno == "EACCES")),
             "{label}: {reported:?}"
         );
