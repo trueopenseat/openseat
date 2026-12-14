@@ -429,7 +429,19 @@ fn under_a_profile_without_the_rule_for_signals_the_launcher_reports_the_refused
         return;
     }
     let _profiles = Loaded::new();
-    for label in available(PROFILE_WITHOUT_SIGNALS, test) {
+    // Only the stacked label, the one a pod runs under. `abstractions/base`
+    // (included by the profile) allows a profile's own unstacked label to
+    // signal itself (`signal peer=@{profile_name}`), whatever the profile's
+    // rules say; that name does not match the stacked label, which is why
+    // the widened rule exists. Under the unstacked label no refusal can be
+    // shown.
+    let stacked = format!("{PROFILE_WITHOUT_SIGNALS}//&unconfined");
+    assert!(
+        takes_label(&stacked).is_some(),
+        "{test}: a process cannot take the stacked label `{stacked}` here, the label a pod runs \
+         under, so the refusal cannot be shown (set {SKIP_VARIABLE}=1 to skip the host tests)"
+    );
+    for label in [stacked] {
         // The control: the profile does refuse a workload's signal to its
         // own child. If it does not, mediation of signals is not in force
         // on this machine and the case below would prove nothing.
