@@ -574,7 +574,13 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
         refused("404 (Not Found)"),
     ];
     expected.sort();
-    assert_eq!(errors, expected, "{seen}");
+    if reports_refusals(&seen) {
+        assert_eq!(errors, expected, "{seen}");
+    } else {
+        // Only Chromium puts a refused request on the console; the others
+        // must at least have nothing else there.
+        assert!(errors.iter().all(|e| expected.contains(e)), "{seen}");
+    }
 }
 
 #[test]
@@ -1563,11 +1569,19 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
     let errors = seen["console_errors"].as_array().unwrap();
     let forbidden =
         "Failed to load resource: the server responded with a status of 403 (Forbidden)";
-    assert_eq!(errors.len(), 2, "{seen}");
+    if reports_refusals(&seen) {
+        assert_eq!(errors.len(), 2, "{seen}");
+    }
     assert!(
         errors.iter().all(|e| e.as_str() == Some(forbidden)),
         "{seen}"
     );
+}
+
+/// Whether the browser of this run says on its console that the Hub refused
+/// a request (Chromium does; Firefox and WebKit do not).
+fn reports_refusals(seen: &serde_json::Value) -> bool {
+    seen["browser_name"] == "chromium"
 }
 
 fn tabs_of(seen: &serde_json::Value, kind: &str) -> Vec<String> {

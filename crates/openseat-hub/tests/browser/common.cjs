@@ -63,6 +63,7 @@ function run(hosts, body, extraArgs = []) {
     const browser = await launch(hosts, out, extraArgs);
     try {
       out.browser = browser.version();
+      out.browser_name = browserName();
       await body(browser, out, step);
       out.ok = true;
     } catch (error) {
