@@ -31,6 +31,9 @@ const ALLOWED: &[(&str, &[&str])] = &[
     // The first process of every container (stage 4, C82): no workspace
     // crate, and only `rustix` and `nix` outside (`SOLE_DEPENDENCIES`).
     ("openseat-shim", &[]),
+    // The agent of the Kubernetes kind (stage 6, 6.1-A1): the launcher
+    // socket's frames come from the shim's library.
+    ("openseat-agent", &["openseat-shim"]),
     // The root program of host-account sign-in (S3C-11).
     ("openseat-pam", &["openseat-types"]),
     (
