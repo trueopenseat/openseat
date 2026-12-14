@@ -518,12 +518,34 @@ fn under_a_profile_without_the_rule_for_signals_the_launcher_reports_the_refused
                 && (s.errno == "EPERM" || s.errno == "EACCES")),
             "{label}: {reported:?}"
         );
-        // The pod's deletion ends it, from outside the profile.
-        rustix::process::kill_process(
-            rustix::process::Pid::from_raw(workload).unwrap(),
-            rustix::process::Signal::KILL,
-        )
-        .ok();
+        // The pod's deletion ends it, from outside the profile. The pid the
+        // workload wrote is its pid in the launcher's namespace (`workload`
+        // above), not here: find it by its command line, which names the
+        // test's own pid file. The children it leaves (`sleep 1`) end by
+        // themselves.
+        let _ = workload;
+        let marker = pidfile.display().to_string();
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let Ok(cmd) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            // Only the workload's shell: the launcher and the tools that
+            // start it carry the same words in their arguments.
+            if cmd.starts_with(b"/bin/sh\0")
+                && String::from_utf8_lossy(&cmd).contains(&marker)
+                && pid != std::process::id() as i32
+                && let Some(p) = rustix::process::Pid::from_raw(pid)
+            {
+                rustix::process::kill_process(p, rustix::process::Signal::KILL).ok();
+            }
+        }
         let _ = c.until_ended();
         wait_within(&mut l, SHORT);
     }
