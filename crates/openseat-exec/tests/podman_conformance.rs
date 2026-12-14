@@ -23,9 +23,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openseat_exec::backend::{
-    Backend, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established, FoundImage,
-    HubSocketPlace, InstanceRef, LastEstablished, ListedInstance, LogSink, ProbeResult, Protection,
-    RunRef, Status,
+    Backend, BoxStream, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established,
+    FoundImage, HubSocketPlace, InstanceRef, LastEstablished, ListedInstance, LogSink, ProbeResult,
+    Protection, RunRef, Status,
 };
 use openseat_exec::conformance::protections::{self, Outcome};
 use openseat_exec::conformance::{Harness, lifecycle};
@@ -40,7 +40,6 @@ use openseat_types::helper_protocol::ProbeCheck;
 use openseat_types::helper_protocol::ProbeOutcome;
 use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
-use tokio::net::UnixStream;
 
 /// The kind, with the first image named in every instance's spec.
 struct WithImage {
@@ -73,7 +72,7 @@ impl Backend for WithImage {
     async fn probe(&self, instance: &InstanceRef, check: &Check) -> ProbeResult {
         self.inner.probe(instance, check).await
     }
-    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+    async fn connect(&self, instance: &InstanceRef) -> Result<BoxStream> {
         self.inner.connect(instance).await
     }
     async fn logs(&self, instance: &InstanceRef, from: u64, follow: bool) -> Result<LogStream> {

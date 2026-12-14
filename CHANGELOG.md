@@ -8,6 +8,34 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The trait for a remote kind (stage 6, piece 6.0-A; C21, C22, C23)
+
+- `Backend::connect` and `DynBackend::connect` return a boxed duplex byte
+  stream (`openseat_exec::BoxStream`) in place of a `UnixStream`. The
+  `process`, `systemd` and `podman` kinds and the fake kinds wrap their
+  socket; the `Scripted` test backends of the dispatch and deploy tests
+  follow. Behaviour is unchanged.
+- `HubSocketPlace` is an enum: `Local { dir, peer_uid }`, as before, or
+  `Relayed`, which names no directory and no user and for which the Hub
+  binds nothing. The Hub socket server has a second entry,
+  `HubSockets::serve_pinned`, for a stream and the instance its connection
+  was pinned to: the instance's context serves it, a stream cannot name
+  another, and an instance with no relayed socket is refused. A socket on
+  the Hub's host still admits only the space's user.
+- `check_declarations` takes the backend's kind. `location = remote`,
+  `listen = tcp` and `storage = volume` are accepted as a set, with
+  `capacity = own` and `file_work = workload`, for the kind `kubernetes`
+  only; each alone, and every other kind, is still refused by name.
+- `openseat_exec::fake_remote`: the `process` kind behind a relay with the
+  remote declarations and a relayed place, which passes the neutral
+  `lifecycle`, `protections` and `runs` cases through the boxed stream.
+- `kind = "kubernetes"` and its entry keys (`namespace`, `volume_claim`,
+  `agent_image`, `architecture`, `space_uids`, `build_uids`,
+  `image_pull_secrets`, `pod_template_file`, `start_timeout_floor`, and
+  the required `max_instances` and `max_memory`) are read and checked. A
+  Hub with such an entry does not start yet: the kind is built by a later
+  piece of stage 6.
+
 ### R document fixtures refreshed; the other browser programs choose a browser
 
 - The lockfiles of the R document fixtures (`quarto-r`, `rmarkdown` and the

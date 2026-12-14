@@ -16,10 +16,10 @@ pub mod protocol;
 pub mod runtime_dir;
 
 use crate::backend::{
-    Backend, Capabilities, Capacity, Check, EnvKind, EnvironmentRef, EnvironmentSpec, Established,
-    ExitReason, FileWork, HubSocketPlace, InstanceRef, ListedInstance, ListenMode, Location,
-    LogSink, Output, ProbeResult, Protection, ProtectionReport, RunRef, Status, Storage, io_error,
-    unknown_instance,
+    Backend, BoxStream, Capabilities, Capacity, Check, EnvKind, EnvironmentRef, EnvironmentSpec,
+    Established, ExitReason, FileWork, HubSocketPlace, InstanceRef, ListedInstance, ListenMode,
+    Location, LogSink, Output, ProbeResult, Protection, ProtectionReport, RunRef, Status, Storage,
+    io_error, unknown_instance,
 };
 use crate::connect;
 use crate::env::{BuildJob, BuildOutcome, BuildRunner, BuildSettings, EnvBuilder};
@@ -39,7 +39,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::net::UnixStream;
 
 /// How the standing warning starts while this host has not been seen to
 /// provide every protection.
@@ -639,7 +638,7 @@ impl Backend for SystemdBackend {
         probe::probe_socket(&dir, SOCKET_NAME, owner, check).await
     }
 
-    async fn connect(&self, instance: &InstanceRef) -> Result<UnixStream> {
+    async fn connect(&self, instance: &InstanceRef) -> Result<BoxStream> {
         let dir = self.layout.instance_run_dir(&instance.instance_id);
         if !dir.exists() {
             self.forget_socket_owner(&instance.instance_id);
@@ -659,6 +658,7 @@ impl Backend for SystemdBackend {
                     format!("cannot connect to instance `{instance}`: {e}"),
                 )
             })
+            .map(crate::backend::boxed)
     }
 
     async fn logs(
@@ -857,7 +857,7 @@ impl Backend for SystemdBackend {
             .map_err(|e| io_error("cannot take the space's user", &e))?;
         let dir = crate::hub_dir::make(&self.layout.hub_socket_root(), instance.as_str())
             .map_err(|e| io_error("cannot create the unit's Hub socket directory", &e))?;
-        Ok(HubSocketPlace { dir, peer_uid })
+        Ok(HubSocketPlace::local(dir, peer_uid))
     }
 
     async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
@@ -2132,7 +2132,10 @@ mod tests {
         assert_eq!(caps.file_work, FileWork::Backend);
         assert_eq!(caps.capacity, Capacity::Host);
         assert!(!caps.testing_only);
-        assert!(crate::kinds::check_declarations(&caps).is_ok());
+        assert!(
+            crate::kinds::check_declarations(openseat_types::config::BackendKind::Systemd, &caps)
+                .is_ok()
+        );
         assert_eq!(Backend::kind_version(&backend), "helper protocol 6");
     }
 

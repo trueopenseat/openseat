@@ -12,6 +12,12 @@
 //! one request, which must arrive whole within a deadline; the connections
 //! open at once are capped per socket and per space, so that the code of a
 //! space cannot use up the Hub's file descriptors.
+//!
+//! A unit of a remote kind has no socket here (stage 6, C22): its place is
+//! relayed, the Hub binds nothing, and the kind's client takes each
+//! connection the application opens to the Hub socket to the entry for a
+//! pinned stream ([`HubSockets::serve_pinned`]). The instance is the one
+//! the carrying connection was pinned to, never anything the stream says.
 
 mod backend;
 mod requests;
@@ -27,7 +33,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use openseat_exec::HubSocketPlace;
+use openseat_exec::{HubSocketPlace, Stream};
 use openseat_types::api::ErrorBody;
 use openseat_types::api::hub_socket::{
     CONNECTION_SECONDS, MAX_BODY, MAX_CONNECTIONS, MAX_SPACE_CONNECTIONS, RATE_BURST,
@@ -179,16 +185,52 @@ pub struct UnitContext {
     /// approval (B13); `None` where the Hub does not know it: for an
     /// instance, and for a unit adopted after a restart of the Hub.
     pub state: Option<String>,
-    pub peer_uid: u32,
+    /// The user a connecting process must be; `None` for a unit whose
+    /// stream is relayed, which has no peer to check (C22).
+    pub peer_uid: Option<u32>,
     bucket: Mutex<Bucket>,
     admissions: Mutex<Admissions>,
     /// Connections open on this socket.
     connections: AtomicUsize,
 }
 
+impl UnitContext {
+    fn new(
+        instance: &InstanceId,
+        space: SpaceId,
+        version: VersionId,
+        state: Option<String>,
+        peer_uid: Option<u32>,
+    ) -> Self {
+        Self {
+            instance: instance.clone(),
+            space,
+            version,
+            state,
+            peer_uid,
+            bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
+            admissions: Mutex::default(),
+            connections: AtomicUsize::new(0),
+        }
+    }
+}
+
 struct Bound {
     context: Arc<UnitContext>,
-    accept: JoinHandle<()>,
+    /// The accepting task of a socket on this host; none for a relayed
+    /// unit, which is served from the stream it is given.
+    accept: Option<JoinHandle<()>>,
+}
+
+/// Why a pinned stream was not served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedRefusal {
+    /// The instance the connection is pinned to has no relayed Hub socket
+    /// here: it is gone, was never given one, or has a socket on this
+    /// host.
+    NotBound,
+    /// Too many connections at once on the unit, its space or the Hub.
+    Full,
 }
 
 /// The sockets of the units this Hub serves.
@@ -315,24 +357,27 @@ impl HubSockets {
         version: VersionId,
         state: Option<String>,
     ) -> io::Result<PathBuf> {
-        let socket = place.dir.join(HUB_SOCKET_NAME);
+        let HubSocketPlace::Local { dir, peer_uid } = place else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a relayed place has no socket to bind; the unit is served by `bind_relayed`",
+            ));
+        };
+        let (dir, peer_uid) = (dir.as_path(), *peer_uid);
+        let socket = dir.join(HUB_SOCKET_NAME);
         // A directory whose access list names the space's user (the
         // `podman` kind's): the socket gets the mode a new one gets at the
         // instance's start, 0600 and `u:<space>:rw`, also when the Hub
         // binds it again for a running instance (C91, C134(7)). A list
         // that cannot be read fails the bind: the socket is never left
         // open to all (C137(2)).
-        let given = gives_to(&place.dir, place.peer_uid, |dir| {
+        let given = gives_to(dir, peer_uid, |dir| {
             openseat_exec::podman::rundir::read_acl(dir, "system.posix_acl_access")
         })?;
         clear_stale(&socket)?;
         let listener = UnixListener::bind(&socket)?;
         if given {
-            openseat_exec::podman::rundir::open_socket_to(
-                &place.dir,
-                HUB_SOCKET_NAME,
-                place.peer_uid,
-            )?;
+            openseat_exec::podman::rundir::open_socket_to(dir, HUB_SOCKET_NAME, peer_uid)?;
         } else {
             // The directory decides who can connect; the helper gives it
             // to the space's group. The socket itself is open, because the
@@ -340,32 +385,93 @@ impl HubSockets {
             // group.
             std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666))?;
         }
-        let context = Arc::new(UnitContext {
-            instance: instance.clone(),
+        let context = Arc::new(UnitContext::new(
+            instance,
             space,
             version,
             state,
-            peer_uid: place.peer_uid,
-            bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
-            admissions: Mutex::default(),
-            connections: AtomicUsize::new(0),
-        });
+            Some(peer_uid),
+        ));
         let accept = tokio::spawn(accept_loop(
             Arc::downgrade(self),
             listener,
             Arc::clone(&context),
         ));
-        if let Some(old) = lock(&self.units).insert(instance.clone(), Bound { context, accept }) {
-            old.accept.abort();
-        }
+        self.insert(
+            instance,
+            Bound {
+                context,
+                accept: Some(accept),
+            },
+        );
         Ok(socket)
+    }
+
+    /// Serves a unit whose place is relayed (C22): nothing is bound, and
+    /// the unit's context (admission, rates, slots, the space's checks) is
+    /// kept for the streams that [`HubSockets::serve_pinned`] is given for
+    /// it. Asked again for the same instance, as after a restart of the
+    /// Hub, it replaces the context.
+    pub fn bind_relayed(
+        &self,
+        instance: &InstanceId,
+        space: SpaceId,
+        version: VersionId,
+        state: Option<String>,
+    ) {
+        let context = Arc::new(UnitContext::new(instance, space, version, state, None));
+        self.insert(
+            instance,
+            Bound {
+                context,
+                accept: None,
+            },
+        );
+    }
+
+    fn insert(&self, instance: &InstanceId, bound: Bound) {
+        if let Some(old) = lock(&self.units).insert(instance.clone(), bound)
+            && let Some(accept) = old.accept
+        {
+            accept.abort();
+        }
+    }
+
+    /// The entry for a stream pinned to an instance (C22): serves one
+    /// connection of the application to the Hub socket, carried by the
+    /// Hub's client of a remote kind. `pinned` is the instance the
+    /// authenticated connection was pinned to, which the client knows from
+    /// the connection's recorded fingerprint and not from anything the
+    /// stream says; the stream cannot name an instance, and so cannot name
+    /// another. The context is that of the instance, as for a local
+    /// socket.
+    ///
+    /// Refused, with the stream dropped and nothing read from it, when the
+    /// instance has no relayed socket here (a local socket is served
+    /// through its own, and the peer's user decides there) or when the
+    /// connection limits are reached. Returns when the connection ends.
+    pub async fn serve_pinned(
+        self: &Arc<Self>,
+        pinned: &InstanceId,
+        stream: impl Stream + 'static,
+    ) -> Result<(), PinnedRefusal> {
+        let context = lock(&self.units)
+            .get(pinned)
+            .map(|bound| Arc::clone(&bound.context))
+            .filter(|context| context.peer_uid.is_none())
+            .ok_or(PinnedRefusal::NotBound)?;
+        let slot = self.take_slot(&context).ok_or(PinnedRefusal::Full)?;
+        serve(Arc::clone(self), context, slot, stream).await;
+        Ok(())
     }
 
     /// Stops serving the unit's socket. The backend removes its directory.
     pub fn release(&self, instance: &InstanceId) {
         let removed = lock(&self.units).remove(instance);
         if let Some(bound) = removed {
-            bound.accept.abort();
+            if let Some(accept) = &bound.accept {
+                accept.abort();
+            }
             let space = bound.context.space;
             let units = lock(&self.units);
             if !units.values().any(|b| b.context.space == space) {
@@ -500,7 +606,12 @@ async fn accept_loop(sockets: Weak<HubSockets>, listener: UnixListener, context:
             }
         };
         let peer = stream.peer_cred().ok().map(|c| c.uid());
-        if !peer_allowed(peer, context.peer_uid) {
+        // A socket on this host always has its user; a relayed unit has
+        // none and is never served from here.
+        let Some(space_uid) = context.peer_uid else {
+            return;
+        };
+        if !peer_allowed(peer, space_uid) {
             tracing::warn!(
                 instance = %context.instance,
                 space = %context.space,
@@ -519,24 +630,33 @@ async fn accept_loop(sockets: Weak<HubSockets>, listener: UnixListener, context:
             drop(stream);
             continue;
         };
-        let limits = sockets.limits;
-        let deadline = tokio::time::Instant::now() + limits.request;
-        let context = Arc::clone(&context);
-        tokio::spawn(async move {
-            let _slot = slot;
-            let service = service_fn(move |request: Request<Incoming>| {
-                let sockets = Arc::clone(&sockets);
-                let context = Arc::clone(&context);
-                async move { Ok::<_, Infallible>(handle(&sockets, &context, request, deadline).await) }
-            });
-            let connection = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(limits.request)
-                .keep_alive(false)
-                .serve_connection(TokioIo::new(stream), service);
-            let _ = tokio::time::timeout(limits.connection, connection).await;
-        });
+        tokio::spawn(serve(sockets, Arc::clone(&context), slot, stream));
     }
+}
+
+/// Serves one connection on a unit's Hub socket: one request, within the
+/// limits, in the unit's context. `slot` is the connection's place in the
+/// counts, given back when it ends.
+async fn serve(
+    sockets: Arc<HubSockets>,
+    context: Arc<UnitContext>,
+    slot: Slot,
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+) {
+    let _slot = slot;
+    let limits = sockets.limits;
+    let deadline = tokio::time::Instant::now() + limits.request;
+    let service = service_fn(move |request: Request<Incoming>| {
+        let sockets = Arc::clone(&sockets);
+        let context = Arc::clone(&context);
+        async move { Ok::<_, Infallible>(handle(&sockets, &context, request, deadline).await) }
+    });
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.request)
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(stream), service);
+    let _ = tokio::time::timeout(limits.connection, connection).await;
 }
 
 /// An answer on a Hub socket.
@@ -690,7 +810,7 @@ mod tests {
             space: SpaceId::new(),
             version: VersionId::new(),
             state: None,
-            peer_uid: 1,
+            peer_uid: Some(1),
             bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
             admissions: Mutex::default(),
             connections: AtomicUsize::new(0),
@@ -752,7 +872,7 @@ mod tests {
         let me = rustix::process::geteuid().as_raw();
         let sockets = Arc::new(HubSockets::new());
         let unit = InstanceId::new();
-        let other_user = HubSocketPlace {
+        let other_user = HubSocketPlace::Local {
             dir: dir.path().to_owned(),
             peer_uid: me.wrapping_add(1),
         };
@@ -765,7 +885,7 @@ mod tests {
         assert!(ask(&socket).await.is_empty());
         // Bound again in the same place, as after a restart, for the
         // connecting user: answered (the Hub is not there, so 503).
-        let own = HubSocketPlace {
+        let own = HubSocketPlace::Local {
             dir: dir.path().to_owned(),
             peer_uid: me,
         };
@@ -797,7 +917,7 @@ mod tests {
         .unwrap();
         let sockets = Arc::new(HubSockets::new());
         let unit = InstanceId::new();
-        let place = HubSocketPlace {
+        let place = HubSocketPlace::Local {
             dir: dir.path().to_owned(),
             peer_uid: space,
         };
@@ -848,7 +968,7 @@ mod tests {
                 space,
                 version: VersionId::new(),
                 state: None,
-                peer_uid: 1,
+                peer_uid: Some(1),
                 bucket: Mutex::new(Bucket::new(RATE_PER_SECOND, RATE_BURST, Instant::now())),
                 admissions: Mutex::default(),
                 connections: AtomicUsize::new(0),
@@ -877,7 +997,7 @@ mod tests {
     }
 
     fn own_place(dir: &Path) -> HubSocketPlace {
-        HubSocketPlace {
+        HubSocketPlace::Local {
             dir: dir.to_owned(),
             peer_uid: rustix::process::geteuid().as_raw(),
         }
@@ -1069,5 +1189,147 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 "), "{answer}");
         drop(b);
         wait(0).await;
+    }
+
+    /// A request on a pinned stream, read to the end.
+    async fn ask_pinned(
+        sockets: &Arc<HubSockets>,
+        pinned: &InstanceId,
+        request: &str,
+    ) -> Result<Vec<u8>, PinnedRefusal> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut ours, theirs) = tokio::io::duplex(16 * 1024);
+        let serving = tokio::spawn({
+            let (sockets, pinned) = (Arc::clone(sockets), pinned.clone());
+            async move { sockets.serve_pinned(&pinned, theirs).await }
+        });
+        let _ = ours.write_all(request.as_bytes()).await;
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), ours.read_to_end(&mut answer))
+            .await
+            .unwrap();
+        serving.await.unwrap().map(|()| answer)
+    }
+
+    const GET_SPACE: &str = "GET /v1/space HTTP/1.1\r\nHost: hub\r\nConnection: close\r\n\r\n";
+
+    /// [C22] A relayed unit is served from the stream it is given, with no
+    /// peer to check, and an instance with no relayed socket here is
+    /// refused: one that is gone, one never bound, and one whose socket is
+    /// on this host and so is served by the peer's user.
+    #[tokio::test]
+    async fn a_pinned_stream_is_served_for_a_relayed_instance_and_refused_for_any_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = Arc::new(HubSockets::new());
+        let (relayed, local, never) = (InstanceId::new(), InstanceId::new(), InstanceId::new());
+        sockets.bind_relayed(&relayed, SpaceId::new(), VersionId::new(), None);
+        sockets
+            .bind(
+                &own_place(dir.path()),
+                &local,
+                SpaceId::new(),
+                VersionId::new(),
+                None,
+            )
+            .unwrap();
+        assert!(sockets.is_bound(&relayed));
+        // Served (the Hub is not there, so 503).
+        let answer = ask_pinned(&sockets, &relayed, GET_SPACE).await.unwrap();
+        let answer = String::from_utf8(answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        // Refused: nothing is read, nothing answered.
+        for other in [&local, &never] {
+            let refused = ask_pinned(&sockets, other, GET_SPACE).await.unwrap_err();
+            assert_eq!(refused, PinnedRefusal::NotBound);
+        }
+        // Released, it is gone, and refused as one that never was.
+        sockets.release(&relayed);
+        assert!(!sockets.is_bound(&relayed));
+        let refused = ask_pinned(&sockets, &relayed, GET_SPACE).await.unwrap_err();
+        assert_eq!(refused, PinnedRefusal::NotBound);
+        // A local socket still refuses another user's connection.
+        sockets.release(&local);
+    }
+
+    /// [C22] The context of a pinned stream is the pinned instance's: its
+    /// connections are counted on that unit, so that two idle streams
+    /// pinned to one instance fill it while another instance of the same
+    /// space is still served; and what the stream says cannot move it to
+    /// another instance.
+    #[tokio::test]
+    async fn a_pinned_stream_has_the_context_of_its_instance_and_cannot_name_another() {
+        use tokio::io::AsyncWriteExt;
+        let sockets = Arc::new(HubSockets::with_limits(SocketLimits {
+            request: Duration::from_secs(30),
+            connection: Duration::from_secs(30),
+            ..short_limits()
+        }));
+        let space = SpaceId::new();
+        let (x, y) = (InstanceId::new(), InstanceId::new());
+        for id in [&x, &y] {
+            sockets.bind_relayed(id, space, VersionId::new(), None);
+        }
+        let held = |id: &InstanceId| {
+            let context = Arc::clone(&lock(&sockets.units).get(id).unwrap().context);
+            context.connections.load(Ordering::SeqCst)
+        };
+        let open = |id: &InstanceId| {
+            let (ours, theirs) = tokio::io::duplex(1024);
+            let (sockets, id) = (Arc::clone(&sockets), id.clone());
+            let serving = tokio::spawn(async move { sockets.serve_pinned(&id, theirs).await });
+            (ours, serving)
+        };
+        // Two idle streams pinned to X fill X (the limit of a unit is 2).
+        let (mut a, first) = open(&x);
+        let (b, second) = open(&x);
+        for _ in 0..200 {
+            if held(&x) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!((held(&x), held(&y)), (2, 0));
+        // A third stream pinned to X is refused; the instance it names in
+        // its request does not matter, as it is never read.
+        let (mut third, refused) = open(&x);
+        let _ = third
+            .write_all(
+                format!("GET /v1/space HTTP/1.1\r\nHost: hub\r\nX-Instance: {y}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await;
+        assert_eq!(refused.await.unwrap(), Err(PinnedRefusal::Full));
+        assert_eq!((held(&x), held(&y)), (2, 0));
+        // A stream pinned to Y, in the same space, is served: Y's own
+        // count is its own, and the space's has room (3).
+        let answer = ask_pinned(&sockets, &y, GET_SPACE).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 503"));
+        // Closing a stream of X gives its place back.
+        a.shutdown().await.unwrap();
+        drop(a);
+        first.await.unwrap().unwrap();
+        let answer = ask_pinned(&sockets, &x, GET_SPACE).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 503"));
+        drop(b);
+        second.await.unwrap().unwrap();
+        assert_eq!((held(&x), held(&y)), (0, 0));
+    }
+
+    /// [C22] A relayed bind binds nothing, and the local bind refuses a
+    /// relayed place.
+    #[tokio::test]
+    async fn the_local_bind_refuses_a_relayed_place() {
+        let sockets = Arc::new(HubSockets::new());
+        let refused = sockets
+            .bind(
+                &HubSocketPlace::Relayed,
+                &InstanceId::new(),
+                SpaceId::new(),
+                VersionId::new(),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert!(sockets.bound().is_empty());
     }
 }

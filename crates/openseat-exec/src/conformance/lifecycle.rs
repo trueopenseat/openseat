@@ -823,6 +823,7 @@ pub async fn bind_hub_socket<B: Backend>(
         .hub_socket_dir(space, instance)
         .await
         .expect("the Hub socket directory");
-    std::os::unix::net::UnixListener::bind(place.dir.join(openseat_types::paths::HUB_SOCKET_NAME))
+    let (dir, _) = place.as_local().expect("a local Hub socket directory");
+    std::os::unix::net::UnixListener::bind(dir.join(openseat_types::paths::HUB_SOCKET_NAME))
         .expect("bind the Hub socket")
 }
