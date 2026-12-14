@@ -279,7 +279,8 @@ fn rest_of_configuration(config: &HubConfig) -> String {
         part("email", &config.email, &[]),
         part("extensions", &config.extensions, &[]),
         part("integrations", &config.integrations, &[]),
-        part("isolation", &config.isolation, &["uid_range"]),
+        // `namespace` names the units and paths of this node alone (C156).
+        part("isolation", &config.isolation, &["uid_range", "namespace"]),
         part("limits", &config.limits, &[]),
         part("repositories", &config.repositories, &[]),
         part("retention", &config.retention, &[]),
@@ -618,6 +619,16 @@ mod tests {
         assert_eq!(enforced_names(&one, &two), vec!["backend.testing"]);
         // The range is not also in the rest of the configuration.
         assert_eq!(one["shown.configuration"], two["shown.configuration"]);
+    }
+
+    #[test]
+    fn the_namespace_of_a_node_is_in_no_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        use openseat_types::config::BackendKind::Systemd;
+        let none = items_with(&keys, Systemd, |_| {});
+        let named = items_with(&keys, Systemd, |c| c.isolation.namespace = Some("t".into()));
+        assert_eq!(none, named);
     }
 
     #[test]

@@ -927,6 +927,21 @@ pub async fn report_with_backends(
     }
 }
 
+/// The line that names the namespace of `isolation.namespace` (C156) and
+/// the names that follow from it, or `None` without one. The key is for
+/// tests; an installation has none.
+fn namespace_line(config: &HubConfig) -> Option<String> {
+    let prefix = config.isolation.prefix();
+    let namespace = prefix.namespace()?;
+    Some(format!(
+        "namespace: `{namespace}` (`isolation.namespace`, for tests): units `{}-*`, runtime \
+         directory {}, helper socket {}",
+        prefix.name(),
+        prefix.run_dir().display(),
+        prefix.helper_socket().display()
+    ))
+}
+
 /// Why `check` is not run as root, or `None`. The helper answers only the
 /// Hub's user and refuses every other caller, root included, so a probe made
 /// as root decides nothing; the answer is to run `check` as the Hub's user.
@@ -1362,6 +1377,9 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
         }
     };
     let _ = writeln!(out, "node: `{name}`");
+    if let Some(text) = namespace_line(config) {
+        let _ = writeln!(out, "  {text}");
+    }
     let helper = crate::shared::helper_socket(config);
     let run = layout.lock_dir();
     let shared = matches!(db, DbRead::Postgres(_));
@@ -2774,6 +2792,23 @@ fn trusted_proxies_line(config: &HubConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [C156] `check` names a namespace and its names, and says nothing
+    /// without one.
+    #[test]
+    fn a_namespace_is_named_with_its_prefix_and_socket_and_none_is_not() {
+        let mut config = HubConfig::parse(include_str!("../../openseat-types/hub.example.toml"))
+            .expect("the example parses");
+        assert_eq!(namespace_line(&config), None);
+        config.isolation.namespace = Some("t".to_owned());
+        let line = namespace_line(&config).expect("a line");
+        assert!(line.contains("`t`"), "{line}");
+        assert!(line.contains("openseat-ns-t-*"), "{line}");
+        assert!(
+            line.contains("/run/openseat-ns-t-helper/helper.sock"),
+            "{line}"
+        );
+    }
 
     /// [5.2c3] `check` names the spaces on one node where content is
     /// addressed by path, and says nothing in the subdomain mode.
