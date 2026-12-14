@@ -106,6 +106,10 @@ impl Keycloak {
             );
             return None;
         }
+        // Keycloak is `idp.test`, a name that resolves to this machine.
+        if browser::skipped_without_names("the sign-in tests against Keycloak") {
+            return None;
+        }
         browser::require_playwright();
         let port = address
             .trim_end_matches('/')

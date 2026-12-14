@@ -219,6 +219,9 @@ fn over_tls_a_browser_opens_spaces_and_an_alias_in_host_mode_with_the_continue_b
     if skipped() {
         return;
     }
+    if browser::skipped_without_names("this test") {
+        return;
+    }
     require_playwright();
     let hub = TlsHub::started();
     hub.deploy("per-user", KIT);
@@ -372,6 +375,9 @@ fn over_tls_a_browser_opens_spaces_and_an_alias_in_host_mode_with_the_continue_b
 #[test]
 fn over_tls_a_page_on_the_content_host_cannot_get_the_viewer_s_code_in_a_browser() {
     if skipped() {
+        return;
+    }
+    if browser::skipped_without_names("this test") {
         return;
     }
     require_playwright();

@@ -106,6 +106,10 @@ fn a_browser_signs_in_to_a_private_space_and_cannot_read_across_origins() {
     if skipped() {
         return;
     }
+    // The spaces are subdomains of a name that resolves to this machine.
+    if browser::skipped_without_names("the subdomain test") {
+        return;
+    }
     require_playwright();
     let hub = hub_with_alice(Hub::new());
     deploy(&hub, "fastapi", API);

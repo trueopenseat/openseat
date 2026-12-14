@@ -18,8 +18,11 @@ See the status and the known limitations in the [README](./README.md).
   `common.cjs`, so `OPENSEAT_TEST_BROWSER` (chromium, firefox, webkit)
   applies to every browser program. Names that resolve to this machine are
   given one by one (Firefox maps no wildcard); WebKit is refused where names
-  are needed. The certificate switch of `saml_keycloak.cjs` stays
-  Chromium's; the other browsers ignore certificate errors there.
+  are needed (those tests are skipped aloud there). The certificate switch of `saml_keycloak.cjs` stays
+  Chromium's; the other browsers ignore certificate errors there. Two
+  assertions of the host-mode test took Chromium's behaviour for granted (a
+  closed window throws; the console names the framed address) and now accept
+  Firefox's.
 
 ### Isolation check of the host tests, and the `tar` entry (C156, C167)
 
