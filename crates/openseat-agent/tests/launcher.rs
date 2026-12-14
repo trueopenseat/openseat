@@ -501,3 +501,42 @@ async fn an_environment_of_one_mebibyte_goes_through_end_to_end() {
         .unwrap();
     assert_eq!(msg_type(&r), "ok", "{r:?}");
 }
+
+#[tokio::test]
+async fn a_launcher_frame_that_claims_env_or_stop_is_refused_at_the_header() {
+    for ty in [2u8, 6u8] {
+        let rig = Rig::new().await;
+        let mut l = rig.launcher().await;
+        // The header of a frame of 1 MiB; the payload never comes.
+        let len = (1024 * 1024u32).to_be_bytes();
+        l.write_all(&[ty, len[0], len[1], len[2], len[3]])
+            .await
+            .unwrap();
+        assert!(closed_by_agent(&mut l).await, "type {ty}");
+    }
+}
+
+#[tokio::test]
+async fn a_lagging_connection_is_sent_the_last_signal_refused_again() {
+    let rig = Rig::with(|c| c.bus_capacity = 2).await;
+    let (mut hub, _) = rig.hub(MEMBER, 1).await;
+    let mut l = rig.launcher().await;
+    let mut burst = Vec::new();
+    for i in 0..300 {
+        let f = Frame::SignalRefused(SignalRefused {
+            signal: "TERM".into(),
+            target: "group".into(),
+            errno: format!("E{i}"),
+        });
+        burst.extend_from_slice(&f.encode().unwrap());
+    }
+    l.write_all(&burst).await.unwrap();
+    // Whether or not the connection lagged, it ends up knowing the last.
+    let m = hub
+        .recv_where(WAIT, |m| {
+            msg_type(m) == "signal_refused" && m["errno"] == "E299"
+        })
+        .await
+        .expect("the last signal_refused arrives");
+    assert_eq!(m["signal"], "TERM");
+}

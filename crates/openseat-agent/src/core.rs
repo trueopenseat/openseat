@@ -34,61 +34,102 @@ pub struct Registry {
 /// What a new connection learns that it did not see happen.
 #[derive(Default)]
 pub struct Status {
-    /// The last `started`, `exec_failed` and `ended` messages.
+    /// The last `started`, `exec_failed`, `signal_refused` and `ended`
+    /// messages.
     pub last: HashMap<&'static str, Map<String, Value>>,
     pub listeners: Vec<Listener>,
 }
 
 /// The small pool of handshakes that have not yet shown a certificate
-/// (M1): at most `max` at once, and at most `per_ip` from one source
-/// address. A slot is held until the TLS handshake ends or times out.
+/// (M1): at most `max` at once, and at most `per_key` from one source
+/// (an IPv4 address, or an IPv6 /64). A newcomer is never refused: when the
+/// pool or its source's share is full, the oldest pending handshake (of
+/// that source, or overall) is cancelled to make room, so that silent
+/// connections from any number of sources cannot keep the Hub out.
 pub struct Preauth {
     max: usize,
-    per_ip: usize,
-    inner: Mutex<(usize, HashMap<IpAddr, usize>)>,
+    per_key: usize,
+    inner: Mutex<PreState>,
+}
+
+#[derive(Default)]
+struct PreState {
+    next: u64,
+    /// Oldest first.
+    q: std::collections::VecDeque<(u64, IpAddr, CancellationToken)>,
 }
 
 /// A slot of the pre-authentication pool; given back on drop.
 pub struct PreauthGuard {
     pool: Arc<Preauth>,
-    ip: IpAddr,
+    seq: u64,
+    token: CancellationToken,
+}
+
+/// The source a handshake is counted under: an IPv4 address, or the /64 of
+/// an IPv6 one.
+fn source_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => {
+            let mut o = v6.octets();
+            o[8..].fill(0);
+            IpAddr::V6(o.into())
+        }
+        v4 => v4,
+    }
 }
 
 impl Preauth {
-    pub fn new(max: usize, per_ip: usize) -> Arc<Preauth> {
+    pub fn new(max: usize, per_key: usize) -> Arc<Preauth> {
         Arc::new(Preauth {
-            max,
-            per_ip,
-            inner: Mutex::new((0, HashMap::new())),
+            max: max.max(1),
+            per_key: per_key.max(1),
+            inner: Mutex::new(PreState::default()),
         })
     }
 
-    /// A slot for a peer at `ip`, or `None` when the pool or the address's
-    /// share is full.
-    pub fn enter(self: &Arc<Self>, ip: IpAddr) -> Option<PreauthGuard> {
-        let ip = ip.to_canonical();
+    /// A slot for a peer at `ip`.
+    pub fn enter(self: &Arc<Self>, ip: IpAddr) -> PreauthGuard {
+        let key = source_key(ip);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.0 >= self.max || g.1.get(&ip).copied().unwrap_or(0) >= self.per_ip {
-            return None;
+        while g.q.iter().filter(|e| e.1 == key).count() >= self.per_key {
+            if let Some(e) =
+                g.q.iter()
+                    .position(|e| e.1 == key)
+                    .and_then(|i| g.q.remove(i))
+            {
+                e.2.cancel();
+            }
         }
-        g.0 += 1;
-        *g.1.entry(ip).or_insert(0) += 1;
-        Some(PreauthGuard {
+        while g.q.len() >= self.max {
+            if let Some(e) = g.q.pop_front() {
+                e.2.cancel();
+            }
+        }
+        let seq = g.next;
+        g.next += 1;
+        let token = CancellationToken::new();
+        g.q.push_back((seq, key, token.clone()));
+        PreauthGuard {
             pool: self.clone(),
-            ip,
-        })
+            seq,
+            token,
+        }
+    }
+}
+
+impl PreauthGuard {
+    /// Cancelled when a newer connection took this slot.
+    pub fn evicted(&self) -> CancellationToken {
+        self.token.clone()
     }
 }
 
 impl Drop for PreauthGuard {
     fn drop(&mut self) {
         let mut g = self.pool.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.0 = g.0.saturating_sub(1);
-        if let Some(n) = g.1.get_mut(&self.ip) {
-            *n -= 1;
-            if *n == 0 {
-                g.1.remove(&self.ip);
-            }
+        if let Some(i) = g.q.iter().position(|e| e.0 == self.seq) {
+            g.q.remove(i);
         }
     }
 }
@@ -129,7 +170,7 @@ impl Core {
             Value::Object(m) => m,
             _ => Map::new(),
         };
-        if matches!(kind, "started" | "exec_failed" | "ended") {
+        if matches!(kind, "started" | "exec_failed" | "ended" | "signal_refused") {
             self.status
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

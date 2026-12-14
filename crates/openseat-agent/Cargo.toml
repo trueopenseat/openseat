@@ -36,6 +36,7 @@ rustix = { workspace = true, features = ["process", "fs", "time", "net", "rand"]
 base64.workspace = true
 clap.workspace = true
 zeroize.workspace = true
+futures-io.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

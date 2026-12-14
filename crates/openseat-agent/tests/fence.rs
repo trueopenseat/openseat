@@ -178,3 +178,74 @@ async fn the_report_lists_at_most_64_listeners_and_counts_the_rest() {
     assert!(r["listeners_truncated"].as_u64().unwrap() >= 36);
     drop(socks);
 }
+
+#[tokio::test]
+async fn silent_connections_from_many_addresses_do_not_lock_the_hub_out() {
+    let addrs: Vec<IpAddr> = (2..=5)
+        .map(|n| format!("127.0.0.{n}").parse().unwrap())
+        .collect();
+    if !addrs.iter().all(|a| loopback_alias(*a)) {
+        println!("SKIP: no source addresses 127.0.0.2-5 on this host");
+        return;
+    }
+    let rig = Rig::with(|c| {
+        c.handshake_timeout = Duration::from_secs(30);
+        c.max_preauth = 16;
+        c.max_preauth_per_ip = 4;
+    })
+    .await;
+    // Four addresses, four connections each: the pool is full.
+    let mut held = Vec::new();
+    for a in &addrs {
+        for _ in 0..4 {
+            held.push(silent(rig.addr(), *a).await);
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The Hub still gets through: the oldest silent handshake gives way.
+    let (_hub, r) = rig.hub(MEMBER, 1).await;
+    assert_eq!(r["instance"], INSTANCE);
+    // And again, with the attackers renewing their connections.
+    for a in &addrs {
+        held.push(silent(rig.addr(), *a).await);
+    }
+    let (_hub2, r) = rig.hub(MEMBER, 1).await;
+    assert_eq!(r["instance"], INSTANCE);
+}
+
+#[tokio::test]
+async fn busy_env_slots_are_answered_at_once_and_expiry_still_closes() {
+    use openseat_agent::testkit::HubCertSpec;
+    let rig = Rig::with(|c| c.launcher_timeout = Duration::from_secs(20)).await;
+    let id = rig.auth.issue(&HubCertSpec {
+        valid_until_secs: 3,
+        ..HubCertSpec::new(MEMBER, INSTALLATION)
+    });
+    let mut hub = Hub::connect(rig.addr(), Some(&id), rig.expect())
+        .await
+        .unwrap();
+    let r = hub.request(Hub::hello(INSTANCE, 1, MEMBER)).await.unwrap();
+    assert_eq!(msg_type(&r), "report");
+    let start = std::time::Instant::now();
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        ids.push(
+            hub.send(json!({"type": "env", "entries": [{"name": "A", "value": b64(b"x")}]}))
+                .await
+                .unwrap(),
+        );
+    }
+    // The fifth is answered at once.
+    let fifth = ids[4];
+    let r = hub
+        .recv_where(Duration::from_secs(2), |m| {
+            m.get("re").and_then(|v| v.as_u64()) == Some(fifth)
+        })
+        .await
+        .unwrap();
+    assert_eq!(r["code"], "agent.not_ready", "{r:?}");
+    // The certificate expires in 3 s; the connection is closed then, not
+    // when the waiting requests end (20 s).
+    assert!(hub.ended(Duration::from_secs(6)).await, "closed at expiry");
+    assert!(start.elapsed() < Duration::from_secs(7));
+}

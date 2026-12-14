@@ -72,7 +72,12 @@ See the status and the known limitations in the [README](./README.md).
   valid for more than 7 days is refused. TCP_USER_TIMEOUT is 90 s beside
   keep-alive. The log is written by a thread of its own, the log directory
   is mode 0700, and the rotation is a placeholder until `openseat_shim::outlog`
-  (6.1-A2) replaces it.
+  (6.1-A2) replaces it. A full pool of unauthenticated handshakes gives way
+to a newcomer (the oldest is cancelled; IPv6 sources count by /64); more
+`env`/`stop` requests than the four a connection runs at once are answered
+`agent.not_ready` at once; the agent counts a connection's streams and
+refuses its own open at the limit; the launcher socket refuses `env` and
+`stop` frames at the header.
 
 ### The trait for a remote kind (stage 6, piece 6.0-A; C21, C22, C23)
 

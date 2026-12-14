@@ -87,9 +87,13 @@ pub async fn serve(
 ) {
     let _ = tcp.set_nodelay(true);
     let cfg = &core.cfg;
-    let tls = match tokio::time::timeout(cfg.handshake_timeout, acceptor.accept(tcp)).await {
-        Ok(Ok(t)) => t,
-        _ => return,
+    let evicted = pre.evicted();
+    let tls = tokio::select! {
+        _ = evicted.cancelled() => return,
+        r = tokio::time::timeout(cfg.handshake_timeout, acceptor.accept(tcp)) => match r {
+            Ok(Ok(t)) => t,
+            _ => return,
+        },
     };
     drop(pre);
     let Ok(_permit) = admitted.try_acquire_owned() else {
@@ -248,9 +252,16 @@ pub async fn serve(
                         break;
                     }
                     if ty == "env" || ty == "stop" {
-                        let permit = tokio::select! {
-                            _ = token.cancelled() => break,
-                            p = slow.clone().acquire_owned() => match p { Ok(p) => p, Err(_) => break },
+                        // No slot free: answered at once, so that the loop
+                        // never waits (expiry, streams and notices go on).
+                        let Ok(permit) = slow.clone().try_acquire_owned() else {
+                            let re = u64_of(&m, "id");
+                            ctx.send(proto::error_msg(
+                                ERR_NOT_READY,
+                                "too many `env` and `stop` requests are waiting",
+                                re,
+                            ));
+                            continue;
                         };
                         let ctx = ctx.clone();
                         tokio::spawn(async move {

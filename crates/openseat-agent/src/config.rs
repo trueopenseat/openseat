@@ -59,6 +59,9 @@ pub struct AgentConfig {
     /// How long a build's proxy connection waits for a connection of the Hub
     /// when the agent has none, before it is closed.
     pub proxy_hub_wait: Duration,
+    /// Notices the agent keeps for a connection that is slow to read them;
+    /// beyond it the connection is sent the current state again.
+    pub bus_capacity: usize,
 }
 
 impl AgentConfig {
@@ -88,6 +91,7 @@ impl AgentConfig {
             max_connections: 32,
             max_proxy_connections: 64,
             proxy_hub_wait: Duration::from_secs(120),
+            bus_capacity: 256,
         }
     }
 }

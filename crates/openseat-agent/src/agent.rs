@@ -134,7 +134,7 @@ pub async fn start(cfg: AgentConfig) -> io::Result<RunningAgent> {
     let own_inode = rustix::fs::fstat(&tcp).ok().map(|st| st.st_ino);
     let sock = launcher::bind(&cfg.launcher_socket)?;
 
-    let (bus, _) = broadcast::channel(256);
+    let (bus, _) = broadcast::channel(cfg.bus_capacity.max(2));
     let core = Arc::new(Core {
         cfg: cfg.clone(),
         identity,
@@ -173,11 +173,8 @@ async fn accept_loop(core: Arc<Core>, tcp: TcpListener, acceptor: TlsAcceptor) {
         };
         let _ = crate::mux::keep_alive(&s);
         // Handshakes that have shown no certificate have a small pool of
-        // their own, in all and per source address; more get nothing.
-        let Some(guard) = pre.enter(peer.ip()) else {
-            drop(s);
-            continue;
-        };
+        // their own; when it is full the oldest is cancelled for this one.
+        let guard = pre.enter(peer.ip());
         let id = next.fetch_add(1, Ordering::Relaxed);
         let (core, acceptor, admitted) = (core.clone(), acceptor.clone(), admitted.clone());
         tokio::spawn(async move {

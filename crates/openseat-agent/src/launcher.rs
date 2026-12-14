@@ -238,6 +238,21 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
 
 /// Reads one frame of the launcher socket from an asynchronous reader.
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>, WireError> {
+    read_frame_from(r, true).await
+}
+
+/// Reads a frame that the launcher sends: `env` and `stop` are the agent's
+/// to send, so they are refused at the header, before any payload is read.
+pub async fn read_launcher_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> Result<Option<Frame>, WireError> {
+    read_frame_from(r, false).await
+}
+
+async fn read_frame_from<R: AsyncRead + Unpin>(
+    r: &mut R,
+    agent_frames: bool,
+) -> Result<Option<Frame>, WireError> {
     let mut h = [0u8; HEADER_LEN];
     let mut got = 0;
     while got < HEADER_LEN {
@@ -252,8 +267,15 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>
         got += n;
     }
     let (ty, len) = wire::parse_header(&h)?;
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload).await?;
+    if !agent_frames && (ty == wire::T_ENV || ty == wire::T_STOP) {
+        return Err(WireError::UnknownType(ty));
+    }
+    // A growing buffer: what the peer claims is not allocated up front.
+    let mut payload = Vec::new();
+    let n = r.take(len as u64).read_to_end(&mut payload).await?;
+    if n != len {
+        return Err(WireError::Truncated);
+    }
     Frame::decode(ty, &payload).map(Some)
 }
 
@@ -296,7 +318,7 @@ pub async fn serve(core: Arc<Core>, listener: UnixListener) {
 
 async fn run(core: Arc<Core>, stream: tokio::net::UnixStream) {
     let (mut rd, wr) = stream.into_split();
-    let hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut rd)).await;
+    let hello = tokio::time::timeout(HELLO_TIMEOUT, read_launcher_frame(&mut rd)).await;
     match hello {
         Ok(Ok(Some(Frame::Hello { version, .. }))) if version == wire::VERSION => {}
         _ => return,
@@ -313,7 +335,7 @@ async fn run(core: Arc<Core>, stream: tokio::net::UnixStream) {
     loop {
         let frame = tokio::select! {
             _ = core.shutdown.cancelled() => break,
-            f = read_frame(&mut rd) => f,
+            f = read_launcher_frame(&mut rd) => f,
         };
         let frame = match frame {
             Ok(Some(f)) => f,

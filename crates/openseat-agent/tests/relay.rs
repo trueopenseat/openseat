@@ -357,3 +357,29 @@ async fn more_streams_than_yamux_holds_do_not_tear_the_connection_down() {
         .unwrap();
     assert_eq!(r["code"], "agent.bad_message", "{r:?}");
 }
+
+#[tokio::test]
+async fn a_peer_that_opens_streams_to_the_limit_keeps_its_connection() {
+    let rig = Rig::new().await;
+    let (mut hub, _) = rig.hub(MEMBER, 1).await;
+    let mut held = Vec::new();
+    let mut refused = 0;
+    for _ in 0..300 {
+        match hub.control.open_stream().await {
+            Ok(mut s) => {
+                // A started header that never ends keeps the stream open.
+                if s.write_all(&[0, 0, 0, 9]).await.is_ok() && s.flush().await.is_ok() {
+                    held.push(s);
+                }
+            }
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(refused > 0, "the opens beyond the limit were refused");
+    assert!(held.len() <= 255);
+    let r = hub
+        .request(serde_json::json!({"type": "nonsense"}))
+        .await
+        .unwrap();
+    assert_eq!(r["code"], "agent.bad_message", "{r:?}");
+}
