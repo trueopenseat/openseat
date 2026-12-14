@@ -447,7 +447,9 @@ fn under_a_profile_without_the_rule_for_signals_the_launcher_reports_the_refused
         // on this machine and the case below would prove nothing.
         {
             let agent = Agent::new();
-            let script = "sleep 100 & p=$!; if kill $p 2>/dev/null; then echo mediation=absent; \
+            // The child must end by itself: under this profile neither the
+            // workload nor the launcher can signal it.
+            let script = "sleep 3 & p=$!; if kill $p 2>/dev/null; then echo mediation=absent; \
                           else echo mediation=refused; fi; kill -9 $p 2>/dev/null; exit 0";
             let mut l = launcher(&label, &agent, &[], &["/bin/sh", "-c", script]);
             let mut c = agent.accept();
