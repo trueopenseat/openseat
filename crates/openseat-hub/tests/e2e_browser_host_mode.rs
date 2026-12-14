@@ -458,9 +458,12 @@ fn over_tls_a_page_on_the_content_host_cannot_get_the_viewer_s_code_in_a_browser
     assert!(
         errors.iter().any(|e| {
             let e = e.as_str().unwrap();
-            e.starts_with(&format!("Framing '{}/'", hub.origin()))
-                && e.contains("frame-ancestors 'none'")
-                && e.contains("blocked")
+            // Chromium names the framed address ("Framing '<hub>/' violates
+            // ..."); Firefox says that the page's settings blocked a
+            // resource (frame-ancestors) and names no address.
+            let says_it = e.starts_with(&format!("Framing '{}/'", hub.origin()))
+                || e.contains("Content-Security-Policy:") && e.contains("(frame-ancestors)");
+            says_it && e.contains("frame-ancestors 'none'") && e.contains("blocked")
         }),
         "the browser did not say it refused the frame: {errors:?}"
     );
