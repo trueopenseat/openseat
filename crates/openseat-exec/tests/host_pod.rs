@@ -5,87 +5,12 @@
 #![cfg(feature = "host-pod")]
 
 use openseat_exec::backend::{Backend, Status};
-use openseat_exec::conformance::{Harness, lifecycle, wait_ready};
-use openseat_exec::env::BuildSettings;
-use openseat_exec::host_pod::{HostPodBackend, HostPodCluster};
-use openseat_exec::remote::authority::{
-    Authorities, AuthorityKey, AuthoritySet, DEFAULT_CERT_LIFE, HubCredentials,
-};
-use openseat_exec::remote::machine::RemoteConfig;
-use openseat_exec::remote::records::{MemRecords, OnlyMember};
+use openseat_exec::conformance::{lifecycle, wait_ready};
 use openseat_types::id::SpaceId;
-use openseat_types::paths::Layout;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-const PYTHON: &str = "/usr/local/bin/python3";
-const INSTALLATION: &str = "inst-test";
-
-struct Fixture {
-    _dir: tempfile::TempDir,
-    layout: Layout,
-    harness: Harness,
-    cluster: Arc<HostPodCluster>,
-    records: MemRecords,
-    authorities: Authorities,
-    members: AtomicU32,
-}
-
-impl Fixture {
-    fn new() -> Option<Self> {
-        let cluster = Arc::new(HostPodCluster::from_env()?);
-        let dir = tempfile::Builder::new()
-            .prefix("osh")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
-        let harness = Harness::new(&layout, PYTHON).unwrap();
-        let key = AuthorityKey::generate("test authority").unwrap();
-        Some(Self {
-            _dir: dir,
-            layout,
-            harness,
-            cluster,
-            records: MemRecords::new(),
-            authorities: Authorities::new(AuthoritySet::single(key)),
-            members: AtomicU32::new(0),
-        })
-    }
-
-    fn backend(&self) -> HostPodBackend {
-        let member = format!("member-{}", self.members.fetch_add(1, Ordering::Relaxed));
-        let mut cfg = RemoteConfig::new("hostpod", INSTALLATION, &member, &member);
-        cfg.check_listeners = false;
-        cfg.poll = Duration::from_millis(20);
-        HostPodBackend::new(
-            self.layout.clone(),
-            BuildSettings::default(),
-            self.cluster.clone(),
-            Arc::new(self.records.clone()),
-            Arc::new(OnlyMember),
-            HubCredentials::new(
-                self.authorities.clone(),
-                &member,
-                INSTALLATION,
-                DEFAULT_CERT_LIFE,
-            ),
-            cfg,
-        )
-    }
-}
-
-macro_rules! fixture {
-    () => {
-        match Fixture::new() {
-            Some(f) => f,
-            None => {
-                eprintln!("skipped: build openseat-agent and openseat-shim first");
-                return;
-            }
-        }
-    };
-}
+#[path = "support/host_pod.rs"]
+mod fixture;
 
 /// Every case of `lifecycle::run_all` but `never_connects_through_a_link`:
 /// a host pod shares the host's file system, so the agent, which connects

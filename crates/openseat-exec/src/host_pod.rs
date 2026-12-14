@@ -174,6 +174,23 @@ impl HostPodCluster {
         }
     }
 
+    /// Stops a pod's agent without ending it, as a frozen node does: it
+    /// answers nothing until [`HostPodCluster::resume_agent`].
+    pub fn pause_agent(&self, name: &str) {
+        self.signal_agent(name, rustix::process::Signal::STOP);
+    }
+
+    pub fn resume_agent(&self, name: &str) {
+        self.signal_agent(name, rustix::process::Signal::CONT);
+    }
+
+    fn signal_agent(&self, name: &str, signal: rustix::process::Signal) {
+        let pid = lock(&self.state).pods.get(name).and_then(|e| e.agent_pid);
+        if let Some(p) = pid.and_then(|p| rustix::process::Pid::from_raw(p as i32)) {
+            let _ = rustix::process::kill_process(p, signal);
+        }
+    }
+
     /// Removes a pod as the cluster does when its node is lost: nothing is
     /// asked of it.
     pub fn vanish(&self, name: &str) {

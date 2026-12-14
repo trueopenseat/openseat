@@ -95,6 +95,8 @@ pub struct RemoteConfig {
     pub keep_closed: Duration,
     /// The wait for the workload's first word after the environment.
     pub started_wait: Duration,
+    /// How long a message to an agent that changes its trust waits.
+    pub request_timeout: Duration,
 }
 
 impl RemoteConfig {
@@ -117,6 +119,7 @@ impl RemoteConfig {
             check_listeners: true,
             keep_closed: Duration::from_secs(7 * 24 * 3600),
             started_wait: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -164,11 +167,15 @@ pub struct LinkStatus {
     pub authority: Option<String>,
     /// Connections open now: the current one and those being retired.
     pub open_connections: usize,
+    /// How many connections have been accepted since the instance was
+    /// taken: a renewal makes one.
+    pub generation: u32,
 }
 
 #[derive(Default)]
 struct ConnState {
     attempts: u32,
+    generation: u32,
     refusals: u32,
     last_error: Option<String>,
     retry_at: Option<Instant>,
@@ -329,6 +336,7 @@ impl Remote {
             authority: alive.map(|l| l.authority().to_owned()),
             open_connections: usize::from(alive.is_some())
                 + st.retiring.iter().filter(|l| !l.is_closed()).count(),
+            generation: st.generation,
         })
     }
 
@@ -584,6 +592,13 @@ impl Shared {
                             }
                         }
                     }
+                    {
+                        // Nothing is wanted that was refused: the wait starts over.
+                        let mut st = lock(&conn.state);
+                        st.refusals = 0;
+                        st.last_error = None;
+                        st.retry_at = None;
+                    }
                     let _ = self.sync_trust(&link, &row).await;
                     let until = link
                         .renew_at()
@@ -679,6 +694,7 @@ impl Shared {
                 match self.accept(row, &link).await {
                     Ok(()) => {
                         let mut st = lock(&conn.state);
+                        st.generation += 1;
                         st.refusals = 0;
                         st.last_error = None;
                         Ok(link)
@@ -964,7 +980,7 @@ impl Shared {
             _ => return Ok(()),
         };
         let mut changed = false;
-        let t = Duration::from_secs(10);
+        let t = self.cfg.request_timeout;
         for key in set.entries() {
             if row.trusted.iter().any(|f| f == key.fingerprint()) {
                 continue;
@@ -1355,6 +1371,9 @@ impl Remote {
         let mut events = link.events();
         let fresh = sh.records.get(&id).await?.unwrap_or(row);
         sh.spawn_conn(&fresh, Some(link.clone()));
+        if let Some(c) = sh.conn(&id) {
+            lock(&c.state).generation = 1;
+        }
 
         let answer = link
             .request(

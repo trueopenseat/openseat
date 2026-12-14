@@ -1,0 +1,110 @@
+//! What the tests of the host-pod kind share: a cluster of host processes,
+//! rows in memory, an authority, and backends that each are a Hub process
+//! of their own (a member and an epoch of their own).
+
+#![allow(dead_code)]
+
+use openseat_exec::conformance::Harness;
+use openseat_exec::env::BuildSettings;
+use openseat_exec::host_pod::{HostPodBackend, HostPodCluster};
+use openseat_exec::remote::authority::{
+    Authorities, AuthorityKey, AuthoritySet, DEFAULT_CERT_LIFE, HubCredentials,
+};
+use openseat_exec::remote::machine::RemoteConfig;
+use openseat_exec::remote::records::{Holders, MemRecords, OnlyMember};
+use openseat_types::paths::Layout;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+pub const PYTHON: &str = "/usr/local/bin/python3";
+pub const INSTALLATION: &str = "inst-test";
+pub const BACKEND: &str = "hostpod";
+
+pub struct Fixture {
+    pub _dir: tempfile::TempDir,
+    pub layout: Layout,
+    pub harness: Harness,
+    pub cluster: Arc<HostPodCluster>,
+    pub records: MemRecords,
+    pub authorities: Authorities,
+    pub members: AtomicU32,
+    pub life: Duration,
+}
+
+impl Fixture {
+    pub fn new() -> Option<Self> {
+        let cluster = Arc::new(HostPodCluster::from_env()?);
+        let dir = tempfile::Builder::new()
+            .prefix("osh")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+        let harness = Harness::new(&layout, PYTHON).unwrap();
+        let key = AuthorityKey::generate("test authority").unwrap();
+        Some(Self {
+            _dir: dir,
+            layout,
+            harness,
+            cluster,
+            records: MemRecords::new(),
+            authorities: Authorities::new(AuthoritySet::single(key)),
+            members: AtomicU32::new(0),
+            life: DEFAULT_CERT_LIFE,
+        })
+    }
+
+    pub fn config(&self) -> RemoteConfig {
+        let member = format!("member-{}", self.members.fetch_add(1, Ordering::Relaxed));
+        let mut cfg = RemoteConfig::new(BACKEND, INSTALLATION, &member, &member);
+        cfg.check_listeners = false;
+        cfg.poll = Duration::from_millis(20);
+        cfg
+    }
+
+    pub fn backend(&self) -> HostPodBackend {
+        self.backend_with(|_| {})
+    }
+
+    pub fn backend_with(&self, tune: impl FnOnce(&mut RemoteConfig)) -> HostPodBackend {
+        self.backend_over(Arc::new(self.records.clone()), Arc::new(OnlyMember), tune)
+    }
+
+    pub fn backend_over(
+        &self,
+        records: Arc<MemRecords>,
+        holders: Arc<dyn Holders>,
+        tune: impl FnOnce(&mut RemoteConfig),
+    ) -> HostPodBackend {
+        let mut cfg = self.config();
+        tune(&mut cfg);
+        let creds = HubCredentials::new(
+            self.authorities.clone(),
+            &cfg.member_id,
+            INSTALLATION,
+            self.life,
+        );
+        HostPodBackend::new(
+            self.layout.clone(),
+            BuildSettings::default(),
+            self.cluster.clone(),
+            records,
+            holders,
+            creds,
+            cfg,
+        )
+    }
+}
+
+#[macro_export]
+macro_rules! fixture {
+    () => {
+        match $crate::fixture::Fixture::new() {
+            Some(f) => f,
+            None => {
+                eprintln!("skipped: build openseat-agent and openseat-shim first");
+                return;
+            }
+        }
+    };
+}

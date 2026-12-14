@@ -5,3 +5,4 @@ pub mod cluster;
 pub mod link;
 pub mod machine;
 pub mod records;
+pub mod rotation;

@@ -88,6 +88,24 @@ mod mem {
             self.inner.lock().unwrap_or_else(|e| e.into_inner())
         }
 
+        /// Records that hold these rows: a database restored from a copy.
+        pub fn from_rows(rows: Vec<RemoteInstance>) -> MemRecords {
+            let r = MemRecords::new();
+            {
+                let mut g = r.lock();
+                for row in rows {
+                    g.rows.insert(row.id.to_string(), row);
+                }
+            }
+            r
+        }
+
+        /// Removes a row, as a database restored from an older copy lacks
+        /// it.
+        pub fn forget(&self, id: &InstanceId) {
+            self.lock().rows.remove(&id.to_string());
+        }
+
         /// A copy of every row.
         pub fn rows(&self) -> Vec<RemoteInstance> {
             let mut rows: Vec<_> = self.lock().rows.values().cloned().collect();
