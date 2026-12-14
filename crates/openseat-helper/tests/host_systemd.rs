@@ -1244,10 +1244,18 @@ fn ip(args: &[&str]) {
 /// stands for the outside, joined to the host by a pair of interfaces, and
 /// the host's IPv6 default route through it. Removed when dropped.
 ///
-///     host:   os6h  fd00:6f73::1 and fd00:6f73::9, default route via ::2
+///     host:   os6h  fd00:6f73::1 and fd00:6f73::9, a route to
+///             2001:db8:6f73::1 via ::2, and the default route via ::2
+///             where the host has no IPv6 default route of its own
 ///     remote: os6p  fd00:6f73::2; lo 2001:db8:6f73::1; a listener on 8647
+///
+/// A host with an IPv6 default route keeps it: `pasta` then takes that
+/// route's interface, and the route to the remote side's far address, more
+/// specific, leads its sockets there all the same. What an earlier run left
+/// behind (one killed in the middle) is removed first, and the guard exists
+/// before the first change, so a failure while it is set up removes it too.
 struct Ipv6World {
-    listener: std::process::Child,
+    listener: Option<std::process::Child>,
 }
 
 const REMOTE_NEAR: &str = "fd00:6f73::2";
@@ -1258,6 +1266,7 @@ const HOST_V6: [&str; 2] = ["fd00:6f73::1", "fd00:6f73::9"];
 impl Ipv6World {
     fn new() -> Self {
         Self::remove();
+        let mut world = Self { listener: None };
         ip(&["netns", "add", "os6r"]);
         ip(&[
             "link", "add", "os6h", "type", "veth", "peer", "name", "os6p", "netns", "os6r",
@@ -1279,12 +1288,24 @@ impl Ipv6World {
             "-6",
             "route",
             "add",
-            "default",
+            &far,
             "via",
             REMOTE_NEAR,
             "dev",
             "os6h",
         ]);
+        if !Self::host_has_default_route() {
+            ip(&[
+                "-6",
+                "route",
+                "add",
+                "default",
+                "via",
+                REMOTE_NEAR,
+                "dev",
+                "os6h",
+            ]);
+        }
         let program = format!(
             "import socket\n\
              s = socket.socket(socket.AF_INET6)\n\
@@ -1293,11 +1314,12 @@ impl Ipv6World {
              s.listen(16)\n\
              while True:\n    s.accept()[0].close()\n"
         );
-        let listener = std::process::Command::new("ip")
-            .args(["netns", "exec", "os6r", "python3", "-c", &program])
-            .spawn()
-            .expect("the listener of the remote side");
-        let world = Self { listener };
+        world.listener = Some(
+            std::process::Command::new("ip")
+                .args(["netns", "exec", "os6r", "python3", "-c", &program])
+                .spawn()
+                .expect("the listener of the remote side"),
+        );
         // The remote side is real: the host itself reaches it.
         let deadline = Instant::now() + Duration::from_secs(10);
         while let Err(error) = from_host(REMOTE_PORT, REMOTE_FAR.parse().unwrap()) {
@@ -1310,8 +1332,30 @@ impl Ipv6World {
         world
     }
 
+    /// Whether the host has an IPv6 default route that is not this world's.
+    fn host_has_default_route() -> bool {
+        let output = std::process::Command::new("ip")
+            .args(["-6", "route", "show", "default"])
+            .output()
+            .expect("the IPv6 host test needs the `ip` program");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| !line.contains(" dev os6h"))
+    }
+
     fn remove() {
+        let far = format!("{REMOTE_FAR}/128");
         for args in [
+            &[
+                "-6",
+                "route",
+                "del",
+                &far,
+                "via",
+                REMOTE_NEAR,
+                "dev",
+                "os6h",
+            ][..],
             &[
                 "-6",
                 "route",
@@ -1332,8 +1376,10 @@ impl Ipv6World {
 
 impl Drop for Ipv6World {
     fn drop(&mut self) {
-        let _ = self.listener.kill();
-        let _ = self.listener.wait();
+        if let Some(listener) = &mut self.listener {
+            let _ = listener.kill();
+            let _ = listener.wait();
+        }
         Self::remove();
     }
 }

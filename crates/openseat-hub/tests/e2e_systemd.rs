@@ -1881,16 +1881,39 @@ fn a_build_step_of_an_operator_type_runs_in_the_build_unit_and_sees_only_what_a_
         "{facts}"
     );
     // An empty root with the system's directories and what leads to the
-    // few paths of a build. (Where the data directory lies under `/home`,
-    // as on the test machine, `/home` is there and holds that path only.)
+    // few paths of a build. Where the data directory lies under `/home` or
+    // `/srv` (the tests' data directory is in the checkout, which is under
+    // `/home` on the hosted machines and may be under `/srv` elsewhere),
+    // that directory is there and holds the way to it alone.
     let top: Vec<&str> = facts["top"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|v| v.as_str())
         .collect();
+    let mut leading = host
+        .server
+        .data_dir
+        .components()
+        .skip(1)
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => name.to_str(),
+            _ => None,
+        });
+    let (first, second) = (leading.next().unwrap(), leading.next().unwrap());
+    if ["home", "srv"].contains(&first) {
+        assert!(top.contains(&first), "{first} not in {top:?}");
+        assert_eq!(
+            facts["below"][first],
+            serde_json::json!([second]),
+            "{facts}"
+        );
+    }
     for absent in ["boot", "srv", "mnt", "media", "lost+found"] {
-        assert!(!top.contains(&absent), "{absent} in {top:?}");
+        assert!(
+            absent == first || !top.contains(&absent),
+            "{absent} in {top:?}"
+        );
     }
     // No network of its own: the build's proxy is the only way out.
     assert_eq!(facts["connects_directly"], false, "{facts}");
