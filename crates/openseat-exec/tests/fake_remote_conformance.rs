@@ -89,7 +89,10 @@ async fn the_place_is_relayed_and_lists_the_registered_instances() {
     let place = backend.hub_socket_dir(space, &instance).await.unwrap();
     assert_eq!(place, HubSocketPlace::Relayed);
     assert!(place.as_local().is_none());
-    assert_eq!(backend.hub_socket_dirs().await.unwrap(), [instance.clone()]);
+    assert_eq!(
+        backend.hub_socket_dirs().await.unwrap(),
+        std::slice::from_ref(&instance)
+    );
     backend.remove_hub_socket_dir(&instance).await.unwrap();
     backend.remove_hub_socket_dir(&instance).await.unwrap();
     assert!(backend.hub_socket_dirs().await.unwrap().is_empty());
