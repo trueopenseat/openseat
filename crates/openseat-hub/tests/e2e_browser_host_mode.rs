@@ -160,7 +160,7 @@ impl TlsHub {
 
     fn drive(&self, input: &Value) -> Value {
         let seen = drive("host_mode.cjs", input, || self.hub.log());
-        eprintln!("browser: Chromium {}", seen["browser"]);
+        eprintln!("browser: {} {}", seen["browser_name"], seen["browser"]);
         seen
     }
 }

@@ -4,7 +4,9 @@
 //! space read another space or the Hub.
 //!
 //! Needs what the other end-to-end tests need (uv, Python, the package
-//! index), and Node with Playwright and its Chromium. Without those two
+//! index), and Node with Playwright and its Chromium (or the browser
+//! `OPENSEAT_TEST_BROWSER` names: `firefox`; WebKit cannot map the names of
+//! the subdomain test). Without those two
 //! the tests fail; `OPENSEAT_SKIP_BROWSER_TESTS=1` skips them and says so.
 
 #[path = "common/browser.rs"]
@@ -120,10 +122,11 @@ fn a_browser_signs_in_to_a_private_space_and_cannot_read_across_origins() {
             "shiny": shiny,
             "user": "alice",
             "password": ALICE_PASSWORD,
-            "hosts": [format!("*.{CONTENT_DOMAIN}")],
+            // Each name on its own: Firefox maps no wildcard.
+            "hosts": [format!("{API}.{CONTENT_DOMAIN}"), format!("{SHINY}.{CONTENT_DOMAIN}")],
         }),
     );
-    eprintln!("browser: Chromium {}", seen["browser"]);
+    eprintln!("browser: {} {}", seen["browser_name"], seen["browser"]);
 
     assert_flow(
         &seen,

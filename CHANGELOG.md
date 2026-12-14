@@ -8,6 +8,19 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### R document fixtures refreshed; the other browser programs choose a browser
+
+- The lockfiles of the R document fixtures (`quarto-r`, `rmarkdown` and the
+  params fixtures) hold the packages an empty library gets from Package
+  Manager's latest snapshot, as those of the plumber and Shiny for R
+  fixtures do (renv 1.0.3 hashes, R 4.3.3 kept).
+- `g5.cjs` and `saml_keycloak.cjs` start their browser through
+  `common.cjs`, so `OPENSEAT_TEST_BROWSER` (chromium, firefox, webkit)
+  applies to every browser program. Names that resolve to this machine are
+  given one by one (Firefox maps no wildcard); WebKit is refused where names
+  are needed. The certificate switch of `saml_keycloak.cjs` stays
+  Chromium's; the other browsers ignore certificate errors there.
+
 ### Isolation check of the host tests, and the `tar` entry (C156, C167)
 
 - A unit test fixes that the root of the Hub socket directories

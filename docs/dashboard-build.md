@@ -110,3 +110,9 @@ once: `npx playwright install --with-deps firefox webkit`. The workflow
 `browsers.yml` runs the dashboard tests in Firefox and WebKit weekly, not on
 every push. WebKit cannot map host names, so a test that needs names
 (host mode, sign-in against Keycloak) runs in Chromium.
+
+The other browser programs (`g5.cjs`, `host_mode.cjs`, `sign_in.cjs`,
+`saml_keycloak.cjs`) choose their browser the same way. Where a program
+needs host names, WebKit is refused with a message; `saml_keycloak.cjs`
+trusts the Hub's certificate by its key in Chromium (a Chromium-only
+switch) and ignores certificate errors in the other browsers.
