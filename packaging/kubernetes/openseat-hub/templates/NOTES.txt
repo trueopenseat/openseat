@@ -1,0 +1,21 @@
+The Hub's namespace is {{ .Release.Namespace }}; content pods run in {{ .Values.content.namespace }}.
+
+Before any content can run, on EVERY node that may run content pods:
+
+  1. load the AppArmor profile {{ .Values.content.apparmorProfile }} (apparmor_parser 3.0 or later), and
+  2. label the node {{ include "openseat.apparmorLabel" . }}=loaded
+
+The profile's text is in the ConfigMap {{ include "openseat.fullname" . }}-apparmor:
+
+  kubectl -n {{ .Release.Namespace }} get configmap {{ include "openseat.fullname" . }}-apparmor -o jsonpath='{.data.openseat-content-1\.apparmor}' | sudo apparmor_parser -r
+  kubectl label node <node> {{ include "openseat.apparmorLabel" . }}=loaded
+
+packaging/kubernetes/load-apparmor-profile.sh does both for the node it runs on.
+See docs/kubernetes.md for NFS without root squashing, its preconditions
+(a firewall rule on the nodes that drops forwarded traffic to the server),
+the agent's CPU and what the network rules do not cover.
+{{- if not .Values.nfsGuard.enabled }}
+
+WARNING: nfsGuard.enabled is false. Unless the cluster has the same rule by other
+means, any pod can act on the NFS export as any user (C54).
+{{- end }}

@@ -1,0 +1,231 @@
+# Values of the chart `openseat-hub` (stage 6, piece 6.1-E).
+#
+# Install into the Hub's own namespace, which is the release's namespace:
+#
+#   helm install openseat ./openseat-hub --namespace openseat --create-namespace -f my-values.yaml
+#
+# The chart creates the content namespace (`content.namespace`) itself.
+# Every value without a default below is required where it says so; the
+# chart refuses to render without it and names it.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# --- The Hub -----------------------------------------------------------
+hub:
+  # false installs everything but the Hub's own workload (its StatefulSet,
+  # services, claims and configuration): the content namespace, the
+  # admission rules, the network rules, the rights and the AppArmor
+  # profile's file. For the chart's tests and for a Hub kept elsewhere.
+  enabled: true
+
+  # One replica until release 3 (design §7); the chart refuses more.
+  replicas: 1
+
+  image:
+    # The Hub's image. By digest where you can: set `digest` (sha256:...)
+    # and it wins over `tag`.
+    repository: ""
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  imagePullSecrets: []
+
+  # The Hub's user. The Hub's pod runs as this user with no added rights,
+  # a read-only root file system and the volume's group (`content.volumeGroup`)
+  # as a supplementary group.
+  runAsUser: 10001
+  runAsGroup: 10001
+
+  # The Hub's own name, as `server.hub_host` (required with `enabled`).
+  hubHost: ""
+  # The port the Hub listens on inside the pod: plain HTTP, for the
+  # operator's ingress, which terminates TLS.
+  listenPort: 8080
+  # `server.trusted_proxies`: the peers whose forwarded headers are
+  # believed, usually the ingress controller's pod range.
+  trustedProxies: []
+  # Extra lines inside the `[server]` table.
+  serverExtra: ""
+  # The directory of the Hub's lock file (`node.runtime_dir`): an emptyDir
+  # of the pod, so that a container restart keeps the lock (C33).
+  runtimeDir: /run/openseat
+  # Extra lines inside the `[node]` table.
+  nodeExtra: ""
+  # Further tables of hub.toml (`[content]`, `[auth]`, `[limits]` ...), as
+  # text. Do not write `[server]`, `[node]` or a `[[backends]]`
+  # entry of kind `kubernetes` here: the chart writes them.
+  extraConfig: ""
+
+  # Where the shared volume is mounted in the Hub's pod: `server.data_dir`.
+  # The same path is the path inside content pods (design §5).
+  dataDir: /var/lib/openseat
+  # The Hub's own small block volume (the SQLite file is never on the
+  # shared volume, C29) is mounted here, and the Hub's keys are made here
+  # unless `keys.existingSecret` is given.
+  stateDir: /var/lib/openseat-state
+  # An existing secret in the Hub's namespace whose files are the Hub's
+  # keys, mounted read-only as `server.keys_dir`. Empty: the Hub makes the
+  # keys at its first start in `stateDir`/keys.
+  keys:
+    existingSecret: ""
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+  podLabels: {}
+
+# --- Content: the namespace, the backend entry and the rules -------------
+content:
+  # The content namespace, created by the chart with the cluster's
+  # `restricted` Pod Security level and the labels against injection. Not
+  # the release's namespace.
+  namespace: openseat-content
+  # Extra labels and annotations of the content namespace. The chart sets
+  # the Pod Security labels and the labels against injection of the
+  # service meshes it knows (istio, linkerd, kuma); add those of yours.
+  namespaceLabels: {}
+  namespaceAnnotations: {}
+
+  # The backend entry of hub.toml (`[[backends]]`, kind `kubernetes`).
+  backendName: k8s
+  # The claim of the shared volume in the content namespace
+  # (`volume_claim`).
+  volumeClaim: openseat-data
+  # The image of the agent and the launcher, by digest (required).
+  agentImage: ""
+  architecture: amd64
+  # The most instances, builds and runs, and the most memory (the sum of
+  # the pods' limits) this backend may have at once (required, C25).
+  maxInstances: 0
+  maxMemory: ""
+  # The ranges of user ids, first and last, both included. They are the
+  # Hub's `space_uids` and `build_uids` and the admission rule's.
+  spaceUids: [100000, 165535]
+  buildUids: [170000, 170999]
+  # The group the volume is set up for: the one supplementary group a
+  # content pod may have (design §5). The Hub's pod has it too.
+  volumeGroup: 99000
+  # The CPU limit of the agent's container (C50): none by default, a
+  # request of 100 m only. At least 1 where set, for namespaces whose
+  # quota demands limits ("1", "2").
+  agentCpuLimit: ""
+  imagePullSecrets: []
+  # A base pod definition (C16), as the text of a file of at most 64 KiB.
+  # Empty: none.
+  podTemplate: ""
+  # Extra lines at the end of the backend entry (`start_timeout_floor`,
+  # `require` ...).
+  extraBackendConfig: ""
+
+  # The AppArmor profile of content pods (C49): `openseat-content-1`, the
+  # profile this chart carries; another name of a `Localhost` profile
+  # loaded on the nodes; or `runtime-default`. The admission rule admits
+  # exactly this one, at pod and container level.
+  apparmorProfile: openseat-content-1
+
+  # Images content may run (C48): `agentImage` always; anything else only
+  # as `<one of allowedImagePrefixes><name>@sha256:<64 hex digits>`. Each
+  # prefix ends with `/`, so that `registry.example.com/openseat/` does not
+  # admit `registry.example.com/openseat-evil/x`. A strict operator gives
+  # `exactImages` instead (a chart upgrade for each new image); with it
+  # the prefixes are not used.
+  allowedImagePrefixes: []
+  exactImages: []
+
+  # The sub-directories of the shared volume a pod may mount (an RE2
+  # expression, matched against the whole `subPath`): the layout of §5,
+  # one directory at a time, never beneath a directory content can write.
+  subPathPattern: '^(bundles|envs|spaces|logs|runs)/[A-Za-z0-9][A-Za-z0-9._-]*(/(data|log|out|work|[0-9]+))?$'
+
+# --- Network rules (C14, C15, C47, C62) ---------------------------------
+network:
+  # The agent's port (container port `agent`), where only the Hub's pods
+  # may connect.
+  agentPort: 7443
+  # What pods labelled `openseat.io/network: open` must not reach. It
+  # must cover the cluster's pod, service and node ranges, the link-local
+  # range (cloud providers serve node credentials there), the storage
+  # behind the shared volume and the database. The default is the private
+  # and special-use IPv4 ranges: narrow it only for a reason, and add the
+  # ranges of your own storage and database if they are outside it. Each
+  # entry is a CIDR.
+  excludedRanges:
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 100.64.0.0/10
+    - 169.254.0.0/16
+    - 127.0.0.0/8
+  # IPv6: set both for a dual-stack or IPv6 cluster. `::/0` less
+  # `excludedRangesV6` is then open to open pods.
+  ipv6: false
+  excludedRangesV6:
+    - fc00::/7
+    - fe80::/10
+    - ::1/128
+  # The cluster's name service, which open pods may ask.
+  dns:
+    namespace: kube-system
+    podLabels:
+      k8s-app: kube-dns
+
+# --- Storage -----------------------------------------------------------
+storage:
+  # `nfs`: the chart makes the two persistent volumes on one NFS export
+  # (`nfs.server`, `nfs.path`) and the two claims (content namespace and
+  # Hub's namespace). `existing`: you make both claims (the content
+  # namespace's has the name `content.volumeClaim`, the Hub's the name
+  # `storage.hubClaim`); the chart makes none. The volume types tried are
+  # in docs/kubernetes.md.
+  mode: nfs
+  # Name of the claim in the Hub's namespace. Empty: <fullname>-shared.
+  hubClaim: ""
+  size: 1Ti
+  nfs:
+    server: ""
+    path: ""
+    # The mount options of C54: `nosuid,nodev` beside `vers=4.2,hard`.
+    mountOptions:
+      - vers=4.2
+      - hard
+      - nosuid
+      - nodev
+  # The Hub's own block volume for what is not shared (the SQLite file).
+  state:
+    size: 10Gi
+    storageClassName: ""
+
+# --- The cluster-wide rule against NFS (C54) -----------------------------
+nfsGuard:
+  # Names the shared volume's server: a pod in any namespace with an inline
+  # `nfs` volume (or a CSI volume with a `server` attribute) naming it, and
+  # a persistent volume naming it other than the chart's two, are refused.
+  # Both an address and a name of the server go here if the nodes could
+  # use either. Empty with `storage.mode: nfs`: the server of `storage.nfs`.
+  servers: []
+  # false removes the rule. Only for a cluster that has the same rule by
+  # other means: without it the NFS export is open to any pod (C54).
+  enabled: true
+
+# --- The Hub's service and ingress ----------------------------------------
+service:
+  type: ClusterIP
+  port: 80
+
+# The operator's ingress usually exists already; this makes a plain one.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # Hosts the Ingress answers for; empty: `hub.hubHost` only.
+  hosts: []
+  tls: []

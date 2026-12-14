@@ -847,7 +847,8 @@ Kinds:
 *   `kubernetes`: each instance runs in a pod of a Kubernetes cluster
     (stage 6). This release reads and checks the entry's keys; a Hub with
     a `kubernetes` entry does not start yet, as the kind itself comes in a
-    later piece of stage 6.
+    later piece of stage 6. The Helm chart that installs the Hub and the cluster's rules is
+    described in [kubernetes.md](./kubernetes.md).
 
 ### The keys of a `kubernetes` entry
 
