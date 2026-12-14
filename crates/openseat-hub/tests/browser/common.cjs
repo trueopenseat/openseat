@@ -1,29 +1,56 @@
 // What the driver scripts of the stage 2a browser tests share: starting
-// Chromium, and printing what was observed as one JSON object whatever
+// the browser (Chromium unless chosen otherwise), and printing what was observed as one JSON object whatever
 // happens. The Rust test decides; a script only observes.
 'use strict';
 
-const { chromium } = require('playwright');
+const playwright = require('playwright');
 
-// Starts Chromium. `hosts` are names to resolve to 127.0.0.1, and
-// `extraArgs` more switches for Chromium. No name of
-// the test resolves; all of them are this machine. A proxy named by the
-// environment must not be asked for them: Chromium sends WebSockets to
-// such a proxy even when it is told to use none, so the variables are
-// kept from it as well.
+// Which browser the scripts drive: OPENSEAT_TEST_BROWSER is chromium (the
+// default), firefox or webkit. Any other value is an error, not a fallback.
+function browserName() {
+  const name = process.env.OPENSEAT_TEST_BROWSER || 'chromium';
+  if (!['chromium', 'firefox', 'webkit'].includes(name)) {
+    throw new Error(`OPENSEAT_TEST_BROWSER=${name}: expected chromium, firefox or webkit`);
+  }
+  return name;
+}
+
+// Starts the chosen browser. `hosts` are names to resolve to 127.0.0.1,
+// and `extraArgs` more switches for Chromium (the others ignore them). No
+// name of the test resolves; all of them are this machine. A proxy named
+// by the environment must not be asked for them: Chromium sends WebSockets
+// to such a proxy even when it is told to use none, so the variables are
+// kept from every browser. Firefox maps names through its own preference;
+// WebKit has no such switch, so a test that needs names fails there.
 async function launch(hosts, out, extraArgs = []) {
+  const name = browserName();
+  const env = Object.fromEntries(Object.entries(process.env)
+    .filter(([key]) => !/^(https?|all)_proxy$/i.test(key)));
+  if (name === 'firefox') {
+    return await playwright.firefox.launch({
+      env,
+      firefoxUserPrefs: {
+        'network.proxy.type': 0,
+        'network.dns.localDomains': hosts.join(','),
+      },
+    });
+  }
+  if (name === 'webkit') {
+    if (hosts.length > 0) {
+      throw new Error('WebKit cannot map host names to this machine; run this test in chromium or firefox');
+    }
+    return await playwright.webkit.launch({ env });
+  }
   const args = ['--no-proxy-server', ...extraArgs];
   if (hosts.length > 0) {
     args.push(`--host-resolver-rules=${hosts.map((h) => `MAP ${h} 127.0.0.1`).join(', ')}`);
   }
-  const env = Object.fromEntries(Object.entries(process.env)
-    .filter(([name]) => !/^(https?|all)_proxy$/i.test(name)));
   try {
-    return await chromium.launch({ args, env });
+    return await playwright.chromium.launch({ args, env });
   } catch (error) {
     // Chromium refuses its sandbox when it runs as root.
     out.launched_without_sandbox = String(error).split('\n')[0];
-    return await chromium.launch({ args: [...args, '--no-sandbox'], env });
+    return await playwright.chromium.launch({ args: [...args, '--no-sandbox'], env });
   }
 }
 
@@ -36,6 +63,7 @@ function run(hosts, body, extraArgs = []) {
     const browser = await launch(hosts, out, extraArgs);
     try {
       out.browser = browser.version();
+      out.browser_name = browserName();
       await body(browser, out, step);
       out.ok = true;
     } catch (error) {
@@ -60,10 +88,33 @@ function run(hosts, body, extraArgs = []) {
 // console only.
 function watchConsole(page, out) {
   page.on('console', (message) => {
-    if (message.type() === 'error') {
+    // Firefox reports, as an error of the page, that the page's policy
+    // (default-src 'none') refused the favicon its own browser asked for.
+    // The page asked for nothing; that is not what these tests look for.
+    if (message.type() === 'error' && !message.text().includes('FaviconLoader')) {
       out.console_errors.push(message.text());
     }
   });
+}
+
+// Whether a failed request was ended by the page or the browser itself (a
+// followed stream a screen change or a reload stops), as each browser says
+// it: Chromium ERR_ABORTED, Firefox NS_BINDING_ABORTED, WebKit "cancelled"
+// or "interrupted".
+function endedByThePage(why) {
+  return /ERR_ABORTED|NS_BINDING_ABORTED|cancelled|interrupted/i.test(String(why));
+}
+
+// Opens the dashboard's first address. The page sends the browser to the
+// Hub and back at once (the sign-in exchange), which Firefox reports as the
+// first navigation being interrupted by another; that is the page working,
+// and the caller waits for what it needs to see.
+async function enter(page, url) {
+  try {
+    await page.goto(url);
+  } catch (error) {
+    if (!/interrupted by another navigation/.test(String(error))) throw error;
+  }
 }
 
 // The cookies as the browser holds them.
@@ -78,4 +129,4 @@ async function cookies(context) {
   }));
 }
 
-module.exports = { run, watchConsole, cookies };
+module.exports = { run, watchConsole, cookies, endedByThePage, enter };

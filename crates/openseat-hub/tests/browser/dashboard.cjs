@@ -11,7 +11,7 @@
 //   title      the foreign text that space has as its title
 'use strict';
 
-const { run, watchConsole } = require('./common.cjs');
+const { run, watchConsole, endedByThePage, enter } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -29,7 +29,7 @@ run([], async (browser, out, step) => {
   // aborted by design.
   page.on('requestfailed', (r) => {
     const why = (r.failure() || {}).errorText;
-    if (why !== 'net::ERR_ABORTED') out.console_errors.push('failed: ' + r.url() + ' ' + why);
+    if (!endedByThePage(why)) out.console_errors.push('failed: ' + r.url() + ' ' + why);
   });
   page.on('console', (m) => out.console_all = (out.console_all || []).concat(m.type() + ': ' + m.text()));
   out.violations = [];
@@ -47,7 +47,7 @@ run([], async (browser, out, step) => {
   });
 
   // The exchange, then the list.
-  await page.goto(input.dashboard + '/');
+  await enter(page, input.dashboard + '/');
   await page.getByRole('heading', { name: 'Spaces' }).waitFor();
   await page.getByRole('link', { name: input.space, exact: true }).waitFor();
   step('the list is shown after the exchange');
@@ -199,7 +199,7 @@ run([], async (browser, out, step) => {
       body: JSON.stringify({ code: 'auth.invalid_credentials', message: 'no' }),
     });
   });
-  await second.goto(input.dashboard + '/');
+  await enter(second, input.dashboard + '/');
   await second.getByText('The Hub did not give the dashboard a sign-in').waitFor();
   await second.waitForTimeout(500);
   out.loop = {

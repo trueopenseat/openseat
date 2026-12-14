@@ -15,7 +15,7 @@
 //   password   the administrator's password
 'use strict';
 
-const { run, watchConsole } = require('./common.cjs');
+const { run, watchConsole, enter } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -58,7 +58,7 @@ run([], async (browser, out, step) => {
   };
 
   // ---- the fresh sign-in ---------------------------------------------------
-  await page.goto(input.dashboard + '/');
+  await enter(page, input.dashboard + '/');
   await page.getByRole('link', { name: 'Administration', exact: true }).click();
   await page.getByRole('heading', { name: 'Administration', level: 1 }).waitFor();
   await page.getByRole('button', { name: 'Sign in again', exact: true }).waitFor();
@@ -145,7 +145,7 @@ run([], async (browser, out, step) => {
 
   // ---- a person who is not an administrator --------------------------------
   const other = await open(browser, input.other, out);
-  await other.page.goto(input.dashboard + '/');
+  await enter(other.page, input.dashboard + '/');
   await other.page.getByRole('heading', { name: 'Spaces', level: 1 }).waitFor();
   out.other_links = await other.page.getByRole('link', { name: 'Administration' }).count();
   await other.page.goto(input.dashboard + '/#/admin/users');
