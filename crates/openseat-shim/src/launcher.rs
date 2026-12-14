@@ -29,7 +29,10 @@
 //!     the signal mask. If the workload cannot be executed, the kernel's
 //!     answer is passed on by name in `exec_failed` (`ENOEXEC` for a binary
 //!     of another architecture, which stands for a wrong platform of the
-//!     image, C58; `ENOENT`; `EACCES`) and the launcher ends. Otherwise it
+//!     image, C58; `ENOENT`; `EACCES`) and the launcher ends. Two names
+//!     are the launcher's own start faults, not faults of the image:
+//!     `ESTART` (the start helper ended without a word before it executed
+//!     the program) and `ESTARTTIMEOUT` (it did not answer in 60 s). Otherwise it
 //!     sends `started` with the workload's process id.
 //! 5.  It passes the workload's output to the agent as `out` frames, one
 //!     byte for the stream and then the bytes, in the order they were read
@@ -135,10 +138,9 @@ const DRAIN: Duration = Duration::from_secs(10);
 /// What waits to be written, and how the writing goes.
 #[derive(Default)]
 struct Queue {
-    /// `StopResult` and `SignalRefused`: written before whatever waits in
-    /// `ordered`, so that a stop is answered while output waits.
-    priority: std::collections::VecDeque<wire::Frame>,
-    /// Everything else, in the order it was made.
+    /// The frames in the order they were made; a frame of control
+    /// (`StopResult`, `SignalRefused`) is put before the first `out` frame
+    /// that waits, and before no other frame.
     ordered: std::collections::VecDeque<wire::Frame>,
     /// Bytes of `Out` frames in `ordered`.
     out_bytes: usize,
@@ -208,13 +210,21 @@ impl Reporter {
         true
     }
 
-    /// A frame of control: written before the output that waits.
+    /// A frame of control: written before the output that waits, and after
+    /// every frame that is not output.
     fn send_priority(&self, frame: &wire::Frame) -> bool {
         let mut q = self.inner.lock();
         if q.dead {
             return false;
         }
-        q.priority.push_back(frame.clone());
+        // Before the output that waits, never before another frame
+        // (`hello`, `started`, `exec_failed` keep their place).
+        let at = q
+            .ordered
+            .iter()
+            .position(|f| matches!(f, wire::Frame::Out { .. }))
+            .unwrap_or(q.ordered.len());
+        q.ordered.insert(at, frame.clone());
         self.inner.changed.notify_all();
         true
     }
@@ -292,7 +302,7 @@ impl Reporter {
     fn drain(&self, limit: Duration) {
         let until = Instant::now() + limit;
         let mut q = self.inner.lock();
-        while !q.dead && !(q.priority.is_empty() && q.ordered.is_empty() && q.idle) {
+        while !q.dead && !(q.ordered.is_empty() && q.idle) {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return;
@@ -325,7 +335,7 @@ impl ReporterInner {
                     if q.dead {
                         return;
                     }
-                    if let Some(f) = q.priority.pop_front().or_else(|| q.ordered.pop_front()) {
+                    if let Some(f) = q.ordered.pop_front() {
                         q.idle = false;
                         break f;
                     }
@@ -359,7 +369,10 @@ impl ReporterInner {
                          agent did not read\n"
                     );
                     eprint!("{line}");
-                    q.priority.push_back(wire::Frame::Out {
+                    // Counted as the output it is: it is taken off the
+                    // count when written, as every `out` frame is.
+                    q.out_bytes += line.len();
+                    q.ordered.push_back(wire::Frame::Out {
                         stream: wire::Stream::Errors,
                         data: line.into_bytes(),
                     });

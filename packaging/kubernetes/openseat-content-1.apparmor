@@ -12,8 +12,9 @@
 # This is containerd's default profile for containers as containerd v2.0.4
 # renders it (contrib/apparmor/template.go; the same rules are in v1.6 and
 # v1.7), with the daemon's profile rendered as `unconfined` as containerd
-# does when its own process is unconfined, and with ONE rule added: the
-# line `signal (send,receive) peer=openseat-content-1//&unconfined,`.
+# does when its own process is unconfined, and with TWO deliberate changes:
+# the line `abi <abi/3.0>,` and the line
+# `signal (send,receive) peer=openseat-content-1//&unconfined,`.
 # Everything else, runc's and crun's rules for signals included (the
 # runtime's own TERM and KILL when a pod is deleted need them), is
 # containerd's text, which the packaging test compares line by line.
@@ -39,10 +40,12 @@
 # mode later, the rule is widened for that mode only, and the profile gets
 # a new number.
 #
-# `abi <abi/3.0>` pins the policy features the text is compiled with, so
-# that mediation of signals does not depend on the parser's default on the
-# node (containerd's own profile names it the same way where the file
-# exists). The host test `host_launcher_apparmor` of the shim loads this
+# `abi <abi/3.0>` is the first deliberate change (containerd's own profile
+# carries no abi line): it pins the policy features the text is compiled
+# with, so that mediation of signals does not depend on the parser's
+# default on the node. It needs apparmor_parser 3.0 or later: the 2.13 of
+# Ubuntu 20.04 and Debian 11 rejects it, and the node is then not labelled.
+# The host test `host_launcher_apparmor` of the shim loads this
 # text and shows the cases of C49 on a machine with AppArmor.
 #
 # Loaded by hand:

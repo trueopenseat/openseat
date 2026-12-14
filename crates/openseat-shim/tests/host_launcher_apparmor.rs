@@ -555,7 +555,7 @@ fn under_a_profile_without_the_rule_for_signals_the_launcher_reports_the_refused
 /// containerd v2.0.4 renders it for the name `openseat-content-1`, with the
 /// daemon's profile rendered as `unconfined` (the way containerd renders it
 /// when its own process is unconfined) and without the optional rule for
-/// RootlessKit. Empty lines, comments and the `abi` line are not compared.
+/// RootlessKit. Empty lines and comments are not compared.
 const CONTAINERD_V2_0_4: &str = r#"
 #include <tunables/global>
 profile openseat-content-1 flags=(attach_disconnected,mediate_deleted) {
@@ -591,34 +591,37 @@ profile openseat-content-1 flags=(attach_disconnected,mediate_deleted) {
 "#;
 
 /// The rules of a profile text: trimmed, without trailing comments, empty
-/// lines, comment lines and the `abi` line.
+/// lines and comment lines.
 fn rules_of(text: &str) -> Vec<String> {
     text.lines()
         .map(|l| l.split(" # ").next().unwrap_or(l))
         .map(|l| l.trim().to_owned())
-        .filter(|l| {
-            !l.is_empty()
-                && !(l.starts_with('#') && !l.starts_with("#include"))
-                && !l.starts_with("abi ")
-        })
+        .filter(|l| !l.is_empty() && !(l.starts_with('#') && !l.starts_with("#include")))
         .collect()
 }
 
-/// The packaged text itself: containerd's, line by line, with the one added
-/// rule for signals (both labels) and no wider rule for tracing (C49).
+/// The packaged text itself: containerd's, line by line, with exactly two
+/// changes, named here: the `abi <abi/3.0>,` line and the one added rule for
+/// signals (both labels); and no wider rule for tracing (C49).
 /// Needs no AppArmor, so it runs everywhere.
 #[test]
 fn the_packaged_profile_widens_signals_only() {
     let text = profile_text();
     let mut rules = rules_of(&text);
-    let added = "signal (send,receive) peer=openseat-content-1//&unconfined,";
-    let at: Vec<usize> = rules
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| (l == added).then_some(i))
-        .collect();
-    assert_eq!(at.len(), 1, "the added rule is there exactly once");
-    rules.remove(at[0]);
+    // The two changes, each exactly once; they are taken out and the rest
+    // must be containerd's.
+    for added in [
+        "abi <abi/3.0>,",
+        "signal (send,receive) peer=openseat-content-1//&unconfined,",
+    ] {
+        let at: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (l == added).then_some(i))
+            .collect();
+        assert_eq!(at.len(), 1, "`{added}` is there exactly once");
+        rules.remove(at[0]);
+    }
     // The rules runc's and crun's TERM and KILL need are kept.
     for rule in [
         "signal (receive) peer=runc,",
@@ -634,10 +637,6 @@ fn the_packaged_profile_widens_signals_only() {
         rules,
         rules_of(CONTAINERD_V2_0_4),
         "the packaged profile differs from containerd's other than by the added rule"
-    );
-    assert!(
-        text.lines().any(|l| l.trim() == "abi <abi/3.0>,"),
-        "the profile names its abi"
     );
     // Tracing: one rule, for the unstacked label only.
     let ptrace: Vec<&String> = rules.iter().filter(|l| l.starts_with("ptrace")).collect();

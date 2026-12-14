@@ -416,7 +416,15 @@ impl Drop for BoundedLog {
 /// Takes a handle on the file under the lock and syncs it after the lock is
 /// released: an append never waits for an `fsync`. When the sync fails the
 /// log is marked dirty again.
-fn sync_outside_the_lock(log: &Mutex<BoundedLog>) -> io::Result<()> {
+///
+/// One sync at a time: `one_at_a_time` is held from the taking of the handle
+/// to the end of the `fsync`, so that a sync called while another is in the
+/// disk's hands waits for it and returns only when the data it covers is
+/// durable. Appends do not take it.
+fn sync_outside_the_lock(log: &Mutex<BoundedLog>, one_at_a_time: &Mutex<()>) -> io::Result<()> {
+    let _one = one_at_a_time
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let handle = log
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -438,6 +446,8 @@ fn sync_outside_the_lock(log: &Mutex<BoundedLog>) -> io::Result<()> {
 #[derive(Clone)]
 pub struct SharedLog {
     log: Arc<Mutex<BoundedLog>>,
+    /// Held by a sync from taking the file's handle to the end of its fsync.
+    syncing: Arc<Mutex<()>>,
     /// Dropped with the last handle: the syncing thread ends then.
     _alive: Arc<mpsc::Sender<()>>,
 }
@@ -451,7 +461,9 @@ impl SharedLog {
     pub fn start_every(log: BoundedLog, every: Duration) -> io::Result<SharedLog> {
         let log = Arc::new(Mutex::new(log));
         let (tx, rx) = mpsc::channel::<()>();
+        let one_at_a_time: Arc<Mutex<()>> = Arc::default();
         let syncing = Arc::clone(&log);
+        let thread_one = Arc::clone(&one_at_a_time);
         std::thread::Builder::new()
             .name("log-sync".to_owned())
             .spawn(move || {
@@ -460,7 +472,7 @@ impl SharedLog {
                         rx.recv_timeout(every),
                         Err(mpsc::RecvTimeoutError::Disconnected)
                     );
-                    if let Err(e) = sync_outside_the_lock(&syncing) {
+                    if let Err(e) = sync_outside_the_lock(&syncing, &thread_one) {
                         eprintln!("openseat: the log cannot be synced: {e}");
                     }
                     if ending {
@@ -470,6 +482,7 @@ impl SharedLog {
             })?;
         Ok(SharedLog {
             log,
+            syncing: one_at_a_time,
             _alive: Arc::new(tx),
         })
     }
@@ -486,7 +499,7 @@ impl SharedLog {
 
     /// Syncs now, without holding the lock while the disk is written.
     pub fn sync(&self) -> io::Result<()> {
-        sync_outside_the_lock(&self.log)
+        sync_outside_the_lock(&self.log, &self.syncing)
     }
 
     pub fn len(&self) -> u64 {
@@ -701,6 +714,29 @@ mod tests {
         handle.sync_data().unwrap();
         assert!(log.sync_handle().unwrap().is_some());
         assert_eq!(read(tmp.path(), "log"), b"one\ntwo\n");
+    }
+
+    #[test]
+    fn a_sync_waits_for_the_one_in_progress_and_appends_do_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = BoundedLog::open(open_dir(tmp.path()), "log", Bound::SERVICE).unwrap();
+        let shared = SharedLog::start_every(log, Duration::from_secs(3600)).unwrap();
+        shared.append(b"one\n").unwrap();
+        // A sync in progress: the sync lock is held, as between the taking
+        // of the handle and the end of the fsync.
+        let held = shared.syncing.lock().unwrap();
+        let other = shared.clone();
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            other.sync().unwrap();
+            tx.send(()).unwrap();
+        });
+        // Appends go on; the second sync does not return.
+        shared.append(b"two\n").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        waiter.join().unwrap();
     }
 
     #[test]

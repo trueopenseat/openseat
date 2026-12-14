@@ -58,7 +58,9 @@ See the status and the known limitations in the [README](./README.md).
   otherwise one `killpg`, and the first process only if it left its group).
 - The start reports its own failures: a helper that dies or fails before
   `execve` (or does not answer in 60 s) is `exec_failed` with `ESTART`,
-  `ESTARTTIMEOUT` or the failing call's errno, never `started`.
+  `ESTARTTIMEOUT` or the failing call's errno, never `started`. `ESTART`
+  and `ESTARTTIMEOUT` are the launcher's own start faults, not faults of the
+  image.
 - A `stop` that comes before `env` is answered `stop_result{ended: true}`
   and then `ended{code: 143}`, the chosen mark of a stop that found nothing
   to stop. A grace longer than one hour is capped to one hour, and the
@@ -68,8 +70,11 @@ See the status and the known limitations in the [README](./README.md).
 - `packaging/kubernetes/openseat-content-1.apparmor`: containerd v2.0.4's
   default profile for containers (the daemon's profile rendered as
   `unconfined`; the rules for `runc` and `crun`, which the runtime's own
-  `TERM` and `KILL` need, kept), `abi <abi/3.0>` so that signals are mediated
-  whatever the parser's default, and ONE added rule for signals among the
+  `TERM` and `KILL` need, kept) with two deliberate changes: `abi <abi/3.0>,`
+  (containerd's own text has none; it makes signals mediated whatever the
+  parser's default, and needs `apparmor_parser` 3.0 or later: the 2.13 of
+  Ubuntu 20.04 and Debian 11 rejects it, and the node is then not labelled)
+  and ONE added rule for signals among the
   processes of the label `openseat-content-1//&unconfined`. The rule for
   tracing is not widened. A test compares the text line by line with
   containerd's rendering. The host test `host_launcher_apparmor` loads it
