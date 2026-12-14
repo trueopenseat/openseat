@@ -1,0 +1,647 @@
+//! The Hub's side of one connection to an agent (§4 "Messages"; C32, C51,
+//! C52, C65): TCP with keep-alive, TLS 1.3 with the Hub's certificate, the
+//! agent's certificate judged against what the Hub expects of it, yamux,
+//! and the control stream with its `hello` and `report`.
+//!
+//! The Hub writes `hello` first on the control stream and opens no other
+//! stream before the `report` (C65 (2)); a connection counts as accepted
+//! only when the agent has answered (C52).
+
+use super::authority::HubIdentity;
+use crate::backend::{BoxStream, boxed};
+use openseat_agent::mux::{self, Control, MuxStream};
+use openseat_agent::pki::{URI_INSTANCE, URI_NONCE, cert_info, fingerprint, provider};
+use openseat_agent::proto::{self, ProtoError};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, WriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
+use tokio_rustls::TlsConnector;
+use tokio_util::sync::CancellationToken;
+use yamux::Mode;
+
+/// A message of the agent, or a request of the Hub.
+pub type Msg = Map<String, Value>;
+
+/// What a connection is made with.
+#[derive(Clone, Debug)]
+pub struct LinkParams {
+    pub addr: SocketAddr,
+    pub identity: Arc<HubIdentity>,
+    pub instance: String,
+    /// The one-time value the agent's certificate must carry: given until
+    /// the fingerprint is recorded.
+    pub nonce: Option<String>,
+    /// The fingerprint recorded at first contact; the only certificate
+    /// accepted after it (§4).
+    pub pin: Option<String>,
+    pub epoch: u64,
+    pub connect_timeout: Duration,
+    /// The wait for the agent's answer to `hello`.
+    pub hello_timeout: Duration,
+}
+
+impl LinkParams {
+    pub fn new(
+        addr: SocketAddr,
+        identity: Arc<HubIdentity>,
+        instance: &str,
+        epoch: u64,
+    ) -> LinkParams {
+        LinkParams {
+            addr,
+            identity,
+            instance: instance.to_owned(),
+            nonce: None,
+            pin: None,
+            epoch,
+            connect_timeout: Duration::from_secs(5),
+            hello_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+/// Why a connection was not made, or ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkError {
+    /// The address does not answer.
+    Unreachable(String),
+    /// The agent refused the connection after the handshake: an alert or an
+    /// end of stream where the answer to `hello` was due (C52).
+    Refused(String),
+    /// The agent answered `hello` with an error, `agent.epoch_lower` among
+    /// them.
+    Agent { code: String, message: String },
+    /// The certificate the agent showed is not the one expected: another
+    /// instance, another one-time value, or not the pinned fingerprint. A
+    /// changed fingerprint is fatal (C65 (9)).
+    Identity(String),
+    /// The agent spoke out of turn or out of the protocol.
+    Protocol(String),
+    /// The connection ended.
+    Closed,
+    /// No answer in time.
+    Timeout,
+}
+
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LinkError::Unreachable(m) => write!(f, "the agent does not answer at its address: {m}"),
+            LinkError::Refused(m) => write!(f, "refused by the agent: {m}"),
+            LinkError::Agent { code, message } => write!(f, "the agent answered {code}: {message}"),
+            LinkError::Identity(m) => write!(f, "the agent is not the one expected: {m}"),
+            LinkError::Protocol(m) => write!(f, "the agent broke the protocol: {m}"),
+            LinkError::Closed => f.write_str("the connection to the agent ended"),
+            LinkError::Timeout => f.write_str("the agent did not answer in time"),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+#[derive(Debug)]
+struct AgentVerifier {
+    instance: String,
+    nonce: Option<String>,
+    pin: Option<String>,
+    seen: Mutex<Option<String>>,
+    rejected: Mutex<Option<String>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl AgentVerifier {
+    fn reject(&self, why: &str) -> Result<ServerCertVerified, rustls::Error> {
+        *self.rejected.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_owned());
+        Err(rustls::Error::General(why.to_owned()))
+    }
+}
+
+impl ServerCertVerifier for AgentVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let info = match cert_info(end_entity.as_ref()) {
+            Ok(i) => i,
+            Err(e) => return self.reject(&format!("the certificate cannot be read: {e}")),
+        };
+        if info.one(URI_INSTANCE) != Some(self.instance.as_str()) {
+            return self.reject("the certificate names another instance");
+        }
+        if let Some(n) = &self.nonce
+            && info.one(URI_NONCE) != Some(n.as_str())
+        {
+            return self.reject("the certificate carries another one-time value");
+        }
+        let fp = fingerprint(end_entity.as_ref());
+        if let Some(p) = &self.pin
+            && *p != fp
+        {
+            return self.reject("the certificate is not the pinned one");
+        }
+        *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            m,
+            c,
+            d,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            m,
+            c,
+            d,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A relayed stream to the application, counted while it is open so that a
+/// connection that is being replaced is closed when its last one ends
+/// (C51).
+pub struct Relay {
+    inner: MuxStream,
+    open: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for Relay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Relay")
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl AsyncRead for Relay {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Relay {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+struct Shared {
+    control: Control,
+    wr: AsyncMutex<WriteHalf<MuxStream>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Msg>>>,
+    next_id: AtomicU64,
+    events: broadcast::Sender<Msg>,
+    token: CancellationToken,
+    open: Arc<AtomicUsize>,
+}
+
+/// One accepted connection to an agent.
+pub struct AgentLink {
+    shared: Arc<Shared>,
+    report: Msg,
+    fingerprint: String,
+    epoch: u64,
+    authority: String,
+    addr: SocketAddr,
+    born: Instant,
+    renew_at: SystemTime,
+    not_after: SystemTime,
+}
+
+impl std::fmt::Debug for AgentLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentLink")
+            .field("addr", &self.addr)
+            .field("epoch", &self.epoch)
+            .field("authority", &self.authority)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A length and one JSON object, as the agent reads it; unlike
+/// `proto::write_msg` it may be as large as an `env` message.
+async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, v: &Value, max: usize) -> io::Result<()> {
+    let mut body = serde_json::to_vec(v).map_err(io::Error::other)?;
+    if body.len() > max {
+        zeroize::Zeroize::zeroize(&mut body);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a message of {} bytes is above the limit of {max}", body.len()),
+        ));
+    }
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    zeroize::Zeroize::zeroize(&mut body);
+    let r = async {
+        w.write_all(&out).await?;
+        w.flush().await
+    }
+    .await;
+    zeroize::Zeroize::zeroize(&mut out);
+    r
+}
+
+fn u64_of(m: &Msg, k: &str) -> Option<u64> {
+    m.get(k).and_then(Value::as_u64)
+}
+
+impl AgentLink {
+    /// Connects, completes the handshake and gets the agent's answer to
+    /// `hello`. Only then is the connection accepted (C52).
+    pub async fn connect(p: LinkParams) -> Result<AgentLink, LinkError> {
+        let prov = provider();
+        let verifier = Arc::new(AgentVerifier {
+            instance: p.instance.clone(),
+            nonce: p.nonce.clone(),
+            pin: p.pin.clone(),
+            seen: Mutex::new(None),
+            rejected: Mutex::new(None),
+            provider: prov.clone(),
+        });
+        let cfg = ClientConfig::builder_with_provider(prov)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| LinkError::Protocol(e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier.clone())
+            .with_client_auth_cert(vec![p.identity.cert.clone()], p.identity.private_key())
+            .map_err(|e| LinkError::Protocol(e.to_string()))?;
+        let rejected = |v: &AgentVerifier| v.rejected.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+        let tcp = match tokio::time::timeout(p.connect_timeout, TcpStream::connect(p.addr)).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => return Err(LinkError::Unreachable(e.to_string())),
+            Err(_) => return Err(LinkError::Unreachable("no answer to the connection".into())),
+        };
+        let _ = tcp.set_nodelay(true);
+        let _ = mux::keep_alive(&tcp);
+        let name = ServerName::try_from("openseat-agent.invalid")
+            .map_err(|e| LinkError::Protocol(e.to_string()))?;
+        let handshake = TlsConnector::from(Arc::new(cfg)).connect(name, tcp);
+        let tls = match tokio::time::timeout(p.hello_timeout, handshake).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                return Err(match rejected(&verifier) {
+                    Some(why) => LinkError::Identity(why),
+                    None => LinkError::Refused(e.to_string()),
+                });
+            }
+            Err(_) => return Err(LinkError::Timeout),
+        };
+
+        let token = CancellationToken::new();
+        let mux::Mux {
+            control,
+            inbound,
+            task: _,
+        } = mux::spawn(tls, Mode::Client, token.clone());
+        // Streams the agent opens are not taken before `report`; none is
+        // taken in this piece (the proxy and the Hub socket come with
+        // theirs). They are dropped, which resets them.
+        drop(inbound);
+        let guard = token.clone().drop_guard();
+        let ctl = control
+            .open_stream()
+            .await
+            .map_err(|e| LinkError::Refused(e.to_string()))?;
+        let (mut rd, mut wr) = tokio::io::split(ctl);
+        // `hello` first, with an id of 1.
+        let hello = json!({
+            "type": "hello", "id": 1, "version": proto::VERSION, "instance": p.instance,
+            "epoch": p.epoch, "member_id": p.identity.member, "hub_time_ms": unix_ms(),
+        });
+        write_frame(&mut wr, &hello, proto::MAX_FRAME)
+            .await
+            .map_err(|e| LinkError::Refused(e.to_string()))?;
+        let answer = tokio::time::timeout(p.hello_timeout, proto::read_msg(&mut rd)).await;
+        let report = match answer {
+            Err(_) => return Err(LinkError::Timeout),
+            Ok(Err(ProtoError::Eof)) => {
+                return Err(match rejected(&verifier) {
+                    Some(why) => LinkError::Identity(why),
+                    None => LinkError::Refused("the agent closed the connection".into()),
+                });
+            }
+            Ok(Err(ProtoError::Io(e))) => return Err(LinkError::Refused(e.to_string())),
+            Ok(Err(e)) => return Err(LinkError::Protocol(e.to_string())),
+            Ok(Ok(m)) => m,
+        };
+        match report.get("type").and_then(Value::as_str) {
+            Some("report") => {}
+            Some("error") => {
+                return Err(LinkError::Agent {
+                    code: report
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    message: report
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                });
+            }
+            other => {
+                return Err(LinkError::Protocol(format!(
+                    "the answer to `hello` is {other:?}, not `report`"
+                )));
+            }
+        }
+        if u64_of(&report, "version") != Some(proto::VERSION)
+            || report.get("instance").and_then(Value::as_str) != Some(p.instance.as_str())
+        {
+            return Err(LinkError::Protocol(
+                "the report names another version or instance".into(),
+            ));
+        }
+        let fp = verifier
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| LinkError::Protocol("no certificate was seen".into()))?;
+
+        let (events, _) = broadcast::channel(64);
+        let shared = Arc::new(Shared {
+            control,
+            wr: AsyncMutex::new(wr),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(2),
+            events,
+            token: token.clone(),
+            open: Arc::new(AtomicUsize::new(0)),
+        });
+        // The reader: a task, since a read is not cancel-safe.
+        {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                loop {
+                    let m = tokio::select! {
+                        _ = shared.token.cancelled() => break,
+                        m = proto::read_msg(&mut rd) => m,
+                    };
+                    let Ok(m) = m else { break };
+                    match u64_of(&m, "re") {
+                        Some(re) => {
+                            let waiter = shared
+                                .pending
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&re);
+                            if let Some(w) = waiter {
+                                let _ = w.send(m);
+                            }
+                        }
+                        None => {
+                            let _ = shared.events.send(m);
+                        }
+                    }
+                }
+                shared.token.cancel();
+                shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            });
+        }
+        std::mem::forget(guard);
+        let id = &p.identity;
+        Ok(AgentLink {
+            shared,
+            report,
+            fingerprint: fp,
+            epoch: p.epoch,
+            authority: id.authority.clone(),
+            addr: p.addr,
+            born: Instant::now(),
+            renew_at: id.renew_at(),
+            not_after: id.not_after,
+        })
+    }
+
+    /// The agent's `report` (§4).
+    pub fn report(&self) -> &Msg {
+        &self.report
+    }
+
+    /// The fingerprint of the agent's certificate, as seen at the
+    /// handshake.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The fingerprint of the authority that issued this connection's Hub
+    /// certificate.
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn born(&self) -> Instant {
+        self.born
+    }
+
+    /// When the connection is renewed: two thirds of its certificate's life
+    /// (C51).
+    pub fn renew_at(&self) -> SystemTime {
+        self.renew_at
+    }
+
+    /// When the agent closes the connection (C51).
+    pub fn not_after(&self) -> SystemTime {
+        self.not_after
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.shared.token.is_cancelled()
+    }
+
+    /// Resolves when the connection has ended.
+    pub async fn closed(&self) {
+        self.shared.token.cancelled().await;
+    }
+
+    /// Relayed streams open now.
+    pub fn open_streams(&self) -> usize {
+        self.shared.open.load(Ordering::Relaxed)
+    }
+
+    /// Closes the connection and every stream on it.
+    pub fn close(&self) {
+        self.shared.token.cancel();
+    }
+
+    /// The agent's own messages: `started`, `exec_failed`, `ended`,
+    /// `listener`, `signal_refused` (§4).
+    pub fn events(&self) -> broadcast::Receiver<Msg> {
+        self.shared.events.subscribe()
+    }
+
+    /// Sends a request and waits for what answers it (`re`). An `error`
+    /// answer is returned as it is: see [`error_code`].
+    pub async fn request(&self, mut msg: Value, within: Duration) -> Result<Msg, LinkError> {
+        if self.is_closed() {
+            return Err(LinkError::Closed);
+        }
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        msg["id"] = json!(id);
+        let (tx, rx) = oneshot::channel();
+        self.shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        let max = if msg.get("type").and_then(Value::as_str) == Some("env") {
+            proto::MAX_ENV_FRAME
+        } else {
+            proto::MAX_FRAME
+        };
+        let sent = {
+            let mut wr = self.shared.wr.lock().await;
+            write_frame(&mut *wr, &msg, max).await
+        };
+        if let Err(e) = sent {
+            self.forget(id);
+            if e.kind() == io::ErrorKind::InvalidInput {
+                return Err(LinkError::Protocol(e.to_string()));
+            }
+            self.close();
+            return Err(LinkError::Closed);
+        }
+        let answered = tokio::select! {
+            _ = self.shared.token.cancelled() => Err(LinkError::Closed),
+            r = tokio::time::timeout(within, rx) => match r {
+                Ok(Ok(m)) => Ok(m),
+                Ok(Err(_)) => Err(LinkError::Closed),
+                Err(_) => Err(LinkError::Timeout),
+            },
+        };
+        if answered.is_err() {
+            self.forget(id);
+        }
+        answered
+    }
+
+    fn forget(&self, id: u64) {
+        self.shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+
+    /// Opens a `relay` stream to the application's socket.
+    pub async fn open_relay(&self) -> io::Result<BoxStream> {
+        if self.is_closed() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let mut s = self.shared.control.open_stream().await?;
+        proto::write_msg(&mut s, &json!({"type": "relay"}))
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        self.shared.open.fetch_add(1, Ordering::Relaxed);
+        Ok(boxed(Relay {
+            inner: s,
+            open: self.shared.open.clone(),
+        }))
+    }
+}
+
+impl Drop for AgentLink {
+    fn drop(&mut self) {
+        // The last holder of the link ends the connection.
+        if Arc::strong_count(&self.shared) <= 2 {
+            self.shared.token.cancel();
+        }
+    }
+}
+
+/// The `code` of an `error` answer.
+pub fn error_code(m: &Msg) -> Option<&str> {
+    (m.get("type").and_then(Value::as_str) == Some("error"))
+        .then(|| m.get("code").and_then(Value::as_str))
+        .flatten()
+}
+
+/// The message of an `error` answer.
+pub fn error_message(m: &Msg) -> &str {
+    m.get("message").and_then(Value::as_str).unwrap_or("")
+}
+
+pub fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The wait after the `n`th refusal in a row (C52): 5 s, then double, up to
+/// 5 minutes.
+pub fn backoff(base: Duration, max: Duration, refusals: u32) -> Duration {
+    let n = refusals.saturating_sub(1).min(16);
+    base.saturating_mul(1u32 << n).min(max)
+}
+

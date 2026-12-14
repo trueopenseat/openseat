@@ -1,0 +1,6 @@
+//! The Hub's side of the agent (stage 6, piece 6.1-B).
+
+pub mod authority;
+pub mod cluster;
+pub mod link;
+pub mod records;

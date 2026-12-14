@@ -23,9 +23,16 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &["openseat-types", "openseat-telemetry"],
     ),
     // The shim's library: the `podman` kind's archives and trees (4.3-M).
+    // And the agent's library: the Hub's side of the connection to an agent
+    // (stage 6, 6.1-B).
     (
         "openseat-exec",
-        &["openseat-types", "openseat-telemetry", "openseat-shim"],
+        &[
+            "openseat-types",
+            "openseat-telemetry",
+            "openseat-shim",
+            "openseat-agent",
+        ],
     ),
     ("openseat-helper", &["openseat-types", "openseat-shim"]),
     // The first process of every container (stage 4, C82): no workspace
@@ -151,6 +158,8 @@ const TEST_ONLY_FEATURES: &[(&str, &str)] = &[
     ("openseat-store", "testing"),
     // The `test` kind of backend: a release build does not know it.
     ("openseat-exec", "test-kind"),
+    // The host-pod kind and the doubles of a remote kind (6.1-B).
+    ("openseat-exec", "host-pod"),
     ("openseat-types", "test-kind"),
     // The serial a binary compares releases by, from the environment: the
     // upgrade tests (5.2e2).

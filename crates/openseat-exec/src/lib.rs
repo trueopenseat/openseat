@@ -33,6 +33,7 @@ pub mod hub_dir;
 pub mod kinds;
 pub mod logs;
 pub mod podman;
+pub mod remote;
 pub mod probe;
 mod proc;
 pub mod process;
