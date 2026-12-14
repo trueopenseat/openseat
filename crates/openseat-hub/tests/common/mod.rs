@@ -339,6 +339,17 @@ pub fn host_prefix() -> Prefix {
     config.isolation.prefix()
 }
 
+/// The unit of `kind` (`i`, `r`, `b`, `p` or `n`) and `id` in the host
+/// configuration's prefix: `<prefix>-<kind>-<id>.service`.
+pub fn host_unit(kind: char, id: &str) -> String {
+    format!("{}-{kind}-{id}.service", host_prefix().name())
+}
+
+/// The pattern of the units of `kind` in the host configuration's prefix.
+pub fn host_pattern(kind: char) -> String {
+    format!("{}-{kind}-*", host_prefix().name())
+}
+
 /// The helper socket of the host configuration's prefix.
 pub fn host_helper_socket() -> PathBuf {
     host_prefix().helper_socket()
@@ -469,7 +480,7 @@ pub fn hub_config_with(
         "[server]\nhub_host = \"{}\"\nlisten = \"127.0.0.1:{port}\"\n\
          data_dir = \"{}\"\nkeys_dir = \"{}\"\nallow_insecure_cookies = true\n\n\
          [content]\n{content}\n\
-         [isolation]\nuid_range = [{}, {}]\n{require}\n\
+         [isolation]\nuid_range = [{}, {}]\nnamespace = \"{}\"\n{require}\n\
          [node]\nruntime_dir = \"{}\"\n\n\
          [tools]\nuv = \"{}\"\nrenv_version = \"{}\"\n\n\
          [repositories]\n{repository}r_platform = \"{}\"\nallowed_hosts = [{}]\n\n\
@@ -480,6 +491,7 @@ pub fn hub_config_with(
         host.server.keys_dir.display(),
         host.isolation.uid_range[0],
         host.isolation.uid_range[1],
+        host_prefix().namespace().expect("a namespace"),
         test_lock_dir().display(),
         host.tools.uv.display(),
         host.tools.renv_version,
@@ -796,8 +808,8 @@ pub fn delete_spaces_at(port: u16, host: &str, token: &str) {
                 "--plain",
                 "--no-legend",
                 "--state=active,activating,deactivating",
-                "openseat-i-*",
-                "openseat-r-*",
+                &host_pattern('i'),
+                &host_pattern('r'),
             ])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
