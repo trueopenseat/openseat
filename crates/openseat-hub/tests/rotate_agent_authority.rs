@@ -210,6 +210,8 @@ async fn compromised_after_step_2_drops_the_old_authority_and_keeps_the_new_one(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotate_keys_without_the_flags_still_adds_a_secret_key() {
     let hub = offline();
+    // The keys of a Hub that has started once.
+    openseat_secrets::Keys::load_or_create(&keys_dir(&hub)).unwrap();
     let out = hub.operator(&["rotate-keys"]).ok();
     assert!(out.stdout.contains("Added key"), "{}", out.all());
     // And beside the authorities' file, which is not a secret key's.
