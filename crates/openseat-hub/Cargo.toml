@@ -75,7 +75,7 @@ httparse.workspace = true
 hmac.workspace = true
 # The `test` kind, whose fakes the tests give (`startup::build_with_backends`).
 # A release build never has it.
-openseat-exec = { workspace = true, features = ["test-kind"] }
+openseat-exec = { workspace = true, features = ["test-kind", "host-pod"] }
 # For the trackers of the stored SAML responses' request.
 openseat-auth = { workspace = true, features = ["testing"] }
 # For the test provider, which signs ID tokens. The Hub itself validates

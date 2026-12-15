@@ -42,7 +42,8 @@ use openseat_store::postgres::{
 };
 use openseat_store::repo::{
     DashboardRepo, EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo,
-    ReviewRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo, VariantRepo,
+    RemoteRepo, ReviewRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo,
+    VariantRepo,
 };
 use openseat_store::sqlite::SqliteStore;
 use openseat_store::{LeaseTiming, lease_clock};
@@ -564,6 +565,9 @@ cases! {
     races_one_rebuild_of_many_started_at_once =>
         conformance::races::one_rebuild_of_many_started_at_once,
     races_backends_recorded_at_once => conformance::races::backends_recorded_at_once,
+    remote_two_takes_at_once_have_one_winner => conformance::remote::two_takes_at_once_have_one_winner,
+    remote_a_close_among_other_changes_at_once_leaves_the_row_closed =>
+        conformance::remote::a_close_among_other_changes_at_once_leaves_the_row_closed,
     images_container_uids_are_the_lowest_free =>
         conformance::images::container_uids_are_the_lowest_free,
     images_a_deleted_space_s_id_is_held_until_it_is_released =>
@@ -579,6 +583,15 @@ cases! {
         conformance::remains::a_deletion_leaves_its_rows_in_one_step,
     remains_a_move_writes_and_ends_its_rows_with_its_phase =>
         conformance::remains::a_move_writes_and_ends_its_rows_with_its_phase,
+    remote_a_row_is_recorded_first_and_changes_under_its_holder =>
+        conformance::remote::a_row_is_recorded_first_and_changes_under_its_holder,
+    remote_each_change_has_its_condition_and_a_closed_row_is_final =>
+        conformance::remote::each_change_has_its_condition_and_a_closed_row_is_final,
+    remote_a_new_holder_takes_a_row_with_a_higher_epoch =>
+        conformance::remote::a_new_holder_takes_a_row_with_a_higher_epoch,
+    remote_rows_are_listed_and_ended_rows_go_by_age =>
+        conformance::remote::rows_are_listed_and_ended_rows_go_by_age,
+    remote_a_member_s_pod_is_one_row => conformance::remote::a_member_s_pod_is_one_row,
 }
 
 // Placement (5.2c1).
@@ -992,6 +1005,23 @@ fn migration_22_is_sqlite_s_translated() {
     assert_eq!(postgres, want);
 }
 
+/// Migration 35: two tables and two indexes, each statement the SQLite one
+/// translated.
+#[test]
+fn migration_35_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!(
+        "../migrations/sqlite/0035_remote_instances.sql"
+    ));
+    let postgres = statements(include_str!(
+        "../migrations/postgres/0035_remote_instances.sql"
+    ));
+    assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
+    assert_eq!(sqlite.iter().filter(|s| s.ends_with(") STRICT")).count(), 2);
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
 #[test]
 fn migration_34_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0034_release.sql"));
@@ -1136,7 +1166,12 @@ fn migration_18_is_sqlite_s_translated() {
 /// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "ALTER TABLE schema_migrations DROP COLUMN release_serial;
+const UNDO_20: &str = "DROP TABLE member_pods;
+    DROP INDEX remote_instances_ended;
+    DROP INDEX remote_instances_holder;
+    DROP TABLE remote_instances;
+    DELETE FROM schema_migrations WHERE number = 35;
+    ALTER TABLE schema_migrations DROP COLUMN release_serial;
     DELETE FROM schema_migrations WHERE number = 34;
     ALTER TABLE nodes DROP COLUMN drained_at;
     DELETE FROM schema_migrations WHERE number = 33;
@@ -1182,7 +1217,12 @@ const UNDO_20: &str = "ALTER TABLE schema_migrations DROP COLUMN release_serial;
 /// Undoes migrations 30 to 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "ALTER TABLE schema_migrations DROP COLUMN release_serial;
+const UNDO_18: &str = "DROP TABLE member_pods;
+    DROP INDEX remote_instances_ended;
+    DROP INDEX remote_instances_holder;
+    DROP TABLE remote_instances;
+    DELETE FROM schema_migrations WHERE number = 35;
+    ALTER TABLE schema_migrations DROP COLUMN release_serial;
     DELETE FROM schema_migrations WHERE number = 34;
     ALTER TABLE nodes DROP COLUMN drained_at;
     DELETE FROM schema_migrations WHERE number = 33;
@@ -1272,7 +1312,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
     assert_eq!(
         applied,
         [
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
         ]
     );
     assert_eq!(
@@ -1612,7 +1652,12 @@ async fn a_migration_that_cannot_get_its_lock_is_tried_again() {
     case.open().await.close().await;
     let mut admin = case.admin().await;
     sqlx::raw_sql(
-        "ALTER TABLE schema_migrations DROP COLUMN release_serial;
+        "DROP TABLE member_pods;
+         DROP INDEX remote_instances_ended;
+         DROP INDEX remote_instances_holder;
+         DROP TABLE remote_instances;
+         DELETE FROM schema_migrations WHERE number = 35;
+         ALTER TABLE schema_migrations DROP COLUMN release_serial;
          DELETE FROM schema_migrations WHERE number = 34;
          ALTER TABLE nodes DROP COLUMN drained_at;
          DELETE FROM schema_migrations WHERE number = 33;",
@@ -2156,6 +2201,11 @@ const WRITE_METHODS: &[&str] = &[
     "forget_images",
     "delete_space_leaving",
     "insert_remain",
+    "insert_remote_instance",
+    "change_remote_instance",
+    "take_remote_instance",
+    "delete_ended_remote_instances",
+    "set_member_pod",
     "note_remain_try",
     "delete_remain",
     "update_rebuild_space_remains",
@@ -2547,6 +2597,41 @@ async fn call(store: &PgStore, method: &str) {
                 .await
                 .unwrap(),
         ),
+        "insert_remote_instance" => ignore(
+            store
+                .insert_remote_instance(&conformance::remote::instance("m", 1))
+                .await
+                .unwrap(),
+        ),
+        "change_remote_instance" => ignore(
+            store
+                .change_remote_instance(
+                    &openseat_types::id::InstanceId::new(),
+                    "m",
+                    1,
+                    &openseat_store::model::RemoteChange::Ready,
+                )
+                .await
+                .unwrap(),
+        ),
+        "take_remote_instance" => ignore(
+            store
+                .take_remote_instance(&openseat_types::id::InstanceId::new(), "m", "m", 2)
+                .await
+                .unwrap(),
+        ),
+        "delete_ended_remote_instances" => {
+            ignore(store.delete_ended_remote_instances(NOW).await.unwrap());
+        }
+        "set_member_pod" => store
+            .set_member_pod(&openseat_store::model::MemberPod {
+                member_id: "m".to_owned(),
+                namespace: "n".to_owned(),
+                pod_name: "p".to_owned(),
+                pod_uid: "u".to_owned(),
+            })
+            .await
+            .unwrap(),
         other => {
             if !calls::call(store, &owner, other).await
                 && !members::call(store, other).await

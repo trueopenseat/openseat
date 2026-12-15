@@ -15,7 +15,12 @@ include!("common/safeguards_hub.rs");
 /// Undoes the thirty-second migration (the mark of a told end) and the
 /// thirty-first (webhooks W1): the hooks and the notification go; then
 /// [`UNDO_30`].
-const UNDO_31: [&str; 13] = [
+const UNDO_31: [&str; 18] = [
+    "DROP TABLE member_pods",
+    "DROP INDEX remote_instances_ended",
+    "DROP INDEX remote_instances_holder",
+    "DROP TABLE remote_instances",
+    "DELETE FROM schema_migrations WHERE number = 35",
     "ALTER TABLE schema_migrations DROP COLUMN release_serial",
     "DELETE FROM schema_migrations WHERE number = 34",
     "ALTER TABLE nodes DROP COLUMN drained_at",

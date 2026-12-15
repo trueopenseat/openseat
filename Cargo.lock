@@ -2785,19 +2785,29 @@ dependencies = [
 name = "openseat-exec"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "openseat-agent",
+ "openseat-exec",
  "openseat-shim",
  "openseat-types",
+ "rcgen",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "time",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "toml",
  "tracing",
+ "yamux",
+ "zeroize",
 ]
 
 [[package]]

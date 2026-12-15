@@ -143,6 +143,18 @@ pub enum AdmitError {
     Authority,
 }
 
+/// Why a change of the authorities was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TrustError {
+    /// The connection may no longer act: it is closed, replaced by a
+    /// higher epoch, or its own authority has been dropped.
+    Gone,
+    /// A connection cannot drop the authority that vouches for it.
+    Own,
+    /// The certificate is not an authority's.
+    Bad(String),
+}
+
 pub struct Core {
     pub cfg: AgentConfig,
     pub identity: AgentIdentity,
@@ -243,14 +255,58 @@ impl Core {
         Ok(())
     }
 
-    /// Drops an authority and closes its connections in one step (C51).
-    /// `own` is the authority of the connection that asks: it cannot drop
-    /// that one.
-    pub fn drop_authority(&self, fp: &str, own: &str) -> Result<DropOutcome, ()> {
+    /// Whether a connection may still change the authorities: it is open,
+    /// no higher epoch has been admitted, and the authority that vouched
+    /// for it is still held. Called under the registry's lock.
+    fn may_change_trust(
+        &self,
+        r: &Registry,
+        epoch: u64,
+        token: &CancellationToken,
+        own: &str,
+    ) -> bool {
+        !token.is_cancelled() && epoch >= r.highest_epoch && self.trust.holds(own)
+    }
+
+    /// Adds an authority for a connection that may still act, and gives
+    /// the authorities held after it (C51). The check, the change and the
+    /// answer are under the registry's lock, which `drop_authority` takes
+    /// too: an add by a connection whose authority has been dropped never
+    /// lands after the drop, and an answer never leaves out what was
+    /// added before it.
+    pub fn add_authority(
+        &self,
+        pem: &str,
+        own: &str,
+        epoch: u64,
+        token: &CancellationToken,
+    ) -> Result<Vec<String>, TrustError> {
+        let r = self.reg.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.may_change_trust(&r, epoch, token, own) {
+            return Err(TrustError::Gone);
+        }
+        self.trust.add_pem(pem).map_err(TrustError::Bad)?;
+        Ok(self.trust.fingerprints())
+    }
+
+    /// Drops an authority and closes its connections in one step, and
+    /// gives the authorities held after it (C51). `own` is the authority
+    /// of the connection that asks: it cannot drop that one, and it
+    /// cannot drop any once its own has been dropped.
+    pub fn drop_authority(
+        &self,
+        fp: &str,
+        own: &str,
+        epoch: u64,
+        token: &CancellationToken,
+    ) -> Result<(DropOutcome, Vec<String>), TrustError> {
         if fp == own {
-            return Err(());
+            return Err(TrustError::Own);
         }
         let mut r = self.reg.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.may_change_trust(&r, epoch, token, own) {
+            return Err(TrustError::Gone);
+        }
         let out = self.trust.drop_authority(fp);
         if out == DropOutcome::Dropped {
             r.conns.retain(|_, c| {
@@ -262,7 +318,7 @@ impl Core {
                 }
             });
         }
-        Ok(out)
+        Ok((out, self.trust.fingerprints()))
     }
 
     pub fn forget(&self, id: u64) {
@@ -282,5 +338,102 @@ impl Core {
             .filter(|(_, c)| c.epoch == r.highest_epoch && !c.cancel.is_cancelled())
             .max_by_key(|(id, _)| **id)
             .map(|(_, c)| (c.control.clone(), c.cancel.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pki::provider;
+    use crate::testkit::TestAuthority;
+
+    fn core_with(auths: &[&TestAuthority]) -> Core {
+        let trust = Arc::new(Trust::new(provider()));
+        for a in auths {
+            trust.add_pem(&a.pem()).unwrap();
+        }
+        let cfg = AgentConfig::new(
+            "11111111-1111-4111-8111-111111111111",
+            "nonce",
+            "installation",
+            Vec::new(),
+        );
+        Core {
+            identity: AgentIdentity::generate(&cfg.instance, &cfg.nonce).unwrap(),
+            cfg,
+            trust,
+            reg: Mutex::new(Registry::default()),
+            status: Mutex::new(Status::default()),
+            bus: broadcast::channel(2).0,
+            launcher: LauncherState::default(),
+            log: None,
+            own_inode: None,
+            hub_gen: watch::channel(0).0,
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    /// The race of the rotation after a theft (C51): a handler of a
+    /// connection under the old authority has passed its first check, the
+    /// Hub's drop of that authority runs, and only then does the handler
+    /// reach the change. Its token here is one the drop did not cancel,
+    /// which is the worst the race can give: the add is still refused,
+    /// because the connection's own authority is no longer held.
+    #[test]
+    fn an_add_by_a_connection_whose_authority_was_dropped_is_refused() {
+        let (old, new, thief) = (
+            TestAuthority::new("old"),
+            TestAuthority::new("new"),
+            TestAuthority::new("thief"),
+        );
+        let core = core_with(&[&old, &new]);
+        let (on_old, on_new) = (CancellationToken::new(), CancellationToken::new());
+
+        let (out, held) = core
+            .drop_authority(&old.fingerprint(), &new.fingerprint(), 1, &on_new)
+            .unwrap();
+        assert_eq!(out, DropOutcome::Dropped);
+        assert_eq!(held, vec![new.fingerprint()]);
+
+        assert_eq!(
+            core.add_authority(&thief.pem(), &old.fingerprint(), 1, &on_old),
+            Err(TrustError::Gone)
+        );
+        assert_eq!(core.trust.fingerprints(), vec![new.fingerprint()]);
+        // Nor does it drop what replaced it.
+        let third = TestAuthority::new("third");
+        core.add_authority(&third.pem(), &new.fingerprint(), 1, &on_new)
+            .unwrap();
+        assert_eq!(
+            core.drop_authority(&new.fingerprint(), &old.fingerprint(), 1, &on_old),
+            Err(TrustError::Gone)
+        );
+        assert!(core.trust.holds(&new.fingerprint()));
+    }
+
+    /// A cancelled connection, and one a higher epoch replaced, change
+    /// nothing; the answer to a change names what is held under the lock.
+    #[test]
+    fn a_change_of_the_authorities_needs_a_connection_that_may_act() {
+        let (a, b) = (TestAuthority::new("a"), TestAuthority::new("b"));
+        let core = core_with(&[&a]);
+        let token = CancellationToken::new();
+        core.reg.lock().unwrap().highest_epoch = 2;
+        assert_eq!(
+            core.add_authority(&b.pem(), &a.fingerprint(), 1, &token),
+            Err(TrustError::Gone)
+        );
+        let mut both = vec![a.fingerprint(), b.fingerprint()];
+        both.sort();
+        assert_eq!(
+            core.add_authority(&b.pem(), &a.fingerprint(), 2, &token),
+            Ok(both)
+        );
+        token.cancel();
+        assert_eq!(
+            core.drop_authority(&b.fingerprint(), &a.fingerprint(), 2, &token),
+            Err(TrustError::Gone)
+        );
+        assert_eq!(core.trust.len(), 2);
     }
 }

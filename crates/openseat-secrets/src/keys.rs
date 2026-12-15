@@ -284,9 +284,11 @@ fn check_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Reads one key file. The file must be a regular file in the directory
-/// itself: a symbolic link could point at a file that other users control.
-fn read_key(path: &Path) -> Result<KeyBytes> {
+/// Reads a file of the keys directory that only its owner may use, up to
+/// one byte more than `max`. The file must be a regular file in the
+/// directory itself: a symbolic link could point at a file that other
+/// users control.
+fn read_private(path: &Path, max: u64) -> Result<Zeroizing<Vec<u8>>> {
     let before = fs::symlink_metadata(path).map_err(|e| unreadable(path, &e))?;
     if before.file_type().is_symlink() {
         return Err(Error::key_file(
@@ -325,9 +327,97 @@ fn read_key(path: &Path) -> Result<KeyBytes> {
     }
 
     let mut text = Zeroizing::new(Vec::new());
-    file.take(MAX_FILE_BYTES + 1)
+    file.take(max.saturating_add(1))
         .read_to_end(&mut text)
         .map_err(|e| unreadable(path, &e))?;
+    Ok(text)
+}
+
+/// Checks the keys directory as the keys are checked: a directory that
+/// group and others cannot write to. For what else is kept beside the keys.
+pub fn check_keys_dir(dir: &Path) -> Result<()> {
+    check_dir(dir)
+}
+
+/// Reads a file kept beside the keys, with the checks of a key file: a
+/// regular file, no symbolic link, of its owner only, and at most `max`
+/// bytes. `None` when there is no such file.
+pub fn read_private_file(path: &Path, max: u64) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        _ => {}
+    }
+    let text = read_private(path, max)?;
+    if text.len() as u64 > max {
+        return Err(Error::key_file(
+            path,
+            format!("the file is larger than {max} bytes, which is more than it can hold"),
+        ));
+    }
+    Ok(Some(text))
+}
+
+/// Writes `content` at `path` with mode 0600, through a file of another
+/// name, so that the file appears under its name complete or not at all.
+/// With `replace`, a file that is there is replaced; without, it is left
+/// alone and `false` is returned: of two writers at once, one wins and
+/// the other is told.
+pub fn write_private_file(path: &Path, content: &[u8], replace: bool) -> Result<bool> {
+    let failed = |e: &std::io::Error| {
+        Error::key_file(
+            path,
+            format!(
+                "the file cannot be written ({e}); make the keys directory writable by the \
+                 Hub's user"
+            ),
+        )
+    };
+    let mut suffix = [0u8; 8];
+    fill_random(&mut suffix)?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(path.file_name().unwrap_or_default());
+    tmp_name.push(format!(".{:016x}.tmp", u64::from_le_bytes(suffix)));
+    let tmp: PathBuf = path.with_file_name(tmp_name);
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(content)?;
+        file.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(failed(&e));
+    }
+    let placed = if replace {
+        fs::rename(&tmp, path)
+    } else {
+        // A hard link fails if the name exists, so a file written by
+        // another process at the same moment is never replaced.
+        let linked = fs::hard_link(&tmp, path);
+        let _ = fs::remove_file(&tmp);
+        linked
+    };
+    match placed {
+        Ok(()) => {
+            if let Some(dir) = path.parent() {
+                sync_dir(dir);
+            }
+            Ok(true)
+        }
+        Err(e) if !replace && e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(failed(&e))
+        }
+    }
+}
+
+/// Reads one key file.
+fn read_key(path: &Path) -> Result<KeyBytes> {
+    let text = read_private(path, MAX_FILE_BYTES)?;
     let trimmed = text.trim_ascii();
     // Decode into a buffer that is wiped, whatever the outcome.
     let mut decoded = Zeroizing::new([0u8; KEY_LEN + 16]);

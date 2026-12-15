@@ -24,6 +24,7 @@ mod placement;
 mod providers;
 mod rebuilds;
 mod remains;
+mod remote;
 mod reviews;
 mod runs;
 mod safeguards;
@@ -170,6 +171,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (33, include_str!("../../migrations/sqlite/0033_drained.sql")),
     (34, include_str!("../../migrations/sqlite/0034_release.sql")),
+    (
+        35,
+        include_str!("../../migrations/sqlite/0035_remote_instances.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.

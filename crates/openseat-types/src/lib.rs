@@ -32,6 +32,7 @@ pub mod podman;
 pub mod ports;
 pub mod project;
 pub mod release;
+pub mod remote;
 pub mod requirements;
 pub mod schedule;
 pub mod settings;
