@@ -18,6 +18,8 @@
 //! *   [`report`] and [`listeners`]: the first-contact report (C28, C55)
 //!     and the sockets that listen beyond loopback (C62).
 //! *   [`logs`]: the bounded, rotated log (C30).
+//! *   [`copy`]: `--copy-launcher`, what the pod's first container runs:
+//!     the launcher into the pod's shared directory (C68 (8)).
 //! *   [`testkit`]: the Hub's side for tests: an authority, Hub
 //!     certificates, and a client that asserts what the agent sends.
 //!
@@ -27,6 +29,7 @@
 pub mod agent;
 pub mod config;
 mod conn;
+pub mod copy;
 mod core;
 pub mod launcher;
 pub mod listeners;
