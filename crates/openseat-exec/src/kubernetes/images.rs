@@ -59,6 +59,9 @@ pub struct Images {
     /// The entry's `architecture` (`amd64`, `arm64`).
     architecture: String,
     examined: Mutex<BTreeMap<String, Examined>>,
+    /// The id of the agent's image, as the last pod that ran it showed
+    /// it: an input of the protections' record (C46).
+    agent: Mutex<Option<String>>,
     /// One examination at a time: a second request waits and finds what
     /// the first learned.
     examining: tokio::sync::Mutex<()>,
@@ -108,6 +111,21 @@ pub fn exec_format_refused(answers: &[serde_json::Value]) -> bool {
     })
 }
 
+/// Whether a self-test's answer shows a program of the image that was
+/// executed: an interpreter or a tool that ran. The launcher, which
+/// answers, is a program of the node's architecture whatever the image
+/// is, so an answer alone shows nothing of the image's platform.
+pub fn program_ran(answer: Option<&serde_json::Value>) -> bool {
+    ["interpreters", "tools"].iter().any(|key| {
+        answer
+            .and_then(|a| a.get(key))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|result| result.get("ran").and_then(serde_json::Value::as_bool) == Some(true))
+    })
+}
+
 impl Images {
     pub fn new(
         configured: Vec<ImageConfig>,
@@ -121,6 +139,7 @@ impl Images {
             uids,
             architecture: architecture.to_owned(),
             examined: Mutex::new(BTreeMap::new()),
+            agent: Mutex::new(None),
             examining: tokio::sync::Mutex::new(()),
         }
     }
@@ -138,6 +157,36 @@ impl Images {
             .filter_map(|e| e.id.clone())
             .collect();
         ids.into_iter().collect()
+    }
+
+    /// The id of the agent's image, as a pod's status named it.
+    pub fn note_agent(&self, id: &str) {
+        *self.agent.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_owned());
+    }
+
+    /// The images' part of the inputs of the protections' record (C46):
+    /// the id of the agent's image and of each configured image, as this
+    /// process's check pods showed them. `None` while one is not known:
+    /// no pod has shown the agent's image yet, or nothing is decided of
+    /// an image. An image that is decided and has no id (it cannot be
+    /// pulled, say) is an input as that.
+    pub fn record_input(&self) -> Option<Vec<u8>> {
+        let agent = self
+            .agent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let examined = self.examined();
+        let mut parts = vec![format!("agent {agent}")];
+        for image in &self.configured {
+            let one = examined.get(&image.reference).filter(|e| !e.undecided)?;
+            parts.push(format!(
+                "{} {}",
+                image.reference,
+                one.id.as_deref().unwrap_or("none")
+            ));
+        }
+        Some(parts.join("\n").into_bytes())
     }
 
     /// The registry reference of the image a spec names, and the id it
@@ -229,14 +278,15 @@ impl Images {
         }
     }
 
-    /// Runs the check pod of one image.
-    async fn examine_one(&self, image: &ImageConfig) -> Examined {
+    /// Runs the check pod of one image. `held` are the user ids that pods
+    /// this process did not make run as (C18).
+    async fn examine_one(&self, image: &ImageConfig, held: &BTreeSet<u32>) -> Examined {
         let undecided = |why: String| Examined {
             id: None,
             verdict: Err(why),
             undecided: true,
         };
-        let Some(uid) = self.uids.take(&BTreeSet::new()) else {
+        let Some(uid) = self.uids.take(held) else {
             return undecided("every id of `build_uids` is held; the check pod did not run".into());
         };
         let mut pod = ProbePod::new("image", uid.id(), Work::Launcher(selftest_args(image)));
@@ -266,6 +316,9 @@ impl Images {
         if !run.gone {
             self.uids.linger(uid);
         }
+        if let Some(agent) = &run.agent_image_id {
+            self.note_agent(agent);
+        }
         if let Some(fault) = &run.fault {
             return match fault.reason {
                 reason::IMAGE_WRONG_PLATFORM => self.wrong_platform(run.image_id.clone()),
@@ -294,12 +347,28 @@ impl Images {
             .iter()
             .find(|a| a.get("os_release").is_some() || a.get("interpreters").is_some())
             .or(run.answers.first());
+        // The architecture given to `judge` is the entry's own: no
+        // runtime is asked what the image was built for. What shows it
+        // is a program of the image that ran.
         let verdict = judge(
             answer,
             image,
             (self.architecture.as_str(), "linux"),
             (arch.as_str(), "linux"),
-        );
+        )
+        .and_then(|platform| {
+            if program_ran(answer) {
+                Ok(platform)
+            } else {
+                Err(format!(
+                    "its platform was not verified: no program of the image was executed \
+                     (the launcher that answered is the node's own, whatever the image is \
+                     built for); configure an interpreter or a tool of the image in \
+                     `[[images]]`, so that an image that is not built for `{}` shows",
+                    self.architecture
+                ))
+            }
+        });
         Examined {
             id: Some(id),
             verdict,
@@ -308,8 +377,11 @@ impl Images {
     }
 
     /// The images, with a check pod for each that was not examined yet
-    /// (or of which nothing was decided).
-    pub async fn examine(&self) -> Vec<FoundImage> {
+    /// (or of which nothing was decided). `held` are the user ids that
+    /// pods this process did not make run as: those of the open rows of
+    /// builds, of an earlier process or of another replica (C18). No
+    /// check pod is given one of them.
+    pub async fn examine(&self, held: &BTreeSet<u32>) -> Vec<FoundImage> {
         let _one = self.examining.lock().await;
         for image in &self.configured {
             let known = self
@@ -319,15 +391,43 @@ impl Images {
             if known {
                 continue;
             }
-            let examined = self.examine_one(image).await;
+            let examined = self.examine_one(image, held).await;
             self.examined().insert(image.reference.clone(), examined);
         }
         self.listed()
+    }
+
+    /// The id of the agent's image, with a check pod of the agent's image
+    /// alone when no pod of this process has shown it yet (a backend
+    /// without a configured image that could be examined). Asked for the
+    /// record of the protections, of which it is an input (C46).
+    pub async fn learn_agent(&self, held: &BTreeSet<u32>) -> Option<String> {
+        let _one = self.examining.lock().await;
+        let known = self.agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if known.is_some() {
+            return known;
+        }
+        let uid = self.uids.take(held)?;
+        let pod = ProbePod::new(
+            "agent-image",
+            uid.id(),
+            Work::Launcher(vec!["selftest".to_owned()]),
+        );
+        let opened = self.probes.open(&pod).await.ok()?;
+        let run = self.probes.finish(&pod, opened).await;
+        if !run.gone {
+            self.uids.linger(uid);
+        }
+        // Its application container runs the agent's image too.
+        let id = run.agent_image_id.or(run.image_id)?;
+        self.note_agent(&id);
+        Some(id)
     }
 
     /// Forgets what was examined: `check --again` examines every image
     /// anew.
     pub fn forget(&self) {
         self.examined().clear();
+        *self.agent.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }

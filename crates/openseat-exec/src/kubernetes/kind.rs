@@ -661,11 +661,21 @@ impl KubernetesBackend {
             listen_modes: vec![ListenMode::Tcp],
             warning: None,
             // C20: ownership on the volume is a fact, not a protection.
+            // C47: and what the probes of the network did not show.
             note: Some(
-                "every space's files on the shared volume belong to the Hub's user and the \
-                 volume's group; what keeps spaces apart is that a pod mounts only its own \
-                 directories"
-                    .to_owned(),
+                [
+                    Some(
+                        "every space's files on the shared volume belong to the Hub's user \
+                         and the volume's group; what keeps spaces apart is that a pod \
+                         mounts only its own directories"
+                            .to_owned(),
+                    ),
+                    self.examiner.as_ref().and_then(|e| e.protect.note()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; "),
             ),
             location: Location::Remote,
             storage: Storage::Volume,
@@ -874,7 +884,8 @@ impl Backend for KubernetesBackend {
                     // `check --again` examines the images again too.
                     examiner.images.forget();
                 }
-                examiner.protect.establish_needed(last).await
+                let held = examiner.held_build_uids(&self.remote).await;
+                examiner.protect.establish_needed(last, &held).await
             }
             None => true,
         }
@@ -884,7 +895,10 @@ impl Backend for KubernetesBackend {
     }
     async fn images(&self) -> Result<Vec<FoundImage>> {
         match &self.examiner {
-            Some(examiner) => Ok(examiner.images.examine().await),
+            Some(examiner) => {
+                let held = examiner.held_build_uids(&self.remote).await;
+                Ok(examiner.images.examine(&held).await)
+            }
             None => Ok(Vec::new()),
         }
     }

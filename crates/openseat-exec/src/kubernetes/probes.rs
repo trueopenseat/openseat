@@ -58,6 +58,11 @@ pub const MAX_ANSWER_BYTES: u64 = 256 * 1024;
 pub const CHECK_DIR_PREFIX: &str = "check-";
 /// The file the Hub puts into a probe's directory.
 pub const MARKER: &str = "marker";
+/// The file the Hub puts at the volume's root for the probes: a pod that
+/// can open it has more of the volume than its own directories. It is
+/// written before a probe pod is made and stays, since probes of several
+/// Hub processes use it at once.
+pub const ROOT_MARKER: &str = ".openseat-check";
 /// How long a pod's deletion is waited for.
 const GONE_WAIT: Duration = Duration::from_secs(45);
 /// The grace of the stop a probe asks for, in milliseconds.
@@ -184,6 +189,7 @@ struct Live {
     link: Arc<AgentLink>,
     dirs: Vec<PathBuf>,
     log: PathBuf,
+    _probing: Probing,
 }
 
 /// What a probe pod's workload answered, and how the pod ended.
@@ -203,6 +209,8 @@ pub struct ProbeRun {
     pub signal_refused: Vec<String>,
     /// The application image's id from the pod's status (C58).
     pub image_id: Option<String>,
+    /// The agent's image's id from the pod's status, when it is one.
+    pub agent_image_id: Option<String>,
     /// That field as the node wrote it, when it is not an id.
     pub image_field: Option<String>,
     pub fault: Option<ProbeFault>,
@@ -225,8 +233,11 @@ pub trait PodProbes: Send + Sync + 'static {
     /// The directory of the volume the probe pod `id` has mounted, with
     /// [`MARKER`] in it.
     fn place(&self, id: &InstanceId) -> PathBuf;
-    /// The volume's root as a pod would name it: no pod has it.
-    fn volume_root(&self) -> PathBuf;
+    /// A file the Hub wrote at the volume's root, as a pod would name it:
+    /// no pod has the root mounted, so no pod may be able to open it.
+    /// (The root itself is no target: a pod has a directory of that
+    /// name, which the runtime made as the parent of its mounts.)
+    fn root_marker(&self) -> PathBuf;
     /// Makes the pod, compares it and connects to its agent.
     fn open<'a>(&'a self, pod: &'a ProbePod) -> BoxFuture<'a, Result<Opened, ProbeFault>>;
     /// Starts the workload, reads its answers, and deletes the pod.
@@ -278,7 +289,26 @@ pub struct PodRunner {
     pub life: Duration,
     shape: Shape,
     /// The ids of the pods that are being probed with now.
-    live: Mutex<BTreeSet<String>>,
+    live: Arc<Mutex<BTreeSet<String>>>,
+}
+
+/// A pod that is being probed with: its id is in the runner's set, which
+/// the sweep leaves alone, until this is dropped. It is dropped when the
+/// probe is over, and also when whoever probed gave up between `open`
+/// and `finish` (a future that was dropped): the pod is then past its
+/// time like any other check pod, and the sweep deletes it.
+struct Probing {
+    set: Arc<Mutex<BTreeSet<String>>>,
+    id: String,
+}
+
+impl Drop for Probing {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
 }
 
 fn now_ms() -> i64 {
@@ -349,7 +379,7 @@ impl PodRunner {
             poll: Duration::from_millis(500),
             life: CHECK_POD_LIFE,
             shape,
-            live: Mutex::new(BTreeSet::new()),
+            live: Arc::new(Mutex::new(BTreeSet::new())),
         }
     }
 
@@ -437,6 +467,17 @@ impl PodRunner {
                     format!("the marker of a probe pod's directory cannot be written: {e}"),
                 )
             })?;
+            // What no pod may open: without it the probe of the volume's
+            // root would be refused for a file that is not there.
+            let root = self.root_marker();
+            if !root.is_file() {
+                std::fs::write(&root, b"openseat probe\n").map_err(|e| {
+                    ProbeFault::new(
+                        reason::VOLUME_MISMATCH,
+                        format!("the probes' marker at the volume's root cannot be written: {e}"),
+                    )
+                })?;
+            }
         }
         let labels: BTreeMap<String, String> = [
             (LABEL_INSTALLATION, self.installation.clone()),
@@ -584,21 +625,25 @@ impl PodRunner {
         }
     }
 
-    async fn abandon(&self, name: &str, uid: Option<&str>, dirs: &[PathBuf], id: &InstanceId) {
+    async fn abandon(&self, name: &str, uid: Option<&str>, dirs: &[PathBuf]) {
         self.delete(name, uid).await;
         self.remove_dirs(dirs);
-        self.live().remove(id.as_str());
     }
 
     async fn open_pod(&self, pod: &ProbePod) -> Result<Opened, ProbeFault> {
         let id = &pod.id;
         let nonce = random_hex();
         self.live().insert(id.to_string());
+        // Whatever ends this, also the caller giving up: the id leaves
+        // the set.
+        let probing = Probing {
+            set: self.live.clone(),
+            id: id.to_string(),
+        };
         let (plan, dirs) = match self.plan(pod, &nonce) {
             Ok(planned) => planned,
             Err(fault) => {
                 self.remove_dirs(&[self.log_dir(id), self.place(id)]);
-                self.live().remove(id.as_str());
                 return Err(fault);
             }
         };
@@ -607,7 +652,6 @@ impl PodRunner {
             Ok(sent) => sent,
             Err(e) => {
                 self.remove_dirs(&dirs);
-                self.live().remove(id.as_str());
                 return Err(ProbeFault::new(reason::FORBIDDEN, e.to_string()));
             }
         };
@@ -620,7 +664,7 @@ impl PodRunner {
                     _ => reason::RUNTIME_UNAVAILABLE,
                 };
                 // An answer that was lost may have left a pod.
-                self.abandon(&name, None, &dirs, id).await;
+                self.abandon(&name, None, &dirs).await;
                 return Err(ProbeFault::new(why, e.to_string()));
             }
         };
@@ -628,7 +672,7 @@ impl PodRunner {
         // C28: the pod as admitted against the plan.
         let differs = self.cluster.differences(&sent, &created);
         if !differs.is_empty() {
-            self.abandon(&name, Some(&uid), &dirs, id).await;
+            self.abandon(&name, Some(&uid), &dirs).await;
             return Err(ProbeFault::new(
                 reason::POD_MUTATED,
                 format!(
@@ -679,7 +723,7 @@ impl PodRunner {
             }
         };
         if let Some(fault) = fault {
-            self.abandon(&name, Some(&uid), &dirs, id).await;
+            self.abandon(&name, Some(&uid), &dirs).await;
             return Err(fault);
         }
         // The pod as it is now, not as the create call answered: a
@@ -687,18 +731,18 @@ impl PodRunner {
         match self.cluster.get(&name).await {
             Ok(Some(p)) => last = p,
             Ok(None) => {
-                self.abandon(&name, Some(&uid), &dirs, id).await;
+                self.abandon(&name, Some(&uid), &dirs).await;
                 return Err(ProbeFault::new(reason::POD_GONE, "the pod disappeared"));
             }
             // It is read again before the workload is started.
             Err(_) => {}
         }
         if let Some(differs) = self.differs(&sent, &last, &uid) {
-            self.abandon(&name, Some(&uid), &dirs, id).await;
+            self.abandon(&name, Some(&uid), &dirs).await;
             return Err(ProbeFault::new(reason::POD_MUTATED, differs));
         }
         let Some(address) = last.address else {
-            self.abandon(&name, Some(&uid), &dirs, id).await;
+            self.abandon(&name, Some(&uid), &dirs).await;
             return Err(ProbeFault::new(
                 reason::RUNTIME_UNAVAILABLE,
                 "the pod has no address",
@@ -708,7 +752,7 @@ impl PodRunner {
             let identity = match self.creds.issue() {
                 Ok(identity) => identity,
                 Err(e) => {
-                    self.abandon(&name, Some(&uid), &dirs, id).await;
+                    self.abandon(&name, Some(&uid), &dirs).await;
                     return Err(ProbeFault::new(reason::RUNTIME_UNAVAILABLE, e.to_string()));
                 }
             };
@@ -731,7 +775,7 @@ impl PodRunner {
                         _ => None,
                     };
                     if let Some((why, detail)) = ended {
-                        self.abandon(&name, Some(&uid), &dirs, id).await;
+                        self.abandon(&name, Some(&uid), &dirs).await;
                         return Err(ProbeFault::new(why, detail));
                     }
                     tokio::time::sleep(self.poll).await;
@@ -746,7 +790,7 @@ impl PodRunner {
             &self.backend,
         ) {
             link.close();
-            self.abandon(&name, Some(&uid), &dirs, id).await;
+            self.abandon(&name, Some(&uid), &dirs).await;
             return Err(ProbeFault::new(why.code, why.detail));
         }
         Ok(Opened {
@@ -762,6 +806,7 @@ impl PodRunner {
                 link,
                 log: plan.log_dir.join(openseat_agent::logs::LOG_NAME),
                 dirs,
+                _probing: probing,
             })),
         })
     }
@@ -899,7 +944,15 @@ impl PodRunner {
         let settle = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(Some(p)) = self.cluster.get(&live.pod_name).await {
-                run.image_field = p.object.as_ref().and_then(|o| app_image_field(o));
+                run.image_field = p
+                    .object
+                    .as_ref()
+                    .and_then(|o| image_field(o, super::pod::CONTAINER_APP));
+                run.agent_image_id = p
+                    .object
+                    .as_ref()
+                    .and_then(|o| image_field(o, super::pod::CONTAINER_AGENT))
+                    .filter(|id| is_image_id(id));
                 run.image_id = p.image_id;
                 run.terminated = p.terminated;
             }
@@ -962,17 +1015,24 @@ impl PodRunner {
     }
 }
 
-/// The `image` field of the application container's status, as the node
-/// wrote it.
-fn app_image_field(object: &Value) -> Option<String> {
+/// The `image` field of a container's status, as the node wrote it.
+fn image_field(object: &Value, container: &str) -> Option<String> {
     object
         .pointer("/status/containerStatuses")?
         .as_array()?
         .iter()
-        .find(|s| s.get("name").and_then(Value::as_str) == Some(super::pod::CONTAINER_APP))?
+        .find(|s| s.get("name").and_then(Value::as_str) == Some(container))?
         .get("image")?
         .as_str()
         .map(|s| brief(s, 200))
+}
+
+/// Whether a status's `image` field is an image's id (C58): `sha256:`
+/// and 64 hexadecimal digits.
+fn is_image_id(field: &str) -> bool {
+    field
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 impl PodProbes for PodRunner {
@@ -980,8 +1040,8 @@ impl PodProbes for PodRunner {
         self.layout.environment(&format!("{CHECK_DIR_PREFIX}{id}"))
     }
 
-    fn volume_root(&self) -> PathBuf {
-        self.layout.data_dir().to_path_buf()
+    fn root_marker(&self) -> PathBuf {
+        self.layout.data_dir().join(ROOT_MARKER)
     }
 
     fn open<'a>(&'a self, pod: &'a ProbePod) -> BoxFuture<'a, Result<Opened, ProbeFault>> {
@@ -1010,7 +1070,6 @@ impl PodProbes for PodRunner {
             live.link.close();
             run.gone = self.delete(&live.pod_name, Some(&live.pod_uid)).await;
             self.remove_dirs(&live.dirs);
-            self.live().remove(opened.id.as_str());
             run
         })
     }

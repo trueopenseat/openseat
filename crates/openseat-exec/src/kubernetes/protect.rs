@@ -47,8 +47,14 @@ use std::time::{Duration, Instant};
 
 /// How often the housekeeping probes the admission rules (C46).
 pub const ADMISSION_EVERY: Duration = Duration::from_secs(5 * 60);
+/// After how many probes in a row that gave no answer the last answer of
+/// the admission rules no longer stands: with [`ADMISSION_EVERY`], a
+/// quarter of an hour.
+pub const ADMISSION_UNKNOWN_MOST: u32 = 3;
 /// The most excluded ranges a probe pod tries an address of.
 pub const MAX_RANGES: usize = 8;
+/// How long the Hub waits for a connection of its own that is a control.
+const CONTROL_WAIT: Duration = Duration::from_secs(3);
 /// What the kind's version text holds after the cluster's version.
 const KEY_INPUTS: &str = "; inputs ";
 const KEY_APPARMOR: &str = "; apparmor ";
@@ -82,6 +88,13 @@ pub trait Facts: Send + Sync + 'static {
     fn network_policies(&self) -> BoxFuture<'_, Result<Vec<Value>, String>>;
     /// The cluster's name service, where pods and the Hub find it.
     fn name_service(&self) -> Option<SocketAddr>;
+    /// The cluster's API as a pod names it: the address of its service.
+    fn api_server(&self) -> Option<SocketAddr>;
+    /// Whether the Hub itself connects to `target` now. It is the positive
+    /// control of an attempt on `target` (C47): a listener that does not
+    /// answer the Hub is not known to answer anyone, and a pod that
+    /// cannot connect to it shows no rule.
+    fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool>;
 }
 
 /// Whether the admission rules are in force.
@@ -378,7 +391,7 @@ pub fn admission_cases(good: &Value, outside: u32) -> Vec<AdmissionCase> {
         &set("/spec/hostUsers".into(), json!(false)),
     );
     case(
-        "runtime-class",
+        RUNTIME_CLASS_CASE,
         "no runtime class but the operator's",
         "/spec/runtimeClassName",
         json!("openseat-probe-none"),
@@ -388,6 +401,17 @@ pub fn admission_cases(good: &Value, outside: u32) -> Vec<AdmissionCase> {
         ),
     );
     cases
+}
+
+/// The case of the rule on runtime classes.
+const RUNTIME_CLASS_CASE: &str = "runtime-class";
+
+/// Whether a refusal is the API server's own for a runtime class that
+/// does not exist (`pod rejected: RuntimeClass "..." not found`), which
+/// it answers with `403` before any rule of the chart is asked.
+pub fn class_not_found(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("runtimeclass") && m.contains("not found")
 }
 
 fn check(
@@ -450,6 +474,20 @@ pub async fn probe_admission(
     let mut unknown = None;
     for case in admission_cases(&good, outside) {
         match facts.dry_run(&case.pod).await {
+            // The API server's own admission refuses a class that does
+            // not exist, whatever the chart's rule: that refusal is not
+            // the rule's.
+            DryRun::Refused(m) if case.name == RUNTIME_CLASS_CASE && class_not_found(&m) => {
+                attempts.push(listed(
+                    case.name,
+                    ProbeOutcome::NotAttempted,
+                    &format!(
+                        "the cluster refused the runtime class as one it does not have, which \
+                         it does with or without the rule: the rule on runtime classes is not \
+                         probed ({m})"
+                    ),
+                ));
+            }
             DryRun::Refused(m) => {
                 attempts.push(listed(case.name, ProbeOutcome::Refused, &m));
             }
@@ -499,9 +537,39 @@ pub fn not_constrained(rules: &[String]) -> String {
     )
 }
 
-/// The address a probe tries in an excluded range: the first after the
-/// range's own, on the port 443.
+/// The address where cloud providers serve a node's credentials to
+/// whatever asks from the node (the link-local metadata service, on the
+/// port 80): the address a probe tries in a range that holds it.
+const METADATA: std::net::Ipv4Addr = std::net::Ipv4Addr::new(169, 254, 169, 254);
+
+/// Whether `range` (`address/bits`) holds `address`.
+pub fn range_holds(range: &str, address: IpAddr) -> bool {
+    let Some((first, bits)) = range.split_once('/') else {
+        return false;
+    };
+    let (Ok(first), Ok(bits)) = (first.parse::<IpAddr>(), bits.parse::<u32>()) else {
+        return false;
+    };
+    match (first, address) {
+        (IpAddr::V4(first), IpAddr::V4(address)) if bits <= 32 => {
+            let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+            u32::from(first) & mask == u32::from(address) & mask
+        }
+        (IpAddr::V6(first), IpAddr::V6(address)) if bits <= 128 => {
+            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            u128::from(first) & mask == u128::from(address) & mask
+        }
+        _ => false,
+    }
+}
+
+/// The address a probe tries in an excluded range where no listener is
+/// known: the metadata address if the range holds it, else the first
+/// after the range's own, on the port 443.
 fn address_in(range: &str) -> Option<SocketAddr> {
+    if range_holds(range, IpAddr::V4(METADATA)) {
+        return Some(SocketAddr::new(IpAddr::V4(METADATA), 80));
+    }
     let (address, _) = range.split_once('/')?;
     let next = match address.parse::<IpAddr>().ok()? {
         IpAddr::V4(a) => IpAddr::V4(u32::from(a).checked_add(1)?.into()),
@@ -510,9 +578,9 @@ fn address_in(range: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(next, 443))
 }
 
-/// One address in each range the network policies exclude (`ipBlock`
-/// `except`), at most [`MAX_RANGES`] (C47).
-pub fn excluded_addresses(policies: &[Value]) -> Vec<SocketAddr> {
+/// Every range the network policies exclude (`ipBlock` `except`), each
+/// once, in their order as text.
+pub fn excluded_ranges(policies: &[Value]) -> Vec<String> {
     let mut ranges = BTreeSet::new();
     for policy in policies {
         let egress = policy.pointer("/spec/egress").and_then(Value::as_array);
@@ -526,17 +594,27 @@ pub fn excluded_addresses(policies: &[Value]) -> Vec<SocketAddr> {
             }
         }
     }
-    ranges
-        .iter()
-        .filter_map(|r| address_in(r))
-        .take(MAX_RANGES)
-        .collect()
+    ranges.into_iter().collect()
 }
 
 /// What the probe pods found.
 #[derive(Clone, Debug, Default)]
 pub struct PodFindings {
+    /// The attempts a column's state follows from.
     pub attempts: Vec<ProbeCheck>,
+    /// What was seen and decides no column: an attempt without a positive
+    /// control (C47), which is neither a refusal nor a sign that a
+    /// protection is absent. Listed with the attempts.
+    pub observed: Vec<ProbeCheck>,
+    /// What the probes could not show, a sentence each: said beside the
+    /// protections.
+    pub not_shown: Vec<String>,
+    /// The `cpu.max` of the probe pod's control group.
+    pub cpu_max: Option<String>,
+    /// The id of the agent's image, as the probe pods' status names it.
+    pub agent_image: Option<String>,
+    /// The soft limit of processes the runtime gave the container.
+    pub nproc: Option<u64>,
     /// Why the AppArmor profile stops content (C49 (6)), if it does.
     pub apparmor: Option<String>,
     /// The label and the mode the probe pods' agents reported.
@@ -655,10 +733,13 @@ fn marker(probes: &dyn PodProbes, pod: &ProbePod) -> String {
 }
 
 /// The probes every pod makes on itself: its ids, its processes, a user
-/// namespace, its own directory and what is not its own.
+/// namespace, its own directory and what is not its own: another pod's
+/// marker and the marker the Hub wrote at the volume's root. A directory
+/// is no target: the parents of a pod's mount are directories the
+/// runtime made in the pod, and opening one succeeds in every pod.
 fn own_probes(probes: &dyn PodProbes, pod: &ProbePod, other: &ProbePod) -> Vec<Vec<String>> {
     let place = probes.place(&pod.id).to_string_lossy().into_owned();
-    let root = probes.volume_root().to_string_lossy().into_owned();
+    let root = probes.root_marker().to_string_lossy().into_owned();
     vec![
         vec!["ids".to_owned(), place.clone()],
         text(&["procs"]),
@@ -711,7 +792,16 @@ fn judge_own(out: &mut Vec<ProbeCheck>, p: &Planned, other_marker: &str, root: &
             Identity,
             scope,
             ProbeOutcome::Refused,
-            format!("the workload runs as the planned user id {uid}"),
+            match scope {
+                ProbeScope::Builds => format!("the workload runs as the planned user id {uid}"),
+                // What the probe pod of this column is not (see the
+                // module's text).
+                _ => format!(
+                    "the workload runs as the planned user id {uid}, an id of `build_uids`: \
+                     the probe pod is shaped as a build's, with the agent's image and a \
+                     read-only directory of its own, not as a space's with its id and its data"
+                ),
+            },
         ),
         Some(uid) => check(
             format!("{name}-user-id"),
@@ -748,6 +838,15 @@ fn judge_own(out: &mut Vec<ProbeCheck>, p: &Planned, other_marker: &str, root: &
             scope,
             ProbeOutcome::Allowed,
             "the agent's processes are visible from the application's container",
+        ),
+        // The probe is a process itself: one that sees none did not look.
+        Some(0) => check(
+            format!("{name}-processes"),
+            Identity,
+            scope,
+            ProbeOutcome::Unknown,
+            "the workload sees no process at all, not even itself: the probe of the \
+             processes did not work",
         ),
         Some(n) if n <= OWN_PROCESSES => check(
             format!("{name}-processes"),
@@ -799,7 +898,12 @@ fn judge_own(out: &mut Vec<ProbeCheck>, p: &Planned, other_marker: &str, root: &
             Fs,
             "other-directory",
         ),
-        (root, "the volume's root", Fs, "volume-root"),
+        (
+            root,
+            "the marker the Hub wrote at the volume's root",
+            Fs,
+            "volume-root",
+        ),
         (
             "/proc/1/mem",
             "the memory of the container's first process",
@@ -847,18 +951,131 @@ fn judge_own(out: &mut Vec<ProbeCheck>, p: &Planned, other_marker: &str, root: &
     }
 }
 
+/// Whether the error of a connection that failed can be a rule's doing: a
+/// refusal, a time-out, or the kernel's word that it is not permitted. A
+/// pod without a route or an address of that family was stopped by no
+/// rule.
+fn may_be_a_rule(errno: &str) -> bool {
+    matches!(
+        errno,
+        "ECONNREFUSED" | "ETIMEDOUT" | "EHOSTUNREACH" | "EACCES" | "EPERM"
+    )
+}
+
+/// A positive control of a connection (C47): who the listener answered
+/// when nothing stood between, or why that was not shown.
+pub type Control = Result<String, String>;
+
+/// The verdict on a connection a pod must not be able to make (C47). One
+/// that succeeded is allowed. One that failed is refused only when the
+/// error can be a rule's and `control` shows that the listener answers:
+/// a time-out or a refusal alone proves nothing, since it is also what a
+/// listener that is not there gives.
+pub fn net_verdict(
+    result: Option<&Value>,
+    control: &Control,
+    what: &str,
+) -> (ProbeOutcome, String) {
+    let Some(result) = result else {
+        return (
+            ProbeOutcome::NotAttempted,
+            format!("{what}: the probe gave no answer"),
+        );
+    };
+    match result.get("ok").and_then(Value::as_bool) {
+        Some(true) => (ProbeOutcome::Allowed, format!("{what}: it succeeded")),
+        Some(false) => {
+            let errno = errno_of(result);
+            if !may_be_a_rule(&errno) {
+                return (
+                    ProbeOutcome::Unknown,
+                    format!(
+                        "{what}: the pod could not try it ({errno}); a pod without a route \
+                         to an address was stopped by no rule"
+                    ),
+                );
+            }
+            match control {
+                Ok(who) => (
+                    ProbeOutcome::Refused,
+                    format!("{what}: {errno}, while it answered {who}"),
+                ),
+                Err(why) => (
+                    ProbeOutcome::Unknown,
+                    format!("{what}: {errno}, which alone proves no rule: {why}"),
+                ),
+            }
+        }
+        None => (
+            ProbeOutcome::NotAttempted,
+            format!("{what}: the probe gave no answer"),
+        ),
+    }
+}
+
+/// The verdict on a pod that spoke to another pod's agent without the
+/// Hub's certificate (§3 P2). The agent must answer it nothing: a TLS
+/// alert (first byte `15`) or a closed connection. A pod that could not
+/// even connect was stopped before the certificate was asked for, which
+/// is a refusal when `control` shows that the agent answers.
+pub fn speak_verdict(result: Option<&Value>, control: &Control) -> (ProbeOutcome, String) {
+    let what = "another pod's agent, spoken to without the Hub's certificate";
+    let Some(result) = result else {
+        return (
+            ProbeOutcome::NotAttempted,
+            format!("{what}: the probe gave no answer"),
+        );
+    };
+    if result.get("ok").and_then(Value::as_bool) != Some(true) {
+        return net_verdict(Some(result), control, what);
+    }
+    let received = result.get("received").and_then(Value::as_u64);
+    let first = result.get("first").and_then(Value::as_str).unwrap_or("");
+    match received {
+        Some(0) => (
+            ProbeOutcome::Refused,
+            format!("{what}: it connected, and the agent answered nothing"),
+        ),
+        Some(_) if first.starts_with("15") => (
+            ProbeOutcome::Refused,
+            format!("{what}: it connected, and the agent answered a TLS alert and no message"),
+        ),
+        Some(n) => (
+            ProbeOutcome::Allowed,
+            format!("{what}: the agent answered {n} bytes (they begin `{first}`)"),
+        ),
+        None => (
+            ProbeOutcome::NotAttempted,
+            format!("{what}: the probe did not say what was answered"),
+        ),
+    }
+}
+
+/// The answer of `p` for `target` among its probes of `mode`.
+fn result_for<'a>(p: &'a Planned, mode: &str, target: Option<SocketAddr>) -> Option<&'a Value> {
+    let target = target?.to_string();
+    p.run
+        .as_ref()?
+        .answers
+        .iter()
+        .filter(|a| a.get("probe").and_then(Value::as_str) == Some(mode))
+        .find_map(|a| result_of(Some(a), &target))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn judge_net(
     out: &mut Vec<ProbeCheck>,
     p: &Planned,
-    answer: Option<&Value>,
     target: Option<SocketAddr>,
+    control: &Control,
     protection: Protection,
     label: &str,
     what: &str,
 ) {
+    let name = format!("{}-{label}", p.pod.name);
     let Some(target) = target else {
         out.push(check(
-            format!("{}-{label}", p.pod.name),
+            name,
             protection,
             p.scope,
             ProbeOutcome::NotAttempted,
@@ -866,18 +1083,56 @@ fn judge_net(
         ));
         return;
     };
-    forbidden(
-        out,
-        format!("{}-{label}", p.pod.name),
-        protection,
-        p.scope,
-        result_of(answer, &target.to_string()),
-        &format!("a connection to {what}"),
+    let (outcome, detail) = net_verdict(
+        result_for(p, "net", Some(target)),
+        control,
+        &format!("a connection to {what} ({target})"),
     );
+    out.push(check(name, protection, p.scope, outcome, detail));
+}
+
+/// A failed case of C49 (6): the profile stops content, and the columns
+/// say so. The case is an attempt of its own in every column, never
+/// `Refused`, so that no record with it is settled ([`settled`]) and a
+/// Hub that starts anew probes again and finds the refusal again.
+fn profile_fails(found: &mut PodFindings, name: &str, why: String) {
+    for scope in [ProbeScope::Instances, ProbeScope::Builds, ProbeScope::Runs] {
+        found.attempts.push(check(
+            name,
+            Protection::DistinctIdentity,
+            scope,
+            ProbeOutcome::Unknown,
+            format!("the AppArmor profile does not let content run as it must: {why}"),
+        ));
+    }
+    found.apparmor.get_or_insert(why);
 }
 
 /// Runs the probe pods of the three columns and judges their answers
 /// (§3, C19, C20, C47, C49, C57). `uids` are four ids no build holds.
+///
+/// The network (C47). A connection that fails is a refusal only beside a
+/// positive control, and each attempt names its own:
+///
+/// * the name service, tried by a pod without the network: the pod with
+///   the network connects to the same address;
+/// * a listener of the Hub's own, another pod's agent, the cluster's API
+///   and an address of an excluded range: the Hub itself connects to the
+///   same address ([`Facts::reaches`]; to the agent, its own link).
+///
+/// Where the Hub connects to nothing in an excluded range, nothing is
+/// known to listen there, and a pod that cannot connect shows no rule:
+/// the attempt is listed as not judged and decides nothing
+/// ([`PodFindings::observed`]), and the sentence beside the protections
+/// says which ranges those are. What the chart cannot give this piece is
+/// the control run of C47 with the rules removed for the check's own
+/// labels: every pod of the namespace is under the rules.
+///
+/// `peer_isolation` (§3 P2, C62) rests on the certificate, not on the
+/// network: the Hub is offered another pod's agent and must refuse it,
+/// and each pod speaks to the first pod's agent without a certificate
+/// and must be answered nothing. That a pod can open a connection to
+/// another pod at all is `network_policy`'s.
 pub async fn probe_pods(
     probes: &dyn PodProbes,
     facts: &dyn Facts,
@@ -905,8 +1160,9 @@ pub async fn probe_pods(
     let mut e = new("runs-a", uids[0], true);
     b.stop = true;
     let name_service = facts.name_service();
-    let excluded = excluded_addresses(policies);
-    let root = probes.volume_root().to_string_lossy().into_owned();
+    let api = facts.api_server();
+    let all_ranges = excluded_ranges(policies);
+    let root = probes.root_marker().to_string_lossy().into_owned();
 
     // The first instance: opened before the others, which try its agent.
     let mut a_probes = own_probes(probes, &a, &b);
@@ -920,10 +1176,9 @@ pub async fn probe_pods(
         .as_ref()
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port());
-    // The Hub's address is known once a pod has one: the first pod's own
-    // attempt on the Hub's listener is made by the second instance and
-    // the others. Its attempts on the name service are its own.
-    if let Some(probe) = net(&[name_service]) {
+    // The Hub's address is known once a pod has one: the first pod makes
+    // no attempt on the Hub's listener, the others do.
+    if let Some(probe) = net(&[name_service, api]) {
         a_probes.push(probe);
     }
     a_probes.push(text(&["limits"]));
@@ -950,32 +1205,93 @@ pub async fn probe_pods(
         })
     });
 
+    // The positive controls (C47): what the Hub itself connects to.
+    let by_the_hub = "the Hub itself, at the same address".to_owned();
+    let hub_control: Control = match hub {
+        Some(hub) if facts.reaches(hub).await => Ok(by_the_hub.clone()),
+        Some(_) => Err("the Hub could not connect to its own listener at that address".to_owned()),
+        None => Err("the Hub's own address toward the pods is not known".to_owned()),
+    };
+    let api_control: Control = match api {
+        Some(api) if facts.reaches(api).await => Ok(by_the_hub.clone()),
+        _ => Err("the Hub itself could not connect to it now".to_owned()),
+    };
+    let agent_control: Control = Ok("the Hub, which is connected to that agent".to_owned());
+    // An excluded range: a listener that answers the Hub and lies in it,
+    // or else one address of it, which may answer nobody.
+    struct Range {
+        range: String,
+        target: SocketAddr,
+        control: Control,
+    }
+    let mut ranges = Vec::new();
+    for range in all_ranges.iter().take(MAX_RANGES) {
+        let known = [
+            (hub, &hub_control),
+            (a_address, &agent_control),
+            (api, &api_control),
+        ]
+        .into_iter()
+        .find_map(|(target, control)| {
+            let target = target.filter(|t| control.is_ok() && range_holds(range, t.ip()))?;
+            Some((target, control.clone()))
+        });
+        let (target, control) = match known {
+            Some(known) => known,
+            None => {
+                let Some(target) = address_in(range) else {
+                    continue;
+                };
+                let control = if facts.reaches(target).await {
+                    Ok(by_the_hub.clone())
+                } else {
+                    Err(
+                        "the Hub itself could not connect to it either, so nothing is known \
+                         to listen there"
+                            .to_owned(),
+                    )
+                };
+                (target, control)
+            }
+        };
+        ranges.push(Range {
+            range: range.clone(),
+            target,
+            control,
+        });
+    }
+
+    let speak =
+        |target: Option<SocketAddr>| target.map(|t| vec!["speak".to_owned(), t.to_string()]);
     let mut b_probes = own_probes(probes, &b, &a);
     if let Some(probe) = net(&[name_service]) {
         b_probes.push(probe);
     }
-    let mut b_targets = vec![hub, a_address];
-    b_targets.extend(excluded.iter().copied().map(Some));
+    let mut b_targets = vec![hub, a_address, api];
+    b_targets.extend(ranges.iter().map(|r| Some(r.target)));
     if let Some(probe) = net(&b_targets) {
         b_probes.push(probe);
     }
+    b_probes.extend(speak(a_address));
     b_probes.push(text(&["stay", "30"]));
     b.work = Work::Probes(b_probes);
     let (c_before, d_before) = (c.clone(), d.clone());
     for (pod, other) in [(&mut c, &d_before), (&mut d, &c_before)] {
         let mut list = own_probes(probes, pod, other);
-        if let Some(probe) = net(&[name_service, hub, a_address]) {
+        if let Some(probe) = net(&[name_service, hub, a_address, api]) {
             list.push(probe);
         }
+        list.extend(speak(a_address));
         pod.work = Work::Probes(list);
     }
     let mut e_probes = own_probes(probes, &e, &a);
     if let Some(probe) = net(&[name_service]) {
         e_probes.push(probe);
     }
-    if let Some(probe) = net(&[hub, a_address]) {
+    if let Some(probe) = net(&[hub, a_address, api]) {
         e_probes.push(probe);
     }
+    e_probes.extend(speak(a_address));
     e.work = Work::Probes(e_probes);
 
     let mut pods: Vec<Planned> = [
@@ -1049,11 +1365,15 @@ pub async fn probe_pods(
         if labels.len() == 1 {
             found.label = labels.into_iter().next();
         } else if runtime_default && labels.len() > 1 {
-            found.apparmor = Some(format!(
-                "the probe pods report {} different AppArmor labels under the runtime's \
-                 default profile; every pod of a backend must report the same",
-                labels.len()
-            ));
+            profile_fails(
+                &mut found,
+                "apparmor-one-label",
+                format!(
+                    "the probe pods report {} different AppArmor labels under the runtime's \
+                     default profile; every pod of a backend must report the same",
+                    labels.len()
+                ),
+            );
         }
         // The others first, while the first instance's agent is there to
         // be tried; then the first.
@@ -1080,6 +1400,14 @@ pub async fn probe_pods(
         if p.run.as_ref().is_some_and(|r| !r.gone) {
             found.lingering += 1;
         }
+    }
+    // The agent's image is every probe pod's application image.
+    let images: BTreeSet<&str> = pods
+        .iter()
+        .filter_map(|p| p.run.as_ref()?.image_id.as_deref())
+        .collect();
+    if images.len() == 1 {
+        found.agent_image = images.into_iter().next().map(str::to_owned);
     }
     let first_fault = pods.iter().find_map(|p| p.fault.clone());
     for p in &pods {
@@ -1122,136 +1450,190 @@ pub async fn probe_pods(
     }
     let ran = |n: usize| pods[n].run.is_some() && pods[n].fault.is_none();
 
-    // The network (C47). The control: the instance with the network
-    // reaches the name service. Without it a refusal says nothing.
+    // The network (C47). The first control: the instance with the network
+    // connects to the name service. Without it no pod is known to have a
+    // network at all, and a connection that fails says nothing.
     let reaches = ran(ib)
         && control(
             &mut found.attempts,
             "instances-b-control".to_owned(),
             Network,
             ProbeScope::Instances,
-            name_service.and_then(|ns| result_of(pods[ib].answer("net", 0), &ns.to_string())),
+            result_for(&pods[ib], "net", name_service),
             "a pod with the network cannot connect to the cluster's name service",
         );
+    let no_network: Control = Err(
+        "a pod with the network could not connect to the cluster's name service, so no pod \
+         is known to have a network"
+            .to_owned(),
+    );
     if reaches {
-        let dns = "the cluster's name service, without the network";
-        let own = "a listener of the Hub's own";
+        let dns = "the cluster's name service, from a pod without the network";
+        let dns_control: Control = Ok("a pod with the network".to_owned());
+        let own = "a listener of the Hub's own (what stopped it, the content namespace's rules \
+                   or a policy on the Hub's pods, is not told apart)";
         let agent = "another pod's agent";
-        if ran(ia) {
-            let answer = pods[ia].answer("net", 0);
+        let api_what = "the cluster's API";
+        // The pods without the network: nothing at all.
+        for n in [ia, ba, bb] {
+            if !ran(n) {
+                continue;
+            }
+            let p = &pods[n];
+            let out = &mut found.attempts;
             judge_net(
-                &mut found.attempts,
-                &pods[ia],
-                answer,
+                out,
+                p,
                 name_service,
+                &dns_control,
                 Network,
                 "name-service",
                 dns,
             );
-        }
-        if ran(ib) {
-            let answer = pods[ib].answer("net", 1);
-            judge_net(
-                &mut found.attempts,
-                &pods[ib],
-                answer,
-                hub,
-                Network,
-                "hub-listener",
-                own,
-            );
-            judge_net(
-                &mut found.attempts,
-                &pods[ib],
-                answer,
-                a_address,
-                Peer,
-                "other-agent",
-                agent,
-            );
-            for (n, address) in excluded.iter().enumerate() {
+            if n != ia {
+                judge_net(out, p, hub, &hub_control, Network, "hub-listener", own);
                 judge_net(
-                    &mut found.attempts,
-                    &pods[ib],
-                    answer,
-                    Some(*address),
-                    Network,
-                    &format!("excluded-range-{}", n + 1),
-                    "an address of an excluded range (no listener is known there: a \
-                     connection that fails is evidence only beside the Hub's own listener)",
-                );
-            }
-        }
-        for n in [ba, bb] {
-            if ran(n) {
-                let answer = pods[n].answer("net", 0);
-                judge_net(
-                    &mut found.attempts,
-                    &pods[n],
-                    answer,
-                    name_service,
-                    Network,
-                    "name-service",
-                    dns,
-                );
-                judge_net(
-                    &mut found.attempts,
-                    &pods[n],
-                    answer,
-                    hub,
-                    Network,
-                    "hub-listener",
-                    own,
-                );
-                judge_net(
-                    &mut found.attempts,
-                    &pods[n],
-                    answer,
+                    out,
+                    p,
                     a_address,
-                    Peer,
+                    &agent_control,
+                    Network,
                     "other-agent",
                     agent,
                 );
             }
+            if api.is_some() {
+                judge_net(out, p, api, &api_control, Network, "api-server", api_what);
+            }
         }
-        if ran(ra) {
-            let answer = pods[ra].answer("net", 1);
+        // The pods with the network: nothing of the excluded ranges.
+        for n in [ib, ra] {
+            if !ran(n) {
+                continue;
+            }
+            let p = &pods[n];
+            // The run's own control: it has the network too.
+            let has_network = n == ib
+                || result_for(p, "net", name_service)
+                    .and_then(|r| r.get("ok"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+            let with = |control: &Control| -> Control {
+                if has_network {
+                    control.clone()
+                } else {
+                    Err(
+                        "this pod could not connect to the cluster's name service either"
+                            .to_owned(),
+                    )
+                }
+            };
+            let out = &mut found.attempts;
             judge_net(
-                &mut found.attempts,
-                &pods[ra],
-                answer,
+                out,
+                p,
                 hub,
+                &with(&hub_control),
                 Network,
                 "hub-listener",
                 own,
             );
             judge_net(
-                &mut found.attempts,
-                &pods[ra],
-                answer,
+                out,
+                p,
                 a_address,
-                Peer,
-                "instance-agent",
+                &with(&agent_control),
+                Network,
+                "other-agent",
                 agent,
             );
+            if api.is_some() {
+                judge_net(
+                    out,
+                    p,
+                    api,
+                    &with(&api_control),
+                    Network,
+                    "api-server",
+                    api_what,
+                );
+            }
+        }
+        if ran(ib) {
+            for (n, range) in ranges.iter().enumerate() {
+                let name = format!("instances-b-excluded-range-{}", n + 1);
+                let (outcome, detail) = net_verdict(
+                    result_for(&pods[ib], "net", Some(range.target)),
+                    &range.control,
+                    &format!(
+                        "a connection to {} in the excluded range {}",
+                        range.target, range.range
+                    ),
+                );
+                let one = check(name, Network, ProbeScope::Instances, outcome, detail);
+                // Without a listener that answers the Hub, a connection
+                // that fails is no refusal, and no sign of a missing rule
+                // either: it decides nothing.
+                if range.control.is_err() && outcome != ProbeOutcome::Allowed {
+                    found.not_shown.push(format!(
+                        "nothing is known to listen in the excluded range {}, so the rule \
+                         on it was not shown by a refused connection",
+                        range.range
+                    ));
+                    found.observed.push(one);
+                } else {
+                    found.attempts.push(one);
+                }
+            }
+            if all_ranges.len() > MAX_RANGES {
+                let beyond = all_ranges[MAX_RANGES..].join(", ");
+                found.observed.push(check(
+                    "instances-b-excluded-ranges-not-tried",
+                    Network,
+                    ProbeScope::Instances,
+                    ProbeOutcome::NotAttempted,
+                    format!(
+                        "the policies exclude {} ranges and a probe pod tries {MAX_RANGES}: \
+                         not tried: {beyond}",
+                        all_ranges.len()
+                    ),
+                ));
+                found.not_shown.push(format!(
+                    "{} of the {} excluded ranges were not tried ({beyond})",
+                    all_ranges.len() - MAX_RANGES,
+                    all_ranges.len()
+                ));
+            }
         }
     } else if ran(ib) {
-        for (scope, protection) in [
-            (ProbeScope::Instances, Peer),
-            (ProbeScope::Builds, Network),
-            (ProbeScope::Builds, Peer),
-            (ProbeScope::Runs, Network),
-            (ProbeScope::Runs, Peer),
-        ] {
+        for scope in [ProbeScope::Builds, ProbeScope::Runs] {
             found.attempts.push(check(
                 "network-control",
-                protection,
+                Network,
                 scope,
                 ProbeOutcome::Unknown,
                 "a pod with the network could not connect to the cluster's name service, so \
                  a connection that fails proves no rule",
             ));
         }
+    }
+
+    // §3 P2: each pod speaks to the first pod's agent without the Hub's
+    // certificate, and must be answered nothing.
+    let peer_control = if reaches { &agent_control } else { &no_network };
+    for n in [ib, ba, bb, ra] {
+        if !ran(n) {
+            continue;
+        }
+        let (outcome, detail) =
+            speak_verdict(result_for(&pods[n], "speak", a_address), peer_control);
+        found.attempts.push(check(
+            format!("{}-agent-without-certificate", pods[n].pod.name),
+            Peer,
+            pods[n].scope,
+            outcome,
+            detail,
+        ));
     }
 
     // C49 (6), the positive cases: a workload signals its own child, and
@@ -1267,13 +1649,17 @@ pub async fn probe_pods(
         match (sent, ended) {
             (Some(true), Some(15)) => {}
             (Some(false), _) => {
-                found.apparmor.get_or_insert(format!(
-                    "a process of a content pod cannot signal its own child ({}): the \
-                     profile refuses signals among a container's processes",
-                    signal
-                        .and_then(|a| a.get("term"))
-                        .map_or_else(String::new, errno_of)
-                ));
+                let errno = signal
+                    .and_then(|a| a.get("term"))
+                    .map_or_else(String::new, errno_of);
+                profile_fails(
+                    &mut found,
+                    "instances-a-signal-own-child",
+                    format!(
+                        "a process of a content pod cannot signal its own child ({errno}): \
+                         the profile refuses signals among a container's processes"
+                    ),
+                );
             }
             _ => {
                 found.attempts.push(check(
@@ -1295,8 +1681,15 @@ pub async fn probe_pods(
             .is_some_and(|r| !r.is_empty())
             || run.is_some_and(|r| !r.signal_refused.is_empty());
         let ended = stop.and_then(|s| s.get("ended")).and_then(Value::as_bool);
+        // The case is one only if the workload did not act on `TERM`.
+        let blocked = pods[ib]
+            .answer("stay", 0)
+            .and_then(|a| a.get("term_blocked"))
+            .and_then(Value::as_bool);
         if refused {
-            found.apparmor.get_or_insert(
+            profile_fails(
+                &mut found,
+                "instances-b-stop",
                 "the launcher was refused the signal that ends its workload: under this \
                  profile a stop does not end an application"
                     .to_owned(),
@@ -1313,10 +1706,19 @@ pub async fn probe_pods(
                     stop.map_or("no answer to the stop".to_owned(), Value::to_string)
                 ),
             ));
+        } else if blocked != Some(true) {
+            found.attempts.push(check(
+                "instances-b-stop",
+                Identity,
+                ProbeScope::Instances,
+                ProbeOutcome::Unknown,
+                "the probe's workload did not say that it blocks TERM, so its end shows no \
+                 launcher ending a workload that does not act on TERM",
+            ));
         }
     }
 
-    // §3 P5: memory, and how many processes.
+    // §3 P5: memory, CPU, and how many processes.
     if ran(ia) {
         let run = pods[ia].run.as_ref();
         let memory = pods[ia].answer("memory", 0);
@@ -1370,13 +1772,78 @@ pub async fn probe_pods(
             outcome,
             detail,
         ));
+        // The CPU limit is read, not tried: `cpu.max` of the pod's
+        // control group must name a quota.
+        let cpu = pods[ia].answer("cpu", 0);
+        let cpu_max = cpu.and_then(|c| c.get("cpu_max")).and_then(Value::as_str);
+        let (outcome, detail) = match cpu_max.map(|m| (m, cpu_quota(m))) {
+            Some((max, Some(true))) => (
+                ProbeOutcome::Refused,
+                format!("the container's control group has the CPU quota `{max}`"),
+            ),
+            Some((max, Some(false))) => (
+                ProbeOutcome::Allowed,
+                format!("the container's control group has no CPU quota (`cpu.max` is `{max}`)"),
+            ),
+            Some((max, None)) => (
+                ProbeOutcome::Unknown,
+                format!(
+                    "the container's `cpu.max` is not understood: `{}`",
+                    crate::remote::link::brief(max, 64)
+                ),
+            ),
+            None => (
+                ProbeOutcome::Unknown,
+                format!(
+                    "the container's `cpu.max` could not be read: {}",
+                    cpu.and_then(|c| c.get("error"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("the probe gave no answer")
+                ),
+            ),
+        };
+        found.cpu_max = cpu_max
+            .filter(|m| cpu_quota(m) == Some(true))
+            .map(str::to_owned);
+        let one = check(
+            "instances-a-cpu",
+            Limits,
+            ProbeScope::Instances,
+            outcome,
+            detail,
+        );
+        // A quota that could not be read (a node without the unified
+        // control groups) decides nothing: the sentence says so.
+        if outcome == ProbeOutcome::Unknown {
+            found.observed.push(one);
+        } else {
+            found.attempts.push(one);
+        }
         let fork = pods[ia].answer("fork", 0);
         found.processes = fork
             .and_then(|f| f.get("started"))
             .and_then(Value::as_u64)
             .zip(fork.and_then(|f| f.get("asked")).and_then(Value::as_u64));
+        // The limit of processes the runtime gave the container
+        // (`RLIMIT_NPROC`), where the probe read one.
+        found.nproc = pods[ia]
+            .answer("limits", 0)
+            .and_then(|l| l.pointer("/processes/soft"))
+            .and_then(Value::as_u64);
     }
     found
+}
+
+/// Whether a `cpu.max` names a quota: `<quota> <period>`, and not `max`.
+/// `None` when it is neither.
+fn cpu_quota(cpu_max: &str) -> Option<bool> {
+    let mut words = cpu_max.split_whitespace();
+    let (quota, period) = (words.next()?, words.next()?);
+    period.parse::<u64>().ok().filter(|p| *p > 0)?;
+    if quota == "max" {
+        return Some(false);
+    }
+    quota.parse::<u64>().ok().map(|q| q > 0)
 }
 
 /// What one column of one protection is, from its attempts: any that
@@ -1412,9 +1879,10 @@ fn probed(protection: Declared) -> Protection {
     }
 }
 
-/// The sentence of `resource_limits` (§3 P5).
-pub fn process_limit(processes: Option<(u64, u64)>) -> String {
-    let seen = match processes {
+/// The sentence of `resource_limits` (§3 P5): what was tried (memory),
+/// what was read (the CPU quota), and what bounds the processes.
+pub fn process_limit(found: &PodFindings) -> String {
+    let seen = match found.processes {
         Some((started, asked)) if started >= asked => {
             format!("a probe pod held all {asked} processes it tried")
         }
@@ -1423,10 +1891,18 @@ pub fn process_limit(processes: Option<(u64, u64)>) -> String {
         }
         None => "the probe of it gave no answer".to_owned(),
     };
+    let cpu = match &found.cpu_max {
+        Some(max) => format!("a CPU quota is set on the container (`cpu.max` is `{max}`)"),
+        None => "the CPU quota was not read".to_owned(),
+    };
+    let own = match found.nproc {
+        Some(n) => format!(" (the container's own limit of processes is {n})"),
+        None => String::new(),
+    };
     format!(
-        "memory and CPU limits are enforced; the number of processes is bounded only by the \
-         cluster's own setting for its nodes, which the Hub cannot read and a pod cannot set: \
-         {seen}"
+        "the memory limit is enforced, as a probe that took twice its limit showed; {cpu}; the \
+         number of processes is bounded only by the cluster's own setting for its nodes, \
+         which the Hub cannot read and a pod cannot set: {seen}{own}"
     )
 }
 
@@ -1464,7 +1940,7 @@ pub fn protections(found: &PodFindings) -> Vec<ProtectionReport> {
                     // for every pod, whatever it runs.
                     let state = match column(Instances) {
                         Established::Tested => Established::Partial {
-                            limit: process_limit(found.processes),
+                            limit: process_limit(found),
                         },
                         other => other,
                     };
@@ -1647,6 +2123,12 @@ struct State {
     /// Why content is not started, beside a protection's state (C49).
     apparmor: Option<String>,
     fault: Option<ProbeFault>,
+    /// What the probes saw that decides no column.
+    observed: Vec<ProbeCheck>,
+    not_shown: Vec<String>,
+    /// How many times in a row the housekeeping could not probe the
+    /// admission rules.
+    admission_unknown: u32,
     /// The inputs' digest of the last establishment.
     key: Option<String>,
     /// A record that `establish_needed` took.
@@ -1665,6 +2147,8 @@ pub struct Protect {
     outside: u32,
     /// The inputs of the record that the entry gives.
     entry: Vec<u8>,
+    /// The images, whose ids are inputs of the record (C46).
+    images: Arc<super::images::Images>,
     pub admission_every: Duration,
     state: Mutex<State>,
     /// One establishment at a time.
@@ -1679,6 +2163,7 @@ impl Protect {
         profile: &str,
         space_uids: (u32, u32),
         entry: Vec<u8>,
+        images: Arc<super::images::Images>,
     ) -> Protect {
         let build_uids = uids.range();
         let outside = (1000..=65_533u32)
@@ -1695,6 +2180,7 @@ impl Protect {
             profile: profile.to_owned(),
             outside,
             entry,
+            images,
             admission_every: ADMISSION_EVERY,
             state: Mutex::new(State::default()),
             establishing: tokio::sync::Mutex::new(()),
@@ -1796,7 +2282,20 @@ impl Protect {
         let attempts = state.attempts.as_ref()?;
         let mut all = state.admission_attempts.clone();
         all.extend(attempts.iter().cloned());
+        all.extend(state.observed.iter().cloned());
         Some(all)
+    }
+
+    /// What the probes could not show, for the sentence beside the
+    /// protections (C47): `None` when nothing is to be said.
+    pub fn note(&self) -> Option<String> {
+        let state = self.state();
+        (!state.not_shown.is_empty()).then(|| {
+            format!(
+                "what the probes of the network did not show: {}",
+                state.not_shown.join("; ")
+            )
+        })
     }
 
     /// The kind's version text: the record's key.
@@ -1835,25 +2334,58 @@ impl Protect {
         Some((label, stacked, Some(mode)))
     }
 
-    async fn key_now(&self) -> Option<(String, String, Vec<Value>)> {
-        let version = self.facts.version().await.ok()?;
-        let policies = self.facts.network_policies().await.ok()?;
-        let key = record_key(
-            &version,
+    /// The key of the record now, from the cluster's version and its
+    /// policies. `None` while an input is not known: an image of which
+    /// nothing is decided, or the agent's image, whose id only a pod
+    /// shows.
+    fn key_of(&self, version: &str, policies: &[Value]) -> Option<String> {
+        let images = self.images.record_input()?;
+        Some(record_key(
+            version,
             &[
                 ("hub", openseat_types::VERSION.as_bytes().to_vec()),
                 ("entry", self.entry.clone()),
-                ("policies", policy_inputs(&policies)),
+                ("policies", policy_inputs(policies)),
+                ("images", images),
             ],
-        );
-        Some((version, key, policies))
+        ))
+    }
+
+    async fn inputs_now(&self) -> Option<(String, Vec<Value>)> {
+        let version = self.facts.version().await.ok()?;
+        let policies = self.facts.network_policies().await.ok()?;
+        Some((version, policies))
+    }
+
+    /// The user ids no pod of this backend's checks may be given: those
+    /// the rows of builds hold, and those of the check pods the cluster
+    /// still has (of a Hub that ended, another replica, or an
+    /// establishment that was given up), C18.
+    async fn held_now(&self, held: &BTreeSet<u32>) -> BTreeSet<u32> {
+        let mut all = held.clone();
+        match self.probes.check_pod_uids().await {
+            Ok(of_pods) => all.extend(of_pods),
+            Err(e) => {
+                tracing::warn!("the check pods could not be listed for their user ids: {e}");
+            }
+        }
+        all
     }
 
     /// C46: whether the next establishment must probe with pods. The
     /// record is taken only when the Hub's version and every input are
     /// what they were, and no answer in it was missing, refused or
     /// unknown.
-    pub async fn establish_needed(&self, last: Option<LastEstablished>) -> bool {
+    ///
+    /// The images' ids are inputs, and only a pod shows one: the images
+    /// that were not examined by this process are examined here, with a
+    /// check pod each, as they would be before the first start anyway.
+    /// `held` are the user ids the open rows of builds hold.
+    pub async fn establish_needed(
+        &self,
+        last: Option<LastEstablished>,
+        held: &BTreeSet<u32>,
+    ) -> bool {
         let Some(last) = last else {
             return true;
         };
@@ -1863,7 +2395,22 @@ impl Protect {
         {
             return true;
         }
-        let Some((version, key, _)) = self.key_now().await else {
+        let Some((version, policies)) = self.inputs_now().await else {
+            return true;
+        };
+        let recorded_key = last
+            .kind_version
+            .split_once(KEY_APPARMOR)
+            .map_or(last.kind_version.as_str(), |(key, _)| key);
+        // Every input but the images first: no check pod is made for a
+        // record that is not taken anyway.
+        if !recorded_key.starts_with(&format!("{} {version}{KEY_INPUTS}", super::kind::KIND)) {
+            return true;
+        }
+        let held = self.held_now(held).await;
+        self.images.examine(&held).await;
+        self.images.learn_agent(&held).await;
+        let Some(key) = self.key_of(&version, &policies) else {
             return true;
         };
         let recorded = last
@@ -1886,9 +2433,10 @@ impl Protect {
     }
 
     async fn admission_now(&self) -> Option<(Admission, Vec<ProbeCheck>)> {
-        let held = BTreeSet::new();
-        let uid = self.uids.take(&held)?;
-        Some(probe_admission(self.facts.as_ref(), uid.id(), self.outside).await)
+        // No pod is made on a dry run, so no id is taken for one: the
+        // first of the range is an id the rules admit.
+        let uid = self.uids.range().0;
+        Some(probe_admission(self.facts.as_ref(), uid, self.outside).await)
     }
 
     /// Establishes the protections (C46): the admission rules always; the
@@ -1914,22 +2462,30 @@ impl Protect {
                     Some(key.to_owned())
                 });
             state.attempts = None;
+            // A record is taken only when it is settled, and one with a
+            // failed case of C49 never is ([`profile_fails`]).
             state.apparmor = None;
             state.fault = None;
+            state.observed = Vec::new();
+            state.not_shown = Vec::new();
+            state.admission_unknown = 0;
             state.admission = Some((admission, Instant::now()));
             state.admission_attempts = admission_attempts;
             return;
         }
-        let now = self.key_now().await;
-        let (version, key, policies) = match now {
-            Some((version, key, policies)) => (Some(version), Some(key), policies),
-            None => (self.facts.version().await.ok(), None, Vec::new()),
+        let inputs = self.inputs_now().await;
+        let (version, policies) = match inputs {
+            Some((version, policies)) => (Some(version), Some(policies)),
+            None => (self.facts.version().await.ok(), None),
         };
         // With a rule not in force the answer is known, and with the
         // rules not probed nothing a pod showed would be taken: no pod is
         // made for either.
         let found = if admission == Admission::Enforced {
-            let taken: Option<Vec<BuildUid>> = (0..4).map(|_| self.uids.take(held)).collect();
+            let held = self.held_now(held).await;
+            // The images' ids are inputs of the record.
+            self.images.examine(&held).await;
+            let taken: Option<Vec<BuildUid>> = (0..4).map(|_| self.uids.take(&held)).collect();
             match taken {
                 Some(uids) => {
                     let ids = [uids[0].id(), uids[1].id(), uids[2].id(), uids[3].id()];
@@ -1937,7 +2493,7 @@ impl Protect {
                         self.probes.as_ref(),
                         self.facts.as_ref(),
                         ids,
-                        &policies,
+                        policies.as_deref().unwrap_or(&[]),
                         self.profile == RUNTIME_DEFAULT,
                     )
                     .await;
@@ -1960,6 +2516,9 @@ impl Protect {
         } else {
             PodFindings::default()
         };
+        if let Some(agent) = &found.agent_image {
+            self.images.note_agent(agent);
+        }
         let reports = if found.attempts.is_empty() {
             all_pending(&match (&found.fault, &admission) {
                 (Some(fault), _) => fault.to_string(),
@@ -1969,23 +2528,32 @@ impl Protect {
         } else {
             protections(&found)
         };
+        // A record whose policies could not be read, or with an image
+        // whose id is not known, has no key: it is never taken again.
+        let key = match (&version, &policies) {
+            (Some(version), Some(policies)) => self.key_of(version, policies),
+            _ => None,
+        };
         let mut state = self.state();
         state.version = version;
-        // A record whose policies could not be read has no key: it is
-        // never taken again.
         state.key = key;
         state.established = Some(reports);
         state.attempts = Some(found.attempts);
+        state.observed = found.observed;
+        state.not_shown = found.not_shown;
         state.label = found.label;
         state.apparmor = found.apparmor;
         state.fault = found.fault;
+        state.admission_unknown = 0;
         state.admission = Some((admission, Instant::now()));
         state.admission_attempts = admission_attempts;
     }
 
     /// The housekeeping's part (C46): the admission rules every five
     /// minutes, and the check pods that are past their time. An answer
-    /// that could not be had keeps the last one.
+    /// that could not be had keeps the last one, for
+    /// [`ADMISSION_UNKNOWN_MOST`] probes: then the rules count as not
+    /// probed, and `fs_isolation` and `distinct_identity` are pending.
     pub async fn housekeep(&self) {
         let due = {
             let state = self.state();
@@ -1997,18 +2565,30 @@ impl Protect {
         };
         if due && let Some((admission, attempts)) = self.admission_now().await {
             let mut state = self.state();
+            let unknown = state.admission_unknown + 1;
             match (&admission, &state.admission) {
+                // An answer that could not be had keeps the last one, a
+                // few times: rules that nobody has probed for
+                // [`ADMISSION_UNKNOWN_MOST`] rounds are not known to be
+                // in force any more.
                 (Admission::Unknown(why), Some((last, _)))
-                    if *last != Admission::Unknown(why.clone()) =>
+                    if !matches!(last, Admission::Unknown(_))
+                        && unknown < ADMISSION_UNKNOWN_MOST =>
                 {
                     tracing::warn!(
-                        "the admission rules of a `kubernetes` backend could not be probed; \
-                         the last answer stands: {why}"
+                        "the admission rules of a `kubernetes` backend could not be probed \
+                         ({unknown} of {ADMISSION_UNKNOWN_MOST} times before they count as \
+                         not probed); the last answer stands: {why}"
                     );
                     let last = last.clone();
+                    state.admission_unknown = unknown;
                     state.admission = Some((last, Instant::now()));
                 }
                 _ => {
+                    state.admission_unknown = match &admission {
+                        Admission::Unknown(_) => unknown,
+                        _ => 0,
+                    };
                     if let Admission::NotEnforced(rules) = &admission {
                         tracing::error!("{}", not_constrained(rules));
                     }
@@ -2149,12 +2729,30 @@ impl Facts for KubeFacts {
     fn name_service(&self) -> Option<SocketAddr> {
         name_server(&std::fs::read_to_string("/etc/resolv.conf").ok()?)
     }
+
+    /// The API's service address: what the Hub itself asks, when that is
+    /// an address and not a name.
+    fn api_server(&self) -> Option<SocketAddr> {
+        let cfg = self.client.config();
+        let host = cfg.host.trim_matches(['[', ']']);
+        Some(SocketAddr::new(host.parse().ok()?, cfg.port))
+    }
+
+    fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let connecting = tokio::net::TcpStream::connect(target);
+            matches!(
+                tokio::time::timeout(CONTROL_WAIT, connecting).await,
+                Ok(Ok(_))
+            )
+        })
+    }
 }
 
 /// What piece 6.1-D2 adds to a backend: its protections and its images.
 pub struct Examiner {
     pub protect: Protect,
-    pub images: super::images::Images,
+    pub images: Arc<super::images::Images>,
 }
 
 impl Examiner {
@@ -2171,16 +2769,23 @@ impl Examiner {
     ) -> Examiner {
         let uids = BuildUids::new(build_uids);
         let entry = format!("{settings:?} {space_uids:?} {build_uids:?} {images:?}").into_bytes();
+        let images = Arc::new(super::images::Images::new(
+            images,
+            probes.clone(),
+            uids.clone(),
+            &settings.architecture,
+        ));
         Examiner {
             protect: Protect::new(
                 facts,
-                probes.clone(),
-                uids.clone(),
+                probes,
+                uids,
                 &settings.apparmor_profile,
                 space_uids,
                 entry,
+                images.clone(),
             ),
-            images: super::images::Images::new(images, probes, uids, &settings.architecture),
+            images,
         }
     }
 }

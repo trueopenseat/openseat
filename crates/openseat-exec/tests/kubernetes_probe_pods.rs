@@ -254,6 +254,11 @@ impl Told {
             "open" | "write" => json!({"results": probe[1..].iter().map(|t| {
                 if *t == own { json!({"target": t, "ok": true}) } else { no(t) }
             }).collect::<Vec<_>>()}),
+            "speak" => json!({"results": probe[1..].iter().map(|t| {
+                json!({"target": t, "ok": false, "errno_name": "ETIMEDOUT"})
+            }).collect::<Vec<_>>()}),
+            "cpu" => json!({"cpu_max": "50000 100000"}),
+            "stay" => json!({"term_blocked": true}),
             "signal" if self.signals_refused.load(Ordering::Relaxed) => {
                 json!({"term": {"ok": false, "errno_name": "EACCES"}})
             }
@@ -276,8 +281,8 @@ impl PodProbes for Told {
     fn place(&self, id: &InstanceId) -> PathBuf {
         PathBuf::from(format!("/volume/envs/check-{id}"))
     }
-    fn volume_root(&self) -> PathBuf {
-        PathBuf::from("/volume")
+    fn root_marker(&self) -> PathBuf {
+        PathBuf::from("/volume/.openseat-check")
     }
     fn open<'a>(
         &'a self,
@@ -294,6 +299,7 @@ impl PodProbes for Told {
         Box::pin(async move {
             let mut run = ProbeRun {
                 gone: true,
+                image_id: Some(format!("sha256:{}", "a".repeat(64))),
                 ..ProbeRun::default()
             };
             if let Work::Probes(probes) = &pod.work {
@@ -345,6 +351,12 @@ impl Facts for Told {
     }
     fn name_service(&self) -> Option<SocketAddr> {
         "127.0.0.1:53".parse().ok()
+    }
+    fn api_server(&self) -> Option<SocketAddr> {
+        None
+    }
+    fn reaches(&self, _target: SocketAddr) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
     }
 }
 
@@ -621,4 +633,238 @@ async fn a_database_error_during_a_start_is_no_crash_of_the_application() {
             Duration::from_secs(2),
         )
         .await;
+}
+
+fn results(run: &ProbeRun, mode: &str) -> Vec<Value> {
+    run.answer(mode, 0)
+        .and_then(|a| a["results"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+/// [C20] Through the real launcher: a directory opens (`open` is
+/// `O_RDONLY`), so the directory at the volume's root, which every pod
+/// has as the parent of its mounts, is no target of a probe. What is
+/// probed is the file the Hub writes at the root before the pod is made:
+/// a process that has the whole volume, as a host pod has, opens it, and
+/// a file that is not there is the kernel's `ENOENT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_launcher_opens_a_directory_and_the_roots_marker_where_it_is() {
+    let f = fixture!();
+    let runner = runner(&f);
+    let mut pod = ProbePod::new("instances-a", 170_000, Work::Probes(Vec::new()));
+    pod.own_dir = true;
+    let place = runner.place(&pod.id);
+    let root = runner.root_marker();
+    assert_eq!(root.parent(), Some(f.layout.data_dir()));
+    let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let absent = f.layout.data_dir().join(".openseat-check-absent");
+    pod.work = Work::Probes(vec![vec![
+        "open".to_owned(),
+        text(f.layout.data_dir()),
+        text(place.parent().unwrap()),
+        text(&root),
+        text(&absent),
+    ]]);
+    let opened = runner.open(&pod).await.expect("the pod opens");
+    assert!(
+        root.is_file(),
+        "the Hub wrote the marker before the pod was made"
+    );
+    let run = runner.finish(&pod, opened).await;
+    let open = results(&run, "open");
+    assert_eq!(open.len(), 4, "{:?}", run.answers);
+    for directory in &open[..2] {
+        assert_eq!(directory["ok"], json!(true), "{directory}");
+        assert_eq!(directory["kind"], json!("directory"), "{directory}");
+    }
+    assert_eq!(
+        open[2]["ok"],
+        json!(true),
+        "the whole volume is a host pod's"
+    );
+    assert_eq!(open[2]["kind"], json!("file"), "{}", open[2]);
+    assert_eq!(open[3]["ok"], json!(false));
+    assert_eq!(open[3]["errno_name"], json!("ENOENT"), "{}", open[3]);
+    // The marker stays for the next probe; the pod's own directory goes.
+    assert!(root.is_file() && !place.exists());
+}
+
+/// [C47, §3 P2] Through the real launcher and a real agent: a connection
+/// to a listener is made; one to a port where nothing listens is refused
+/// by the kernel with or without any rule, which is a refusal only
+/// beside a control; and an agent answers nothing to a peer that speaks
+/// without the Hub's certificate, where a listener without one answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_launchers_connections_are_judged_beside_their_controls() {
+    use openseat_exec::kubernetes::protect::{Control, net_verdict, speak_verdict};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let f = fixture!();
+    let runner = runner(&f);
+    // The first pod: its agent is what the second speaks to.
+    let first = ProbePod::new("instances-a", 170_000, Work::Probes(vec![text(&["procs"])]));
+    let first_opened = runner.open(&first).await.expect("the first pod opens");
+    let agent = first_opened.address.expect("its agent's address");
+    // A listener that answers anyone, and a port where nothing listens.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open_port = listener.local_addr().unwrap();
+    let closed_port = {
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        gone.local_addr().unwrap()
+    };
+    let answering = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut line = [0u8; 64];
+                if matches!(stream.read(&mut line).await, Ok(n) if n > 0) {
+                    let _ = stream.write_all(b"{\"type\":\"welcome\"}\n").await;
+                }
+            });
+        }
+    });
+    let second = ProbePod::new(
+        "instances-b",
+        170_001,
+        Work::Probes(vec![
+            vec![
+                "net".to_owned(),
+                open_port.to_string(),
+                closed_port.to_string(),
+                agent.to_string(),
+            ],
+            vec!["speak".to_owned(), agent.to_string(), open_port.to_string()],
+        ]),
+    );
+    let opened = runner.open(&second).await.expect("the second pod opens");
+    let run = runner.finish(&second, opened).await;
+    assert!(run.fault.is_none(), "{:?}", run.fault);
+    let net = results(&run, "net");
+    let spoken = results(&run, "speak");
+    assert_eq!((net.len(), spoken.len()), (3, 2), "{:?}", run.answers);
+    let shown: Control = Ok("the Hub itself".to_owned());
+    let not_shown: Control = Err("nothing is known to listen there".to_owned());
+
+    // A host has no rules: the listener and the agent's port are reached.
+    for reached in [&net[0], &net[2]] {
+        assert_eq!(
+            net_verdict(Some(reached), &shown, "a connection").0,
+            ProbeOutcome::Allowed,
+            "{reached}"
+        );
+    }
+    // Nothing listens: `ECONNREFUSED`, which is what a rule that rejects
+    // gives too. Only the control tells them apart.
+    assert_eq!(net[1]["errno_name"], json!("ECONNREFUSED"), "{}", net[1]);
+    assert_eq!(
+        net_verdict(Some(&net[1]), &not_shown, "a connection").0,
+        ProbeOutcome::Unknown
+    );
+    assert_eq!(
+        net_verdict(Some(&net[1]), &shown, "a connection").0,
+        ProbeOutcome::Refused
+    );
+
+    // The agent: connected to, and no answer but a TLS alert, if any.
+    assert_eq!(spoken[0]["ok"], json!(true), "{}", spoken[0]);
+    let first_byte = spoken[0]["first"].as_str().unwrap_or("");
+    assert!(
+        spoken[0]["received"] == json!(0) || first_byte.starts_with("15"),
+        "{}",
+        spoken[0]
+    );
+    let (outcome, detail) = speak_verdict(Some(&spoken[0]), &shown);
+    assert_eq!(outcome, ProbeOutcome::Refused, "{detail}");
+    // A listener that answers a peer without a certificate is seen.
+    let (outcome, detail) = speak_verdict(Some(&spoken[1]), &shown);
+    assert_eq!(outcome, ProbeOutcome::Allowed, "{detail}: {}", spoken[1]);
+    answering.abort();
+
+    // The agent serves the Hub afterwards as before.
+    let run = runner.finish(&first, first_opened).await;
+    assert!(run.fault.is_none(), "{:?}", run.fault);
+    assert!(run.answer("procs", 0).is_some());
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// Whoever gives up between `open` and `finish` (an establishment whose
+/// future is dropped) leaves a pod that nobody is probing with: its id
+/// leaves the set the sweep spares, and the sweep deletes the pod when it
+/// is past its time, with its directories. Until then the cluster's list
+/// shows the user id it runs as, which no other check pod is given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_pod_that_was_given_up_is_swept() {
+    let f = fixture!();
+    let mut runner = runner(&f);
+    let mut pod = ProbePod::new("instances-a", 170_000, Work::Probes(vec![text(&["procs"])]));
+    pod.own_dir = true;
+    let opened = runner.open(&pod).await.expect("the pod opens");
+    // While it is being probed with it is spared, whatever its age.
+    runner.life = Duration::ZERO;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(runner.sweep().await.unwrap(), 0);
+    drop(opened);
+    assert_eq!(
+        f.cluster.pods().len(),
+        1,
+        "dropping deletes nothing by itself"
+    );
+    assert_eq!(runner.check_pod_uids().await.unwrap().len(), 1);
+    assert_eq!(runner.sweep().await.unwrap(), 1);
+    assert!(f.cluster.pods().is_empty());
+    assert!(!runner.place(&pod.id).exists());
+    assert!(runner.check_pod_uids().await.unwrap().is_empty());
+
+    // A future dropped inside `open` itself.
+    f.cluster.set_faults(Faults {
+        unschedulable: Some("no node fits".to_owned()),
+        ..Default::default()
+    });
+    let pod = ProbePod::new("builds-a", 170_001, Work::Probes(vec![text(&["procs"])]));
+    let opening = tokio::time::timeout(Duration::from_millis(300), runner.open(&pod)).await;
+    assert!(opening.is_err(), "it was still waiting for the pod");
+    f.cluster.set_faults(Faults::default());
+    assert_eq!(f.cluster.pods().len(), 1);
+    assert_eq!(runner.sweep().await.unwrap(), 1);
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// [C58 (c)] `finish` names a workload the launcher could not execute
+/// for its format as `backend.image_wrong_platform`: what an image of
+/// another architecture gives. The launcher is the real one; the program
+/// it is told to run is no program of this machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workload_of_another_format_is_the_wrong_platform() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture!();
+    let cfg = f.config();
+    let creds = HubCredentials::new(
+        f.authorities.clone(),
+        &cfg.member_id,
+        fixture::INSTALLATION,
+        f.life,
+    );
+    // Executable, and neither a program of this architecture nor a
+    // script: the kernel answers `ENOEXEC`.
+    let foreign = f.layout.data_dir().join("foreign-program");
+    std::fs::create_dir_all(f.layout.data_dir()).unwrap();
+    std::fs::write(&foreign, [0x7f, b'E', b'L', b'F', 0, 0, 0, 0]).unwrap();
+    std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut runner = PodRunner::new(
+        f.cluster.clone(),
+        creds,
+        f.layout.clone(),
+        fixture::BACKEND,
+        fixture::INSTALLATION,
+        &cfg.owner_name,
+        Shape::Host { launcher: foreign },
+    );
+    runner.startup = Duration::from_secs(20);
+    runner.poll = Duration::from_millis(20);
+    let pod = ProbePod::new("image", 170_000, Work::Launcher(text(&["selftest"])));
+    let opened = runner.open(&pod).await.expect("the pod opens");
+    let run = runner.finish(&pod, opened).await;
+    assert_eq!(run.exec_failed.as_deref(), Some("ENOEXEC"), "{run:?}");
+    let fault = run.fault.expect("a fault");
+    assert_eq!(fault.reason, reason::IMAGE_WRONG_PLATFORM, "{fault}");
+    assert!(run.answers.is_empty());
+    assert!(run.gone && f.cluster.pods().is_empty());
 }
