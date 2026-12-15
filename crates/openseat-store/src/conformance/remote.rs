@@ -509,13 +509,13 @@ pub async fn a_backend_s_sweep_is_one_row<S: Store>(store: &S) {
     let mut row = RemoteSweep {
         backend: "k1".to_owned(),
         clean_stop: Some("mark-1".to_owned()),
-        allowed: false,
+        allowed: None,
         left: Vec::new(),
     };
     store.set_remote_sweep(&row).await.unwrap();
     assert_eq!(store.remote_sweep("k1").await.unwrap(), Some(row.clone()));
     row.clean_stop = None;
-    row.allowed = true;
+    row.allowed = Some("word".to_owned());
     row.left = vec!["uid-a".to_owned(), "uid-b".to_owned()];
     store.set_remote_sweep(&row).await.unwrap();
     assert_eq!(store.remote_sweep("k1").await.unwrap(), Some(row));

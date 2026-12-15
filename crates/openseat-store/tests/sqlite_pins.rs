@@ -190,7 +190,7 @@ const PINS: &[(&str, usize, &str)] = &[
     (
         "migrations/sqlite/0036_remote_sweeps.sql",
         0,
-        "386427da5eaceeaa95f415c88668e2fbc8659d4ac04b1be0969ebd3f853e55c1",
+        "afa6c5bfd5cb38d942ddf8d34ed47e09fbde7632cc48a8c19a9ee49b9218c865",
     ),
     (
         "src/sqlite/accounts.rs",

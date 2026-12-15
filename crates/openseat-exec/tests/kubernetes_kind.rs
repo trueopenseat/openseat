@@ -11,10 +11,11 @@ use openseat_exec::conformance::{lifecycle, wait_ready};
 use openseat_exec::error::Error as BackendError;
 use openseat_exec::host_pod::Faults;
 use openseat_exec::kubernetes::KubernetesBackend;
+use openseat_exec::remote::cluster::PodFailure;
 use openseat_exec::remote::cluster::{
     ExpectedMount, LABEL_BACKEND, LABEL_INSTALLATION, LABEL_INSTANCE, pod_name,
 };
-use openseat_exec::remote::machine::{SweepGate, reason};
+use openseat_exec::remote::machine::{CrashPoint, SweepGate, reason};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::{InstanceId, SpaceId};
 use openseat_types::remote::{RemoteInstance, RemoteState};
@@ -208,12 +209,15 @@ async fn an_incomplete_list_closes_nothing() {
         c.no_pod_grace = Duration::ZERO;
         c.orphan_age = Duration::ZERO;
         c.orphan_gap = Duration::from_millis(20);
-        c.sweep_start.allowed = true;
+        c.sweep_start.clean_stop = true;
     });
     let i = started(&f, &b).await;
     let j = started(&f, &b).await;
-    // A pod whose row is gone.
     let k = started(&f, &b).await;
+    // A complete list with a row for every pod: the sweep is on.
+    b.housekeeping().await.unwrap();
+    assert_eq!(b.remote().sweep_gate(), SweepGate::Open);
+    // A pod whose row is gone, which the sweep would delete.
     f.records.forget(&k.instance_id);
     f.cluster.set_faults(Faults {
         incomplete_lists: true,
@@ -225,11 +229,15 @@ async fn an_incomplete_list_closes_nothing() {
     }
     assert_eq!(f.cluster.pods().len(), 3, "no pod is deleted");
     assert_eq!(row_of(&f, &i.instance_id).state, RemoteState::Ready);
+    // And a Hub that has seen nothing but such lists has judged nothing.
+    let fresh = f.kind_with(|c| c.sweep_start.clean_stop = true);
+    fresh.housekeeping().await.unwrap();
     assert_eq!(
-        b.remote().sweep_gate(),
+        fresh.remote().sweep_gate(),
         SweepGate::Waiting,
         "nothing is judged"
     );
+    drop(fresh);
     let listed = b.list().await.unwrap();
     assert_eq!(listed.len(), 2, "both rows are answered for: {listed:?}");
     assert!(
@@ -251,7 +259,7 @@ async fn an_incomplete_list_closes_nothing() {
     assert!(b.list().await.is_err(), "unknown is not an empty answer");
     assert_eq!(row_of(&f, &j.instance_id).state, RemoteState::Ready);
     // Complete lists: the row without a pod is closed, and the pod
-    // without a row goes after a second list (the operator allowed it).
+    // without a row goes after a second list (the sweep is on).
     f.cluster.set_faults(Default::default());
     b.housekeeping().await.unwrap();
     assert_eq!(row_of(&f, &j.instance_id).state, RemoteState::Closed);
@@ -328,14 +336,47 @@ async fn after_a_start_on_a_database_that_lacks_rows_running_pods_are_not_delete
     assert_eq!(f.cluster.pods().len(), 2, "a pod that was left is left");
     drop(b);
 
-    // The operator said to stop what is unknown: two complete lists
-    // later it is deleted, and the known instance is untouched.
+    // M1, a restored database: the operator's word says that the
+    // database is the right one, in the place of a clean stop's record,
+    // and says nothing of the pods. A database that carries the word and
+    // lacks a row (a backup taken after the operator's command, restored
+    // later) still meets a pod it does not know, and deletes nothing.
     let b = f.kind_with(|c| {
         c.orphan_age = Duration::ZERO;
         c.orphan_gap = Duration::from_millis(20);
         c.sweep_start.allowed = true;
     });
     for _ in 0..4 {
+        b.housekeeping().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    match b.remote().sweep_gate() {
+        SweepGate::Shut { why, unknown } => {
+            assert!(why.contains("no row"), "{why}");
+            assert_eq!(unknown.len(), 1);
+            assert_eq!(unknown[0].name, lost_pod);
+            assert_eq!(unknown[0].uid, lost_uid);
+            assert!(unknown[0].created_ms > 0);
+            assert_eq!(
+                unknown[0].labels.get(LABEL_INSTANCE).map(String::as_str),
+                Some(lost.instance_id.as_str())
+            );
+        }
+        other => panic!("the operator's word alone opened the gate: {other:?}"),
+    }
+    assert_eq!(f.cluster.pods().len(), 2, "the unknown pod runs on");
+    drop(b);
+
+    // The operator's command stopped what was unknown (`--stop-unknown`
+    // deletes the pods itself): with its word, and no pod without a row,
+    // the gate opens although no clean stop is recorded.
+    f.cluster.vanish(&lost_pod);
+    let b = f.kind_with(|c| {
+        c.orphan_age = Duration::ZERO;
+        c.orphan_gap = Duration::from_millis(20);
+        c.sweep_start.allowed = true;
+    });
+    for _ in 0..2 {
         b.housekeeping().await.unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -429,4 +470,167 @@ async fn a_pod_with_a_mounted_directory_owned_by_root_is_deleted_before_any_secr
         !mark.exists(),
         "the environment was never sent, so the application never ran"
     );
+}
+
+/// Whether a failed start is answered as no crash of the application:
+/// as not made at all, or as one that may have left a pod to stop.
+fn no_crash(error: &openseat_types::error::Error) -> bool {
+    openseat_exec::error::refused_before_start(error)
+        || openseat_exec::error::start_failed_without_crash(error)
+}
+
+/// M2, §6 "Reasons a pod does not start": what the cluster, a node or the
+/// Hub does to a start is no crash of the application, whether or not the
+/// row is closed yet. An API that cannot be reached at the create call
+/// leaves the row `creating` (nothing is known of the pod): the start is
+/// answered as no crash that may have left a pod, and a stop ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_api_that_cannot_be_reached_at_create_is_no_crash_and_is_stopped() {
+    let f = fixture!();
+    let b = f.kind_with(|_| {});
+    f.cluster.set_faults(Faults {
+        unavailable: true,
+        ..Default::default()
+    });
+    let spec = f.harness.spec(&[]);
+    let id = spec.instance_id.clone();
+    let error = b.start(spec).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendRuntimeUnavailable, "{error}");
+    assert!(!reason::counts_as_crash(reason::RUNTIME_UNAVAILABLE));
+    assert!(
+        openseat_exec::error::start_failed_without_crash(&error),
+        "no crash, and a pod may be there: {error}"
+    );
+    assert!(
+        !openseat_exec::error::refused_before_start(&error),
+        "the row is open, so the instance must still be stopped: {error}"
+    );
+    assert_eq!(row_of(&f, &id).state, RemoteState::Creating);
+    // L8: a row whose pod is not made yet is starting, not lost, for as
+    // long as finding pods again would not close it.
+    f.cluster.set_faults(Default::default());
+    let listed = b.list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].status, Status::Starting, "{listed:?}");
+    let iref = openseat_exec::backend::InstanceRef::new(id.clone());
+    b.stop(&iref, Duration::ZERO).await.unwrap();
+    assert_eq!(row_of(&f, &id).state, RemoteState::Closed);
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// M2: a pod the cluster cannot place in the start's time, and a pod a
+/// node refuses for its AppArmor profile, close the row with the reason
+/// and are answered as not made; where the pod could not be deleted the
+/// row stays open and the answer says a pod may be left. Neither is a
+/// crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_time_out_and_an_apparmor_refusal_are_no_crash() {
+    let f = fixture!();
+    let b = f.kind_with(|c| c.startup_timeout = Duration::from_millis(300));
+    // The time-out.
+    f.cluster.set_faults(Faults {
+        unschedulable: Some("0/3 nodes are available".to_owned()),
+        ..Default::default()
+    });
+    let spec = f.harness.spec(&[]);
+    let id = spec.instance_id.clone();
+    let error = b.start(spec).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendNoCapacity, "{error}");
+    assert!(
+        openseat_exec::error::refused_before_start(&error),
+        "{error}"
+    );
+    assert_eq!(row_of(&f, &id).state, RemoteState::Closed);
+    assert_eq!(row_of(&f, &id).reason.as_deref(), Some(reason::NO_CAPACITY));
+    // The same, and the pod cannot be deleted: the row is not closed.
+    f.cluster.set_faults(Faults {
+        unschedulable: Some("0/3 nodes are available".to_owned()),
+        fail_delete: true,
+        ..Default::default()
+    });
+    let spec = f.harness.spec(&[]);
+    let id = spec.instance_id.clone();
+    let error = b.start(spec).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendNoCapacity, "{error}");
+    assert!(
+        openseat_exec::error::start_failed_without_crash(&error),
+        "{error}"
+    );
+    assert_eq!(row_of(&f, &id).state, RemoteState::Stopping);
+    f.cluster.set_faults(Default::default());
+    b.stop(
+        &openseat_exec::backend::InstanceRef::new(id.clone()),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(row_of(&f, &id).state, RemoteState::Closed);
+    // The AppArmor profile is not loaded on the node.
+    f.cluster.set_faults(Faults {
+        fail_pods: Some(PodFailure::Runtime(
+            "node n1: the AppArmor profile openseat-content-1 is not loaded".to_owned(),
+        )),
+        ..Default::default()
+    });
+    let spec = f.harness.spec(&[]);
+    let id = spec.instance_id.clone();
+    let error = b.start(spec).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendRuntimeUnavailable, "{error}");
+    assert!(error.message.contains("AppArmor"), "{error}");
+    assert!(no_crash(&error), "{error}");
+    assert_eq!(
+        row_of(&f, &id).reason.as_deref(),
+        Some(reason::RUNTIME_UNAVAILABLE)
+    );
+    f.cluster.set_faults(Default::default());
+    assert!(f.cluster.pods().is_empty(), "no pod is left behind");
+    // The application's own end at its start stays its crash.
+    let mut spec = f.harness.spec(&[]);
+    spec.command = vec!["/nonexistent/program".to_owned()];
+    let error = b.start(spec).await.unwrap_err();
+    assert!(!no_crash(&error), "{error}");
+}
+
+/// L8: `list` answers for every row or fails. A row that cannot be read
+/// is not left out, which would say its instance is not there; and a row
+/// written before its pod (§6 step 1) is starting within the time that
+/// finding pods again gives it, and lost after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_fails_on_a_row_it_cannot_read_and_a_row_before_its_pod_is_starting() {
+    let f = fixture!();
+    let b = f.kind_with(|_| {});
+    let i = started(&f, &b).await;
+    f.records.fail_reads(true);
+    let error = b.list().await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageDatabaseUnavailable, "{error}");
+    f.records.fail_reads(false);
+    assert_eq!(b.list().await.unwrap().len(), 1);
+    b.stop(&i, Duration::from_secs(5)).await.unwrap();
+
+    // The Hub stops between the mark of the asking and the create call.
+    b.remote().crash_at(Some(CrashPoint::AfterAsked));
+    let spec = f.harness.spec(&[]);
+    let id = spec.instance_id.clone();
+    b.start(spec).await.unwrap_err();
+    b.remote().crash_at(None);
+    let row = row_of(&f, &id);
+    assert_eq!(row.state, RemoteState::Creating);
+    assert_eq!(row.pod_uid, None);
+    assert!(f.cluster.pods().is_empty());
+    let iref = openseat_exec::backend::InstanceRef::new(id.clone());
+    assert_eq!(b.status(&iref).await.unwrap(), Status::Starting);
+    let listed = b.list().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].status, Status::Starting, "{listed:?}");
+    // Past the time a row may be without a pod, it is lost.
+    let late = f.kind_with(|c| c.no_pod_grace = Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(
+        late.status(&iref).await.unwrap(),
+        Status::Exited {
+            code: None,
+            reason: ExitReason::Lost
+        }
+    );
+    late.stop(&iref, Duration::ZERO).await.unwrap();
 }

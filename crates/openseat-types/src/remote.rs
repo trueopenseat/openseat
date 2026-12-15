@@ -286,9 +286,13 @@ pub struct RemoteSweep {
     /// The mark of the last orderly stop: written by the Hub that stops,
     /// here and outside the database, and cleared by the Hub that starts.
     pub clean_stop: Option<String>,
-    /// The operator turned the sweep on for the next start (`openseat-hub
-    /// backend sweep`); that start clears it.
-    pub allowed: bool,
+    /// The operator's word that this database is the right one although no
+    /// clean stop is recorded (`openseat-hub backend sweep`): a value the
+    /// command writes here and outside the database, as the mark of a stop
+    /// is written, and that the next start compares and clears. A database
+    /// restored from a backup taken after the command has no file that
+    /// matches.
+    pub allowed: Option<String>,
     /// The UIDs of the pods the operator chose to leave.
     pub left: Vec<String>,
 }

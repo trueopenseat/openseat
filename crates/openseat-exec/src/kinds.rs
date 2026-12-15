@@ -31,6 +31,9 @@ pub struct RemoteParts {
     /// pods without a row at this start (C35). A backend that is not
     /// named starts with the sweep shut.
     pub sweeps: BTreeMap<String, crate::remote::machine::SweepStart>,
+    /// Where each backend that is made puts the gate of its sweep, for
+    /// whoever shows it (`admin status`).
+    pub gates: crate::remote::machine::SweepGates,
     /// How the cluster's API is reached. `None`: as a pod of the cluster
     /// reaches it, with its service account.
     pub api: Option<crate::kubernetes::ApiConfig>,
@@ -291,8 +294,7 @@ fn kubernetes(
     let Some(parts) = remote else {
         return Err(format!(
             "the backend `{name}` is of kind `kubernetes`, which only a running Hub makes: it \
-             needs the Hub's database and its agent authority (`openseat-hub check` does not \
-             look at such a backend yet)"
+             needs the Hub's database and its agent authority"
         ));
     };
     let cluster = kube_cluster(entry, layout, parts.api.as_ref())?;
@@ -317,7 +319,7 @@ fn kubernetes(
         &parts.installation,
         DEFAULT_CERT_LIFE,
     );
-    Ok(kind::KubernetesBackend::new(
+    let backend = kind::KubernetesBackend::new(
         layout.clone(),
         kind::OnCluster {
             cluster,
@@ -331,7 +333,9 @@ fn kubernetes(
         creds,
         cfg,
         observe,
-    ))
+    );
+    parts.gates.add(name, backend.remote());
+    Ok(backend)
 }
 
 /// The settings of the `podman` kind for `entry`, as [`make`] builds it
@@ -671,6 +675,7 @@ mod tests {
             member_id: "member-1".to_owned(),
             owner_name: "hub-0".to_owned(),
             sweeps: BTreeMap::new(),
+            gates: crate::remote::machine::SweepGates::default(),
             // No cluster is asked: the address is of the documentation's
             // range.
             api: Some(crate::kubernetes::ApiConfig::plain("192.0.2.1", 1, "")),
@@ -718,6 +723,14 @@ mod tests {
             assert_eq!(report.instances.is_present(), lasting, "{report:?}");
         }
         assert!(!caps.unprotected());
+        // C50: each pod counts the agent's memory in `max_memory`.
+        assert_eq!(caps.instance_memory, 64 * 1024 * 1024);
+        // The gate of the backend's sweep is where the Hub shows it from.
+        assert_eq!(
+            parts.gates.get("here"),
+            Some(crate::remote::machine::SweepGate::Waiting)
+        );
+        assert_eq!(parts.gates.get("none"), None);
 
         // Each of the three alone is refused, on this kind and on another.
         for strip in 0..3 {

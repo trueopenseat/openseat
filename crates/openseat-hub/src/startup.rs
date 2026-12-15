@@ -767,6 +767,7 @@ async fn remote_parts(
         member_id,
         owner_name,
         sweeps,
+        gates: openseat_exec::remote::machine::SweepGates::default(),
         api: None,
     }))
 }
@@ -783,7 +784,10 @@ pub(crate) type Made = (BackendConfig, Arc<dyn KindBackend>);
 /// `observe` is set by `openseat-hub check`: kinds then check and probe,
 /// and remove nothing (C134(4)). `remote` is what a kind whose instances
 /// run elsewhere needs of a running Hub (stage 6); without it such a kind
-/// is not made.
+/// is not made. `check` has none to give: the entries of such kinds are
+/// then left out of what is made, and `check` says of each that it was
+/// not examined ([`crate::check`]), which is no fault of the
+/// configuration.
 pub(crate) fn make_backends(
     config: &HubConfig,
     layout: &Layout,
@@ -801,6 +805,9 @@ pub(crate) fn make_backends(
     let mut given: HashMap<String, Arc<dyn KindBackend>> = given.into_iter().collect();
     let mut made = Vec::new();
     for entry in kinds::entries(config) {
+        if observe && remote.is_none() && kinds::runs_elsewhere(entry) {
+            continue;
+        }
         let backend = match given.remove(&entry.name) {
             Some(backend) if kinds::given_by_test(entry) => backend,
             Some(_) => {
@@ -1038,6 +1045,10 @@ async fn build_app(
         // its authority, who it is, and what the last stop and the
         // operator said of the sweep of pods without a row (C35).
         let remote = remote_parts(&config, &layout, &store, &holding).await?;
+        let sweep_gates = remote
+            .as_ref()
+            .map(|parts| parts.gates.clone())
+            .unwrap_or_default();
         let made = make_backends(
             &config,
             &layout,
@@ -1466,6 +1477,7 @@ async fn build_app(
             notifications,
             hub_sockets,
             socket_backends,
+            sweep_gates,
             integrations,
             hub_origin: config::hub_origin(&config),
             // Refuses a start whose dashboard host is an address of a space.

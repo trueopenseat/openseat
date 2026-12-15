@@ -2652,7 +2652,7 @@ async fn call(store: &PgStore, method: &str) {
             .set_remote_sweep(&openseat_store::model::RemoteSweep {
                 backend: "b".to_owned(),
                 clean_stop: Some("mark".to_owned()),
-                allowed: true,
+                allowed: Some("word".to_owned()),
                 left: vec!["u".to_owned()],
             })
             .await

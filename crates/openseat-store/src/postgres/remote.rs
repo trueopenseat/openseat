@@ -51,11 +51,10 @@ fn remote_from(row: &PgRow) -> StoreResult<RemoteInstance> {
 
 fn sweep_from(row: &PgRow) -> StoreResult<RemoteSweep> {
     let left: String = get(row, "left_pods")?;
-    let allowed: i64 = get(row, "allowed")?;
     Ok(RemoteSweep {
         backend: get(row, "backend")?,
         clean_stop: get(row, "clean_stop")?,
-        allowed: allowed != 0,
+        allowed: get(row, "allowed")?,
         left: left
             .split(',')
             .filter(|t| !t.is_empty())
@@ -345,7 +344,7 @@ impl RemoteRepo for PgStore {
                 )
                 .bind(&row.backend)
                 .bind(&row.clean_stop)
-                .bind(i64::from(row.allowed))
+                .bind(&row.allowed)
                 .bind(row.left.join(",")),
             )
             .await?;

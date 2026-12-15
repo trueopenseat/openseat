@@ -202,6 +202,65 @@ async fn a_start_a_kind_refused_before_it_made_anything_is_no_crash() {
     assert!(h.live(app.space).is_empty());
 }
 
+/// Stage 6, §6 "Reasons a pod does not start": a start that failed for a
+/// reason that is not the application's (the cluster's API could not be
+/// reached at the create call, the pod did not start in its time, a node
+/// refused it for its AppArmor profile) is no crash, also where the
+/// backend could not say that nothing is left of it. It feeds no
+/// crash-loop count and the space does not back off; the candidate fails
+/// with the reason's own code; and the instance is stopped on the
+/// backend, since a pod may remain. Mutation caught: the kind's mark not
+/// read (each start then counts as `instance.exited_at_start`, and five
+/// of them put the space into its crash loop).
+#[tokio::test]
+async fn a_start_that_failed_for_the_clusters_reasons_is_no_crash_and_is_stopped() {
+    let reasons = [
+        (
+            ErrorCode::BackendRuntimeUnavailable,
+            "backend.runtime_unavailable: the cluster's API cannot be reached",
+        ),
+        (
+            ErrorCode::BackendNoCapacity,
+            "backend.no_capacity: 0/3 nodes are available",
+        ),
+        (
+            ErrorCode::BackendRuntimeUnavailable,
+            "backend.runtime_unavailable: node n1: the AppArmor profile is not loaded",
+        ),
+    ];
+    for (code, message) in reasons {
+        let h = Hub::new();
+        let app = App::request();
+        for _ in 0..5 {
+            h.fake.push_behaviour(Behaviour::StartFails(
+                openseat_exec::error::mark_start_no_crash(Error::new(code, message)),
+            ));
+        }
+        for bundle in ["h1", "h2", "h3", "h4", "h5"] {
+            let change = h.d.set_spec(app.space, app.spec(bundle), Gate::Deploy);
+            h.settle().await;
+            let failure = change.wait().await.unwrap_err();
+            assert_eq!(failure.code, code, "{failure:?}");
+            assert_ne!(failure.reason, Some(ErrorCode::InstanceExitedAtStart));
+        }
+        assert!(h.events.of("instance.crashed").is_empty(), "{message}");
+        assert!(h.events.of("space.crash_loop").is_empty(), "{message}");
+        let failed = h.events.of("instance.start_failed");
+        assert_eq!(failed.len(), 5, "{message}");
+        assert!(failed.iter().all(|event| event.reason == Some(code)));
+        // Each was stopped on the backend, and none is left.
+        assert_eq!(h.starts(), 5, "{message}");
+        assert_eq!(h.stops().len(), 5, "{message}: {:?}", h.stops());
+        assert!(h.live(app.space).is_empty(), "{message}");
+        h.check(app.space);
+        // The space is not backing off: the next change starts and serves.
+        let change = h.d.set_spec(app.space, app.spec("h6"), Gate::Deploy);
+        h.settle().await;
+        change.wait().await.unwrap();
+        assert_eq!(h.in_state(app.space, InstanceState::Ready).len(), 1);
+    }
+}
+
 /// C148(1), C149(1): while the backend's kind refuses its runtime, a
 /// start it refuses on that ground made nothing: no crash at start, no
 /// crash-loop count, and the candidate fails with the refusal's own code.

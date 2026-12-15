@@ -87,6 +87,7 @@ mod mem {
     struct Inner {
         rows: BTreeMap<String, RemoteInstance>,
         pods: BTreeMap<String, MemberPod>,
+        unreadable: bool,
     }
 
     impl MemRecords {
@@ -122,6 +123,12 @@ mod mem {
             self.lock().rows.remove(&id.to_string());
         }
 
+        /// Makes every read of one row fail, as a database that does not
+        /// answer; the list of rows still answers.
+        pub fn fail_reads(&self, on: bool) {
+            self.lock().unreadable = on;
+        }
+
         /// A copy of every row.
         pub fn rows(&self) -> Vec<RemoteInstance> {
             let mut rows: Vec<_> = self.lock().rows.values().cloned().collect();
@@ -146,7 +153,16 @@ mod mem {
         }
 
         fn get<'a>(&'a self, id: &'a InstanceId) -> BoxFuture<'a, Result<Option<RemoteInstance>>> {
-            Box::pin(async move { Ok(self.lock().rows.get(&id.to_string()).cloned()) })
+            Box::pin(async move {
+                let g = self.lock();
+                if g.unreadable {
+                    return Err(openseat_types::error::Error::new(
+                        openseat_types::error::ErrorCode::StorageDatabaseUnavailable,
+                        "the database does not answer",
+                    ));
+                }
+                Ok(g.rows.get(&id.to_string()).cloned())
+            })
         }
 
         fn list<'a>(

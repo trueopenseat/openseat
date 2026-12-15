@@ -14,8 +14,12 @@
 //! the message: environments as build pods and the spaces' directories
 //! (6.1-D3), runs (6.2-A). The probes of the protections and the images'
 //! check pods are piece 6.1-D2's: until then every protection but
-//! `survives_hub_restart` is `Pending`, so a backend of this kind meets no
-//! requirement and serves nothing.
+//! `survives_hub_restart` is `Pending`. A pending protection does not
+//! stop a start (the set of backends refuses one that is missing or
+//! partial, and lets a pending one through), so the kind refuses content
+//! itself: `start` on a cluster is refused (`not_established`) while a
+//! protection of the instances' column is pending. Piece 6.1-D2 lifts the
+//! refusal by establishing the protections; nothing here changes then.
 
 use super::client::ApiClient;
 use super::cluster::KubeCluster;
@@ -27,11 +31,12 @@ use crate::backend::{
     Protection, ProtectionReport, ReplaceCheck, RunRef, Status, Storage,
 };
 use crate::env::{ResolveRequest, Resolved};
-use crate::error::{mark_not_started, unsupported_here};
+use crate::error::{mark_not_started, mark_start_no_crash, unsupported_here};
 use crate::logs::LogStream;
 use crate::remote::authority::HubCredentials;
 use crate::remote::cluster::{Cluster, Expected, ExpectedMount, PodPlan, PodShape};
-use crate::remote::machine::{Remote, RemoteConfig, reason};
+pub use crate::remote::machine::without_volume_paths;
+use crate::remote::machine::{Remote, RemoteConfig, reason, reason_of};
 use crate::remote::records::{Holders, RemoteRecords};
 use crate::set::Records;
 use openseat_types::api::images::ImageState;
@@ -45,6 +50,7 @@ use openseat_types::remote::RemoteState;
 use openseat_types::settings::Network;
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -132,27 +138,15 @@ fn reported_architecture(configured: &str) -> String {
     }
 }
 
-/// Takes the paths of the volume out of a message (C39): everything from
-/// the data directory to the next blank, quote, bracket, comma or colon.
-pub fn without_volume_paths(message: &str, data_dir: &Path) -> String {
-    let Some(root) = data_dir.to_str().filter(|r| r.len() > 1) else {
-        return message.to_owned();
-    };
-    let mut out = String::with_capacity(message.len());
-    let mut rest = message;
-    while let Some(at) = rest.find(root) {
-        out.push_str(&rest[..at]);
-        out.push_str("(a path of the volume)");
-        let after = &rest[at + root.len()..];
-        let end = after
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | ',' | ':')
-            })
-            .unwrap_or(after.len());
-        rest = &after[end..];
-    }
-    out.push_str(rest);
-    out
+/// Why a directory of the volume is not mounted (C55), in two texts:
+/// what an operator reads in the Hub's log, with the path and the ids,
+/// and what may reach a user, which names neither.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotMade {
+    /// For the Hub's log only.
+    pub detail: String,
+    /// For the refusal: no path of the Hub and no id of the host.
+    pub said: &'static str,
 }
 
 /// A directory of the volume as a pod will mount it, looked at on the
@@ -160,38 +154,87 @@ pub fn without_volume_paths(message: &str, data_dir: &Path) -> String {
 /// mounts it; one that is missing would be made by the node, as root, and
 /// one of another owner or group was not made by the Hub. Either is
 /// refused, and no pod is asked for.
+///
+/// `root` is the data directory, the operator's own; `path` lies beneath
+/// it, where content writes. From `root` down every name is opened in the
+/// directory before it and no link is followed, so that what is looked at
+/// is the directory a pod's `subPath` would name and not what a link in
+/// its place points to.
 pub fn made_by_the_hub(
+    root: &Path,
     path: &Path,
     hub_uid: u32,
     volume_group: u32,
-) -> std::result::Result<ExpectedMount, String> {
+) -> std::result::Result<ExpectedMount, NotMade> {
+    use rustix::io::Errno;
     let shown = path.display();
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            format!("the directory {shown} is not there: the Hub makes it before a pod mounts it")
-        } else {
-            format!("the directory {shown} cannot be looked at: {e}")
-        }
+    let not = |said: &'static str, detail: String| NotMade { detail, said };
+    let names = path
+        .strip_prefix(root)
+        .ok()
+        .filter(|rest| {
+            rest.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        })
+        .filter(|rest| !rest.as_os_str().is_empty());
+    let Some(names) = names else {
+        return Err(not(
+            "is not a directory of the volume",
+            format!("{shown} is not beneath {}", root.display()),
+        ));
+    };
+    let top = std::fs::File::open(root).map_err(|e| {
+        not(
+            "cannot be looked at",
+            format!(
+                "the data directory {} cannot be opened: {e}",
+                root.display()
+            ),
+        )
     })?;
-    if !meta.file_type().is_dir() {
-        return Err(format!("{shown} is not a directory"));
-    }
-    if meta.uid() != hub_uid || meta.gid() != volume_group {
-        return Err(format!(
-            "the directory {shown} belongs to {}:{} and not to {hub_uid}:{volume_group}: the \
-             Hub did not make it",
-            meta.uid(),
-            meta.gid()
+    let dir = crate::podman::transfer::open_dir_beneath_no_links(top.as_fd(), names).map_err(
+        |e| match e {
+            Errno::NOENT => not(
+                "is not there: the Hub makes it before a pod mounts it",
+                format!("the directory {shown} is not there"),
+            ),
+            Errno::NOTDIR | Errno::LOOP => not(
+                "is not a directory, or a link is on the way to it",
+                format!("{shown} is not a directory, or a link is on the way to it"),
+            ),
+            e => not(
+                "cannot be looked at",
+                format!("the directory {shown} cannot be looked at: {e}"),
+            ),
+        },
+    )?;
+    let stat = rustix::fs::fstat(&dir).map_err(|e| {
+        not(
+            "cannot be looked at",
+            format!("the directory {shown} cannot be looked at: {e}"),
+        )
+    })?;
+    if stat.st_uid != hub_uid || stat.st_gid != volume_group {
+        return Err(not(
+            "has another owner or group than the Hub gives its directories: the Hub did not \
+             make it",
+            format!(
+                "the directory {shown} belongs to {}:{} and not to {hub_uid}:{volume_group}",
+                stat.st_uid, stat.st_gid
+            ),
         ));
     }
-    let path = path
-        .to_str()
-        .ok_or_else(|| format!("{shown} is not a path a pod can name"))?;
+    let Some(path) = path.to_str() else {
+        return Err(not(
+            "has a name a pod cannot use",
+            format!("{shown} is not a path a pod can name"),
+        ));
+    };
     Ok(ExpectedMount {
         path: path.to_owned(),
-        owner_uid: meta.uid(),
-        owner_gid: meta.gid(),
-        mode: meta.mode() & 0o7777,
+        owner_uid: stat.st_uid,
+        owner_gid: stat.st_gid,
+        mode: stat.st_mode & 0o7777,
     })
 }
 
@@ -220,8 +263,10 @@ fn names_under<'a>(layout: &Layout, path: &'a Path) -> Option<Vec<&'a str>> {
 }
 
 impl OnCluster {
-    /// The registry reference of the image a spec names: by an image's
-    /// configured name or reference, or itself a reference by digest.
+    /// The registry reference of the image a spec names, by a configured
+    /// image's name or reference. Only the operator's images run (C3): a
+    /// reference that `[[images]]` does not hold is refused, also one by
+    /// digest.
     fn image_of(&self, spec: &InstanceSpec) -> std::result::Result<String, String> {
         let Some(named) = spec.image.as_deref().filter(|i| !i.is_empty()) else {
             return Err("the instance names no image, and a pod runs in one".to_owned());
@@ -232,9 +277,6 @@ impl OnCluster {
             .find(|i| i.name == named || i.reference == named)
         {
             return Ok(image.reference.clone());
-        }
-        if named.contains("@sha256:") {
-            return Ok(named.to_owned());
         }
         Err(format!("`{named}` is none of the configured images"))
     }
@@ -247,14 +289,26 @@ impl OnCluster {
         spec: &InstanceSpec,
     ) -> std::result::Result<Vec<Mount>, String> {
         let id = spec.instance_id.as_str();
+        let own = spec.space_id.to_string();
         let outside = |what: &str, path: &Path| {
             format!(
                 "{what} {} is not where the volume has such a directory",
                 path.display()
             )
         };
+        // A pod mounts its own space's directories and no other's: what
+        // keeps spaces apart on the volume is the mounts (C20).
+        let foreign = |what: &str, path: &Path| {
+            format!(
+                "{what} {} is another space's and not a directory of the space {own}",
+                path.display()
+            )
+        };
         let mut mounts = Vec::new();
         match names_under(layout, &spec.bundle_path).as_deref() {
+            Some(["bundles", space, _]) if *space != own => {
+                return Err(foreign("the bundle", &spec.bundle_path));
+            }
             Some(["bundles", space, bundle]) => {
                 mounts.push(Mount::bundle(space, bundle, &spec.bundle_path));
             }
@@ -267,6 +321,9 @@ impl OnCluster {
             }
         }
         match names_under(layout, &spec.space_data_path).as_deref() {
+            Some(["spaces", space, "data"]) if *space != own => {
+                return Err(foreign("the space's data", &spec.space_data_path));
+            }
             Some(["spaces", space, "data"]) => {
                 mounts.push(Mount::space_data(space, &spec.space_data_path));
             }
@@ -280,12 +337,57 @@ impl OnCluster {
     /// ask the cluster for. Every refusal here is made before anything.
     async fn plan(&self, layout: &Layout, spec: &InstanceSpec) -> Result<PodPlan> {
         let settings = self.cluster.settings();
+        let id = &spec.instance_id;
+        // What reaches a user names no path of the Hub and no id of the
+        // host; the whole of it is in the Hub's log (C39).
+        let mismatch = |said: String, detail: &str| {
+            tracing::warn!(
+                instance = %id,
+                space = %spec.space_id,
+                "the start is refused as {}: {detail}",
+                reason::VOLUME_MISMATCH
+            );
+            refusal(reason::VOLUME_MISMATCH, said)
+        };
         let image = self
             .image_of(spec)
             .map_err(|why| refusal(reason::IMAGE_MISSING, why))?;
-        let mounts = self
-            .mounts_of(layout, spec)
-            .map_err(|why| refusal(reason::VOLUME_MISMATCH, why))?;
+        let mounts = self.mounts_of(layout, spec).map_err(|why| {
+            mismatch(
+                "a directory of the instance is not where the volume has such a directory, \
+                 or is another space's"
+                    .to_owned(),
+                &why,
+            )
+        })?;
+        // C55: every directory the pod mounts is the Hub's own making, or
+        // the pod is not asked for; and the agent must report each as it
+        // is here. Looked at before anything is made or taken for the
+        // instance: a start that is refused here leaves no user id held
+        // and no directory behind.
+        let made = |mount: &Mount| {
+            made_by_the_hub(
+                layout.data_dir(),
+                mount.path(),
+                self.hub_uid,
+                settings.volume_group,
+            )
+            .map_err(|not| {
+                mismatch(
+                    format!(
+                        "the directory `{}` of the volume {}",
+                        mount.sub_path(),
+                        not.said
+                    ),
+                    &not.detail,
+                )
+            })
+        };
+        let logs = log_dir(layout, id);
+        let mut expected = Vec::with_capacity(mounts.len());
+        for mount in mounts.iter().filter(|m| m.path() != logs) {
+            expected.push(made(mount)?);
+        }
         let (first, last) = self.space_uids;
         let uid = self
             .records
@@ -298,26 +400,16 @@ impl OnCluster {
                     format!("every user id of {first}-{last} is held by a space"),
                 ))
             })?;
-        let id = &spec.instance_id;
-        let logs = log_dir(layout, id);
+        // The one directory the Hub makes here, last, and looks at as at
+        // the others.
         make_log_dir(&logs, settings.volume_group).map_err(|e| {
-            refusal(
-                reason::VOLUME_MISMATCH,
-                format!(
-                    "the directory of the instance's log, {}, cannot be made: {e}",
-                    logs.display()
-                ),
+            mismatch(
+                "the directory of the instance's log cannot be made".to_owned(),
+                &format!("{} cannot be made: {e}", logs.display()),
             )
         })?;
-        // C55: every directory the pod mounts is the Hub's own making, or
-        // the pod is not asked for; and the agent must report each as it
-        // is here.
-        let mut expected = Vec::with_capacity(mounts.len());
-        for mount in &mounts {
-            expected.push(
-                made_by_the_hub(mount.path(), self.hub_uid, settings.volume_group)
-                    .map_err(|why| refusal(reason::VOLUME_MISMATCH, why))?,
-            );
+        for mount in mounts.iter().filter(|m| m.path() == logs) {
+            expected.push(made(mount)?);
         }
         let profile = settings.apparmor_profile.as_str();
         let content = Content {
@@ -387,6 +479,7 @@ impl KubernetesBackend {
         // Pods with the Hub's labels and no row are this kind's to delete,
         // behind the gate of C35.
         cfg.sweep_orphans = !observe;
+        cfg.volume_root = Some(layout.data_dir().to_owned());
         let for_logs = layout.clone();
         let cluster: Arc<dyn Cluster> = on.cluster.clone();
         let remote = Remote::new(cfg, cluster, records, holders, creds, move |id| {
@@ -416,6 +509,7 @@ impl KubernetesBackend {
         mut cfg: RemoteConfig,
     ) -> Self {
         cfg.sweep_orphans = true;
+        cfg.volume_root = Some(layout.data_dir().to_owned());
         let for_logs = layout.clone();
         let remote = Remote::new(cfg, cluster, records, holders, creds, move |id| {
             crate::host_pod::log_dir(&for_logs, id).join(openseat_agent::logs::LOG_NAME)
@@ -462,7 +556,8 @@ impl KubernetesBackend {
     }
 
     /// `start` with the plan given: a test plans what the pod will not
-    /// be.
+    /// be. The Hub starts content through [`Backend::start`] only, which
+    /// refuses it while the protections are not established.
     pub async fn start_planned(&self, spec: InstanceSpec, plan: PodPlan) -> Result<InstanceRef> {
         let id = spec.instance_id.clone();
         match self.remote.start(&spec, plan).await {
@@ -471,33 +566,59 @@ impl KubernetesBackend {
         }
     }
 
-    /// A start that failed for one of §6's reasons, with its row closed
-    /// and its pod deleted, left nothing started and is no crash of the
-    /// application. A listener the application opened and an exit at
-    /// start are the application's own; anything else may have left a
-    /// pod, and is answered as it is so that the instance is stopped.
-    async fn start_error(&self, id: &InstanceId, error: Error) -> Error {
-        let the_reasons = matches!(
-            error.code,
-            ErrorCode::BackendNoCapacity
-                | ErrorCode::BackendImageMissing
-                | ErrorCode::BackendForbidden
-                | ErrorCode::BackendPodMutated
-                | ErrorCode::BackendImageWrongPlatform
-                | ErrorCode::BackendImageChanged
-                | ErrorCode::BackendVolumeMismatch
-                | ErrorCode::BackendPodEvicted
-                | ErrorCode::BackendAuthorityRotated
-                | ErrorCode::BackendEpochAhead
-        );
-        if !the_reasons {
+    /// What a failed start answers (§6, "Reasons a pod does not start").
+    /// Two things are said of it, and apart. Whether it counts as a crash
+    /// of the application is the reason's own ([`reason::counts_as_crash`]):
+    /// a listener the application opened and an exit at start do, and no
+    /// reason of the cluster, the node or the Hub does, whether or not
+    /// its row is closed yet. Whether a pod may be left is the row's: a
+    /// row that is closed, or was never written, has none, and the start
+    /// is answered as not made; any other may have one, and the answer
+    /// says so, so that the instance is stopped and no crash is counted.
+    async fn start_error(&self, id: &InstanceId, mut error: Error) -> Error {
+        error.message = without_volume_paths(&error.message, self.layout.data_dir());
+        let not_a_crash = reason_of(error.code).is_some_and(|why| !reason::counts_as_crash(why));
+        if !not_a_crash {
             return error;
         }
         match self.remote.records().get(id).await {
             Ok(None) => mark_not_started(error),
             Ok(Some(row)) if row.state == RemoteState::Closed => mark_not_started(error),
-            _ => error,
+            _ => mark_start_no_crash(error),
         }
+    }
+
+    /// Why this backend starts no content now, if it does not (C13, C19).
+    /// A protection that is `Pending` is not refused by the set of
+    /// backends, which lets a start through while a probe is under way;
+    /// here nothing has probed at all, and content would run on a cluster
+    /// nobody examined. So the kind refuses by itself while a protection
+    /// of the instances' column is pending. Piece 6.1-D2 establishes the
+    /// protections with its probes, and this refusal ends with the last
+    /// pending one; the tests' host pods run no content of anyone and are
+    /// not refused.
+    fn not_established(&self) -> Option<Error> {
+        if matches!(self.mode, Mode::Cluster(_)) {
+            let pending: Vec<&str> = self
+                .declared()
+                .protections
+                .iter()
+                .filter(|report| matches!(report.instances, Established::Pending { .. }))
+                .map(|report| report.protection.as_str())
+                .collect();
+            if !pending.is_empty() {
+                return Some(mark_not_started(Error::new(
+                    ErrorCode::IsolationProtectionMissing,
+                    format!(
+                        "the `kubernetes` kind starts no content yet: its protections ({}) \
+                         are not established, and this version has no probes that establish \
+                         them (piece 6.1-D2)",
+                        pending.join(", ")
+                    ),
+                )));
+            }
+        }
+        None
     }
 
     /// The declarations of §1. The probes are piece 6.1-D2's: until they
@@ -510,26 +631,33 @@ impl KubernetesBackend {
         let lasting = Established::Derived {
             from: "pods are the cluster's, and their rows are in the database".to_owned(),
         };
+        // What follows from the rows follows for what has rows: this
+        // piece records instances. Builds and runs are pods of later
+        // pieces (6.1-D3, 6.2-A), and nothing is derived for them yet.
         let protections = Protection::ALL
             .into_iter()
-            .map(|protection| {
-                let state = if protection == Protection::SurvivesHubRestart {
-                    &lasting
+            .map(|protection| ProtectionReport {
+                protection,
+                instances: if protection == Protection::SurvivesHubRestart {
+                    lasting.clone()
                 } else {
-                    &pending
-                };
-                ProtectionReport {
-                    protection,
-                    instances: state.clone(),
-                    builds: state.clone(),
-                    runs: state.clone(),
-                }
+                    pending.clone()
+                },
+                builds: pending.clone(),
+                runs: pending.clone(),
             })
             .collect();
         let platforms = match &self.mode {
             Mode::Cluster(on) => on.images.iter().map(|i| i.reference.clone()).collect(),
             #[cfg(feature = "host-pod")]
             Mode::HostPods(_) => Vec::new(),
+        };
+        // C50, §2 "Sizes": the agent's container is in every pod, and its
+        // memory counts in `max_memory`.
+        let instance_memory = match &self.mode {
+            Mode::Cluster(_) => super::pod::AGENT_MEMORY_BYTES,
+            #[cfg(feature = "host-pod")]
+            Mode::HostPods(_) => 0,
         };
         Capabilities {
             kind: KIND.to_owned(),
@@ -550,6 +678,7 @@ impl KubernetesBackend {
             capacity: Capacity::Own,
             moving_deadline: false,
             platforms,
+            instance_memory,
             testing_only: false,
         }
     }
@@ -584,6 +713,9 @@ impl Backend for KubernetesBackend {
             .await)
     }
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
+        if let Some(refused) = self.not_established() {
+            return Err(refused);
+        }
         let plan = self.pod_plan(&spec).await?;
         self.start_planned(spec, plan).await
     }
@@ -916,22 +1048,54 @@ mod tests {
         std::fs::create_dir(&own).unwrap();
         let meta = std::fs::metadata(&own).unwrap();
         let (uid, gid) = (meta.uid(), meta.gid());
-        let expected = made_by_the_hub(&own, uid, gid).unwrap();
+        let root = dir.path();
+        let expected = made_by_the_hub(root, &own, uid, gid).unwrap();
         assert_eq!(expected.path, own.to_str().unwrap());
         assert_eq!((expected.owner_uid, expected.owner_gid), (uid, gid));
         assert_eq!(expected.mode, meta.mode() & 0o7777);
 
-        // Another owner, another group, a missing directory, a link.
-        let why = made_by_the_hub(&own, uid + 1, gid).unwrap_err();
-        assert!(why.contains("the Hub did not make it"), "{why}");
-        let why = made_by_the_hub(&own, uid, gid + 1).unwrap_err();
-        assert!(why.contains("the Hub did not make it"), "{why}");
-        let why = made_by_the_hub(&dir.path().join("none"), uid, gid).unwrap_err();
-        assert!(why.contains("is not there"), "{why}");
-        let link = dir.path().join("link");
+        // Another owner, another group, a missing directory, a link. What
+        // is said names no path and no id; the detail, for the log, does.
+        let shown = root.to_str().unwrap();
+        let clean = |not: &NotMade| {
+            assert!(!not.said.contains(shown), "{}", not.said);
+            assert!(!not.said.contains(&uid.to_string()), "{}", not.said);
+            assert!(not.detail.contains(shown), "{}", not.detail);
+        };
+        let not = made_by_the_hub(root, &own, uid + 1, gid).unwrap_err();
+        assert!(not.said.contains("the Hub did not make it"), "{not:?}");
+        assert!(not.detail.contains(&format!("{uid}:{gid}")), "{not:?}");
+        clean(&not);
+        let not = made_by_the_hub(root, &own, uid, gid + 1).unwrap_err();
+        assert!(not.said.contains("the Hub did not make it"), "{not:?}");
+        clean(&not);
+        let not = made_by_the_hub(root, &root.join("none"), uid, gid).unwrap_err();
+        assert!(not.said.contains("is not there"), "{not:?}");
+        clean(&not);
+        let link = root.join("link");
         std::os::unix::fs::symlink(&own, &link).unwrap();
-        let why = made_by_the_hub(&link, uid, gid).unwrap_err();
-        assert!(why.contains("is not a directory"), "{why}");
+        let not = made_by_the_hub(root, &link, uid, gid).unwrap_err();
+        assert!(not.said.contains("is not a directory"), "{not:?}");
+        clean(&not);
+        // A link on the way is not followed either: the directory beyond
+        // it is the Hub's own, and is still not what a pod would mount.
+        std::fs::create_dir(own.join("inner")).unwrap();
+        let through = link.join("inner");
+        assert!(std::fs::metadata(&through).unwrap().is_dir());
+        let not = made_by_the_hub(root, &through, uid, gid).unwrap_err();
+        assert!(not.said.contains("a link is on the way"), "{not:?}");
+        assert_eq!(
+            made_by_the_hub(root, &own.join("inner"), uid, gid)
+                .unwrap()
+                .path,
+            own.join("inner").to_str().unwrap()
+        );
+        // And nothing outside the data directory is looked at.
+        let not = made_by_the_hub(&own, root, uid, gid).unwrap_err();
+        assert!(
+            not.said.contains("not a directory of the volume"),
+            "{not:?}"
+        );
     }
 
     #[test]
@@ -1012,8 +1176,19 @@ mod tests {
 
     #[tokio::test]
     async fn an_instance_is_planned_as_a_pod_of_its_own_directories() {
-        // Not beneath `/tmp`, which every pod has as a volume of its own.
-        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        // The test's directory is a temporary one of its own, as in the
+        // other tests, but not beneath `/tmp`: the builder of pods refuses
+        // a plan that mounts a directory there, since every pod has `/tmp`
+        // as a volume of its own (`pod::checked_mounts`), and the plan is
+        // given to the builder below. `/var/tmp` is the other place a
+        // host keeps for this.
+        let Ok(dir) = tempfile::tempdir_in("/var/tmp") else {
+            eprintln!(
+                "skipped: no temporary directory can be made in /var/tmp, and a plan beneath \
+                 /tmp is refused by the builder of pods"
+            );
+            return;
+        };
         let (backend, cluster, layout, spec) = planned_on(dir.path());
         assert!(backend.remote().config().sweep_orphans, "this kind sweeps");
         let data = std::fs::metadata(layout.data_dir()).unwrap();
@@ -1028,6 +1203,14 @@ mod tests {
         assert!(content.network_open);
         assert_eq!(content.cpu_millis, 1000);
         assert_eq!(content.memory_bytes, spec.limits.memory.as_bytes());
+        // C50: the agent's memory is counted beside it, and is what the
+        // pod asks the cluster for.
+        let caps = backend.capabilities();
+        assert_eq!(caps.instance_memory, 64 * 1024 * 1024);
+        assert_eq!(
+            super::super::quantity::milli(super::super::pod::AGENT_MEMORY),
+            Some(i128::from(caps.instance_memory) * 1000)
+        );
         let subs: Vec<&str> = content.mounts.iter().map(Mount::sub_path).collect();
         let logs = log_dir(&layout, &spec.instance_id);
         assert_eq!(
@@ -1076,6 +1259,7 @@ mod tests {
     async fn a_missing_directory_an_unknown_image_and_a_path_off_the_volume_refuse_the_start() {
         let dir = tempfile::tempdir().unwrap();
         let (backend, _cluster, layout, spec) = planned_on(dir.path());
+        let data_dir = layout.data_dir().display().to_string();
         let refused = |error: Error, code: ErrorCode, says: &str| {
             assert_eq!(error.code, code, "{error}");
             assert!(error.message.contains(says), "{error}");
@@ -1083,14 +1267,34 @@ mod tests {
                 crate::error::refused_before_start(&error),
                 "nothing was made: {error}"
             );
+            // L7: no path of the Hub reaches whoever reads the refusal.
+            assert!(!error.message.contains(&data_dir), "{error}");
         };
+        let logs = log_dir(&layout, &spec.instance_id);
         // C55: the space's data is not there. A node would make it, as
         // root; the Hub asks for no pod.
         std::fs::remove_dir(layout.space_data(spec.space_id)).unwrap();
         refused(
-            backend.start(spec.clone()).await.unwrap_err(),
+            backend.pod_plan(&spec).await.unwrap_err(),
             ErrorCode::BackendVolumeMismatch,
             "is not there",
+        );
+        // The check came first: nothing was made for the instance, and no
+        // user id is held for its space.
+        assert!(!logs.exists(), "no log directory before the checks");
+        let Mode::Cluster(on) = &backend.mode else {
+            panic!("the kind is on a cluster");
+        };
+        assert_eq!(
+            on.records
+                .container_uids()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|held| held.space == spec.space_id)
+                .count(),
+            0,
+            "no user id before the checks"
         );
         std::fs::create_dir(layout.space_data(spec.space_id)).unwrap();
         // A directory of another owner was not made by the Hub. Only root
@@ -1098,31 +1302,76 @@ mod tests {
         if rustix::process::getuid().is_root() {
             let data = layout.space_data(spec.space_id);
             std::os::unix::fs::chown(&data, Some(4242), None).unwrap();
+            let error = backend.pod_plan(&spec).await.unwrap_err();
+            assert!(
+                !error.message.contains("4242"),
+                "no id of the host: {error}"
+            );
             refused(
-                backend.start(spec.clone()).await.unwrap_err(),
+                error,
                 ErrorCode::BackendVolumeMismatch,
                 "the Hub did not make it",
             );
             std::os::unix::fs::chown(&data, Some(0), None).unwrap();
+        } else {
+            eprintln!(
+                "skipped: the case of a directory owned by another user (root's among them) \
+                 needs root to make such a directory; the test does not run as root"
+            );
         }
         let mut elsewhere = spec.clone();
         elsewhere.space_data_path = dir.path().join("elsewhere");
         refused(
-            backend.start(elsewhere).await.unwrap_err(),
+            backend.pod_plan(&elsewhere).await.unwrap_err(),
             ErrorCode::BackendVolumeMismatch,
             "is not where the volume has such a directory",
+        );
+        // L3: the directories of another space, made by the Hub as every
+        // directory is, are not this instance's to mount.
+        let other = SpaceId::new();
+        let others_data = layout.space_data(other);
+        std::fs::create_dir_all(&others_data).unwrap();
+        let mut foreign = spec.clone();
+        foreign.space_data_path = others_data;
+        refused(
+            backend.pod_plan(&foreign).await.unwrap_err(),
+            ErrorCode::BackendVolumeMismatch,
+            "another space's",
+        );
+        let others_bundle = layout.bundle(other, openseat_types::id::BundleId::new());
+        std::fs::create_dir_all(&others_bundle).unwrap();
+        let mut foreign = spec.clone();
+        foreign.bundle_path = others_bundle;
+        refused(
+            backend.pod_plan(&foreign).await.unwrap_err(),
+            ErrorCode::BackendVolumeMismatch,
+            "another space's",
         );
         let mut unknown = spec.clone();
         unknown.image = Some("r".to_owned());
         refused(
-            backend.start(unknown).await.unwrap_err(),
+            backend.pod_plan(&unknown).await.unwrap_err(),
             ErrorCode::BackendImageMissing,
             "none of the configured images",
         );
+        // L4: a reference by digest that `[[images]]` does not hold is
+        // not the operator's image.
+        let mut unlisted = spec.clone();
+        unlisted.image = Some(IMAGE.replace("/py@", "/other@"));
+        refused(
+            backend.pod_plan(&unlisted).await.unwrap_err(),
+            ErrorCode::BackendImageMissing,
+            "none of the configured images",
+        );
+        // The configured one is named by its name or by its reference.
+        let mut by_reference = spec.clone();
+        by_reference.image = Some(IMAGE.to_owned());
+        let plan = backend.pod_plan(&by_reference).await.unwrap();
+        assert_eq!(plan.content.unwrap().image, IMAGE);
         let mut none = spec.clone();
         none.image = None;
         refused(
-            backend.start(none).await.unwrap_err(),
+            backend.pod_plan(&none).await.unwrap_err(),
             ErrorCode::BackendImageMissing,
             "names no image",
         );
@@ -1148,5 +1397,54 @@ mod tests {
             instance_id: InstanceId::new(),
         };
         assert_eq!(backend.run_was_started(&run).await, Some(false));
+    }
+
+    /// L1: a pending protection stops no start in the set of backends, so
+    /// the kind refuses content itself until its protections are
+    /// established, and says so. Nothing is planned, made or recorded.
+    #[tokio::test]
+    async fn content_is_refused_by_name_while_the_protections_are_not_established() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, _cluster, layout, spec) = planned_on(dir.path());
+        let caps = backend.capabilities();
+        // What the refusal rests on: the set would let this through.
+        assert_eq!(
+            caps.refuses_instance(&Protection::ALL),
+            None,
+            "a pending protection is not refused by the set"
+        );
+        for report in &caps.protections {
+            let lasting = report.protection == Protection::SurvivesHubRestart;
+            assert_eq!(
+                matches!(report.instances, Established::Derived { .. }),
+                lasting,
+                "{report:?}"
+            );
+            // L2: nothing is derived for the builds and runs of later
+            // pieces.
+            assert!(
+                matches!(report.builds, Established::Pending { .. })
+                    && matches!(report.runs, Established::Pending { .. }),
+                "{report:?}"
+            );
+        }
+        let error = backend.start(spec.clone()).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::IsolationProtectionMissing, "{error}");
+        assert!(
+            error.message.contains("starts no content yet") && error.message.contains("6.1-D2"),
+            "{error}"
+        );
+        assert!(error.message.contains("fs_isolation"), "{error}");
+        assert!(crate::error::refused_before_start(&error), "{error}");
+        assert!(!log_dir(&layout, &spec.instance_id).exists());
+        assert!(
+            backend
+                .remote()
+                .records()
+                .list(None, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

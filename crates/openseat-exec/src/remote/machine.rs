@@ -131,6 +131,29 @@ pub fn agent_fault(code: &str) -> AgentFault {
     }
 }
 
+/// Takes the paths of the volume out of a message (C39): everything from
+/// the data directory to the next blank, quote, bracket, comma or colon.
+pub fn without_volume_paths(message: &str, data_dir: &std::path::Path) -> String {
+    let Some(root) = data_dir.to_str().filter(|r| r.len() > 1) else {
+        return message.to_owned();
+    };
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(at) = rest.find(root) {
+        out.push_str(&rest[..at]);
+        out.push_str("(a path of the volume)");
+        let after = &rest[at + root.len()..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | ',' | ':')
+            })
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// What the machine is configured with. The defaults are those of a real
 /// cluster; tests shorten the waits.
 #[derive(Clone, Debug)]
@@ -176,6 +199,10 @@ pub struct RemoteConfig {
     /// What the database and the operator say of the sweep at this start
     /// (C35). The default opens nothing.
     pub sweep_start: SweepStart,
+    /// Where the Hub has the volume its pods mount. A reason's detail and
+    /// a start's error name no path beneath it (C39): the path is in the
+    /// Hub's log. `None` for a kind without a volume.
+    pub volume_root: Option<PathBuf>,
 }
 
 /// What a start knows of the sweep of pods without a row before it has
@@ -188,8 +215,12 @@ pub struct SweepStart {
     /// Hub that stopped left outside the database: this database is the
     /// one that Hub wrote last.
     pub clean_stop: bool,
-    /// The operator turned the sweep on for this start with `openseat-hub
-    /// backend sweep`, having stopped or left the pods that were unknown.
+    /// The operator said with `openseat-hub backend sweep`, having stopped
+    /// or left the pods that were unknown, that this database is the right
+    /// one, and the word in the database matches the one the command left
+    /// outside it. It stands in for the record of a clean stop and for
+    /// nothing else: a pod without a row at the first complete list still
+    /// keeps the sweep off.
     pub allowed: bool,
     /// The UIDs of the pods the operator chose to leave: never deleted
     /// for having no row.
@@ -201,6 +232,44 @@ pub struct SweepStart {
 pub struct UnknownPod {
     pub name: String,
     pub uid: String,
+    /// When the cluster made it, in milliseconds.
+    pub created_ms: i64,
+    /// Its labels, for the operator who must say what it is.
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// The gates of the backends of a Hub, by backend, for whoever shows
+/// them (`admin status`): each is the kind's own, read as it is now.
+#[derive(Clone, Default)]
+pub struct SweepGates(Arc<Mutex<std::collections::BTreeMap<String, Arc<Mutex<SweepGate>>>>>);
+
+impl std::fmt::Debug for SweepGates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SweepGates").finish_non_exhaustive()
+    }
+}
+
+impl SweepGates {
+    /// Names the gate of `remote` as the backend's.
+    pub fn add(&self, backend: &str, remote: &Remote) {
+        lock(&self.0).insert(backend.to_owned(), Arc::clone(&remote.sh.gate));
+    }
+
+    /// The gate of a backend as it is now; `None` for a backend that has
+    /// none.
+    pub fn get(&self, backend: &str) -> Option<SweepGate> {
+        lock(&self.0).get(backend).map(|gate| lock(gate).clone())
+    }
+}
+
+/// What the operator runs to turn the sweep on again, in the order to run
+/// it: the pods first, then what to do with them.
+pub fn sweep_commands(backend: &str) -> String {
+    format!(
+        "stop the Hub, look at the pods with `openseat-hub backend sweep {backend} --list`, \
+         then run `openseat-hub backend sweep {backend} --stop-unknown` or \
+         `--leave-unknown`, and start the Hub"
+    )
 }
 
 /// The gate before the one deletion that depends on a list (C35).
@@ -233,6 +302,8 @@ pub fn unknown_pods(pods: &[Pod], rows: &[RemoteInstance], left: &[String]) -> V
         .map(|p| UnknownPod {
             name: p.name.clone(),
             uid: p.uid.clone(),
+            created_ms: p.created_ms,
+            labels: p.labels.clone(),
         })
         .collect();
     unknown.sort_by(|a, b| a.name.cmp(&b.name));
@@ -262,6 +333,7 @@ impl RemoteConfig {
             request_timeout: Duration::from_secs(10),
             sweep_orphans: false,
             sweep_start: SweepStart::default(),
+            volume_root: None,
         }
     }
 }
@@ -396,6 +468,28 @@ pub fn reason_code(why: &str) -> ErrorCode {
     }
 }
 
+/// The reason of §6 an error's code is of, if it is one: the inverse of
+/// [`reason_code`].
+pub fn reason_of(code: ErrorCode) -> Option<&'static str> {
+    Some(match code {
+        ErrorCode::BackendNoCapacity => reason::NO_CAPACITY,
+        ErrorCode::BackendImageMissing => reason::IMAGE_MISSING,
+        ErrorCode::BackendForbidden => reason::FORBIDDEN,
+        ErrorCode::BackendPodMutated => reason::POD_MUTATED,
+        ErrorCode::BackendImageWrongPlatform => reason::IMAGE_WRONG_PLATFORM,
+        ErrorCode::BackendImageChanged => reason::IMAGE_CHANGED,
+        ErrorCode::BackendVolumeMismatch => reason::VOLUME_MISMATCH,
+        ErrorCode::BackendRuntimeUnavailable => reason::RUNTIME_UNAVAILABLE,
+        ErrorCode::BackendListenerExposed => reason::LISTENER_EXPOSED,
+        ErrorCode::BackendPodEvicted => reason::POD_EVICTED,
+        ErrorCode::BackendPodGone => reason::POD_GONE,
+        ErrorCode::BackendStartInterrupted => reason::START_INTERRUPTED,
+        ErrorCode::BackendAuthorityRotated => reason::AUTHORITY_ROTATED,
+        ErrorCode::BackendEpochAhead => reason::EPOCH_AHEAD,
+        _ => return None,
+    })
+}
+
 struct Shared {
     cfg: RemoteConfig,
     cluster: Arc<dyn Cluster>,
@@ -414,7 +508,7 @@ struct Shared {
     root: CancellationToken,
     nudge: Notify,
     orphans: Mutex<HashMap<String, (String, Instant)>>,
-    gate: Mutex<SweepGate>,
+    gate: Arc<Mutex<SweepGate>>,
     /// Instances whose start is in this process's hands: only for these
     /// may the environment still be on its way.
     starting: Mutex<std::collections::HashSet<String>>,
@@ -466,7 +560,7 @@ impl Remote {
                 root: root.clone(),
                 nudge: Notify::new(),
                 orphans: Mutex::new(HashMap::new()),
-                gate: Mutex::new(SweepGate::Waiting),
+                gate: Arc::new(Mutex::new(SweepGate::Waiting)),
                 starting: Mutex::new(std::collections::HashSet::new()),
                 crash: Mutex::new(None),
                 log_file: Box::new(log_file),
@@ -1496,9 +1590,23 @@ impl Shared {
                             == Some(format!("{:04o}", m.mode).as_str())
                 });
                 if !ok {
+                    // The path and the ids are for the operator, in the
+                    // Hub's log; the reason's detail reaches the row and
+                    // the start's error, and names neither (C39).
+                    tracing::warn!(
+                        backend = %self.cfg.backend,
+                        directory = %m.path,
+                        made_as = %format_args!("{}:{} {:04o}", m.owner_uid, m.owner_gid, m.mode),
+                        reported = %found.map_or_else(|| "nothing".to_owned(), ToString::to_string),
+                        "the agent reports a mounted directory that is not as the Hub made it"
+                    );
+                    let detail = format!("the directory {} is not as the Hub made it", m.path);
                     return Some(why(
                         reason::VOLUME_MISMATCH,
-                        format!("the directory {} is not as the Hub made it", m.path),
+                        match &self.cfg.volume_root {
+                            Some(root) => without_volume_paths(&detail, root),
+                            None => detail,
+                        },
                     ));
                 }
             }
@@ -2495,8 +2603,13 @@ impl Remote {
         };
         let mut out = Vec::new();
         for row in rows {
-            let Ok(row) = sh.held(&row.id).await else {
-                continue;
+            // A row that is not this Hub's to hold is not listed. A row
+            // that cannot be read is another matter: leaving it out would
+            // say its instance is not there, so the list fails instead.
+            let row = match sh.held(&row.id).await {
+                Ok(row) => row,
+                Err(e) if e.code == ErrorCode::InstanceLost => continue,
+                Err(e) => return Err(e),
             };
             let status = sh.status_of(&row, pods.as_ref()).await?;
             out.push(ListedInstance {
@@ -2567,7 +2680,13 @@ impl Shared {
     /// Ends an instance whose start failed, and gives the error the start
     /// returns: the reason's code decides the error's.
     async fn abort(&self, row: &RemoteInstance, code: &'static str, detail: &str) -> Error {
-        let reason = why(code, detail);
+        // The detail reaches the row and whoever asked for the start: it
+        // names no path of the Hub's volume (C39).
+        let detail = match &self.cfg.volume_root {
+            Some(root) => without_volume_paths(detail, root),
+            None => detail.to_owned(),
+        };
+        let reason = why(code, &detail);
         self.fail(row, &reason).await;
         reason_error(reason.code, &reason.detail)
     }
@@ -2624,7 +2743,15 @@ impl Shared {
                 .map_err(|e| unavailable(e.to_string()))?,
         };
         let stopping = row.state == RemoteState::Stopping;
+        // A row is written before its pod is asked for (§6 step 1): one
+        // that is `creating` and knows no pod yet has none to be lost,
+        // for as long as finding pods again would not close it either.
+        let since = row.asked_at.unwrap_or(row.started_at);
+        let not_made_yet = row.state == RemoteState::Creating
+            && row.pod_uid.is_none()
+            && now_ms() - since <= self.cfg.no_pod_grace.as_millis() as i64;
         Ok(match pod {
+            None if not_made_yet => Status::Starting,
             None => Status::Exited {
                 code: None,
                 reason: ExitReason::Lost,
@@ -2827,10 +2954,14 @@ impl Shared {
     }
 
     /// The gate, judged once at the first complete list after the start
-    /// (C35). It opens when the operator said so, or when the database
-    /// records the clean stop of the Hub that ran before and every pod of
-    /// the list has a row. Otherwise it is shut for as long as this
-    /// process lives, and says which pods it found without a row.
+    /// (C35). It opens when the database is known to be the right one, by
+    /// its record of the clean stop of the Hub that ran before or by the
+    /// operator's word in its place, and every pod of the list has a row
+    /// or was left by the operator. The operator's word does not stand in
+    /// for the second condition: a database restored from a backup taken
+    /// after the operator's command lacks the rows of the pods started
+    /// since. Otherwise the gate is shut for as long as this process
+    /// lives, and says which pods it found without a row.
     fn judge_gate(&self, all: &[RemoteInstance], pods: &HashMap<String, Pod>) -> bool {
         let mut gate = lock(&self.gate);
         if *gate != SweepGate::Waiting {
@@ -2839,9 +2970,7 @@ impl Shared {
         let start = &self.cfg.sweep_start;
         let listed: Vec<Pod> = pods.values().cloned().collect();
         let unknown = unknown_pods(&listed, all, &start.left);
-        let why = if start.allowed {
-            None
-        } else if !start.clean_stop {
+        let why = if !start.clean_stop && !start.allowed {
             Some(
                 "the database does not record the clean stop of the Hub that ran before this \
                  one: it may be a restored or copied database, which lacks the rows of pods \
@@ -2864,10 +2993,8 @@ impl Shared {
                 tracing::warn!(
                     backend = %self.cfg.backend,
                     unknown = %names.join(", "),
-                    "pods without a row are not deleted: {why}. Run `openseat-hub backend \
-                     sweep {} --stop-unknown` or `--leave-unknown` while the Hub is stopped \
-                     to turn the sweep on",
-                    self.cfg.backend
+                    "pods without a row are not deleted: {why}. To turn the sweep on, {}",
+                    sweep_commands(&self.cfg.backend)
                 );
                 SweepGate::Shut { why, unknown }
             }

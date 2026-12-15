@@ -916,7 +916,53 @@ fn print_status_backends(backends: &[BackendInfo]) {
         if let Some(warning) = &b.warning {
             println!("  {}", output::clean(warning));
         }
+        if let Some(sweep) = &b.sweep {
+            for line in sweep_lines(sweep) {
+                println!("  {line}");
+            }
+        }
     }
+}
+
+/// The sweep of pods without a row on a backend of pods (stage 6, C35):
+/// whether it is on, and when it is shut why, which pods were found
+/// without a row and what to run.
+fn sweep_lines(sweep: &backends::SweepInfo) -> Vec<String> {
+    use backends::SweepState;
+    let what = "sweep of pods without a row in the database";
+    let mut lines = Vec::new();
+    match sweep.state {
+        SweepState::Open => lines.push(format!("{what}: open (such a pod is deleted)")),
+        SweepState::Waiting => lines.push(format!(
+            "{what}: not judged yet (no complete list of the pods was read since the start; \
+             none is deleted)"
+        )),
+        SweepState::Unknown => lines.push(format!("{what}: in a state this program does not know")),
+        SweepState::Shut => {
+            lines.push(format!(
+                "{what}: SHUT (none is deleted): {}",
+                output::clean(sweep.why.as_deref().unwrap_or("no reason was given"))
+            ));
+            lines.push(if sweep.unknown_pods.is_empty() {
+                "pods found without a row: none at the first complete list".to_owned()
+            } else {
+                format!(
+                    "pods found without a row: {}: {}",
+                    sweep.unknown_pods.len(),
+                    sweep
+                        .unknown_pods
+                        .iter()
+                        .map(|pod| output::clean(pod))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            });
+            if let Some(to_open) = &sweep.to_open {
+                lines.push(format!("to turn it on: {}", output::clean(to_open)));
+            }
+        }
+    }
+    lines
 }
 
 /// The line of one space of a rebuild.
@@ -1454,6 +1500,11 @@ fn print_backends(list: &[BackendInfo]) {
         }
         if let Some(warning) = &b.warning {
             println!("{}: {}", output::clean(&b.name), output::clean(warning));
+        }
+        if let Some(sweep) = &b.sweep {
+            for line in sweep_lines(sweep) {
+                println!("{}: {line}", output::clean(&b.name));
+            }
         }
     }
 }

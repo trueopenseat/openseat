@@ -7,10 +7,12 @@ use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_exec::Established;
 use openseat_exec::Work;
+use openseat_exec::remote::machine::SweepGate;
 use openseat_store::repo::BackendRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::backends::{
-    BackendInfo, BackendState, ProtectionInfo, ProtectionLevel, SetBackendState,
+    BackendInfo, BackendState, ProtectionInfo, ProtectionLevel, SetBackendState, SweepInfo,
+    SweepState,
 };
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
@@ -161,6 +163,7 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
             spaces: counts.get(&name).copied().unwrap_or(0),
             instances: read(strict, 0, instances_on(app, &name)).await?,
             publishers: entry.publishers.clone(),
+            sweep: sweep_info(app, &name),
             name,
         });
     }
@@ -188,9 +191,73 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
             protections: Vec::new(),
             established_at: None,
             publishers: Vec::new(),
+            sweep: None,
         });
     }
     Ok(infos)
+}
+
+/// The gate of the sweep of pods without a row on the backend `name`
+/// (stage 6, C35), as it is now; `None` for a backend that has no pods.
+fn sweep_info(app: &App, name: &str) -> Option<SweepInfo> {
+    Some(shown_gate(name, app.sweep_gates.get(name)?))
+}
+
+/// A gate as the API shows it: shut with the reason, the pods found
+/// without a row and what the operator does; open or waiting with
+/// nothing more.
+pub fn shown_gate(name: &str, gate: SweepGate) -> SweepInfo {
+    match gate {
+        SweepGate::Waiting => SweepInfo {
+            state: SweepState::Waiting,
+            why: None,
+            unknown_pods: Vec::new(),
+            to_open: None,
+        },
+        SweepGate::Open => SweepInfo {
+            state: SweepState::Open,
+            why: None,
+            unknown_pods: Vec::new(),
+            to_open: None,
+        },
+        SweepGate::Shut { why, unknown } => SweepInfo {
+            state: SweepState::Shut,
+            why: Some(why),
+            unknown_pods: unknown.into_iter().map(|pod| pod.name).collect(),
+            to_open: Some(openseat_exec::remote::machine::sweep_commands(name)),
+        },
+    }
+}
+
+/// What `admin status` says among its warnings of a sweep that is shut:
+/// the operator must act, and a list of backends is not where one looks
+/// for that.
+pub fn sweep_warnings(infos: &[BackendInfo]) -> Vec<String> {
+    infos
+        .iter()
+        .filter_map(|info| {
+            let sweep = info.sweep.as_ref()?;
+            if sweep.state != SweepState::Shut {
+                return None;
+            }
+            let pods = if sweep.unknown_pods.is_empty() {
+                "none was found at the first complete list".to_owned()
+            } else {
+                format!(
+                    "{} found: {}",
+                    sweep.unknown_pods.len(),
+                    sweep.unknown_pods.join(", ")
+                )
+            };
+            Some(format!(
+                "backend `{}`: pods without a row in the database are not deleted ({pods}): \
+                 {}. To turn the sweep on, {}",
+                info.name,
+                sweep.why.as_deref().unwrap_or("the sweep is shut"),
+                sweep.to_open.as_deref().unwrap_or("see the documentation"),
+            ))
+        })
+        .collect()
 }
 
 /// The instances the dispatcher runs now for the spaces on `name`.
@@ -242,5 +309,104 @@ fn level(state: &Established) -> ProtectionLevel {
         Established::Pending { reason } => ProtectionLevel::Pending {
             reason: reason.clone(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_exec::remote::machine::UnknownPod;
+
+    fn info(name: &str, sweep: Option<SweepInfo>) -> BackendInfo {
+        BackendInfo {
+            name: name.to_owned(),
+            kind: "kubernetes".to_owned(),
+            state: BackendState::Open,
+            default: false,
+            testing_only: false,
+            unprotected: false,
+            warning: None,
+            protections: Vec::new(),
+            established_at: None,
+            spaces: 0,
+            instances: 0,
+            publishers: Vec::new(),
+            sweep,
+        }
+    }
+
+    /// Stage 6, C35 (review M4): the gate of the sweep is shown as it is:
+    /// shut with the reason, the pods found without a row and what to
+    /// run, the listing first; open and waiting with nothing more. Only
+    /// a gate that is shut is among the warnings of `admin status`.
+    #[test]
+    fn the_gate_of_the_sweep_is_shown_with_its_reason_its_pods_and_the_command() {
+        let pod = |name: &str| UnknownPod {
+            name: name.to_owned(),
+            uid: format!("uid-{name}"),
+            created_ms: 1,
+            labels: Default::default(),
+        };
+        let shut = shown_gate(
+            "k8s",
+            SweepGate::Shut {
+                why: "the database does not record the clean stop".to_owned(),
+                unknown: vec![pod("openseat-pod-a"), pod("openseat-pod-b")],
+            },
+        );
+        assert_eq!(shut.state, SweepState::Shut);
+        assert_eq!(
+            shut.why.as_deref(),
+            Some("the database does not record the clean stop")
+        );
+        assert_eq!(shut.unknown_pods, vec!["openseat-pod-a", "openseat-pod-b"]);
+        let to_open = shut.to_open.clone().unwrap();
+        let (list, stop) = (
+            to_open
+                .find("openseat-hub backend sweep k8s --list")
+                .unwrap(),
+            to_open
+                .find("openseat-hub backend sweep k8s --stop-unknown")
+                .unwrap(),
+        );
+        assert!(list < stop, "the listing is the first step: {to_open}");
+        assert!(to_open.contains("--leave-unknown"), "{to_open}");
+
+        let open = shown_gate("k8s", SweepGate::Open);
+        assert_eq!(
+            (open.state, open.why, open.to_open),
+            (SweepState::Open, None, None)
+        );
+        let waiting = shown_gate("k8s", SweepGate::Waiting);
+        assert_eq!(waiting.state, SweepState::Waiting);
+
+        let warnings = sweep_warnings(&[
+            info("here", None),
+            info("open", Some(open)),
+            info("wait", Some(waiting)),
+            info("k8s", Some(shut)),
+        ]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        assert!(warning.starts_with("backend `k8s`: "), "{warning}");
+        assert!(
+            warning.contains("2 found: openseat-pod-a, openseat-pod-b"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("does not record the clean stop"),
+            "{warning}"
+        );
+        assert!(warning.contains("--list"), "{warning}");
+        // A gate shut for the missing mark alone names no pod.
+        let bare = shown_gate(
+            "k8s",
+            SweepGate::Shut {
+                why: "no clean stop".to_owned(),
+                unknown: Vec::new(),
+            },
+        );
+        let warnings = sweep_warnings(&[info("k8s", Some(bare))]);
+        assert!(warnings[0].contains("none was found"), "{warnings:?}");
     }
 }

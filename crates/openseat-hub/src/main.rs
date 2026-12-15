@@ -148,19 +148,24 @@ enum BackendCommand {
     /// Say what the pods are that carry this installation's labels and
     /// have no row in the database, for a backend whose instances are
     /// pods: after a restored or copied database the Hub deletes none of
-    /// them until this is run. Turns the sweep of such pods on for the
-    /// next start.
+    /// them until this is run. Run it while the Hub is stopped: first
+    /// with `--list`, then with `--stop-unknown` or `--leave-unknown`,
+    /// which turn the sweep of such pods on for the next start.
     Sweep {
         #[command(flatten)]
         config: ConfigArg,
         /// The backend's name in `[[backends]]`.
         name: String,
-        /// Delete the pods that have no row.
+        /// Show the pods that have no row, each with its age and its
+        /// labels, and change nothing.
         #[arg(
             long,
-            conflicts_with = "leave_unknown",
-            required_unless_present = "leave_unknown"
+            conflicts_with_all = ["stop_unknown", "leave_unknown"],
+            required_unless_present_any = ["stop_unknown", "leave_unknown"]
         )]
+        list: bool,
+        /// Delete the pods that have no row, naming each.
+        #[arg(long, conflicts_with = "leave_unknown")]
         stop_unknown: bool,
         /// Leave them running; the Hub never deletes them for having no
         /// row.
@@ -354,12 +359,15 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 BackendCommand::Sweep {
                     config,
                     name,
+                    list,
                     stop_unknown,
                     leave_unknown: _,
                 },
         } => {
             let config = load_to_open(&config)?;
-            let unknown = if stop_unknown {
+            let unknown = if list {
+                openseat_hub::remote_sweep::Unknown::List
+            } else if stop_unknown {
                 openseat_hub::remote_sweep::Unknown::Stop
             } else {
                 openseat_hub::remote_sweep::Unknown::Leave

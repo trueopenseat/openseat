@@ -79,6 +79,9 @@ pub const LISTEN_EVERY_ADDRESS: &str = "0.0.0.0";
 /// The agent's addition (C50): memory as request and limit, CPU as a
 /// request only.
 pub const AGENT_MEMORY: &str = "64Mi";
+/// [`AGENT_MEMORY`] in bytes: what each pod counts in `max_memory` beside
+/// its application's limit.
+pub const AGENT_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 pub const AGENT_CPU_REQUEST: &str = "100m";
 /// The node disk the agent's container may use: its own output only.
 pub const AGENT_STORAGE: &str = "64Mi";

@@ -8,7 +8,7 @@ use openseat_exec::remote::cluster::{
     Cluster, ClusterError, Pod, PodList, PodPlan, PodShape, pod_name,
 };
 use openseat_exec::remote::machine::SweepStart;
-use openseat_hub::remote_sweep::{Unknown, at_start, at_stop, mark_file, sweep_in};
+use openseat_hub::remote_sweep::{Unknown, allowed_file, at_start, at_stop, mark_file, sweep_in};
 use openseat_store::HubStore;
 use openseat_store::repo::RemoteRepo;
 use openseat_types::config::HubConfig;
@@ -253,18 +253,26 @@ async fn the_mark(store: &HubStore, dir: &std::path::Path) {
     );
 }
 
-/// The operator's command: what it stops, what it leaves, what it says,
-/// and what the next start then knows.
+/// The operator's command: what it shows, what it stops, what it leaves,
+/// what it says, and what the next start then knows.
 async fn the_command(store: &HubStore, dir: &std::path::Path) {
     let config = config();
     let layout = Layout::new(dir.join("data2"), dir.join("run2"));
     std::fs::create_dir_all(layout.data_dir()).unwrap();
+    let layout = &layout;
+    let word = allowed_file(layout, BACKEND);
     let known = InstanceId::new();
     assert!(store.insert_remote_instance(&row(&known)).await.unwrap());
     let known_pod = pod(&pod_name(known.as_str()), "uid-known");
     let cluster = |extra: &[(&str, &str)]| {
         let mut pods = vec![known_pod.clone()];
-        pods.extend(extra.iter().map(|(name, uid)| pod(name, uid)));
+        pods.extend(extra.iter().map(|(name, uid)| {
+            let mut pod = pod(name, uid);
+            pod.created_ms = now_ms() - 3 * 3_600_000 - 5 * 60_000;
+            pod.labels
+                .insert("openseat.io/kind".to_owned(), "service".to_owned());
+            pod
+        }));
         Pods {
             pods: Mutex::new(pods),
             ..Pods::default()
@@ -276,33 +284,69 @@ async fn the_command(store: &HubStore, dir: &std::path::Path) {
         incomplete: true,
         ..cluster(&[("openseat-pod-a", "uid-a")])
     };
-    let refused = sweep_in(store, &cut, "inst", BACKEND, Unknown::Stop)
-        .await
-        .unwrap_err();
-    assert!(refused.contains("not complete"), "{refused}");
+    for unknown in [Unknown::List, Unknown::Stop] {
+        let refused = sweep_in(store, layout, &cut, "inst", BACKEND, unknown)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("not complete"), "{refused}");
+    }
     assert!(cut.deleted.lock().unwrap().is_empty());
     assert_eq!(store.remote_sweep(BACKEND).await.unwrap(), None);
+
+    // `--list`, the first step: each pod without a row with its age and
+    // its labels, and nothing changed, in the cluster, in the database or
+    // in the data directory.
+    let pods = cluster(&[("openseat-pod-a", "uid-a"), ("openseat-pod-b", "uid-b")]);
+    let said = sweep_in(store, layout, &pods, "inst", BACKEND, Unknown::List)
+        .await
+        .unwrap();
+    assert!(
+        said.contains("3 pod(s)") && said.contains("2 of them"),
+        "{said}"
+    );
+    assert!(
+        said.contains("  openseat-pod-a (uid uid-a), 3h5m old, labels: openseat.io/kind=service\n"),
+        "{said}"
+    );
+    assert!(said.contains("openseat-pod-b (uid uid-b)"), "{said}");
+    assert!(!said.contains(&pod_name(known.as_str())), "{said}");
+    assert!(said.contains("Nothing was changed"), "{said}");
+    assert!(
+        said.contains("--stop-unknown") && said.contains("--leave-unknown"),
+        "{said}"
+    );
+    assert!(pods.deleted.lock().unwrap().is_empty());
+    assert_eq!(pods.pods.lock().unwrap().len(), 3);
+    assert_eq!(store.remote_sweep(BACKEND).await.unwrap(), None);
+    assert!(!word.exists());
+    assert_eq!(
+        at_start(store, layout, &config).await.unwrap()[BACKEND],
+        SweepStart::default(),
+        "a list is no word"
+    );
 
     // A pod that cannot be stopped keeps the sweep off, and is named.
     let stuck = Pods {
         stuck: Some("openseat-pod-b".to_owned()),
         ..cluster(&[("openseat-pod-a", "uid-a"), ("openseat-pod-b", "uid-b")])
     };
-    let refused = sweep_in(store, &stuck, "inst", BACKEND, Unknown::Stop)
+    let refused = sweep_in(store, layout, &stuck, "inst", BACKEND, Unknown::Stop)
         .await
         .unwrap_err();
     assert!(
-        refused.contains("stopped openseat-pod-a (uid uid-a)"),
+        refused.contains("  stopped openseat-pod-a (uid uid-a), 3h5m old, labels:"),
         "{refused}"
     );
     assert!(refused.contains("NOT stopped openseat-pod-b"), "{refused}");
     assert!(refused.contains("the sweep stays off"), "{refused}");
     assert_eq!(store.remote_sweep(BACKEND).await.unwrap(), None);
+    assert!(!word.exists());
 
     // `--leave-unknown`: nothing is deleted, the pods are remembered, and
-    // the next start may sweep but never them.
+    // the next start may sweep but never them. The word is one value, in
+    // the database and in the data directory.
     let pods = cluster(&[("openseat-pod-a", "uid-a"), ("openseat-pod-b", "uid-b")]);
-    let said = sweep_in(store, &pods, "inst", BACKEND, Unknown::Leave)
+    let said = sweep_in(store, layout, &pods, "inst", BACKEND, Unknown::Leave)
         .await
         .unwrap();
     assert!(
@@ -314,18 +358,38 @@ async fn the_command(store: &HubStore, dir: &std::path::Path) {
     assert!(said.contains("on from the next start"), "{said}");
     assert!(pods.deleted.lock().unwrap().is_empty());
     assert_eq!(pods.pods.lock().unwrap().len(), 3);
+    let inside = store.remote_sweep(BACKEND).await.unwrap().unwrap();
+    let outside = std::fs::read_to_string(&word).unwrap();
+    assert_eq!(outside.len(), 32, "{outside}");
+    assert_eq!(inside.allowed.as_deref(), Some(outside.as_str()));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&word).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::read_dir(layout.data_dir()).unwrap().count(),
+        1,
+        "no temporary file is left beside the word"
+    );
     let left = vec!["uid-a".to_owned(), "uid-b".to_owned()];
     assert_eq!(
-        at_start(store, &layout, &config).await.unwrap()[BACKEND],
+        at_start(store, layout, &config).await.unwrap()[BACKEND],
         SweepStart {
             clean_stop: false,
             allowed: true,
             left: left.clone(),
         }
     );
-    // The operator's word is for one start; what was left stays left.
+    // The operator's word is for one start, and is used up in both
+    // places; what was left stays left.
+    assert!(!word.exists());
     assert_eq!(
-        at_start(store, &layout, &config).await.unwrap()[BACKEND],
+        store.remote_sweep(BACKEND).await.unwrap().unwrap().allowed,
+        None
+    );
+    assert_eq!(
+        at_start(store, layout, &config).await.unwrap()[BACKEND],
         SweepStart {
             clean_stop: false,
             allowed: false,
@@ -334,36 +398,126 @@ async fn the_command(store: &HubStore, dir: &std::path::Path) {
     );
 
     // `--stop-unknown`: each pod without a row is deleted with its UID as
-    // the condition; a pod with a row and a pod that was left are not.
+    // the condition, and named; a pod with a row and a pod that was left
+    // are not.
     let pods = cluster(&[("openseat-pod-a", "uid-a"), ("openseat-pod-c", "uid-c")]);
-    let said = sweep_in(store, &pods, "inst", BACKEND, Unknown::Stop)
+    let said = sweep_in(store, layout, &pods, "inst", BACKEND, Unknown::Stop)
         .await
         .unwrap();
     assert!(said.contains("1 of them"), "{said}");
     assert!(
-        said.contains("stopped openseat-pod-c (uid uid-c)"),
+        said.contains("  stopped openseat-pod-c (uid uid-c), 3h5m old, labels:"),
         "{said}"
     );
     assert_eq!(
         *pods.deleted.lock().unwrap(),
         vec![("openseat-pod-c".to_owned(), Some("uid-c".to_owned()))]
     );
+    // A list now names the pod that was left apart.
+    let said = sweep_in(store, layout, &pods, "inst", BACKEND, Unknown::List)
+        .await
+        .unwrap();
+    assert!(said.contains("0 of them"), "{said}");
+    assert!(said.contains("1 more pod(s)"), "{said}");
+
+    // M1, the restore. The database is backed up now, after the
+    // operator's command: the backup holds the word. The Hub starts (and
+    // uses the word up), runs, and makes pods; later the backup is put
+    // back. Its word matches nothing in the data directory, so the start
+    // does not hear it, and the pods started since are not deleted for
+    // having no row in the backup.
+    let backup = store.remote_sweep(BACKEND).await.unwrap().unwrap();
+    assert!(backup.allowed.is_some());
     // A pod that was left and is gone from the cluster is forgotten.
     assert_eq!(
-        at_start(store, &layout, &config).await.unwrap()[BACKEND],
+        at_start(store, layout, &config).await.unwrap()[BACKEND],
         SweepStart {
             clean_stop: false,
             allowed: true,
             left: vec!["uid-a".to_owned()],
         }
     );
-    // With nothing unknown the command still turns the sweep on.
+    store.set_remote_sweep(&backup).await.unwrap();
+    assert_eq!(
+        at_start(store, layout, &config).await.unwrap()[BACKEND],
+        SweepStart {
+            clean_stop: false,
+            allowed: false,
+            left: vec!["uid-a".to_owned()],
+        },
+        "a restored database does not carry the operator's word"
+    );
+    // Nor does a word of the data directory open the gate for a database
+    // that holds another, or none.
+    std::fs::write(&word, "0".repeat(32)).unwrap();
+    store
+        .set_remote_sweep(&RemoteSweep {
+            allowed: Some("1".repeat(32)),
+            ..backup.clone()
+        })
+        .await
+        .unwrap();
+    assert!(!at_start(store, layout, &config).await.unwrap()[BACKEND].allowed);
+    assert!(!word.exists(), "a word that did not match is cleared");
+    std::fs::write(&word, "0".repeat(32)).unwrap();
+    assert!(!at_start(store, layout, &config).await.unwrap()[BACKEND].allowed);
+    // An orderly stop after the command keeps no word either.
+    store.set_remote_sweep(&backup).await.unwrap();
+    at_stop(store, layout, &config).await;
+    let stopped = at_start(store, layout, &config).await.unwrap();
+    assert!(stopped[BACKEND].clean_stop && !stopped[BACKEND].allowed);
+
+    // With nothing unknown the command still gives its word.
     let pods = cluster(&[]);
-    let said = sweep_in(store, &pods, "inst", BACKEND, Unknown::Stop)
+    let said = sweep_in(store, layout, &pods, "inst", BACKEND, Unknown::Stop)
         .await
         .unwrap();
     assert!(said.contains("0 of them"), "{said}");
-    assert!(store.remote_sweep(BACKEND).await.unwrap().unwrap().allowed);
+    assert!(
+        store
+            .remote_sweep(BACKEND)
+            .await
+            .unwrap()
+            .unwrap()
+            .allowed
+            .is_some()
+    );
+    assert!(word.exists());
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// L11: the mark of a stop is put in place whole. A file that was there,
+/// and a temporary file a stop that was cut off left, are replaced; the
+/// directory holds the mark and nothing else.
+#[tokio::test]
+async fn the_mark_is_written_whole_over_what_was_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = sqlite_store(dir.path()).await;
+    let config = config();
+    let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+    std::fs::create_dir_all(layout.data_dir()).unwrap();
+    let file = mark_file(&layout, BACKEND);
+    std::fs::write(&file, "an earlier mark that is longer than a mark is").unwrap();
+    at_stop(&store, &layout, &config).await;
+    let mark = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(mark.len(), 32, "{mark}");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let names: Vec<String> = std::fs::read_dir(layout.data_dir())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec![format!("clean_stop.{BACKEND}")]);
+    assert!(at_start(&store, &layout, &config).await.unwrap()[BACKEND].clean_stop);
 }
 
 #[tokio::test]
