@@ -1,0 +1,167 @@
+{{- if and .Values.hub.enabled .Values.hub.initAdmin.enabled }}
+{{- $h := .Values.hub }}
+{{- $full := include "openseat.fullname" . }}
+{{- $claim := printf "state-%s-0" $full }}
+# The first administrator (`hub.initAdmin.enabled`): a Job that runs
+# `openseat-hub init-admin` once, in a pod like the Hub's own (the same
+# image, user, configuration and volumes), while the StatefulSet is held
+# at no replica: the command needs the database to itself. It makes no pod
+# in the content namespace and takes seconds. The one-time password is the
+# last line of the Job's log and nowhere else:
+#
+#   kubectl -n <namespace> wait --for=condition=complete job/{{ $full }}-init-admin
+#   kubectl -n <namespace> logs job/{{ $full }}-init-admin
+#
+# Then upgrade the release without the value: the Job goes, with its log,
+# and the Hub starts. While a pod of the Hub still ends, the command is
+# refused (the database is in use) and the Job tries again.
+{{- if not (lookup "v1" "PersistentVolumeClaim" .Release.Namespace $claim) }}
+# The Hub's own volume, under the name the StatefulSet's first replica
+# claims it by, when the StatefulSet has not made it yet (a first
+# installation with the value set). It is kept when it is no longer
+# rendered: the Hub's database is on it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $claim }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.selectorLabels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- if .Values.storage.state.storageClassName }}
+  storageClassName: {{ .Values.storage.state.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.storage.state.size }}
+---
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $full }}-init-admin
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.baseLabels" . | nindent 4 }}
+    app.kubernetes.io/component: hub-init-admin
+spec:
+  backoffLimit: 12
+  template:
+    metadata:
+      labels:
+        {{- include "openseat.baseLabels" . | nindent 8 }}
+        app.kubernetes.io/component: hub-init-admin
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: {{ $full }}
+      automountServiceAccountToken: true
+      {{- with $h.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $h.runAsUser }}
+        runAsGroup: {{ $h.runAsGroup }}
+        fsGroup: {{ .Values.content.volumeGroup }}
+        fsGroupChangePolicy: OnRootMismatch
+        supplementalGroups: [{{ .Values.content.volumeGroup }}]
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: init-admin
+          image: {{ include "openseat.hubImage" . | quote }}
+          imagePullPolicy: {{ $h.image.pullPolicy }}
+          args:
+            - init-admin
+            - --config
+            - /etc/openseat/hub.toml
+            - --username
+            - {{ $h.initAdmin.username | quote }}
+            {{- with $h.initAdmin.email }}
+            - --email
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: OPENSEAT_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OPENSEAT_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: OPENSEAT_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          resources:
+            {{- toYaml $h.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/openseat/hub.toml
+              subPath: hub.toml
+              readOnly: true
+            {{- if .Values.content.podTemplate }}
+            - name: config
+              mountPath: /etc/openseat/pod-template.yaml
+              subPath: pod-template.yaml
+              readOnly: true
+            {{- end }}
+            {{- if $h.keys.existingSecret }}
+            - name: keys
+              mountPath: /etc/openseat/keys
+              readOnly: true
+            {{- end }}
+            - name: shared
+              mountPath: {{ $h.dataDir }}
+            - name: state
+              mountPath: {{ $h.stateDir }}
+            - name: runtime
+              mountPath: {{ $h.runtimeDir }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $full }}-config
+        {{- if $h.keys.existingSecret }}
+        - name: keys
+          secret:
+            secretName: {{ $h.keys.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
+        - name: shared
+          persistentVolumeClaim:
+            claimName: {{ include "openseat.hubClaim" . }}
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ $claim }}
+        - name: runtime
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+      {{- with $h.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $h.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $h.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

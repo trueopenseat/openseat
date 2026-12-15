@@ -1988,3 +1988,84 @@ fn what_a_node_reports_for_an_image_by_how_it_came_to_hold_it() {
     let odd = named_otherwise("registry.example.com/a@sha256:00").unwrap();
     assert!(odd.contains("not supported"), "{odd}");
 }
+
+/// `tests/cluster/kubernetes/import-image.sh` leaves the image on the
+/// node under its digest alone: the tag an import needs is removed again,
+/// since a node that holds a tag of an image names the image by it (the
+/// recorded cases above). The script runs here against stand-ins of
+/// `podman`, `sudo` and the cluster's `ctr` that keep the names the
+/// node's containerd would hold in a file.
+#[test]
+fn the_import_script_leaves_the_image_under_its_digest_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/cluster/kubernetes/import-image.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let names = dir.path().join("names");
+    std::fs::write(&names, "").unwrap();
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let put = |name: &str, text: String| {
+        let path = bin.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    put(
+        "podman",
+        "#!/bin/bash\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && : >\"$2\"; shift; done\n"
+            .into(),
+    );
+    put("sudo", "#!/bin/bash\nexec \"$@\"\n".into());
+    put(
+        "ctr",
+        format!(
+            r#"#!/bin/bash
+names={names}
+[ "$1" = --namespace ] && shift 2
+[ "$1" = images ] || exit 2
+case "$2" in
+import) echo "docker.io/library/app:import" >>"$names" ;;
+ls)
+    if [ "$3" = --quiet ]; then grep -xF "${{4#name==}}" "$names"
+    else echo "REF TYPE DIGEST SIZE"; grep -qxF "${{3#name==}}" "$names" && echo "${{3#name==}} type {digest} 1"
+    fi ;;
+tag) grep -qxF "$4" "$names" && echo "$5" >>"$names" ;;
+rm) grep -vxF "$3" "$names" >"$names.new"; mv "$names.new" "$names" ;;
+*) exit 2 ;;
+esac
+exit 0
+"#,
+            names = names.display(),
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = |name: &str| {
+        std::process::Command::new("bash")
+            .arg(&script)
+            .args(["Containerfile", ".", name])
+            .env("PATH", &path)
+            .env("OPENSEAT_K3S_CTR", bin.join("ctr"))
+            .output()
+            .unwrap()
+    };
+    let done = run("docker.io/library/app");
+    let out = String::from_utf8_lossy(&done.stdout);
+    assert!(
+        done.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let reference = format!("docker.io/library/app@{digest}");
+    assert_eq!(out.lines().last(), Some(reference.as_str()));
+    // The node holds the digest's name and no tag.
+    assert_eq!(std::fs::read_to_string(&names).unwrap().trim(), reference);
+    // A name with a tag or a digest is refused before anything is built.
+    for name in ["docker.io/library/app:1", reference.as_str()] {
+        assert!(!run(name).status.success(), "{name}");
+    }
+}

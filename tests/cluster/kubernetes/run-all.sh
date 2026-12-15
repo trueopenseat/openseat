@@ -16,20 +16,12 @@
 # on, each after the script's name). The exit status is 1 when a case
 # failed, 0 otherwise.
 #
-# HOW FAR IT HAS RUN. On a one-node k3s 1.37.3 the stages `install` and
-# `status` were done by hand, step by step, with the commands that are
-# here (the first administrator, the Hub ready, the six protections as
-# `admin status` shows them). The script as a whole, and the stages
-# `protections`, `content`, `restart`, `delete` and `files`, have NOT run
-# on a cluster yet: the node that was at hand ran out of disk. Read a
-# first run with care; a case that fails then may be the script's fault.
-#
 # The cluster it is for: ONE node (k3s is enough), Kubernetes 1.30 or
 # later, a network plug-in that enforces NetworkPolicy, and an NFS export
 # that does not squash root for the node. Run it ON that node, as root:
 # it loads the AppArmor profile, makes a directory in the export, and acts
-# on the volume as the Hub's user. The node needs about 4 CPUs that no pod
-# has requested (the probes are six pods at once, of 600 m each) and more
+# on the volume as the Hub's user. The node needs about 2 CPUs that no pod
+# has requested (the probes are six pods at once, of 300 m each) and more
 # than 15% of its disk free: a kubelet that is short of disk removes the
 # images no pod uses, the imported ones among them, and then evicts pods.
 #
@@ -51,7 +43,7 @@
 #               the exported directory, which is also a directory of this
 #               machine (the node is its own NFS server, or has the export
 #               mounted at the same path). The harness makes
-#               `<export>/openseat-h-<random>` and removes it at the end.
+#               `<export>/<release>` and removes it at the end.
 #   OPENSEAT_TEST_CLI
 #               the `openseat` client program of this tree (`cargo build
 #               -p openseat-cli` makes `target/debug/openseat`). Default:
@@ -67,13 +59,14 @@
 #               a free port of this machine's loopback address, for the
 #               port-forward to the Hub. Default 18480.
 #   OPENSEAT_TEST_REQUIRE
-#               the backend entry's `require`, as words. Default
-#               "fs_isolation peer_isolation network_policy": the kind's
-#               own default names `survives_hub_restart` as well, which
-#               this release leaves pending for builds, and a deployment
-#               that builds an environment is refused while a required
-#               protection is pending for builds. `default` leaves the
-#               key out, to see exactly that.
+#               the backend entry's `require`, as words. Default `default`:
+#               the key is left out, and the kind's own default holds
+#               (`fs_isolation`, `peer_isolation`, `network_policy` and
+#               `survives_hub_restart`).
+#   OPENSEAT_TEST_NAME_PREFIX
+#               what the release's name begins with (default `openseat`),
+#               for a cluster whose other users go by a prefix; it must
+#               hold "openseat". Passed on to chart-tests.sh.
 #   OPENSEAT_TEST_STAGES
 #               the stages to run, as words. Default "chart install
 #               status content protections restart delete files", which
@@ -92,7 +85,7 @@
 #   OPENSEAT_TEST_KEEP=1
 #               leave everything in place for a look, and say where.
 #
-# Names: the release `openseat-h-<random>` in the namespace `<release>-hub`,
+# Names: the release `<prefix>-h-<random>` in the namespace `<release>-hub`,
 # the content namespace `<release>-content`. Everything cluster-scoped it
 # makes carries the release's name. At the end, whatever happened, it
 # removes the release, both namespaces, the volumes, the admission rules,
@@ -145,13 +138,18 @@ python_version=${OPENSEAT_TEST_PYTHON_VERSION:-3.13}
 python_path=${OPENSEAT_TEST_PYTHON_PATH:-/usr/local/bin/python3.13}
 uv_dir=${OPENSEAT_TEST_UV_DIR:-/opt/uv}
 port=${OPENSEAT_TEST_PORT:-18480}
-require=${OPENSEAT_TEST_REQUIRE:-fs_isolation peer_isolation network_policy}
+require=${OPENSEAT_TEST_REQUIRE:-default}
 stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart delete files}
 fixture=${OPENSEAT_TEST_FIXTURE:-$repo/crates/openseat-hub/tests/fixtures/fastapi}
 has_stage() { case " $stages " in *" $1 "*) return 0 ;; esac; return 1; }
 
 rand=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
-rel="openseat-h-$rand"
+name_prefix=${OPENSEAT_TEST_NAME_PREFIX:-openseat}
+case "$name_prefix" in
+*openseat*) ;;
+*) bad setup "OPENSEAT_TEST_NAME_PREFIX must hold \"openseat\""; summary; exit 1 ;;
+esac
+rel="$name_prefix-h-$rand"
 ns_hub="$rel-hub"
 ns="$rel-content"
 full="$rel" # the release's name holds "openseat": the chart's names are the release's
@@ -196,7 +194,7 @@ cleanup() {
         kc label node "$node" "$aa_label-" >/dev/null 2>&1
     fi
     [ "$loaded_by_us" = yes ] && "$loader" --unload "$profile_file" >/dev/null 2>&1
-    case "$volume" in "$export_dir"/openseat-h-*) rm -rf "$volume" ;; esac
+    case "$volume" in "$export_dir/$name_prefix"-h-*) rm -rf "$volume" ;; esac
     rm -rf "$work"
     exit $status
 }
@@ -271,7 +269,8 @@ content_pods() {
 
 # --- The chart's own tests -----------------------------------------------------
 if has_stage chart; then
-    OPENSEAT_TEST_NFS_PATH="$export_dir" run_script chart-tests.sh "$here/chart-tests.sh"
+    OPENSEAT_TEST_NFS_PATH="$export_dir" OPENSEAT_TEST_NAME_PREFIX="$name_prefix" \
+        run_script chart-tests.sh "$here/chart-tests.sh"
 fi
 
 # --- install: the node, the chart, the first administrator, the Hub ready -----
@@ -378,56 +377,52 @@ storage:
 EOF
     kc create namespace "$ns_hub" >/dev/null 2>&1
     kc label namespace "$ns_hub" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null 2>&1
-    if out=$(helm install "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" 2>&1); then
-        ok "helm install with the Hub's workload"
+    # The first administrator, by the chart's own way (`hub.initAdmin`):
+    # the release is installed with the Hub held at no replica and a Job
+    # that runs `openseat-hub init-admin`, which needs the database to
+    # itself. The command makes no pod of content and takes seconds.
+    began=$(date +%s)
+    if out=$(helm install "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" \
+        --set hub.initAdmin.enabled=true 2>&1); then
+        ok "helm install with the Hub's workload and the Job of the first administrator"
     else
-        bad "helm install with the Hub's workload" "$(first_line "$out")"
+        bad "helm install with the Hub's workload and the Job of the first administrator" "$(first_line "$out")"
         summary
         exit 1
     fi
-
-    # The first administrator. `openseat-hub init-admin` needs the
-    # database to itself, so the Hub is scaled to none and the command
-    # runs in a pod made from the StatefulSet's own pod (same image,
-    # configuration, volumes, labels and user). The command builds the
-    # backend as a start does, probes included, so it takes as long as a
-    # first start.
-    kc -n "$ns_hub" scale "$sts" --replicas=0 >/dev/null 2>&1
-    kc -n "$ns_hub" wait --for=delete "pod/$hub_pod" --timeout=120s >/dev/null 2>&1
-    kc -n "$ns_hub" get "$sts" -o json | python3 -c '
-import json, sys
-s = json.load(sys.stdin)
-spec = s["spec"]["template"]["spec"]
-spec["restartPolicy"] = "Never"
-c = spec["containers"][0]
-c["args"] = ["init-admin", "--config", "/etc/openseat/hub.toml"]
-for probe in ("readinessProbe", "livenessProbe", "startupProbe"):
-    c.pop(probe, None)
-spec["volumes"].append({"name": "state", "persistentVolumeClaim": {"claimName": "state-" + s["metadata"]["name"] + "-0"}})
-json.dump({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "init-admin", "namespace": s["metadata"]["namespace"], "labels": s["spec"]["template"]["metadata"]["labels"]}, "spec": spec}, sys.stdout)
-' | kc apply -f - >/dev/null 2>&1
-    phase=
-    for _ in $(seq 1 200); do
-        phase=$(kc -n "$ns_hub" get pod init-admin -o 'jsonpath={.status.phase}' 2>/dev/null)
-        case "$phase" in Succeeded | Failed) break ;; esac
-        sleep 3
-    done
-    # The pod's log holds both streams: the password is the line without
+    job="job/$full-init-admin"
+    kc -n "$ns_hub" wait --for=condition=complete "$job" --timeout=180s >/dev/null 2>&1
+    took=$(( $(date +%s) - began ))
+    # The Job's log holds both streams: the password is the line without
     # a space, the explanation the other.
-    one_time=$(kc -n "$ns_hub" logs init-admin 2>/dev/null | grep -v ' ' | head -n 1)
-    if [ "$phase" = Succeeded ] && [ -n "$one_time" ]; then
-        ok "the first administrator is made by a pod of the Hub's image while the Hub is scaled to none"
+    one_time=$(kc -n "$ns_hub" logs "$job" 2>/dev/null | grep -v ' ' | tail -n 1)
+    if [ -n "$one_time" ]; then
+        ok "the Job made the first administrator, and its log ends with the one-time password"
     else
-        bad "the first administrator is made by a pod of the Hub's image while the Hub is scaled to none" \
-            "the pod is \`$phase\`: $(first_line "$(kc -n "$ns_hub" logs init-admin --tail=5 2>&1 | grep ' ')")"
+        bad "the Job made the first administrator, and its log ends with the one-time password" \
+            "after $took s: $(first_line "$(kc -n "$ns_hub" logs "$job" --tail=5 2>&1 | grep ' '; kc -n "$ns_hub" get pods 2>&1 | tail -n 3)")"
     fi
-    kc -n "$ns_hub" delete pod init-admin --wait=true >/dev/null 2>&1
-    kc -n "$ns_hub" scale "$sts" --replicas=1 >/dev/null 2>&1
+    made=$(kc -n "$ns" get pods -o name 2>&1)
+    if [ -z "$made" ] && [ "$took" -le 120 ]; then
+        ok "the command made no pod in the content namespace and took less than two minutes"
+    else
+        bad "the command made no pod in the content namespace and took less than two minutes" \
+            "$took s; pods: $(first_line "$made")"
+    fi
+    # Without the value the Job goes, with its log, and the Hub starts.
+    if out=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" 2>&1) &&
+        ! kc -n "$ns_hub" get "$job" >/dev/null 2>&1; then
+        ok "an upgrade without the value removes the Job and starts the Hub"
+    else
+        bad "an upgrade without the value removes the Job and starts the Hub" "$(first_line "$out")"
+    fi
 
     # The Hub is ready once it has examined its images and established
-    # its protections: five probe pods and one pod for each image.
+    # its protections: six probe pods and one pod for each image.
+    began=$(date +%s)
     if wait_for 600 hub_ready; then
         ok "the Hub's pod is ready"
+        echo "INFO the Hub was ready $(( $(date +%s) - began )) s after the upgrade"
     else
         bad "the Hub's pod is ready" "after 10 minutes: $(hub_log)"
         summary
@@ -465,14 +460,15 @@ if has_stage status && [ "$installed" = yes ]; then
     "held PARTIAL"*) ok "resource_limits is partial" ;;
     *) bad "resource_limits is partial" "$(first_line "$seen")" ;;
     esac
-    # Pending in this release: established for instances, not for builds
-    # (a build does not outlive the Hub) or runs, and one line shows the
-    # three.
+    # Derived for instances and for builds (their pods are the cluster's,
+    # not the Hub's children); pending for runs, which this release does
+    # not make as pods. One line shows the three.
     seen=$(state_of survives_hub_restart)
     case "$seen" in
-    PENDING* | present*) ok "survives_hub_restart is present or pending (builds and runs)" ;;
-    *) bad "survives_hub_restart is present or pending (builds and runs)" "$(first_line "$seen")" ;;
+    PENDING* | present*) ok "survives_hub_restart is present, or pending for runs alone" ;;
+    *) bad "survives_hub_restart is present, or pending for runs alone" "$(first_line "$seen")" ;;
     esac
+    echo "INFO admin status: $("${cli[@]}" admin status 2>&1 | grep -E '^ *(fs_isolation|distinct_identity|resource_limits|peer_isolation|network_policy|survives_hub_restart)' | cut -c1-160 | tr '\n' '|')"
     if printf '%s\n' "$("${cli[@]}" admin images 2>&1)" | awk '$1 == "python" && $2 == "current"' | grep -q ' usable '; then
         ok "the content image was examined in a pod and is usable"
     else

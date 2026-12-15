@@ -41,6 +41,10 @@
 #               left loaded; one the test loaded is unloaded again.
 #   OPENSEAT_TEST_KEEP=1
 #               leave the namespaces and the release in place for a look.
+#   OPENSEAT_TEST_NAME_PREFIX
+#               what the release's name begins with (default `openseat`),
+#               for a cluster whose other users go by a prefix. The chart's
+#               names are the release's only when it holds "openseat".
 #   OPENSEAT_TEST_RECORD_DIR
 #               an existing directory. The case of the Hub's own pod (the
 #               pod builder's `pod-planned.json`) writes there what it sent
@@ -50,7 +54,7 @@
 #               they are what the test
 #               `the_pod_a_cluster_admitted_is_the_pod_that_was_sent` compares.
 #
-# Names: the release `openseat-ct-<random>`, the namespaces
+# Names: the release `<prefix>-ct-<random>`, the namespaces
 # `<release>-hub`, `<release>-content` and `<release>-other`; everything
 # cluster-scoped it makes carries the release's name and is removed at the
 # end, whatever happens. The one thing it can leave: an empty directory
@@ -83,7 +87,12 @@ if [ -z "${KUBECONFIG:-}" ] && [ ! -r "$HOME/.kube/config" ]; then
 fi
 
 rand=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
-rel="openseat-ct-$rand"
+name_prefix=${OPENSEAT_TEST_NAME_PREFIX:-openseat}
+case "$name_prefix" in
+*openseat*) ;;
+*) echo "FAIL setup: OPENSEAT_TEST_NAME_PREFIX must hold \"openseat\""; echo "SUMMARY: 0 passed, 1 failed, 0 skipped"; exit 1 ;;
+esac
+rel="$name_prefix-ct-$rand"
 ns_hub="$rel-hub"
 ns_content="$rel-content"
 ns_other="$rel-other"
