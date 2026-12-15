@@ -354,6 +354,8 @@ const HEADER_WAIT: Duration = Duration::from_secs(5);
 const RELAY_ACK_WAIT: Duration = Duration::from_secs(10);
 /// Streams of the agent that wait to be taken; more are refused.
 const INCOMING_QUEUE: usize = 64;
+/// How many refused streams of one connection are written to the log.
+const REFUSALS_LOGGED: u64 = 8;
 
 /// One accepted connection to an agent.
 pub struct AgentLink {
@@ -547,6 +549,7 @@ impl AgentLink {
         {
             let shared = shared.clone();
             let types = p.stream_types.clone();
+            let instance = p.instance.clone();
             tokio::spawn(async move {
                 loop {
                     let s = tokio::select! {
@@ -555,14 +558,22 @@ impl AgentLink {
                     };
                     let Some(mut s) = s else { break };
                     let (shared, types, tx) = (shared.clone(), types.clone(), in_tx.clone());
+                    let instance = instance.clone();
                     tokio::spawn(async move {
                         let header = tokio::time::timeout(HEADER_WAIT, proto::read_msg(&mut s));
                         let kind = match header.await {
                             Ok(Ok(h)) => h.get("type").and_then(Value::as_str).map(str::to_owned),
                             _ => None,
                         };
-                        let taken = match kind {
-                            Some(kind) if types.contains(&kind) => tx
+                        // A refused stream is a connection of a build that
+                        // ends with nothing said: why is in the Hub's log.
+                        let why = match kind {
+                            None => Some("it did not name its type in time".to_owned()),
+                            Some(kind) if !types.contains(&kind) => Some(format!(
+                                "streams of the type `{}` are not taken from this pod",
+                                brief(&kind, 32)
+                            )),
+                            Some(kind) => tx
                                 .try_send(Incoming {
                                     kind,
                                     stream: boxed(Relay {
@@ -570,11 +581,17 @@ impl AgentLink {
                                         open: None,
                                     }),
                                 })
-                                .is_ok(),
-                            _ => false,
+                                .err()
+                                .map(|_| "nothing takes this connection's streams".to_owned()),
                         };
-                        if !taken {
-                            shared.refused_streams.fetch_add(1, Ordering::Relaxed);
+                        if let Some(why) = why {
+                            let refused = shared.refused_streams.fetch_add(1, Ordering::Relaxed);
+                            if refused < REFUSALS_LOGGED {
+                                tracing::warn!(
+                                    instance = %instance,
+                                    "a stream the agent opened was refused: {why}"
+                                );
+                            }
                         }
                     });
                 }

@@ -248,7 +248,16 @@ async fn proxy_loop(core: Arc<Core>, l: TcpListener) {
             _ = core.shutdown.cancelled() => return,
             r = l.accept() => match r { Ok((s, _)) => s, Err(_) => continue },
         };
+        // A connection that is closed with nothing said reads, in the
+        // build's tool, as a repository that cannot be reached: each such
+        // end is a line of the agent's own output, which the pod's log
+        // keeps.
         let Ok(permit) = slots.clone().try_acquire_owned() else {
+            eprintln!(
+                "openseat-agent: a connection to the package proxy was closed: {} are open, \
+                 the most at once",
+                core.cfg.max_proxy_connections
+            );
             drop(s);
             continue;
         };
@@ -258,13 +267,28 @@ async fn proxy_loop(core: Arc<Core>, l: TcpListener) {
             // With no connection of the Hub, the build's connection waits
             // for one, up to `proxy_hub_wait`.
             let Some((control, token)) = wait_for_hub(&core).await else {
+                eprintln!(
+                    "openseat-agent: a connection to the package proxy was closed: no \
+                     connection of the Hub came to carry it"
+                );
                 return;
             };
-            let Ok(mut stream) = control.open_stream().await else {
-                return;
+            let mut stream = match control.open_stream().await {
+                Ok(stream) => stream,
+                Err(e) => {
+                    eprintln!(
+                        "openseat-agent: a connection to the package proxy was closed: no \
+                         stream could be opened to the Hub: {e}"
+                    );
+                    return;
+                }
             };
             let header = json!({"type": "proxy"});
-            if crate::proto::write_msg(&mut stream, &header).await.is_err() {
+            if let Err(e) = crate::proto::write_msg(&mut stream, &header).await {
+                eprintln!(
+                    "openseat-agent: a connection to the package proxy was closed: the Hub \
+                     did not take its stream: {e}"
+                );
                 return;
             }
             conn::copy(&token, stream, s).await;
