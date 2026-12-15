@@ -74,7 +74,8 @@
 #               hold "openseat". Passed on to chart-tests.sh.
 #   OPENSEAT_TEST_STAGES
 #               the stages to run, as words. Default "chart install
-#               status content protections restart delete check files", which
+#               status content protections restart delete check files command",
+#               which
 #               is also their order whatever the order of the words.
 #               `install` is needed by every later one, and `content` by
 #               `restart` and `delete`. `chart` is chart-tests.sh, which
@@ -87,6 +88,13 @@
 #               Hub's tests (crates/openseat-hub/tests/fixtures/fastapi),
 #               which has a uv.lock; its build reaches pypi.org through
 #               the Hub.
+#   OPENSEAT_K3S_CTR
+#               the command that reaches the node's containerd (default
+#               `k3s ctr`). Where it is found, the stage `restart` first
+#               has a pod of another namespace (`<release>-tag`) run the
+#               content image by a tag, which the node then names the
+#               image by (C58); the instance must survive the restart with
+#               a warning. The tag and the namespace are removed again.
 #   OPENSEAT_TEST_KEEP=1
 #               leave everything in place for a look, and say where.
 #
@@ -144,7 +152,7 @@ python_path=${OPENSEAT_TEST_PYTHON_PATH:-/usr/local/bin/python3.13}
 uv_dir=${OPENSEAT_TEST_UV_DIR:-/opt/uv}
 port=${OPENSEAT_TEST_PORT:-18480}
 require=${OPENSEAT_TEST_REQUIRE:-default}
-stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart delete check files}
+stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart delete check files command}
 first_process=${OPENSEAT_TEST_FIRST_PROCESS:-hub}
 fixture=${OPENSEAT_TEST_FIXTURE:-$repo/crates/openseat-hub/tests/fixtures/fastapi}
 has_stage() { case " $stages " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -202,11 +210,25 @@ cleanup() {
         kc label node "$node" "$aa_label-" >/dev/null 2>&1
     fi
     [ "$loaded_by_us" = yes ] && "$loader" --unload "$profile_file" >/dev/null 2>&1
+    untag
     case "$volume" in "$export_dir/$name_prefix"-h-*) rm -rf "$volume" ;; esac
     rm -rf "$work"
     exit $status
 }
 trap cleanup EXIT INT TERM
+
+# The content image by a tag, run by a pod of another namespace (C58), and
+# what removes both again.
+ns_tag="$rel-tag"
+tagged="${content_image%@*}:harness-$rand"
+read -r -a k3s_ctr <<<"${OPENSEAT_K3S_CTR:-k3s ctr}"
+tagged_by_us=
+untag() {
+    [ -n "$tagged_by_us" ] || return 0
+    kc delete namespace "$ns_tag" --wait=true --timeout=120s >/dev/null 2>&1
+    "${k3s_ctr[@]}" --namespace k8s.io images rm "$tagged" >/dev/null 2>&1
+    tagged_by_us=
+}
 
 # `run_script NAME COMMAND...`: runs one of the other scripts, passes its
 # lines on after its name, and adds its counts to this script's.
@@ -482,6 +504,14 @@ if has_stage status && [ "$installed" = yes ]; then
     else
         bad "the content image was examined in a pod and is usable" "$(first_line "$("${cli[@]}" admin images 2>&1)")"
     fi
+    # A new database and no pod of the installation: the sweep of pods
+    # without a row is open at the first start already.
+    if "${cli[@]}" admin backends 2>/dev/null | grep -q 'sweep of pods without a row in the database: open'; then
+        ok "at the first start of a new installation the sweep of pods without a row is open"
+    else
+        bad "at the first start of a new installation the sweep of pods without a row is open" \
+            "$(first_line "$("${cli[@]}" admin backends 2>&1 | grep sweep)")"
+    fi
     left=$(kc -n "$ns" get pods -l openseat.io/kind=check -o name 2>&1)
     if [ -z "$left" ]; then
         ok "no check pod is left after the establishment"
@@ -551,6 +581,27 @@ if has_stage restart && [ "$deployed" = yes ]; then
     wait_for 120 served
     instance_before=$(instance_of "$(ask)")
     before=$(content_pods)
+    # C58: another namespace's pod runs the content image by a tag, so
+    # that the node names the image by it in every pod's status.
+    if command -v "${k3s_ctr[0]}" >/dev/null 2>&1; then
+        tagged_by_us=yes
+        "${k3s_ctr[@]}" --namespace k8s.io images tag "$content_image" "$tagged" >/dev/null 2>&1
+        kc create namespace "$ns_tag" >/dev/null 2>&1
+        kc -n "$ns_tag" run puller --image "$tagged" --image-pull-policy=Never --restart=Never \
+            --command -- sleep 1800 >/dev/null 2>&1
+        puller_runs() { [ "$(kc -n "$ns_tag" get pod puller -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ]; }
+        if wait_for 120 puller_runs; then
+            ok "a pod of another namespace runs the content image by a tag"
+        else
+            bad "a pod of another namespace runs the content image by a tag" \
+                "$(first_line "$(kc -n "$ns_tag" get pod puller 2>&1)")"
+        fi
+        app_image() {
+            kc -n "$ns" get pods -l 'openseat.io/kind!=check' \
+                -o 'jsonpath={range .items[*]}{range .status.containerStatuses[?(@.name=="app")]}{.image}{end}{end}' 2>/dev/null
+        }
+        echo "INFO the content pod's status names its image as: $(app_image | cut -c1-160)"
+    fi
     kc -n "$ns_hub" delete pod "$hub_pod" --wait=true --timeout=120s >/dev/null 2>&1
     if wait_for 600 hub_ready && forward; then
         ok "the Hub's pod is replaced and is ready again"
@@ -582,6 +633,21 @@ if has_stage restart && [ "$deployed" = yes ]; then
             fi
             bad "after a clean stop the sweep of pods without a row is open" \
                 "$(first_line "$("${cli[@]}" admin backends 2>&1 | grep sweep)")$why"
+        fi
+        if [ -n "$tagged_by_us" ]; then
+            echo "INFO after the restart the content pod's status names its image as: $(app_image | cut -c1-160)"
+            warned() { kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep -q 'names the image by a tag'; }
+            if wait_for 120 warned; then
+                ok "the instance whose image the node names by a tag survives the restart, with a warning"
+                echo "INFO $(kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep -m1 'names the image by a tag' | cut -c1-240)"
+            elif [ "$(app_image)" != "$tagged" ]; then
+                skipped "the instance whose image the node names by a tag survives the restart, with a warning" \
+                    "the node did not name the running pod's image by the tag ($(app_image | cut -c1-120))"
+            else
+                bad "the instance whose image the node names by a tag survives the restart, with a warning" \
+                    "no warning in the Hub's log: $(hub_log)"
+            fi
+            untag
         fi
     else
         bad "the Hub's pod is replaced and is ready again" "after 10 minutes: $(hub_log)"
@@ -627,6 +693,16 @@ if has_stage check && [ "$installed" = yes ]; then
         bad "openseat-hub check in the Hub's pod succeeds and says ready" \
             "exit $code: $(first_line "$(printf '%s\n' "$out" | grep -E '^ *PROBLEM|^result:|MISSING|PENDING' | sed 's/^ *//' | cut -c1-140 | head -n 6)")"
     fi
+    # The two mounts of the shared volume, the Hub's and a content pod's,
+    # lack `nosuid` and `nodev` though the persistent volumes name them:
+    # warnings, since no_new_privs and no CAP_MKNOD were shown for both.
+    carried=$(printf '%s\n' "$out" | grep -c "warning: .*did not carry them into the container's mount.*Not a problem here")
+    if [ "$carried" = 2 ]; then
+        ok "check gives the two mounts of the shared volume without nosuid and nodev as warnings"
+    else
+        bad "check gives the two mounts of the shared volume without nosuid and nodev as warnings" \
+            "$carried such warnings: $(first_line "$(printf '%s\n' "$out" | grep -E 'nosuid' | cut -c1-140)")"
+    fi
     printf '%s\n' "$out" | cut -c1-240 | sed 's/^/INFO check: /'
     if command -v jq >/dev/null 2>&1; then
         OPENSEAT_TEST_HUB_POD="$ns_hub/$hub_pod" OPENSEAT_TEST_RELEASE="$full" OPENSEAT_TEST_CONTENT_NS="$ns" \
@@ -643,6 +719,39 @@ if has_stage files && [ "$installed" = yes ]; then
         OPENSEAT_TEST_GROUP="$group" OPENSEAT_TEST_SPACE_UID=165000 \
         OPENSEAT_TEST_AGENT_IMAGE="$agent_image" OPENSEAT_TEST_IMAGE="$content_image" \
         run_script files-tests.sh "$here/files-tests.sh"
+fi
+
+# --- command: a command of `openseat-hub` by the chart's Job --------------------
+# `hub.command.args`: the Hub is scaled to none and its pod waited for, the
+# Job runs `backend sweep <backend> --list` once with the account's token,
+# its log is the answer, and the upgrade without the value starts the Hub.
+if has_stage command && [ "$installed" = yes ]; then
+    kc -n "$ns_hub" scale "$sts" --replicas=0 >/dev/null 2>&1
+    kc -n "$ns_hub" wait --for=delete "pod/$hub_pod" --timeout=180s >/dev/null 2>&1
+    job="job/$full-command"
+    if out=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" \
+        --set hub.firstProcess="$first_process" \
+        --set-json "hub.command.args=[\"backend\",\"sweep\",\"$backend_name\",\"--list\"]" 2>&1) &&
+        kc -n "$ns_hub" wait --for=condition=complete "$job" --timeout=180s >/dev/null 2>&1; then
+        said=$(kc -n "$ns_hub" logs "$job" 2>&1)
+        if printf '%s\n' "$said" | grep -q "pod(s) with this installation's labels" &&
+            printf '%s\n' "$said" | grep -q "Nothing was changed"; then
+            ok "a Job of hub.command.args runs backend sweep --list and its log answers"
+        else
+            bad "a Job of hub.command.args runs backend sweep --list and its log answers" "$(first_line "$said")"
+        fi
+        printf '%s\n' "$said" | head -n 3 | cut -c1-200 | sed 's/^/INFO sweep --list: /'
+    else
+        bad "a Job of hub.command.args runs backend sweep --list and its log answers" \
+            "$(first_line "${out:-} $(kc -n "$ns_hub" get pods 2>&1 | tail -n 3) $(kc -n "$ns_hub" logs "$job" --tail=5 2>&1)")"
+    fi
+    if out=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" \
+        --set hub.firstProcess="$first_process" 2>&1) && wait_for 600 hub_ready &&
+        ! kc -n "$ns_hub" get "$job" >/dev/null 2>&1; then
+        ok "the upgrade without the value removes the Job and the Hub is ready again"
+    else
+        bad "the upgrade without the value removes the Job and the Hub is ready again" "$(first_line "${out:-} $(hub_log)")"
+    fi
 fi
 
 summary
