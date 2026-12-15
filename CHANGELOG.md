@@ -72,8 +72,35 @@ See the status and the known limitations in the [README](./README.md).
   AppArmor profile fails with `backend.runtime_unavailable`, naming the
   node and the profile.
 - After review:
-  - The comparison leaves the authority arguments out only in the agent's
-    container; the same words among another container's arguments are a
+  - **A pod is compared with what was sent for it, not with a pod planned
+    again.** The pod as it is sent, and what its agent must report, are
+    written in the instance's row (`remote_instances.sent_pod`, JSON, in
+    migration 35, which is not released) with the row itself, so before
+    the create call; the create call sends that object. Every later
+    answer of the cluster and every report of the agent is compared with
+    it, by the Hub that made the pod and by one that finds it again:
+    at the create call, after the wait, before the environment and at
+    every connection. A change of the settings (the agent's image,
+    `agent_cpu_limit`, the AppArmor profile, the base definition) applies
+    to pods made from then on, and no pod that runs reads as changed
+    after an upgrade. Nothing is left out of the comparison any more:
+    the agent's `--authority` arguments are compared like every other
+    argument, also for a pod a Hub left behind between the create call
+    and its comparison. The stored arguments are those of the pod's
+    creation; what the agent trusts after a rotation is in its report and
+    is compared with the Hub's set as before. A pod whose row holds no
+    such record is not accepted: `backend.pod_mutated`, saying so. A pod
+    that is not as it was sent is named as that before it is named as an
+    interrupted start. The machine keeps no plans in memory and
+    `Remote::set_plan` is gone; `Cluster` gains `planned`, and `create`
+    and `differences` take what it gave.
+  - A pod the cluster ended before its agent answered fails the start by
+    its cause: an eviction is `backend.pod_evicted`, a node that cannot
+    run it `backend.runtime_unavailable`, and a pod that exceeded its own
+    memory or ephemeral storage is the instance's own end (it exited at
+    its start, which counts as a crash), no fault of a node.
+  - The same words as the agent's authority argument among another
+    container's arguments are a
     difference. A label or an annotation under `openseat.io/` that the
     plan does not have is a difference; other keys stay another's to add.
     A difference at `spec.overhead` says that the pod's RuntimeClass is

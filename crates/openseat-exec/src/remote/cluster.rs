@@ -3,6 +3,8 @@
 //! tests implement it; the state machine does not know which it has.
 
 use crate::backend::BoxFuture;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,7 +21,7 @@ pub const LABEL_OWNER: &str = "openseat.io/owner";
 
 /// The parts of a pod the Hub plans and compares after admission (C28).
 /// The cluster's own additions (annotations, defaulted fields) are not here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PodShape {
     /// Names of the containers, init and ephemeral ones too: an added one
     /// is a difference.
@@ -35,7 +37,8 @@ pub struct PodShape {
 /// What the report of the agent must say (C28, C55): the pod's own account
 /// of what it runs as and what it mounts, compared before anything secret
 /// is sent.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Expected {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
@@ -49,12 +52,50 @@ pub struct Expected {
     pub mounts: Option<Vec<ExpectedMount>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedMount {
     pub path: String,
     pub owner_uid: u32,
     pub owner_gid: u32,
     pub mode: u32,
+}
+
+/// What is kept of a pod from before it is made (C28, §6): the pod as it
+/// is sent to the cluster, and what its agent must report. It is written
+/// in the instance's row with the row itself, and every answer of the
+/// cluster for the pod, and every report of its agent, is compared with
+/// it for as long as the pod lives: at the create call, while the pod is
+/// waited for, before the environment, and at every later connection, by
+/// the Hub that made the pod and by any that finds it again. Settings
+/// that change later (the agent's image, a size, the AppArmor profile,
+/// the base definition) apply to pods made from then on and make no pod
+/// that runs differ. The agent's `--authority` arguments in it are those
+/// of the pod's creation; what the agent trusts now is in its `report`
+/// and is compared with the Hub's set apart from this (C51).
+///
+/// Nothing in it is secret: the environment is never part of a pod.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sent {
+    /// The pod as [`Cluster::planned`] gave it and [`Cluster::create`]
+    /// sent it.
+    pub pod: Value,
+    #[serde(default)]
+    pub expected: Expected,
+}
+
+impl Sent {
+    /// The text a row holds: JSON, with every object's names in order.
+    pub fn to_text(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// The record of a row. `Err` says why there is none to compare
+    /// with: such a pod is not accepted.
+    pub fn of_row(text: Option<&str>) -> Result<Sent, String> {
+        let text = text.ok_or("its row holds no record of the pod that was sent")?;
+        serde_json::from_str(text)
+            .map_err(|e| format!("its row's record of the pod that was sent cannot be read: {e}"))
+    }
 }
 
 /// Everything the Hub asks of the cluster for one pod.
@@ -206,8 +247,20 @@ impl std::error::Error for ClusterError {}
 /// The operations the kind needs. A pod is looked for by its name; a delete
 /// carries the UID it expects (a precondition).
 pub trait Cluster: Send + Sync + 'static {
-    /// Makes the pod and answers it as admitted.
-    fn create<'a>(&'a self, plan: &'a PodPlan) -> BoxFuture<'a, Result<Pod, ClusterError>>;
+    /// The pod as it will be sent for a plan: what the instance's row
+    /// keeps ([`Sent`]) before anything is asked of the cluster. A plan
+    /// that cannot become a pod is `Refused`. A cluster that keeps
+    /// objects gives the object; the others give the shape.
+    fn planned(&self, plan: &PodPlan) -> Result<Value, ClusterError> {
+        serde_json::to_value(&plan.shape).map_err(|e| ClusterError::Refused(e.to_string()))
+    }
+    /// Makes the pod and answers it as admitted. `sent` is what
+    /// [`Cluster::planned`] gave for the plan, and is what is sent.
+    fn create<'a>(
+        &'a self,
+        plan: &'a PodPlan,
+        sent: &'a Value,
+    ) -> BoxFuture<'a, Result<Pod, ClusterError>>;
     fn get<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<Pod>, ClusterError>>;
     /// The pods with the labels of this installation and backend.
     fn list<'a>(
@@ -222,14 +275,16 @@ pub trait Cluster: Send + Sync + 'static {
         name: &'a str,
         uid: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ClusterError>>;
-    /// C28: every field in which the pod differs from the plan, by name;
-    /// none when it is as planned. A cluster that keeps objects compares
-    /// the object; the others compare the shape.
-    fn differences(&self, plan: &PodPlan, pod: &Pod) -> Vec<String> {
-        if pod.shape == plan.shape {
-            Vec::new()
-        } else {
-            vec!["the pod's containers, volumes or user".to_owned()]
+    /// C28: every field in which the pod differs from the one that was
+    /// sent, by name; none when it is as sent. `sent` is what
+    /// [`Cluster::planned`] gave when the pod was made, from the
+    /// instance's row. A cluster that keeps objects compares the object;
+    /// the others compare the shape.
+    fn differences(&self, sent: &Value, pod: &Pod) -> Vec<String> {
+        match PodShape::deserialize(sent) {
+            Ok(shape) if shape == pod.shape => Vec::new(),
+            Ok(_) => vec!["the pod's containers, volumes or user".to_owned()],
+            Err(e) => vec![format!("the pod that was sent cannot be read: {e}")],
         }
     }
 }

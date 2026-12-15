@@ -885,9 +885,8 @@ pub fn build(settings: &Settings, plan: &PodPlan) -> Result<Value, PlanError> {
     Ok(pod)
 }
 
-/// The agent's argument that carries an authority certificate. A plan made
-/// again from the Hub's records has none (the authorities may have been
-/// rotated since the pod was made), and the comparison then leaves these
-/// arguments out on both sides: a pod's arguments cannot be changed once
-/// it is admitted, and they were compared whole at its creation.
+/// The agent's argument that carries an authority certificate. A pod has
+/// those of its creation for as long as it lives, and so has the object
+/// its row keeps: the Hub's authorities may be rotated since, which the
+/// agent's `report` shows and these arguments never do.
 pub const AUTHORITY_ARGUMENT: &str = "--authority";

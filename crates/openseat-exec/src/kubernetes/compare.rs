@@ -32,7 +32,6 @@
 //! difference: such a class is not supported with this kind, and the
 //! difference at `spec.overhead` says so.
 
-use super::pod::{AUTHORITY_ARGUMENT, CONTAINER_AGENT};
 use super::quantity;
 use serde_json::Value;
 
@@ -355,69 +354,19 @@ impl Walk {
     }
 }
 
-/// The arguments of the agent's container, and of no other: the
-/// application's arguments are its own, whatever they look like.
-fn agent_args(pod: &Value) -> Option<&Vec<Value>> {
-    pod.pointer("/spec/containers")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|c| c.get("name").and_then(Value::as_str) == Some(CONTAINER_AGENT))?
-        .get("args")
-        .and_then(Value::as_array)
-}
-
-/// A copy of the pod without the agent's authority arguments, when the
-/// plan has none to compare (see [`AUTHORITY_ARGUMENT`]). Only the agent's
-/// container is touched: the same words among another container's
-/// arguments stay, and are a difference.
-fn without_authorities(pod: &Value) -> Value {
-    let mut pod = pod.clone();
-    let containers = pod
-        .pointer_mut("/spec/containers")
-        .and_then(Value::as_array_mut);
-    for container in containers.into_iter().flatten() {
-        if container.get("name").and_then(Value::as_str) != Some(CONTAINER_AGENT) {
-            continue;
-        }
-        let Some(args) = container.get_mut("args").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        let mut kept = Vec::with_capacity(args.len());
-        let mut skip = false;
-        for arg in args.drain(..) {
-            if skip {
-                skip = false;
-            } else if arg == AUTHORITY_ARGUMENT {
-                skip = true;
-            } else {
-                kept.push(arg);
-            }
-        }
-        *args = kept;
-    }
-    pod
-}
-
-fn has_authorities(pod: &Value) -> bool {
-    agent_args(pod).is_some_and(|args| args.iter().any(|a| a == AUTHORITY_ARGUMENT))
-}
-
 /// Every field in which `admitted` is not `planned`; none when the pod is
 /// as it was meant. `planned` is the object the Hub sent
-/// ([`super::pod::build`]); `admitted` is what the cluster answered, from
-/// a create, a `get` or a list.
+/// ([`super::pod::build`]), as the instance's row has kept it since
+/// before the create call: never one built again later, which would
+/// follow settings the pod was not made with. `admitted` is what the
+/// cluster answered, from a create, a `get` or a list. Nothing is left
+/// out of the comparison for a pod that is found again: the agent's
+/// `--authority` arguments are compared like every other argument.
 pub fn differences(planned: &Value, admitted: &Value) -> Vec<Difference> {
     let mut walk = Walk { out: Vec::new() };
     // A list's members carry no `apiVersion` and `kind`; a pod is a pod.
-    let stripped;
-    let admitted_spec = if has_authorities(planned) {
-        admitted
-    } else {
-        stripped = without_authorities(admitted);
-        &stripped
-    };
     for part in ["metadata", "spec"] {
-        walk.value(part, planned.get(part), admitted_spec.get(part));
+        walk.value(part, planned.get(part), admitted.get(part));
     }
     if let Some(object) = admitted.as_object() {
         for (key, value) in object {

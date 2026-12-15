@@ -74,13 +74,6 @@ impl KubeCluster {
         )
     }
 
-    /// C28, with each difference as it is: the field, both values, and
-    /// the limit range's annotation where it applies.
-    pub fn compare(&self, plan: &PodPlan, admitted: &Value) -> Result<Vec<Difference>, String> {
-        let planned = build(&self.settings, plan).map_err(|e| e.to_string())?;
-        Ok(differences(&planned, admitted))
-    }
-
     /// What a pod that is not running waits for, from its events, when
     /// its own status does not say. The events are asked for at most once
     /// in [`EVENTS_EVERY`] for one pod and for at most [`EVENTS_TIMEOUT`]
@@ -142,14 +135,24 @@ fn unreadable() -> ClusterError {
 }
 
 impl Cluster for KubeCluster {
-    fn create<'a>(&'a self, plan: &'a PodPlan) -> BoxFuture<'a, Result<Pod, ClusterError>> {
+    /// The pod of §2 for the plan, with the settings as they are now. A
+    /// plan that cannot become a pod is refused here: nothing was asked
+    /// of the cluster.
+    fn planned(&self, plan: &PodPlan) -> Result<Value, ClusterError> {
+        build(&self.settings, plan).map_err(|e| ClusterError::Refused(e.0))
+    }
+
+    fn create<'a>(
+        &'a self,
+        _plan: &'a PodPlan,
+        sent: &'a Value,
+    ) -> BoxFuture<'a, Result<Pod, ClusterError>> {
         Box::pin(async move {
-            // A plan that cannot become a pod is refused here: nothing was
-            // asked of the cluster.
-            let pod = build(&self.settings, plan).map_err(|e| ClusterError::Refused(e.0))?;
+            // The object the row holds is the one that is sent: nothing
+            // is built again between the record and the call.
             let admitted = self
                 .client
-                .create_pod(&pod, false)
+                .create_pod(sent, false)
                 .await
                 .map_err(create_error)?;
             pod_of(&admitted, self.settings.agent_port).ok_or_else(unreadable)
@@ -197,13 +200,15 @@ impl Cluster for KubeCluster {
         Box::pin(async move { self.client.delete_pod(name, uid).await.map_err(call_error) })
     }
 
-    fn differences(&self, plan: &PodPlan, pod: &Pod) -> Vec<String> {
+    /// Against the object that was sent, whatever the settings are now:
+    /// a pod made before they changed is as it was meant then.
+    fn differences(&self, sent: &Value, pod: &Pod) -> Vec<String> {
         let Some(object) = &pod.object else {
             return vec!["the cluster answered no object for the pod".to_owned()];
         };
-        match self.compare(plan, object) {
-            Ok(found) => found.iter().map(Difference::to_string).collect(),
-            Err(why) => vec![why],
-        }
+        differences(sent, object)
+            .iter()
+            .map(Difference::to_string)
+            .collect()
     }
 }

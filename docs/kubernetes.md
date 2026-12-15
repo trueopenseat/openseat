@@ -188,7 +188,11 @@ of `content.allowedRuntimeClasses` (none by default).
 **A RuntimeClass with `overhead` or `scheduling` is not supported** with this
 kind. For a pod that names such a class the API server adds `spec.overhead`,
 and the class's node selectors and tolerations, to the pod. The Hub compares
-every pod the cluster admitted with the pod it sent, field by field, and
+every pod the cluster admitted with the pod it sent, field by field (it
+keeps what it sent in the instance's row, so a pod made before an upgrade
+is compared with what was sent then, and a change of the agent's image, of
+`agent_cpu_limit`, of the AppArmor profile or of the base pod definition
+applies to pods made from then on), and
 none of these is a field the API server sets for every pod: each pod would
 read as changed (`backend.pod_mutated`), and the message names
 `spec.overhead` and says that the class is the cause. A class you list in

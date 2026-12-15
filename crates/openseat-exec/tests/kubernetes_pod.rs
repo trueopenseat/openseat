@@ -1266,13 +1266,19 @@ fn what_the_design_forbids_is_a_difference_that_names_its_field() {
 }
 
 #[test]
-fn a_plan_made_again_without_authorities_leaves_their_arguments_out() {
+fn the_agents_authority_arguments_are_compared_like_every_other() {
+    // A pod is compared with the object that was sent for it, which has
+    // the authorities of its creation. A plan made again without them is
+    // not that object: the admitted pod's authority arguments are then a
+    // difference, and nothing is left out to hide it.
     let mut again = plan(PodKind::Service);
     again.authorities.clear();
-    let planned = build(&settings(), &again).unwrap();
+    let without = build(&settings(), &again).unwrap();
     let admitted = fixture("pod-admitted.json");
+    assert_eq!(fields(&without, &admitted), ["spec.containers[agent].args"]);
+    let planned = build(&settings(), &plan(PodKind::Service)).unwrap();
     assert_eq!(differences(&planned, &admitted), vec![]);
-    // Every other argument is still compared.
+    // Every other argument is compared.
     let mut other = admitted.clone();
     let args = other["spec"]["containers"][0]["args"]
         .as_array_mut()
@@ -1280,9 +1286,8 @@ fn a_plan_made_again_without_authorities_leaves_their_arguments_out() {
     let nonce = args.iter().position(|a| a == "--nonce").unwrap();
     args[nonce + 1] = json!("ffffffffffffffffffffffffffffffff");
     assert_eq!(fields(&planned, &other), ["spec.containers[agent].args"]);
-    // With authorities in the plan, another authority in the pod is a
-    // difference.
-    let full = build(&settings(), &plan(PodKind::Service)).unwrap();
+    // Another authority in the pod is a difference.
+    let full = planned.clone();
     let mut swapped = admitted.clone();
     let args = swapped["spec"]["containers"][0]["args"]
         .as_array_mut()
@@ -1294,14 +1299,11 @@ fn a_plan_made_again_without_authorities_leaves_their_arguments_out() {
 }
 
 #[test]
-fn only_the_agents_authority_arguments_are_left_out() {
-    // A plan made again has no authorities, and the agent's are then not
-    // compared. The application's container has no arguments in the plan:
-    // any that the admitted pod has there are a difference, also when
-    // they are spelt as the agent's authority argument is.
-    let mut again = plan(PodKind::Service);
-    again.authorities.clear();
-    let planned = build(&settings(), &again).unwrap();
+fn arguments_added_to_another_container_are_a_difference() {
+    // The application's container has no arguments in the plan: any that
+    // the admitted pod has there are a difference, also when they are
+    // spelt as the agent's authority argument is.
+    let planned = build(&settings(), &plan(PodKind::Service)).unwrap();
     let mut admitted = fixture("pod-admitted.json");
     assert_eq!(admitted["spec"]["containers"][1]["name"], "app");
     admitted["spec"]["containers"][1]["args"] = json!(["--authority", "x"]);
@@ -1313,9 +1315,6 @@ fn only_the_agents_authority_arguments_are_left_out() {
         fields(&planned, &first),
         ["spec.initContainers[launcher].args"]
     );
-    // And with authorities in the plan.
-    let full = build(&settings(), &plan(PodKind::Service)).unwrap();
-    assert_eq!(fields(&full, &admitted), ["spec.containers[app].args"]);
 }
 
 // ---------------------------------------------------------------------

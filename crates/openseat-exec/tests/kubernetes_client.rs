@@ -15,8 +15,8 @@ use openseat_exec::kubernetes::client::{
     Access, ApiClient, ApiConfig, ApiError, Refusal, WatchEvent,
 };
 use openseat_exec::kubernetes::pod::{PodKind, build};
-use openseat_exec::kubernetes::{KubeCluster, WatchStep};
-use openseat_exec::remote::cluster::{Cluster, ClusterError};
+use openseat_exec::kubernetes::{KubeCluster, WatchStep, differences};
+use openseat_exec::remote::cluster::{Cluster, ClusterError, Sent};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -297,9 +297,10 @@ async fn the_modelled_answers_go_through_the_cluster() {
 
     // Create: the pod that is sent is the builder's, and the admitted pod
     // is the planned one.
-    let pod = cluster.create(&plan).await.unwrap();
+    let sent = cluster.planned(&plan).unwrap();
+    let pod = cluster.create(&plan, &sent).await.unwrap();
     assert_eq!(pod.uid, kube::POD_UID);
-    assert_eq!(cluster.differences(&plan, &pod), Vec::<String>::new());
+    assert_eq!(cluster.differences(&sent, &pod), Vec::<String>::new());
     let asked = api.asked();
     assert_eq!(asked[0].method, "POST");
     assert_eq!(asked[0].target, PODS);
@@ -311,7 +312,7 @@ async fn the_modelled_answers_go_through_the_cluster() {
     assert!(running.agent_running);
     assert_eq!(running.address, Some("198.51.100.17:7443".parse().unwrap()));
     assert_eq!(running.node.as_deref(), Some("node-1"));
-    assert_eq!(cluster.differences(&plan, &running), Vec::<String>::new());
+    assert_eq!(cluster.differences(&sent, &running), Vec::<String>::new());
     assert!(cluster.get("openseat-pod-i-0404").await.unwrap().is_none());
 
     // Delete carries the UID it expects; a pod that is gone is deleted
@@ -370,9 +371,10 @@ async fn a_refused_create_is_what_the_machine_acts_on() {
     .await;
     let cluster = cluster(&api);
     let plan = plan(PodKind::Service);
+    let sent = cluster.planned(&plan).unwrap();
     let answer = async |name: &str| {
         name.clone_into(&mut which.lock().unwrap());
-        cluster.create(&plan).await.unwrap_err()
+        cluster.create(&plan, &sent).await.unwrap_err()
     };
     for name in [
         "an admission rule of the chart refuses the pod",
@@ -426,11 +428,12 @@ async fn a_refused_create_is_what_the_machine_acts_on() {
     let posts = api.asked().iter().filter(|a| a.method == "POST").count();
     assert_eq!(posts, 19);
 
-    // A plan that cannot become a pod never reaches the API.
+    // A plan that cannot become a pod never reaches the API: there is
+    // nothing to send for it.
     let mut empty = plan.clone();
     empty.content = None;
     assert!(matches!(
-        cluster.create(&empty).await,
+        cluster.planned(&empty),
         Err(ClusterError::Refused(_))
     ));
     assert_eq!(api.asked().len(), 19);
@@ -454,8 +457,9 @@ async fn a_pod_changed_at_admission_is_answered_with_its_differences() {
     .await;
     let cluster = cluster(&api);
     let plan = plan(PodKind::Service);
-    let pod = cluster.create(&plan).await.unwrap();
-    let differs = cluster.differences(&plan, &pod);
+    let sent = cluster.planned(&plan).unwrap();
+    let pod = cluster.create(&plan, &sent).await.unwrap();
+    let differs = cluster.differences(&sent, &pod);
     assert_eq!(differs.len(), 2, "{differs:?}");
     assert!(
         differs[0].starts_with("spec.containers[agent].resources.limits.cpu is 200m")
@@ -466,6 +470,100 @@ async fn a_pod_changed_at_admission_is_answered_with_its_differences() {
         differs[1].starts_with("spec.containers[mesh] is "),
         "{differs:?}"
     );
+}
+
+/// A pod is compared with what was sent for it, as its row keeps it, and
+/// not with a pod planned again: a Hub that was upgraded meanwhile (the
+/// agent's image, a CPU limit for the agent, the AppArmor profile, the
+/// operator's base definition) finds the pods it made before as they
+/// were meant, and leaves them alone.
+#[tokio::test]
+async fn settings_that_changed_since_a_pod_was_made_do_not_make_it_differ() {
+    let api = Api::plain(|asked, _| match asked.method.as_str() {
+        "POST" => Reply::Json(201, fixture_text("pod-admitted.json")),
+        _ => Reply::Json(200, fixture_text("pod-running.json")),
+    })
+    .await;
+    let plan = plan(PodKind::Service);
+    let before = cluster(&api);
+    let record = Sent {
+        pod: before.planned(&plan).unwrap(),
+        expected: plan.expected.clone(),
+    }
+    .to_text();
+    let sent = Sent::of_row(Some(&record)).unwrap();
+    before.create(&plan, &sent.pod).await.unwrap();
+    // What was sent is what the row holds, to the byte.
+    assert_eq!(api.asked()[0].json(), sent.pod);
+
+    // The Hub after an upgrade of its chart, started again: it has the
+    // row and other settings.
+    let mut upgraded = settings();
+    upgraded.agent_image = "registry.example.com/openseat/agent:9.9.9".to_owned();
+    upgraded.agent_cpu_limit = Some("2".to_owned());
+    upgraded.apparmor_profile = "openseat-content-2".to_owned();
+    let after = KubeCluster::new(Arc::new(ApiClient::new(config(&api))), upgraded.clone());
+    let again = build(&upgraded, &plan).unwrap();
+    assert!(
+        differences(&again, &fixture("pod-running.json")).len() >= 3,
+        "a pod planned again would differ in each setting"
+    );
+    let found = after.get("openseat-pod-i-0001").await.unwrap().unwrap();
+    let sent = Sent::of_row(Some(&record)).unwrap();
+    assert_eq!(sent.expected, plan.expected);
+    assert_eq!(after.differences(&sent.pod, &found), Vec::<String>::new());
+}
+
+/// Nothing is left out for a pod that is found again: an `--authority`
+/// argument that a webhook changed at admission is a difference for the
+/// Hub that sent the pod, and as much for one that starts later and has
+/// only the row, whether or not the first ever compared the pod.
+#[tokio::test]
+async fn a_changed_authority_argument_is_a_difference_also_for_a_pod_found_again() {
+    let webhook = "-----BEGIN CERTIFICATE-----\nsomeone else's\n-----END CERTIFICATE-----\n";
+    let api = Api::plain(move |_, _| {
+        let mut admitted = fixture("pod-running.json");
+        let args = admitted["spec"]["containers"][0]["args"]
+            .as_array_mut()
+            .unwrap();
+        let at = args.iter().position(|a| a == "--authority").unwrap();
+        args[at + 1] = json!(webhook);
+        Reply::Json(200, admitted.to_string())
+    })
+    .await;
+    let plan = plan(PodKind::Service);
+    let first = cluster(&api);
+    let record = Sent {
+        pod: first.planned(&plan).unwrap(),
+        expected: plan.expected.clone(),
+    }
+    .to_text();
+    // The first Hub sent the pod and stopped before it compared the
+    // answer. The next one has the row, and whatever authorities the Hub
+    // has by then: they are not what the pod was sent with.
+    drop(first);
+    let next = cluster(&api);
+    let found = next.get("openseat-pod-i-0001").await.unwrap().unwrap();
+    let sent = Sent::of_row(Some(&record)).unwrap();
+    let differs = next.differences(&sent.pod, &found);
+    assert_eq!(differs.len(), 1, "{differs:?}");
+    assert!(
+        differs[0].starts_with("spec.containers[agent].args is "),
+        "{differs:?}"
+    );
+    // An added authority, beside the Hub's own, as much.
+    let mut added = fixture("pod-running.json");
+    let args = added["spec"]["containers"][0]["args"]
+        .as_array_mut()
+        .unwrap();
+    args.push(json!("--authority"));
+    args.push(json!(webhook));
+    let added = openseat_exec::kubernetes::mapping::pod_of(&added, 7443).unwrap();
+    assert_eq!(next.differences(&sent.pod, &added).len(), 1);
+    // A row without the record, or with one that cannot be read, has
+    // nothing to compare with, and says so.
+    assert!(Sent::of_row(None).is_err());
+    assert!(Sent::of_row(Some("{\"pod\"")).is_err());
 }
 
 #[tokio::test]

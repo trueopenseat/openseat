@@ -42,6 +42,7 @@ fn remote_from(row: &SqliteRow) -> StoreResult<RemoteInstance> {
         finish: get(row, "finish")?,
         reason: get(row, "reason")?,
         reason_detail: get(row, "reason_detail")?,
+        sent_pod: get(row, "sent_pod")?,
     })
 }
 
@@ -62,9 +63,9 @@ impl RemoteRepo for SqliteStore {
                     kind, space_id, version_id, spec_hash, run_id, bound_user_id, uid, nonce,
                     state, started_at, asked_at, pod_uid, address, cert_fingerprint, image_id,
                     trusted, authority, exit_code, exit_reason, ended_at, finish, reason,
-                    reason_detail)
+                    reason_detail, sent_pod)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?)
+                    ?, ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(row.id.to_string())
@@ -94,7 +95,8 @@ impl RemoteRepo for SqliteStore {
             .bind(row.ended_at)
             .bind(&row.finish)
             .bind(&row.reason)
-            .bind(&row.reason_detail),
+            .bind(&row.reason_detail)
+            .bind(&row.sent_pod),
             &self.writer,
         )
         .await?;

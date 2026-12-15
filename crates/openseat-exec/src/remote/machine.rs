@@ -8,14 +8,15 @@
 
 use super::authority::{Authorities, HubCredentials};
 use super::cluster::{
-    Cluster, ClusterError, LABEL_BACKEND, LABEL_INSTALLATION, LABEL_INSTANCE, LABEL_OWNER, Pod,
-    PodFailure, PodPlan, Waiting,
+    Cluster, ClusterError, Expected, LABEL_BACKEND, LABEL_INSTALLATION, LABEL_INSTANCE,
+    LABEL_OWNER, Pod, PodFailure, PodPlan, Sent, Waiting,
 };
 use super::link::{
     AgentLink, BRIEF, LinkError, LinkParams, Msg, backoff, brief, error_code, error_message,
 };
 use super::records::{Holders, RemoteRecords};
 use crate::backend::{BoxStream, Check, ExitReason, ListedInstance, ProbeResult, Status};
+use crate::kubernetes::mapping::failure_reason;
 use crate::logs::LogStream;
 use base64::Engine as _;
 use openseat_agent::proto;
@@ -336,7 +337,6 @@ struct Shared {
     /// The plan of each instance this process knows the plan of: the pod
     /// and the agent's report are compared with it at every connection
     /// (C28).
-    plans: Mutex<HashMap<String, Arc<PodPlan>>>,
     #[cfg_attr(not(feature = "host-pod"), allow(dead_code))]
     crash: Mutex<Option<CrashPoint>>,
     log_file: Box<dyn Fn(&InstanceId) -> PathBuf + Send + Sync>,
@@ -383,7 +383,6 @@ impl Remote {
                 nudge: Notify::new(),
                 orphans: Mutex::new(HashMap::new()),
                 starting: Mutex::new(std::collections::HashSet::new()),
-                plans: Mutex::new(HashMap::new()),
                 crash: Mutex::new(None),
                 log_file: Box::new(log_file),
             }),
@@ -489,14 +488,6 @@ impl Remote {
                 .sum::<usize>();
         }
         n
-    }
-
-    /// Gives the plan of an instance this Hub did not start itself (one it
-    /// found again, §6): the kind makes it from the stored specification.
-    /// Every later connection compares the pod and the agent's report with
-    /// it (C28). An instance this Hub started has its plan already.
-    pub fn set_plan(&self, id: &InstanceId, plan: PodPlan) {
-        lock(&self.sh.plans).insert(id.to_string(), Arc::new(plan));
     }
 
     /// Opens the connection of an instance this Hub holds at once, whether
@@ -673,7 +664,6 @@ impl Shared {
         if let Some(c) = lock(&self.conns).remove(id.as_str()) {
             c.token.cancel();
         }
-        lock(&self.plans).remove(id.as_str());
         lock(&self.raised).remove(id.as_str());
         lock(&self.attested).remove(id.as_str());
         lock(&self.trust_locks).remove(id.as_str());
@@ -922,15 +912,19 @@ impl Shared {
                 let interrupted = link.report().get("env_handed").and_then(Value::as_bool)
                     == Some(false)
                     && !lock(&self.starting).contains(row.id.as_str());
-                let accepted = if interrupted {
+                // What the pod is comes before what became of its start: a
+                // pod that is not the one that was sent is named as that,
+                // also when its start was interrupted before it was ever
+                // compared.
+                let accepted = if let Some(reason) = self.check_trust(row, link.report()) {
+                    Err(AcceptFailure::Reason(reason))
+                } else if let Some(reason) = self.compare_again(row, &link).await {
+                    Err(AcceptFailure::Reason(reason))
+                } else if interrupted {
                     Err(AcceptFailure::Reason(why(
                         reason::START_INTERRUPTED,
                         "the Hub that began the start did not live to hand over the environment",
                     )))
-                } else if let Some(reason) = self.check_trust(row, link.report()) {
-                    Err(AcceptFailure::Reason(reason))
-                } else if let Some(reason) = self.compare_again(row, &link).await {
-                    Err(AcceptFailure::Reason(reason))
                 } else {
                     self.accept(row, &link).await
                 };
@@ -1226,23 +1220,31 @@ impl Shared {
     }
 
     /// C28 at a later connection: the pod as the cluster has it now, and
-    /// what the agent reports now, against the plan. Without a plan (an
-    /// instance found again whose kind has not given one) and without an
-    /// answer of the cluster nothing is concluded.
+    /// what the agent reports now, against what the row has kept since
+    /// before the pod was made ([`Sent`]). It is the same for the Hub
+    /// that made the pod and for one that finds it again, and nothing is
+    /// planned again for it: the settings may have changed since. A row
+    /// that holds no such record cannot be compared, and its pod is not
+    /// accepted. Without an answer of the cluster nothing is concluded
+    /// of the pod's object.
     async fn compare_again(&self, row: &RemoteInstance, link: &AgentLink) -> Option<Why> {
-        let plan = lock(&self.plans).get(row.id.as_str()).cloned()?;
-        if let Some(reason) = self.compare_report(link.report(), &plan) {
+        let sent = match Sent::of_row(row.sent_pod.as_deref()) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(why(
+                    reason::POD_MUTATED,
+                    format!("the pod cannot be compared: {e}"),
+                ));
+            }
+        };
+        if let Some(reason) = self.compare_report(link.report(), &sent.expected) {
             return Some(reason);
         }
-        match self.cluster.get(&plan.name).await {
+        let name = super::cluster::pod_name(row.id.as_str());
+        match self.cluster.get(&name).await {
             Ok(Some(pod)) => {
-                let differs = self.cluster.differences(&plan, &pod);
-                (!differs.is_empty()).then(|| {
-                    why(
-                        reason::POD_MUTATED,
-                        format!("the pod differs from the plan: {}", differs.join("; ")),
-                    )
-                })
+                differs_from(self.cluster.as_ref(), &pod, row.pod_uid.as_deref(), &sent)
+                    .map(|d| why(reason::POD_MUTATED, d))
             }
             _ => None,
         }
@@ -1261,11 +1263,9 @@ impl Shared {
         None
     }
 
-    /// Compares what the agent reports with what the plan expects (C28,
-    /// C55), before anything secret is sent.
-    fn compare_report(&self, report: &Msg, plan: &PodPlan) -> Option<Why> {
-        use super::cluster::Expected;
-        let e: &Expected = &plan.expected;
+    /// Compares what the agent reports with what was expected of it when
+    /// its pod was made (C28, C55), before anything secret is sent.
+    fn compare_report(&self, report: &Msg, e: &Expected) -> Option<Why> {
         let num = |k: &str| report.get(k).and_then(Value::as_u64);
         let text = |k: &str| report.get(k).and_then(Value::as_str);
         let flag = |k: &str| report.get(k).and_then(Value::as_bool);
@@ -1920,6 +1920,16 @@ impl Remote {
         plan.installation.clone_from(&sh.cfg.installation);
         plan.authorities = sh.creds.authorities().get().pems();
 
+        // The pod as it will be sent, and what its agent must report: kept
+        // in the row from its first writing (record first, C24), so that
+        // whatever happens after the create call, this Hub and any other
+        // compare the pod with what was sent and not with a pod planned
+        // again (C28).
+        let planned = sh.cluster.planned(&plan).map(|pod| Sent {
+            pod,
+            expected: plan.expected.clone(),
+        });
+
         // The row as this start knows it: what it writes, it writes by one
         // change at a time, each with its condition, so that a stop that
         // runs beside it is never written over.
@@ -1958,6 +1968,7 @@ impl Remote {
             finish: None,
             reason: None,
             reason_detail: None,
+            sent_pod: planned.as_ref().ok().map(Sent::to_text),
         };
         if !sh.records.insert(&row).await? {
             return Err(Error::new(
@@ -1968,6 +1979,19 @@ impl Remote {
         *recorded = true;
         let _starting = Starting::new(sh, &id);
         sh.crash_check(CrashPoint::AfterInsert)?;
+        // A plan that cannot become a pod: nothing is asked of the
+        // cluster, and the row says why.
+        let sent = match planned {
+            Ok(sent) => sent,
+            Err(ClusterError::Refused(m)) => {
+                return Err(sh.abort(&row, reason::FORBIDDEN, &m).await);
+            }
+            Err(e) => {
+                return Err(sh
+                    .abort(&row, reason::RUNTIME_UNAVAILABLE, &e.to_string())
+                    .await);
+            }
+        };
         let asked = now_ms();
         if !sh.change(&row, RemoteChange::Asked { at: asked }).await? {
             return Err(stopped_meanwhile(&id));
@@ -1976,7 +2000,7 @@ impl Remote {
         sh.crash_check(CrashPoint::AfterAsked)?;
 
         // Step 2: the pod; an answer that is lost is looked for by name.
-        let created = match sh.cluster.create(&plan).await {
+        let created = match sh.cluster.create(&plan, &sent.pod).await {
             Ok(p) => Ok(p),
             Err(ClusterError::Refused(m)) => {
                 return Err(sh.abort(&row, reason::FORBIDDEN, &m).await);
@@ -2010,10 +2034,10 @@ impl Remote {
         };
         sh.crash_check(CrashPoint::AfterCreate)?;
         // C28: the pod as admitted against the plan, before anything secret.
-        let differs = sh.cluster.differences(&plan, &pod);
+        let differs = sh.cluster.differences(&sent.pod, &pod);
         if !differs.is_empty() {
             let why = format!(
-                "the admitted pod differs from the plan: {}",
+                "the admitted pod differs from the one that was sent: {}",
                 differs.join("; ")
             );
             return Err(sh.abort(&row, reason::POD_MUTATED, &why).await);
@@ -2038,11 +2062,16 @@ impl Remote {
                 break;
             }
             if let Some(f) = &last.failure {
-                let why = match f {
-                    PodFailure::Evicted(_) => reason::POD_EVICTED,
-                    _ => reason::RUNTIME_UNAVAILABLE,
-                };
-                return Err(sh.abort(&row, why, f.detail()).await);
+                return Err(match start_failure(f) {
+                    Some(code) => sh.abort(&row, code, f.detail()).await,
+                    // The instance's own end, as on other backends: it
+                    // exited at its start, and that counts as its crash.
+                    None => {
+                        let detail = brief(f.detail(), BRIEF);
+                        sh.fail(&row, &why(reason::STOPPED, &detail)).await;
+                        Error::new(ErrorCode::InstanceExitedAtStart, detail)
+                    }
+                });
             }
             if let Some(t) = &last.terminated {
                 let why = format!("the pod ended with {} before it answered", t.code);
@@ -2074,7 +2103,7 @@ impl Remote {
         }
         // C28 again: the pod that was waited for is the one that was
         // admitted, and is still as planned.
-        if let Some(differs) = differs_from(sh.cluster.as_ref(), &last, &uid, &plan) {
+        if let Some(differs) = differs_from(sh.cluster.as_ref(), &last, Some(&uid), &sent) {
             return Err(sh.abort(&row, reason::POD_MUTATED, &differs).await);
         }
         if let Some(a) = last.address {
@@ -2144,13 +2173,12 @@ impl Remote {
             }
         }
         let report = sh
-            .compare_report(link.report(), &plan)
+            .compare_report(link.report(), &sent.expected)
             .or_else(|| sh.check_trust(&row, link.report()));
         if let Some(reason) = report {
             link.close();
             return Err(sh.abort(&row, reason.code, &reason.detail).await);
         }
-        lock(&sh.plans).insert(id.to_string(), Arc::new(plan.clone()));
         let mut events = link.events();
         // The row as stored. A stop that came meanwhile has it: nothing
         // secret is sent to a pod that is being stopped, and the stop
@@ -2173,7 +2201,7 @@ impl Remote {
         // Nothing secret is sent to a pod that cannot be read.
         loop {
             let found = match sh.cluster.get(&name).await {
-                Ok(Some(p)) => differs_from(sh.cluster.as_ref(), &p, &uid, &plan)
+                Ok(Some(p)) => differs_from(sh.cluster.as_ref(), &p, Some(&uid), &sent)
                     .map(|d| (reason::POD_MUTATED, d)),
                 Ok(None) => Some((reason::POD_GONE, "the pod disappeared".to_owned())),
                 Err(_) if tokio::time::Instant::now() < deadline => {
@@ -2642,6 +2670,19 @@ impl Shared {
     }
 }
 
+/// The reason of §6 a start fails with when the cluster ended the pod as
+/// a whole before its agent answered; `None` for a pod that exceeded its
+/// own memory or storage, which is the instance's own end and no fault
+/// of a node. What the cluster's table has no reason for is not charged
+/// to the instance.
+fn start_failure(failure: &PodFailure) -> Option<&'static str> {
+    match (failure_reason(failure), failure) {
+        (Some(code), _) => Some(code),
+        (None, PodFailure::OverOwnLimit(_)) => None,
+        (None, _) => Some(reason::RUNTIME_UNAVAILABLE),
+    }
+}
+
 fn stopped_meanwhile(id: &InstanceId) -> Error {
     Error::new(
         ErrorCode::InstanceLost,
@@ -2649,14 +2690,24 @@ fn stopped_meanwhile(id: &InstanceId) -> Error {
     )
 }
 
-/// How a pod differs from the one that was admitted for a plan (C28), if
-/// it does.
-fn differs_from(cluster: &dyn Cluster, pod: &Pod, uid: &str, plan: &PodPlan) -> Option<String> {
-    if pod.uid != uid {
+/// How a pod differs from the one that was sent and admitted (C28), if it
+/// does: another pod of its name, or a field that is not as it was sent.
+fn differs_from(
+    cluster: &dyn Cluster,
+    pod: &Pod,
+    uid: Option<&str>,
+    sent: &Sent,
+) -> Option<String> {
+    if uid.is_some_and(|u| u != pod.uid) {
         return Some("the pod was replaced by another of its name".to_owned());
     }
-    let differs = cluster.differences(plan, pod);
-    (!differs.is_empty()).then(|| format!("the pod differs from the plan: {}", differs.join("; ")))
+    let differs = cluster.differences(&sent.pod, pod);
+    (!differs.is_empty()).then(|| {
+        format!(
+            "the pod differs from the one that was sent: {}",
+            differs.join("; ")
+        )
+    })
 }
 
 #[cfg(test)]
