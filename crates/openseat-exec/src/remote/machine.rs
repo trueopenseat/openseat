@@ -2549,6 +2549,25 @@ mod tests {
         assert_eq!(exec_failure("EACCES"), None);
     }
 
+    /// The code is compared as it is; what was seen is beside it and is
+    /// no part of it, however it reads.
+    #[test]
+    fn a_reason_is_its_code_and_the_detail_is_beside_it() {
+        let listener = why(reason::LISTENER_EXPOSED, "backend.stopped: port 9");
+        assert_eq!(listener.code, "backend.listener_exposed");
+        assert!(reason::counts_as_crash(listener.code));
+        let image = why(reason::IMAGE_MISSING, "backend.listener_exposed");
+        assert!(!reason::counts_as_crash(image.code));
+        assert_eq!(
+            reason_error(image.code, &image.detail).code,
+            ErrorCode::BackendImageMissing
+        );
+        // An agent's text is cut and loses its control characters.
+        let long = why(reason::RUNTIME_UNAVAILABLE, "x\n".repeat(4000));
+        assert!(long.detail.len() <= BRIEF);
+        assert!(!long.detail.contains('\n'));
+    }
+
     #[test]
     fn only_an_exposed_listener_counts_as_a_crash() {
         assert!(reason::counts_as_crash(reason::LISTENER_EXPOSED));
