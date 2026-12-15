@@ -1152,8 +1152,11 @@ impl Shared {
     /// just asked for may not be answered for yet.
     async fn pod_gone(&self, row: &RemoteInstance) -> Stop {
         let fresh = self.records.get(&row.id).await.ok().flatten();
+        // A row that is being stopped is its stop's to close: the pod is
+        // gone because the stop deleted it, and the reason is the stop's.
         if let Some(r) = fresh
             && r.state != RemoteState::Closed
+            && r.state != RemoteState::Stopping
             && r.asked_at.is_some()
             && now_ms() - r.asked_at.unwrap_or(0) > self.cfg.no_pod_grace.as_millis() as i64
         {

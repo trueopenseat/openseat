@@ -309,3 +309,30 @@ pub trait Cluster: Send + Sync + 'static {
 pub fn pod_name(instance_id: &str) -> String {
     format!("openseat-pod-{instance_id}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_sent_is_kept_as_text_up_to_a_size_and_read_back_the_same() {
+        let sent = Sent {
+            pod: serde_json::json!({"metadata": {"name": "openseat-pod-x"}}),
+            expected: Expected {
+                uid: Some(100_000),
+                ..Expected::default()
+            },
+        };
+        let text = sent.to_text().unwrap();
+        assert_eq!(Sent::of_row(Some(&text)).unwrap(), sent);
+        // One byte more than a row keeps is refused, and says both sizes.
+        let large = Sent {
+            pod: serde_json::json!({"spec": "x".repeat(SENT_MAX_BYTES)}),
+            expected: Expected::default(),
+        };
+        let why = large.to_text().unwrap_err();
+        assert!(why.contains(&SENT_MAX_BYTES.to_string()), "{why}");
+        assert!(Sent::of_row(None).is_err());
+        assert!(Sent::of_row(Some("not JSON")).is_err());
+    }
+}
