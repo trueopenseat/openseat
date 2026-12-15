@@ -56,10 +56,10 @@ impl Place {
     /// stand-in as the launcher.
     fn run(&self, dest: &Path) -> Output {
         Command::new(AGENT)
-            .arg("--launcher-source")
-            .arg(self.source())
             .arg("--copy-launcher")
             .arg(dest)
+            .arg("--launcher-source")
+            .arg(self.source())
             .stdin(Stdio::null())
             .output()
             .unwrap()
@@ -92,10 +92,10 @@ fn the_mode_does_not_depend_on_the_mask() {
         .arg("umask 077 && exec \"$@\"")
         .arg("sh")
         .arg(AGENT)
-        .arg("--launcher-source")
-        .arg(place.source())
         .arg("--copy-launcher")
         .arg(place.dest())
+        .arg("--launcher-source")
+        .arg(place.source())
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -177,20 +177,33 @@ fn anything_but_a_regular_file_at_the_destination_is_refused() {
 #[test]
 fn a_destination_that_names_no_file_is_refused() {
     let place = Place::new();
+    // A file is at the destination, so that only the way the path is
+    // written can be what refuses it.
+    std::fs::write(place.dest(), b"as it was").unwrap();
     for dest in [
         place.shared().join(".."),
         PathBuf::from("/"),
+        PathBuf::from("."),
+        PathBuf::from(".."),
         PathBuf::from(format!("{}/", place.dest().display())),
+        PathBuf::from(format!("{}/.", place.dest().display())),
+        PathBuf::from(format!("{}/..", place.dest().display())),
         PathBuf::from(format!("{}/.", place.shared().display())),
+        PathBuf::from(format!("{}/./", place.shared().display())),
     ] {
         let e = copy_launcher(&place.source(), &dest).unwrap_err();
         assert!(
-            matches!(e, CopyError::Destination(_) | CopyError::Occupied(_)),
-            "{}: {e}",
+            matches!(e, CopyError::Destination(_)),
+            "{}: {e:?}",
             dest.display()
         );
     }
-    assert!(place.names().is_empty());
+    assert_eq!(place.names(), ["openseat-launcher"]);
+    assert_eq!(std::fs::read(place.dest()).unwrap(), b"as it was");
+    // A name that only starts or ends with a dot is a file's name.
+    let dotted = place.shared().join(".launcher.");
+    copy_launcher(&place.source(), &dotted).unwrap();
+    assert_eq!(mode(&dotted), LAUNCHER_MODE);
 }
 
 #[test]
@@ -260,13 +273,33 @@ fn the_image_and_the_pod_builder_agree_with_the_copy_mode() {
     ] {
         assert!(image.contains(&line), "the Containerfile lacks `{line}`");
     }
+    // The image starts the agent, and so does the pod's first container:
+    // the first word of its command is the agent's program, and the mode's
+    // word is the next, the first argument, where alone it is recognised.
+    let agent = "/usr/local/bin/openseat-agent";
+    let entry = format!("ENTRYPOINT [\"{agent}\"]");
+    assert!(
+        image.lines().any(|l| l == entry),
+        "the Containerfile lacks `{entry}`"
+    );
+    let builder = repository_file("crates/openseat-exec/src/kubernetes/pod.rs");
+    let words: String = builder.split_whitespace().collect::<Vec<_>>().join(" ");
+    let command =
+        format!("copy_launcher: vec![ \"{agent}\".to_owned(), \"{COPY_ARGUMENT}\".to_owned(), ],");
+    assert!(
+        words.contains(&command),
+        "the pod builder lacks `{command}`"
+    );
+    assert!(openseat_agent::copy::is_copy_request(&[
+        COPY_ARGUMENT,
+        "/shared/openseat-launcher"
+    ]));
     // The pod builder's defaults: the agent's program, the first
     // container's command, and the launcher's name in the shared
     // directory, which is its name in the image.
-    let builder = repository_file("crates/openseat-exec/src/kubernetes/pod.rs");
     let name = Path::new(LAUNCHER_SOURCE).file_name().unwrap();
     for text in [
-        "agent: \"/usr/local/bin/openseat-agent\".to_owned(),".to_owned(),
+        format!("agent: \"{agent}\".to_owned(),"),
         format!("\"{COPY_ARGUMENT}\".to_owned(),"),
         format!("launcher_name: \"{}\".to_owned(),", name.to_str().unwrap()),
     ] {
@@ -286,13 +319,28 @@ fn a_command_line_not_understood_is_status_two_and_copies_nothing() {
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let out = Command::new(AGENT).arg("--copy-launcher").output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+    // The mode's word anywhere but first belongs to the agent's own
+    // command line, which does not know it: nothing is copied.
+    let out = Command::new(AGENT)
+        .arg("--launcher-source")
+        .arg(place.source())
+        .arg("--copy-launcher")
+        .arg(place.dest())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(place.names().is_empty());
 }
 
 #[test]
 fn a_directory_that_cannot_be_written_fails_and_leaves_nothing() {
     if rustix::process::geteuid().is_root() {
-        // Root writes anywhere; `as_in_a_pod` shows this case as a user.
+        // Root writes anywhere, so nothing is shown here; `as_in_a_pod`
+        // shows this case as a user ("closed").
+        eprintln!(
+            "skipped: a_directory_that_cannot_be_written_fails_and_leaves_nothing: \
+             this is root, which writes anywhere; as_in_a_pod shows the case as a user"
+        );
         return;
     }
     let place = Place::new();
@@ -361,8 +409,8 @@ as_pod() {
         --inh-caps=-all --bounding-set=-all --no-new-privs "$@"
 }
 copy() {
-    as_pod "$dir/image/openseat-agent" --launcher-source "$dir/image/openseat-launcher" \
-        --copy-launcher "$1"
+    as_pod "$dir/image/openseat-agent" --copy-launcher "$1" \
+        --launcher-source "$dir/image/openseat-launcher"
 }
 
 echo "caps $(as_pod grep -E '^Cap(Prm|Eff|Bnd):' /proc/self/status | tr -s '\t\n' ' ')"

@@ -62,7 +62,8 @@ async fn main() -> ExitCode {
         eprintln!("openseat-agent: cannot make itself not dumpable: {e}");
         return ExitCode::from(70);
     }
-    // The pod's first container: copy the launcher, and end.
+    // The pod's first container: copy the launcher, and end. Only the
+    // first argument chooses that mode.
     let words: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if openseat_agent::copy::is_copy_request(&words) {
         return ExitCode::from(openseat_agent::copy::run(&words));

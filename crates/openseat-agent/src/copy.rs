@@ -11,16 +11,29 @@
 //! program, so that it runs with whatever C library the application's
 //! image has, or with none.
 //!
-//! The copy is whole or absent. It is written under a temporary name in
+//! The copy is never partial. It is written under a temporary name in
 //! the destination's directory, given mode 0555, synchronised and then
-//! renamed over the destination, so no reader ever finds a part of it. A
-//! destination that exists is replaced only if it is a regular file of
+//! renamed over the destination, so no reader ever finds a part of it. It
+//! is whole, or it is reported as failed: status 0 says that the whole
+//! copy is at the destination. One failure comes after the rename (the
+//! directory cannot be synchronised); the status is then 1 with the whole
+//! copy in place, see [`copy_launcher`].
+//!
+//! A destination that exists is replaced only if it is a regular file of
 //! this user (the copy of an earlier run of this container); a symbolic
 //! link, a directory or anything else there is refused, and no symbolic
 //! link at the destination is followed. Nothing is written outside the
 //! destination's directory: the root file system may be read-only, the
 //! user may be any, and no capability is needed where that directory is
 //! writable to the user or to its group.
+//!
+//! That rule is hygiene, not a boundary. Every container of the pod runs
+//! as the same user, so "a regular file of this user" tells a copy of an
+//! earlier run from something stray and no more: it does not tell this
+//! container from the application. The application can replace the
+//! launcher in the shared directory, and gains nothing by it, since
+//! nothing executes the launcher again once the application's container
+//! has started; what it would put there runs, if ever, as itself.
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use std::ffi::OsStr;
@@ -34,7 +47,8 @@ use std::path::{Path, PathBuf};
 /// (`packaging/kubernetes/agent/Containerfile`).
 pub const LAUNCHER_SOURCE: &str = "/usr/local/bin/openseat-launcher";
 
-/// The argument that asks for the copy; the destination follows it.
+/// The argument that asks for the copy: the first one, and the
+/// destination follows it.
 pub const COPY_ARGUMENT: &str = "--copy-launcher";
 
 /// The argument that names another source than [`LAUNCHER_SOURCE`].
@@ -96,20 +110,24 @@ pub struct CopyRequest {
 }
 
 /// Whether a command line (without the program's name) asks for the copy
-/// mode: one of its arguments is `--copy-launcher`. The agent's own
-/// arguments never hold that word.
+/// mode: its first argument is `--copy-launcher`. The word anywhere else
+/// is a value or an error of the agent's own command line (an instance
+/// could have that name), never a change of mode.
 pub fn is_copy_request<S: AsRef<OsStr>>(args: &[S]) -> bool {
-    args.iter().any(|a| a.as_ref() == COPY_ARGUMENT)
+    args.first().is_some_and(|a| a.as_ref() == COPY_ARGUMENT)
 }
 
 /// Reads the copy mode's command line:
-/// `[--launcher-source <path>] --copy-launcher <dest>`, in any order.
+/// `--copy-launcher <dest> [--launcher-source <path>]`, in that order.
 pub fn parse<S: AsRef<OsStr>>(args: &[S]) -> Result<CopyRequest, CopyError> {
     let usage = || {
         CopyError::Usage(format!(
-            "usage: openseat-agent [{SOURCE_ARGUMENT} <path>] {COPY_ARGUMENT} <destination>"
+            "usage: openseat-agent {COPY_ARGUMENT} <destination> [{SOURCE_ARGUMENT} <path>]"
         ))
     };
+    if !is_copy_request(args) {
+        return Err(usage());
+    }
     let (mut source, mut dest) = (None, None);
     let mut rest = args.iter().map(AsRef::as_ref);
     while let Some(arg) = rest.next() {
@@ -136,13 +154,28 @@ fn io_error(what: impl Into<String>) -> impl FnOnce(rustix::io::Errno) -> CopyEr
     move |e| CopyError::Io(what, e.into())
 }
 
-/// Copies the launcher at `source` to `dest`, whole or not at all. See the
+/// Copies the launcher at `source` to `dest`, never in part. See the
 /// module's text.
+///
+/// `Ok` says that the whole copy is at `dest`. An error says, with one
+/// exception, that `dest` is as it was. The exception is the last step:
+/// when the directory cannot be synchronised after the rename, the error
+/// is returned with the whole copy in place. It is not taken away again:
+/// what it replaced is gone already, the removal would need the same
+/// directory to be written, and a whole launcher harms nobody. The pod's
+/// first container fails then, and its next run replaces the copy.
 pub fn copy_launcher(source: &Path, dest: &Path) -> Result<(), CopyError> {
+    // `file_name` looks through a trailing `/` and a trailing `/.` to the
+    // name before them, which is the directory's: a destination written
+    // so is not a file's name. (It answers nothing for a trailing `..`.)
+    let written = dest.as_os_str().as_bytes();
+    let names_a_directory = written == b"."
+        || written == b".."
+        || [&b"/"[..], b"/.", b"/.."]
+            .iter()
+            .any(|end| written.ends_with(end));
     let name = match dest.file_name() {
-        // `file_name` leaves out a trailing `/` and `.`: a destination
-        // written so is not a file's name.
-        Some(name) if !dest.as_os_str().as_bytes().ends_with(b"/") => name,
+        Some(name) if !names_a_directory => name,
         _ => {
             return Err(CopyError::Destination(format!(
                 "`{}` does not name a file",
@@ -200,6 +233,8 @@ pub fn copy_launcher(source: &Path, dest: &Path) -> Result<(), CopyError> {
     }
     // The name itself must last as well as the bytes. A file system that
     // cannot synchronise a directory says `EINVAL`, which is no failure.
+    // Any other answer is one, and the only one that leaves the copy at
+    // the destination: whole, and reported as failed (see above).
     match rustix::fs::fsync(&dir) {
         Ok(()) | Err(rustix::io::Errno::INVAL) => Ok(()),
         Err(e) => Err(io_error(format!(
@@ -360,8 +395,6 @@ mod tests {
         let request = parse(&["--copy-launcher", "/run/openseat/openseat-launcher"]).unwrap();
         assert_eq!(request.source, Path::new(LAUNCHER_SOURCE));
         assert_eq!(request.dest, Path::new("/run/openseat/openseat-launcher"));
-        let request = parse(&["--launcher-source", "/a", "--copy-launcher", "/b"]).unwrap();
-        assert_eq!((request.source, request.dest), ("/a".into(), "/b".into()));
         let request = parse(&["--copy-launcher", "/b", "--launcher-source", "/a"]).unwrap();
         assert_eq!((request.source, request.dest), ("/a".into(), "/b".into()));
     }
@@ -375,7 +408,11 @@ mod tests {
             &["--copy-launcher", "/a", "--copy-launcher", "/b"],
             &["--copy-launcher", "/a", "--launcher-source"],
             &["--copy-launcher", "/a", "--instance", "i"],
+            &["--copy-launcher", "/a", "--launcher-source", "/b", "/c"],
             &["--launcher-source", "/a"],
+            // The mode's word is the first one.
+            &["--launcher-source", "/a", "--copy-launcher", "/b"],
+            &[],
         ] {
             let e = parse(args).unwrap_err();
             assert!(matches!(e, CopyError::Usage(_)), "{args:?}");
@@ -384,12 +421,16 @@ mod tests {
     }
 
     #[test]
-    fn only_the_word_itself_asks_for_the_copy() {
+    fn only_the_word_itself_as_the_first_argument_asks_for_the_copy() {
         assert!(is_copy_request(&["--copy-launcher", "/a"]));
-        assert!(is_copy_request(&[
+        assert!(is_copy_request(&["--copy-launcher"]));
+        // Anywhere else it is a value of the agent's own command line.
+        assert!(!is_copy_request(&["--instance", "--copy-launcher"]));
+        assert!(!is_copy_request(&[
             "--launcher-source",
             "/a",
-            "--copy-launcher"
+            "--copy-launcher",
+            "/b"
         ]));
         assert!(!is_copy_request(&["--instance", "i", "--nonce", "n"]));
         assert!(!is_copy_request(&["--copy-launcher=/a"]));
