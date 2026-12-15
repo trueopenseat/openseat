@@ -29,4 +29,4 @@ pub mod quantity;
 pub use client::{Access, ApiClient, ApiConfig, ApiError, PodWatch, Refusal, WatchStep};
 pub use cluster::KubeCluster;
 pub use compare::{Difference, differences};
-pub use pod::{Content, ImageLayout, Mount, PlanError, PodKind, Settings, build};
+pub use pod::{Content, Dir, ImageLayout, Mount, PlanError, PodKind, Settings, build};

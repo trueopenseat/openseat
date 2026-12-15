@@ -309,7 +309,7 @@ async fn the_modelled_answers_go_through_the_cluster() {
     // Get: the running pod, and one that is not there.
     let running = cluster.get("openseat-pod-i-0001").await.unwrap().unwrap();
     assert!(running.agent_running);
-    assert_eq!(running.address, Some("10.42.0.17:7443".parse().unwrap()));
+    assert_eq!(running.address, Some("198.51.100.17:7443".parse().unwrap()));
     assert_eq!(running.node.as_deref(), Some("node-1"));
     assert_eq!(cluster.differences(&plan, &running), Vec::<String>::new());
     assert!(cluster.get("openseat-pod-i-0404").await.unwrap().is_none());

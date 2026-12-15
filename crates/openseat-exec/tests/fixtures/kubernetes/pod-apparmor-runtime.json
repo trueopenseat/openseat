@@ -345,10 +345,10 @@
         }
       }
     ],
-    "hostIP": "10.0.0.6",
+    "hostIP": "192.0.2.6",
     "hostIPs": [
       {
-        "ip": "10.0.0.6"
+        "ip": "192.0.2.6"
       }
     ],
     "initContainerStatuses": [

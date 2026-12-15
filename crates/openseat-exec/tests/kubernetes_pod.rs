@@ -1,12 +1,16 @@
 //! The pod of a plan, the comparison of C28 and the mapping of the
-//! cluster's answers (stage 6, piece 6.1-C), on fixtures shaped as a
-//! Kubernetes 1.37 cluster answers.
+//! cluster's answers (stage 6, piece 6.1-C), on fixtures written in the
+//! shape a Kubernetes 1.37 cluster answers in.
 //!
-//! The pod fixtures are the builder's own pod with what the API server
-//! adds: the defaulted fields Step 0 recorded (U-E6), and statuses whose
-//! reasons and texts Step 0 recorded where it saw them (U-E8, U-E9). They
-//! are written by `write_the_pod_fixtures`, an ignored test, so that a
-//! change of the builder shows as a change of the files.
+//! No fixture here was read from a cluster. The pod fixtures are the
+//! builder's own pod (`pod-planned.json`, as it is sent) and that pod
+//! with a model of what the API server adds: the defaulted fields Step 0
+//! recorded (U-E6), and statuses whose reasons and texts Step 0 recorded
+//! where it saw them (U-E8, U-E9). They are written by
+//! `write_the_pod_fixtures`, an ignored test, so that a change of the
+//! builder shows as a change of the files. What a cluster itself answered
+//! is in `fixtures/kubernetes/recorded/`, when it has been put there
+//! (`the_pod_a_cluster_admitted_is_the_pod_that_was_sent`).
 
 #[path = "support/kube.rs"]
 mod kube;
@@ -560,12 +564,108 @@ fn no_mount_lies_beneath_another_and_none_beneath_a_writable_one() {
         ),
         (
             vec![log(), Mount::environment_build("k", "c", d)],
-            "only a build pod writes an environment",
+            "not a directory a service pod mounts",
+        ),
+        // Nothing of the volume in the place of the agent's programs, of
+        // the launcher or of what holds them.
+        (
+            vec![log(), Mount::space_data("7", Path::new("/usr/local/bin"))],
+            "the directory of the agent's programs",
+        ),
+        (
+            vec![log(), Mount::space_data("7", Path::new("/usr/local/bin/x"))],
+            "the directory of the agent's programs",
+        ),
+        (
+            vec![log(), Mount::space_data("7", Path::new("/usr"))],
+            "the directory of the agent's programs",
+        ),
+        (
+            vec![log(), Mount::space_data("7", Path::new("/run"))],
+            "the shared directory",
         ),
     ] {
         let got = refused(mounts, PodKind::Service);
         assert!(got.contains(why), "{got} (wanted: {why})");
     }
+}
+
+#[test]
+fn a_pod_of_each_kind_has_only_the_directories_of_section_5() {
+    use PodKind::{Build, Check, Maintenance, Run, Service};
+    use pod::Dir;
+    // §5's table, "Mounted by", and its one exception, the maintenance
+    // pod (C40, C30).
+    let table: [(Dir, &[PodKind]); 9] = [
+        (Dir::Bundle, &[Service, Run]),
+        (Dir::Environment, &[Service, Run, Build, Check, Maintenance]),
+        (Dir::EnvironmentBuild, &[Build]),
+        (Dir::SpaceData, &[Service, Run, Maintenance]),
+        (Dir::InstanceLog, &[Service, Run, Build, Check, Maintenance]),
+        (Dir::BuildLog, &[Build]),
+        (Dir::RunLog, &[Run]),
+        (Dir::RunWork, &[Run, Maintenance]),
+        (Dir::RunOutput, &[Run, Maintenance]),
+    ];
+    let mounts = every_mount();
+    assert_eq!(mounts.len(), table.len());
+    for (dir, kinds) in table {
+        let mount = mounts.iter().find(|m| m.dir() == dir).unwrap();
+        for kind in PodKind::ALL {
+            assert_eq!(
+                dir.mounted_by(kind),
+                kinds.contains(&kind),
+                "{dir:?} {kind:?}"
+            );
+            // The builder holds to it: the one mount in a pod of the kind.
+            let mut p = plan(kind);
+            let mut content = (*p.content.take().unwrap()).clone();
+            content.mounts = vec![mount.clone()];
+            p.content = Some(Arc::new(content));
+            p.log_dir = mount.path().to_path_buf();
+            let built = build(&settings(), &p);
+            if kinds.contains(&kind) {
+                assert!(built.is_ok(), "{dir:?} in a {kind:?} pod: {built:?}");
+            } else {
+                let why = built.unwrap_err().0;
+                assert!(
+                    why.contains(&format!("not a directory a {} pod mounts", kind.label())),
+                    "{dir:?} in a {kind:?} pod: {why}"
+                );
+            }
+        }
+    }
+    // The cases the review named.
+    let d = Path::new("/var/lib/openseat/x");
+    for (kind, mount) in [
+        (Build, Mount::space_data("7", d)),
+        (Build, Mount::bundle("7", "b-12", d)),
+        (Service, Mount::run_work("r-9", d)),
+        (Service, Mount::run_output("r-9", d)),
+        (Build, Mount::run_work("r-9", d)),
+        (Check, Mount::space_data("7", d)),
+    ] {
+        let mut p = plan(kind);
+        let mut content = (*p.content.take().unwrap()).clone();
+        content.mounts.push(mount);
+        p.content = Some(Arc::new(content));
+        assert!(build(&settings(), &p).is_err(), "{kind:?}");
+    }
+}
+
+#[test]
+fn the_agent_listens_on_every_address_of_the_pod() {
+    // `0.0.0.0` is the agent's word for both families: it binds the IPv6
+    // wildcard first (the agent's own tests show it), so one argument
+    // serves an IPv4, a dual-stack and an IPv6-only cluster.
+    assert_eq!(pod::LISTEN_EVERY_ADDRESS, "0.0.0.0");
+    let built = build(&settings(), &plan(PodKind::Service)).unwrap();
+    let args = built["spec"]["containers"][0]["args"].as_array().unwrap();
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--listen" && w[1] == "0.0.0.0:7443"),
+        "{args:?}"
+    );
 }
 
 #[test]
@@ -1106,6 +1206,53 @@ fn what_the_design_forbids_is_a_difference_that_names_its_field() {
         change(&|p| p["spec"]["containers"].as_array_mut().unwrap().reverse()),
         ["spec.containers"]
     );
+    // A label or an annotation under `openseat.io/` is the Hub's: one
+    // that the plan does not have is a difference, whoever added it.
+    assert_eq!(
+        change(&|p| p["metadata"]["labels"]["openseat.io/kind"] = json!("maintenance")),
+        ["metadata.labels.openseat.io/kind"]
+    );
+    assert_eq!(
+        change(&|p| p["metadata"]["labels"]["openseat.io/added"] = json!("x")),
+        ["metadata.labels.openseat.io/added"]
+    );
+    assert_eq!(
+        change(&|p| p["metadata"]["labels"]["apparmor.openseat.io/added"] = json!("x")),
+        ["metadata.labels.apparmor.openseat.io/added"]
+    );
+    assert_eq!(
+        change(&|p| p["metadata"]["annotations"]["openseat.io/added"] = json!("x")),
+        ["metadata.annotations.openseat.io/added"]
+    );
+    // What a RuntimeClass with `overhead` and `scheduling` adds (the
+    // class is not supported): each is a difference, and the overhead's
+    // says what it is.
+    let planned_plain = build(&settings(), &plan(PodKind::Service)).unwrap();
+    let mut classed = fixture("pod-admitted.json");
+    classed["spec"]["overhead"] = json!({"cpu": "250m", "memory": "120Mi"});
+    classed["spec"]["nodeSelector"]["example.com/sandbox"] = json!("true");
+    classed["spec"]["tolerations"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"key": "example.com/sandbox", "operator": "Exists", "effect": "NoSchedule"}));
+    let found = differences(&planned_plain, &classed);
+    let named: Vec<&str> = found.iter().map(|d| d.field.as_str()).collect();
+    assert_eq!(
+        named,
+        [
+            "spec.nodeSelector.example.com/sandbox",
+            "spec.overhead",
+            "spec.tolerations"
+        ]
+    );
+    let text = found[1].to_string();
+    assert!(
+        text.contains("spec.overhead")
+            && text.contains("RuntimeClass")
+            && text.contains("overhead"),
+        "{text}"
+    );
+    assert!(!found[0].to_string().contains("RuntimeClass"));
     // What others may add, and what the server sets.
     assert!(change(&|p| p["metadata"]["labels"]["example.com/team"] = json!("data")).is_empty());
     assert!(
@@ -1146,11 +1293,36 @@ fn a_plan_made_again_without_authorities_leaves_their_arguments_out() {
     assert_eq!(fields(&full, &swapped), ["spec.containers[agent].args"]);
 }
 
+#[test]
+fn only_the_agents_authority_arguments_are_left_out() {
+    // A plan made again has no authorities, and the agent's are then not
+    // compared. The application's container has no arguments in the plan:
+    // any that the admitted pod has there are a difference, also when
+    // they are spelt as the agent's authority argument is.
+    let mut again = plan(PodKind::Service);
+    again.authorities.clear();
+    let planned = build(&settings(), &again).unwrap();
+    let mut admitted = fixture("pod-admitted.json");
+    assert_eq!(admitted["spec"]["containers"][1]["name"], "app");
+    admitted["spec"]["containers"][1]["args"] = json!(["--authority", "x"]);
+    assert_eq!(fields(&planned, &admitted), ["spec.containers[app].args"]);
+    // The same in the first container.
+    let mut first = fixture("pod-admitted.json");
+    first["spec"]["initContainers"][0]["args"] = json!(["--authority", "x"]);
+    assert_eq!(
+        fields(&planned, &first),
+        ["spec.initContainers[launcher].args"]
+    );
+    // And with authorities in the plan.
+    let full = build(&settings(), &plan(PodKind::Service)).unwrap();
+    assert_eq!(fields(&full, &admitted), ["spec.containers[app].args"]);
+}
+
 // ---------------------------------------------------------------------
 // The mapping (§6).
 
 #[test]
-fn the_recorded_pods_read_as_the_machine_needs_them() {
+fn the_modelled_pods_read_as_the_machine_needs_them() {
     let created = pod_of(&fixture("pod-admitted.json"), 7443).unwrap();
     assert_eq!(created.name, "openseat-pod-i-0001");
     assert_eq!(created.uid, "6f1b2a54-6c0d-4b53-9b53-0a3c1f1f8e21");
@@ -1167,7 +1339,7 @@ fn the_recorded_pods_read_as_the_machine_needs_them() {
     assert_eq!(created.shape.uid, 100_007);
 
     let running = pod_of(&fixture("pod-running.json"), 7443).unwrap();
-    assert_eq!(running.address, Some("10.42.0.17:7443".parse().unwrap()));
+    assert_eq!(running.address, Some("198.51.100.17:7443".parse().unwrap()));
     assert!(running.agent_running);
     assert_eq!(running.node.as_deref(), Some("node-1"));
     assert_eq!(running.terminated, None);
@@ -1212,7 +1384,7 @@ fn times_are_read_as_the_api_writes_them() {
 }
 
 #[test]
-fn a_recorded_apparmor_refusal_names_the_node_and_the_profile() {
+fn an_apparmor_refusal_names_the_node_and_the_profile() {
     // The kubelet refuses the pod as a whole.
     let pod = pod_of(&fixture("pod-apparmor-kubelet.json"), 7443).unwrap();
     let Some(PodFailure::Runtime(why)) = &pod.failure else {
@@ -1256,6 +1428,130 @@ fn a_recorded_apparmor_refusal_names_the_node_and_the_profile() {
         why.contains("node-2") && why.contains("openseat-content-1"),
         "{why}"
     );
+}
+
+#[test]
+fn an_image_whose_name_holds_the_word_apparmor_and_cannot_be_pulled_is_an_image_that_is_missing() {
+    let image = "registry.example.com/openseat/apparmor-tools@sha256:9f2e4d6c8b0a1f3e5d7c9b1a3f5e7d9c0b2a4f6e8d0c2b4a6f8e0d2c4b6a8f0e";
+    let pulling = format!(
+        "Back-off pulling image \"{image}\": ErrImagePull: rpc error: code = NotFound desc = failed to pull and unpack image \"{image}\": failed to resolve reference \"{image}\": {image}: not found"
+    );
+    // In the pod's own status, under each of the waiting reasons.
+    for why in ["ImagePullBackOff", "ErrImagePull"] {
+        let mut pod = fixture("pod-image-pull.json");
+        pod["status"]["containerStatuses"][1]["state"]["waiting"] =
+            json!({"reason": why, "message": pulling});
+        let read = pod_of(&pod, 7443).unwrap();
+        assert!(
+            matches!(&read.waiting, Some(Waiting::ImagePull(m)) if m.contains("apparmor-tools")),
+            "{why}: {:?}",
+            read.waiting
+        );
+        assert_eq!(read.failure, None);
+        assert_eq!(
+            waiting_reason(read.waiting.as_ref().unwrap()),
+            reason::IMAGE_MISSING
+        );
+    }
+    // And in its events, as the kubelet words them (U-E8).
+    let silent = fixture("pod-admitted.json");
+    for (event_reason, message) in [
+        (
+            "Failed",
+            format!(
+                "Failed to pull image \"{image}\": rpc error: code = NotFound desc = failed to pull and unpack image \"{image}\": {image}: not found"
+            ),
+        ),
+        ("Failed", "Error: ErrImagePull".to_owned()),
+        ("Failed", "Error: ImagePullBackOff".to_owned()),
+        ("BackOff", format!("Back-off pulling image \"{image}\"")),
+        ("ErrImagePull", pulling.clone()),
+        (
+            "InspectFailed",
+            format!("Failed to inspect image \"{image}\": rpc error"),
+        ),
+    ] {
+        let events = events_of(&[json!({
+            "type": "Warning", "reason": event_reason, "message": message,
+            "count": 1, "lastTimestamp": "2026-11-03T10:20:24Z",
+        })]);
+        let waiting = waiting_of_events(&silent, &events);
+        assert!(
+            matches!(&waiting, Some(Waiting::ImagePull(_))),
+            "{event_reason}: {message}: {waiting:?}"
+        );
+    }
+    // The runtime's and the kubelet's own phrases are still what they
+    // are, also for a pod whose image has the word in its name.
+    for message in [
+        "Error: failed to generate container \"5d0c9a1e4b7f\" spec: failed to generate apparmor spec opts: apparmor profile not found openseat-content-1",
+        "Error: failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: error during container init: unable to apply apparmor profile: apparmor failed to apply profile: write /proc/self/attr/apparmor/exec: no such file or directory",
+        "Cannot enforce AppArmor: profile \"openseat-content-1\" is not loaded",
+    ] {
+        let events = events_of(&[json!({
+            "type": "Warning", "reason": "Failed", "message": message,
+            "count": 1, "lastTimestamp": "2026-11-03T10:20:24Z",
+        })]);
+        let waiting = waiting_of_events(&silent, &events);
+        assert!(
+            matches!(&waiting, Some(Waiting::Runtime(_))),
+            "{message}: {waiting:?}"
+        );
+    }
+    // A failed pod whose message only names such an image is not an
+    // AppArmor refusal.
+    let mut failed = fixture("pod-apparmor-kubelet.json");
+    failed["status"]["reason"] = json!("DeadlineExceeded");
+    failed["status"]["message"] = json!(format!(
+        "Pod was active on the node longer than the specified deadline ({image})"
+    ));
+    let read = pod_of(&failed, 7443).unwrap();
+    assert!(
+        matches!(&read.failure, Some(PodFailure::Other(_))),
+        "{:?}",
+        read.failure
+    );
+}
+
+#[test]
+fn an_eviction_for_the_nodes_sake_is_not_the_pods_own_excess() {
+    // The kubelet's text for memory pressure, in the form that names what
+    // the container used beyond its request: the node's case all the
+    // same.
+    for message in [
+        "The node was low on resource: memory. Threshold quantity: 100Mi, available: 81360Ki. Container app was using 610Mi, request is 512Mi, has larger consumption of memory. ",
+        "The node was low on resource: memory. Container app was using 610Mi, which exceeds its request of 512Mi. ",
+        "The node was low on resource: ephemeral-storage. Container app was using 2Gi, which exceeds its request of 1Gi. ",
+        "The node had condition: [DiskPressure]. ",
+    ] {
+        let mut pod = fixture("pod-evicted.json");
+        pod["status"]["message"] = json!(message);
+        let read = pod_of(&pod, 7443).unwrap();
+        assert!(
+            matches!(&read.failure, Some(PodFailure::Evicted(_))),
+            "{message}: {:?}",
+            read.failure
+        );
+        assert_eq!(
+            failure_reason(read.failure.as_ref().unwrap()),
+            Some(reason::POD_EVICTED)
+        );
+    }
+    // The pod's own excess over a limit.
+    for message in [
+        "Usage of EmptyDir volume \"tmp\" exceeds the limit \"1Gi\". ",
+        "Container app exceeded its local ephemeral storage limit \"1Gi\". ",
+        "Pod ephemeral local storage usage exceeds the total limit of containers 1088Mi. ",
+    ] {
+        let mut pod = fixture("pod-evicted.json");
+        pod["status"]["message"] = json!(message);
+        let read = pod_of(&pod, 7443).unwrap();
+        assert!(
+            matches!(&read.failure, Some(PodFailure::OverOwnLimit(_))),
+            "{message}: {:?}",
+            read.failure
+        );
+    }
 }
 
 #[test]
@@ -1350,7 +1646,7 @@ fn every_refusal_maps_to_its_code() {
         assert_eq!(refusal.code(), case["code"].as_str().unwrap(), "{name}");
         seen.push(refusal);
     }
-    // Every kind of refusal has a recorded case, and every code is one of
+    // Every kind of refusal has a written case, and every code is one of
     // §6's.
     for refusal in Refusal::ALL {
         assert!(seen.contains(&refusal), "{refusal:?} has no case");
@@ -1378,8 +1674,9 @@ fn every_refusal_maps_to_its_code() {
 // ---------------------------------------------------------------------
 // The fixtures.
 
-/// Writes the pod fixtures from the builder's pod and what the API server
-/// adds to it. Run it after a change of the builder:
+/// Writes the pod fixtures: the builder's pod as it is sent, and that pod
+/// with the model of what the API server adds to it. Nothing is asked of
+/// a cluster. Run it after a change of the builder:
 /// `cargo test -p openseat-exec --test kubernetes_pod -- --ignored`.
 #[test]
 #[ignore = "writes the fixtures"]
@@ -1393,9 +1690,130 @@ fn write_the_pod_fixtures() {
 }
 
 #[test]
-fn the_pod_fixtures_are_the_builders_pod_as_the_api_answers_it() {
+fn the_pod_fixtures_are_the_builders_pod_and_the_model_of_the_apis_answer() {
     for (name, pod) in kube::pod_fixtures() {
         assert_eq!(fixture(&name), pod, "{name}: run write_the_pod_fixtures");
+    }
+    // The planned pod is exactly what is sent: nothing of the API
+    // server's is in the file.
+    let planned = fixture(kube::PLANNED);
+    assert_eq!(
+        planned,
+        build(&settings(), &plan(PodKind::Service)).unwrap()
+    );
+    assert!(planned.get("status").is_none());
+    for server in [
+        "uid",
+        "resourceVersion",
+        "creationTimestamp",
+        "managedFields",
+    ] {
+        assert!(planned["metadata"].get(server).is_none(), "{server}");
+    }
+}
+
+/// What a real cluster answered, when it has been put beside the
+/// fixtures.
+///
+/// How the two files are made: `tests/cluster/kubernetes/chart-tests.sh`,
+/// run against a cluster with `OPENSEAT_TEST_RECORD_DIR` set, takes
+/// `pod-planned.json`, puts the test installation's names in it (the
+/// namespace, the images and so on; the script says which), sends it as
+/// the Hub's service account with a server-side dry run, and writes into
+/// that directory `pod-planned-recorded.json` (the object as it was sent)
+/// and `pod-admitted-recorded.json` (the API server's answer). The two
+/// are then copied into `tests/fixtures/kubernetes/recorded/`. Nothing in
+/// this repository writes them otherwise, and nobody writes them by hand.
+///
+/// Until they are there this test has nothing to compare: it passes and
+/// says so on stderr.
+#[test]
+fn the_pod_a_cluster_admitted_is_the_pod_that_was_sent() {
+    let planned = kube::recorded_path("pod-planned-recorded.json");
+    let admitted = kube::recorded_path("pod-admitted-recorded.json");
+    if !planned.is_file() || !admitted.is_file() {
+        eprintln!(
+            "NOT RUN: no answer of a real cluster is recorded ({} and {} are not both there); \
+             nothing was compared",
+            planned.display(),
+            admitted.display()
+        );
+        return;
+    }
+    let read = |path: &Path| -> Value {
+        let text =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let (planned, admitted) = (read(&planned), read(&admitted));
+    // The planned twin is the builder's pod but for the installation's
+    // names: the same fields are set, to values of the same type.
+    fn shape(value: &Value) -> Value {
+        match value {
+            Value::Object(m) => {
+                Value::Object(m.iter().map(|(k, v)| (k.clone(), shape(v))).collect())
+            }
+            Value::Array(a) => Value::Array(a.iter().map(shape).collect()),
+            Value::String(_) => json!("string"),
+            Value::Number(_) => json!(0),
+            other => other.clone(),
+        }
+    }
+    let mut ours = fixture(kube::PLANNED);
+    let mut theirs = planned.clone();
+    // The one key that holds a name: the node label of the profile.
+    for pod in [&mut ours, &mut theirs] {
+        if let Some(selector) = pod["spec"]["nodeSelector"].as_object_mut() {
+            let keys: Vec<String> = selector
+                .keys()
+                .filter(|k| k.starts_with(pod::NODE_PROFILE_PREFIX))
+                .cloned()
+                .collect();
+            for key in keys {
+                selector.remove(&key);
+                selector.insert(pod::NODE_PROFILE_PREFIX.to_owned(), json!("loaded"));
+            }
+        }
+    }
+    assert_eq!(
+        shape(&theirs),
+        shape(&ours),
+        "the recorded planned pod is not the builder's pod: record it again"
+    );
+    // The answer is a real one: it has what only an API server gives.
+    assert!(
+        admitted["metadata"]["uid"].is_string(),
+        "the answer has no UID"
+    );
+    assert!(admitted["metadata"]["creationTimestamp"].is_string());
+    let found = differences(&planned, &admitted);
+    assert!(
+        found.is_empty(),
+        "the cluster's answer differs from what was sent:\n{}",
+        found
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    // The pod that was really created and read back, if it was recorded:
+    // the same comparison holds for a `get`.
+    let pending = kube::recorded_path("pod-pending-recorded.json");
+    if pending.is_file() {
+        let pending = read(&pending);
+        let found = differences(&planned, &pending);
+        assert!(
+            found.is_empty(),
+            "the pod read back differs from what was sent:\n{}",
+            found
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(pod_of(&pending, 7443).is_some());
+    } else {
+        eprintln!("NOT RUN: {} is not there", pending.display());
     }
 }
 

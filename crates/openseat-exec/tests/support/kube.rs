@@ -1,5 +1,21 @@
 //! What the tests of the `kubernetes` module share: a backend's settings,
 //! a plan of each kind of pod, and the fixtures.
+//!
+//! Where the fixtures come from. None of the files beside
+//! `fixtures/kubernetes/recorded/` was read from a cluster:
+//!
+//! * `pod-planned.json` is the builder's own pod, as it is sent;
+//! * the other `pod-*.json` are that pod with what an API server adds,
+//!   *modelled* here ([`admitted`], [`pod_fixtures`]) after the list of
+//!   defaulted fields and the status texts in the results of the design's
+//!   experiments (U-E6, U-E8, U-E9); only those quoted texts are the
+//!   cluster's own words;
+//! * `events-*.json`, `refusals.json` and `watch-*.json` are written by
+//!   hand in the API's shape.
+//!
+//! `fixtures/kubernetes/recorded/` is for what a cluster answered, written
+//! by `tests/cluster/kubernetes/chart-tests.sh` (see
+//! `the_pod_a_cluster_admitted_is_the_pod_that_was_sent`).
 
 #![allow(dead_code)]
 
@@ -61,10 +77,12 @@ pub fn plan(kind: PodKind) -> PodPlan {
             Mount::run_work("r-9", &at("runs/r-9/work")),
             Mount::run_output("r-9", &at("runs/r-9/output")),
         ],
-        PodKind::Build => vec![
-            Mount::bundle("7", "b-12", &at("bundles/7/b-12")),
-            Mount::environment_build("py-3f9a", "c-77", &at("envs/py-3f9a.c-77")),
-        ],
+        // §5: a build pod has the environment it makes, and no bundle.
+        PodKind::Build => vec![Mount::environment_build(
+            "py-3f9a",
+            "c-77",
+            &at("envs/py-3f9a.c-77"),
+        )],
         PodKind::Check => Vec::new(),
         PodKind::Maintenance => vec![Mount::space_data("7", &at("spaces/7/data"))],
     };
@@ -90,7 +108,11 @@ pub fn plan(kind: PodKind) -> PodPlan {
         ],
         uid: 100_007,
         command: vec!["/app/start".to_owned()],
-        workdir: at("bundles/7/b-12"),
+        workdir: if kind == PodKind::Build {
+            at("envs/py-3f9a.c-77")
+        } else {
+            at("bundles/7/b-12")
+        },
         app_socket: PathBuf::from("/run/openseat/app.sock"),
         run_dir: PathBuf::from("/run/openseat"),
         log_dir,
@@ -134,9 +156,10 @@ pub fn fixture(name: &str) -> Value {
     serde_json::from_str(&fixture_text(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
-/// The pod as the API server answers a create (Kubernetes 1.37): what was
-/// sent, and the fields it sets by defaulting, as Step 0 listed them
-/// (U-E6), with the server's own book-keeping.
+/// A model of the pod as an API server answers a create (Kubernetes
+/// 1.37): what was sent, and the fields it sets by defaulting, as Step 0
+/// listed them (U-E6), with the server's own book-keeping. It is written
+/// here, not read from a cluster.
 pub fn admitted(sent: &Value) -> Value {
     let mut pod = sent.clone();
     let meta = pod["metadata"].as_object_mut().unwrap();
@@ -216,10 +239,10 @@ fn running_status() -> Value {
     json!({
         "phase": "Running",
         "qosClass": "Burstable",
-        "hostIP": "10.0.0.5",
-        "hostIPs": [{"ip": "10.0.0.5"}],
-        "podIP": "10.42.0.17",
-        "podIPs": [{"ip": "10.42.0.17"}],
+        "hostIP": "192.0.2.5",
+        "hostIPs": [{"ip": "192.0.2.5"}],
+        "podIP": "198.51.100.17",
+        "podIPs": [{"ip": "198.51.100.17"}],
         "startTime": "2026-11-03T10:15:02Z",
         "conditions": conditions(true),
         "initContainerStatuses": first_done(),
@@ -250,8 +273,18 @@ fn running_status() -> Value {
     })
 }
 
-/// The pod fixtures, by file name: the service pod of [`plan`] as the API
-/// answers it at its creation and in the states the tests need.
+/// The file with the builder's pod exactly as it is sent: nothing of the
+/// API server's in it. The cluster test sends this file.
+pub const PLANNED: &str = "pod-planned.json";
+
+/// Where a cluster's own answers are kept, beside the fixtures.
+pub fn recorded_path(name: &str) -> PathBuf {
+    fixture_path("recorded").join(name)
+}
+
+/// The pod fixtures, by file name: the service pod of [`plan`] as it is
+/// sent, and modelled as the API answers it at its creation and in the
+/// states the tests need.
 pub fn pod_fixtures() -> Vec<(String, Value)> {
     let sent = build(&settings(), &plan(PodKind::Service)).unwrap();
     let created = admitted(&sent);
@@ -318,8 +351,8 @@ pub fn pod_fixtures() -> Vec<(String, Value)> {
     runtime["status"] = json!({
         "phase": "Pending",
         "qosClass": "Burstable",
-        "hostIP": "10.0.0.6",
-        "hostIPs": [{"ip": "10.0.0.6"}],
+        "hostIP": "192.0.2.6",
+        "hostIPs": [{"ip": "192.0.2.6"}],
         "startTime": "2026-11-03T10:20:10Z",
         "conditions": [
             {"type": "Initialized", "status": "False", "reason": "ContainersNotInitialized", "message": "containers with incomplete status: [launcher]", "lastProbeTime": null, "lastTransitionTime": "2026-11-03T10:20:10Z"},
@@ -354,6 +387,7 @@ pub fn pod_fixtures() -> Vec<(String, Value)> {
     });
 
     [
+        (PLANNED, sent.clone()),
         ("pod-admitted.json", created.clone()),
         ("pod-running.json", running),
         ("pod-oomkilled.json", killed),
