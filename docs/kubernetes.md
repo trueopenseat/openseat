@@ -1261,6 +1261,29 @@ pod/openseat-0 8080:8080`) and use `http://localhost:8080`; a space is
 then named in the `Host` header (`curl -H "Host: <space>.<content domain>"`).
 A forward ends when its pod does.
 
+**The Hub's stop.** A Hub that is stopped in order (the kubelet's `TERM`,
+within the pod's 30 seconds) leaves a mark in its database and on the
+volume, and the Hub that starts next deletes pods without a row only where
+it finds that mark. The image's first process is `tini`, which passes the
+signal on to the Hub. On a node whose default AppArmor profile refuses a
+signal between two processes of one container, `tini` cannot: it ends with
+`Unexpected error when forwarding signal: 'Permission denied'`, the Hub is
+killed with it, no mark is left, and `openseat admin backends` shows the
+sweep `SHUT` after every restart. The kernel log of the node shows the
+refusal (`apparmor="DENIED" operation="signal" ... comm="tini"`). On such
+nodes install with
+
+```yaml
+hub:
+  firstProcess: hub
+```
+
+which runs the Hub as the container's first process, so that the
+kubelet's signal reaches it with nobody between. The first cluster was
+such a node: its processes carry the label
+`cri-containerd.apparmor.d//&unconfined`, which the runtime's default
+profile does not name as a peer.
+
 ## What a first cluster showed
 
 The Hub ran from this chart on a one-node k3s 1.37.3 (containerd 2.3.7,

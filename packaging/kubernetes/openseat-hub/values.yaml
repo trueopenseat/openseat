@@ -46,6 +46,17 @@ hub:
     username: admin
     email: ""
 
+  # The first process of the Hub's container. `tini` is the image's own:
+  # it reaps orphans and passes a signal on to the Hub. `hub` runs the Hub
+  # as the first process, so that the kubelet's TERM reaches it with nobody
+  # between. Set `hub` on nodes whose default AppArmor profile refuses a
+  # signal between two processes of one container (the kernel log then
+  # shows `apparmor="DENIED" operation="signal" ... comm="tini"`): there
+  # tini cannot pass TERM on, the Hub is killed instead of stopped, and
+  # the sweep of pods without a row stays shut after every restart
+  # (docs/kubernetes.md, "The Hub's stop").
+  firstProcess: tini
+
   # The Hub's user. The Hub's pod runs as this user with no added rights,
   # a read-only root file system and the volume's group (`content.volumeGroup`)
   # as a supplementary group.

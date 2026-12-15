@@ -63,6 +63,11 @@
 #               the key is left out, and the kind's own default holds
 #               (`fs_isolation`, `peer_isolation`, `network_policy` and
 #               `survives_hub_restart`).
+#   OPENSEAT_TEST_FIRST_PROCESS
+#               the chart's `hub.firstProcess`: `tini` (default) or `hub`.
+#               `hub` on a node whose default AppArmor profile refuses a
+#               signal between two processes of a container: with `tini`
+#               the stage `restart` then fails, and says so.
 #   OPENSEAT_TEST_NAME_PREFIX
 #               what the release's name begins with (default `openseat`),
 #               for a cluster whose other users go by a prefix; it must
@@ -76,7 +81,7 @@
 #               installs a release of its own before this one.
 #   OPENSEAT_TEST_INTERVAL
 #               passed on to protections-tests.sh: the seconds it waits
-#               for the housekeeping's admission probe (default 390, twice).
+#               for the housekeeping's admission probe (default 450, twice).
 #   OPENSEAT_TEST_FIXTURE
 #               the bundle to publish. Default: the FastAPI fixture of the
 #               Hub's tests (crates/openseat-hub/tests/fixtures/fastapi),
@@ -140,6 +145,7 @@ uv_dir=${OPENSEAT_TEST_UV_DIR:-/opt/uv}
 port=${OPENSEAT_TEST_PORT:-18480}
 require=${OPENSEAT_TEST_REQUIRE:-default}
 stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart delete check files}
+first_process=${OPENSEAT_TEST_FIRST_PROCESS:-tini}
 fixture=${OPENSEAT_TEST_FIXTURE:-$repo/crates/openseat-hub/tests/fixtures/fastapi}
 has_stage() { case " $stages " in *" $1 "*) return 0 ;; esac; return 1; }
 
@@ -385,7 +391,7 @@ EOF
     # itself. The command makes no pod of content and takes seconds.
     began=$(date +%s)
     if out=$(helm install "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" \
-        --set hub.initAdmin.enabled=true 2>&1); then
+        --set hub.firstProcess="$first_process" --set hub.initAdmin.enabled=true 2>&1); then
         ok "helm install with the Hub's workload and the Job of the first administrator"
     else
         bad "helm install with the Hub's workload and the Job of the first administrator" "$(first_line "$out")"
@@ -412,7 +418,8 @@ EOF
             "$took s; pods: $(first_line "$made")"
     fi
     # Without the value the Job goes, with its log, and the Hub starts.
-    if out=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" 2>&1) &&
+    if out=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" \
+        --set hub.firstProcess="$first_process" 2>&1) &&
         ! kc -n "$ns_hub" get "$job" >/dev/null 2>&1; then
         ok "an upgrade without the value removes the Job and starts the Hub"
     else
@@ -462,13 +469,12 @@ if has_stage status && [ "$installed" = yes ]; then
     "held PARTIAL"*) ok "resource_limits is partial" ;;
     *) bad "resource_limits is partial" "$(first_line "$seen")" ;;
     esac
-    # Derived for instances and for builds (their pods are the cluster's,
-    # not the Hub's children); pending for runs, which this release does
-    # not make as pods. One line shows the three.
+    # Derived in every column: the pods are the cluster's, not the Hub's
+    # children.
     seen=$(state_of survives_hub_restart)
     case "$seen" in
-    PENDING* | present*) ok "survives_hub_restart is present, or pending for runs alone" ;;
-    *) bad "survives_hub_restart is present, or pending for runs alone" "$(first_line "$seen")" ;;
+    present*) ok "survives_hub_restart is present" ;;
+    *) bad "survives_hub_restart is present" "$(first_line "$seen")" ;;
     esac
     echo "INFO admin status: $("${cli[@]}" admin status 2>&1 | grep -E '^ *(fs_isolation|distinct_identity|resource_limits|peer_isolation|network_policy|survives_hub_restart)' | cut -c1-160 | tr '\n' '|')"
     if printf '%s\n' "$("${cli[@]}" admin images 2>&1)" | awk '$1 == "python" && $2 == "current"' | grep -q ' usable '; then
@@ -562,8 +568,16 @@ if has_stage restart && [ "$deployed" = yes ]; then
         if wait_for 120 swept; then
             ok "after a clean stop the sweep of pods without a row is open"
         else
+            # A node whose default AppArmor profile refuses a signal
+            # between two processes of a container: tini cannot pass TERM
+            # on, and the Hub is killed, not stopped.
+            why=
+            if journalctl -k --since "-15min" 2>/dev/null |
+                grep 'apparmor="DENIED"' | grep 'operation="signal"' | grep -q 'comm="tini"'; then
+                why=" (the kernel log shows AppArmor refusing tini's signal: install with hub.firstProcess=hub, here OPENSEAT_TEST_FIRST_PROCESS=hub)"
+            fi
             bad "after a clean stop the sweep of pods without a row is open" \
-                "$(first_line "$("${cli[@]}" admin backends 2>&1 | grep sweep)")"
+                "$(first_line "$("${cli[@]}" admin backends 2>&1 | grep sweep)")$why"
         fi
     else
         bad "the Hub's pod is replaced and is ready again" "after 10 minutes: $(hub_log)"

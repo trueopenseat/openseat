@@ -991,6 +991,8 @@ impl PodRunner {
                 if let Ok(Some(p)) = self.cluster.get(&live.pod_name).await
                     && p.terminated.is_some()
                 {
+                    // Kept: the look after the wait may get no answer.
+                    run.terminated = p.terminated;
                     seen_ended = true;
                     until = until.min(tokio::time::Instant::now() + ENDED_WORD_WAIT);
                 }
@@ -1059,7 +1061,12 @@ impl PodRunner {
         // The pod's own status: the application's end and its image.
         let settle = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Ok(Some(p)) = self.cluster.get(&live.pod_name).await {
+            // A look that got no answer is tried again: the status is what
+            // tells a container ended for its memory from a probe that
+            // said nothing.
+            let looked = self.cluster.get(&live.pod_name).await;
+            let answered = looked.is_ok();
+            if let Ok(Some(p)) = looked {
                 run.image_field = p
                     .object
                     .as_ref()
@@ -1070,11 +1077,13 @@ impl PodRunner {
                     .and_then(|o| image_field(o, super::pod::CONTAINER_AGENT))
                     .filter(|id| is_image_id(id));
                 run.image_id = p.image_id;
-                run.terminated = p.terminated;
+                if p.terminated.is_some() {
+                    run.terminated = p.terminated;
+                }
             }
             let ended = run.ended.is_some() || run.exec_failed.is_some();
             let shown = run.terminated.is_some() || !self.real_pods();
-            if !ended || shown || tokio::time::Instant::now() >= settle {
+            if (answered && (!ended || shown)) || tokio::time::Instant::now() >= settle {
                 break;
             }
             tokio::time::sleep(self.poll).await;

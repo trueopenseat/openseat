@@ -756,8 +756,18 @@ else
             "this run is the control run of the network probe"
         fails "check fails with the network policies removed"
         control=$(printf '%s\n' "$out" | grep -m1 'control run of the network probe')
+        # What does not open with no policy at all is an address nothing
+        # listens on (an excluded range of the chart that this cluster
+        # does not use): check says that it cannot judge that one with the
+        # rules in force either. What a control run must show is that the
+        # rest opened and that every connection was judged.
         case "$control" in
             *" 0 did not open and 0 could not be judged"*) ok "in the control run every connection opened" ;;
+            *" 0 opened,"*) bad "in the control run the connections opened" "$(first_line "$control")" ;;
+            *" opened, "*" did not open and 0 could not be judged"*"cannot judge"*)
+                ok "in the control run the connections opened, but for those check says it cannot judge"
+                echo "INFO $(first_line "$control")"
+                ;;
             *) bad "in the control run every connection opened" "$(first_line "$control")" ;;
         esac
         for policy in $policies; do

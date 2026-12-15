@@ -77,7 +77,8 @@
 #               `backend.image_wrong_platform`.
 #   OPENSEAT_TEST_INTERVAL
 #               seconds to wait for the housekeeping's admission probe
-#               (default 390: the five minutes and a housekeeping round).
+#               (default 450: the five minutes, a round of the Hub's
+#               clean-up of its pods, and the probe itself).
 #
 # Not here, and why:
 #   * `protections::check_all` (the conformance cases that start content
@@ -117,7 +118,7 @@ done
 cli=$OPENSEAT_TEST_CLI
 binding="$OPENSEAT_TEST_RELEASE-content"
 ns=$OPENSEAT_TEST_CONTENT_NS
-interval=${OPENSEAT_TEST_INTERVAL:-390}
+interval=${OPENSEAT_TEST_INTERVAL:-450}
 
 # The state of one protection of the default backend, as `admin status`
 # prints it: `present`, `missing`, `PENDING: ...` or `held ...`. On a
@@ -256,6 +257,39 @@ if kubectl get validatingadmissionpolicybinding "$binding" -o json >"$saved" 2>/
         fi
     fi
     if kubectl get validatingadmissionpolicybinding "$binding" >/dev/null 2>&1; then
+        # A binding is in force a moment after it is made: whatever runs
+        # after this script must not meet the namespace unconstrained.
+        in_force() {
+            refusal=$(kubectl -n "$ns" create --dry-run=server -f - 2>&1 <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: openseat-protections-tests-breaks-the-rules
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 12345
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: app
+      image: registry.invalid/not-allowed:1
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: ["ALL"] }
+EOF
+            )
+            case "$refusal" in *ValidatingAdmissionPolicy*) return 0 ;; esac
+            return 1
+        }
+        waited=0
+        until in_force || [ "$waited" -ge 60 ]; do sleep 2; waited=$((waited + 2)); done
+        if in_force; then
+            ok "the rule put back refuses a pod that breaks it"
+        else
+            bad "the rule put back refuses a pod that breaks it" \
+                "after 60 s a dry run answered: $(first_line "$refusal")"
+        fi
         if wait_state fs_isolation present "$interval"; then
             ok "the rule put back makes fs_isolation present again"
         else
