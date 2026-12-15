@@ -918,17 +918,26 @@ impl Backend for KubernetesBackend {
         if self.observe {
             return Ok(());
         }
-        self.remote.settle().await?;
-        self.tasks().housekeeping().await?;
-        if let Some(examiner) = &self.examiner {
-            // C46: the admission rules every five minutes, and the check
-            // pods past their time.
-            examiner.protect.housekeep().await;
-        }
-        if let Some(inner) = self.stand_in() {
-            return inner.housekeeping().await;
-        }
-        Ok(())
+        // Every part is done in every round, whatever another answers:
+        // the round answers the first error. The examiner's part runs
+        // beside the part of the pods and the builds, which may wait for
+        // minutes on what a build left: the probe of the admission rules
+        // is not held up by it.
+        let settled = self.remote.settle().await;
+        let tasks = self.tasks();
+        let examined = async {
+            if let Some(examiner) = &self.examiner {
+                // C46: the admission rules every five minutes, and the
+                // check pods past their time.
+                examiner.protect.housekeep().await;
+            }
+        };
+        let (kept, ()) = tokio::join!(tasks.housekeeping(), examined);
+        let inner = match self.stand_in() {
+            Some(inner) => inner.housekeeping().await,
+            None => Ok(()),
+        };
+        settled.and(kept).and(inner)
     }
     fn kind_version(&self) -> String {
         if let Some(examiner) = &self.examiner {

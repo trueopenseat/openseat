@@ -238,6 +238,8 @@ struct Told {
     /// The application sees the agent's processes.
     agent_visible: AtomicBool,
     opened: AtomicUsize,
+    /// How often the check pods past their time were looked for.
+    swept: AtomicUsize,
 }
 
 impl Told {
@@ -322,6 +324,7 @@ impl PodProbes for Told {
         Box::pin(async { (ProbeOutcome::Refused, "another instance's".to_owned()) })
     }
     fn sweep(&self) -> BoxFuture<'_, std::result::Result<usize, String>> {
+        self.swept.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(0) })
     }
     fn pod_uids(&self) -> BoxFuture<'_, std::result::Result<BTreeSet<u32>, String>> {
@@ -384,6 +387,29 @@ fn examined(f: &Fixture, told: &Arc<Told>) -> KubernetesBackend {
         Vec::new(),
     );
     f.kind_with(|_| {}).examined_by(examiner)
+}
+
+/// The examiner's part of the housekeeping (C46) is done also in a round
+/// in which the part of the pods and the builds fails, and the round
+/// answers that failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_examiners_housekeeping_is_done_when_the_rest_of_it_fails() {
+    let f = fixture!();
+    let told = Arc::new(Told::default());
+    let b = examined(&f, &told);
+    b.housekeeping().await.expect("housekeeping");
+    assert_eq!(told.swept.load(Ordering::Relaxed), 1);
+    f.records.fail_lists(true);
+    let error = b.housekeeping().await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::StorageDatabaseUnavailable, "{error}");
+    assert_eq!(
+        told.swept.load(Ordering::Relaxed),
+        2,
+        "the check pods past their time were not looked for"
+    );
+    f.records.fail_lists(false);
+    b.housekeeping().await.expect("housekeeping");
+    assert_eq!(told.swept.load(Ordering::Relaxed), 3);
 }
 
 /// [Proof] The refusal is lifted by establishing: before `establish` the
