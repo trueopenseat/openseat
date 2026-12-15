@@ -4,8 +4,9 @@
 //! One file in the keys directory, `agent-authorities.json`, holds the
 //! authorities (one, or two while a rotation runs) and which of them
 //! signs. It is written whole, to a new file that is then moved into
-//! place, with the owner's rights only. A Hub that has no such file makes
-//! one authority the first time it needs one.
+//! place, with the owner's rights only, and read with the checks of a key
+//! file. A Hub that has no such file makes one authority the first time
+//! it needs one.
 
 use base64::Engine as _;
 use openseat_exec::remote::authority::{AuthorityKey, AuthoritySet};
@@ -67,7 +68,7 @@ pub fn load(dir: &Path) -> Result<Option<AuthoritySet>, String> {
         .map(Some)
 }
 
-/// The file's text. The caller wipes it.
+/// The file's text, wiped when it is dropped.
 fn text_of(set: &AuthoritySet) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut entries = Vec::new();
     for key in set.entries() {
@@ -78,13 +79,12 @@ fn text_of(set: &AuthoritySet) -> Result<Zeroizing<Vec<u8>>, String> {
             key: base64::engine::general_purpose::STANDARD.encode(der),
         });
     }
-    let text = serde_json::to_vec_pretty(&Stored {
+    serde_json::to_vec_pretty(&Stored {
         signing: set.signing_index(),
-        entries: std::mem::take(&mut entries),
+        entries,
     })
     .map(Zeroizing::new)
-    .map_err(|e| e.to_string());
-    text
+    .map_err(|e| e.to_string())
 }
 
 fn make_dir(dir: &Path) -> Result<(), String> {
