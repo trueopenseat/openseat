@@ -710,7 +710,8 @@ impl Ctx<'_> {
     /// C18: whether a fresh look shows no pod of this backend running as
     /// `uid`: no open row holds it, and the cluster's complete list has
     /// no pod of it, one that is being deleted included. A list that is
-    /// not complete shows nothing.
+    /// not complete shows nothing, and neither does one with a pod that
+    /// does not state its user id.
     pub(super) async fn uid_unused(&self, uid: u32) -> Result<bool> {
         let cfg = self.remote.config();
         let rows = self.remote.records().list(Some(&cfg.backend), true).await?;
@@ -723,12 +724,7 @@ impl Ctx<'_> {
             .list(&cfg.installation, &cfg.backend)
             .await
             .map_err(|e| unavailable(e.to_string()))?;
-        if !listed.complete {
-            return Err(unavailable(
-                "the cluster's list of pods is not complete: no user id is shown unused by it",
-            ));
-        }
-        Ok(!listed.pods.iter().any(|pod| pod.shape.uid == uid))
+        super::mapping::uid_shown_unused(&listed, uid).map_err(unavailable)
     }
 
     fn plan(&self, spec: &InstanceSpec, task: &Task) -> Result<PodPlan> {
