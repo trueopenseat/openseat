@@ -581,17 +581,24 @@ pub fn range_holds(range: &str, address: IpAddr) -> bool {
 
 /// The address a probe tries in an excluded range where no listener is
 /// known: the metadata address if the range holds it, else the first
-/// after the range's own, on the port 443.
-fn address_in(range: &str) -> Option<SocketAddr> {
+/// after the range's own, on the port 443. Never an address outside the
+/// range: a range of one address (`/32`, as the chart writes the NFS
+/// server and an operator the API server's or a node's) has no "first
+/// after", and the address after it is some other machine, which a pod
+/// with the network may well reach. The range's own address is tried
+/// then.
+pub fn address_in(range: &str) -> Option<SocketAddr> {
     if range_holds(range, IpAddr::V4(METADATA)) {
         return Some(SocketAddr::new(IpAddr::V4(METADATA), 80));
     }
     let (address, _) = range.split_once('/')?;
-    let next = match address.parse::<IpAddr>().ok()? {
-        IpAddr::V4(a) => IpAddr::V4(u32::from(a).checked_add(1)?.into()),
-        IpAddr::V6(a) => IpAddr::V6(u128::from(a).checked_add(1)?.into()),
+    let own = address.parse::<IpAddr>().ok()?;
+    let next = match own {
+        IpAddr::V4(a) => u32::from(a).checked_add(1).map(|n| IpAddr::V4(n.into())),
+        IpAddr::V6(a) => u128::from(a).checked_add(1).map(|n| IpAddr::V6(n.into())),
     };
-    Some(SocketAddr::new(next, 443))
+    let inside = next.filter(|next| range_holds(range, *next)).unwrap_or(own);
+    Some(SocketAddr::new(inside, 443))
 }
 
 /// Every range the network policies exclude (`ipBlock` `except`), each

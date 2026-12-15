@@ -34,7 +34,7 @@ use openseat_exec::kubernetes::probes::{
 };
 use openseat_exec::kubernetes::protect::{
     ADMISSION_UNKNOWN_MOST, Admission, Control, DryRun, Facts, KubeFacts, MAX_RANGES, Protect,
-    admission_cases, class_not_found, net_verdict, probe_admission, range_holds, recorded_label,
+    address_in, admission_cases, class_not_found, net_verdict, probe_admission, range_holds, recorded_label,
     settled, speak_verdict,
 };
 use openseat_exec::kubernetes::uids::UidClaims;
@@ -1920,6 +1920,32 @@ fn a_connection_that_fails_is_a_refusal_only_beside_a_control() {
     assert!(range_holds("fd00::/8", "fd12::1".parse().unwrap()));
     assert!(!range_holds("fd00::/8", "10.0.0.1".parse().unwrap()));
     assert!(!range_holds("not a range", "10.0.0.1".parse().unwrap()));
+}
+
+/// What a real cluster showed: the chart excludes the NFS server as a
+/// range of one address, the probe tried "the first address after the
+/// range's own", which is another machine, a pod with the network
+/// connected to it, and `network_policy` was missing on a cluster that
+/// enforces every rule.
+#[test]
+fn the_address_tried_in_an_excluded_range_lies_in_the_range() {
+    for range in [
+        "192.0.2.7/32",
+        "192.0.2.6/31",
+        "198.51.100.0/24",
+        "10.0.0.0/8",
+        "255.255.255.255/32",
+        "2001:db8::7/128",
+        "fd00::/8",
+    ] {
+        let tried = address_in(range).unwrap();
+        assert!(range_holds(range, tried.ip()), "{range}: {tried}");
+        assert_eq!(tried.port(), 443, "{range}");
+    }
+    assert_eq!(address_in("192.0.2.7/32").unwrap().to_string(), "192.0.2.7:443");
+    assert_eq!(address_in("198.51.100.0/24").unwrap().to_string(), "198.51.100.1:443");
+    // The metadata address, where the range holds it.
+    assert_eq!(address_in("169.254.0.0/16").unwrap().to_string(), "169.254.169.254:80");
 }
 
 /// [Proof, C47] The controls in an establishment: without a route, with
