@@ -11,7 +11,7 @@ use openseat_exec::conformance::{ready_check, wait_ready};
 use openseat_exec::remote::authority::{AuthorityKey, AuthoritySet, HubCertSpec};
 use openseat_exec::remote::cluster::{PodFailure, Sent, pod_name};
 use openseat_exec::remote::link::{AgentLink, LinkError, LinkParams, backoff, error_code};
-use openseat_exec::remote::machine::{CrashPoint, reason};
+use openseat_exec::remote::machine::{CrashPoint, SweepGate, reason};
 use openseat_exec::remote::records::{MemRecords, OnlyMember, RemoteRecords};
 use openseat_exec::remote::rotation::{
     AuthorityStore, Options, Rotation, RotationError, not_only, unconfirmed_connection,
@@ -892,35 +892,20 @@ async fn an_unreachable_api_or_a_cut_list_closes_and_deletes_nothing() {
     let i = started(&f, &a).await;
     // A pod whose row is gone, and a row whose pod is gone.
     let j = started(&f, &a).await;
-    f.records.forget(&i.instance_id);
-    f.cluster.vanish(&pod_name(j.instance_id.as_str()));
-    // The sweep of pods with no row is off unless its caller turns it on
-    // (C35): with the same lists, a Hub that did not is shown first.
-    let off = f.backend_with(|c| {
-        c.orphan_age = Duration::ZERO;
-        c.orphan_gap = Duration::from_millis(20);
-    });
-    assert!(!off.remote().config().sweep_orphans, "off by default");
-    for _ in 0..3 {
-        off.remote().settle().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-    assert_eq!(
-        f.cluster.pods().len(),
-        1,
-        "a pod with no row is not deleted while the sweep is off"
-    );
-    drop(off);
+    // The Hub that sweeps opens its gate (C35) while every pod has a row:
+    // a pod without one that it finds at its start keeps the gate shut,
+    // whatever the operator said, so the row is lost only afterwards.
     let b = f.backend_with(|c| {
         c.no_pod_grace = Duration::ZERO;
         c.orphan_age = Duration::ZERO;
         c.orphan_gap = Duration::from_millis(100);
         c.sweep_orphans = true;
-        // A row is missing, so the gate of C35 would stay shut: the
-        // operator has said that pods without a row may be stopped.
-        c.sweep_start.allowed = true;
+        c.sweep_start.clean_stop = true;
     });
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    b.remote().settle().await.unwrap();
+    assert_eq!(b.remote().sweep_gate(), SweepGate::Open);
+    f.records.forget(&i.instance_id);
+    f.cluster.vanish(&pod_name(j.instance_id.as_str()));
     for faults in [
         openseat_exec::host_pod::Faults {
             incomplete_lists: true,
@@ -955,6 +940,24 @@ async fn an_unreachable_api_or_a_cut_list_closes_and_deletes_nothing() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     b.remote().settle().await.unwrap();
     assert!(f.cluster.pods().is_empty(), "two lists name it an orphan");
+    // The sweep of pods with no row is off unless its caller turns it on
+    // (C35): a Hub that did not, with a pod whose row is gone.
+    let off = f.backend_with(|c| {
+        c.orphan_age = Duration::ZERO;
+        c.orphan_gap = Duration::from_millis(20);
+    });
+    assert!(!off.remote().config().sweep_orphans, "off by default");
+    let k = started(&f, &off).await;
+    f.records.forget(&k.instance_id);
+    for _ in 0..3 {
+        off.remote().settle().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(
+        f.cluster.pods().len(),
+        1,
+        "a pod with no row is not deleted while the sweep is off"
+    );
 }
 
 // ----- a crash between each step of §6 --------------------------------------------------
