@@ -26,7 +26,7 @@ pub mod mapping;
 pub mod pod;
 pub mod quantity;
 
-pub use client::{ApiClient, ApiConfig, ApiError, PodWatch, Refusal, WatchStep};
+pub use client::{Access, ApiClient, ApiConfig, ApiError, PodWatch, Refusal, WatchStep};
 pub use cluster::KubeCluster;
 pub use compare::{Difference, differences};
 pub use pod::{Content, ImageLayout, Mount, PlanError, PodKind, Settings, build};

@@ -279,6 +279,12 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 /// An authority and a server certificate for 127.0.0.1 signed by it: the
 /// authority's PEM, for the client, and the server's configuration.
 pub fn tls_pair() -> (String, Arc<rustls::ServerConfig>) {
+    tls_pair_for("127.0.0.1")
+}
+
+/// The same, with the server's certificate made out for `name` (an
+/// address or a DNS name) and for nothing else.
+pub fn tls_pair_for(name: &str) -> (String, Arc<rustls::ServerConfig>) {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
     let ca_key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -286,9 +292,10 @@ pub fn tls_pair() -> (String, Arc<rustls::ServerConfig>) {
     let ca = ca_params.self_signed(&ca_key).unwrap();
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params
-        .subject_alt_names
-        .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    params.subject_alt_names.push(match name.parse() {
+        Ok(address) => SanType::IpAddress(address),
+        Err(_) => SanType::DnsName(name.try_into().unwrap()),
+    });
     let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),

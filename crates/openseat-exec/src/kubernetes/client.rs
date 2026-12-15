@@ -5,16 +5,27 @@
 //!   environment, the cluster's authority from the service account's
 //!   directory, and the account's token, which is **read from its file
 //!   again at every request**: the kubelet writes a new one in place long
-//!   before the old one ends (U-E9).
+//!   before the old one ends (U-E9). A token is sent only over TLS that
+//!   was checked against the authority: a configuration either has an
+//!   authority, with or without a token, or is plain HTTP and has no token
+//!   at all ([`Access`]), so there is no way to say "this token, in clear".
 //! * **Lists** are read in pages of 250 until the continuation ends. A
 //!   list whose page failed, or whose continuation the API refused as
 //!   expired, is *unknown*: it is answered as incomplete, never as the
-//!   pods read so far (C35).
+//!   pods read so far (C35). An answer is read up to a bound
+//!   ([`MAX_OBJECT`], [`MAX_PAGE`]); a page beyond its bound is asked for
+//!   again with half as many items.
 //! * **Watches** start from a list's version, ask for bookmarks, and
 //!   carry on from the last version seen. "Too old" comes in two forms,
 //!   an HTTP `410` and an `ERROR` event holding `410 Expired` inside an
-//!   HTTP `200` (C60); both start again from a list, and so does every
-//!   watch after a restart of the API server.
+//!   HTTP `200` (C60); both start again from a list. A watch that broke
+//!   in any other way (the connection cut or refused, as when the API
+//!   server restarts; an `ERROR` event that is not `410`) is opened again
+//!   from the last version seen, which a restarted API server either
+//!   still has or answers as too old. After [`WATCH_FAILURES`] such
+//!   failures in a row, with no event read between them, the next step is
+//!   a list as well: nothing is assumed of a version the API will not
+//!   serve.
 //! * **Deletes** carry the UID they expect; a pod of another UID is not
 //!   deleted.
 //!
@@ -44,23 +55,58 @@ pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceacc
 pub const PAGE: u32 = 250;
 /// The most pages one list reads: beyond it the list is unknown.
 const MAX_PAGES: u32 = 400;
-/// The largest answer that is read. One beyond it settles nothing.
-const MAX_BODY: usize = 256 * 1024 * 1024;
-/// The largest event of a watch: one pod object, with room.
-const MAX_EVENT: usize = 8 * 1024 * 1024;
+/// The largest answer that is one object (a pod, a `Status`, the
+/// version). The cluster's store holds no object above about 1.5 MiB and
+/// the API takes no request above 3 MiB, so 4 MiB is room for any object
+/// with its JSON form; the Hub's own pods are at most 1 MiB as sent
+/// ([`POD_MAX_BYTES`](super::pod::POD_MAX_BYTES)). One beyond it settles
+/// nothing.
+pub const MAX_OBJECT: usize = 4 * 1024 * 1024;
+/// The largest page of a list that is read, and it is read whole into
+/// memory. A page of 250 pods at the store's bound of about 1.5 MiB each
+/// would be 375 MiB, which the Hub does not buffer: a content pod with its
+/// status and managed fields is some tens of kB (250 of them: a few MiB),
+/// and 32 MiB holds 250 pods of 128 kB each. A page beyond it is not an
+/// error yet: the same page is asked for again with half as many items,
+/// down to one, and one object is never above [`MAX_OBJECT`]. So the bound
+/// holds for any content, and a list of very large pods costs more
+/// requests, not more memory.
+pub const MAX_PAGE: usize = 32 * 1024 * 1024;
+/// How many times in a row a watch may fail, with no event read between,
+/// before the pods are listed again.
+pub const WATCH_FAILURES: u32 = 3;
+/// The largest event of a watch: one pod object, with room for the
+/// event around it.
+const MAX_EVENT: usize = 2 * MAX_OBJECT;
+/// The most pages of one pod's events that are read.
+pub const EVENT_PAGES: u32 = 2;
 /// Connections kept for the next request.
 const IDLE: usize = 4;
+
+/// How the connection is made, and with it whether a token can be sent.
+/// A token has no place without an authority: the only variant that holds
+/// one is the one that checks the API's certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// TLS, the API's certificate checked against the authority in
+    /// `ca_file` and for the name in [`ApiConfig::host`].
+    Tls {
+        /// The file with the authority that signed the API's certificate.
+        ca_file: PathBuf,
+        /// The file with the account's token, read again at each request
+        /// and sent only on this checked connection.
+        token_file: Option<PathBuf>,
+    },
+    /// Plain HTTP and no token: a local proxy of the API, and tests.
+    Plain,
+}
 
 /// How the API is reached.
 #[derive(Clone, Debug)]
 pub struct ApiConfig {
     pub host: String,
     pub port: u16,
-    /// The file with the authority that signed the API's certificate.
-    /// `None`: plain HTTP, for a local proxy of the API and for tests.
-    pub ca_file: Option<PathBuf>,
-    /// The file with the account's token, read again at each request.
-    pub token_file: Option<PathBuf>,
+    pub access: Access,
     /// The namespace of the pods.
     pub namespace: String,
     /// From the start of a request to the end of its answer.
@@ -68,6 +114,10 @@ pub struct ApiConfig {
     /// How long the API is asked to keep a watch open.
     pub watch_seconds: u32,
     pub page: u32,
+    /// The most bytes of an answer that is one object ([`MAX_OBJECT`]),
+    /// and of one page of a list ([`MAX_PAGE`]).
+    pub max_object: usize,
+    pub max_page: usize,
     /// The first wait after a list or a watch failed; it doubles up to
     /// `retry_max`.
     pub retry: Duration,
@@ -101,12 +151,16 @@ impl ApiConfig {
         ApiConfig {
             host: host.to_owned(),
             port,
-            ca_file: Some(account.join("ca.crt")),
-            token_file: Some(account.join("token")),
+            access: Access::Tls {
+                ca_file: account.join("ca.crt"),
+                token_file: Some(account.join("token")),
+            },
             namespace: namespace.to_owned(),
             request_timeout: Duration::from_secs(30),
             watch_seconds: 240,
             page: PAGE,
+            max_object: MAX_OBJECT,
+            max_page: MAX_PAGE,
             retry: Duration::from_secs(1),
             retry_max: Duration::from_secs(30),
         }
@@ -115,8 +169,7 @@ impl ApiConfig {
     /// The API over plain HTTP with no token: a local proxy, and tests.
     pub fn plain(host: &str, port: u16, namespace: &str) -> ApiConfig {
         ApiConfig {
-            ca_file: None,
-            token_file: None,
+            access: Access::Plain,
             ..ApiConfig::with_account(host, port, Path::new("/"), namespace)
         }
     }
@@ -325,15 +378,38 @@ pub fn selector(labels: &[(&str, &str)]) -> String {
         .join(",")
 }
 
-async fn read_body(mut body: Incoming, limit: usize) -> Result<Bytes, ApiError> {
+/// A request that gave no answer to use.
+enum Unsent {
+    /// The answer's body is larger than the bound it was read under.
+    TooLarge(usize),
+    Failed(ApiError),
+}
+
+impl From<ApiError> for Unsent {
+    fn from(e: ApiError) -> Unsent {
+        Unsent::Failed(e)
+    }
+}
+
+impl From<Unsent> for ApiError {
+    fn from(e: Unsent) -> ApiError {
+        match e {
+            Unsent::TooLarge(limit) => {
+                ApiError::Transport(format!("the answer is larger than {limit} bytes"))
+            }
+            Unsent::Failed(e) => e,
+        }
+    }
+}
+
+/// The body, up to `limit` bytes. Nothing beyond the bound is kept.
+async fn read_body(mut body: Incoming, limit: usize) -> Result<Bytes, Unsent> {
     let mut all = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| transport("the answer was cut", e))?;
         if let Some(data) = frame.data_ref() {
             if all.len() + data.len() > limit {
-                return Err(ApiError::Transport(format!(
-                    "the answer is larger than {limit} bytes"
-                )));
+                return Err(Unsent::TooLarge(limit));
             }
             all.extend_from_slice(data);
         }
@@ -375,7 +451,7 @@ impl ApiClient {
             .await
             .map_err(|e| transport("cannot connect", e))?;
         let _ = tcp.set_nodelay(true);
-        let Some(ca_file) = &self.cfg.ca_file else {
+        let Access::Tls { ca_file, .. } = &self.cfg.access else {
             let (sender, connection) = http1::handshake(TokioIo::new(tcp))
                 .await
                 .map_err(|e| transport("the connection failed", e))?;
@@ -437,7 +513,12 @@ impl ApiClient {
             .header(HOST, host)
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, "openseat-hub");
-        if let Some(file) = &self.cfg.token_file {
+        // Only the checked variant has a token to send.
+        if let Access::Tls {
+            token_file: Some(file),
+            ..
+        } = &self.cfg.access
+        {
             let token = tokio::fs::read_to_string(file)
                 .await
                 .map_err(|e| transport("cannot read the service account's token", e))?;
@@ -457,13 +538,15 @@ impl ApiClient {
             .map_err(|e| transport("the request cannot be made", e))
     }
 
-    /// One request and its whole answer: the status and the body.
+    /// One request and its whole answer: the status and the body, read up
+    /// to `limit` bytes.
     async fn send(
         &self,
         method: Method,
         target: &str,
         body: Option<&Value>,
-    ) -> Result<(u16, Bytes), ApiError> {
+        limit: usize,
+    ) -> Result<(u16, Bytes), Unsent> {
         let bytes = match body {
             Some(v) => Some(
                 serde_json::to_vec(v).map_err(|e| transport("the request cannot be written", e))?,
@@ -482,7 +565,7 @@ impl ApiClient {
                     if reused {
                         continue;
                     }
-                    return Err(ApiError::Transport("the connection closed".into()));
+                    return Err(ApiError::Transport("the connection closed".into()).into());
                 }
                 let request = self.request(&method, target, bytes.as_deref()).await?;
                 match sender.send_request(request).await {
@@ -490,10 +573,12 @@ impl ApiClient {
                     // request is sent on another. Only kept connections
                     // are tried again, and there are few of them.
                     Err(_) if reused => {}
-                    Err(e) => return Err(transport("the request failed", e)),
+                    Err(e) => return Err(transport("the request failed", e).into()),
                     Ok(response) => {
                         let status = response.status().as_u16();
-                        let body = read_body(response.into_body(), MAX_BODY).await?;
+                        // A body that is not read to its end leaves the
+                        // connection unusable: it is dropped, not kept.
+                        let body = read_body(response.into_body(), limit).await?;
                         self.keep(sender);
                         return Ok((status, body));
                     }
@@ -505,23 +590,55 @@ impl ApiClient {
             Err(_) => Err(ApiError::Transport(format!(
                 "no answer within {} s",
                 self.cfg.request_timeout.as_secs()
-            ))),
+            ))
+            .into()),
         }
     }
 
-    /// A request whose answer is an object: any status of 300 and above
-    /// is a refusal.
+    /// A request whose answer is read up to `limit` bytes: any status of
+    /// 300 and above is a refusal.
+    async fn answer(
+        &self,
+        method: Method,
+        target: &str,
+        body: Option<&Value>,
+        limit: usize,
+    ) -> Result<Value, Unsent> {
+        let (status, bytes) = self.send(method, target, body, limit).await?;
+        if !(200..300).contains(&status) {
+            return Err(ApiError::of_status(status, &bytes).into());
+        }
+        Ok(serde_json::from_slice(&bytes)
+            .map_err(|e| transport("the answer is not an object", e))?)
+    }
+
+    /// A request whose answer is one object.
     async fn object(
         &self,
         method: Method,
         target: &str,
         body: Option<&Value>,
     ) -> Result<Value, ApiError> {
-        let (status, bytes) = self.send(method, target, body).await?;
-        if !(200..300).contains(&status) {
-            return Err(ApiError::of_status(status, &bytes));
+        Ok(self
+            .answer(method, target, body, self.cfg.max_object)
+            .await?)
+    }
+
+    /// One page of a list, of at most `*limit` items. A page larger than
+    /// the bound ([`MAX_PAGE`]) is asked for again with half as many, and `*limit`
+    /// stays lowered for the pages that follow.
+    async fn page(&self, path: &str, query: &str, limit: &mut u32) -> Result<Value, ApiError> {
+        loop {
+            let target = format!("{path}?limit={limit}{query}");
+            match self
+                .answer(Method::GET, &target, None, self.cfg.max_page)
+                .await
+            {
+                Ok(page) => return Ok(page),
+                Err(Unsent::TooLarge(_)) if *limit > 1 => *limit /= 2,
+                Err(e) => return Err(e.into()),
+            }
         }
-        serde_json::from_slice(&bytes).map_err(|e| transport("the answer is not an object", e))
     }
 
     /// Creates a pod and answers it as admitted. With `dry_run` nothing is
@@ -570,6 +687,16 @@ impl ApiClient {
     /// page that fails, or a continuation refused as expired, gives a
     /// list that is not complete. Neither is an empty list.
     pub async fn list(&self, path: &str, query: &str) -> Result<Listed, ApiError> {
+        self.list_pages(path, query, MAX_PAGES).await
+    }
+
+    /// The same, reading at most `max_pages` pages.
+    async fn list_pages(
+        &self,
+        path: &str,
+        query: &str,
+        max_pages: u32,
+    ) -> Result<Listed, ApiError> {
         let mut listed = Listed {
             items: Vec::new(),
             complete: false,
@@ -578,17 +705,18 @@ impl ApiClient {
             why: None,
         };
         let mut next: Option<String> = None;
-        for _ in 0..MAX_PAGES {
-            let mut target = format!("{path}?limit={}", self.cfg.page);
+        let mut limit = self.cfg.page.max(1);
+        for _ in 0..max_pages {
+            let mut rest = String::new();
             if !query.is_empty() {
-                target.push('&');
-                target.push_str(query);
+                rest.push('&');
+                rest.push_str(query);
             }
             if let Some(token) = &next {
-                target.push_str("&continue=");
-                target.push_str(&encode(token));
+                rest.push_str("&continue=");
+                rest.push_str(&encode(token));
             }
-            let page = match self.object(Method::GET, &target, None).await {
+            let page = match self.page(path, &rest, &mut limit).await {
                 Ok(page) => page,
                 Err(e) if listed.pages == 0 => return Err(e),
                 Err(e) => {
@@ -631,7 +759,7 @@ impl ApiClient {
                 return Ok(listed);
             }
         }
-        listed.why = Some(format!("the list has more than {MAX_PAGES} pages"));
+        listed.why = Some(format!("the list has more than {max_pages} pages"));
         Ok(listed)
     }
 
@@ -645,13 +773,16 @@ impl ApiClient {
         self.list(&self.pods_path(), &query).await
     }
 
-    /// The events of one pod: why it did not start.
+    /// The events of one pod: why it did not start. At most
+    /// [`EVENT_PAGES`] pages are read: the kubelet folds an event that
+    /// repeats into one with a count, so a pod has few, and a list that is
+    /// longer is answered as not complete, which says nothing.
     pub async fn pod_events(&self, name: &str, uid: &str) -> Result<Listed, ApiError> {
         let path = format!("/api/v1/namespaces/{}/events", encode(&self.cfg.namespace));
         let fields =
             format!("involvedObject.kind=Pod,involvedObject.name={name},involvedObject.uid={uid}");
-        self.list(&path, &format!("fieldSelector={}", encode(&fields)))
-            .await
+        let query = format!("fieldSelector={}", encode(&fields));
+        self.list_pages(&path, &query, EVENT_PAGES).await
     }
 
     /// The cluster's version, as it names itself (`v1.37.3+k3s1`).
@@ -687,7 +818,7 @@ impl ApiClient {
                 .map_err(|e| transport("the watch failed", e))?;
             let status = response.status().as_u16();
             if status != 200 {
-                let body = read_body(response.into_body(), MAX_EVENT).await?;
+                let body = read_body(response.into_body(), self.cfg.max_object).await?;
                 return Err(ApiError::of_status(status, &body));
             }
             Ok(WatchStream {
@@ -815,9 +946,11 @@ enum Following {
 }
 
 /// The pods of one selector, followed: a complete list, then the changes
-/// after it. When the API says the version is too old, in either form, or
-/// was restarted, it starts again from a list, and says nothing of any pod
-/// until that list is complete (C60).
+/// after it. When the API says the version is too old, in either form, it
+/// starts again from a list, and says nothing of any pod until that list
+/// is complete (C60). A watch that fails otherwise is opened again from
+/// the last version seen; after [`WATCH_FAILURES`] failures in a row it
+/// starts again from a list too.
 pub struct PodWatch {
     client: Arc<ApiClient>,
     selector: String,
@@ -827,6 +960,8 @@ pub struct PodWatch {
     wait: Option<Duration>,
     /// How many lists were asked for: the first, and one for each restart.
     lists: u32,
+    /// How many times in a row the watch failed with no event between.
+    failures: u32,
 }
 
 impl PodWatch {
@@ -838,6 +973,7 @@ impl PodWatch {
             state: Following::List,
             wait: None,
             lists: 0,
+            failures: 0,
         }
     }
 
@@ -852,6 +988,20 @@ impl PodWatch {
             None => cfg.retry,
             Some(w) => (w * 2).min(cfg.retry_max),
         });
+    }
+
+    /// A watch failed in a way that is not "too old". It is opened again
+    /// from the last version seen, and after [`WATCH_FAILURES`] in a row
+    /// the pods are listed instead.
+    fn watch_failed(&mut self) {
+        self.failed();
+        self.failures += 1;
+        if self.failures >= WATCH_FAILURES {
+            self.failures = 0;
+            self.state = Following::List;
+        } else if let Following::Watch { stream, .. } = &mut self.state {
+            *stream = None;
+        }
     }
 
     async fn pause(&mut self) {
@@ -919,10 +1069,11 @@ impl PodWatch {
                             // not asked without pause.
                             Err(e) if e.is_expired() => {
                                 self.wait = Some(self.client.config().retry);
+                                self.failures = 0;
                                 self.state = Following::List;
                             }
                             Err(e) => {
-                                self.failed();
+                                self.watch_failed();
                                 return WatchStep::Unknown(e.to_string());
                             }
                         }
@@ -942,6 +1093,7 @@ impl PodWatch {
                         Ok(Some(WatchEvent::Bookmark(v))) => {
                             *version = v;
                             self.wait = None;
+                            self.failures = 0;
                         }
                         Ok(Some(
                             WatchEvent::Added(object)
@@ -951,6 +1103,7 @@ impl PodWatch {
                             // An event that names no pod: what follows it
                             // cannot be trusted, so the list is read again.
                             self.wait = Some(self.client.config().retry);
+                            self.failures = 0;
                             self.state = Following::List;
                         }
                         Ok(Some(WatchEvent::Added(object) | WatchEvent::Modified(object))) => {
@@ -958,6 +1111,7 @@ impl PodWatch {
                                 *version = v;
                             }
                             self.wait = None;
+                            self.failures = 0;
                             if let Some(pod) = pod_of(&object, self.agent_port) {
                                 return WatchStep::Changed(pod);
                             }
@@ -967,6 +1121,7 @@ impl PodWatch {
                                 *version = v;
                             }
                             self.wait = None;
+                            self.failures = 0;
                             if let Some(pod) = pod_of(&object, self.agent_port) {
                                 return WatchStep::Deleted(pod);
                             }
@@ -974,6 +1129,7 @@ impl PodWatch {
                         // The second form of "too old".
                         Ok(Some(WatchEvent::TooOld(_))) => {
                             self.wait = Some(self.client.config().retry);
+                            self.failures = 0;
                             self.state = Following::List;
                         }
                         // The API's own time limit: watch again from the
@@ -982,9 +1138,9 @@ impl PodWatch {
                             *stream = None;
                             self.wait = Some(self.client.config().retry);
                         }
+                        // Cut, silent, or an `ERROR` that is not `410`.
                         Err(e) => {
-                            *stream = None;
-                            self.failed();
+                            self.watch_failed();
                             return WatchStep::Unknown(e.to_string());
                         }
                     }
