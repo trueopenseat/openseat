@@ -27,14 +27,15 @@
 //! by the kind. `images_listed` starts no pod: an image no check pod ran
 //! for is shown as not examined, and nothing is decided of it.
 
-use super::identity::BuildUids;
-use super::probes::{PodProbes, ProbePod, Work};
+use super::probes::{PodProbes, ProbePod, Work, give_uids, take_uid};
+use super::uids::UidClaims;
 use crate::backend::FoundImage;
 use crate::env::Platform;
 use crate::podman::images::{judge, runtime_arch, tool_program};
 use crate::remote::machine::reason;
 use openseat_types::api::images::ImageState;
 use openseat_types::config::{ImageConfig, InterpretersConfig};
+use openseat_types::error::ErrorCode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -55,7 +56,7 @@ pub struct Examined {
 pub struct Images {
     configured: Vec<ImageConfig>,
     probes: Arc<dyn PodProbes>,
-    uids: Arc<BuildUids>,
+    uids: Arc<UidClaims>,
     /// The entry's `architecture` (`amd64`, `arm64`).
     architecture: String,
     examined: Mutex<BTreeMap<String, Examined>>,
@@ -130,7 +131,7 @@ impl Images {
     pub fn new(
         configured: Vec<ImageConfig>,
         probes: Arc<dyn PodProbes>,
-        uids: Arc<BuildUids>,
+        uids: Arc<UidClaims>,
         architecture: &str,
     ) -> Images {
         Images {
@@ -212,6 +213,66 @@ impl Images {
         Ok((image.reference.clone(), id))
     }
 
+    /// The image a pod of content is made with, when `named` is a
+    /// configured image that a check pod examined and found usable: its
+    /// entry of `[[images]]` and the id every pod of it must report
+    /// (C58). Otherwise the code of §6's reason and what the operator
+    /// reads: an image that is not configured or was not examined is
+    /// `backend.image_missing`, one that is built for another platform
+    /// `backend.image_wrong_platform`, and any other that cannot be
+    /// used `backend.image_unusable`.
+    pub fn usable(&self, named: &str) -> Result<(ImageConfig, String), (ErrorCode, String)> {
+        let (reference, _) = self
+            .reference_of(named)
+            .map_err(|why| (ErrorCode::BackendImageMissing, why))?;
+        let image = self
+            .configured
+            .iter()
+            .find(|i| i.reference == reference)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    ErrorCode::BackendImageMissing,
+                    format!("`{named}` is none of the configured images"),
+                )
+            })?;
+        let examined = self.examined().get(&reference).cloned();
+        match examined {
+            Some(Examined {
+                id: Some(id),
+                verdict: Ok(_),
+                ..
+            }) => Ok((image, id)),
+            Some(Examined {
+                verdict: Err(why),
+                undecided: false,
+                ..
+            }) => Err((
+                if why.starts_with(reason::IMAGE_WRONG_PLATFORM) {
+                    ErrorCode::BackendImageWrongPlatform
+                } else if why.starts_with(reason::IMAGE_MISSING) {
+                    ErrorCode::BackendImageMissing
+                } else {
+                    ErrorCode::BackendImageUnusable
+                },
+                format!("the image `{}` is not usable: {why}", image.name),
+            )),
+            other => Err((
+                ErrorCode::BackendImageMissing,
+                format!(
+                    "{}: no check pod has examined the image `{}` on this backend, so its \
+                     id is not known{}",
+                    reason::IMAGE_MISSING,
+                    image.name,
+                    match other.and_then(|e| e.verdict.err()) {
+                        Some(why) => format!(" ({why})"),
+                        None => String::new(),
+                    }
+                ),
+            )),
+        }
+    }
+
     fn found(&self, image: &ImageConfig, examined: Option<&Examined>) -> FoundImage {
         let (id, platform, why, undecided, was_examined) = match examined {
             Some(e) => match &e.verdict {
@@ -278,18 +339,32 @@ impl Images {
         }
     }
 
-    /// Runs the check pod of one image. `held` are the user ids that pods
-    /// this process did not make run as (C18).
+    /// Runs the check pod of one image, under an id of `build_uids`
+    /// that is claimed for it as a build's is (C18), and given back
+    /// once the pod is shown gone. `held` are the user ids of the open
+    /// rows of builds.
     async fn examine_one(&self, image: &ImageConfig, held: &BTreeSet<u32>) -> Examined {
+        let Some(uid) = take_uid(&self.uids, self.probes.as_ref(), "image", held).await else {
+            return Examined {
+                id: None,
+                verdict: Err(
+                    "every id of `build_uids` is held; the check pod did not run".to_owned(),
+                ),
+                undecided: true,
+            };
+        };
+        let examined = self.examine_as(image, uid.uid()).await;
+        give_uids(&self.uids, self.probes.as_ref(), vec![uid]).await;
+        examined
+    }
+
+    async fn examine_as(&self, image: &ImageConfig, uid: u32) -> Examined {
         let undecided = |why: String| Examined {
             id: None,
             verdict: Err(why),
             undecided: true,
         };
-        let Some(uid) = self.uids.take(held) else {
-            return undecided("every id of `build_uids` is held; the check pod did not run".into());
-        };
-        let mut pod = ProbePod::new("image", uid.id(), Work::Launcher(selftest_args(image)));
+        let mut pod = ProbePod::new("image", uid, Work::Launcher(selftest_args(image)));
         pod.image = Some(image.reference.clone());
         let opened = match self.probes.open(&pod).await {
             Ok(opened) => opened,
@@ -310,12 +385,6 @@ impl Images {
             }
         };
         let run = self.probes.finish(&pod, opened).await;
-        // C18: the id is free once the pod is shown gone; a pod that
-        // lingers is deleted by the housekeeping, and its id is given
-        // again only then.
-        if !run.gone {
-            self.uids.linger(uid);
-        }
         if let Some(agent) = &run.agent_image_id {
             self.note_agent(agent);
         }
@@ -407,17 +476,19 @@ impl Images {
         if known.is_some() {
             return known;
         }
-        let uid = self.uids.take(held)?;
+        let uid = take_uid(&self.uids, self.probes.as_ref(), "agent-image", held).await?;
         let pod = ProbePod::new(
             "agent-image",
-            uid.id(),
+            uid.uid(),
             Work::Launcher(vec!["selftest".to_owned()]),
         );
-        let opened = self.probes.open(&pod).await.ok()?;
-        let run = self.probes.finish(&pod, opened).await;
-        if !run.gone {
-            self.uids.linger(uid);
-        }
+        let run = match self.probes.open(&pod).await {
+            Ok(opened) => Some(self.probes.finish(&pod, opened).await),
+            Err(_) => None,
+        };
+        // C18: given back once no pod is shown running as it.
+        give_uids(&self.uids, self.probes.as_ref(), vec![uid]).await;
+        let run = run?;
         // Its application container runs the agent's image too.
         let id = run.agent_image_id.or(run.image_id)?;
         self.note_agent(&id);

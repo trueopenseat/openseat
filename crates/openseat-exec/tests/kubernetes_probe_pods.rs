@@ -13,6 +13,7 @@ use openseat_exec::kubernetes::probes::{
     MARKER, Opened, PodProbes, PodRunner, ProbeFault, ProbePod, ProbeRun, Shape, Work, is_check_pod,
 };
 use openseat_exec::kubernetes::protect::{DryRun, Examiner, Facts};
+use openseat_exec::kubernetes::uids::UidClaims;
 use openseat_exec::remote::authority::HubCredentials;
 use openseat_exec::remote::machine::reason;
 use openseat_exec::remote::records::{MemRecords, OnlyMember, RemoteRecords};
@@ -33,6 +34,8 @@ mod fixture;
 use fixture::Fixture;
 #[path = "support/kube.rs"]
 mod kube;
+#[path = "support/stand_in.rs"]
+mod stand_in;
 
 fn runner(f: &Fixture) -> PodRunner {
     let cfg = f.config();
@@ -113,7 +116,7 @@ async fn a_probe_pod_answers_each_probe_and_is_deleted() {
     assert!(run.gone);
     assert!(f.cluster.pods().is_empty(), "the pod is deleted");
     assert!(!place.exists(), "and its directory removed");
-    assert!(runner.check_pod_uids().await.unwrap().is_empty());
+    assert!(runner.pod_uids().await.unwrap().is_empty());
     // No row was written for it.
     assert!(f.records.rows().is_empty());
 }
@@ -217,7 +220,7 @@ async fn a_check_pod_is_left_by_the_orphan_sweep_and_deleted_past_its_time() {
     // past its time, it is deleted with its directory.
     let mut later = runner(&f);
     assert_eq!(later.sweep().await.unwrap(), 0);
-    assert!(later.check_pod_uids().await.unwrap().len() == 1);
+    assert!(later.pod_uids().await.unwrap().len() == 1);
     later.life = Duration::ZERO;
     tokio::time::sleep(Duration::from_millis(5)).await;
     assert_eq!(later.sweep().await.unwrap(), 1);
@@ -321,7 +324,7 @@ impl PodProbes for Told {
     fn sweep(&self) -> BoxFuture<'_, std::result::Result<usize, String>> {
         Box::pin(async { Ok(0) })
     }
-    fn check_pod_uids(&self) -> BoxFuture<'_, std::result::Result<BTreeSet<u32>, String>> {
+    fn pod_uids(&self) -> BoxFuture<'_, std::result::Result<BTreeSet<u32>, String>> {
         Box::pin(async { Ok(BTreeSet::new()) })
     }
 }
@@ -360,13 +363,24 @@ impl Facts for Told {
     }
 }
 
+/// The claims of `build_uids` of the fixture's backend, where the kind
+/// keeps them: a handle is a Hub process.
+fn claims(f: &Fixture) -> Arc<UidClaims> {
+    Arc::new(UidClaims::new(
+        f.layout
+            .data_dir()
+            .join(openseat_exec::kubernetes::build::RECORDS_DIR),
+        (170_000, 170_999),
+    ))
+}
+
 fn examined(f: &Fixture, told: &Arc<Told>) -> KubernetesBackend {
     let examiner = Examiner::new(
         told.clone(),
         told.clone(),
         &kube::settings(),
         (100_000, 165_535),
-        (170_000, 170_999),
+        claims(f),
         Vec::new(),
     );
     f.kind_with(|_| {}).examined_by(examiner)
@@ -807,11 +821,11 @@ async fn a_probe_pod_that_was_given_up_is_swept() {
         1,
         "dropping deletes nothing by itself"
     );
-    assert_eq!(runner.check_pod_uids().await.unwrap().len(), 1);
+    assert_eq!(runner.pod_uids().await.unwrap().len(), 1);
     assert_eq!(runner.sweep().await.unwrap(), 1);
     assert!(f.cluster.pods().is_empty());
     assert!(!runner.place(&pod.id).exists());
-    assert!(runner.check_pod_uids().await.unwrap().is_empty());
+    assert!(runner.pod_uids().await.unwrap().is_empty());
 
     // A future dropped inside `open` itself.
     f.cluster.set_faults(Faults {
@@ -867,4 +881,339 @@ async fn a_workload_of_another_format_is_the_wrong_platform() {
     assert_eq!(fault.reason, reason::IMAGE_WRONG_PLATFORM, "{fault}");
     assert!(run.answers.is_empty());
     assert!(run.gone && f.cluster.pods().is_empty());
+}
+
+/// Probe pods that are pods of the tests' cluster, with the answers of
+/// [`Told`]: each is made, compared and deleted by the kind's own runner
+/// under the user id that was claimed for it, and its workload is one
+/// harmless probe. A test stops it before a pod is made, or before one
+/// is finished.
+struct Staged {
+    real: PodRunner,
+    told: Arc<Told>,
+    /// The pods that are open: the pod as it was made, and its link.
+    open: std::sync::Mutex<Vec<(ProbePod, Opened)>>,
+    /// Every pod that was made, by its name and the user id it was
+    /// given.
+    made: std::sync::Mutex<Vec<(String, u32)>>,
+    hold_open: AtomicBool,
+    at_open: AtomicBool,
+    hold_finish: AtomicBool,
+    at_finish: AtomicBool,
+}
+
+impl Staged {
+    fn new(real: PodRunner, told: Arc<Told>) -> Staged {
+        Staged {
+            real,
+            told,
+            open: std::sync::Mutex::default(),
+            made: std::sync::Mutex::default(),
+            hold_open: AtomicBool::new(false),
+            at_open: AtomicBool::new(false),
+            hold_finish: AtomicBool::new(false),
+            at_finish: AtomicBool::new(false),
+        }
+    }
+
+    async fn held(hold: &AtomicBool, at: &AtomicBool) {
+        while hold.load(Ordering::SeqCst) {
+            at.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl PodProbes for Staged {
+    // As the scripted answers name them; the pods' own are the
+    // runner's.
+    fn place(&self, id: &InstanceId) -> PathBuf {
+        self.told.place(id)
+    }
+    fn root_marker(&self) -> PathBuf {
+        self.told.root_marker()
+    }
+    fn open<'a>(
+        &'a self,
+        pod: &'a ProbePod,
+    ) -> BoxFuture<'a, std::result::Result<Opened, ProbeFault>> {
+        Box::pin(async move {
+            Staged::held(&self.hold_open, &self.at_open).await;
+            let mut harmless = pod.clone();
+            harmless.work = Work::Probes(vec![text(&["procs"])]);
+            harmless.stop = false;
+            let opened = self.real.open(&harmless).await?;
+            self.made.lock().unwrap().push((pod.name.clone(), pod.uid));
+            let report = json!({"apparmor": "openseat-content-1", "apparmor_mode": "enforce"});
+            let scripted = Opened::scripted(&pod.id, opened.address, report);
+            self.open.lock().unwrap().push((harmless, opened));
+            Ok(scripted)
+        })
+    }
+    fn finish<'a>(&'a self, pod: &'a ProbePod, opened: Opened) -> BoxFuture<'a, ProbeRun> {
+        Box::pin(async move {
+            Staged::held(&self.hold_finish, &self.at_finish).await;
+            let found = {
+                let mut open = self.open.lock().unwrap();
+                let at = open.iter().position(|(p, _)| p.id == pod.id);
+                at.map(|at| open.remove(at))
+            };
+            let mut run = self.told.finish(pod, opened).await;
+            run.gone = match found {
+                Some((harmless, real)) => self.real.finish(&harmless, real).await.gone,
+                None => false,
+            };
+            run
+        })
+    }
+    fn offer_wrong_agent<'a>(
+        &'a self,
+        of: &'a Opened,
+        to: SocketAddr,
+    ) -> BoxFuture<'a, (ProbeOutcome, String)> {
+        self.told.offer_wrong_agent(of, to)
+    }
+    fn sweep(&self) -> BoxFuture<'_, std::result::Result<usize, String>> {
+        self.real.sweep()
+    }
+    fn pod_uids(&self) -> BoxFuture<'_, std::result::Result<BTreeSet<u32>, String>> {
+        self.real.pod_uids()
+    }
+}
+
+/// [Proof, C18; pieces 6.1-D2 and 6.1-D3 joined] One store of claims
+/// holds the user ids of `build_uids` for builds, probe pods and check
+/// pods alike:
+///
+/// * a build and a check that run at once never run as the same id,
+///   whichever was first;
+/// * the housekeeping frees no claim of a check that is running, also
+///   before its pods are made;
+/// * a probe that was given up part way keeps its ids until its pods
+///   are shown gone (a pod that is being deleted is not gone), and the
+///   housekeeping frees them then;
+/// * the claim of a check of another Hub process is left for as long as
+///   a check pod may live, and collected after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_and_a_check_never_share_a_user_id() {
+    use openseat_exec::backend::LogSink;
+    use stand_in::{builds, bundle, planned, stand_in_uv, until};
+    const RANGE: (u32, u32) = (170_000, 170_005);
+    let f = fixture!();
+    let gate = tempfile::Builder::new()
+        .prefix("osg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let told = Arc::new(Told::default());
+    let mut real = runner(&f);
+    // A check pod nobody probes with is past its time at once.
+    real.life = Duration::ZERO;
+    let staged = Arc::new(Staged::new(real, told.clone()));
+    let dir = f
+        .layout
+        .data_dir()
+        .join(openseat_exec::kubernetes::build::RECORDS_DIR);
+    let image: openseat_types::config::ImageConfig = toml::from_str(
+        "name = \"py\"\nreference = \"registry.example/py@sha256:1111\"\n\
+         python = [{ version = \"3.12\", path = \"/usr/bin/python3\" }]",
+    )
+    .unwrap();
+    let examiner = Examiner::new(
+        told.clone(),
+        staged.clone(),
+        &kube::settings(),
+        (100_000, 165_535),
+        Arc::new(UidClaims::new(&dir, RANGE)),
+        vec![image],
+    );
+    let backend = f
+        .kind_built(builds(stand_in_uv(gate.path())), |_| {})
+        .examined_by(examiner);
+    backend
+        .work()
+        .set_waits(|w| w.claim_settle = Duration::ZERO);
+    let claims = backend.examiner().unwrap().claims().clone();
+    let claimed = || async {
+        let mut all: Vec<(u32, String)> = claims
+            .claims()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.uid, c.holder))
+            .collect();
+        all.sort();
+        all
+    };
+    let within = |uid: u32| (RANGE.0..=RANGE.1).contains(&uid);
+    let kind_of = |pod: &openseat_exec::remote::cluster::Pod| {
+        pod.labels
+            .get(openseat_exec::kubernetes::pod::LABEL_KIND)
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // The first establishment: the image's check pod and the five probe
+    // pods, each a pod of the cluster under a claimed id; every id is
+    // given back once its pod is shown gone.
+    backend.establish().await.expect("establish");
+    let made = staged.made.lock().unwrap().clone();
+    assert_eq!(made.len(), 6, "{made:?}");
+    assert_eq!(made[0].0, "image");
+    assert!(made.iter().all(|(_, uid)| within(*uid)), "{made:?}");
+    assert!(f.cluster.pods().is_empty());
+    assert!(claimed().await.is_empty(), "{:?}", claimed().await);
+
+    // A build runs, under the lowest id.
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let inside = gate.path().join("inside");
+    let spec = planned(&backend, &bundle(&f), "uv.lock");
+    let build = backend.prepare(spec.clone(), LogSink::discard());
+    tokio::pin!(build);
+    tokio::select! {
+        ended = &mut build => panic!("the build ended: {ended:?}"),
+        () = until("the build's command", || inside.exists()) => {}
+    }
+    let of_build = (RANGE.0, spec.key.clone());
+    assert_eq!(claimed().await, vec![of_build.clone()]);
+
+    // An establishment beside it, stopped before any of its pods is
+    // made: its four ids are claimed, none the build's, and the
+    // housekeeping leaves them though no pod runs as them yet.
+    staged.hold_open.store(true, Ordering::SeqCst);
+    let mut establishing = Box::pin(backend.establish());
+    tokio::select! {
+        ended = &mut establishing => panic!("the establishment ended: {ended:?}"),
+        ended = &mut build => panic!("the build ended: {ended:?}"),
+        () = until("the probes' ids", || staged.at_open.load(Ordering::SeqCst)) => {}
+    }
+    let during = claimed().await;
+    assert_eq!(during.len(), 5, "{during:?}");
+    let of_probes: Vec<(u32, String)> =
+        during.iter().filter(|c| *c != &of_build).cloned().collect();
+    assert!(
+        of_probes
+            .iter()
+            .all(|(uid, holder)| *uid != of_build.0 && claims.is_own_check(holder)),
+        "{of_probes:?}"
+    );
+    assert!(of_probes.iter().all(|(uid, _)| claims.is_being_taken(*uid)));
+    backend.housekeeping().await.expect("housekeeping");
+    assert_eq!(claimed().await, during, "a running check lost a claim");
+
+    // Its pods are made and stay open: beside the build's pod, and none
+    // of them under the build's id.
+    staged.hold_finish.store(true, Ordering::SeqCst);
+    staged.hold_open.store(false, Ordering::SeqCst);
+    tokio::select! {
+        ended = &mut establishing => panic!("the establishment ended: {ended:?}"),
+        ended = &mut build => panic!("the build ended: {ended:?}"),
+        () = until("the probe pods", || staged.at_finish.load(Ordering::SeqCst)) => {}
+    }
+    let pods = f.cluster.pods();
+    // (A host pod of a build has no label of its kind.)
+    let of = |check: bool| -> BTreeSet<u32> {
+        pods.iter()
+            .filter(|p| (kind_of(p) == "check") == check)
+            .map(|p| p.shape.uid)
+            .collect()
+    };
+    let (builds_ids, checks_ids) = (of(false), of(true));
+    assert_eq!(builds_ids, [of_build.0].into(), "{pods:?}");
+    assert!(!checks_ids.is_empty());
+    assert!(checks_ids.is_disjoint(&builds_ids), "{pods:?}");
+    let probes_ids: BTreeSet<u32> = of_probes.iter().map(|(uid, _)| *uid).collect();
+    assert!(checks_ids.is_subset(&probes_ids), "{checks_ids:?}");
+    backend.housekeeping().await.expect("housekeeping");
+    assert_eq!(claimed().await, during, "a running check lost a claim");
+
+    // The establishment is given up part way. Its pods are there, and
+    // its ids are nobody's to take: a second build is given another.
+    drop(establishing);
+    // (What the future owned of its open pods is kept here by the
+    // stand-in, and goes with it.)
+    staged.open.lock().unwrap().clear();
+    assert!(
+        of_probes
+            .iter()
+            .all(|(uid, _)| !claims.is_being_taken(*uid))
+    );
+    assert!(f.cluster.pods().iter().any(|p| kind_of(p) == "check"));
+    let other = UidClaims::new(&dir, RANGE);
+    let second = other
+        .take(&"cd".repeat(32), &BTreeSet::new())
+        .await
+        .unwrap()
+        .expect("the one id left");
+    assert_eq!(second.uid(), RANGE.1);
+    assert!(other.give(RANGE.1, &"cd".repeat(32)).await.unwrap());
+    drop(second);
+
+    // The housekeeping deletes the pods nobody probes with, and the
+    // cluster keeps them for a while (a pod in its grace): the ids stay
+    // claimed, however often it looks.
+    f.cluster.set_faults(Faults {
+        linger_deleted: Some(Duration::from_secs(600)),
+        ..Faults::default()
+    });
+    for _ in 0..3 {
+        backend.housekeeping().await.expect("housekeeping");
+        assert_eq!(
+            claimed().await,
+            during,
+            "an id was given back while a pod ran as it"
+        );
+    }
+    let left: Vec<_> = f
+        .cluster
+        .pods()
+        .into_iter()
+        .filter(|p| kind_of(p) == "check")
+        .collect();
+    assert!(
+        !left.is_empty() && left.iter().all(|p| p.deleting),
+        "{left:?}"
+    );
+    // The pods are shown gone: the next housekeeping gives the ids
+    // back, and removes what the pods had mounted.
+    f.cluster.set_faults(Faults::default());
+    for pod in &left {
+        f.cluster.vanish(&pod.name);
+    }
+    backend.housekeeping().await.expect("housekeeping");
+    assert_eq!(claimed().await, vec![of_build.clone()]);
+    backend.housekeeping().await.expect("housekeeping");
+    let checks_left: Vec<_> = std::fs::read_dir(f.layout.data_dir().join("envs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("check-"))
+        .collect();
+    assert!(checks_left.is_empty(), "{checks_left:?}");
+    assert!(
+        f.layout.data_dir().join(".openseat-check").is_file(),
+        "the probes' marker at the volume's root is no stray"
+    );
+
+    // The build ends, untouched by all of it, and gives its id back.
+    staged.hold_finish.store(false, Ordering::SeqCst);
+    std::fs::remove_file(gate.path().join("hold")).unwrap();
+    let built = build.await.expect("the build");
+    assert!(built.path.join("lib/site/mod.py").is_file());
+    assert!(claimed().await.is_empty());
+    assert!(f.cluster.pods().is_empty());
+
+    // A check of another Hub process that has no pod may be between two
+    // of its pods: its claim is left for as long as a check pod may
+    // live, and collected after.
+    let elsewhere = other
+        .take_for_check("probes", &BTreeSet::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let of_other = vec![(elsewhere.uid(), elsewhere.holder().to_owned())];
+    other.give_check(elsewhere, false).await;
+    backend.housekeeping().await.expect("housekeeping");
+    assert_eq!(claimed().await, of_other);
+    backend.work().set_waits(|w| w.check_life = Duration::ZERO);
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(claimed().await.is_empty());
 }

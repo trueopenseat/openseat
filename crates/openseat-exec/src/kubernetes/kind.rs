@@ -491,6 +491,13 @@ impl KubernetesBackend {
         let for_logs = layout.clone();
         let cluster: Arc<dyn Cluster> = on.cluster.clone();
         let examiner = super::protect::Examiner::on_cluster(&on, &layout, &creds, &cfg);
+        // One store of the claims of `build_uids` for builds and checks.
+        let mut work = super::tasks::Work::new(
+            crate::env::BuildSettings::default(),
+            crate::env::BuildSlots::new(1),
+            on.build_uids,
+        );
+        work.adopt_claims(examiner.claims().clone());
         let remote = Remote::new(cfg, cluster, records, holders, creds, move |id| {
             log_dir(&for_logs, id).join(openseat_agent::logs::LOG_NAME)
         });
@@ -501,20 +508,21 @@ impl KubernetesBackend {
             observe,
             relays: Mutex::default(),
             version: Mutex::default(),
-            work: super::tasks::Work::new(
-                crate::env::BuildSettings::default(),
-                crate::env::BuildSlots::new(1),
-                openseat_types::config::KUBERNETES_BUILD_UIDS,
-            ),
+            work,
             examiner: Some(examiner),
         }
     }
 
     /// The same backend with what its builds are made with: the Hub's
     /// settings of builds, its build slots, the entry's `build_uids` and
-    /// the sizes of a build's pod (piece 6.1-D3).
+    /// the sizes of a build's pod (piece 6.1-D3). Where the backend has
+    /// an examiner, the claims of `build_uids` are the examiner's: one
+    /// store for builds, probe pods and check pods (C18).
     #[must_use]
-    pub fn with_builds(mut self, work: super::tasks::Work) -> Self {
+    pub fn with_builds(mut self, mut work: super::tasks::Work) -> Self {
+        if let Some(examiner) = &self.examiner {
+            work.adopt_claims(examiner.claims().clone());
+        }
         self.work = work;
         self
     }
@@ -535,6 +543,7 @@ impl KubernetesBackend {
                 #[cfg(feature = "host-pod")]
                 Mode::HostPods(_) => None,
             },
+            examiner: self.examiner.as_ref(),
         }
     }
 
@@ -583,6 +592,7 @@ impl KubernetesBackend {
     #[cfg(feature = "host-pod")]
     #[must_use]
     pub fn examined_by(mut self, examiner: super::protect::Examiner) -> Self {
+        self.work.adopt_claims(examiner.claims().clone());
         self.examiner = Some(examiner);
         self
     }

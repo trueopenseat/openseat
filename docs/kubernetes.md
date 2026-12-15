@@ -690,12 +690,24 @@ pod's log on the volume. A probe pod is compared with its plan as a pod
 of content is, and one that differs gives no answer; its environment is
 empty, so it never holds a secret; it has no row in the database; it is
 deleted when it is done, with the directory `envs/check-<id>` and the log
-the Hub made for it. The user ids come from `build_uids`, and none is
-used by two pods at once: a check pod is given no id that an open row of
-a build holds, or that a check pod the cluster still has runs as (one of
-a Hub that ended, of another replica, or of a probe that was given up).
-A check pod that a Hub left behind is deleted by the housekeeping after
-15 minutes; the sweep of pods without a row leaves check pods alone. The
+the Hub made for it once a look shows the pod gone. The user ids come
+from `build_uids`, and they are held as a build's is: by a file `uid-<n>`
+in the Hub's `kubernetes-envs/`, which here names a check
+(`check:<process>:<what>`). So a check pod and a build never run as the
+same id, whichever was first, and a check pod is given no id that an
+open row of a build holds or that any pod the cluster still has runs as.
+An id is given back when its check is over and a complete list shows no
+pod running as it. A probe that was given up part way, or whose pod is
+not shown gone, leaves its file: the housekeeping removes it once no pod
+runs as the id (for a check of another Hub process, which may be between
+two of its pods, not before the file is 15 minutes old), and never while
+the check runs. A check pod that a Hub left behind is deleted by the
+housekeeping after 15 minutes; the sweep of pods without a row, the
+removal of a space and the housekeeping of builds leave check pods and
+their directories alone. Check pods have no row, and they are not
+counted in `max_instances` and `max_memory`: there are at most five
+probe pods and one image's check pod of a backend at a time, of 256 MiB
+each, for the minutes an establishment takes. The
 Hub also writes one small file at the volume's root, `.openseat-check`,
 and leaves it there: it is what no pod may be able to open.
 
@@ -718,7 +730,7 @@ What each protection rests on:
 | `peer_isolation` | The certificate. The Hub, offered another pod's agent as an instance's, refuses it; and each pod speaks to another pod's agent in plain text, without the Hub's certificate, and must be answered nothing (a TLS alert, or a closed connection). A pod that cannot even connect to the agent, while the Hub is connected to it, was refused before the certificate. |
 | `network_policy` | A pod with the network connects to the cluster's name service (the control); a pod without it cannot. No pod connects to a listener of the Hub's own, to another pod's agent, to the cluster's API, or into a range the policy excludes. |
 | `resource_limits` | A workload that takes twice its memory is ended (tried). The container's control group has a CPU quota (read from `cpu.max`, not tried; none is **missing**, one that cannot be read is said). Always **partial**: the number of processes is bounded only by the node's own setting, which the Hub cannot read and a pod cannot set; the reason says how many processes a probe held. |
-| `survives_hub_restart` | Follows from the rows for instances. Pending for builds and runs, which this release does not make as pods. |
+| `survives_hub_restart` | Follows from the rows for instances. Pending for builds: a build is one call of the Hub, and a Hub that starts anew ends the pods a build left, removes its tree, and builds again when asked. Pending for runs, which this release does not make as pods. |
 
 A protection is **present** when every attempt on it was refused,
 **missing** when one succeeded, and **pending** when one could not be
@@ -897,7 +909,7 @@ the operator has removed it.
     it (`envs/<key>.<claim>`), by **build pods**: one pod for each
     command of the restore (two for uv, two for renv), in the image the
     environment's key names, as a user id of `build_uids` that no other
-    build holds, with the network label `deny` and the package proxy on
+    build and no check pod holds, with the network label `deny` and the package proxy on
     the agent's loopback port. A build pod mounts the environment's tree
     and its own log directory and nothing else: no bundle, no cache
     (only the cache strategy `none` exists), so a content type's own
@@ -907,6 +919,13 @@ the operator has removed it.
     `builds.timeout`, counted by the Hub, and the exit of each command
     is read from the cluster; the wait for a pod to start is within it.
     The sizes of a build pod are `builds.memory` and `builds.cpu`.
+    The image is one a check pod examined and found usable: one that
+    was not examined is refused with `backend.image_missing`, one built
+    for another platform with `backend.image_wrong_platform`, any other
+    that is not usable with `backend.image_unusable`. A build pod must
+    report the image's id and the AppArmor label as an instance's pod
+    must, or it is stopped (`backend.image_changed`,
+    `backend.pod_mutated`).
 *   **Finishing.** When the last command has ended, the Hub asks the
     agent of that pod to finish the tree: the scratch is removed and the
     tree is checked by the rules of every environment (no device, no
@@ -928,7 +947,8 @@ the operator has removed it.
 *   **What the Hub keeps** of environments on this kind is in its data
     directory, in `kubernetes-envs/`: a record of each finished
     environment, a note of each build under way, and a file `uid-<n>`
-    for each build user id that is held, which names its holder. A
+    for each build user id that is held, which names its holder: a
+    build, a removal, or a check of the protections or of an image. A
     build's id is the lowest of `build_uids` that has no such file and
     that no pod the cluster lists runs as; the file is written whole or
     not at all, so two Hubs never hold one id. The housekeeping reads

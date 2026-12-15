@@ -354,12 +354,23 @@ impl Ctx<'_> {
             .map_err(|e| self.kept("claim of a build's user id", &e))
     }
 
-    /// The image a build's pods run, and the settings with the image's
-    /// own tools. Where pods are host processes there is no image.
-    fn build_image(&self, spec: &EnvironmentSpec) -> Result<(String, BuildSettings)> {
+    /// The image a build's pods run, the id every one of them must
+    /// report (C58), and the settings with the image's own tools. Where
+    /// pods are host processes there is no image.
+    ///
+    /// A spec names its image by the id the Hub recorded, or by a
+    /// configured image's name or reference. The image is the one its
+    /// check pod examined (piece 6.1-D2): the pod names it by the
+    /// operator's reference, which is by digest, and an image that was
+    /// not examined, is not usable or is built for another platform is
+    /// refused with the examination's own reason.
+    fn build_image(
+        &self,
+        spec: &EnvironmentSpec,
+    ) -> Result<(String, Option<String>, BuildSettings)> {
         let mut settings = self.work.builds.clone();
         let Some(on) = self.on else {
-            return Ok((String::new(), settings));
+            return Ok((String::new(), None, settings));
         };
         let missing = |why: String| Error::new(ErrorCode::BackendImageMissing, why);
         let Some(named) = spec.image.as_deref().filter(|i| !i.is_empty()) else {
@@ -367,11 +378,25 @@ impl Ctx<'_> {
                 "the environment names no image, and a build's pod runs in one".to_owned(),
             ));
         };
-        let image = on
-            .images
-            .iter()
-            .find(|i| i.name == named || i.reference == named)
-            .ok_or_else(|| missing(format!("`{named}` is none of the configured images")))?;
+        let (image, image_id) = match self.examiner {
+            Some(examiner) => {
+                let (image, id) = examiner
+                    .images
+                    .usable(named)
+                    .map_err(|(code, why)| Error::new(code, why))?;
+                (image, Some(id))
+            }
+            None => (
+                on.images
+                    .iter()
+                    .find(|i| i.name == named || i.reference == named)
+                    .cloned()
+                    .ok_or_else(|| {
+                        missing(format!("`{named}` is none of the configured images"))
+                    })?,
+                None,
+            ),
+        };
         if spec.kind != EnvKind::RRenv {
             settings.uv = image
                 .tools
@@ -391,7 +416,7 @@ impl Ctx<'_> {
         if let Some(r_platform) = &image.r_platform {
             settings.r_platform.clone_from(r_platform);
         }
-        Ok((image.reference.clone(), settings))
+        Ok((image.reference.clone(), image_id, settings))
     }
 
     /// `prepare`: the finished environment of `spec`, built by build pods
@@ -655,6 +680,16 @@ impl Ctx<'_> {
     /// claim whose note is still being written, is what a Hub that
     /// stopped between the two left. It is given back once a fresh look
     /// shows no pod running as it (C18).
+    ///
+    /// The claim of a **check** (a probe pod of the protections, or an
+    /// image's check pod; piece 6.1-D2) has no note. Its check exists
+    /// while this process runs it (the id is being taken), while a pod
+    /// of the backend runs as the id, a check pod that is being deleted
+    /// included, and, for a check of another Hub process, which may be
+    /// between two of its pods, until the claim is as old as a check
+    /// pod may become. A claim whose check no longer exists is given
+    /// back: one of a probe that was given up part way keeps its id
+    /// until its pod is shown gone, and no longer.
     pub(super) async fn free_claims(&self) {
         if !self.claims_ids() {
             return;
@@ -691,17 +726,25 @@ impl Ctx<'_> {
             if self.claims().is_being_taken(claim.uid) {
                 continue;
             }
+            if super::uids::is_check(&claim.holder)
+                && !self.claims().is_own_check(&claim.holder)
+                && claim.age < self.work.waits().check_life
+            {
+                continue;
+            }
             match self.uid_unused(claim.uid).await {
                 Ok(true) => match self.claims().give(claim.uid, &claim.holder).await {
                     Ok(_) => tracing::info!(
                         uid = claim.uid,
-                        "a claim of a build's user id that no note names was given back"
+                        holder = %claim.holder,
+                        "a claim of a user id of `build_uids` whose holder is gone was given back"
                     ),
                     Err(e) => tracing::warn!(uid = claim.uid, "a claim was not removed: {e}"),
                 },
                 Ok(false) => tracing::info!(
                     uid = claim.uid,
-                    "a build's user id that no note names stays held: a pod runs as it"
+                    holder = %claim.holder,
+                    "a user id of `build_uids` stays held: a pod runs as it"
                 ),
                 Err(e) => tracing::warn!(uid = claim.uid, error = %e, "a claim was not looked at"),
             }
@@ -807,7 +850,7 @@ impl Ctx<'_> {
         let text = env::read_lockfile(&spec.lockfile)?;
         let info = lock_hosts::read(spec.kind, &text)?;
         info.check(&self.work.builds.allowed_hosts)?;
-        let (image, settings) = self.build_image(spec)?;
+        let (image, image_id, settings) = self.build_image(spec)?;
         let env_dir = self.layout.environment(&spec.key);
         let scratch = env_dir.join(SCRATCH);
 
@@ -891,6 +934,7 @@ impl Ctx<'_> {
         let run = Run {
             spec,
             image: &image,
+            image_id: image_id.as_deref(),
             mount,
             staging: &staging,
             scratch: &scratch,
@@ -1312,6 +1356,7 @@ impl Ctx<'_> {
             space: note.space,
             uid: note.uid,
             image: run.image.to_owned(),
+            image_id: run.image_id.map(str::to_owned),
             command: command.to_vec(),
             env,
             workdir,
@@ -1429,6 +1474,8 @@ struct Concluded<'a> {
 struct Run<'a> {
     spec: &'a EnvironmentSpec,
     image: &'a str,
+    /// The id the image was examined with (C58).
+    image_id: Option<&'a str>,
     mount: &'a Mount,
     staging: &'a Path,
     scratch: &'a Path,

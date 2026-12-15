@@ -27,7 +27,6 @@ mod kube_api;
 use openseat_exec::backend::{
     BoxFuture, Capabilities, Established, LastEstablished, Protection, ProtectionReport,
 };
-use openseat_exec::kubernetes::identity::BuildUids;
 use openseat_exec::kubernetes::images::{Images, exec_format_refused, program_ran};
 use openseat_exec::kubernetes::pod::{PodKind, build};
 use openseat_exec::kubernetes::probes::{
@@ -38,6 +37,7 @@ use openseat_exec::kubernetes::protect::{
     admission_cases, class_not_found, net_verdict, probe_admission, range_holds, recorded_label,
     settled, speak_verdict,
 };
+use openseat_exec::kubernetes::uids::UidClaims;
 use openseat_exec::remote::cluster::{APPARMOR_STACKED, Expected, Terminated};
 use openseat_exec::remote::machine::reason;
 use openseat_types::api::images::ImageState;
@@ -131,7 +131,7 @@ struct World {
     fault: Option<ProbeFault>,
     /// Pods are not shown gone after their deletion.
     linger: bool,
-    /// The user ids of the check pods the cluster has.
+    /// The user ids the pods the cluster has run as.
     check_uids: BTreeSet<u32>,
     opened: Vec<ProbePod>,
     dry_runs: usize,
@@ -214,11 +214,23 @@ impl World {
 }
 
 #[derive(Clone)]
-struct Scripted(Arc<Mutex<World>>);
+struct Scripted(Arc<Mutex<World>>, Arc<tempfile::TempDir>);
 
 impl Scripted {
     fn new(world: World) -> Scripted {
-        Scripted(Arc::new(Mutex::new(world)))
+        Scripted(
+            Arc::new(Mutex::new(world)),
+            Arc::new(tempfile::tempdir().unwrap()),
+        )
+    }
+    /// The claims of `build_uids` in the directory `name`: one handle
+    /// is one Hub process, and two of one name share what is claimed.
+    fn claims_at(&self, name: &str) -> Arc<UidClaims> {
+        Arc::new(UidClaims::new(self.1.path().join(name), BUILD_UIDS))
+    }
+    /// Claims that nothing else shares.
+    fn claims(&self) -> Arc<UidClaims> {
+        self.claims_at(InstanceId::new().as_str())
     }
     fn world(&self) -> std::sync::MutexGuard<'_, World> {
         self.0.lock().unwrap()
@@ -328,6 +340,10 @@ impl PodProbes for Scripted {
                 gone: !world.linger,
                 ..ProbeRun::default()
             };
+            if world.linger {
+                // The cluster still has the pod.
+                self.world().check_uids.insert(pod.uid);
+            }
             match &pod.work {
                 Work::Probes(probes) => {
                     // A probe pod's application runs the agent's image.
@@ -386,7 +402,7 @@ impl PodProbes for Scripted {
     fn sweep(&self) -> BoxFuture<'_, Result<usize, String>> {
         Box::pin(async { Ok(0) })
     }
-    fn check_pod_uids(&self) -> BoxFuture<'_, Result<BTreeSet<u32>, String>> {
+    fn pod_uids(&self) -> BoxFuture<'_, Result<BTreeSet<u32>, String>> {
         Box::pin(async { Ok(self.world().check_uids.clone()) })
     }
 }
@@ -441,7 +457,16 @@ fn protect_with(
     entry: &str,
     configured: Vec<ImageConfig>,
 ) -> Protect {
-    let uids = BuildUids::new(BUILD_UIDS);
+    protect_claiming(scripted, scripted.claims(), profile, entry, configured)
+}
+
+fn protect_claiming(
+    scripted: &Scripted,
+    uids: Arc<UidClaims>,
+    profile: &str,
+    entry: &str,
+    configured: Vec<ImageConfig>,
+) -> Protect {
     let images = Arc::new(Images::new(
         configured,
         Arc::new(scripted.clone()),
@@ -599,7 +624,7 @@ async fn with_every_rule_in_force_the_protections_are_present_and_limits_partial
     assert!(by("instances-a-user-id").contains("shaped as a build's"));
     assert!(!by("builds-a-user-id").contains("shaped as"));
 
-    let world = scripted.world();
+    let world = scripted.world().clone();
     let pods: BTreeMap<&str, &ProbePod> =
         world.opened.iter().map(|p| (p.name.as_str(), p)).collect();
     assert_eq!(pods.len(), 5);
@@ -612,9 +637,8 @@ async fn with_every_rule_in_force_the_protections_are_present_and_limits_partial
             .all(|p| (BUILD_UIDS.0..=BUILD_UIDS.1).contains(&p.uid) && p.image.is_none())
     );
     assert!(!pods["instances-a"].network_open && pods["instances-b"].network_open);
-    drop(world);
     // The ids are free again: the pods were shown gone.
-    assert!(protect.build_uids().held().is_empty());
+    assert!(protect.claims().claims().await.unwrap().is_empty());
 
     let version = protect.kind_version();
     assert!(
@@ -1110,7 +1134,7 @@ fn images_of(scripted: &Scripted, configured: Vec<ImageConfig>) -> Images {
     Images::new(
         configured,
         Arc::new(scripted.clone()),
-        BuildUids::new(BUILD_UIDS),
+        scripted.claims(),
         "amd64",
     )
 }
@@ -1252,6 +1276,71 @@ async fn a_manifest_of_another_architecture_is_the_wrong_platform() {
         images.examine(NO_IDS).await;
         assert_eq!(scripted.world().opened.len(), 1, "decided once");
     }
+}
+
+/// [Proof, C58; a build's image, piece 6.1-D3 on 6.1-D2] What a pod of
+/// content may run is an image its check pod examined and found usable,
+/// by its entry and the id every pod of it must report. Anything else is
+/// refused with the examination's own reason: not configured or not
+/// examined, built for another platform, or not usable otherwise.
+#[tokio::test]
+async fn only_an_examined_and_usable_image_is_one_a_build_runs_in() {
+    let mut world = World::sound();
+    world.images.insert(
+        PLATFORM.to_owned(),
+        Shown {
+            id: Some(IMAGE_ID.to_owned()),
+            answer: Some(selftest()),
+            ..Shown::default()
+        },
+    );
+    world.images.insert(
+        OTHER_ARCH.to_owned(),
+        Shown {
+            exec_failed: Some("ENOEXEC".to_owned()),
+            ..Shown::default()
+        },
+    );
+    world.images.insert(
+        INDEX.to_owned(),
+        Shown {
+            id: Some(IMAGE_ID.to_owned()),
+            answer: Some(bare_selftest()),
+            ..Shown::default()
+        },
+    );
+    let scripted = Scripted::new(world);
+    let images = images_of(
+        &scripted,
+        vec![
+            image("py", PLATFORM),
+            image("other", OTHER_ARCH),
+            bare_image("bare", INDEX),
+        ],
+    );
+    // Before any check pod ran nothing is known of the image.
+    let (code, why) = images.usable("py").unwrap_err();
+    assert_eq!(code, ErrorCode::BackendImageMissing, "{why}");
+    assert!(why.contains("no check pod has examined"), "{why}");
+
+    images.examine(NO_IDS).await;
+    // By its name, its reference, or the id that was recorded.
+    for named in ["py", PLATFORM, IMAGE_ID] {
+        let (entry, id) = images.usable(named).expect("usable");
+        assert_eq!((entry.name.as_str(), id.as_str()), ("py", IMAGE_ID));
+        assert_eq!(entry.reference, PLATFORM);
+    }
+    let (code, why) = images.usable("other").unwrap_err();
+    assert_eq!(code, ErrorCode::BackendImageWrongPlatform, "{why}");
+    assert!(why.contains("backend.image_wrong_platform"), "{why}");
+    let (code, why) = images.usable("bare").unwrap_err();
+    assert_eq!(code, ErrorCode::BackendImageUnusable, "{why}");
+    assert!(why.contains("platform was not verified"), "{why}");
+    let (code, why) = images
+        .usable("registry.example.com/apps/other@sha256:44")
+        .unwrap_err();
+    assert_eq!(code, ErrorCode::BackendImageMissing, "{why}");
+    assert!(why.contains("none of the configured images"), "{why}");
 }
 
 /// C58 (a): a node whose `image` field is not the config digest is not
@@ -2105,11 +2194,13 @@ async fn a_runtime_class_that_does_not_exist_is_not_an_attempt_on_the_rule() {
     assert_eq!(class.outcome, ProbeOutcome::Refused);
 }
 
-/// [Proof, C18] No check pod is given a user id that a pod this process
-/// did not make runs as: the ids of the open rows of builds (of an
-/// earlier process or another replica), and those of the check pods the
-/// cluster still has. A pod that is not shown gone keeps its id until
-/// the cluster's list no longer has a check pod that runs as it.
+/// [Proof, C18] No check pod is given a user id that is held elsewhere:
+/// the ids of the open rows of builds (of an earlier process or another
+/// replica), those the pods the cluster still has run as, and those that
+/// are claimed, by a build or by another check. A pod that is not shown
+/// gone keeps its claim, whatever a later list shows: only the
+/// housekeeping of the claims gives it back
+/// (`kubernetes_probe_pods::a_build_and_a_check_never_share_a_user_id`).
 #[tokio::test]
 async fn no_check_pod_runs_as_an_id_that_is_held_elsewhere() {
     let mut world = World::sound();
@@ -2130,35 +2221,96 @@ async fn no_check_pod_runs_as_an_id_that_is_held_elsewhere() {
     images.examine(&rows).await;
     assert_eq!(
         scripted.world().opened[0].uid,
-        170_002,
-        "the rows' ids are left"
+        170_003,
+        "neither the rows' ids nor the lingering check pod's"
     );
 
-    let protect = protect_of(&scripted, "openseat-content-1", "entry");
+    // A build of this backend has claimed the fourth id, in the store
+    // the probes take from.
+    let claims = scripted.claims_at("one-backend");
+    let build = "ab".repeat(32);
+    let of_build = claims
+        .take_exactly(170_003, &build)
+        .await
+        .unwrap()
+        .unwrap()
+        .uid();
+    let protect = protect_claiming(
+        &scripted,
+        claims.clone(),
+        "openseat-content-1",
+        "entry",
+        Vec::new(),
+    );
     protect.establish(&rows).await;
     let uids: BTreeSet<u32> = scripted.world().opened[1..].iter().map(|p| p.uid).collect();
     assert_eq!(
         uids.into_iter().collect::<Vec<_>>(),
-        [170_003, 170_004, 170_005, 170_006],
-        "neither the rows' ids nor the lingering check pod's"
+        [170_004, 170_005, 170_006, 170_007],
+        "nor the id a build has claimed"
     );
-    assert!(protect.build_uids().held().is_empty());
+    // The pods were shown gone: the probes' claims are given back, and
+    // the build's is not theirs to give.
+    let left = claims.claims().await.unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!((left[0].uid, left[0].holder.as_str()), (of_build, &*build));
 
-    // Pods that are not shown gone: their ids stay held.
+    // Pods that are not shown gone: their ids stay claimed, under a
+    // check's holder name of this process.
     scripted.world().linger = true;
-    scripted.world().check_uids = [170_000, 170_001, 170_002, 170_003].into();
-    let protect = protect_of(&scripted, "openseat-content-1", "entry");
+    scripted.world().check_uids = [170_000, 170_001, 170_002].into();
     protect.establish(NO_IDS).await;
-    let held = protect.build_uids().held();
+    let held: Vec<_> = claims
+        .claims()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.holder != build)
+        .collect();
     assert_eq!(held.len(), 4, "{held:?}");
-    // The housekeeping gives back those whose pods the cluster no longer
-    // has, and no other.
-    scripted.world().check_uids = [held[0]].into();
-    protect.housekeep().await;
-    assert_eq!(protect.build_uids().held(), [held[0]]);
+    assert!(
+        held.iter()
+            .all(|c| claims.is_own_check(&c.holder) && c.holder.ends_with(":probes")),
+        "{held:?}"
+    );
+    assert!(held.iter().all(|c| !claims.is_being_taken(c.uid)));
+    // The claims hold the ids also when a list no longer shows the
+    // pods: another Hub process on the same store is given others, and
+    // its establishing gives none of them back.
+    scripted.world().linger = false;
     scripted.world().check_uids.clear();
-    protect.housekeep().await;
-    assert!(protect.build_uids().held().is_empty());
+    let before = scripted.world().opened.len();
+    let other = protect_claiming(
+        &scripted,
+        scripted.claims_at("one-backend"),
+        "openseat-content-1",
+        "entry",
+        Vec::new(),
+    );
+    other.establish(NO_IDS).await;
+    other.housekeep().await;
+    let taken: BTreeSet<u32> = scripted.world().opened[before..]
+        .iter()
+        .map(|p| p.uid)
+        .collect();
+    assert_eq!(taken.len(), 4);
+    assert!(
+        held.iter().all(|c| !taken.contains(&c.uid)) && !taken.contains(&of_build),
+        "{taken:?} {held:?}"
+    );
+    let now: BTreeSet<u32> = claims
+        .claims()
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.uid)
+        .collect();
+    let mut want: BTreeSet<u32> = held.iter().map(|c| c.uid).collect();
+    want.insert(of_build);
+    assert_eq!(
+        now, want,
+        "the other process gave back its own and no other"
+    );
 }
 
 /// [Proof, C58 (c)] An image of which no program was executed is not

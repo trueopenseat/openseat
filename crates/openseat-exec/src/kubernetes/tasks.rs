@@ -30,7 +30,16 @@
 //! of its size for as long as any of its pods may exist, and a
 //! maintenance pod is one of its own unless it works for such a build.
 //! The room is the Hub's ([`PodRoom`]), where instances and runs are
-//! counted.
+//! counted. The probe pods of the protections and the check pods of the
+//! images (piece 6.1-D2) have no row and take no room: they are the
+//! Hub's own, at most five probe pods and one check pod of a backend at
+//! a time, for the minutes an establishment takes, and a backend that is
+//! full must still be able to establish what its content runs under.
+//! Nothing of this piece touches them: the sweep here goes by rows, the
+//! removal of a space by the space's rows and label, and the healing by
+//! the notes of builds; their directories (`envs/check-<id>`) and the
+//! probes' marker at the volume's root are the probes' own to remove
+//! and to keep ([`super::probes`]).
 //!
 //! **Locks, in the order they are taken.** A task that holds one of them
 //! waits only for those after it, so no two tasks wait for each other:
@@ -125,6 +134,10 @@ pub struct Waits {
     pub maintenance: Duration,
     /// [`CLAIM_SETTLE`].
     pub claim_settle: Duration,
+    /// [`CHECK_POD_LIFE`](super::probes::CHECK_POD_LIFE): how long a
+    /// check of another Hub process that has no pod now is taken to
+    /// exist still.
+    pub check_life: Duration,
 }
 
 impl Default for Waits {
@@ -135,6 +148,7 @@ impl Default for Waits {
             finish_allowance: FINISH_ALLOWANCE,
             maintenance: MAINTENANCE_LIMIT,
             claim_settle: CLAIM_SETTLE,
+            check_life: super::probes::CHECK_POD_LIFE,
         }
     }
 }
@@ -232,7 +246,7 @@ pub struct Work {
     pub(super) build_sizes: (u64, u64),
     /// The claims of the build ids (C18), made at the first use: they
     /// are kept on the volume.
-    pub(super) claims: std::sync::OnceLock<super::uids::UidClaims>,
+    pub(super) claims: std::sync::OnceLock<Arc<super::uids::UidClaims>>,
     pub(super) key_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     spaces: Mutex<HashMap<SpaceId, Arc<SpaceTurn>>>,
     maintenance: Arc<tokio::sync::Semaphore>,
@@ -303,6 +317,15 @@ impl Work {
             #[cfg(feature = "host-pod")]
             hooks: Mutex::default(),
         }
+    }
+
+    /// The claims of the build ids are `claims`, and the range is
+    /// theirs: the backend's probe pods and check pods (piece 6.1-D2)
+    /// take their ids from the same instance, so a build and a check
+    /// never run as the same id (C18).
+    pub(super) fn adopt_claims(&mut self, claims: Arc<super::uids::UidClaims>) {
+        self.build_uids = claims.range();
+        self.claims = std::sync::OnceLock::from(claims);
     }
 
     /// The same, counted in the Hub's room for pods (C25, C37).
@@ -497,6 +520,9 @@ pub struct Task {
     pub uid: u32,
     /// The application's image; empty for the agent's own.
     pub image: String,
+    /// The id the image was examined with, which the pod's status must
+    /// name (C58); `None` leaves it unchecked.
+    pub image_id: Option<String>,
     pub command: Vec<String>,
     /// Pushed to it as an instance's environment is; a maintenance pod's
     /// is empty.
@@ -545,6 +571,9 @@ pub struct Ctx<'a> {
     pub(super) work: &'a Work,
     /// The cluster's side; `None` where the pods are host processes.
     pub(super) on: Option<&'a OnCluster>,
+    /// The protections and the images (piece 6.1-D2), where they are
+    /// established.
+    pub(super) examiner: Option<&'a super::protect::Examiner>,
 }
 
 fn refused(message: impl Into<String>) -> Error {
@@ -649,10 +678,10 @@ impl Ctx<'_> {
     /// The claims of this backend's build ids.
     pub(super) fn claims(&self) -> &super::uids::UidClaims {
         self.work.claims.get_or_init(|| {
-            super::uids::UidClaims::new(
+            Arc::new(super::uids::UidClaims::new(
                 self.layout.data_dir().join(super::build::RECORDS_DIR),
                 self.work.build_uids,
-            )
+            ))
         })
     }
 
@@ -752,6 +781,26 @@ impl Ctx<'_> {
             mounts: task.mounts.clone(),
             proxy_port: task.proxy_port,
         };
+        let mut expected = Expected {
+            uid: Some(task.uid),
+            gid: Some(settings.volume_group),
+            architecture: Some(super::kind::reported_architecture(&settings.architecture)),
+            readonly_root: Some(true),
+            no_new_privs: Some(true),
+            cap_eff: Some(super::kind::NO_CAPABILITIES.to_owned()),
+            apparmor: (profile != super::pod::RUNTIME_DEFAULT).then(|| profile.to_owned()),
+            // C58: a build's pod reports the image its check pod showed.
+            image_id: task.image_id.clone(),
+            mounts: Some(expected),
+            ..Expected::default()
+        };
+        // C49 (5): the label and the mode an instance's pod must report
+        // are a build's and a maintenance pod's too.
+        if let Some(examiner) = self.examiner {
+            examiner
+                .expect_label(&mut expected)
+                .map_err(|why| unavailable(format!("{}: {why}", reason::RUNTIME_UNAVAILABLE)))?;
+        }
         Ok(PodPlan {
             name: String::new(),
             instance_id: id.to_string(),
@@ -771,17 +820,7 @@ impl Ctx<'_> {
                 uid: task.uid,
                 fixed: BTreeMap::new(),
             },
-            expected: Expected {
-                uid: Some(task.uid),
-                gid: Some(settings.volume_group),
-                architecture: Some(super::kind::reported_architecture(&settings.architecture)),
-                readonly_root: Some(true),
-                no_new_privs: Some(true),
-                cap_eff: Some(super::kind::NO_CAPABILITIES.to_owned()),
-                apparmor: (profile != super::pod::RUNTIME_DEFAULT).then(|| profile.to_owned()),
-                mounts: Some(expected),
-                ..Expected::default()
-            },
+            expected,
             content: Some(Arc::new(content)),
         })
     }
@@ -1007,6 +1046,7 @@ impl Ctx<'_> {
             space,
             uid,
             image: String::new(),
+            image_id: None,
             command,
             env: BTreeMap::new(),
             workdir: mount.path().to_path_buf(),
@@ -1443,6 +1483,7 @@ pub(super) async fn check_planned_pods(
         space,
         uid: first_build,
         image: image.clone(),
+        image_id: None,
         command: vec!["/usr/bin/uv".to_owned(), "venv".to_owned()],
         env: BTreeMap::new(),
         workdir: PathBuf::from("/tmp"),
@@ -1484,6 +1525,7 @@ pub(super) async fn check_planned_pods(
         space,
         uid: first_space,
         image: String::new(),
+        image_id: None,
         command: vec![
             on.cluster.settings().layout.agent.clone(),
             openseat_agent::maintain::MAINTAIN_ARGUMENT.to_owned(),

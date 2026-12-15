@@ -16,9 +16,30 @@
 //! shown no pod running as it. [`UidClaims::give`] does not look; whoever
 //! calls it has.
 //!
-//! The probes and check pods of a backend (piece 6.1-D2) take their ids
-//! through the same three calls, with a holder's name of their own and
-//! the ids of pods the cluster still has as `elsewhere`.
+//! **Checks.** The probe pods of the protections and the check pods of
+//! the images (piece 6.1-D2) take their ids here too, from the one
+//! instance a backend has ([`super::tasks::Work`]'s), so a build and a
+//! check never run as the same id. A check's holder is
+//! `check:<process>:<what>` ([`UidClaims::check_holder`]): `<process>`
+//! is a word this handle chose at random, which tells the checks of this
+//! Hub process from those of another, and `<what>` says what the id is
+//! for (`probes`, `image`, `agent-image`). A check has no note and no
+//! row. Whether it still exists is decided by its pods:
+//!
+//! * while this process runs it, its [`CheckUid`] lives and
+//!   [`UidClaims::is_being_taken`] says so;
+//! * otherwise, while a pod of the backend runs as the id, one that is
+//!   being deleted included (a check pod carries the label
+//!   `openseat.io/kind=check`), it exists;
+//! * a check of another process that has no pod now may be between two
+//!   of its pods: it exists until its claim is as old as a check pod may
+//!   become ([`super::probes::CHECK_POD_LIFE`]).
+//!
+//! [`UidClaims::give_check`] gives an id back when its check is over and
+//! a complete list of the cluster showed no pod running as it; a check
+//! that was given up part way, or whose pod is not shown gone, leaves
+//! its claim, and the housekeeping collects it by the rule above
+//! (`Ctx::free_claims` of the builds).
 
 use openseat_types::shared::files;
 use std::collections::BTreeSet;
@@ -31,6 +52,8 @@ use std::time::Duration;
 pub const CLAIM_PREFIX: &str = "uid-";
 /// How the file a claim is written under begins.
 const TEMP_PREFIX: &str = "claiming-";
+/// How the holder's name of a check begins.
+pub const CHECK_HOLDER: &str = "check:";
 /// How old a file a claim was written under is before it is swept.
 const TEMP_AGE: Duration = Duration::from_secs(600);
 
@@ -43,6 +66,32 @@ pub struct UidClaims {
     /// The ids this process took whose holder has not yet written what
     /// names them (a build's note): nothing frees them meanwhile.
     taking: Mutex<BTreeSet<u32>>,
+    /// The word of this handle in the holders' names of its checks.
+    process: String,
+}
+
+/// Whether a holder's name is a check's.
+pub fn is_check(holder: &str) -> bool {
+    holder.starts_with(CHECK_HOLDER)
+}
+
+/// An id a probe or an image's check holds. While it lives the id is
+/// being taken; [`UidClaims::give_check`] ends it.
+#[derive(Debug)]
+pub struct CheckUid<'a> {
+    taken: Taken<'a>,
+    holder: String,
+}
+
+impl CheckUid<'_> {
+    pub fn uid(&self) -> u32 {
+        self.taken.uid()
+    }
+
+    /// The holder's name in the claim.
+    pub fn holder(&self) -> &str {
+        &self.holder
+    }
 }
 
 /// One claim, as its file says.
@@ -124,6 +173,51 @@ impl UidClaims {
             first,
             last,
             taking: Mutex::default(),
+            process: {
+                let mut random = [0u8; 8];
+                let _ = rustix::rand::getrandom(&mut random, rustix::rand::GetRandomFlags::empty());
+                format!("{:016x}", u64::from_ne_bytes(random))
+            },
+        }
+    }
+
+    /// The holder's name of a check of this process.
+    pub fn check_holder(&self, what: &str) -> String {
+        format!("{CHECK_HOLDER}{}:{what}", self.process)
+    }
+
+    /// Whether a holder's name is a check's of this process.
+    pub fn is_own_check(&self, holder: &str) -> bool {
+        holder
+            .strip_prefix(CHECK_HOLDER)
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(process, _)| process == self.process)
+    }
+
+    /// [`UidClaims::take`] for a check (`what`: `probes`, `image`): the
+    /// id is being taken for as long as the answer lives.
+    pub async fn take_for_check(
+        &self,
+        what: &str,
+        elsewhere: &BTreeSet<u32>,
+    ) -> io::Result<Option<CheckUid<'_>>> {
+        let holder = self.check_holder(what);
+        Ok(self
+            .take(&holder, elsewhere)
+            .await?
+            .map(|taken| CheckUid { taken, holder }))
+    }
+
+    /// A check is over. `unused`: a complete list of the cluster, made
+    /// after the check's pods were deleted, showed no pod running as
+    /// the id (C18); the claim is removed then. Otherwise it stays, and
+    /// the housekeeping removes it once that is shown.
+    pub async fn give_check(&self, held: CheckUid<'_>, unused: bool) {
+        if unused && let Err(e) = self.give(held.uid(), &held.holder).await {
+            tracing::warn!(
+                uid = held.uid(),
+                "the claim of a check's user id was not removed; the housekeeping removes it: {e}"
+            );
         }
     }
 
@@ -368,5 +462,42 @@ mod tests {
         // back as nobody's.
         assert_eq!(claims.take("k", &none()).await.unwrap().unwrap().uid(), 7);
         assert!(claims.give(8, "").await.unwrap());
+    }
+
+    /// A check's holder says which process and what for; a check that
+    /// is over gives its id back only when no pod was shown running as
+    /// it, and while it lives its id is being taken.
+    #[tokio::test]
+    async fn a_check_holds_its_id_under_its_process_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = UidClaims::new(dir.path(), (40, 42));
+        let other = UidClaims::new(dir.path(), (40, 42));
+        let build = one.take(&"ab".repeat(32), &none()).await.unwrap().unwrap();
+        let check = one
+            .take_for_check("probes", &none())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(build.uid(), check.uid());
+        assert!(is_check(check.holder()) && !is_check(&"ab".repeat(32)));
+        assert!(one.is_own_check(check.holder()) && !other.is_own_check(check.holder()));
+        assert!(!one.is_own_check("check:"));
+        assert!(openseat_types::paths::parse_tree_name(check.holder()).is_none());
+        assert!(one.is_being_taken(check.uid()));
+        // Its pod is not shown gone: the claim stays, and the id is not
+        // given to a build or to another check.
+        let uid = check.uid();
+        one.give_check(check, false).await;
+        assert!(!one.is_being_taken(uid));
+        assert!(one.take_exactly(uid, "other").await.unwrap().is_none());
+        let next = other
+            .take_for_check("image", &none())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.uid(), 42);
+        // Shown gone: given back.
+        other.give_check(next, true).await;
+        assert_eq!(other.claims().await.unwrap().len(), 2);
     }
 }

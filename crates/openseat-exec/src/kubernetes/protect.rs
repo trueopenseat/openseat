@@ -39,10 +39,12 @@
 //! The admission rules are probed again even then.
 
 use super::client::{ApiClient, ApiError, Refusal};
-use super::identity::{BuildUid, BuildUids};
 use super::pod::{CONTAINER_AGENT, CONTAINER_APP, RUNTIME_DEFAULT, VOLUME_DATA};
 use super::pod::{Content, Mount, PodKind, Settings};
-use super::probes::{MARKER, Opened, PodProbes, ProbeFault, ProbePod, ProbeRun, Work};
+use super::probes::{
+    MARKER, Opened, PodProbes, ProbeFault, ProbePod, ProbeRun, Work, give_uids, held_with_pods,
+};
+use super::uids::UidClaims;
 use crate::backend::{
     BoxFuture, Established, LastEstablished, Protection as Declared, ProtectionReport,
 };
@@ -1933,6 +1935,10 @@ pub fn process_limit(found: &PodFindings) -> String {
 /// The reason a column is derived for: pods outlive the Hub.
 pub const LASTING: &str = "pods are the cluster's, and their rows are in the database";
 
+/// Why `survives_hub_restart` is not established for builds.
+pub const BUILDS_DO_NOT_LAST: &str = "a build is one call of the Hub: a Hub that starts anew \
+     ends the pods a build left, discards its tree, and builds again when it is asked";
+
 /// The protections that follow from what the probes found (§3), before
 /// the admission rules are looked at ([`with_admission`]).
 pub fn protections(found: &PodFindings) -> Vec<ProtectionReport> {
@@ -1944,18 +1950,18 @@ pub fn protections(found: &PodFindings) -> Vec<ProtectionReport> {
             match protection {
                 Declared::SurvivesHubRestart => {
                     // What follows from the rows follows for what has
-                    // rows: instances. Builds and runs are pods of later
-                    // pieces (6.1-D3, 6.2-A).
-                    let later = Established::pending(
-                        "the pods of builds and of runs are not made by this version",
-                    );
+                    // rows that outlive the Hub: instances. A build
+                    // (piece 6.1-D3) does not: it is one call of the Hub,
+                    // and a Hub that starts anew ends the pods a build
+                    // left and discards its tree; the build is made
+                    // again. Runs are pods of a later piece (6.2-A).
                     ProtectionReport {
                         protection,
                         instances: Established::Derived {
                             from: LASTING.to_owned(),
                         },
-                        builds: later.clone(),
-                        runs: later,
+                        builds: Established::pending(BUILDS_DO_NOT_LAST),
+                        runs: Established::pending("the pods of runs are not made by this version"),
                     }
                 }
                 Declared::ResourceLimits => {
@@ -2164,7 +2170,9 @@ struct State {
 pub struct Protect {
     facts: Arc<dyn Facts>,
     probes: Arc<dyn PodProbes>,
-    uids: Arc<BuildUids>,
+    /// The claims of `build_uids`: the backend's one store, which its
+    /// builds take from too (C18).
+    uids: Arc<UidClaims>,
     /// `apparmor_profile`.
     profile: String,
     /// A user id of neither range, for the admission probes.
@@ -2183,7 +2191,7 @@ impl Protect {
     pub fn new(
         facts: Arc<dyn Facts>,
         probes: Arc<dyn PodProbes>,
-        uids: Arc<BuildUids>,
+        uids: Arc<UidClaims>,
         profile: &str,
         space_uids: (u32, u32),
         entry: Vec<u8>,
@@ -2215,7 +2223,8 @@ impl Protect {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn build_uids(&self) -> &Arc<BuildUids> {
+    /// The claims of `build_uids` the probe pods take their ids from.
+    pub fn claims(&self) -> &Arc<UidClaims> {
         &self.uids
     }
 
@@ -2393,21 +2402,6 @@ impl Protect {
         Some((version, policies))
     }
 
-    /// The user ids no pod of this backend's checks may be given: those
-    /// the rows of builds hold, and those of the check pods the cluster
-    /// still has (of a Hub that ended, another replica, or an
-    /// establishment that was given up), C18.
-    async fn held_now(&self, held: &BTreeSet<u32>) -> BTreeSet<u32> {
-        let mut all = held.clone();
-        match self.probes.check_pod_uids().await {
-            Ok(of_pods) => all.extend(of_pods),
-            Err(e) => {
-                tracing::warn!("the check pods could not be listed for their user ids: {e}");
-            }
-        }
-        all
-    }
-
     /// C46: whether the next establishment must probe with pods. The
     /// record is taken only when the Hub's version and every input are
     /// what they were, and no answer in it was missing, refused or
@@ -2443,9 +2437,8 @@ impl Protect {
         if !recorded_key.starts_with(&format!("{} {version}{KEY_INPUTS}", super::kind::KIND)) {
             return true;
         }
-        let held = self.held_now(held).await;
-        self.images.examine(&held).await;
-        self.images.learn_agent(&held).await;
+        self.images.examine(held).await;
+        self.images.learn_agent(held).await;
         let Some(key) = self.key_of(&version, &policies) else {
             return true;
         };
@@ -2519,37 +2512,53 @@ impl Protect {
         // rules not probed nothing a pod showed would be taken: no pod is
         // made for either.
         let found = if admission == Admission::Enforced {
-            let held = self.held_now(held).await;
             // The images' ids are inputs of the record.
-            self.images.examine(&held).await;
-            let taken: Option<Vec<BuildUid>> = (0..4).map(|_| self.uids.take(&held)).collect();
-            match taken {
-                Some(uids) => {
-                    let ids = [uids[0].id(), uids[1].id(), uids[2].id(), uids[3].id()];
-                    let found = probe_pods(
-                        self.probes.as_ref(),
-                        self.facts.as_ref(),
-                        ids,
-                        policies.as_deref().unwrap_or(&[]),
-                        self.profile == RUNTIME_DEFAULT,
-                    )
-                    .await;
-                    if found.lingering > 0 {
-                        // C18: an id is free once its pod is shown gone.
-                        for uid in uids {
-                            self.uids.linger(uid);
-                        }
+            self.images.examine(held).await;
+            // Four ids that no build and no other check holds and no
+            // pod runs as, claimed as a build's is (C18).
+            let elsewhere = held_with_pods(self.probes.as_ref(), held).await;
+            let mut taken = Vec::new();
+            while taken.len() < 4 {
+                match self.uids.take_for_check("probes", &elsewhere).await {
+                    Ok(Some(uid)) => taken.push(uid),
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!(
+                            "a user id of `build_uids` could not be claimed for a probe pod: {e}"
+                        );
+                        break;
                     }
-                    found
                 }
-                None => PodFindings {
+            }
+            let found = if taken.len() == 4 {
+                let ids = [
+                    taken[0].uid(),
+                    taken[1].uid(),
+                    taken[2].uid(),
+                    taken[3].uid(),
+                ];
+                probe_pods(
+                    self.probes.as_ref(),
+                    self.facts.as_ref(),
+                    ids,
+                    policies.as_deref().unwrap_or(&[]),
+                    self.profile == RUNTIME_DEFAULT,
+                )
+                .await
+            } else {
+                PodFindings {
                     fault: Some(ProbeFault::new(
                         reason::NO_CAPACITY,
                         "`build_uids` has not four free ids for the probe pods",
                     )),
                     ..PodFindings::default()
-                },
-            }
+                }
+            };
+            // C18: each id is given back once a complete list shows no
+            // pod running as it; an id whose pod is not shown gone
+            // stays claimed, and the housekeeping gives it back.
+            give_uids(&self.uids, self.probes.as_ref(), taken).await;
+            found
         } else {
             PodFindings::default()
         };
@@ -2648,11 +2657,8 @@ impl Protect {
             Ok(n) => tracing::info!("{n} check pods past their time were deleted"),
             Err(e) => tracing::warn!("the check pods could not be looked for: {e}"),
         }
-        // The ids of probe pods that lingered: free once the cluster
-        // shows no check pod that runs as them.
-        if let Ok(held) = self.probes.check_pod_uids().await {
-            self.uids.release_lingering(|id| !held.contains(&id));
-        }
+        // The user ids of checks whose pods were not shown gone are the
+        // claims' housekeeping's to give back (`Ctx::free_claims`).
     }
 }
 
@@ -2810,10 +2816,10 @@ impl Examiner {
         probes: Arc<dyn PodProbes>,
         settings: &Settings,
         space_uids: (u32, u32),
-        build_uids: (u32, u32),
+        uids: Arc<UidClaims>,
         images: Vec<openseat_types::config::ImageConfig>,
     ) -> Examiner {
-        let uids = BuildUids::new(build_uids);
+        let build_uids = uids.range();
         let entry = format!("{settings:?} {space_uids:?} {build_uids:?} {images:?}").into_bytes();
         let images = Arc::new(super::images::Images::new(
             images,
@@ -2871,9 +2877,37 @@ impl Examiner {
             Arc::new(runner),
             &settings,
             on.space_uids,
-            on.build_uids,
+            Arc::new(UidClaims::new(
+                layout.data_dir().join(super::build::RECORDS_DIR),
+                on.build_uids,
+            )),
             on.images.clone(),
         )
+    }
+
+    /// The claims of `build_uids` the probe pods and the check pods take
+    /// their ids from: the backend's builds take theirs from the same
+    /// (C18).
+    pub fn claims(&self) -> &Arc<UidClaims> {
+        self.protect.claims()
+    }
+
+    /// Sets the AppArmor label a pod of content must report (C49 (5)):
+    /// an instance's pod, and a build's or a maintenance pod as well.
+    /// `Err` while no probe pod has reported the label of the runtime's
+    /// default profile.
+    pub fn expect_label(&self, expected: &mut Expected) -> Result<(), String> {
+        let Some((label, stacked, mode)) = self.protect.expected_label() else {
+            return Err(
+                "no probe pod has reported the AppArmor label of the runtime's default \
+                 profile, which every pod must report"
+                    .to_owned(),
+            );
+        };
+        expected.apparmor = Some(label);
+        expected.apparmor_stacked = stacked;
+        expected.apparmor_mode = mode;
+        Ok(())
     }
 
     /// The user ids the open rows of builds hold (C18): no probe pod is
@@ -2933,17 +2967,8 @@ impl Examiner {
             ));
         };
         plan.expected.image_id = Some(image_id);
-        let Some((label, stacked, mode)) = self.protect.expected_label() else {
-            return Err(refusal(
-                reason::RUNTIME_UNAVAILABLE,
-                "no probe pod has reported the AppArmor label of the runtime's default \
-                 profile, which every pod must report"
-                    .to_owned(),
-            ));
-        };
-        plan.expected.apparmor = Some(label);
-        plan.expected.apparmor_stacked = stacked;
-        plan.expected.apparmor_mode = mode;
+        self.expect_label(&mut plan.expected)
+            .map_err(|why| refusal(reason::RUNTIME_UNAVAILABLE, why))?;
         Ok(plan)
     }
 }

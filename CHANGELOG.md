@@ -8,6 +8,35 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: builds and checks as one (stage 6, pieces 6.1-D2 and 6.1-D3; C18, C37, C49, C58)
+
+- **One store of the user ids of `build_uids`.** The probe pods of the
+  protections and the check pods of the images take their ids where
+  builds take theirs: by a file `uid-<n>` in the Hub's
+  `kubernetes-envs/`, written whole or not at all, whose holder is here
+  `check:<process>:<what>`. A build and a check never run as the same
+  id, also across two Hub processes. An id is given back when its check
+  is over and a complete list of the cluster shows no pod running as it;
+  the housekeeping gives back the id of a check that was given up, once
+  its pod is shown gone, and never the id of a check that runs. The ids
+  the Hub kept in its memory for the probes are gone.
+- **A probe pod's directories** are removed once a look shows the pod
+  gone, not when its delete call returned; until then the housekeeping
+  keeps them.
+- **A build runs in an examined image.** A build's pod names the image
+  its check pod examined, must report that image's id and the AppArmor
+  label an instance's pod must report, and an image that was not
+  examined, is built for another platform or is not usable is refused
+  with `backend.image_missing`, `backend.image_wrong_platform` or
+  `backend.image_unusable`.
+- **`survives_hub_restart`** stays pending for builds, and says why: a
+  Hub that starts anew ends the pods a build left and removes its tree.
+- Check pods are not counted in `max_instances` and `max_memory`; they
+  have no row.
+- The test of cut lists and of an unreachable API
+  (`remote_machine`) no longer rests on how soon a connection notices
+  that its pod is gone.
+
 ### The `kubernetes` kind: files and environments (stage 6, piece 6.1-D3; C10, C18, C29, C30, C31, C40, C55)
 
 - **Environments are built by build pods.** `prepare` on a `kubernetes`
