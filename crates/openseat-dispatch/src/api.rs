@@ -1346,6 +1346,20 @@ impl Drop for RunReservation {
     }
 }
 
+/// A pod of a backend that is not an instance (a build's pod, a
+/// maintenance pod of the `kubernetes` kind) is counted as a run is: one
+/// of the backend's instances, with its memory (stage 6, C37).
+impl openseat_exec::kubernetes::tasks::PodRoom for Dispatcher {
+    fn take(&self, backend: &str, memory: u64) -> Option<Box<dyn Send + Sync>> {
+        self.reserve_run(backend, memory)
+            .map(|room| Box::new(room) as Box<dyn Send + Sync>)
+    }
+
+    fn count(&self, backend: &str, memory: u64) -> Box<dyn Send + Sync> {
+        Box::new(self.count_run(backend, memory))
+    }
+}
+
 /// Removes a waiter from its queue when the caller stops waiting.
 struct WaitGuard<'a> {
     shared: &'a Arc<Shared>,
