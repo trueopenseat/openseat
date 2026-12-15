@@ -235,6 +235,14 @@ impl HostPodCluster {
         }
     }
 
+    /// Shows a pod as one the cluster is deleting: its object is still
+    /// listed and its processes still run, as during a pod's grace.
+    pub fn ending(&self, name: &str) {
+        if let Some(e) = lock(&self.state).pods.get_mut(name) {
+            e.pod.deleting = true;
+        }
+    }
+
     /// Makes a pod that no row names, as one left by a Hub that is gone.
     pub async fn stray(&self, plan: &PodPlan) -> std::result::Result<Pod, ClusterError> {
         self.make(plan).await
