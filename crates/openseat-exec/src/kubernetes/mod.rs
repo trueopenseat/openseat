@@ -31,10 +31,15 @@
 //!   the protections they establish with the dry-run probes of the
 //!   admission rules and their record (C46), and the images' check pods
 //!   (C58).
+//! * [`check`] (piece 6.1-F): what `openseat-hub check` says of a backend
+//!   beside its protections and images: the rights of the Hub's account,
+//!   the namespace, the profile, the volume, the network, and what was
+//!   not probed.
 //! * [`uids`]: the user ids of `build_uids` (C18), claimed by builds,
 //!   probe pods and check pods alike in one store on the volume.
 
 pub mod build;
+pub mod check;
 pub mod client;
 pub mod cluster;
 pub mod compare;

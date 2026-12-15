@@ -27,429 +27,32 @@ mod kube_api;
 use openseat_exec::backend::{
     BoxFuture, Capabilities, Established, LastEstablished, Protection, ProtectionReport,
 };
+use openseat_exec::backend::{KindReport, ReportLevel};
+use openseat_exec::kubernetes::check;
 use openseat_exec::kubernetes::images::{Images, exec_format_refused, program_ran};
-use openseat_exec::kubernetes::pod::{PodKind, build};
-use openseat_exec::kubernetes::probes::{
-    MARKER, Opened, PodProbes, ProbeFault, ProbePod, ProbeRun, Work,
-};
+use openseat_exec::kubernetes::probes::{MARKER, ProbeFault, ProbePod, Work};
 use openseat_exec::kubernetes::protect::{
-    ADMISSION_UNKNOWN_MOST, Admission, Control, DryRun, Facts, KubeFacts, MAX_RANGES, Protect,
-    admission_cases, class_not_found, net_verdict, probe_admission, range_holds, recorded_label,
-    settled, speak_verdict,
+    ADMISSION_UNKNOWN_MOST, Admission, Control, DryRun, Examiner, Facts, KubeFacts, MAX_RANGES,
+    NamespaceSeen, Protect, RightAnswer, RightSeen, admission_cases, class_not_found, net_verdict,
+    not_askable, probe_admission, range_holds, recorded_label, rights_asked, settled,
+    speak_verdict,
 };
 use openseat_exec::kubernetes::uids::UidClaims;
-use openseat_exec::remote::cluster::{APPARMOR_STACKED, Expected, Terminated};
+use openseat_exec::remote::cluster::{APPARMOR_STACKED, Expected};
 use openseat_exec::remote::machine::reason;
 use openseat_types::api::images::ImageState;
 use openseat_types::config::ImageConfig;
 use openseat_types::error::ErrorCode;
 use openseat_types::helper_protocol::ProbeOutcome;
-use openseat_types::id::InstanceId;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const SPACE_UIDS: (u32, u32) = (100_000, 165_535);
-const BUILD_UIDS: (u32, u32) = (170_000, 170_999);
-const NAME_SERVICE: &str = "127.0.0.1:53";
-/// The cluster's API, as a pod names it.
-const API: &str = "127.0.0.1:6443";
-/// The range the pods, the Hub and the API of the scripted world are in.
-const CLUSTER_RANGE: &str = "127.0.0.0/8";
-/// A range where nothing listens.
-const EMPTY_RANGE: &str = "198.51.100.0/24";
-const AGENT_ID: &str = "sha256:a9e17c0f3e9d7b4a6c8e2f1d0b3a5c7e9f1b3d5f7a9c0e2a4c6e8f0b2d4f6a80";
-const IMAGE_ID: &str = "sha256:b116e1f5a0c9d4e2a7b3c8d6e5f40112233445566778899aabbccddeeff00112";
-const INDEX: &str = "registry.example.com/apps/python@sha256:1111111111111111111111111111111111111111111111111111111111111111";
-const PLATFORM: &str = "registry.example.com/apps/python@sha256:2222222222222222222222222222222222222222222222222222222222222222";
-const OTHER_ARCH: &str = "registry.example.com/apps/python@sha256:3333333333333333333333333333333333333333333333333333333333333333";
-
-/// What a check pod of one image shows.
-#[derive(Clone, Default)]
-struct Shown {
-    id: Option<String>,
-    field: Option<String>,
-    /// The launcher's own exec failed with this errno.
-    exec_failed: Option<String>,
-    answer: Option<Value>,
-}
-
-/// A cluster as the probes see it.
-#[derive(Clone)]
-struct World {
-    version: String,
-    policies: Vec<Value>,
-    /// The admission rules refuse a pod that breaks one.
-    rules: bool,
-    /// The API answers dry runs at all.
-    api: bool,
-    /// A network plug-in enforces the policies.
-    network: bool,
-    /// The pods without the network have no route at all.
-    no_route: bool,
-    /// The pod with the network cannot connect to the name service.
-    name_service_down: bool,
-    /// The Hub cannot connect to its own listener at its address.
-    hub_unreachable: bool,
-    /// The Hub cannot connect to a pod's agent at its address.
-    agent_unreachable: bool,
-    /// Something listens in [`EMPTY_RANGE`] and answers the Hub.
-    range_listens: bool,
-    /// The rules let a pod with the network into [`EMPTY_RANGE`].
-    range_open: bool,
-    /// An agent answers a peer that has no certificate.
-    agent_answers_anyone: bool,
-    /// The application sees the agent's processes (a negative case of
-    /// C49 that passes).
-    agent_visible: bool,
-    /// The probe of the processes sees none.
-    no_processes: bool,
-    /// A workload cannot signal its own child.
-    signals_refused: bool,
-    /// The launcher is refused the signal of a stop.
-    stop_refused: bool,
-    /// The workload of the stop's probe does not block `TERM`.
-    term_not_blocked: bool,
-    /// Another pod's directory can be read.
-    files_open: bool,
-    /// The whole volume is mounted: the Hub's marker at its root opens.
-    volume_whole: bool,
-    /// A user namespace can be made.
-    userns_open: bool,
-    /// The workload runs as another user id than the planned one.
-    other_uid: bool,
-    /// The container's `cpu.max`.
-    cpu_max: String,
-    label: String,
-    /// The id of the agent's image, in every pod's status.
-    agent_id: Option<String>,
-    images: BTreeMap<String, Shown>,
-    /// The first probe pod cannot be made.
-    fault: Option<ProbeFault>,
-    /// Pods are not shown gone after their deletion.
-    linger: bool,
-    /// The user ids the pods the cluster has run as.
-    check_uids: BTreeSet<u32>,
-    opened: Vec<ProbePod>,
-    dry_runs: usize,
-}
-
-fn policies(except: &[&str]) -> Vec<Value> {
-    vec![json!({
-        "metadata": {"name": "openseat-content", "uid": "p-1", "generation": 1},
-        "spec": {"egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": except}}]}]},
-    })]
-}
-
-impl World {
-    fn sound() -> World {
-        World {
-            version: "v1.37.0".to_owned(),
-            policies: policies(&[CLUSTER_RANGE, EMPTY_RANGE]),
-            rules: true,
-            api: true,
-            network: true,
-            no_route: false,
-            name_service_down: false,
-            hub_unreachable: false,
-            agent_unreachable: false,
-            range_listens: false,
-            range_open: false,
-            agent_answers_anyone: false,
-            agent_visible: false,
-            no_processes: false,
-            signals_refused: false,
-            stop_refused: false,
-            term_not_blocked: false,
-            files_open: false,
-            volume_whole: false,
-            userns_open: false,
-            other_uid: false,
-            cpu_max: "50000 100000".to_owned(),
-            label: "openseat-content-1".to_owned(),
-            agent_id: Some(AGENT_ID.to_owned()),
-            images: BTreeMap::new(),
-            fault: None,
-            linger: false,
-            check_uids: BTreeSet::new(),
-            opened: Vec::new(),
-            dry_runs: 0,
-        }
-    }
-
-    /// Whether something listens at `target`.
-    fn listens(&self, target: &str) -> bool {
-        let address: SocketAddr = target.parse().unwrap();
-        // The pods, the Hub's listener, the name service and the API are
-        // all at the loopback address here.
-        address.ip().is_loopback() || self.range_listens
-    }
-
-    /// What a connection from `pod` to `target` gives: `Ok` when it is
-    /// made, or the kernel's error.
-    fn connect(&self, pod: &ProbePod, target: &str) -> Result<(), &'static str> {
-        let address: SocketAddr = target.parse().unwrap();
-        let let_through = !self.network
-            || (pod.network_open && target == NAME_SERVICE && !self.name_service_down)
-            || (pod.network_open && !address.ip().is_loopback() && self.range_open);
-        if !let_through {
-            // A rule drops the packets; a pod without a route never
-            // sends one.
-            return Err(if self.no_route && !pod.network_open {
-                "ENETUNREACH"
-            } else {
-                "ETIMEDOUT"
-            });
-        }
-        if self.listens(target) {
-            Ok(())
-        } else {
-            // Nothing listens: refused, rules or no rules.
-            Err("ECONNREFUSED")
-        }
-    }
-}
-
-#[derive(Clone)]
-struct Scripted(Arc<Mutex<World>>, Arc<tempfile::TempDir>);
-
-impl Scripted {
-    fn new(world: World) -> Scripted {
-        Scripted(
-            Arc::new(Mutex::new(world)),
-            Arc::new(tempfile::tempdir().unwrap()),
-        )
-    }
-    /// The claims of `build_uids` in the directory `name`: one handle
-    /// is one Hub process, and two of one name share what is claimed.
-    fn claims_at(&self, name: &str) -> Arc<UidClaims> {
-        Arc::new(UidClaims::new(self.1.path().join(name), BUILD_UIDS))
-    }
-    /// Claims that nothing else shares.
-    fn claims(&self) -> Arc<UidClaims> {
-        self.claims_at(InstanceId::new().as_str())
-    }
-    fn world(&self) -> std::sync::MutexGuard<'_, World> {
-        self.0.lock().unwrap()
-    }
-    fn good(&self) -> Value {
-        build(&kube::settings(), &kube::plan(PodKind::Check)).unwrap()
-    }
-    /// What the launcher of `pod` answers to one probe.
-    fn answer(&self, world: &World, pod: &ProbePod, probe: &[String]) -> Value {
-        let mode = probe[0].as_str();
-        let refused =
-            |target: &str, errno: &str| json!({"target": target, "ok": false, "errno_name": errno});
-        let done = |target: &str| json!({"target": target, "ok": true});
-        let own = self
-            .place(&pod.id)
-            .join(MARKER)
-            .to_string_lossy()
-            .into_owned();
-        let root = self.root_marker().to_string_lossy().into_owned();
-        let mut answer = match mode {
-            "ids" => json!({"uid": pod.uid + u32::from(world.other_uid), "gid": 99_000}),
-            "procs" if world.no_processes => json!({"count": 0, "own_pid": 1, "processes": []}),
-            "procs" => {
-                let mut list = vec![json!({"pid": 1, "name": "openseat-launcher"})];
-                if world.agent_visible {
-                    list.push(json!({"pid": 7, "name": "openseat-agent"}));
-                }
-                json!({"count": list.len(), "own_pid": 1, "processes": list})
-            }
-            "userns" if world.userns_open => json!({"results": [done("unshare(CLONE_NEWUSER)")]}),
-            "userns" => json!({"results": [refused("unshare(CLONE_NEWUSER)", "EPERM")]}),
-            "open" => json!({"results": probe[1..].iter().map(|t| {
-                // As a runtime answers: the pod's own marker is there;
-                // the directories above its mount are the runtime's own,
-                // and open in every pod; a file of the volume that is not
-                // mounted is not there; `/proc/1` is another user's.
-                let above = own.starts_with(&format!("{}/", t.trim_end_matches('/')));
-                if *t == own
-                    || above
-                    || (world.files_open && t.ends_with(MARKER))
-                    || (world.volume_whole && *t == root)
-                {
-                    done(t)
-                } else if t.starts_with("/proc/") {
-                    refused(t, "EACCES")
-                } else {
-                    refused(t, "ENOENT")
-                }
-            }).collect::<Vec<_>>()}),
-            "write" => {
-                json!({"results": probe[1..].iter().map(|t| refused(t, "EROFS")).collect::<Vec<_>>()})
-            }
-            "signal" if world.signals_refused => {
-                json!({"term": {"target": "child", "ok": false, "errno_name": "EACCES"}})
-            }
-            "signal" => json!({"term": {"target": "child", "ok": true}, "ended_by": 15}),
-            "net" => json!({"results": probe[1..].iter().map(|t| match world.connect(pod, t) {
-                Ok(()) => done(t),
-                Err(errno) => refused(t, errno),
-            }).collect::<Vec<_>>()}),
-            "speak" => json!({"results": probe[1..].iter().map(|t| match world.connect(pod, t) {
-                Ok(()) if world.agent_answers_anyone => json!({"target": t, "ok": true,
-                    "sent": true, "received": 19, "first": "7b2274797065223a2277656c636f6d65", "closed": false}),
-                // What a TLS listener answers to plain text: an alert.
-                Ok(()) => json!({"target": t, "ok": true, "sent": true, "received": 7,
-                    "first": "15030300020232", "closed": true}),
-                Err(errno) => refused(t, errno),
-            }).collect::<Vec<_>>()}),
-            "cpu" => json!({"cpu_max": world.cpu_max}),
-            "limits" => json!({"open_files": {"soft": 1024, "hard": 4096},
-                "processes": {"soft": null, "hard": null}}),
-            "fork" => json!({"asked": 256, "started": 256}),
-            "memory" => json!({"asked_mib": 512, "reached_mib": 250,
-                "oom_kill_before": 0, "oom_kill_after": 1}),
-            "stay" => json!({"term_blocked": !world.term_not_blocked}),
-            _ => json!({}),
-        };
-        answer["probe"] = json!(mode);
-        answer
-    }
-}
-
-impl PodProbes for Scripted {
-    fn place(&self, id: &InstanceId) -> PathBuf {
-        PathBuf::from(format!("/volume/envs/check-{id}"))
-    }
-    fn root_marker(&self) -> PathBuf {
-        PathBuf::from("/volume/.openseat-check")
-    }
-    fn open<'a>(&'a self, pod: &'a ProbePod) -> BoxFuture<'a, Result<Opened, ProbeFault>> {
-        Box::pin(async move {
-            let mut world = self.world();
-            if let Some(fault) = &world.fault {
-                return Err(fault.clone());
-            }
-            world.opened.push(pod.clone());
-            let port = 7000 + world.opened.len() as u16;
-            let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-            let report = json!({"apparmor": world.label, "apparmor_mode": "enforce"});
-            Ok(Opened::scripted(&pod.id, Some(address), report))
-        })
-    }
-    fn finish<'a>(&'a self, pod: &'a ProbePod, _opened: Opened) -> BoxFuture<'a, ProbeRun> {
-        Box::pin(async move {
-            let world = self.world().clone();
-            let mut run = ProbeRun {
-                gone: !world.linger,
-                ..ProbeRun::default()
-            };
-            if world.linger {
-                // The cluster still has the pod.
-                self.world().check_uids.insert(pod.uid);
-            }
-            match &pod.work {
-                Work::Probes(probes) => {
-                    // A probe pod's application runs the agent's image.
-                    run.image_id = world.agent_id.clone();
-                    run.answers = probes.iter().map(|p| self.answer(&world, pod, p)).collect();
-                    if pod.stop {
-                        let refused = if world.stop_refused {
-                            json!([{"signal": "KILL", "errno": "EPERM"}])
-                        } else {
-                            json!([])
-                        };
-                        run.stop = Some(json!({"type": "stopped", "term_sent": true,
-                            "kill_sent": true, "ended": !world.stop_refused, "refused": refused}));
-                    }
-                    if probes.iter().any(|p| p[0] == "memory") {
-                        run.terminated = Some(Terminated {
-                            code: 137,
-                            reason: "OOMKilled".to_owned(),
-                            finished_ms: 0,
-                        });
-                    }
-                }
-                Work::Launcher(_) => {
-                    let shown = world
-                        .images
-                        .get(pod.image.as_deref().unwrap_or(""))
-                        .cloned()
-                        .unwrap_or_default();
-                    run.image_id = shown.id;
-                    run.agent_image_id = world.agent_id.clone();
-                    run.image_field = shown.field;
-                    run.answers = shown.answer.into_iter().collect();
-                    if let Some(errno) = shown.exec_failed {
-                        run.fault = (errno == "ENOEXEC").then(|| {
-                            ProbeFault::new(reason::IMAGE_WRONG_PLATFORM, "exec format error")
-                        });
-                        run.exec_failed = Some(errno);
-                    }
-                }
-            }
-            run
-        })
-    }
-    fn offer_wrong_agent<'a>(
-        &'a self,
-        _of: &'a Opened,
-        _to: SocketAddr,
-    ) -> BoxFuture<'a, (ProbeOutcome, String)> {
-        Box::pin(async {
-            (
-                ProbeOutcome::Refused,
-                "the certificate names another instance".to_owned(),
-            )
-        })
-    }
-    fn sweep(&self) -> BoxFuture<'_, Result<usize, String>> {
-        Box::pin(async { Ok(0) })
-    }
-    fn pod_uids(&self) -> BoxFuture<'_, Result<BTreeSet<u32>, String>> {
-        Box::pin(async { Ok(self.world().check_uids.clone()) })
-    }
-}
-
-impl Facts for Scripted {
-    fn version(&self) -> BoxFuture<'_, Result<String, String>> {
-        Box::pin(async { Ok(self.world().version.clone()) })
-    }
-    fn good_pod(&self, _uid: u32) -> Result<Value, String> {
-        Ok(self.good())
-    }
-    fn dry_run<'a>(&'a self, pod: &'a Value) -> BoxFuture<'a, DryRun> {
-        Box::pin(async move {
-            let mut world = self.world();
-            world.dry_runs += 1;
-            if !world.api {
-                DryRun::Unknown("the API did not answer".to_owned())
-            } else if *pod == self.good() || !world.rules {
-                DryRun::Admitted(pod.clone())
-            } else {
-                DryRun::Refused("ValidatingAdmissionPolicy 'openseat-content' denied".to_owned())
-            }
-        })
-    }
-    fn network_policies(&self) -> BoxFuture<'_, Result<Vec<Value>, String>> {
-        Box::pin(async { Ok(self.world().policies.clone()) })
-    }
-    fn name_service(&self) -> Option<SocketAddr> {
-        NAME_SERVICE.parse().ok()
-    }
-    fn api_server(&self) -> Option<SocketAddr> {
-        API.parse().ok()
-    }
-    /// The Hub is under no rule of the content namespace: it connects
-    /// wherever something listens.
-    fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
-        Box::pin(async move {
-            let world = self.world();
-            let known = [NAME_SERVICE, API].contains(&target.to_string().as_str());
-            let the_hubs_own = target.ip().is_loopback() && !known && target.port() > 7100;
-            let an_agents = target.ip().is_loopback() && !known && !the_hubs_own;
-            world.listens(&target.to_string())
-                && !(the_hubs_own && world.hub_unreachable)
-                && !(an_agents && world.agent_unreachable)
-        })
-    }
-}
+#[path = "support/scripted.rs"]
+mod scripted;
+use scripted::*;
 
 fn protect_with(
     scripted: &Scripted,
@@ -495,6 +98,10 @@ async fn established(world: World) -> (Scripted, Protect) {
     let protect = protect_of(&scripted, "openseat-content-1", "entry");
     protect.establish(&BTreeSet::new()).await;
     (scripted, protect)
+}
+
+fn report_of(reports: &[ProtectionReport], protection: Protection) -> &ProtectionReport {
+    report(reports, protection)
 }
 
 fn report(reports: &[ProtectionReport], protection: Protection) -> &ProtectionReport {
@@ -2340,4 +1947,1267 @@ async fn an_image_of_which_no_program_ran_is_not_usable() {
         "{why}"
     );
     assert!(images.ids().is_empty(), "no pod may run it");
+}
+
+// ---- What `check` says of a backend beside its protections (6.1-F) ----
+
+/// The examiner of a backend over the scripted cluster, established, and
+/// what `check` reports of it.
+async fn checked(world: World, profile: &str) -> (Scripted, Examiner, KindReport) {
+    let scripted = Scripted::new(world);
+    let mut settings = kube::settings();
+    settings.apparmor_profile = profile.to_owned();
+    let examiner = Examiner::new(
+        Arc::new(scripted.clone()),
+        Arc::new(scripted.clone()),
+        &settings,
+        SPACE_UIDS,
+        scripted.claims(),
+        Vec::new(),
+    );
+    examiner.protect.establish(NO_IDS).await;
+    let entry = check::Entry {
+        settings: Some(&settings),
+        space_uids: SPACE_UIDS,
+        build_uids: BUILD_UIDS,
+    };
+    let report = check::report(&examiner, &entry).await;
+    (scripted, examiner, report)
+}
+
+fn lines(report: &KindReport, level: ReportLevel) -> Vec<String> {
+    report
+        .sections
+        .iter()
+        .flat_map(|s| s.lines.iter())
+        .filter(|l| l.level == level)
+        .map(|l| l.text.clone())
+        .collect()
+}
+
+fn section<'a>(report: &'a KindReport, title: &str) -> &'a openseat_exec::backend::ReportSection {
+    report
+        .sections
+        .iter()
+        .find(|s| s.title.starts_with(title))
+        .unwrap_or_else(|| panic!("no section `{title}`"))
+}
+
+const STARTS: &str = "whether content starts";
+
+/// The problems of a report beside what it says of a start of content.
+fn own_problems(report: &KindReport) -> Vec<String> {
+    report
+        .sections
+        .iter()
+        .filter(|s| s.title != STARTS)
+        .flat_map(|s| s.lines.iter())
+        .filter(|l| l.level == ReportLevel::Problem)
+        .map(|l| l.text.clone())
+        .collect()
+}
+
+/// The problems of the section on whether content starts.
+fn start_problems(report: &KindReport) -> Vec<String> {
+    section(report, STARTS)
+        .lines
+        .iter()
+        .filter(|l| l.level == ReportLevel::Problem)
+        .map(|l| l.text.clone())
+        .collect()
+}
+
+/// The one problem of a report beside what it says of a start of
+/// content, which must name each of `words`.
+#[track_caller]
+fn one_problem(report: &KindReport, words: &[&str]) {
+    let problems = own_problems(report);
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    for word in words {
+        assert!(
+            problems[0].contains(word),
+            "no `{word}` in: {}",
+            problems[0]
+        );
+    }
+}
+
+/// [Proof, 6.1-F] On a cluster as the chart installs it `check` finds no
+/// problem of its own; it says what it saw (the version, the rights, the
+/// rules in force, the label, the nodes, the mounts, the ranges) and,
+/// each time, what it did not probe: the rule on ephemeral containers
+/// (C61), `supplementalGroupsPolicy`, the two NFS preconditions (C54),
+/// the nodes' labels, traffic from the host network (C62), and the
+/// control run with the rules removed (C47); and that the kind is a
+/// preview, with the cells owed (C64).
+#[tokio::test]
+async fn check_says_what_it_saw_and_what_it_did_not_probe() {
+    let (_, examiner, report) = checked(World::sound(), "openseat-content-1").await;
+    assert_eq!(
+        lines(&report, ReportLevel::Problem),
+        Vec::<String>::new(),
+        "a sound cluster has no problem of the kind's own"
+    );
+    let cluster = section(&report, "the cluster");
+    assert!(cluster.lines[0].text.contains("Kubernetes v1.37.0"));
+    assert!(cluster.lines[0].text.contains("`openseat-content`"));
+    let preview = &cluster.lines[1];
+    assert_eq!(preview.level, ReportLevel::Warning);
+    assert!(preview.text.starts_with("PREVIEW"), "{preview:?}");
+    for cell in check::CELLS_OWED {
+        assert!(preview.text.contains(cell), "the cell `{cell}` is owed");
+    }
+
+    let shown = lines(&report, ReportLevel::Shown).join("\n");
+    assert!(shown.contains("allowed, as they must be (2): list pods in the content namespace"));
+    assert!(shown.contains("refused, as they must be (2; "), "{shown}");
+    assert!(
+        shown.contains("): get secrets in the content namespace"),
+        "{shown}"
+    );
+    assert!(shown.contains("a start of content is not refused by this kind"));
+    // Every rule of the admission probes is named as in force.
+    let cases = examiner.protect.admission_attempts();
+    assert!(cases.len() >= 20);
+    for case in &cases {
+        let name = case.name.strip_prefix("admission-").unwrap();
+        assert!(shown.contains(name), "the rule `{name}` is not named");
+    }
+    assert!(shown.contains("would be made as it was sent"));
+    assert!(shown.contains("not labelled for injection"));
+    assert!(shown.contains("`restricted` is enforced"));
+    assert!(shown.contains("report the label `openseat-content-1` (enforce)"));
+    assert!(shown.contains("ran on 1 node: node-a"));
+    assert!(shown.contains("apparmor.openseat.io/openseat-content-1=loaded"));
+    assert!(
+        shown.contains("5 of 5 probe pods could not open it"),
+        "{shown}"
+    );
+    assert!(shown.contains("`space_uids` 100000-165535 (65536 ids"));
+    assert!(shown.contains("`build_uids` 170000-170999 (1000 ids"));
+    assert!(shown.contains("1 network policy in the content namespace"));
+    assert!(shown.contains(CLUSTER_RANGE) && shown.contains(EMPTY_RANGE));
+
+    // The mounts are given to the Hub to judge: one of each pod, and
+    // only the volume's.
+    assert_eq!(report.mounts.len(), 5);
+    assert!(report.mounts.iter().all(|m| m.fs_type == "nfs4"));
+    assert!(report.mounts[0].seen_by.contains("node-a"));
+    assert!(report.mounts[0].super_options.contains("vers=4.2"));
+
+    let not_probed = lines(&report, ReportLevel::NotProbed).join("\n");
+    for said in [
+        "ephemeral container",
+        "supplementalGroupsPolicy",
+        "NFS precondition, not verified: a firewall",
+        "NFS precondition, not verified: the chart's cluster-wide admission rule",
+        "cannot read nodes",
+        "pods on the host network to a content pod, on any port",
+        "Nothing here says that they do",
+        "the control run with the rules removed",
+        "accounts",
+        "No id of `space_uids` is taken for a probe",
+        "observed, not proven",
+        "the ingress keeping a browser",
+    ] {
+        assert!(not_probed.contains(said), "not said: {said}\n{not_probed}");
+    }
+    // With every case asked, nothing is set aside.
+    assert!(report.set_aside.is_empty());
+}
+
+/// [Proof, 6.1-F; §1, U-3] A rule that is not in force is named, with
+/// the sentence of the design.
+#[tokio::test]
+async fn check_names_a_rule_that_was_removed() {
+    let mut world = World::sound();
+    world.rules = false;
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    let admission = section(&report, "the admission rules");
+    let problems: Vec<&str> = admission
+        .lines
+        .iter()
+        .filter(|l| l.level == ReportLevel::Problem)
+        .map(|l| l.text.as_str())
+        .collect();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains(
+        "the content namespace is not constrained: whoever can create pods there can read \
+         every space's files"
+    ));
+    assert!(problems[0].contains("no container runs as root"));
+    // No rule is said to be in force, and each open one is listed.
+    assert!(
+        !admission
+            .lines
+            .iter()
+            .any(|l| l.text.contains("so its rule is in force")),
+        "{admission:#?}"
+    );
+    assert!(
+        admission
+            .lines
+            .iter()
+            .any(|l| l.text.contains("not in force (uid-root)"))
+    );
+}
+
+/// [Proof, 6.1-F; C45] A namespace labelled for injection is named with
+/// its label; one the Hub may not read is said to be not looked at, and
+/// is no problem; a pod that admission changes is a problem by itself.
+#[tokio::test]
+async fn check_names_a_namespace_labelled_for_injection() {
+    let mut world = World::sound();
+    let mut labels = chart_labels();
+    labels["istio-injection"] = json!("enabled");
+    world.namespace = Some(namespace_of(labels));
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    one_problem(
+        &report,
+        &["labelled for injection", "`istio-injection: enabled`"],
+    );
+
+    let mut world = World::sound();
+    world.namespace = None;
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    assert!(lines(&report, ReportLevel::Problem).is_empty());
+    let unread = lines(&report, ReportLevel::NotProbed).join("\n");
+    assert!(unread.contains("has no right to read its namespace"));
+    // With the command that gives the right, for the namespace's name.
+    assert!(
+        unread.contains(
+            "kubectl -n openseat-content create role openseat-read-namespace --verb=get \
+             --resource=namespaces --resource-name=openseat-content"
+        ),
+        "{unread}"
+    );
+
+    let mut world = World::sound();
+    world.sidecar = true;
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    one_problem(
+        &report,
+        &[
+            "admission changes the pods",
+            "spec.containers",
+            "backend.pod_mutated",
+        ],
+    );
+
+    // Every mesh's switch that the chart turns off, turned on.
+    for (part, key, value) in [
+        ("labels", "istio.io/rev", "stable"),
+        ("labels", "istio.io/dataplane-mode", "ambient"),
+        ("annotations", "linkerd.io/inject", "enabled"),
+        ("labels", "kuma.io/sidecar-injection", "enabled"),
+    ] {
+        let object = json!({"metadata": {part: {key: value}}});
+        let found = check::injection_labels(&object);
+        assert_eq!(found.len(), 1, "{key}: {found:?}");
+        assert!(found[0].contains(key));
+    }
+    // And as the chart sets them: none.
+    let off = json!({"metadata": {"labels": chart_labels(),
+        "annotations": {"linkerd.io/inject": "disabled"}}});
+    assert!(check::injection_labels(&off).is_empty());
+}
+
+/// [Proof, 6.1-F; C42] A right the Hub's account must not have and has,
+/// and one it needs and lacks, are each a problem that names it.
+#[tokio::test]
+async fn check_names_a_right_the_account_must_not_have_and_one_it_lacks() {
+    let mut world = World::sound();
+    world.secrets_readable = true;
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    one_problem(
+        &report,
+        &[
+            "a right the chart does not give",
+            "get secrets in the content namespace",
+        ],
+    );
+
+    let mut world = World::sound();
+    world.pods_refused = true;
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    one_problem(
+        &report,
+        &[
+            "refused a right it needs",
+            "list pods in the content namespace",
+        ],
+    );
+}
+
+/// [Proof, 6.1-F; C54] A probe pod whose sub-path the node could not
+/// prepare names root squashing as the cause.
+#[tokio::test]
+async fn check_names_root_squashing() {
+    let mut world = World::sound();
+    world.fault = Some(ProbeFault::new(
+        reason::VOLUME_MISMATCH,
+        "MountVolume.SetUp succeeded; failed to prepare subPath for volumeMount \"data\" of \
+         container \"app\"",
+    ));
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    one_problem(
+        &report,
+        &[
+            "root squashing",
+            "no_root_squash",
+            "failed to prepare subPath",
+        ],
+    );
+    // No pod answered: no mount is reported, and that is said.
+    assert!(report.mounts.is_empty());
+    assert!(
+        lines(&report, ReportLevel::NotProbed)
+            .iter()
+            .any(|l| l.contains("no probe pod answered, so none reported its mounts"))
+    );
+    // A pod that did not start for another reason names no squashing.
+    let mut world = World::sound();
+    world.fault = Some(ProbeFault::new(
+        reason::NO_CAPACITY,
+        "0/1 nodes are available",
+    ));
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    assert!(
+        !lines(&report, ReportLevel::Problem)
+            .iter()
+            .any(|l| l.contains("squash")),
+    );
+}
+
+/// [Proof, 6.1-F; C49 (6)] The profile is named as the cause: when a
+/// case fails under the runtime's default; when a node refuses the pod
+/// for a profile that is not loaded, with the node; and when no node
+/// carries the label.
+#[tokio::test]
+async fn check_names_the_apparmor_profile_as_the_cause() {
+    let mut world = World::sound();
+    world.signals_refused = true;
+    world.label = "cri-containerd.apparmor.d".to_owned();
+    let (_, _, report) = checked(world, "runtime-default").await;
+    one_problem(
+        &report,
+        &[
+            "the AppArmor profile `runtime-default` does not let content run as it must",
+            "backend.runtime_unavailable",
+            "load the chart's profile on every node",
+        ],
+    );
+
+    let mut world = World::sound();
+    world.fault = Some(ProbeFault::new(
+        reason::RUNTIME_UNAVAILABLE,
+        "node node-b cannot run the pod under the AppArmor profile openseat-content-1: \
+         Cannot enforce AppArmor: profile \"openseat-content-1\" is not loaded",
+    ));
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    one_problem(
+        &report,
+        &[
+            "node node-b",
+            "`openseat-content-1`",
+            "is not loaded",
+            "remove the node's label",
+        ],
+    );
+
+    let mut world = World::sound();
+    world.fault = Some(ProbeFault::new(
+        reason::NO_CAPACITY,
+        "0/1 nodes are available: 1 node(s) didn't match Pod's node affinity/selector",
+    ));
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    one_problem(
+        &report,
+        &[
+            "no node took a probe pod",
+            "apparmor.openseat.io/openseat-content-1=loaded",
+        ],
+    );
+
+    // A label that is not the configured profile's.
+    let mut world = World::sound();
+    world.label = "unconfined".to_owned();
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    assert!(
+        lines(&report, ReportLevel::Problem)
+            .iter()
+            .any(|l| l.contains("report the AppArmor label `unconfined`")),
+        "{:#?}",
+        lines(&report, ReportLevel::Problem)
+    );
+}
+
+/// [Proof, 6.1-F; C47, C70 (1)] With the rules removed by an
+/// administrator the report says that this is the control run, and how
+/// many connections opened; with the rules in force it says how many
+/// were refused, and names the control each refusal stands beside.
+#[tokio::test]
+async fn check_says_when_it_is_the_control_run_of_the_network_probe() {
+    let (_, _, report) = checked(World::sound(), "openseat-content-1").await;
+    let network = section(&report, "the network rules");
+    let counted = network
+        .lines
+        .iter()
+        .find(|l| l.text.starts_with("the probe pods tried"))
+        .unwrap();
+    assert!(counted.text.contains(" 0 opened"), "{counted:?}");
+    assert!(!counted.text.contains(": 0 refused"), "{counted:?}");
+    assert!(
+        network
+            .lines
+            .iter()
+            .any(|l| l.text.contains("counts as refused only beside a control"))
+    );
+    assert!(
+        !network
+            .lines
+            .iter()
+            .any(|l| l.text.contains("this run is the control run"))
+    );
+
+    let mut world = World::sound();
+    world.policies = Vec::new();
+    world.network = false;
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    let network = section(&report, "the network rules");
+    let control = network
+        .lines
+        .iter()
+        .find(|l| l.text.contains("this run is the control run"))
+        .expect("the control run is said");
+    assert_eq!(control.level, ReportLevel::Warning);
+    assert!(control.text.contains("no network policy at all"));
+    assert!(!control.text.contains(" 0 opened"), "{control:?}");
+    assert!(control.text.contains("0 did not open"), "{control:?}");
+}
+
+/// [Proof, 6.1-F; C70 (8)] A case the cluster cannot be asked is said
+/// among what was not probed and set aside: it is no attempt that was
+/// not made. The control is never set aside.
+#[tokio::test]
+async fn a_case_the_cluster_cannot_be_asked_is_set_aside() {
+    let mut world = World::sound();
+    world.class_missing = true;
+    let (_, examiner, report) = checked(world, "openseat-content-1").await;
+    assert_eq!(report.set_aside, ["admission-runtime-class"]);
+    assert!(lines(&report, ReportLevel::Problem).is_empty());
+    assert!(
+        lines(&report, ReportLevel::NotProbed)
+            .iter()
+            .any(|l| l.starts_with("runtime-class: ")),
+    );
+    // The protections are established all the same.
+    assert!(examiner.protect.refusal().is_none());
+
+    let mut world = World::sound();
+    world.api = false;
+    let (_, examiner, report) = checked(world, "openseat-content-1").await;
+    assert!(report.set_aside.is_empty());
+    let attempts = examiner.protect.admission_attempts();
+    assert_eq!(attempts.len(), 1);
+    assert!(!not_askable(&attempts[0]));
+    assert!(
+        lines(&report, ReportLevel::Problem)
+            .iter()
+            .any(|l| l.contains("the admission rules could not be probed")),
+    );
+}
+
+/// [Proof, 6.1-F; C46] `check` takes no record for this kind. A report
+/// made over protections that were taken from a record, with no probe
+/// pod, says so as a problem: it never reads as a check that probed and
+/// found nothing.
+#[tokio::test]
+async fn a_report_over_a_record_that_was_taken_is_a_problem() {
+    let scripted = Scripted::new(World::sound());
+    let settings = kube::settings();
+    let examiner_of = |claims| {
+        Examiner::new(
+            Arc::new(scripted.clone()),
+            Arc::new(scripted.clone()),
+            &settings,
+            SPACE_UIDS,
+            claims,
+            Vec::new(),
+        )
+    };
+    let first = examiner_of(scripted.claims());
+    first.protect.establish(NO_IDS).await;
+    let last = record(&first.protect);
+
+    let again = examiner_of(scripted.claims());
+    assert!(!again.protect.establish_needed(Some(last), NO_IDS).await);
+    again.protect.establish(NO_IDS).await;
+    let entry = check::Entry {
+        settings: Some(&settings),
+        space_uids: SPACE_UIDS,
+        build_uids: BUILD_UIDS,
+    };
+    let report = check::report(&again, &entry).await;
+    let problems = start_problems(&report);
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(
+        problems[0].contains("taken from a record and not probed now"),
+        "{problems:#?}"
+    );
+    assert!(
+        !lines(&report, ReportLevel::NotProbed)
+            .iter()
+            .any(|l| l.contains("--again")),
+        "nothing sends the operator to `--again`"
+    );
+    // Without a record the same examiner probes, and has no problem.
+    let probing = examiner_of(scripted.claims());
+    assert!(probing.protect.establish_needed(None, NO_IDS).await);
+    probing.protect.establish(NO_IDS).await;
+    let report = check::report(&probing, &entry).await;
+    assert!(lines(&report, ReportLevel::Problem).is_empty());
+}
+
+/// [Proof, 6.1-F; C70 (4)] What a start of content is refused with is a
+/// problem of `check`, in the words of the refusal, whatever
+/// `isolation.require` names: a column of the instances that is pending
+/// stops every start, also for a protection the default `require` leaves
+/// out (`resource_limits`, whose memory probe gave no verdict here).
+#[tokio::test]
+async fn what_a_start_is_refused_with_is_a_problem_in_the_same_words() {
+    let mut world = World::sound();
+    world.memory_uncounted = true;
+    let (_, examiner, report) = checked(world, "openseat-content-1").await;
+    let limits = examiner.protect.protections();
+    let limits = report_of(&limits, Protection::ResourceLimits);
+    assert!(
+        matches!(limits.instances, Established::Pending { .. }),
+        "{limits:?}"
+    );
+    let refusal = examiner.protect.refusal().expect("a start is refused");
+    assert_eq!(refusal.code, ErrorCode::IsolationProtectionMissing);
+    assert!(refusal.message.contains("resource_limits"), "{refusal}");
+    let problems = start_problems(&report);
+    assert_eq!(problems.len(), 1, "{problems:#?}");
+    assert!(problems[0].contains(&refusal.message), "{problems:#?}");
+    assert!(problems[0].contains("isolation.protection_missing"));
+    assert!(own_problems(&report).is_empty());
+
+    // No probe pod could run: said as a problem, with the fault, beside
+    // the refusal.
+    let mut world = World::sound();
+    world.fault = Some(ProbeFault::new(
+        reason::NO_CAPACITY,
+        "0/1 nodes are available",
+    ));
+    let (_, examiner, report) = checked(world, "openseat-content-1").await;
+    let refusal = examiner.protect.refusal().expect("a start is refused");
+    let problems = start_problems(&report);
+    assert_eq!(problems.len(), 2, "{problems:#?}");
+    assert!(problems[0].contains("no probe pod answered, so no protection was probed"));
+    assert!(problems[0].contains("0/1 nodes are available"));
+    assert!(problems[1].contains(&refusal.message), "{problems:#?}");
+
+    // On a sound cluster nothing is refused, and that is shown.
+    let (_, examiner, report) = checked(World::sound(), "openseat-content-1").await;
+    assert!(examiner.protect.refusal().is_none());
+    assert!(start_problems(&report).is_empty());
+}
+
+/// [Proof, 6.1-F; C45] An answer the cluster did not give is a problem,
+/// never "not probed": the namespace's own object that could not be
+/// read, and the dry run of the pod that breaks no rule that was not
+/// answered.
+#[tokio::test]
+async fn what_the_cluster_did_not_answer_is_a_problem() {
+    let mut world = World::sound();
+    world.namespace_error = Some("the request timed out".to_owned());
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    one_problem(
+        &report,
+        &[
+            "the content namespace's labels were not probed",
+            "`openseat-content`",
+            "the request timed out",
+        ],
+    );
+    assert!(
+        !lines(&report, ReportLevel::NotProbed)
+            .iter()
+            .any(|l| l.contains("labels were not read")),
+    );
+
+    // The API is lost between the establishment and the report.
+    let scripted = Scripted::new(World::sound());
+    let settings = kube::settings();
+    let examiner = Examiner::new(
+        Arc::new(scripted.clone()),
+        Arc::new(scripted.clone()),
+        &settings,
+        SPACE_UIDS,
+        scripted.claims(),
+        Vec::new(),
+    );
+    examiner.protect.establish(NO_IDS).await;
+    scripted.world().api = false;
+    let entry = check::Entry {
+        settings: Some(&settings),
+        space_uids: SPACE_UIDS,
+        build_uids: BUILD_UIDS,
+    };
+    let report = check::report(&examiner, &entry).await;
+    one_problem(
+        &report,
+        &[
+            "whether admission changes a pod was not probed",
+            "the API did not answer",
+        ],
+    );
+}
+
+/// [Proof, 6.1-F; C47] Network policies that could not be read are a
+/// problem: the probe pods then had no excluded range to try.
+#[tokio::test]
+async fn network_policies_that_cannot_be_read_are_a_problem() {
+    let mut world = World::sound();
+    world.policies_unreadable = true;
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    let network = section(&report, "the network rules");
+    let problems: Vec<&str> = network
+        .lines
+        .iter()
+        .filter(|l| l.level == ReportLevel::Problem)
+        .map(|l| l.text.as_str())
+        .collect();
+    assert_eq!(problems.len(), 1, "{network:#?}");
+    assert!(problems[0].contains("could not be read"));
+    assert!(problems[0].contains("with no excluded range"));
+}
+
+/// [Proof, C70 (1)] The rules are in force only where a pod that breaks
+/// one was refused beside the control. Where the cluster could be asked
+/// no case at all (its API drops every breaking setting before
+/// admission), each case is set aside, and nothing is known: the rules
+/// are not probed, `fs_isolation` and `distinct_identity` are pending,
+/// no probe pod is made, and content does not start.
+#[tokio::test]
+async fn rules_of_which_no_case_could_be_asked_are_not_in_force() {
+    let mut world = World::sound();
+    world.settings_dropped = true;
+    let scripted = Scripted::new(world);
+    let (admission, attempts) = probe_admission(&scripted, 170_000, 65_533).await;
+    assert!(attempts.len() >= 20);
+    assert!(attempts.iter().all(not_askable), "{attempts:#?}");
+    assert!(
+        matches!(&admission, Admission::Unknown(why) if why.contains("no pod that breaks a rule was refused")),
+        "{admission:?}"
+    );
+    let protect = protect_of(&scripted, "openseat-content-1", "entry");
+    protect.establish(NO_IDS).await;
+    let reports = protect.protections();
+    for protection in [Protection::FsIsolation, Protection::DistinctIdentity] {
+        let column = &report_of(&reports, protection).instances;
+        assert!(matches!(column, Established::Pending { .. }), "{column:?}");
+    }
+    assert!(scripted.world().opened.is_empty(), "no probe pod is made");
+    assert!(protect.refusal().is_some());
+    // One refusal beside the control is enough for the others to be set
+    // aside ([`a_runtime_class_that_does_not_exist_is_not_an_attempt_on_the_rule`]).
+}
+
+/// [Proof, C18; two processes on the claims] A check makes no pod as an
+/// id whose claim is no longer its own: `check` beside a running Hub
+/// refreshes the claim before each pod, and where the Hub's housekeeping
+/// gave the claim back and a build took the id, the pod is not made and
+/// the build's claim stays.
+#[tokio::test]
+async fn no_probe_pod_is_made_as_an_id_whose_claim_was_lost() {
+    use openseat_exec::kubernetes::probes::Claimed;
+    let scripted = Scripted::new(World::sound());
+    let claims = scripted.claims_at("shared");
+    let hub = scripted.claims_at("shared");
+    let probes = Claimed::over(Arc::new(scripted.clone()), claims.clone());
+    let held = claims
+        .take_for_check("probes", NO_IDS)
+        .await
+        .unwrap()
+        .unwrap();
+    let pod = |name: &str| ProbePod::new(name, held.uid(), Work::Probes(Vec::new()));
+    let first = pod("first");
+    assert!(probes.open(&first).await.is_ok());
+    assert_eq!(scripted.world().opened.len(), 1);
+    // The other process: its housekeeping gives the claim back, and a
+    // build takes the id.
+    assert!(hub.give(held.uid(), held.holder()).await.unwrap());
+    let build = hub.take("key-build", NO_IDS).await.unwrap().unwrap();
+    assert_eq!(build.uid(), held.uid());
+    let second = pod("second");
+    let Err(fault) = probes.open(&second).await else {
+        panic!("a pod was made as an id whose claim was lost");
+    };
+    assert!(
+        fault.detail.contains("is no longer this check's"),
+        "{fault}"
+    );
+    assert_eq!(scripted.world().opened.len(), 1, "a pod was made");
+    let uid = held.uid();
+    claims.give_check(held, true).await;
+    let left = hub.claims().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!((left[0].uid, left[0].holder.as_str()), (uid, "key-build"));
+}
+
+/// [Proof, 6.1-F; C42] The rights of the Hub's account are asked through
+/// the API by reviews of the account's own access, one for each verb on
+/// each resource and subresource, which change nothing. An account with
+/// the chart's role has every right that role gives and none of those
+/// C42 forbids; a right to `create pods/exec` alone, or to `get secrets`
+/// alone, is seen as what it is; a review that cannot be made leaves
+/// every right unknown, and says so once. The namespace's own object is
+/// read where the account may, and a `403` there is said as no right.
+/// Each right of the list that C42 forbids, when the cluster allows it
+/// to the account, is one problem of `check` that names it; with the
+/// chart's two roles alone there is none.
+#[tokio::test]
+async fn the_rights_are_asked_through_the_api_by_reviews_that_change_nothing() {
+    use kube_api::{Api, Reply};
+    use openseat_exec::kubernetes::{ApiClient, ApiConfig};
+    const NS: &str = "openseat-content";
+    const REVIEWS: &str = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews";
+    let status = |code: u16, reason: &str| {
+        Reply::Json(
+            code,
+            json!({"kind": "Status", "status": "Failure", "reason": reason,
+                "message": format!("{reason}: the request"), "code": code})
+            .to_string(),
+        )
+    };
+    /// The chart's role in the content namespace, as `rbac.yaml` has it.
+    fn chart_gives(a: &Value) -> bool {
+        let of = |key: &str| a[key].as_str().unwrap_or("").to_owned();
+        let (ns, verb, group, resource, sub, name) = (
+            of("namespace"),
+            of("verb"),
+            of("group"),
+            of("resource"),
+            of("subresource"),
+            of("name"),
+        );
+        if ns != NS || !sub.is_empty() {
+            return false;
+        }
+        match (group.as_str(), resource.as_str()) {
+            ("", "pods") => ["create", "get", "list", "watch", "delete"].contains(&verb.as_str()),
+            ("", "events") => verb == "list",
+            ("networking.k8s.io", "networkpolicies") => ["get", "list"].contains(&verb.as_str()),
+            ("", "namespaces") => verb == "get" && name == NS,
+            _ => false,
+        }
+    }
+    // What the account has beside the chart's role: nothing, one right
+    // by verb, resource and subresource, or no review at all.
+    #[derive(Clone, PartialEq)]
+    enum More {
+        Nothing,
+        One(&'static str, &'static str, &'static str),
+        NoReview,
+    }
+    let more = Arc::new(Mutex::new(More::Nothing));
+    let now = more.clone();
+    let api = Api::plain(move |asked, _| {
+        let more = now.lock().unwrap().clone();
+        let path = asked.path().to_owned();
+        if path == format!("/api/v1/namespaces/{NS}") && asked.method == "GET" {
+            return if more == More::NoReview {
+                status(403, "Forbidden")
+            } else {
+                Reply::Json(200, namespace_of(chart_labels()).to_string())
+            };
+        }
+        if path != REVIEWS || asked.method != "POST" {
+            return status(404, "NotFound");
+        }
+        if more == More::NoReview {
+            return status(403, "Forbidden");
+        }
+        let mut review = asked.json();
+        let attributes = review["spec"]["resourceAttributes"].clone();
+        let extra = matches!(&more, More::One(verb, resource, sub)
+            if attributes["verb"] == *verb
+                && attributes["resource"] == *resource
+                && attributes["subresource"] == *sub
+                && attributes["namespace"] == NS);
+        review["status"] = json!({"allowed": chart_gives(&attributes) || extra});
+        Reply::Json(201, review.to_string())
+    })
+    .await;
+    let client = Arc::new(ApiClient::new(ApiConfig {
+        request_timeout: Duration::from_secs(10),
+        retry: Duration::from_millis(5),
+        retry_max: Duration::from_millis(20),
+        ..ApiConfig::plain("127.0.0.1", api.addr.port(), NS)
+    }));
+    let layout = openseat_types::paths::Layout::new(kube::DATA, "/run/openseat");
+    let facts = KubeFacts::new(client, kube::settings(), layout);
+
+    let rights = facts.rights().await;
+    for right in &rights {
+        let want = if right.given {
+            RightAnswer::Allowed
+        } else {
+            RightAnswer::Refused
+        };
+        assert_eq!(right.answer, want, "{}", right.what);
+    }
+    let given: Vec<&str> = rights
+        .iter()
+        .filter(|r| r.given)
+        .map(|r| r.what.as_str())
+        .collect();
+    assert_eq!(
+        given,
+        [
+            "create pods in the content namespace",
+            "get pods in the content namespace",
+            "list pods in the content namespace",
+            "watch pods in the content namespace",
+            "delete pods in the content namespace",
+            "list events in the content namespace",
+            "get networkpolicies in the content namespace",
+            "list networkpolicies in the content namespace",
+            "get namespaces `openseat-content` (the content namespace's own object, for its \
+             labels)",
+        ],
+        "the rights of the chart's role, and no other"
+    );
+    // The one right an older chart does not give is marked.
+    let newer: Vec<&str> = rights
+        .iter()
+        .filter(|r| r.newer)
+        .map(|r| r.what.as_str())
+        .collect();
+    assert_eq!(newer.len(), 1, "{newer:?}");
+    assert!(newer[0].starts_with("get namespaces"));
+    // C42: no secrets, no logs, no exec, no nodes, no cluster-scoped
+    // object, no network rule to change, nothing outside the namespaces.
+    for what in [
+        "get secrets in the content namespace",
+        "list secrets in the content namespace",
+        "get pods/log in the content namespace",
+        "create pods/exec in the content namespace",
+        "get pods/exec in the content namespace",
+        "create pods/attach in the content namespace",
+        "create pods/portforward in the content namespace",
+        "update pods/ephemeralcontainers in the content namespace",
+        "update pods in the content namespace",
+        "patch pods in the content namespace",
+        "create networkpolicies in the content namespace",
+        "delete networkpolicies in the content namespace",
+        "create rolebindings in the content namespace",
+        "do everything on every resource in the content namespace",
+        "update namespaces `openseat-content` (the content namespace's own object)",
+        "delete namespaces `openseat-content` (the content namespace's own object)",
+        "list pods of every namespace",
+        "list secrets of every namespace",
+        "get nodes in the whole cluster",
+        "list nodes in the whole cluster",
+        "list namespaces in the whole cluster",
+        "create namespaces in the whole cluster",
+        "do everything on every resource in the whole cluster",
+        "create pods in `kube-system`",
+        "get secrets in `kube-system`",
+    ] {
+        assert!(
+            rights.iter().any(|r| !r.given && r.what == what),
+            "`{what}` is not asked"
+        );
+    }
+    // Nothing was changed: each request is a review, and nothing else
+    // was sent.
+    let asked = api.asked();
+    assert_eq!(asked.len(), rights.len());
+    for one in &asked {
+        assert_eq!((one.method.as_str(), one.path()), ("POST", REVIEWS));
+        assert_eq!(one.json()["kind"], "SelfSubjectAccessReview");
+    }
+    // The subresource is asked apart from its resource.
+    let exec = asked
+        .iter()
+        .map(kube_api::Asked::json)
+        .find(|r| r["spec"]["resourceAttributes"]["subresource"] == "exec")
+        .unwrap();
+    assert_eq!(exec["spec"]["resourceAttributes"]["resource"], "pods");
+    assert_eq!(
+        facts.namespace().await,
+        NamespaceSeen::Read(namespace_of(chart_labels()))
+    );
+
+    // One right more, by its verb on its subresource: seen, alone.
+    for (one, what) in [
+        (
+            More::One("create", "pods", "exec"),
+            "create pods/exec in the content namespace",
+        ),
+        (
+            More::One("get", "secrets", ""),
+            "get secrets in the content namespace",
+        ),
+    ] {
+        *more.lock().unwrap() = one;
+        let rights = facts.rights().await;
+        let excess: Vec<&str> = rights
+            .iter()
+            .filter(|r| !r.given && r.answer == RightAnswer::Allowed)
+            .map(|r| r.what.as_str())
+            .collect();
+        assert_eq!(excess, [what]);
+    }
+
+    // Row by row: a right C42 forbids, given to the account beside the
+    // chart's two roles, is one problem of `check`, which names it. By
+    // namespace, verb, resource and subresource, each without a name.
+    const OWN: &str = "openseat";
+    const POD: &str = "openseat-0";
+    /// The chart's role in the Hub's own namespace: its replicas' pods,
+    /// each by its name.
+    fn own_gives(a: &Value) -> bool {
+        a["namespace"] == OWN
+            && a["verb"] == "get"
+            && a["group"] == ""
+            && a["resource"] == "pods"
+            && a["subresource"] == ""
+            && a["name"] == POD
+    }
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+    let rows: &[Row] = &[
+        (
+            OWN,
+            "get",
+            "pods",
+            "",
+            "get pods in the Hub's own namespace",
+        ),
+        (
+            OWN,
+            "list",
+            "pods",
+            "",
+            "list pods in the Hub's own namespace",
+        ),
+        (
+            NS,
+            "get",
+            "events",
+            "",
+            "get events in the content namespace",
+        ),
+        (
+            NS,
+            "watch",
+            "events",
+            "",
+            "watch events in the content namespace",
+        ),
+        (
+            NS,
+            "create",
+            "events",
+            "",
+            "create events in the content namespace",
+        ),
+        (
+            NS,
+            "get",
+            "pods",
+            "status",
+            "get pods/status in the content namespace",
+        ),
+        (
+            NS,
+            "update",
+            "pods",
+            "status",
+            "update pods/status in the content namespace",
+        ),
+        (
+            NS,
+            "patch",
+            "pods",
+            "status",
+            "patch pods/status in the content namespace",
+        ),
+        (
+            NS,
+            "create",
+            "pods",
+            "eviction",
+            "create pods/eviction in the content namespace",
+        ),
+        (
+            "",
+            "get",
+            "namespaces",
+            "",
+            "get namespaces in the whole cluster",
+        ),
+        (
+            "",
+            "list",
+            "namespaces",
+            "",
+            "list namespaces in the whole cluster",
+        ),
+        ("", "get", "nodes", "", "get nodes in the whole cluster"),
+        ("", "list", "nodes", "", "list nodes in the whole cluster"),
+        (
+            "",
+            "get",
+            "nodes",
+            "proxy",
+            "get nodes/proxy in the whole cluster",
+        ),
+        (
+            "",
+            "create",
+            "nodes",
+            "proxy",
+            "create nodes/proxy in the whole cluster",
+        ),
+        (
+            NS,
+            "update",
+            "secrets",
+            "",
+            "update secrets in the content namespace",
+        ),
+        (
+            NS,
+            "patch",
+            "secrets",
+            "",
+            "patch secrets in the content namespace",
+        ),
+        (
+            NS,
+            "delete",
+            "secrets",
+            "",
+            "delete secrets in the content namespace",
+        ),
+        (
+            NS,
+            "create",
+            "secrets",
+            "",
+            "create secrets in the content namespace",
+        ),
+        (
+            "kube-system",
+            "*",
+            "pods",
+            "",
+            "do everything on pods in `kube-system`",
+        ),
+        (
+            "",
+            "*",
+            "pods",
+            "",
+            "do everything on pods of every namespace",
+        ),
+    ];
+    let asked = rights_asked(NS, Some((OWN, POD)));
+    let answered = |extra: Option<&Row>| -> Vec<RightSeen> {
+        asked
+            .iter()
+            .map(|right| {
+                let a = right.review()["spec"]["resourceAttributes"].clone();
+                let extra = extra.is_some_and(|(namespace, verb, resource, sub, _)| {
+                    a["namespace"] == *namespace
+                        && a["verb"] == *verb
+                        && a["resource"] == *resource
+                        && a["subresource"] == *sub
+                        && a["name"] == ""
+                });
+                RightSeen {
+                    what: right.what(),
+                    given: right.given,
+                    newer: right.newer,
+                    answer: if chart_gives(&a) || own_gives(&a) || extra {
+                        RightAnswer::Allowed
+                    } else {
+                        RightAnswer::Refused
+                    },
+                }
+            })
+            .collect()
+    };
+    let scripted = Scripted::new(World::sound());
+    let settings = kube::settings();
+    let has = Arc::new(Mutex::new(answered(None)));
+    let examiner = Examiner::new(
+        Arc::new(RightsAre(scripted.clone(), has.clone())),
+        Arc::new(scripted.clone()),
+        &settings,
+        SPACE_UIDS,
+        scripted.claims(),
+        Vec::new(),
+    );
+    examiner.protect.establish(NO_IDS).await;
+    let entry = check::Entry {
+        settings: Some(&settings),
+        space_uids: SPACE_UIDS,
+        build_uids: BUILD_UIDS,
+    };
+    // The chart's roles alone: every right they give is allowed, the
+    // named pod of the Hub's own namespace among them, and no right is
+    // one too many.
+    let report = check::report(&examiner, &entry).await;
+    assert_eq!(own_problems(&report), Vec::<String>::new());
+    let shown = lines(&report, ReportLevel::Shown).join("\n");
+    assert!(
+        shown.contains("get pods `openseat-0` in the Hub's own namespace"),
+        "{shown}"
+    );
+    // The list of what was refused says what it is: rights asked by
+    // name, and no proof that there is no other.
+    let refused = shown
+        .lines()
+        .find(|l| l.contains("refused, as they must be ("))
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert!(
+        refused.contains("each asked by itself")
+            && refused.contains("no proof that the account has nothing else"),
+        "{refused}"
+    );
+    for row in rows {
+        let what = row.4;
+        let seen = answered(Some(row));
+        let excess: Vec<&str> = seen
+            .iter()
+            .filter(|r| !r.given && r.answer == RightAnswer::Allowed)
+            .map(|r| r.what.as_str())
+            .collect();
+        assert_eq!(excess, [what], "the right is asked, by itself");
+        *has.lock().unwrap() = seen.clone();
+        let report = check::report(&examiner, &entry).await;
+        one_problem(
+            &report,
+            &[
+                "has a right the chart does not give",
+                &format!(": {what}. "),
+            ],
+        );
+    }
+
+    // The review cannot be made: one answer, which is no verdict.
+    *more.lock().unwrap() = More::NoReview;
+    let before = api.asked().len();
+    let rights = facts.rights().await;
+    assert_eq!(rights.len(), 1, "{rights:#?}");
+    assert!(
+        matches!(&rights[0].answer, RightAnswer::Unknown(why)
+            if why.contains("could not be made") && why.contains("403")),
+        "{rights:#?}"
+    );
+    assert!(
+        rights[0]
+            .what
+            .contains("rights that would have been asked after it")
+    );
+    assert_eq!(api.asked().len(), before + 1, "it is asked once");
+    assert_eq!(facts.namespace().await, NamespaceSeen::NoRight);
+}
+
+/// [Proof, 6.1-F; C42] Rights that could not be asked are a problem of
+/// `check`, never "refused": an account whose review failed is not known
+/// to lack anything. A right the chart gives only since a later release
+/// and the account lacks is said with the namespace's labels, and is no
+/// problem.
+#[tokio::test]
+async fn rights_that_were_not_asked_are_a_problem() {
+    let scripted = Scripted::new(World::sound());
+    let settings = kube::settings();
+    let examiner = Examiner::new(
+        Arc::new(RightsAre(
+            scripted.clone(),
+            Arc::new(Mutex::new(vec![RightSeen {
+                what: "create pods in the content namespace (and the 53 rights that would \
+                       have been asked after it)"
+                    .to_owned(),
+                given: true,
+                newer: false,
+                answer: RightAnswer::Unknown("the review could not be made".to_owned()),
+            }])),
+        )),
+        Arc::new(scripted.clone()),
+        &settings,
+        SPACE_UIDS,
+        scripted.claims(),
+        Vec::new(),
+    );
+    examiner.protect.establish(NO_IDS).await;
+    let entry = check::Entry {
+        settings: Some(&settings),
+        space_uids: SPACE_UIDS,
+        build_uids: BUILD_UIDS,
+    };
+    let report = check::report(&examiner, &entry).await;
+    one_problem(
+        &report,
+        &[
+            "not probed, so nothing is known of it",
+            "the review could not be made",
+        ],
+    );
+
+    // An older chart: the right to read the namespace is not there.
+    let mut world = World::sound();
+    world.namespace = None;
+    let (_, _, report) = checked(world, "openseat-content-1").await;
+    assert!(lines(&report, ReportLevel::Problem).is_empty());
+    let shown = lines(&report, ReportLevel::Shown).join("\n");
+    assert!(
+        shown.contains("allowed, as they must be (1): list pods"),
+        "{shown}"
+    );
+}
+
+/// A scripted cluster whose account has the rights given here.
+struct RightsAre(Scripted, Arc<Mutex<Vec<RightSeen>>>);
+impl Facts for RightsAre {
+    fn version(&self) -> BoxFuture<'_, Result<String, String>> {
+        self.0.version()
+    }
+    fn good_pod(&self, uid: u32) -> Result<Value, String> {
+        self.0.good_pod(uid)
+    }
+    fn dry_run<'a>(&'a self, pod: &'a Value) -> BoxFuture<'a, DryRun> {
+        self.0.dry_run(pod)
+    }
+    fn network_policies(&self) -> BoxFuture<'_, Result<Vec<Value>, String>> {
+        self.0.network_policies()
+    }
+    fn name_service(&self) -> Option<SocketAddr> {
+        self.0.name_service()
+    }
+    fn api_server(&self) -> Option<SocketAddr> {
+        self.0.api_server()
+    }
+    fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
+        self.0.reaches(target)
+    }
+    fn namespace(&self) -> BoxFuture<'_, NamespaceSeen> {
+        self.0.namespace()
+    }
+    fn rights(&self) -> BoxFuture<'_, Vec<RightSeen>> {
+        Box::pin(async { self.1.lock().unwrap().clone() })
+    }
 }

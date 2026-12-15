@@ -1243,3 +1243,59 @@ async fn a_build_and_a_check_never_share_a_user_id() {
     backend.housekeeping().await.expect("housekeeping");
     assert!(claimed().await.is_empty());
 }
+
+/// [Proof, 6.1-F] The kind answers `check_report` through the trait
+/// after an `establish`: the parts of the report are there, with what
+/// the establishment saw, and nothing was written for it: no row of the
+/// remote kind's records. A backend without an examiner has nothing to
+/// say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kind_reports_to_check_and_writes_no_row() {
+    use openseat_exec::backend::{DynBackend, ReportLevel};
+    let f = fixture!();
+    let told = Arc::new(Told::default());
+    let b = examined(&f, &told);
+    DynBackend::establish(&b).await.expect("establish");
+    let report = DynBackend::check_report(&b).await;
+    let titles: Vec<&str> = report.sections.iter().map(|s| s.title.as_str()).collect();
+    for part in [
+        "the cluster",
+        "the Hub's account",
+        "the admission rules",
+        "the content namespace's own labels",
+        "the AppArmor profile",
+        "the shared volume",
+        "the user ids",
+        "the network rules",
+    ] {
+        assert!(
+            titles.iter().any(|t| t.starts_with(part)),
+            "no part `{part}` in {titles:?}"
+        );
+    }
+    assert_eq!(
+        report.attempts_made_by,
+        "the Hub, with dry runs and probe pods,"
+    );
+    let all: Vec<(ReportLevel, &str)> = report
+        .sections
+        .iter()
+        .flat_map(|s| s.lines.iter())
+        .map(|l| (l.level, l.text.as_str()))
+        .collect();
+    // The cluster told here has no network policy: the control run.
+    assert!(
+        all.iter()
+            .any(|(level, text)| *level == ReportLevel::Warning
+                && text.contains("this run is the control run")),
+        "{all:#?}"
+    );
+    assert!(
+        all.iter()
+            .any(|(_, text)| text.contains("`build_uids` 170000-170999"))
+    );
+    assert!(f.records.rows().is_empty(), "check stores nothing");
+
+    let bare = f.kind_with(|_| {});
+    assert!(DynBackend::check_report(&bare).await.sections.is_empty());
+}

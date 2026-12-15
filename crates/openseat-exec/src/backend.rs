@@ -654,6 +654,96 @@ pub struct EnvironmentSpec {
     pub taking_up: Option<ReplaceCheck>,
 }
 
+/// How a line of a kind's own report counts in `openseat-hub check`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportLevel {
+    /// What was seen or probed, and is as it must be.
+    Shown,
+    /// What `check` did not probe or cannot verify: said, and no finding.
+    NotProbed,
+    /// What the operator should know; the check still passes.
+    Warning,
+    /// What must be fixed: counted as one problem.
+    Problem,
+}
+
+/// One line of a kind's own report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportLine {
+    pub level: ReportLevel,
+    pub text: String,
+}
+
+/// One part of a kind's own report: a title and its lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReportSection {
+    pub title: String,
+    pub lines: Vec<ReportLine>,
+}
+
+impl ReportSection {
+    pub fn new(title: impl Into<String>) -> ReportSection {
+        ReportSection {
+            title: title.into(),
+            lines: Vec::new(),
+        }
+    }
+
+    fn line(&mut self, level: ReportLevel, text: impl Into<String>) {
+        self.lines.push(ReportLine {
+            level,
+            text: text.into(),
+        });
+    }
+
+    pub fn shown(&mut self, text: impl Into<String>) {
+        self.line(ReportLevel::Shown, text);
+    }
+
+    pub fn not_probed(&mut self, text: impl Into<String>) {
+        self.line(ReportLevel::NotProbed, text);
+    }
+
+    pub fn warning(&mut self, text: impl Into<String>) {
+        self.line(ReportLevel::Warning, text);
+    }
+
+    pub fn problem(&mut self, text: impl Into<String>) {
+        self.line(ReportLevel::Problem, text);
+    }
+}
+
+/// A mount of the shared volume as a pod's agent reported it, for the
+/// Hub to judge as it judges its own mount (stage 6, C29).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeenMount {
+    /// Which pod reported it, and the node it ran on where known.
+    pub seen_by: String,
+    pub fs_type: String,
+    /// The options of the mount and of the file system, as the mount
+    /// table writes them.
+    pub options: String,
+    pub super_options: String,
+}
+
+/// What a kind says to `openseat-hub check` beside its protections, its
+/// attempts and its images (stage 6, piece 6.1-F). Nothing in it is
+/// stored.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KindReport {
+    pub sections: Vec<ReportSection>,
+    /// The attempts, by name, that a section tells as not probed because
+    /// the cluster cannot be asked them: they are no finding, and `check`
+    /// does not count them as attempts that were not made.
+    pub set_aside: Vec<String>,
+    /// The shared volume's mounts as the probe pods saw them.
+    pub mounts: Vec<SeenMount>,
+    /// Who made the attempts, for the sentence that counts them ("the
+    /// Hub, with dry runs and probe pods,"); empty for the wording of a
+    /// kind whose helper probes.
+    pub attempts_made_by: String,
+}
+
 /// A configured image as a kind with images found it (stage 4.3, C81):
 /// the reference resolved to an id, and what its self-test reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1451,6 +1541,14 @@ pub trait Backend: Send + Sync + 'static {
     /// `admin status` and `check`. Empty for a kind that keeps none.
     fn unreadable_notes(&self) -> impl Future<Output = Vec<String>> + Send;
 
+    /// What the kind says to `openseat-hub check` of its own, after an
+    /// `establish` (stage 6, piece 6.1-F): what it saw of where it runs,
+    /// what it probed beside the protections and what it could not
+    /// probe. Nothing for a kind that has no more to say.
+    fn check_report(&self) -> impl Future<Output = KindReport> + Send {
+        async { KindReport::default() }
+    }
+
     /// Moves the run's deadline to `deadline` on the clock that counts
     /// from boot (C91). `grace` is `cluster.run_grace`. Kinds with no
     /// moving deadline do nothing. Only runs have one for now: the design
@@ -1566,6 +1664,7 @@ pub trait DynBackend: Send + Sync + 'static {
     fn images(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>>;
     fn images_listed(&self) -> BoxFuture<'_, Result<Vec<FoundImage>>>;
     fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>>;
+    fn check_report(&self) -> BoxFuture<'_, KindReport>;
     fn move_run_deadline<'a>(
         &'a self,
         run: &'a RunRef,
@@ -1716,6 +1815,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(Backend::unreadable_notes(self))
+    }
+    fn check_report(&self) -> BoxFuture<'_, KindReport> {
+        Box::pin(Backend::check_report(self))
     }
     fn move_run_deadline<'a>(
         &'a self,

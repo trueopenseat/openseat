@@ -358,3 +358,77 @@ impl RemoteRepo for SqliteStore {
         Ok(())
     }
 }
+
+/// What `check` reads of a database for a backend whose instances run
+/// elsewhere (stage 6, piece 6.1-F): the installation's id, which its
+/// probe pods carry as a label, and the open rows, whose user ids no
+/// probe pod may take.
+#[derive(Clone, Debug, Default)]
+pub struct RemoteFacts {
+    /// `None` in a database of a release before the installation had an
+    /// id.
+    pub installation: Option<String>,
+    /// The open rows, without `sent_pod`.
+    pub open: Vec<RemoteInstance>,
+}
+
+impl SqliteStore {
+    /// The remote kind's facts of the database at `path`, read-only, also
+    /// while a Hub runs on it: `None` when there is no database, `Err`
+    /// with the reason when it cannot be read as it is. A table an older
+    /// release left out reads as empty.
+    pub async fn read_remote_facts(path: &std::path::Path) -> StoreResult<Option<RemoteFacts>> {
+        use crate::repo::StoreError;
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let options = super::options_for_check(path).map_err(StoreError::Unavailable)?;
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(super::map_error)?;
+        let read = async {
+            let has = |table: &'static str| {
+                let pool = &pool;
+                async move {
+                    let found: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    )
+                    .bind(table)
+                    .fetch_one(pool)
+                    .await
+                    .map_err(super::map_error)?;
+                    StoreResult::Ok(found > 0)
+                }
+            };
+            let mut facts = RemoteFacts::default();
+            if has("installation").await? {
+                facts.installation = sqlx::query_scalar("SELECT id FROM installation")
+                    .fetch_optional(&pool)
+                    .await
+                    .map_err(super::map_error)?;
+            }
+            if has("remote_instances").await? {
+                facts.open = fetch_list(
+                    sqlx::query(
+                        "SELECT id, backend, member_id, owner_name, owner_epoch, kind, space_id,
+                            version_id, spec_hash, run_id, bound_user_id, uid, nonce, state,
+                            started_at, asked_at, pod_uid, address, cert_fingerprint, image_id,
+                            trusted, authority, exit_code, exit_reason, ended_at, finish, reason,
+                            reason_detail, NULL AS sent_pod
+                         FROM remote_instances WHERE state <> 'closed'
+                         ORDER BY started_at, id",
+                    ),
+                    &pool,
+                    remote_from,
+                )
+                .await?;
+            }
+            Ok(Some(facts))
+        }
+        .await;
+        super::close_pool(&pool).await;
+        read
+    }
+}

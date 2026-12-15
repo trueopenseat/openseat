@@ -161,34 +161,62 @@ pub fn of_in(mountinfo: &[u8], path: &Path) -> Option<MountFacts> {
         }
     }
     let mount = best?;
-    let options: Vec<String> = mount
-        .mount_options
-        .split(',')
-        .chain(mount.super_options.split(','))
-        .filter(|option| !option.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let kind = kind_of(&mount.fs_type);
-    let nfs_major = (kind == Kind::Nfs)
-        .then(|| {
-            options
-                .iter()
-                .find_map(|option| {
-                    option
-                        .strip_prefix("vers=")
-                        .or_else(|| option.strip_prefix("nfsvers="))
-                })
-                .and_then(|version| version.split('.').next()?.parse().ok())
-                .or((mount.fs_type == "nfs4").then_some(4))
-        })
-        .flatten();
-    Some(MountFacts {
-        point: mount.point,
-        kind,
-        fs_type: mount.fs_type,
-        nfs_major,
-        options,
-    })
+    Some(MountFacts::from_parts(
+        mount.point,
+        &mount.fs_type,
+        &mount.mount_options,
+        &mount.super_options,
+    ))
+}
+
+impl MountFacts {
+    /// The facts of one line of a mount table, from its fields: also for
+    /// a mount that another machine's table names (a pod's agent reports
+    /// its own, stage 6 C29).
+    pub fn from_parts(
+        point: PathBuf,
+        fs_type: &str,
+        mount_options: &str,
+        super_options: &str,
+    ) -> MountFacts {
+        let options: Vec<String> = mount_options
+            .split(',')
+            .chain(super_options.split(','))
+            .filter(|option| !option.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let kind = kind_of(fs_type);
+        let nfs_major = (kind == Kind::Nfs)
+            .then(|| {
+                options
+                    .iter()
+                    .find_map(|option| {
+                        option
+                            .strip_prefix("vers=")
+                            .or_else(|| option.strip_prefix("nfsvers="))
+                    })
+                    .and_then(|version| version.split('.').next()?.parse().ok())
+                    .or((fs_type == "nfs4").then_some(4))
+            })
+            .flatten();
+        MountFacts {
+            point,
+            kind,
+            fs_type: fs_type.to_owned(),
+            nfs_major,
+            options,
+        }
+    }
+
+    /// Whether the mount has `option` among its own or its file system's.
+    pub fn has_option(&self, option: &str) -> bool {
+        self.has(option)
+    }
+
+    /// The value of an option written `key=value`.
+    pub fn option_value(&self, key: &str) -> Option<&str> {
+        self.value(key)
+    }
 }
 
 /// More lines for the table, given in this process: for the tests of

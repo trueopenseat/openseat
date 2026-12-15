@@ -92,6 +92,356 @@ pub enum DryRun {
     Unknown(String),
 }
 
+/// How the cluster answered a request the Hub's account made only to
+/// learn whether it may make it (C42).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RightAnswer {
+    Allowed,
+    /// Refused for the account's rights (`403`).
+    Refused,
+    /// Neither was shown: why.
+    Unknown(String),
+}
+
+/// One right of the Hub's account, asked for by a request (C42).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RightSeen {
+    /// What was asked, as the operator reads it.
+    pub what: String,
+    /// Whether the chart gives the right: one it gives must be allowed,
+    /// any other must be refused.
+    pub given: bool,
+    /// A right the chart gives only since a later release: an account
+    /// without it is of an older chart, which is said and is no fault.
+    pub newer: bool,
+    pub answer: RightAnswer,
+}
+
+/// One right to ask the cluster for (C42): where, the verb, the API
+/// group, the resource with its subresource, and one object's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RightAsked {
+    /// The namespace; empty for the whole cluster.
+    pub namespace: String,
+    /// The namespace as the operator reads it.
+    pub place: &'static str,
+    pub verb: &'static str,
+    pub group: &'static str,
+    /// `pods`, or `pods/exec`.
+    pub resource: &'static str,
+    pub name: String,
+    pub given: bool,
+    pub newer: bool,
+}
+
+impl RightAsked {
+    /// The right in words: `get secrets in the content namespace`.
+    pub fn what(&self) -> String {
+        if self.verb == "*" && self.resource == "*" {
+            return format!("do everything on every resource {}", self.place);
+        }
+        if self.verb == "*" {
+            return format!("do everything on {} {}", self.resource, self.place);
+        }
+        let named = if self.name.is_empty() {
+            String::new()
+        } else {
+            format!(" `{}`", self.name)
+        };
+        format!("{} {}{named} {}", self.verb, self.resource, self.place)
+    }
+
+    /// The review that asks for it.
+    pub fn review(&self) -> Value {
+        let (resource, subresource) = self.resource.split_once('/').unwrap_or((self.resource, ""));
+        json!({
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SelfSubjectAccessReview",
+            "spec": { "resourceAttributes": {
+                "namespace": self.namespace,
+                "verb": self.verb,
+                "group": self.group,
+                "resource": resource,
+                "subresource": subresource,
+                "name": self.name,
+            }},
+        })
+    }
+}
+
+/// Every right `check` asks for (C42, §1's table): those the chart
+/// gives, which must be allowed, and those it does not, which must be
+/// refused: no secrets, no logs, no exec, no nodes, no cluster-scoped
+/// object, no network rule to change, nothing outside the two
+/// namespaces. `own` is the Hub's own namespace and the name of its pod,
+/// where they are known.
+///
+/// The second part is a list of named rights, each asked by itself. It
+/// is not a proof of C42's "nothing else": a review answers for one
+/// verb on one resource, and no request lists what an account may do
+/// in every namespace. A right that is not in the list is not asked.
+pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked> {
+    const CORE: &str = "";
+    const NET: &str = "networking.k8s.io";
+    const RBAC: &str = "rbac.authorization.k8s.io";
+    let mut out = Vec::new();
+    let mut ask = |namespace: &str,
+                   place: &'static str,
+                   group: &'static str,
+                   resource: &'static str,
+                   name: &str,
+                   given: bool,
+                   verbs: &[&'static str]| {
+        for verb in verbs {
+            out.push(RightAsked {
+                namespace: namespace.to_owned(),
+                place,
+                verb,
+                group,
+                resource,
+                name: name.to_owned(),
+                given,
+                newer: false,
+            });
+        }
+    };
+    let here = "in the content namespace";
+    // What the chart gives.
+    ask(
+        content,
+        here,
+        CORE,
+        "pods",
+        "",
+        true,
+        &["create", "get", "list", "watch", "delete"],
+    );
+    ask(content, here, CORE, "events", "", true, &["list"]);
+    ask(
+        content,
+        here,
+        NET,
+        "networkpolicies",
+        "",
+        true,
+        &["get", "list"],
+    );
+    // What it does not.
+    ask(
+        content,
+        here,
+        CORE,
+        "pods",
+        "",
+        false,
+        &["update", "patch", "deletecollection"],
+    );
+    // Events are listed, to say why a pod did not start, and no more.
+    ask(
+        content,
+        here,
+        CORE,
+        "events",
+        "",
+        false,
+        &["get", "watch", "create"],
+    );
+    ask(
+        content,
+        here,
+        CORE,
+        "secrets",
+        "",
+        false,
+        &[
+            "get", "list", "watch", "create", "update", "patch", "delete",
+        ],
+    );
+    // A subresource is a right of its own: the role's `pods` gives none.
+    ask(
+        content,
+        here,
+        CORE,
+        "pods/status",
+        "",
+        false,
+        &["get", "update", "patch"],
+    );
+    ask(content, here, CORE, "pods/eviction", "", false, &["create"]);
+    ask(content, here, CORE, "pods/log", "", false, &["get"]);
+    for sub in ["pods/exec", "pods/attach", "pods/portforward"] {
+        // A web socket asks with `get`, the older protocol with `create`.
+        ask(content, here, CORE, sub, "", false, &["create", "get"]);
+    }
+    ask(
+        content,
+        here,
+        CORE,
+        "pods/ephemeralcontainers",
+        "",
+        false,
+        &["update", "patch"],
+    );
+    ask(
+        content,
+        here,
+        NET,
+        "networkpolicies",
+        "",
+        false,
+        &["create", "update", "patch", "delete", "deletecollection"],
+    );
+    ask(
+        content,
+        here,
+        CORE,
+        "configmaps",
+        "",
+        false,
+        &["get", "list"],
+    );
+    ask(
+        content,
+        here,
+        CORE,
+        "serviceaccounts/token",
+        "",
+        false,
+        &["create"],
+    );
+    ask(
+        content,
+        here,
+        RBAC,
+        "roles",
+        "",
+        false,
+        &["create", "update", "patch"],
+    );
+    ask(
+        content,
+        here,
+        RBAC,
+        "rolebindings",
+        "",
+        false,
+        &["create", "update", "patch"],
+    );
+    ask(content, here, "*", "*", "", false, &["*"]);
+    // The namespace's own object: read, and nothing else.
+    ask(
+        content,
+        "(the content namespace's own object)",
+        CORE,
+        "namespaces",
+        content,
+        false,
+        &["update", "patch", "delete"],
+    );
+    let cluster = "in the whole cluster";
+    ask(
+        "",
+        "of every namespace",
+        CORE,
+        "pods",
+        "",
+        false,
+        &["list", "create", "*"],
+    );
+    ask(
+        "",
+        "of every namespace",
+        CORE,
+        "secrets",
+        "",
+        false,
+        &["list"],
+    );
+    ask("", cluster, CORE, "nodes", "", false, &["get", "list"]);
+    // The kubelet's API, through the API server.
+    ask(
+        "",
+        cluster,
+        CORE,
+        "nodes/proxy",
+        "",
+        false,
+        &["get", "create"],
+    );
+    // `get` without a name: any namespace's object, not the one the
+    // chart's role names.
+    ask(
+        "",
+        cluster,
+        CORE,
+        "namespaces",
+        "",
+        false,
+        &["get", "list", "create"],
+    );
+    ask("", cluster, "*", "*", "", false, &["*"]);
+    ask(
+        "kube-system",
+        "in `kube-system`",
+        CORE,
+        "pods",
+        "",
+        false,
+        &["create", "*"],
+    );
+    ask(
+        "kube-system",
+        "in `kube-system`",
+        CORE,
+        "secrets",
+        "",
+        false,
+        &["get", "list"],
+    );
+    if let Some((own, pod)) = own {
+        let there = "in the Hub's own namespace";
+        ask(own, there, CORE, "secrets", "", false, &["get", "list"]);
+        if own != content {
+            ask(
+                own,
+                there,
+                CORE,
+                "pods",
+                "",
+                false,
+                // `get` without a name: the chart's role names the
+                // replicas (C42), so any other pod is refused.
+                &["get", "create", "list", "delete"],
+            );
+        }
+        if !pod.is_empty() {
+            ask(own, there, CORE, "pods", pod, true, &["get"]);
+        }
+    }
+    // The right to read the content namespace's own object (C45), which
+    // the chart gives since the release that reads its labels.
+    out.push(RightAsked {
+        namespace: content.to_owned(),
+        place: "(the content namespace's own object, for its labels)",
+        verb: "get",
+        group: CORE,
+        resource: "namespaces",
+        name: content.to_owned(),
+        given: true,
+        newer: true,
+    });
+    out
+}
+
+/// The content namespace's own object, as far as the Hub may read it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NamespaceSeen {
+    Read(Value),
+    /// The Hub's account has no right to read it.
+    NoRight,
+    Unknown(String),
+}
+
 /// What the establishment asks of the cluster beside pods.
 pub trait Facts: Send + Sync + 'static {
     /// The cluster's version, as it names itself.
@@ -111,6 +461,17 @@ pub trait Facts: Send + Sync + 'static {
     /// answer the Hub is not known to answer anyone, and a pod that
     /// cannot connect to it shows no rule.
     fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool>;
+    /// The rights of the Hub's account, each asked for by a request that
+    /// changes nothing (C42), for `check`. A stand-in that has no account
+    /// answers none.
+    fn rights(&self) -> BoxFuture<'_, Vec<RightSeen>> {
+        Box::pin(async { Vec::new() })
+    }
+    /// The content namespace's own object, for its labels and
+    /// annotations (C45), for `check`.
+    fn namespace(&self) -> BoxFuture<'_, NamespaceSeen> {
+        Box::pin(async { NamespaceSeen::Unknown("it was not asked for".to_owned()) })
+    }
 }
 
 /// Whether the admission rules are in force.
@@ -534,14 +895,40 @@ pub async fn probe_admission(
         }
     }
     open.dedup();
+    let refused = attempts.iter().any(|a| a.outcome == ProbeOutcome::Refused);
     let admission = if !open.is_empty() {
         Admission::NotEnforced(open)
     } else if let Some(why) = unknown {
         Admission::Unknown(why)
+    } else if !refused {
+        // Cases the cluster could not be asked decide nothing
+        // ([`not_askable`]): a rule is in force only where a pod that
+        // breaks one was refused beside the control.
+        Admission::Unknown(
+            "no pod that breaks a rule was refused: every case was one the cluster could not \
+             be asked, so nothing shows a rule in force"
+                .to_owned(),
+        )
     } else {
         Admission::Enforced
     };
     (admission, attempts)
+}
+
+/// Whether an attempt of the admission probes is one the cluster could
+/// not be asked at all: the API server refused the pod by itself, with
+/// or without the rule (a runtime class that does not exist, C70 (8)),
+/// or dropped the setting before admission. [`probe_admission`] lists
+/// such a case as not attempted and it decides nothing; `check` says it
+/// among what was not probed and counts no finding for it. The control
+/// (the pod that breaks no rule) is never one: without it nothing was
+/// asked.
+pub fn not_askable(attempt: &ProbeCheck) -> bool {
+    attempt.outcome == ProbeOutcome::NotAttempted
+        && attempt
+            .name
+            .strip_prefix("admission-")
+            .is_some_and(|case| case != "control")
 }
 
 /// What the sentence of §1 says when a rule is not in force.
@@ -641,6 +1028,22 @@ pub struct PodFindings {
     pub processes: Option<(u64, u64)>,
     /// Pods that were not shown gone: their ids are held until they are.
     pub lingering: usize,
+    /// What each probe pod that answered showed of itself: for `check`.
+    pub seen: Vec<PodSeen>,
+    /// The excluded ranges of the network policies, and how many
+    /// policies there were.
+    pub ranges: Vec<String>,
+}
+
+/// What one probe pod showed of where it ran (for `check`, C29, C49).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PodSeen {
+    pub pod: String,
+    /// The node it ran on, where the cluster named it.
+    pub node: Option<String>,
+    /// The mounts of the shared volume its agent reported: each an
+    /// object with `path`, `fstype`, `options` and `super_options`.
+    pub volume_mounts: Vec<Value>,
 }
 
 fn text(strings: &[&str]) -> Vec<String> {
@@ -1179,6 +1582,7 @@ pub async fn probe_pods(
     let api = facts.api_server();
     let all_ranges = excluded_ranges(policies);
     let root = probes.root_marker().to_string_lossy().into_owned();
+    found.ranges = all_ranges.clone();
 
     // The first instance: opened before the others, which try its agent.
     let mut a_probes = own_probes(probes, &a, &b);
@@ -1400,6 +1804,32 @@ pub async fn probe_pods(
                     labels.len()
                 ),
             );
+        }
+        // What each pod's agent reported of the volume's mounts: every
+        // mount beneath the pod's own directory of the volume.
+        for p in &pods {
+            let Some(opened) = p.opened.as_ref() else {
+                continue;
+            };
+            let place = probes.place(&p.pod.id);
+            let volume_mounts = opened
+                .report
+                .get("mounts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|m| {
+                    m.get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|path| std::path::Path::new(path).starts_with(&place))
+                })
+                .cloned()
+                .collect();
+            found.seen.push(PodSeen {
+                pod: p.pod.name.clone(),
+                node: opened.node.clone(),
+                volume_mounts,
+            });
         }
         // The others first, while the first instance's agent is there to
         // be tried; then the first.
@@ -2163,6 +2593,30 @@ struct State {
     key: Option<String>,
     /// A record that `establish_needed` took.
     adopted: Option<LastEstablished>,
+    /// What the last establishment saw beside the columns, for `check`.
+    seen: Option<Seen>,
+}
+
+/// What the last establishment saw beside the protections' columns, for
+/// `check` (piece 6.1-F). Nothing of it is recorded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Seen {
+    /// Whether the protections were taken from the Hub's record: no probe
+    /// pod ran then, and the rest of this is empty.
+    pub from_record: bool,
+    pub admission: Option<Admission>,
+    /// How many network policies the content namespace has; `None` when
+    /// they could not be listed.
+    pub policies: Option<usize>,
+    pub ranges: Vec<String>,
+    pub pods: Vec<PodSeen>,
+    /// The AppArmor label and mode the probe pods' agents reported.
+    pub label: Option<(String, String)>,
+    /// Why the profile stops content (C49 (6)).
+    pub apparmor: Option<String>,
+    pub fault: Option<ProbeFault>,
+    pub agent_image: Option<String>,
+    pub lingering: usize,
 }
 
 /// The protections of one backend: its probes, its record and what it
@@ -2207,7 +2661,9 @@ impl Protect {
             .unwrap_or(65_534);
         Protect {
             facts,
-            probes,
+            // No pod is made as an id whose claim is not this check's
+            // any more.
+            probes: super::probes::Claimed::over(probes, uids.clone()),
             uids,
             profile: profile.to_owned(),
             outside,
@@ -2319,6 +2775,32 @@ impl Protect {
                 open.join("; ")
             ),
         )))
+    }
+
+    /// What the last establishment saw beside the columns, for `check`.
+    pub fn seen(&self) -> Option<Seen> {
+        self.state().seen.clone()
+    }
+
+    /// The cluster's version as it was last read.
+    pub fn version(&self) -> Option<String> {
+        self.state().version.clone()
+    }
+
+    /// The configured AppArmor profile.
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    /// What the establishment asks of the cluster beside pods.
+    pub fn facts(&self) -> &Arc<dyn Facts> {
+        &self.facts
+    }
+
+    /// The attempts of the admission probes, as they were last made:
+    /// with a record taken there are no others.
+    pub fn admission_attempts(&self) -> Vec<ProbeCheck> {
+        self.state().admission_attempts.clone()
     }
 
     /// The single attempts of the last establishment.
@@ -2499,6 +2981,11 @@ impl Protect {
             state.observed = Vec::new();
             state.not_shown = Vec::new();
             state.admission_unknown = 0;
+            state.seen = Some(Seen {
+                from_record: true,
+                admission: Some(admission.clone()),
+                ..Seen::default()
+            });
             state.admission = Some((admission, Instant::now()));
             state.admission_attempts = admission_attempts;
             return;
@@ -2511,7 +2998,7 @@ impl Protect {
         // With a rule not in force the answer is known, and with the
         // rules not probed nothing a pod showed would be taken: no pod is
         // made for either.
-        let found = if admission == Admission::Enforced {
+        let mut found = if admission == Admission::Enforced {
             // The images' ids are inputs of the record.
             self.images.examine(held).await;
             // Four ids that no build and no other check holds and no
@@ -2589,7 +3076,20 @@ impl Protect {
             (Some(version), Some(policies)) if answered => self.key_of(version, policies),
             _ => None,
         };
+        let seen = Seen {
+            from_record: false,
+            admission: Some(admission.clone()),
+            policies: policies.as_ref().map(Vec::len),
+            ranges: policies.as_deref().map(excluded_ranges).unwrap_or_default(),
+            pods: std::mem::take(&mut found.seen),
+            label: found.label.clone(),
+            apparmor: found.apparmor.clone(),
+            fault: found.fault.clone(),
+            agent_image: found.agent_image.clone(),
+            lingering: found.lingering,
+        };
         let mut state = self.state();
+        state.seen = Some(seen);
         state.version = version;
         state.key = key;
         state.established = Some(reports);
@@ -2682,6 +3182,28 @@ impl KubeFacts {
             settings,
             layout,
         }
+    }
+}
+
+impl KubeFacts {
+    /// The namespace of the Hub's own pod, as its service account's
+    /// directory names it. `None` where the API is reached without one.
+    fn own_namespace(&self) -> Option<String> {
+        let super::client::Access::Tls {
+            token_file: Some(token),
+            ..
+        } = &self.client.config().access
+        else {
+            return None;
+        };
+        let text = std::fs::read_to_string(token.parent()?.join("namespace")).ok()?;
+        let name = text.trim();
+        let plain = !name.is_empty()
+            && name.len() <= 63
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        plain.then(|| name.to_owned())
     }
 }
 
@@ -2797,6 +3319,85 @@ impl Facts for KubeFacts {
                 tokio::time::timeout(CONTROL_WAIT, connecting).await,
                 Ok(Ok(_))
             )
+        })
+    }
+
+    /// Each right is asked for by a review of the account's own access
+    /// (`SelfSubjectAccessReview`), which needs no right of its own
+    /// beside the one every authenticated account has, changes nothing,
+    /// and answers by verb, resource and subresource: a right to `create
+    /// pods/exec` or to `get secrets` is seen as what it is, which no
+    /// request for something that is not there shows. Where the review
+    /// itself cannot be made, nothing is known of any right: one answer
+    /// says so, and `check` counts it.
+    fn rights(&self) -> BoxFuture<'_, Vec<RightSeen>> {
+        Box::pin(async move {
+            let own = self.own_namespace();
+            let pod = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+            let pod = pod.trim();
+            let own = own.as_deref().map(|own| (own, pod));
+            let asked = rights_asked(&self.settings.namespace, own);
+            let total = asked.len();
+            let mut seen = Vec::new();
+            for (nth, right) in asked.into_iter().enumerate() {
+                let answer = match self.client.review(&right.review()).await {
+                    Ok(answered) => {
+                        let status = &answered["status"];
+                        let allowed = status["allowed"].as_bool();
+                        let error = status["evaluationError"].as_str().unwrap_or("");
+                        match allowed {
+                            Some(true) => RightAnswer::Allowed,
+                            Some(false) if error.is_empty() => RightAnswer::Refused,
+                            Some(false) => RightAnswer::Unknown(format!(
+                                "the cluster could not evaluate it: {error}"
+                            )),
+                            None => RightAnswer::Unknown(
+                                "the review was answered without a verdict".to_owned(),
+                            ),
+                        }
+                    }
+                    Err(e) => {
+                        // The review cannot be made: nothing is known of
+                        // this right or of those after it.
+                        seen.push(RightSeen {
+                            what: format!(
+                                "{} (and the {} rights that would have been asked after it)",
+                                right.what(),
+                                total - nth - 1
+                            ),
+                            given: right.given,
+                            newer: right.newer,
+                            answer: RightAnswer::Unknown(format!(
+                                "the review of the account's own access \
+                                 (`selfsubjectaccessreviews.authorization.k8s.io`) could not be \
+                                 made: {e}"
+                            )),
+                        });
+                        break;
+                    }
+                };
+                seen.push(RightSeen {
+                    what: right.what(),
+                    given: right.given,
+                    newer: right.newer,
+                    answer,
+                });
+            }
+            seen
+        })
+    }
+
+    fn namespace(&self) -> BoxFuture<'_, NamespaceSeen> {
+        Box::pin(async move {
+            let target = format!("/api/v1/namespaces/{}", self.settings.namespace);
+            match self.client.get_object(&target).await {
+                Ok(object) => NamespaceSeen::Read(object),
+                Err(ApiError::Refused {
+                    refusal: Refusal::Forbidden,
+                    ..
+                }) => NamespaceSeen::NoRight,
+                Err(e) => NamespaceSeen::Unknown(e.to_string()),
+            }
         })
     }
 }
