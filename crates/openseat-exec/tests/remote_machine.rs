@@ -892,9 +892,12 @@ async fn a_pod_that_cannot_be_placed_ends_as_no_capacity_after_the_timeout() {
 /// What closes a row is a look that shows its pod gone, and a `get` by
 /// the pod's name is such a look whatever the lists are: the connection
 /// to an instance asks it when the agent cannot be reached. So the pod
-/// of the row is taken away only while the API answers nothing, and what
-/// is claimed is looked at while it still answers nothing: nothing here
-/// rests on how soon a connection notices that its pod is gone.
+/// of the row is taken away only while no `get` is answered: first under
+/// lists that are answered and cut, which then lack the row's pod and
+/// are all that could show it gone, then under an API that answers
+/// nothing. What is claimed is looked at while the fault still holds:
+/// nothing here rests on how soon a connection notices that its pod is
+/// gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreachable_api_or_a_cut_list_closes_and_deletes_nothing() {
     let f = fixture!();
@@ -933,13 +936,34 @@ async fn an_unreachable_api_or_a_cut_list_closes_and_deletes_nothing() {
     assert_eq!(f.cluster.pods().len(), 2, "the pod with no row is there");
     assert_eq!(row_of(&f, &j.instance_id).state, RemoteState::Ready);
 
-    // An API that does not answer, and the row's pod goes meanwhile: no
-    // list and no `get` shows it gone, so the row stays open.
+    // The row's pod goes while the lists are cut and no `get` is
+    // answered: the lists lack the pod now, and a cut list that lacks a
+    // pod does not show it gone, so the sweep closes no row by it; and
+    // it deletes nothing still.
+    f.cluster.set_faults(openseat_exec::host_pod::Faults {
+        incomplete_lists: true,
+        fail_get: true,
+        ..Default::default()
+    });
+    f.cluster.vanish(&pod_name(j.instance_id.as_str()));
+    settle_twice().await;
+    assert_eq!(
+        f.cluster.pods().len(),
+        1,
+        "the pod with no row is still there"
+    );
+    assert_eq!(
+        row_of(&f, &j.instance_id).state,
+        RemoteState::Ready,
+        "a cut list that lacks the row's pod closed the row"
+    );
+
+    // An API that does not answer: no list and no `get` shows the pod
+    // gone, so the row stays open.
     f.cluster.set_faults(openseat_exec::host_pod::Faults {
         unavailable: true,
         ..Default::default()
     });
-    f.cluster.vanish(&pod_name(j.instance_id.as_str()));
     settle_twice().await;
     assert_eq!(
         f.cluster.pods().len(),

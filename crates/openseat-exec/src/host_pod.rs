@@ -57,6 +57,9 @@ pub struct Faults {
     pub lose_next_create_answer: bool,
     /// Every call fails as an API that cannot be reached.
     pub unavailable: bool,
+    /// Every `get` of a pod by its name fails as an API that cannot be
+    /// reached, while the lists are answered.
+    pub fail_get: bool,
     /// Lists are cut: `complete` is false.
     pub incomplete_lists: bool,
     /// The pod is admitted with a container the plan lacks.
@@ -559,7 +562,7 @@ impl Cluster for HostPodCluster {
     ) -> BoxFuture<'a, std::result::Result<Option<Pod>, ClusterError>> {
         Box::pin(async move {
             let s = lock(&self.state);
-            if s.faults.unavailable {
+            if s.faults.unavailable || s.faults.fail_get {
                 return Err(ClusterError::Unavailable("the API does not answer".into()));
             }
             if s.faults.hide_pods {
