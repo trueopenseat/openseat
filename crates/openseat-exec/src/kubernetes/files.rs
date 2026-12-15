@@ -113,17 +113,32 @@ fn open_beneath(root: &Path, names: &[OsString]) -> io::Result<OwnedFd> {
     Ok(dir)
 }
 
+/// Whether the error is the system's refusal for want of rights: by its
+/// kind and its number, never by its words. The shim's walk keeps the
+/// kind of the call that failed.
 fn is_denied(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::PermissionDenied
         || matches!(
             e.raw_os_error().map(Errno::from_raw_os_error),
             Some(Errno::ACCESS | Errno::PERM)
         )
-        // The shim's walk says which call failed and with what, in words.
-        || {
-            let text = e.to_string();
-            text.contains("Permission denied") || text.contains("Operation not permitted")
-        }
+}
+
+fn remove_tree_now(root: &Path, names: &[OsString]) -> io::Result<Removal> {
+    let Some((last, parents)) = names.split_last() else {
+        return Ok(Removal::Gone);
+    };
+    let parent = match open_beneath(root, parents) {
+        Ok(parent) => parent,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Removal::Gone),
+        Err(e) => return Err(e),
+    };
+    let bound = walk::Bound::within(u64::MAX, u64::MAX, REMOVE_LIMIT);
+    match walk::remove_within(parent.as_fd(), last.as_os_str(), bound) {
+        Ok(()) => Ok(Removal::Gone),
+        Err(e) if is_denied(&e) => Ok(Removal::Denied(e.to_string())),
+        Err(e) => Err(e),
+    }
 }
 
 impl Volume {
@@ -229,24 +244,9 @@ impl Volume {
     pub async fn remove_tree(&self, path: &Path) -> io::Result<Removal> {
         let names = names_of(&self.root, path)?;
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let Some((last, parents)) = names.split_last() else {
-                return Ok(Removal::Gone);
-            };
-            let parent = match open_beneath(&root, parents) {
-                Ok(parent) => parent,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Removal::Gone),
-                Err(e) => return Err(e),
-            };
-            let bound = walk::Bound::within(u64::MAX, u64::MAX, REMOVE_LIMIT);
-            match walk::remove_within(parent.as_fd(), last.as_os_str(), bound) {
-                Ok(()) => Ok(Removal::Gone),
-                Err(e) if is_denied(&e) => Ok(Removal::Denied(e.to_string())),
-                Err(e) => Err(e),
-            }
-        })
-        .await
-        .map_err(io::Error::other)?
+        tokio::task::spawn_blocking(move || remove_tree_now(&root, &names))
+            .await
+            .map_err(io::Error::other)?
     }
 
     /// Removes the directory `path` if it is there and is **not** the
@@ -290,19 +290,21 @@ impl Volume {
     pub async fn writers(&self, path: &Path) -> io::Result<Vec<u32>> {
         let names = names_of(&self.root, path)?;
         let this = self.clone();
-        tokio::task::spawn_blocking(move || {
-            let top = match open_beneath(&this.root, &names) {
-                Ok(top) => top,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-                Err(e) => return Err(e),
-            };
-            let mut found = Vec::new();
-            let mut left = WRITERS_ENTRIES;
-            this.writers_in(top.as_fd(), 0, &mut found, &mut left);
-            Ok(found)
-        })
-        .await
-        .map_err(io::Error::other)?
+        tokio::task::spawn_blocking(move || this.writers_now(&names))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    fn writers_now(&self, names: &[OsString]) -> io::Result<Vec<u32>> {
+        let top = match open_beneath(&self.root, names) {
+            Ok(top) => top,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        let mut left = WRITERS_ENTRIES;
+        self.writers_in(top.as_fd(), 0, &mut found, &mut left);
+        Ok(found)
     }
 
     fn writers_in(&self, dir: BorrowedFd<'_>, depth: u32, found: &mut Vec<u32>, left: &mut usize) {
@@ -651,5 +653,85 @@ mod tests {
         std::fs::write(own.join("f"), b"x").unwrap();
         std::os::unix::fs::chown(own.join("f"), Some(v.hub_uid() + 7), None).unwrap();
         assert_eq!(v.writers(&own).await.unwrap(), vec![v.hub_uid() + 7]);
+    }
+
+    /// A refusal for want of rights is known by its kind or its number,
+    /// whatever its words; any other error is not one.
+    #[test]
+    fn a_denial_is_known_by_its_kind_and_not_by_its_words() {
+        assert!(is_denied(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot remove `x`: anything"
+        )));
+        assert!(is_denied(&io::Error::from(Errno::ACCESS)));
+        assert!(is_denied(&io::Error::from(Errno::PERM)));
+        assert!(!is_denied(&io::Error::other(
+            "cannot remove `Permission denied`: Operation not permitted"
+        )));
+        assert!(!is_denied(&io::Error::from(Errno::NOTEMPTY)));
+    }
+
+    /// The system's own refusal, where the host allows one: the Hub's
+    /// work done by a thread that is a user without root's rights, on a
+    /// tree in which another user took the group's rights away. The
+    /// removal is `Denied`, the other user is named as the writer, and
+    /// with the group's rights back the same removal is `Gone`.
+    #[test]
+    fn what_another_user_closed_is_denied_and_its_writer_is_named() {
+        use rustix::fs::{Gid, Uid};
+        if !rustix::process::getuid().is_root() {
+            eprintln!("skipped: only root can make files of two other users");
+            return;
+        }
+        const HUB: u32 = 61_001;
+        const WRITER: u32 = 61_002;
+        const GROUP: u32 = 61_000;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let own = |path: &Path, uid: u32, mode: u32| {
+            rustix::fs::chown(path, Some(Uid::from_raw(uid)), Some(Gid::from_raw(GROUP))).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let base = dir.path().join("volume");
+        let tree = base.join("tree");
+        let held = tree.join("held");
+        std::fs::create_dir_all(&held).unwrap();
+        own(&base, HUB, 0o2770);
+        std::fs::write(held.join("file"), b"x").unwrap();
+        std::fs::write(tree.join("plain"), b"x").unwrap();
+        own(&held.join("file"), WRITER, 0o600);
+        own(&tree.join("plain"), HUB, 0o640);
+        own(&held, WRITER, 0o700);
+        own(&tree, HUB, 0o2770);
+        let v = Volume::new(&base, HUB, GROUP);
+        let names = names_of(&base, &tree).unwrap();
+        // The ids of one thread only: the others stay root.
+        let as_hub = |work: Box<dyn FnOnce() + Send>| {
+            std::thread::spawn(move || {
+                rustix::thread::set_thread_groups(&[]).unwrap();
+                let gid = Gid::from_raw(GROUP);
+                rustix::thread::set_thread_res_gid(gid, gid, gid).unwrap();
+                let uid = Uid::from_raw(HUB);
+                rustix::thread::set_thread_res_uid(uid, uid, uid).unwrap();
+                work();
+            })
+            .join()
+            .unwrap();
+        };
+        let (root, n, vol) = (base.clone(), names.clone(), v.clone());
+        as_hub(Box::new(move || {
+            let denied = remove_tree_now(&root, &n).unwrap();
+            assert!(matches!(denied, Removal::Denied(_)), "{denied:?}");
+            assert_eq!(vol.writers_now(&n).unwrap(), vec![WRITER]);
+        }));
+        assert!(held.join("file").exists());
+        // What a maintenance pod does as the writer: the group's rights
+        // back.
+        own(&held, WRITER, 0o770);
+        let (root, n) = (base.clone(), names);
+        as_hub(Box::new(move || {
+            assert_eq!(remove_tree_now(&root, &n).unwrap(), Removal::Gone);
+        }));
+        assert!(!tree.exists());
     }
 }

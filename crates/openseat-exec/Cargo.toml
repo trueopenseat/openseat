@@ -60,7 +60,9 @@ yamux.workspace = true
 # The tests of the remote kind's pieces run the agent in process.
 openseat-exec = { path = ".", features = ["host-pod"] }
 tempfile.workspace = true
-rustix.workspace = true
+# `thread`: a test does the Hub's work on the volume as a thread without
+# root's rights (6.1-D3).
+rustix = { workspace = true, features = ["thread"] }
 # The paused clock: a lost create's time limit passes without the wait.
 tokio = { workspace = true, features = ["test-util"] }
 
