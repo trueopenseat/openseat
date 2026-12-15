@@ -280,14 +280,19 @@ impl UidClaims {
     /// another holder's, which stays.
     ///
     /// **Not safe between two Hub processes** (release 1 runs one, and
-    /// the chart refuses more). Three gaps are open, and piece 6.3 must
-    /// close them before a second process shares a backend:
+    /// the chart refuses more; `openseat-hub check` beside a running Hub
+    /// is a second process on the same claims). What is done, and what
+    /// stays open for piece 6.3:
     ///
-    /// 1. The claim is read and then unlinked, in two steps. Between
-    ///    them another process may give the same claim back and a
-    ///    [`UidClaims::take`] may claim the id again: the unlink then
-    ///    removes the new holder's claim, and the id is free while a
-    ///    build or a check holds it.
+    /// 1. The claim is opened, read, and looked at once more by its
+    ///    name immediately before it is unlinked: the name must still be
+    ///    the file that was read (the same device and inode), so a claim
+    ///    that was given back and taken again in between is another
+    ///    file, and stays. **The window that remains** is between that
+    ///    last look and the unlink, two system calls of one process:
+    ///    another process that removes this claim and takes the id again
+    ///    exactly there loses its new claim. Nothing a single process
+    ///    can do closes it; a lock that both processes take would.
     /// 2. An `emptying` claim (a maintenance pod that empties a tree as
     ///    a build's id) is known as being taken only in the process
     ///    that made it. Another process's housekeeping gives it back
@@ -295,21 +300,87 @@ impl UidClaims {
     ///    pod is listed as the id, which is so before the pod is made
     ///    and between two tries.
     /// 3. A check of another process is taken to exist until its claim
-    ///    is as old as a check pod may become (15 minutes), counted
-    ///    from when the claim was made and never refreshed: a check
-    ///    that is still running after that, between two of its pods,
-    ///    loses its id to the other process's housekeeping.
+    ///    is as old as a check pod may become (15 minutes), counted from
+    ///    the claim's time, which the check refreshes before each pod it
+    ///    makes as the id ([`UidClaims::refresh_check`]); a check that
+    ///    finds its claim gone, or another holder's, makes no pod as the
+    ///    id. What stays open: a check that makes no pod for 15 minutes
+    ///    and whose claim is given back and taken again between its
+    ///    refresh and the creation of its pod.
     pub async fn give(&self, uid: u32, holder: &str) -> io::Result<bool> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
         let (path, holder) = (self.path(uid), holder.to_owned());
-        files::call(move || match std::fs::read_to_string(&path) {
-            Ok(text) if text == holder => match std::fs::remove_file(&path) {
+        files::call(move || {
+            let mut file = match std::fs::File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(e),
+            };
+            let mut text = String::new();
+            match file.read_to_string(&mut text) {
+                Ok(_) => {}
+                // A claim that cannot be read names nobody.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            if text != holder {
+                return Ok(false);
+            }
+            let read = file.metadata()?;
+            // The last look: the name is still the file that was read.
+            match std::fs::symlink_metadata(&path) {
+                Ok(now) if now.dev() == read.dev() && now.ino() == read.ino() => {}
+                // Another claim under the name now: its holder's.
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(e),
+            }
+            match std::fs::remove_file(&path) {
                 Ok(()) => Ok(true),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
                 Err(e) => Err(e),
-            },
-            Ok(_) => Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(e),
+            }
+        })
+        .await
+    }
+
+    /// Sets the time of the claim of `uid` to now, when the claim is a
+    /// check's of this process: the 15 minutes another process's
+    /// housekeeping leaves a check's claim alone are counted from this
+    /// time ([`Claim::age`]). A check calls it before each pod it makes
+    /// as the id. `false` when the claim is gone or another holder's:
+    /// the id is no longer this check's, and no pod may be made as it.
+    pub async fn refresh_check(&self, uid: u32) -> io::Result<bool> {
+        use std::io::Read;
+        let (path, process) = (self.path(uid), self.process.clone());
+        files::call(move || {
+            let mut file = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            let mut text = String::new();
+            match file.read_to_string(&mut text) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(false),
+                Err(e) => return Err(e),
+            }
+            let own = text
+                .strip_prefix(CHECK_HOLDER)
+                .and_then(|rest| rest.split_once(':'))
+                .is_some_and(|(of, _)| of == process);
+            if !own {
+                return Ok(false);
+            }
+            // The file that was read, by its handle: never another claim
+            // that took the name meanwhile.
+            file.set_modified(std::time::SystemTime::now())?;
+            Ok(true)
         })
         .await
     }
@@ -376,6 +447,54 @@ mod tests {
 
     fn none() -> BTreeSet<u32> {
         BTreeSet::new()
+    }
+
+    /// [M4] A check refreshes its claim before each pod: the claim's age
+    /// is counted from then. A claim that is gone, or that another
+    /// holder took meanwhile, is not refreshed, and `give` leaves the
+    /// other holder's claim.
+    #[tokio::test]
+    async fn a_check_refreshes_its_claim_and_never_another_holders() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = UidClaims::new(dir.path().join("claims"), (170_000, 170_002));
+        let hub = UidClaims::new(dir.path().join("claims"), (170_000, 170_002));
+        let held = check
+            .take_for_check("probes", &none())
+            .await
+            .unwrap()
+            .unwrap();
+        let path = dir.path().join("claims").join("uid-170000");
+        // The claim was made twenty minutes ago.
+        let old = std::time::SystemTime::now() - Duration::from_secs(20 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let age = |claims: Vec<Claim>| claims[0].age;
+        assert!(age(hub.claims().await.unwrap()) >= Duration::from_secs(19 * 60));
+        assert!(check.refresh_check(170_000).await.unwrap());
+        assert!(
+            age(hub.claims().await.unwrap()) < Duration::from_secs(60),
+            "the claim's time was not refreshed"
+        );
+        // Another process's check is not this one's to refresh.
+        assert!(!hub.refresh_check(170_000).await.unwrap());
+        // The other process's housekeeping gives the claim back, and a
+        // build takes the id.
+        assert!(hub.give(170_000, held.holder()).await.unwrap());
+        let build = hub.take("key-build", &none()).await.unwrap().unwrap();
+        assert_eq!(build.uid(), 170_000);
+        // The check finds that the id is no longer its own, and its
+        // `give` leaves the build's claim.
+        assert!(!check.refresh_check(170_000).await.unwrap());
+        assert!(!check.give(170_000, held.holder()).await.unwrap());
+        let claims = hub.claims().await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].holder, "key-build");
+        // A claim that is not there is not refreshed either.
+        assert!(!check.refresh_check(170_001).await.unwrap());
     }
 
     /// Two handles on one directory are two Hub processes: an id one of

@@ -540,6 +540,47 @@ else
     bad "the Hub's service account has the rights of C42 and no more" "$wrong"
 fi
 
+# The content namespace's own object (C45, for `openseat-hub check`, which
+# reads its labels): `get` of that one namespace by its name, given by a
+# Role in the namespace itself, and nothing else of any namespace.
+wrong=
+can no list namespaces default
+can no watch namespaces default
+for verb in update patch delete; do
+    got=$(kc auth can-i "$verb" "namespace/$ns_content" -n "$ns_content" --as="$sa" 2>/dev/null | head -n 1)
+    [ "$got" = no ] || wrong="$wrong [no expected: $verb namespace/$ns_content, got ${got:-nothing}]"
+done
+# The review names the namespace, as the API server does for the request
+# itself (`GET /api/v1/namespaces/<name>` is a request in that namespace):
+# without it only cluster-wide bindings would be asked.
+got=$(kc auth can-i get "namespace/$ns_content" -n "$ns_content" --as="$sa" 2>/dev/null | head -n 1)
+[ "$got" = yes ] || wrong="$wrong [yes expected: get namespace/$ns_content, got ${got:-nothing}]"
+got_ns=$(kc --as="$sa" get namespace "$ns_content" -o name 2>&1)
+case "$got_ns" in
+"namespace/$ns_content") ;;
+*) wrong="$wrong [get of the content namespace's own object is refused: $(first_line "$got_ns")]" ;;
+esac
+got_ns=$(kc --as="$sa" get namespace "$ns_hub" -o name 2>&1)
+case "$got_ns" in
+*Forbidden*) ;;
+*) wrong="$wrong [get of the Hub's own namespace's object is not refused]" ;;
+esac
+got_ns=$(kc --as="$sa" get namespaces -o name 2>&1)
+case "$got_ns" in
+*Forbidden*) ;;
+*) wrong="$wrong [a list of the namespaces is not refused]" ;;
+esac
+got_ns=$(kc --as="$sa" label namespace "$ns_content" openseat-chart-tests=x --dry-run=server 2>&1)
+case "$got_ns" in
+*Forbidden*) ;;
+*) wrong="$wrong [a label on the content namespace is not refused]" ;;
+esac
+if [ -z "$wrong" ]; then
+    ok "the Hub's account reads the content namespace's own object, and nothing else of a namespace"
+else
+    bad "the Hub's account reads the content namespace's own object, and nothing else of a namespace" "$wrong"
+fi
+
 # --- The admission rules ----------------------------------------------------------
 admitted "a pod that meets every rule is admitted (administrator)" admin v_good
 admitted "a pod that meets every rule is admitted (the Hub's account)" hub v_good

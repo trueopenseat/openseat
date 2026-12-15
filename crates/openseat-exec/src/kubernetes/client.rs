@@ -641,6 +641,24 @@ impl ApiClient {
         }
     }
 
+    /// One object by its path, for what the kind reads beside pods (the
+    /// content namespace's own object, for `check`).
+    pub async fn get_object(&self, target: &str) -> Result<Value, ApiError> {
+        self.object(Method::GET, target, None).await
+    }
+
+    /// Asks the API what the account itself may do: a
+    /// `SelfSubjectAccessReview`, which every authenticated account may
+    /// create by default and which makes nothing. The answered object.
+    pub async fn review(&self, review: &Value) -> Result<Value, ApiError> {
+        self.object(
+            Method::POST,
+            "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            Some(review),
+        )
+        .await
+    }
+
     /// Creates a pod and answers it as admitted. With `dry_run` nothing is
     /// kept: admission runs all the same (U-E6).
     pub async fn create_pod(&self, pod: &Value, dry_run: bool) -> Result<Value, ApiError> {

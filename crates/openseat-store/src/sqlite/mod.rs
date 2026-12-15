@@ -36,6 +36,7 @@ mod spaces;
 mod variants;
 
 pub use events::EventWriter;
+pub use remote::RemoteFacts;
 pub use safeguards::SafeguardFacts;
 
 use crate::model::Millis;
