@@ -33,6 +33,7 @@ pub mod fake_remote;
 pub mod host_pod;
 pub mod hub_dir;
 pub mod kinds;
+pub mod kubernetes;
 pub mod logs;
 pub mod podman;
 pub mod probe;

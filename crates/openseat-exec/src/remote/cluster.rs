@@ -6,6 +6,7 @@ use crate::backend::BoxFuture;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// The label with the installation's id.
 pub const LABEL_INSTALLATION: &str = "openseat.io/installation";
@@ -79,6 +80,10 @@ pub struct PodPlan {
     pub log_dir: PathBuf,
     pub shape: PodShape,
     pub expected: Expected,
+    /// What a cluster of real pods must know beside the above (6.1-C): the
+    /// image, the sizes and the directories of the volume. The host-pod
+    /// kind of the tests has none.
+    pub content: Option<Arc<crate::kubernetes::Content>>,
 }
 
 /// What a container ended with, from the pod's status (C31).
@@ -107,6 +112,45 @@ pub struct Pod {
     pub shape: PodShape,
     /// Why the cluster has not started it, if it says (a pending pod).
     pub waiting: Option<Waiting>,
+    /// The node it was placed on, once it is.
+    pub node: Option<String>,
+    /// The application image's id as the node reports it (C58): the
+    /// `image` field of the container's status, never `imageID`.
+    pub image_id: Option<String>,
+    /// Why the cluster ended the pod as a whole, or will never run it.
+    pub failure: Option<PodFailure>,
+    /// Whether the cluster is deleting it.
+    pub deleting: bool,
+    /// The object as the cluster answered it, where the cluster has
+    /// objects: what [`Cluster::differences`] compares (C28).
+    pub object: Option<Arc<serde_json::Value>>,
+}
+
+/// Why the cluster ended a pod as a whole, or will never run it (§6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PodFailure {
+    /// To free a node or for the node's sake: `backend.pod_evicted`.
+    Evicted(String),
+    /// For exceeding its own memory or storage: the instance's own fault,
+    /// as on other backends.
+    OverOwnLimit(String),
+    /// The node cannot run it as planned (the AppArmor profile is not
+    /// loaded there): `backend.runtime_unavailable`. The text names the
+    /// node.
+    Runtime(String),
+    /// Anything else the cluster says.
+    Other(String),
+}
+
+impl PodFailure {
+    pub fn detail(&self) -> &str {
+        match self {
+            PodFailure::Evicted(m)
+            | PodFailure::OverOwnLimit(m)
+            | PodFailure::Runtime(m)
+            | PodFailure::Other(m) => m,
+        }
+    }
 }
 
 /// Why a pod waits.
@@ -118,6 +162,8 @@ pub enum Waiting {
     ImagePull(String),
     /// Its AppArmor profile is not on the node.
     Runtime(String),
+    /// A directory of the volume cannot be mounted.
+    Volume(String),
 }
 
 /// The pods that carry the Hub's labels. `complete` is false for a list
@@ -139,6 +185,8 @@ pub enum ClusterError {
     Unavailable(String),
     /// A pod's UID was not the one asked for.
     Changed,
+    /// The namespace's quota has no room for the pod.
+    Quota(String),
 }
 
 impl std::fmt::Display for ClusterError {
@@ -148,6 +196,7 @@ impl std::fmt::Display for ClusterError {
             ClusterError::Exists => f.write_str("a pod of that name exists"),
             ClusterError::Unavailable(m) => write!(f, "the cluster does not answer: {m}"),
             ClusterError::Changed => f.write_str("the pod is not the one asked for"),
+            ClusterError::Quota(m) => write!(f, "the cluster's quota has no room: {m}"),
         }
     }
 }
@@ -173,6 +222,16 @@ pub trait Cluster: Send + Sync + 'static {
         name: &'a str,
         uid: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ClusterError>>;
+    /// C28: every field in which the pod differs from the plan, by name;
+    /// none when it is as planned. A cluster that keeps objects compares
+    /// the object; the others compare the shape.
+    fn differences(&self, plan: &PodPlan, pod: &Pod) -> Vec<String> {
+        if pod.shape == plan.shape {
+            Vec::new()
+        } else {
+            vec!["the pod's containers, volumes or user".to_owned()]
+        }
+    }
 }
 
 /// The pod's name for an instance.

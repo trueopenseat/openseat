@@ -9,7 +9,7 @@
 use super::authority::{Authorities, HubCredentials};
 use super::cluster::{
     Cluster, ClusterError, LABEL_BACKEND, LABEL_INSTALLATION, LABEL_INSTANCE, LABEL_OWNER, Pod,
-    PodPlan, Waiting,
+    PodFailure, PodPlan, Waiting,
 };
 use super::link::{AgentLink, LinkError, LinkParams, Msg, backoff, error_code, error_message};
 use super::records::{Holders, RemoteRecords};
@@ -949,10 +949,16 @@ impl Shared {
             return Some(why);
         }
         match self.cluster.get(&plan.name).await {
-            Ok(Some(pod)) if pod.shape != plan.shape => Some(format!(
-                "{}: the pod differs from the plan",
-                reason::POD_MUTATED
-            )),
+            Ok(Some(pod)) => {
+                let differs = self.cluster.differences(&plan, &pod);
+                (!differs.is_empty()).then(|| {
+                    format!(
+                        "{}: the pod differs from the plan: {}",
+                        reason::POD_MUTATED,
+                        differs.join("; ")
+                    )
+                })
+            }
             _ => None,
         }
     }
@@ -1434,6 +1440,9 @@ impl Remote {
             Err(ClusterError::Refused(m)) => {
                 return Err(sh.abort(&row, reason::FORBIDDEN, &m).await);
             }
+            Err(ClusterError::Quota(m)) => {
+                return Err(sh.abort(&row, reason::NO_CAPACITY, &m).await);
+            }
             Err(e @ (ClusterError::Exists | ClusterError::Unavailable(_))) => {
                 match sh.cluster.get(&name).await {
                     Ok(Some(p))
@@ -1460,14 +1469,13 @@ impl Remote {
         };
         sh.crash_check(CrashPoint::AfterCreate)?;
         // C28: the pod as admitted against the plan, before anything secret.
-        if pod.shape != plan.shape {
-            return Err(sh
-                .abort(
-                    &row,
-                    reason::POD_MUTATED,
-                    "the admitted pod differs from the plan",
-                )
-                .await);
+        let differs = sh.cluster.differences(&plan, &pod);
+        if !differs.is_empty() {
+            let why = format!(
+                "the admitted pod differs from the plan: {}",
+                differs.join("; ")
+            );
+            return Err(sh.abort(&row, reason::POD_MUTATED, &why).await);
         }
         row.pod_uid = Some(pod.uid.clone());
         row.address = pod.address.map(|a| a.to_string());
@@ -1483,6 +1491,13 @@ impl Remote {
             if last.address.is_some() && last.agent_running {
                 break;
             }
+            if let Some(f) = &last.failure {
+                let why = match f {
+                    PodFailure::Evicted(_) => reason::POD_EVICTED,
+                    _ => reason::RUNTIME_UNAVAILABLE,
+                };
+                return Err(sh.abort(&row, why, f.detail()).await);
+            }
             if let Some(t) = &last.terminated {
                 let why = format!("the pod ended with {} before it answered", t.code);
                 return Err(sh.abort(&row, reason::RUNTIME_UNAVAILABLE, &why).await);
@@ -1492,6 +1507,7 @@ impl Remote {
                     Some(Waiting::Unschedulable(m)) => (reason::NO_CAPACITY, m.clone()),
                     Some(Waiting::ImagePull(m)) => (reason::IMAGE_MISSING, m.clone()),
                     Some(Waiting::Runtime(m)) => (reason::RUNTIME_UNAVAILABLE, m.clone()),
+                    Some(Waiting::Volume(m)) => (reason::VOLUME_MISMATCH, m.clone()),
                     None => (
                         reason::RUNTIME_UNAVAILABLE,
                         "the pod did not start in time".to_owned(),

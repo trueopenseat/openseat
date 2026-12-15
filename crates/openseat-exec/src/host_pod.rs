@@ -230,6 +230,11 @@ impl HostPodCluster {
             terminated: None,
             shape,
             waiting: None,
+            node: None,
+            image_id: None,
+            failure: None,
+            deleting: false,
+            object: None,
         };
         if let Some(why) = faults.unschedulable {
             pod.waiting = Some(Waiting::Unschedulable(why));
@@ -599,6 +604,7 @@ impl HostPodBackend {
                 uid: Some(uid),
                 ..Default::default()
             },
+            content: None,
         }
     }
 }

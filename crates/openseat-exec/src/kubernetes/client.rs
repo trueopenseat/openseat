@@ -1,0 +1,992 @@
+//! The client of the cluster's API (C42, C60), on the Hub's own HTTP
+//! stack.
+//!
+//! * **Who it is.** Inside a cluster: the API's address from the
+//!   environment, the cluster's authority from the service account's
+//!   directory, and the account's token, which is **read from its file
+//!   again at every request**: the kubelet writes a new one in place long
+//!   before the old one ends (U-E9).
+//! * **Lists** are read in pages of 250 until the continuation ends. A
+//!   list whose page failed, or whose continuation the API refused as
+//!   expired, is *unknown*: it is answered as incomplete, never as the
+//!   pods read so far (C35).
+//! * **Watches** start from a list's version, ask for bookmarks, and
+//!   carry on from the last version seen. "Too old" comes in two forms,
+//!   an HTTP `410` and an `ERROR` event holding `410 Expired` inside an
+//!   HTTP `200` (C60); both start again from a list, and so does every
+//!   watch after a restart of the API server.
+//! * **Deletes** carry the UID they expect; a pod of another UID is not
+//!   deleted.
+//!
+//! A request that is not safe to send twice (a create) uses a connection
+//! of its own and is never sent again: whether it was received is found
+//! out by a `get` of the pod's name (§6).
+
+use super::mapping::pod_of;
+use crate::remote::cluster::Pod;
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::client::conn::http1::{self, SendRequest};
+use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, USER_AGENT};
+use hyper::{Method, Request};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::net::TcpStream;
+
+/// Where a pod finds its service account (the cluster's own convention).
+pub const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+/// The size of a list's page (§2 "Sizes").
+pub const PAGE: u32 = 250;
+/// The most pages one list reads: beyond it the list is unknown.
+const MAX_PAGES: u32 = 400;
+/// The largest answer that is read. One beyond it settles nothing.
+const MAX_BODY: usize = 256 * 1024 * 1024;
+/// The largest event of a watch: one pod object, with room.
+const MAX_EVENT: usize = 8 * 1024 * 1024;
+/// Connections kept for the next request.
+const IDLE: usize = 4;
+
+/// How the API is reached.
+#[derive(Clone, Debug)]
+pub struct ApiConfig {
+    pub host: String,
+    pub port: u16,
+    /// The file with the authority that signed the API's certificate.
+    /// `None`: plain HTTP, for a local proxy of the API and for tests.
+    pub ca_file: Option<PathBuf>,
+    /// The file with the account's token, read again at each request.
+    pub token_file: Option<PathBuf>,
+    /// The namespace of the pods.
+    pub namespace: String,
+    /// From the start of a request to the end of its answer.
+    pub request_timeout: Duration,
+    /// How long the API is asked to keep a watch open.
+    pub watch_seconds: u32,
+    pub page: u32,
+    /// The first wait after a list or a watch failed; it doubles up to
+    /// `retry_max`.
+    pub retry: Duration,
+    pub retry_max: Duration,
+}
+
+impl ApiConfig {
+    /// The API as a pod of the cluster reaches it, for the pods of
+    /// `namespace`.
+    pub fn in_cluster(namespace: &str) -> Result<ApiConfig, ApiError> {
+        let host = std::env::var("KUBERNETES_SERVICE_HOST").map_err(|_| {
+            ApiError::Transport(
+                "KUBERNETES_SERVICE_HOST is not set: the Hub does not run in a cluster".into(),
+            )
+        })?;
+        let port = std::env::var("KUBERNETES_SERVICE_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(443);
+        Ok(ApiConfig::with_account(
+            &host,
+            port,
+            Path::new(SERVICE_ACCOUNT_DIR),
+            namespace,
+        ))
+    }
+
+    /// The API at `host`, with the token and the authority of a service
+    /// account's directory.
+    pub fn with_account(host: &str, port: u16, account: &Path, namespace: &str) -> ApiConfig {
+        ApiConfig {
+            host: host.to_owned(),
+            port,
+            ca_file: Some(account.join("ca.crt")),
+            token_file: Some(account.join("token")),
+            namespace: namespace.to_owned(),
+            request_timeout: Duration::from_secs(30),
+            watch_seconds: 240,
+            page: PAGE,
+            retry: Duration::from_secs(1),
+            retry_max: Duration::from_secs(30),
+        }
+    }
+
+    /// The API over plain HTTP with no token: a local proxy, and tests.
+    pub fn plain(host: &str, port: u16, namespace: &str) -> ApiConfig {
+        ApiConfig {
+            ca_file: None,
+            token_file: None,
+            ..ApiConfig::with_account(host, port, Path::new("/"), namespace)
+        }
+    }
+}
+
+/// The ways the API refuses a request. Each has its reason of §6
+/// ([`Refusal::code`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// `401`: the token is not accepted.
+    Unauthorized,
+    /// `403`: the Hub's rights, an admission rule or the Pod Security
+    /// level.
+    Forbidden,
+    /// `403` with "exceeded quota": the namespace has no room.
+    Quota,
+    /// `404`.
+    NotFound,
+    /// `409 AlreadyExists`.
+    Exists,
+    /// `409 Conflict`: a precondition did not hold (the UID of a delete).
+    Conflict,
+    /// `410`: a continuation or a version is too old.
+    Expired,
+    /// `422`: the API's own validation.
+    Invalid,
+    /// `413`: the object is too large.
+    TooLarge,
+    /// `400`, `405`, `406`, `415`: the request itself.
+    BadRequest,
+    /// `429`.
+    Throttled,
+    /// `500` and above.
+    Server,
+    /// Any other status.
+    Other,
+}
+
+impl Refusal {
+    pub const ALL: [Refusal; 13] = [
+        Refusal::Unauthorized,
+        Refusal::Forbidden,
+        Refusal::Quota,
+        Refusal::NotFound,
+        Refusal::Exists,
+        Refusal::Conflict,
+        Refusal::Expired,
+        Refusal::Invalid,
+        Refusal::TooLarge,
+        Refusal::BadRequest,
+        Refusal::Throttled,
+        Refusal::Server,
+        Refusal::Other,
+    ];
+
+    /// The kind of a refusal, from the HTTP status and the `Status`
+    /// object's reason and message.
+    pub fn classify(status: u16, reason: &str, message: &str) -> Refusal {
+        match status {
+            401 => Refusal::Unauthorized,
+            403 if message.contains("exceeded quota") => Refusal::Quota,
+            403 => Refusal::Forbidden,
+            404 => Refusal::NotFound,
+            409 if reason == "AlreadyExists" => Refusal::Exists,
+            409 => Refusal::Conflict,
+            410 => Refusal::Expired,
+            413 => Refusal::TooLarge,
+            422 => Refusal::Invalid,
+            400 | 405 | 406 | 415 => Refusal::BadRequest,
+            429 => Refusal::Throttled,
+            500.. => Refusal::Server,
+            _ => Refusal::Other,
+        }
+    }
+}
+
+/// A call that did not give what was asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApiError {
+    /// The API answered, and refused.
+    Refused {
+        refusal: Refusal,
+        status: u16,
+        /// The `Status` object's reason (`Forbidden`, `Expired`, ...).
+        reason: String,
+        message: String,
+    },
+    /// No answer, or one that settles nothing: the connection, the time
+    /// limit, the token's file, a body that is not what was asked for.
+    Transport(String),
+}
+
+impl ApiError {
+    /// Whether a list or a watch must start again from a new list.
+    pub fn is_expired(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Refused {
+                refusal: Refusal::Expired,
+                ..
+            }
+        )
+    }
+
+    fn of_status(status: u16, body: &[u8]) -> ApiError {
+        let parsed: Option<Value> = serde_json::from_slice(body).ok();
+        let field = |name: &str| {
+            parsed
+                .as_ref()
+                .and_then(|v| v.get(name))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let reason = field("reason");
+        let mut message = field("message");
+        if message.is_empty() {
+            message = String::from_utf8_lossy(body.get(..body.len().min(300)).unwrap_or(body))
+                .trim()
+                .to_owned();
+        }
+        ApiError::Refused {
+            refusal: Refusal::classify(status, &reason, &message),
+            status,
+            reason,
+            message,
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApiError::Refused {
+                status,
+                reason,
+                message,
+                ..
+            } => write!(f, "the cluster's API answered {status} {reason}: {message}"),
+            ApiError::Transport(m) => write!(f, "the cluster's API does not answer: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+fn transport(what: &str, e: impl std::fmt::Display) -> ApiError {
+    ApiError::Transport(format!("{what}: {e}"))
+}
+
+/// A list as far as it was read.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub items: Vec<Value>,
+    /// Whether every page was read. `false`: the list is unknown, and
+    /// `items` is not what the cluster holds.
+    pub complete: bool,
+    /// The version the list was read at: where a watch starts.
+    pub version: Option<String>,
+    /// How many requests it took.
+    pub pages: u32,
+    /// Why it is not complete.
+    pub why: Option<String>,
+}
+
+/// One event of a watch.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WatchEvent {
+    Added(Value),
+    Modified(Value),
+    Deleted(Value),
+    /// The version the watch has reached, with nothing changed.
+    Bookmark(String),
+    /// The second form of "too old" (C60): an `ERROR` event with `410`
+    /// inside an HTTP `200`.
+    TooOld(String),
+}
+
+type Sender = SendRequest<Full<Bytes>>;
+
+/// The client. One per backend; it is shared.
+pub struct ApiClient {
+    cfg: ApiConfig,
+    idle: Mutex<Vec<Sender>>,
+}
+
+/// Percent-encodes a query value.
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A label selector for pods that carry every one of `labels`.
+pub fn selector(labels: &[(&str, &str)]) -> String {
+    labels
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+async fn read_body(mut body: Incoming, limit: usize) -> Result<Bytes, ApiError> {
+    let mut all = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| transport("the answer was cut", e))?;
+        if let Some(data) = frame.data_ref() {
+            if all.len() + data.len() > limit {
+                return Err(ApiError::Transport(format!(
+                    "the answer is larger than {limit} bytes"
+                )));
+            }
+            all.extend_from_slice(data);
+        }
+    }
+    Ok(Bytes::from(all))
+}
+
+impl ApiClient {
+    pub fn new(cfg: ApiConfig) -> ApiClient {
+        ApiClient {
+            cfg,
+            idle: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn config(&self) -> &ApiConfig {
+        &self.cfg
+    }
+
+    fn pods_path(&self) -> String {
+        format!("/api/v1/namespaces/{}/pods", encode(&self.cfg.namespace))
+    }
+
+    fn take_idle(&self) -> Option<Sender> {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    }
+
+    fn keep(&self, sender: Sender) {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < IDLE {
+            idle.push(sender);
+        }
+    }
+
+    /// A new connection. The authority's file is read each time, so a
+    /// replaced authority is used from the next connection on.
+    async fn connect(&self) -> Result<Sender, ApiError> {
+        let tcp = TcpStream::connect((self.cfg.host.as_str(), self.cfg.port))
+            .await
+            .map_err(|e| transport("cannot connect", e))?;
+        let _ = tcp.set_nodelay(true);
+        let Some(ca_file) = &self.cfg.ca_file else {
+            let (sender, connection) = http1::handshake(TokioIo::new(tcp))
+                .await
+                .map_err(|e| transport("the connection failed", e))?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            return Ok(sender);
+        };
+        let pem = tokio::fs::read(ca_file)
+            .await
+            .map_err(|e| transport("cannot read the cluster's authority", e))?;
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(&pem) {
+            let cert = cert.map_err(|e| transport("the cluster's authority cannot be read", e))?;
+            roots
+                .add(cert)
+                .map_err(|e| transport("the cluster's authority is not a certificate", e))?;
+        }
+        if roots.is_empty() {
+            return Err(ApiError::Transport(
+                "the cluster's authority file holds no certificate".into(),
+            ));
+        }
+        let tls = rustls::ClientConfig::builder_with_provider(openseat_agent::pki::provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| transport("TLS cannot be set up", e))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = ServerName::try_from(self.cfg.host.clone())
+            .map_err(|e| transport("the API's name cannot be used", e))?;
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect(name, tcp)
+            .await
+            .map_err(|e| transport("the API's certificate was not accepted", e))?;
+        let (sender, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| transport("the connection failed", e))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(sender)
+    }
+
+    /// The request, with the token as its file holds it now.
+    async fn request(
+        &self,
+        method: &Method,
+        target: &str,
+        body: Option<&[u8]>,
+    ) -> Result<Request<Full<Bytes>>, ApiError> {
+        let host = if self.cfg.host.contains(':') {
+            format!("[{}]:{}", self.cfg.host, self.cfg.port)
+        } else {
+            format!("{}:{}", self.cfg.host, self.cfg.port)
+        };
+        let mut request = Request::builder()
+            .method(method.clone())
+            .uri(target)
+            .header(HOST, host)
+            .header(ACCEPT, "application/json")
+            .header(USER_AGENT, "openseat-hub");
+        if let Some(file) = &self.cfg.token_file {
+            let token = tokio::fs::read_to_string(file)
+                .await
+                .map_err(|e| transport("cannot read the service account's token", e))?;
+            let token = token.trim();
+            if token.is_empty() {
+                return Err(ApiError::Transport(
+                    "the service account's token file is empty".into(),
+                ));
+            }
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if body.is_some() {
+            request = request.header(CONTENT_TYPE, "application/json");
+        }
+        request
+            .body(Full::new(Bytes::copy_from_slice(body.unwrap_or(&[]))))
+            .map_err(|e| transport("the request cannot be made", e))
+    }
+
+    /// One request and its whole answer: the status and the body.
+    async fn send(
+        &self,
+        method: Method,
+        target: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Bytes), ApiError> {
+        let bytes = match body {
+            Some(v) => Some(
+                serde_json::to_vec(v).map_err(|e| transport("the request cannot be written", e))?,
+            ),
+            None => None,
+        };
+        // A create is sent once, on a connection of its own.
+        let again = method != Method::POST;
+        let work = async {
+            loop {
+                let (mut sender, reused) = match again.then(|| self.take_idle()).flatten() {
+                    Some(s) => (s, true),
+                    None => (self.connect().await?, false),
+                };
+                if sender.ready().await.is_err() {
+                    if reused {
+                        continue;
+                    }
+                    return Err(ApiError::Transport("the connection closed".into()));
+                }
+                let request = self.request(&method, target, bytes.as_deref()).await?;
+                match sender.send_request(request).await {
+                    // A kept connection the API has closed since: the
+                    // request is sent on another. Only kept connections
+                    // are tried again, and there are few of them.
+                    Err(_) if reused => {}
+                    Err(e) => return Err(transport("the request failed", e)),
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        let body = read_body(response.into_body(), MAX_BODY).await?;
+                        self.keep(sender);
+                        return Ok((status, body));
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(self.cfg.request_timeout, work).await {
+            Ok(result) => result,
+            Err(_) => Err(ApiError::Transport(format!(
+                "no answer within {} s",
+                self.cfg.request_timeout.as_secs()
+            ))),
+        }
+    }
+
+    /// A request whose answer is an object: any status of 300 and above
+    /// is a refusal.
+    async fn object(
+        &self,
+        method: Method,
+        target: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ApiError> {
+        let (status, bytes) = self.send(method, target, body).await?;
+        if !(200..300).contains(&status) {
+            return Err(ApiError::of_status(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| transport("the answer is not an object", e))
+    }
+
+    /// Creates a pod and answers it as admitted. With `dry_run` nothing is
+    /// kept: admission runs all the same (U-E6).
+    pub async fn create_pod(&self, pod: &Value, dry_run: bool) -> Result<Value, ApiError> {
+        let mut target = self.pods_path();
+        if dry_run {
+            target.push_str("?dryRun=All");
+        }
+        self.object(Method::POST, &target, Some(pod)).await
+    }
+
+    /// The pod of that name, or `None` when the API says there is none.
+    pub async fn get_pod(&self, name: &str) -> Result<Option<Value>, ApiError> {
+        let target = format!("{}/{}", self.pods_path(), encode(name));
+        match self.object(Method::GET, &target, None).await {
+            Ok(pod) => Ok(Some(pod)),
+            Err(ApiError::Refused {
+                refusal: Refusal::NotFound,
+                ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Deletes the pod if its UID is `uid`. A pod that is not there is
+    /// deleted already; one of another UID is refused as
+    /// [`Refusal::Conflict`] and stays.
+    pub async fn delete_pod(&self, name: &str, uid: Option<&str>) -> Result<(), ApiError> {
+        let target = format!("{}/{}", self.pods_path(), encode(name));
+        let mut options = json!({ "apiVersion": "v1", "kind": "DeleteOptions" });
+        if let Some(uid) = uid {
+            options["preconditions"] = json!({ "uid": uid });
+        }
+        match self.object(Method::DELETE, &target, Some(&options)).await {
+            Ok(_)
+            | Err(ApiError::Refused {
+                refusal: Refusal::NotFound,
+                ..
+            }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A list, page by page. `Err` when the first page failed; a later
+    /// page that fails, or a continuation refused as expired, gives a
+    /// list that is not complete. Neither is an empty list.
+    pub async fn list(&self, path: &str, query: &str) -> Result<Listed, ApiError> {
+        let mut listed = Listed {
+            items: Vec::new(),
+            complete: false,
+            version: None,
+            pages: 0,
+            why: None,
+        };
+        let mut next: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let mut target = format!("{path}?limit={}", self.cfg.page);
+            if !query.is_empty() {
+                target.push('&');
+                target.push_str(query);
+            }
+            if let Some(token) = &next {
+                target.push_str("&continue=");
+                target.push_str(&encode(token));
+            }
+            let page = match self.object(Method::GET, &target, None).await {
+                Ok(page) => page,
+                Err(e) if listed.pages == 0 => return Err(e),
+                Err(e) => {
+                    listed.why = Some(e.to_string());
+                    return Ok(listed);
+                }
+            };
+            listed.pages += 1;
+            let is_list = page
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k.ends_with("List"));
+            let items = match page.get("items") {
+                Some(Value::Array(items)) if is_list => items.clone(),
+                Some(Value::Null) | None if is_list => Vec::new(),
+                _ => {
+                    let why = ApiError::Transport("the answer is not a list".into());
+                    if listed.pages == 1 {
+                        return Err(why);
+                    }
+                    listed.why = Some(why.to_string());
+                    return Ok(listed);
+                }
+            };
+            listed.items.extend(items);
+            if listed.version.is_none() {
+                listed.version = page
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+            }
+            next = page
+                .pointer("/metadata/continue")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            if next.is_none() {
+                listed.complete = true;
+                return Ok(listed);
+            }
+        }
+        listed.why = Some(format!("the list has more than {MAX_PAGES} pages"));
+        Ok(listed)
+    }
+
+    /// The pods that match a label selector.
+    pub async fn list_pods(&self, selector: &str) -> Result<Listed, ApiError> {
+        let query = if selector.is_empty() {
+            String::new()
+        } else {
+            format!("labelSelector={}", encode(selector))
+        };
+        self.list(&self.pods_path(), &query).await
+    }
+
+    /// The events of one pod: why it did not start.
+    pub async fn pod_events(&self, name: &str, uid: &str) -> Result<Listed, ApiError> {
+        let path = format!("/api/v1/namespaces/{}/events", encode(&self.cfg.namespace));
+        let fields = format!(
+            "involvedObject.kind=Pod,involvedObject.name={name},involvedObject.uid={uid}"
+        );
+        self.list(&path, &format!("fieldSelector={}", encode(&fields)))
+            .await
+    }
+
+    /// The cluster's version, as it names itself (`v1.37.3+k3s1`).
+    pub async fn version(&self) -> Result<String, ApiError> {
+        let answer = self.object(Method::GET, "/version", None).await?;
+        answer
+            .get("gitVersion")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| ApiError::Transport("the answer names no version".into()))
+    }
+
+    /// A watch of the pods that match a selector, from a list's version,
+    /// with bookmarks. An HTTP `410` is the first form of "too old"
+    /// ([`ApiError::is_expired`]).
+    pub async fn watch_pods(&self, selector: &str, version: &str) -> Result<WatchStream, ApiError> {
+        let mut target = format!(
+            "{}?watch=1&allowWatchBookmarks=true&timeoutSeconds={}&resourceVersion={}",
+            self.pods_path(),
+            self.cfg.watch_seconds,
+            encode(version)
+        );
+        if !selector.is_empty() {
+            target.push_str("&labelSelector=");
+            target.push_str(&encode(selector));
+        }
+        let open = async {
+            let mut sender = self.connect().await?;
+            let request = self.request(&Method::GET, &target, None).await?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|e| transport("the watch failed", e))?;
+            let status = response.status().as_u16();
+            if status != 200 {
+                let body = read_body(response.into_body(), MAX_EVENT).await?;
+                return Err(ApiError::of_status(status, &body));
+            }
+            Ok(WatchStream {
+                body: response.into_body(),
+                buffer: Vec::new(),
+                idle: Duration::from_secs(u64::from(self.cfg.watch_seconds) + 30),
+                _sender: sender,
+            })
+        };
+        match tokio::time::timeout(self.cfg.request_timeout, open).await {
+            Ok(result) => result,
+            Err(_) => Err(ApiError::Transport("the watch did not open in time".into())),
+        }
+    }
+}
+
+/// An open watch: one event after another, until the API ends it.
+pub struct WatchStream {
+    body: Incoming,
+    buffer: Vec<u8>,
+    idle: Duration,
+    _sender: Sender,
+}
+
+impl WatchStream {
+    /// The next event. `Ok(None)`: the API ended the watch at its time
+    /// limit, and the next one starts from the last version seen.
+    pub async fn next(&mut self) -> Result<Option<WatchEvent>, ApiError> {
+        loop {
+            if let Some(end) = self.buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.buffer.drain(..=end).collect();
+                let line = line.trim_ascii();
+                if line.is_empty() {
+                    continue;
+                }
+                return event_of(line).map(Some);
+            }
+            if self.buffer.len() > MAX_EVENT {
+                return Err(ApiError::Transport(
+                    "an event of the watch is too large".into(),
+                ));
+            }
+            let frame = match tokio::time::timeout(self.idle, self.body.frame()).await {
+                Err(_) => return Err(ApiError::Transport("the watch went silent".into())),
+                Ok(None) => {
+                    // The end, with or without a last line break.
+                    let rest = std::mem::take(&mut self.buffer);
+                    let rest = rest.trim_ascii();
+                    if rest.is_empty() {
+                        return Ok(None);
+                    }
+                    return event_of(rest).map(Some);
+                }
+                Ok(Some(frame)) => frame.map_err(|e| transport("the watch was cut", e))?,
+            };
+            if let Some(data) = frame.data_ref() {
+                self.buffer.extend_from_slice(data);
+            }
+        }
+    }
+}
+
+/// One line of a watch as its event.
+fn event_of(line: &[u8]) -> Result<WatchEvent, ApiError> {
+    let event: Value =
+        serde_json::from_slice(line).map_err(|e| transport("an event cannot be read", e))?;
+    let object = event.get("object").cloned().unwrap_or(Value::Null);
+    match event.get("type").and_then(Value::as_str) {
+        Some("ADDED") => Ok(WatchEvent::Added(object)),
+        Some("MODIFIED") => Ok(WatchEvent::Modified(object)),
+        Some("DELETED") => Ok(WatchEvent::Deleted(object)),
+        Some("BOOKMARK") => object
+            .pointer("/metadata/resourceVersion")
+            .and_then(Value::as_str)
+            .map(|v| WatchEvent::Bookmark(v.to_owned()))
+            .ok_or_else(|| ApiError::Transport("a bookmark names no version".into())),
+        Some("ERROR") => {
+            let status = object
+                .get("code")
+                .and_then(Value::as_u64)
+                .and_then(|c| u16::try_from(c).ok())
+                .unwrap_or(500);
+            let reason = object.get("reason").and_then(Value::as_str).unwrap_or("");
+            let message = object.get("message").and_then(Value::as_str).unwrap_or("");
+            if status == 410 || matches!(reason, "Expired" | "Gone") {
+                Ok(WatchEvent::TooOld(message.to_owned()))
+            } else {
+                Err(ApiError::Refused {
+                    refusal: Refusal::classify(status, reason, message),
+                    status,
+                    reason: reason.to_owned(),
+                    message: message.to_owned(),
+                })
+            }
+        }
+        other => Err(ApiError::Transport(format!(
+            "an event of an unknown type: {}",
+            other.unwrap_or("none")
+        ))),
+    }
+}
+
+/// What following the pods gives, one step at a time.
+#[derive(Clone, Debug)]
+pub enum WatchStep {
+    /// A complete list: exactly the pods the cluster holds. Only this
+    /// says that a pod which is not in it is gone.
+    Listed(Vec<Pod>),
+    /// A pod was made or changed.
+    Changed(Pod),
+    /// The cluster says this pod was deleted.
+    Deleted(Pod),
+    /// Nothing is known now: a list was cut or failed, or the watch
+    /// broke. Nothing is closed, replaced or deleted on it (C35); the next
+    /// step tries again after a wait.
+    Unknown(String),
+}
+
+enum Following {
+    List,
+    Watch {
+        version: String,
+        stream: Option<WatchStream>,
+    },
+}
+
+/// The pods of one selector, followed: a complete list, then the changes
+/// after it. When the API says the version is too old, in either form, or
+/// was restarted, it starts again from a list, and says nothing of any pod
+/// until that list is complete (C60).
+pub struct PodWatch {
+    client: Arc<ApiClient>,
+    selector: String,
+    agent_port: u16,
+    state: Following,
+    /// The wait before the next try, after a failure.
+    wait: Option<Duration>,
+    /// How many lists were asked for: the first, and one for each restart.
+    lists: u32,
+}
+
+impl PodWatch {
+    pub fn new(client: Arc<ApiClient>, selector: &str, agent_port: u16) -> PodWatch {
+        PodWatch {
+            client,
+            selector: selector.to_owned(),
+            agent_port,
+            state: Following::List,
+            wait: None,
+            lists: 0,
+        }
+    }
+
+    /// How many lists were asked for so far.
+    pub fn lists(&self) -> u32 {
+        self.lists
+    }
+
+    fn failed(&mut self) {
+        let cfg = self.client.config();
+        self.wait = Some(match self.wait {
+            None => cfg.retry,
+            Some(w) => (w * 2).min(cfg.retry_max),
+        });
+    }
+
+    async fn pause(&mut self) {
+        if let Some(wait) = self.wait {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// The next step. It waits as long as nothing happens.
+    pub async fn next(&mut self) -> WatchStep {
+        loop {
+            match &mut self.state {
+                Following::List => {
+                    self.pause().await;
+                    self.lists += 1;
+                    let listed = match self.client.list_pods(&self.selector).await {
+                        Ok(listed) => listed,
+                        Err(e) => {
+                            self.failed();
+                            return WatchStep::Unknown(e.to_string());
+                        }
+                    };
+                    let pods: Option<Vec<Pod>> = listed
+                        .items
+                        .iter()
+                        .map(|o| pod_of(o, self.agent_port))
+                        .collect();
+                    match (listed.complete, listed.version, pods) {
+                        (true, Some(version), Some(pods)) => {
+                            self.wait = None;
+                            self.state = Following::Watch {
+                                version,
+                                stream: None,
+                            };
+                            return WatchStep::Listed(pods);
+                        }
+                        (false, _, _) => {
+                            self.failed();
+                            return WatchStep::Unknown(format!(
+                                "the list of pods is not complete: {}",
+                                listed.why.unwrap_or_default()
+                            ));
+                        }
+                        _ => {
+                            self.failed();
+                            return WatchStep::Unknown(
+                                "the list of pods cannot be read".to_owned(),
+                            );
+                        }
+                    }
+                }
+                Following::Watch { version, stream } => {
+                    if stream.is_none() {
+                        let version = version.clone();
+                        self.pause().await;
+                        match self.client.watch_pods(&self.selector, &version).await {
+                            Ok(opened) => {
+                                if let Following::Watch { stream, .. } = &mut self.state {
+                                    *stream = Some(opened);
+                                }
+                            }
+                            // The first form of "too old".
+                            Err(e) if e.is_expired() => {
+                                self.wait = None;
+                                self.state = Following::List;
+                            }
+                            Err(e) => {
+                                self.failed();
+                                return WatchStep::Unknown(e.to_string());
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(open) = stream.as_mut() else {
+                        continue;
+                    };
+                    let event = open.next().await;
+                    let seen = |object: &Value| {
+                        object
+                            .pointer("/metadata/resourceVersion")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    };
+                    match event {
+                        Ok(Some(WatchEvent::Bookmark(v))) => {
+                            *version = v;
+                            self.wait = None;
+                        }
+                        Ok(Some(
+                            WatchEvent::Added(object)
+                            | WatchEvent::Modified(object)
+                            | WatchEvent::Deleted(object),
+                        )) if pod_of(&object, self.agent_port).is_none() => {
+                            // An event that names no pod: what follows it
+                            // cannot be trusted, so the list is read again.
+                            self.state = Following::List;
+                        }
+                        Ok(Some(WatchEvent::Added(object) | WatchEvent::Modified(object))) => {
+                            if let Some(v) = seen(&object) {
+                                *version = v;
+                            }
+                            self.wait = None;
+                            if let Some(pod) = pod_of(&object, self.agent_port) {
+                                return WatchStep::Changed(pod);
+                            }
+                        }
+                        Ok(Some(WatchEvent::Deleted(object))) => {
+                            if let Some(v) = seen(&object) {
+                                *version = v;
+                            }
+                            self.wait = None;
+                            if let Some(pod) = pod_of(&object, self.agent_port) {
+                                return WatchStep::Deleted(pod);
+                            }
+                        }
+                        // The second form of "too old".
+                        Ok(Some(WatchEvent::TooOld(_))) => {
+                            self.wait = None;
+                            self.state = Following::List;
+                        }
+                        // The API's own time limit: watch again from the
+                        // last version, after the shortest wait.
+                        Ok(None) => {
+                            *stream = None;
+                            self.wait = Some(self.client.config().retry);
+                        }
+                        Err(e) => {
+                            *stream = None;
+                            self.failed();
+                            return WatchStep::Unknown(e.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
