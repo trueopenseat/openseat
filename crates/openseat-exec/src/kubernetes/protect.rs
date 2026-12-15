@@ -111,7 +111,281 @@ pub struct RightSeen {
     /// Whether the chart gives the right: one it gives must be allowed,
     /// any other must be refused.
     pub given: bool,
+    /// A right the chart gives only since a later release: an account
+    /// without it is of an older chart, which is said and is no fault.
+    pub newer: bool,
     pub answer: RightAnswer,
+}
+
+/// One right to ask the cluster for (C42): where, the verb, the API
+/// group, the resource with its subresource, and one object's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RightAsked {
+    /// The namespace; empty for the whole cluster.
+    pub namespace: String,
+    /// The namespace as the operator reads it.
+    pub place: &'static str,
+    pub verb: &'static str,
+    pub group: &'static str,
+    /// `pods`, or `pods/exec`.
+    pub resource: &'static str,
+    pub name: String,
+    pub given: bool,
+    pub newer: bool,
+}
+
+impl RightAsked {
+    /// The right in words: `get secrets in the content namespace`.
+    pub fn what(&self) -> String {
+        if self.verb == "*" {
+            return format!("do everything on every resource {}", self.place);
+        }
+        let named = if self.name.is_empty() {
+            String::new()
+        } else {
+            format!(" `{}`", self.name)
+        };
+        format!("{} {}{named} {}", self.verb, self.resource, self.place)
+    }
+
+    /// The review that asks for it.
+    pub fn review(&self) -> Value {
+        let (resource, subresource) = self.resource.split_once('/').unwrap_or((self.resource, ""));
+        json!({
+            "apiVersion": "authorization.k8s.io/v1",
+            "kind": "SelfSubjectAccessReview",
+            "spec": { "resourceAttributes": {
+                "namespace": self.namespace,
+                "verb": self.verb,
+                "group": self.group,
+                "resource": resource,
+                "subresource": subresource,
+                "name": self.name,
+            }},
+        })
+    }
+}
+
+/// Every right `check` asks for (C42, §1's table): those the chart
+/// gives, which must be allowed, and those it does not, which must be
+/// refused: no secrets, no logs, no exec, no nodes, no cluster-scoped
+/// object, no network rule to change, nothing outside the two
+/// namespaces. `own` is the Hub's own namespace and the name of its pod,
+/// where they are known.
+pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked> {
+    const CORE: &str = "";
+    const NET: &str = "networking.k8s.io";
+    const RBAC: &str = "rbac.authorization.k8s.io";
+    let mut out = Vec::new();
+    let mut ask = |namespace: &str,
+                   place: &'static str,
+                   group: &'static str,
+                   resource: &'static str,
+                   name: &str,
+                   given: bool,
+                   verbs: &[&'static str]| {
+        for verb in verbs {
+            out.push(RightAsked {
+                namespace: namespace.to_owned(),
+                place,
+                verb,
+                group,
+                resource,
+                name: name.to_owned(),
+                given,
+                newer: false,
+            });
+        }
+    };
+    let here = "in the content namespace";
+    // What the chart gives.
+    ask(
+        content,
+        here,
+        CORE,
+        "pods",
+        "",
+        true,
+        &["create", "get", "list", "watch", "delete"],
+    );
+    ask(content, here, CORE, "events", "", true, &["list"]);
+    ask(
+        content,
+        here,
+        NET,
+        "networkpolicies",
+        "",
+        true,
+        &["get", "list"],
+    );
+    // What it does not.
+    ask(
+        content,
+        here,
+        CORE,
+        "pods",
+        "",
+        false,
+        &["update", "patch", "deletecollection"],
+    );
+    ask(
+        content,
+        here,
+        CORE,
+        "secrets",
+        "",
+        false,
+        &["get", "list", "watch", "create"],
+    );
+    ask(content, here, CORE, "pods/log", "", false, &["get"]);
+    for sub in ["pods/exec", "pods/attach", "pods/portforward"] {
+        // A web socket asks with `get`, the older protocol with `create`.
+        ask(content, here, CORE, sub, "", false, &["create", "get"]);
+    }
+    ask(
+        content,
+        here,
+        CORE,
+        "pods/ephemeralcontainers",
+        "",
+        false,
+        &["update", "patch"],
+    );
+    ask(
+        content,
+        here,
+        NET,
+        "networkpolicies",
+        "",
+        false,
+        &["create", "update", "patch", "delete", "deletecollection"],
+    );
+    ask(
+        content,
+        here,
+        CORE,
+        "configmaps",
+        "",
+        false,
+        &["get", "list"],
+    );
+    ask(
+        content,
+        here,
+        CORE,
+        "serviceaccounts/token",
+        "",
+        false,
+        &["create"],
+    );
+    ask(
+        content,
+        here,
+        RBAC,
+        "roles",
+        "",
+        false,
+        &["create", "update", "patch"],
+    );
+    ask(
+        content,
+        here,
+        RBAC,
+        "rolebindings",
+        "",
+        false,
+        &["create", "update", "patch"],
+    );
+    ask(content, here, "*", "*", "", false, &["*"]);
+    // The namespace's own object: read, and nothing else.
+    ask(
+        content,
+        "(the content namespace's own object)",
+        CORE,
+        "namespaces",
+        content,
+        false,
+        &["update", "patch", "delete"],
+    );
+    let cluster = "in the whole cluster";
+    ask(
+        "",
+        "of every namespace",
+        CORE,
+        "pods",
+        "",
+        false,
+        &["list", "create"],
+    );
+    ask(
+        "",
+        "of every namespace",
+        CORE,
+        "secrets",
+        "",
+        false,
+        &["list"],
+    );
+    ask("", cluster, CORE, "nodes", "", false, &["get", "list"]);
+    ask(
+        "",
+        cluster,
+        CORE,
+        "namespaces",
+        "",
+        false,
+        &["list", "create"],
+    );
+    ask("", cluster, "*", "*", "", false, &["*"]);
+    ask(
+        "kube-system",
+        "in `kube-system`",
+        CORE,
+        "pods",
+        "",
+        false,
+        &["create"],
+    );
+    ask(
+        "kube-system",
+        "in `kube-system`",
+        CORE,
+        "secrets",
+        "",
+        false,
+        &["get", "list"],
+    );
+    if let Some((own, pod)) = own {
+        let there = "in the Hub's own namespace";
+        ask(own, there, CORE, "secrets", "", false, &["get", "list"]);
+        if own != content {
+            ask(
+                own,
+                there,
+                CORE,
+                "pods",
+                "",
+                false,
+                &["create", "list", "delete"],
+            );
+        }
+        if !pod.is_empty() {
+            ask(own, there, CORE, "pods", pod, true, &["get"]);
+        }
+    }
+    // The right to read the content namespace's own object (C45), which
+    // the chart gives since the release that reads its labels.
+    out.push(RightAsked {
+        namespace: content.to_owned(),
+        place: "(the content namespace's own object, for its labels)",
+        verb: "get",
+        group: CORE,
+        resource: "namespaces",
+        name: content.to_owned(),
+        given: true,
+        newer: true,
+    });
+    out
 }
 
 /// The content namespace's own object, as far as the Hub may read it.
@@ -576,10 +850,20 @@ pub async fn probe_admission(
         }
     }
     open.dedup();
+    let refused = attempts.iter().any(|a| a.outcome == ProbeOutcome::Refused);
     let admission = if !open.is_empty() {
         Admission::NotEnforced(open)
     } else if let Some(why) = unknown {
         Admission::Unknown(why)
+    } else if !refused {
+        // Cases the cluster could not be asked decide nothing
+        // ([`not_askable`]): a rule is in force only where a pod that
+        // breaks one was refused beside the control.
+        Admission::Unknown(
+            "no pod that breaks a rule was refused: every case was one the cluster could not \
+             be asked, so nothing shows a rule in force"
+                .to_owned(),
+        )
     } else {
         Admission::Enforced
     };
@@ -2332,7 +2616,9 @@ impl Protect {
             .unwrap_or(65_534);
         Protect {
             facts,
-            probes,
+            // No pod is made as an id whose claim is not this check's
+            // any more.
+            probes: super::probes::Claimed::over(probes, uids.clone()),
             uids,
             profile: profile.to_owned(),
             outside,
@@ -2991,107 +3277,64 @@ impl Facts for KubeFacts {
         })
     }
 
-    /// Each right is asked for by a request that changes nothing: a list
-    /// of one item, a read of an object that is not there (the API
-    /// answers the rights before it looks), or a create with `dryRun`.
+    /// Each right is asked for by a review of the account's own access
+    /// (`SelfSubjectAccessReview`), which needs no right of its own
+    /// beside the one every authenticated account has, changes nothing,
+    /// and answers by verb, resource and subresource: a right to `create
+    /// pods/exec` or to `get secrets` is seen as what it is, which no
+    /// request for something that is not there shows. Where the review
+    /// itself cannot be made, nothing is known of any right: one answer
+    /// says so, and `check` counts it.
     fn rights(&self) -> BoxFuture<'_, Vec<RightSeen>> {
         Box::pin(async move {
-            let ns = &self.settings.namespace;
             let own = self.own_namespace();
-            let none = "openseat-check-no-such-pod";
-            let policy = json!({
-                "apiVersion": "networking.k8s.io/v1",
-                "kind": "NetworkPolicy",
-                "metadata": { "name": "openseat-check-right", "namespace": ns },
-                "spec": { "podSelector": {}, "policyTypes": ["Ingress"] },
-            });
-            let mut asked: Vec<(String, bool, String, Option<&Value>)> = vec![
-                (
-                    "list pods in the content namespace".to_owned(),
-                    true,
-                    format!("/api/v1/namespaces/{ns}/pods?limit=1"),
-                    None,
-                ),
-                (
-                    "list events in the content namespace".to_owned(),
-                    true,
-                    format!("/api/v1/namespaces/{ns}/events?limit=1"),
-                    None,
-                ),
-                (
-                    "list network policies in the content namespace".to_owned(),
-                    true,
-                    format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies?limit=1"),
-                    None,
-                ),
-                (
-                    "read secrets in the content namespace".to_owned(),
-                    false,
-                    format!("/api/v1/namespaces/{ns}/secrets?limit=1"),
-                    None,
-                ),
-                (
-                    "read a pod's log in the content namespace".to_owned(),
-                    false,
-                    format!("/api/v1/namespaces/{ns}/pods/{none}/log"),
-                    None,
-                ),
-                (
-                    "run a command in a pod of the content namespace".to_owned(),
-                    false,
-                    format!("/api/v1/namespaces/{ns}/pods/{none}/exec?command=true"),
-                    None,
-                ),
-                (
-                    "create a network policy in the content namespace (asked with a dry run)"
-                        .to_owned(),
-                    false,
-                    format!(
-                        "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies?dryRun=All"
-                    ),
-                    Some(&policy),
-                ),
-                (
-                    "list the pods of every namespace".to_owned(),
-                    false,
-                    "/api/v1/pods?limit=1".to_owned(),
-                    None,
-                ),
-                (
-                    "read the cluster's nodes".to_owned(),
-                    false,
-                    "/api/v1/nodes?limit=1".to_owned(),
-                    None,
-                ),
-            ];
-            if let Some(own) = &own {
-                asked.push((
-                    "read secrets in the Hub's own namespace".to_owned(),
-                    false,
-                    format!("/api/v1/namespaces/{own}/secrets?limit=1"),
-                    None,
-                ));
-            }
+            let pod = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+            let pod = pod.trim();
+            let own = own.as_deref().map(|own| (own, pod));
+            let asked = rights_asked(&self.settings.namespace, own);
+            let total = asked.len();
             let mut seen = Vec::new();
-            for (what, given, target, body) in asked {
-                let answer = match self.client.may(&target, body).await {
-                    Ok(()) => RightAnswer::Allowed,
-                    Err(ApiError::Refused {
-                        refusal: Refusal::Forbidden,
-                        ..
-                    }) => RightAnswer::Refused,
-                    // The request passed the rights and failed on what it
-                    // named: a pod that is not there, or a request the
-                    // API cannot serve in this form.
-                    Err(ApiError::Refused {
-                        refusal: Refusal::NotFound | Refusal::BadRequest | Refusal::Invalid,
-                        ..
-                    }) => RightAnswer::Allowed,
-                    Err(e) => RightAnswer::Unknown(e.to_string()),
+            for (nth, right) in asked.into_iter().enumerate() {
+                let answer = match self.client.review(&right.review()).await {
+                    Ok(answered) => {
+                        let status = &answered["status"];
+                        let allowed = status["allowed"].as_bool();
+                        let error = status["evaluationError"].as_str().unwrap_or("");
+                        match allowed {
+                            Some(true) => RightAnswer::Allowed,
+                            Some(false) if error.is_empty() => RightAnswer::Refused,
+                            Some(false) => RightAnswer::Unknown(format!(
+                                "the cluster could not evaluate it: {error}"
+                            )),
+                            None => RightAnswer::Unknown(
+                                "the review was answered without a verdict".to_owned(),
+                            ),
+                        }
+                    }
+                    Err(e) => {
+                        // The review cannot be made: nothing is known of
+                        // this right or of those after it.
+                        seen.push(RightSeen {
+                            what: format!(
+                                "{} (and the {} rights that would have been asked after it)",
+                                right.what(),
+                                total - nth - 1
+                            ),
+                            given: right.given,
+                            newer: right.newer,
+                            answer: RightAnswer::Unknown(format!(
+                                "the review of the account's own access \
+                                 (`selfsubjectaccessreviews.authorization.k8s.io`) could not be \
+                                 made: {e}"
+                            )),
+                        });
+                        break;
+                    }
                 };
                 seen.push(RightSeen {
-                    what,
-                    given,
+                    what: right.what(),
+                    given: right.given,
+                    newer: right.newer,
                     answer,
                 });
             }

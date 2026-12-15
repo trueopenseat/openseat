@@ -647,17 +647,16 @@ impl ApiClient {
         self.object(Method::GET, target, None).await
     }
 
-    /// One request made only to learn whether the account may make it
-    /// (C42, for `check`): a `GET` of `target`, or with `body` a `POST`,
-    /// which the caller sends with `dryRun=All` so that nothing is made.
-    /// The answer's body is read and dropped: nothing of it is kept.
-    pub async fn may(&self, target: &str, body: Option<&Value>) -> Result<(), ApiError> {
-        let method = if body.is_some() {
-            Method::POST
-        } else {
-            Method::GET
-        };
-        self.object(method, target, body).await.map(|_| ())
+    /// Asks the API what the account itself may do: a
+    /// `SelfSubjectAccessReview`, which every authenticated account may
+    /// create by default and which makes nothing. The answered object.
+    pub async fn review(&self, review: &Value) -> Result<Value, ApiError> {
+        self.object(
+            Method::POST,
+            "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            Some(review),
+        )
+        .await
     }
 
     /// Creates a pod and answers it as admitted. With `dry_run` nothing is

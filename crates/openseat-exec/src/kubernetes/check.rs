@@ -6,14 +6,18 @@
 //! Nothing here probes a protection a second time: the report is made
 //! from what the last establishment saw ([`super::protect::Seen`]) and
 //! from its attempts, and adds only what no column holds: the rights of
-//! the Hub's account, each asked for by a request that changes nothing;
+//! the Hub's account, each asked for by a review of its own access;
 //! the content namespace's labels; the pod that breaks no rule compared
-//! with what the cluster would have made of it; and, said each time,
-//! what `check` cannot probe. Nothing is stored.
+//! with what the cluster would have made of it; whether a start of
+//! content would be refused now, in the words of that refusal; and, said
+//! each time, what `check` cannot probe. Nothing is stored.
 //!
-//! A line is a problem only for what nothing else counts: a protection
-//! that is missing or pending is counted where the protections are
-//! listed, and an image where the images are.
+//! `check` always probes a backend of this kind: no record of the Hub
+//! is taken in the place of a probe (the record's key leaves out what
+//! the network plug-in does, the export, the mount options and the
+//! profile on the nodes). What could not be asked because the cluster
+//! did not answer is a problem, never "not probed": a check that learnt
+//! nothing must not read as one that found nothing.
 
 use super::pod::{NODE_PROFILE_LOADED, NODE_PROFILE_PREFIX, RUNTIME_DEFAULT, Settings};
 use super::protect::{
@@ -114,9 +118,6 @@ fn count(n: usize, one: &str, many: &str) -> String {
     }
 }
 
-const AGAIN: &str = "taken from the Hub's record and not probed now; `openseat-hub check \
-                     --again` probes with pods";
-
 fn cluster(examiner: &Examiner, entry: &Entry<'_>) -> ReportSection {
     let mut s = ReportSection::new("the cluster");
     let version = examiner.protect.version();
@@ -144,20 +145,42 @@ fn cluster(examiner: &Examiner, entry: &Entry<'_>) -> ReportSection {
 
 async fn rights(examiner: &Examiner, entry: &Entry<'_>) -> ReportSection {
     let mut s = ReportSection::new(
-        "the Hub's account (each right asked for by a request that changes nothing)",
+        "the Hub's account (each right asked for by a review of the account's own access, \
+         which changes nothing)",
     );
     let seen = examiner.protect.facts().rights().await;
     if seen.is_empty() {
-        s.not_probed("the rights of the Hub's account were not asked for");
+        s.problem(
+            "the rights of the Hub's account were not asked for, so nothing is known of them",
+        );
+    }
+    let said = |given: bool, answer: &RightAnswer| -> Vec<&str> {
+        seen.iter()
+            .filter(|r| r.given == given && r.answer == *answer)
+            .map(|r| r.what.as_str())
+            .collect()
+    };
+    let allowed = said(true, &RightAnswer::Allowed);
+    if !allowed.is_empty() {
+        s.shown(format!(
+            "allowed, as they must be ({}): {}",
+            allowed.len(),
+            allowed.join("; ")
+        ));
+    }
+    let refused = said(false, &RightAnswer::Refused);
+    if !refused.is_empty() {
+        s.shown(format!(
+            "refused, as they must be ({}): {}",
+            refused.len(),
+            refused.join("; ")
+        ));
     }
     for right in &seen {
         match (&right.answer, right.given) {
-            (RightAnswer::Allowed, true) => {
-                s.shown(format!("allowed, as it must be: {}", right.what))
-            }
-            (RightAnswer::Refused, false) => {
-                s.shown(format!("refused, as it must be: {}", right.what));
-            }
+            (RightAnswer::Allowed, true) | (RightAnswer::Refused, false) => {}
+            // Said with the namespace's labels, with what gives it.
+            (RightAnswer::Refused, true) if right.newer => {}
             (RightAnswer::Refused, true) => s.problem(format!(
                 "the Hub's account is refused a right it needs: {}. The chart's role in the \
                  content namespace gives it",
@@ -169,7 +192,7 @@ async fn rights(examiner: &Examiner, entry: &Entry<'_>) -> ReportSection {
                 right.what
             )),
             (RightAnswer::Unknown(why), _) => s.problem(format!(
-                "whether the Hub's account may {} was not shown: {why}",
+                "not probed, so nothing is known of it: whether the Hub's account may {}: {why}",
                 right.what
             )),
         }
@@ -282,16 +305,27 @@ async fn admission(examiner: &Examiner, seen: &Seen, set_aside: &mut Vec<String>
                     ));
                 }
             }
-            DryRun::Refused(m) | DryRun::Unknown(m) => s.not_probed(format!(
-                "whether admission changes a pod: a pod that breaks no rule was not admitted \
-                 on a dry run ({m})"
+            // C45: an answer that could not be had is no answer. A check
+            // that could not ask must not read as one that found nothing.
+            DryRun::Unknown(m) => s.problem(format!(
+                "whether admission changes a pod was not probed: the dry run of a pod that \
+                 breaks no rule was not answered ({m}). Nothing is known of a mesh's \
+                 injection or of any other admission that changes pods; run `openseat-hub \
+                 check` again"
+            )),
+            DryRun::Refused(m) => s.problem(format!(
+                "a pod that breaks no rule is refused on a dry run, so whether admission \
+                 changes a pod was not probed, and no content starts: {m}"
             )),
         },
     }
     s
 }
 
-async fn namespace(examiner: &Examiner) -> ReportSection {
+async fn namespace(examiner: &Examiner, entry: &Entry<'_>) -> ReportSection {
+    let ns = entry
+        .settings
+        .map_or("<content namespace>", |s| s.namespace.as_str());
     let mut s = ReportSection::new("the content namespace's own labels (mesh injection)");
     match examiner.protect.facts().namespace().await {
         NamespaceSeen::Read(object) => {
@@ -324,17 +358,27 @@ async fn namespace(examiner: &Examiner) -> ReportSection {
                 )),
             }
         }
-        NamespaceSeen::NoRight => s.not_probed(
+        NamespaceSeen::NoRight => s.not_probed(format!(
             "the namespace's own labels and annotations: the Hub's account has no right to \
-             read its namespace (a cluster-scoped object; the chart gives none), so a label \
-             that turns a mesh's injection on was not looked for. An administrator sees them \
-             with `kubectl get namespace <content namespace> -o yaml`. What was probed: the \
-             dry run above, which an injector's admission takes part in, and the Hub compares \
-             every pod it makes with what it sent and deletes one that was changed",
-        ),
-        NamespaceSeen::Unknown(why) => {
-            s.not_probed(format!("the namespace's labels were not read: {why}"));
-        }
+             read its namespace, so a label that turns a mesh's injection or its ambient \
+             mode on was not looked for. The chart gives that right since the release that \
+             reads the labels (`get` on the one namespace, in its role in the content \
+             namespace): upgrade the chart, or give it with `kubectl -n {ns} create role \
+             openseat-read-namespace --verb=get --resource=namespaces --resource-name={ns}` \
+             and `kubectl -n {ns} create rolebinding openseat-read-namespace \
+             --role=openseat-read-namespace --serviceaccount=<the Hub's namespace>:<the \
+             Hub's service account>`. Until then an administrator sees them with `kubectl \
+             get namespace {ns} -o yaml`. What was probed without it: the dry run above, \
+             which an injector's admission takes part in, and the Hub compares every pod it \
+             makes with what it sent and deletes one that was changed"
+        )),
+        // C45: the labels were asked for and the cluster did not answer.
+        // That is not "nothing found".
+        NamespaceSeen::Unknown(why) => s.problem(format!(
+            "the content namespace's labels were not probed: the namespace `{ns}` could not \
+             be read ({why}). Whether it is labelled for a mesh's injection is not known; run \
+             `openseat-hub check` again"
+        )),
     }
     s
 }
@@ -361,10 +405,6 @@ fn apparmor(examiner: &Examiner, seen: &Seen) -> ReportSection {
              is not enabled; the label the probe pods report is the one every pod must \
              report",
         );
-    }
-    if seen.from_record {
-        s.not_probed(format!("the cases of the profile: {AGAIN}"));
-        return s;
     }
     // A probe pod the cluster could not run: the kubelet's or the
     // runtime's refusal names the node and the profile.
@@ -474,9 +514,7 @@ fn volume(seen: &Seen, attempts: &[ProbeCheck], mounts: &mut Vec<SeenMount>) -> 
              nodes' addresses, and no other client). The cluster said: {text}"
         ));
     }
-    if seen.from_record {
-        s.not_probed(format!("the volume's mounts in a pod: {AGAIN}"));
-    } else if seen.pods.is_empty() {
+    if seen.pods.is_empty() {
         s.not_probed(
             "the volume's mounts in a pod: no probe pod answered, so none reported its mounts",
         );
@@ -573,49 +611,53 @@ fn network(examiner: &Examiner, seen: &Seen, attempts: &[ProbeCheck]) -> ReportS
         .filter(|a| a.protection == Protection::NetworkPolicy)
         .collect();
     let n = |outcome| of_network.iter().filter(|a| a.outcome == outcome).count();
-    if seen.from_record {
-        s.not_probed(format!("the connections of the probe pods: {AGAIN}"));
-    } else {
-        match seen.policies {
-            Some(0) => s.warning(format!(
-                "the content namespace has no network policy at all. With the rules removed \
-                 this run is the control run of the network probe: every connection below \
-                 must have opened. {} opened, {} did not open and {} could not be judged; \
-                 one that does not open even now is one this probe cannot judge with the \
-                 rules in force. Install the rules again before any content runs",
-                n(ProbeOutcome::Allowed),
-                n(ProbeOutcome::Refused),
-                n(ProbeOutcome::Unknown) + n(ProbeOutcome::NotAttempted)
-            )),
-            Some(count_) => s.shown(format!(
-                "{} in the content namespace; excluded ranges: {}",
-                count(count_, "network policy", "network policies"),
-                if seen.ranges.is_empty() {
-                    "none".to_owned()
-                } else {
-                    seen.ranges.join(", ")
-                }
-            )),
-            None => s.not_probed("the network policies of the content namespace were not read"),
-        }
-        if !of_network.is_empty() {
-            s.shown(format!(
-                "the probe pods tried {}: {} refused, {} opened, {} not judged, {} not made",
-                count(of_network.len(), "connection", "connections"),
-                n(ProbeOutcome::Refused),
-                n(ProbeOutcome::Allowed),
-                n(ProbeOutcome::Unknown),
-                n(ProbeOutcome::NotAttempted)
-            ));
-            s.shown(
-                "a connection that failed counts as refused only beside a control that shows \
-                 it would have opened: for the name service, the pod with the network \
-                 connecting to the same address; for a listener of the Hub's own, another \
-                 pod's agent, the cluster's API and an address of an excluded range, the \
-                 Hub itself connecting to the same address. A time-out or a refusal without \
-                 its control is listed as not judged",
-            );
-        }
+    match seen.policies {
+        Some(0) => s.warning(format!(
+            "the content namespace has no network policy at all. With the rules removed \
+             this run is the control run of the network probe: every connection below \
+             must have opened. {} opened, {} did not open and {} could not be judged; \
+             one that does not open even now is one this probe cannot judge with the \
+             rules in force. Install the rules again before any content runs",
+            n(ProbeOutcome::Allowed),
+            n(ProbeOutcome::Refused),
+            n(ProbeOutcome::Unknown) + n(ProbeOutcome::NotAttempted)
+        )),
+        Some(count_) => s.shown(format!(
+            "{} in the content namespace; excluded ranges: {}",
+            count(count_, "network policy", "network policies"),
+            if seen.ranges.is_empty() {
+                "none".to_owned()
+            } else {
+                seen.ranges.join(", ")
+            }
+        )),
+        // The probes then ran with no excluded range to try: what
+        // they showed of the network is less than it reads.
+        None => s.problem(
+            "the network policies of the content namespace could not be read, so the \
+             network was probed with no excluded range: nothing is known of the ranges \
+             the rules must keep content out of (the nodes, the cluster's services, the \
+             metadata address). The chart's role gives `get` and `list` on network \
+             policies; run `openseat-hub check` again once they can be read",
+        ),
+    }
+    if !of_network.is_empty() {
+        s.shown(format!(
+            "the probe pods tried {}: {} refused, {} opened, {} not judged, {} not made",
+            count(of_network.len(), "connection", "connections"),
+            n(ProbeOutcome::Refused),
+            n(ProbeOutcome::Allowed),
+            n(ProbeOutcome::Unknown),
+            n(ProbeOutcome::NotAttempted)
+        ));
+        s.shown(
+            "a connection that failed counts as refused only beside a control that shows \
+             it would have opened: for the name service, the pod with the network \
+             connecting to the same address; for a listener of the Hub's own, another \
+             pod's agent, the cluster's API and an address of an excluded range, the \
+             Hub itself connecting to the same address. A time-out or a refusal without \
+             its control is listed as not judged",
+        );
     }
     if let Some(note) = examiner.protect.note() {
         s.not_probed(format!("observed, not proven: {note}"));
@@ -638,6 +680,45 @@ fn network(examiner: &Examiner, seen: &Seen, attempts: &[ProbeCheck]) -> ReportS
     s
 }
 
+/// Whether content starts on this backend now (C70 (4)): what
+/// [`super::protect::Protect::refusal`] answers a start with is a problem
+/// here, in the same words, whatever the entry's `require` names. And
+/// `check` always probes: protections that were taken from a record, or
+/// that no probe pod answered for, are a problem and not "not probed".
+fn starts(examiner: &Examiner, seen: &Seen) -> ReportSection {
+    let mut s = ReportSection::new("whether content starts");
+    if seen.from_record {
+        s.problem(
+            "the protections were taken from a record and not probed now: `check` takes no \
+             record for this kind, so this is a fault of the program",
+        );
+    }
+    let probed = seen.admission == Some(Admission::Enforced);
+    if probed && seen.pods.is_empty() && !seen.from_record {
+        s.problem(format!(
+            "no probe pod answered, so no protection was probed: {}",
+            seen.fault.as_ref().map_or(
+                "the probe pods gave no answer".to_owned(),
+                std::string::ToString::to_string
+            )
+        ));
+    }
+    match examiner.protect.refusal() {
+        None => s.shown(
+            "a start of content is not refused by this kind: every protection of the \
+             instances' column was probed and none that the kind itself requires is missing \
+             (what `isolation.require` asks beside is counted with the protections)",
+        ),
+        Some(refusal) => s.problem(format!(
+            "every start of content on this backend is refused now, whatever \
+             `isolation.require` names, with `{}`: {}",
+            refusal.code.as_str(),
+            refusal.message
+        )),
+    }
+    s
+}
+
 /// The report of one backend. `attempts` are the kind's, as `check` lists
 /// them.
 pub async fn report(examiner: &Examiner, entry: &Entry<'_>) -> KindReport {
@@ -651,11 +732,12 @@ pub async fn report(examiner: &Examiner, entry: &Entry<'_>) -> KindReport {
     out.sections.push(rights(examiner, entry).await);
     out.sections
         .push(admission(examiner, &seen, &mut out.set_aside).await);
-    out.sections.push(namespace(examiner).await);
+    out.sections.push(namespace(examiner, entry).await);
     out.sections.push(apparmor(examiner, &seen));
     out.sections.push(volume(&seen, &attempts, &mut out.mounts));
     out.sections.push(uids(examiner, entry));
     out.sections.push(network(examiner, &seen, &attempts));
+    out.sections.push(starts(examiner, &seen));
     let mut later = ReportSection::new("not in this version");
     later.not_probed(
         "the ingress keeping a browser on its Hub replica (the cookie the Hub computes for \
