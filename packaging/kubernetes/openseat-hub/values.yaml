@@ -46,16 +46,31 @@ hub:
     username: admin
     email: ""
 
-  # The first process of the Hub's container. `tini` is the image's own:
-  # it reaps orphans and passes a signal on to the Hub. `hub` runs the Hub
-  # as the first process, so that the kubelet's TERM reaches it with nobody
-  # between. Set `hub` on nodes whose default AppArmor profile refuses a
-  # signal between two processes of one container (the kernel log then
-  # shows `apparmor="DENIED" operation="signal" ... comm="tini"`): there
-  # tini cannot pass TERM on, the Hub is killed instead of stopped, and
-  # the sweep of pods without a row stays shut after every restart
-  # (docs/kubernetes.md, "The Hub's stop").
-  firstProcess: tini
+  # One command of `openseat-hub` that needs the database to itself, run
+  # once by a Job while the Hub is held at no replica, as `initAdmin` is:
+  # `backend sweep <backend> --list` (or `--stop-unknown`,
+  # `--leave-unknown`) and `rotate-keys` (with its options). The words are
+  # the command's arguments, without `--config`, which the Job adds. Its
+  # output is the Job's log (`kubectl logs job/<release name>-command`);
+  # neither command prints a secret. Then upgrade without it: the Job
+  # goes and the Hub starts (docs/kubernetes.md, "Commands that need the
+  # Hub stopped"). Not with `initAdmin.enabled`.
+  command:
+    args: []
+
+  # The first process of the Hub's container. `hub` (the default) runs the
+  # Hub as the first process: the kubelet's TERM reaches it with nobody
+  # between, it stops in order and leaves the mark of a clean stop, and it
+  # reaps any process given to it. `tini`, the image's own first process,
+  # passes the signal on to the Hub; but the Hub's pod runs under the
+  # runtime's default AppArmor profile (the chart sets no profile for it,
+  # and the `restricted` level refuses `Unconfined`), and on nodes where
+  # that profile refuses a signal between two processes of one container
+  # (the kernel log shows `apparmor="DENIED" operation="signal" ...
+  # comm="tini"`) tini cannot pass TERM on: the Hub is killed instead of
+  # stopped, and the sweep of pods without a row stays shut after every
+  # restart (docs/kubernetes.md, "The Hub's stop").
+  firstProcess: hub
 
   # The Hub's user. The Hub's pod runs as this user with no added rights,
   # a read-only root file system and the volume's group (`content.volumeGroup`)

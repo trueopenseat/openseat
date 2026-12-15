@@ -16,9 +16,9 @@ metadata:
   labels:
     {{- include "openseat.labels" . | nindent 4 }}
 spec:
-  # None while `hub.initAdmin.enabled` is set: `openseat-hub init-admin`
-  # needs the database to itself (hub-init-admin.yaml).
-  replicas: {{ if $h.initAdmin.enabled }}0{{ else }}{{ int $h.replicas }}{{ end }}
+  # None while `hub.initAdmin.enabled` or `hub.command.args` is set: the
+  # command needs the database to itself (hub-init-admin.yaml).
+  replicas: {{ if or $h.initAdmin.enabled $h.command.args }}0{{ else }}{{ int $h.replicas }}{{ end }}
   serviceName: {{ $full }}-pods
   selector:
     matchLabels:

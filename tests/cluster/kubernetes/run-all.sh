@@ -64,7 +64,7 @@
 #               (`fs_isolation`, `peer_isolation`, `network_policy` and
 #               `survives_hub_restart`).
 #   OPENSEAT_TEST_FIRST_PROCESS
-#               the chart's `hub.firstProcess`: `tini` (default) or `hub`.
+#               the chart's `hub.firstProcess`: `hub` (default) or `tini`.
 #               `hub` on a node whose default AppArmor profile refuses a
 #               signal between two processes of a container: with `tini`
 #               the stage `restart` then fails, and says so.
@@ -145,7 +145,7 @@ uv_dir=${OPENSEAT_TEST_UV_DIR:-/opt/uv}
 port=${OPENSEAT_TEST_PORT:-18480}
 require=${OPENSEAT_TEST_REQUIRE:-default}
 stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart delete check files}
-first_process=${OPENSEAT_TEST_FIRST_PROCESS:-tini}
+first_process=${OPENSEAT_TEST_FIRST_PROCESS:-hub}
 fixture=${OPENSEAT_TEST_FIXTURE:-$repo/crates/openseat-hub/tests/fixtures/fastapi}
 has_stage() { case " $stages " in *" $1 "*) return 0 ;; esac; return 1; }
 
@@ -578,7 +578,7 @@ if has_stage restart && [ "$deployed" = yes ]; then
             why=
             if journalctl -k --since "-15min" 2>/dev/null |
                 grep 'apparmor="DENIED"' | grep 'operation="signal"' | grep -q 'comm="tini"'; then
-                why=" (the kernel log shows AppArmor refusing tini's signal: install with hub.firstProcess=hub, here OPENSEAT_TEST_FIRST_PROCESS=hub)"
+                why=" (the kernel log shows AppArmor refusing tini's signal: install with hub.firstProcess=hub, the default, here OPENSEAT_TEST_FIRST_PROCESS unset)"
             fi
             bad "after a clean stop the sweep of pods without a row is open" \
                 "$(first_line "$("${cli[@]}" admin backends 2>&1 | grep sweep)")$why"

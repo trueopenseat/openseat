@@ -1,16 +1,26 @@
-{{- if and .Values.hub.enabled .Values.hub.initAdmin.enabled }}
+{{- $cmd := .Values.hub.command.args | default list }}
+{{- if and .Values.hub.enabled (or .Values.hub.initAdmin.enabled $cmd) }}
 {{- $h := .Values.hub }}
 {{- $full := include "openseat.fullname" . }}
 {{- $claim := printf "state-%s-0" $full }}
-# The first administrator (`hub.initAdmin.enabled`): a Job that runs
-# `openseat-hub init-admin` once, in a pod like the Hub's own (the same
-# image, user, configuration and volumes), while the StatefulSet is held
-# at no replica: the command needs the database to itself. It makes no pod
-# in the content namespace and takes seconds. The one-time password is the
-# last line of the Job's log and nowhere else:
+{{- if and $h.initAdmin.enabled $cmd }}
+{{- fail "hub.initAdmin.enabled and hub.command.args are each a Job of their own: set one, then the other" }}
+{{- end }}
+{{- if and $cmd (not (has (index $cmd 0) (list "backend" "rotate-keys"))) }}
+{{- fail "hub.command.args runs `openseat-hub backend ...` or `openseat-hub rotate-keys ...`: its first word is `backend` or `rotate-keys`" }}
+{{- end }}
+{{- $job := ternary "init-admin" "command" (not (empty $h.initAdmin.enabled)) }}
+# The first administrator (`hub.initAdmin.enabled`), or one other command
+# that needs the database to itself (`hub.command.args`: `backend sweep`,
+# `rotate-keys`): a Job that runs `openseat-hub` once, in a pod like the
+# Hub's own (the same image, user, configuration and volumes), while the
+# StatefulSet is held at no replica. It makes no pod in the content
+# namespace for `init-admin`, and takes seconds. The output is the Job's
+# log; for `init-admin` the one-time password is its last line and is
+# nowhere else:
 #
-#   kubectl -n <namespace> wait --for=condition=complete job/{{ $full }}-init-admin
-#   kubectl -n <namespace> logs job/{{ $full }}-init-admin
+#   kubectl -n <namespace> wait --for=condition=complete job/{{ $full }}-{{ $job }}
+#   kubectl -n <namespace> logs job/{{ $full }}-{{ $job }}
 #
 # Then upgrade the release without the value: the Job goes, with its log,
 # and the Hub starts. While a pod of the Hub still ends, the command is
@@ -42,18 +52,18 @@ spec:
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ $full }}-init-admin
+  name: {{ $full }}-{{ $job }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "openseat.baseLabels" . | nindent 4 }}
-    app.kubernetes.io/component: hub-init-admin
+    app.kubernetes.io/component: hub-{{ $job }}
 spec:
   backoffLimit: 12
   template:
     metadata:
       labels:
         {{- include "openseat.baseLabels" . | nindent 8 }}
-        app.kubernetes.io/component: hub-init-admin
+        app.kubernetes.io/component: hub-{{ $job }}
     spec:
       restartPolicy: OnFailure
       serviceAccountName: {{ $full }}
@@ -72,10 +82,11 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
-        - name: init-admin
+        - name: {{ $job }}
           image: {{ include "openseat.hubImage" . | quote }}
           imagePullPolicy: {{ $h.image.pullPolicy }}
           args:
+            {{- if $h.initAdmin.enabled }}
             - init-admin
             - --config
             - /etc/openseat/hub.toml
@@ -84,6 +95,13 @@ spec:
             {{- with $h.initAdmin.email }}
             - --email
             - {{ . | quote }}
+            {{- end }}
+            {{- else }}
+            {{- range $cmd }}
+            - {{ . | toString | quote }}
+            {{- end }}
+            - --config
+            - /etc/openseat/hub.toml
             {{- end }}
           env:
             - name: OPENSEAT_POD_NAME
