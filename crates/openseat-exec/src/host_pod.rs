@@ -880,6 +880,9 @@ impl Backend for HostPodBackend {
     async fn unreadable_notes(&self) -> Vec<String> {
         self.inner.unreadable_notes().await
     }
+    async fn check_report(&self) -> crate::backend::KindReport {
+        self.inner.check_report().await
+    }
 }
 
 impl Environments for HostPodBackend {

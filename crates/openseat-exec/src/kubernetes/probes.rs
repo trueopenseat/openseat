@@ -1291,6 +1291,73 @@ pub(super) async fn give_uids(claims: &UidClaims, probes: &dyn PodProbes, uids: 
     }
 }
 
+/// Probe pods whose user id is still their check's when they are made:
+/// before each pod the claim of its id is refreshed
+/// ([`UidClaims::refresh_check`]), and a pod whose claim is gone or
+/// another holder's is not made. `openseat-hub check` beside a running
+/// Hub is a second process on the claims; a check that outlived the 15
+/// minutes of its claim would otherwise make its next pod as an id a
+/// build has taken since.
+pub struct Claimed {
+    inner: Arc<dyn PodProbes>,
+    claims: Arc<UidClaims>,
+}
+
+impl Claimed {
+    pub fn over(inner: Arc<dyn PodProbes>, claims: Arc<UidClaims>) -> Arc<dyn PodProbes> {
+        Arc::new(Claimed { inner, claims })
+    }
+}
+
+impl PodProbes for Claimed {
+    fn place(&self, id: &InstanceId) -> PathBuf {
+        self.inner.place(id)
+    }
+    fn root_marker(&self) -> PathBuf {
+        self.inner.root_marker()
+    }
+    fn open<'a>(&'a self, pod: &'a ProbePod) -> BoxFuture<'a, Result<Opened, ProbeFault>> {
+        Box::pin(async move {
+            match self.claims.refresh_check(pod.uid).await {
+                Ok(true) => self.inner.open(pod).await,
+                Ok(false) => Err(ProbeFault::new(
+                    reason::NO_CAPACITY,
+                    format!(
+                        "the claim of the user id {} is no longer this check's (another Hub \
+                         process gave it back, and a build may run as it now): the pod `{}` \
+                         was not made. Run the check again",
+                        pod.uid, pod.name
+                    ),
+                )),
+                Err(e) => Err(ProbeFault::new(
+                    reason::NO_CAPACITY,
+                    format!(
+                        "the claim of the user id {} could not be refreshed, so the pod `{}` \
+                         was not made: {e}",
+                        pod.uid, pod.name
+                    ),
+                )),
+            }
+        })
+    }
+    fn finish<'a>(&'a self, pod: &'a ProbePod, opened: Opened) -> BoxFuture<'a, ProbeRun> {
+        self.inner.finish(pod, opened)
+    }
+    fn offer_wrong_agent<'a>(
+        &'a self,
+        of: &'a Opened,
+        to: SocketAddr,
+    ) -> BoxFuture<'a, (ProbeOutcome, String)> {
+        self.inner.offer_wrong_agent(of, to)
+    }
+    fn sweep(&self) -> BoxFuture<'_, Result<usize, String>> {
+        self.inner.sweep()
+    }
+    fn pod_uids(&self) -> BoxFuture<'_, Result<BTreeSet<u32>, String>> {
+        self.inner.pod_uids()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

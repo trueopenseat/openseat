@@ -307,6 +307,9 @@ struct Inner {
     asked: Vec<&'static str>,
     /// What `images` answers (4.3-G).
     images: Vec<crate::backend::FoundImage>,
+    /// What `attempts` and `check_report` answer (stage 6, 6.1-F).
+    attempts: Option<Vec<openseat_types::helper_protocol::ProbeCheck>>,
+    check_report: crate::backend::KindReport,
     failing_removals: u32,
     /// Runs whose removal fails every time.
     stuck_removals: std::collections::HashSet<RunId>,
@@ -487,6 +490,8 @@ impl FakeBackend {
                 prepare_with: None,
                 asked: Vec::new(),
                 images: Vec::new(),
+                attempts: None,
+                check_report: crate::backend::KindReport::default(),
                 failing_removals: 0,
                 stuck_removals: std::collections::HashSet::new(),
                 stuck_stops: std::collections::HashSet::new(),
@@ -848,6 +853,18 @@ impl FakeBackend {
         let mut inner = self.lock();
         inner.capabilities.platforms = images.iter().map(|i| i.name.clone()).collect();
         inner.images = images;
+    }
+
+    /// What the kind says to `check` of its own, and the attempts it
+    /// lists, as a kind that probes where it runs does (6.1-F).
+    pub fn set_check_report(
+        &self,
+        report: crate::backend::KindReport,
+        attempts: Option<Vec<openseat_types::helper_protocol::ProbeCheck>>,
+    ) {
+        let mut inner = self.lock();
+        inner.check_report = report;
+        inner.attempts = attempts;
     }
 
     pub fn set_environments(&self, environments: Arc<dyn Environments>) {
@@ -2452,9 +2469,13 @@ impl Backend for FakeBackend {
         true
     }
 
-    /// It probes nothing.
+    /// It probes nothing: what a test gave it, or nothing.
     fn attempts(&self) -> Option<Vec<openseat_types::helper_protocol::ProbeCheck>> {
-        None
+        self.lock().attempts.clone()
+    }
+
+    async fn check_report(&self) -> crate::backend::KindReport {
+        self.lock().check_report.clone()
     }
 
     /// What [`FakeBackend::set_images`] declared; none by default.

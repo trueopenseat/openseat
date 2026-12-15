@@ -54,6 +54,80 @@ changed:
   place in a cluster and establishes the backend as a start does; an
   image the node holds under a tag is not examined.
 
+### `openseat-hub check` examines a `kubernetes` backend (stage 6, piece 6.1-F; C42, C45, C46, C47, C54, C61, C62, C64)
+
+- **`check` examines the backend from the Hub's pod**, with the kind's
+  own probes: each admission rule by a dry run under the Hub's account,
+  the protections by probe pods, the images by check pods. It probes
+  every time: for this kind it takes no record of the Hub, with or
+  without `--again`, so `check` beside a running Hub makes probe pods.
+  It claims their user ids where the Hub does, renews a claim before
+  each pod that uses it and makes no pod as an id whose claim it lost.
+  It removes its pods and stores nothing: it reads the database
+  read-only and writes no record, no row and no key.
+  **Changed:** such an entry was reported as "not examined yet", which
+  was no problem. Outside a cluster, without a database or with one it
+  cannot read, the entry is now `NOT EXAMINED`, which is a problem, and
+  `check` exits 1: a check that examined nothing of a backend does not
+  pass.
+- **What it prints beside the protections**, a section each: the
+  cluster with the preview line and the cells owed; the rights of the
+  Hub's account, each asked for by a review of the account's own access
+  (`SelfSubjectAccessReview`), for every verb the chart gives and for a
+  list of those it must not give (a right the chart does not give, such
+  as reading secrets or `exec`, is a problem, and so is a review that
+  could not be made). The list is of named rights, each asked by itself,
+  and the line of what was refused says that it is no proof that the
+  account has nothing else. It names, beside the first ones: `get`
+  without a name on pods of the Hub's own namespace, `get`, `watch` and
+  `create` on events, a pod's status and eviction, writing secrets,
+  `get` on any namespace, the nodes' proxy, and every verb on pods of
+  `kube-system` and of every namespace;
+  the admission rules, with a rule that is not in force named as "the
+  content namespace is not constrained"; whether admission changes a
+  pod; the namespace's labels for a mesh's injection (a label that turns
+  it on is a problem); the AppArmor profile, with the node
+  where it is not loaded or the profile as the cause; the shared volume,
+  with root squashing named when a node cannot prepare a sub-path, and
+  the mount options of the Hub's mount and of the pods' (`soft`, locks
+  kept locally, no `nosuid` or `nodev` are problems); the user-id
+  ranges; the network rules with each attempt's control; and whether
+  content starts: what the kind would refuse a start with is a problem,
+  in the same words, whatever `isolation.require` names.
+- **The chart gives the Hub's account one more right**: `get` on the
+  content namespace's own object, by name (a rule of the role in that
+  namespace), so that `check` reads its labels. Under an older release
+  of the chart the labels are told as not probed, with the commands
+  that give the right.
+- **An answer the cluster did not give is a problem**, not "nothing
+  found": a namespace or network policies that could not be read, a dry
+  run without an answer, a right that could not be asked, rules of which
+  no breaking pod was refused, no probe pod at all.
+- Image ids are printed with 12 characters of their digest.
+- **What it does not probe it says, each time**, as `not probed:`: the
+  rule on ephemeral containers, the NFS preconditions (`not verified`),
+  the nodes' labels, connections from nodes and from host-network pods
+  to any port, the ingress's cookie, and the control run of the network
+  probe with the rules removed. That run is an administrator's: with the
+  namespace's network policies removed, `check` says that the run is the
+  control run and counts what opened.
+- A problem in these sections counts as one, as for every other kind,
+  and the exit status is 1 with any. A case the cluster cannot be asked
+  (a runtime class it does not have) is told as not probed and is not
+  counted as an attempt that was not made.
+- `tests/cluster/kubernetes/check-tests.sh` is the case for a real
+  cluster. It has not been run on one. It needs `jq`, puts back what it
+  changes however it ends, checks each restore and stops with
+  `RESTORE FAILED` and what to do by hand where one fails;
+  `check-tests-selftest.sh` tries that without a cluster. A signal that
+  comes while it puts back is ignored. It puts an object back with
+  `kubectl create` (`apply` only where one is there and differs) and
+  compares labels and annotations as well as the `spec`. Its saved
+  copies are in one directory for a release and content namespace
+  (`OPENSEAT_TEST_SAVED_DIR`), printed with the command to put back by
+  hand before anything is changed; a run after a kill puts back from
+  them first.
+
 ### The `kubernetes` kind: builds and checks as one (stage 6, pieces 6.1-D2 and 6.1-D3; C18, C37, C49, C58)
 
 - **One store of the user ids of `build_uids`.** The probe pods of the

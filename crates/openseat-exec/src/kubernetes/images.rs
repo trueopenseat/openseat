@@ -136,7 +136,7 @@ impl Images {
     ) -> Images {
         Images {
             configured,
-            probes,
+            probes: super::probes::Claimed::over(probes, uids.clone()),
             uids,
             architecture: architecture.to_owned(),
             examined: Mutex::new(BTreeMap::new()),
@@ -497,8 +497,7 @@ impl Images {
         Some(id)
     }
 
-    /// Forgets what was examined: `check --again` examines every image
-    /// anew.
+    /// Forgets what was examined: `check` examines every image anew.
     pub fn forget(&self) {
         self.examined().clear();
         *self.agent.lock().unwrap_or_else(|e| e.into_inner()) = None;

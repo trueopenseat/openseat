@@ -721,13 +721,14 @@ impl Ctx<'_> {
     /// back: one of a probe that was given up part way keeps its id
     /// until its pod is shown gone, and no longer.
     ///
-    /// **Not safe between two Hub processes** (release 1 runs one). The
-    /// three gaps are written at [`UidClaims::give`](super::uids::UidClaims::give):
-    /// the claim is read and then unlinked with a `take` possible
-    /// between; an `emptying` claim of another process is given back
-    /// here once it is 120 s old and no pod is listed as its id; and the
-    /// 15 minutes of another process's check are counted from when its
-    /// claim was made and are not refreshed. Piece 6.3 must close them.
+    /// **Not safe between two Hub processes** (release 1 runs one). What
+    /// is open is written at [`UidClaims::give`](super::uids::UidClaims::give):
+    /// the last look at a claim and its unlink are two calls, with a
+    /// `take` possible between; an `emptying` claim of another process
+    /// is given back here once it is 120 s old and no pod is listed as
+    /// its id; and the 15 minutes of another process's check are counted
+    /// from the time the check last refreshed its claim, which it does
+    /// before each pod. Piece 6.3 must close them.
     pub(super) async fn free_claims(&self) {
         if !self.claims_ids() {
             return;

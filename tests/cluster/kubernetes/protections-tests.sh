@@ -92,8 +92,8 @@
 #     `cargo test -p openseat-exec --features host-pod --test
 #     kubernetes_protect --test kubernetes_probe_pods` shows each without
 #     a cluster.
-#   * the control of each network attempt as `openseat-hub check` lists
-#     it: `check` does not look at this kind yet (piece 6.1-F).
+#   * what `openseat-hub check` says of this kind, with each fault:
+#     `check-tests.sh`.
 set -u
 
 pass=0

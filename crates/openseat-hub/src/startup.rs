@@ -777,6 +777,7 @@ async fn remote_parts(
         gates: openseat_exec::remote::machine::SweepGates::default(),
         api: None,
         rooms: openseat_exec::kubernetes::tasks::PodRooms::default(),
+        examine: None,
     }))
 }
 

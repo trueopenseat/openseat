@@ -41,6 +41,18 @@ pub struct RemoteParts {
     /// it: a build's pod and a maintenance pod are counted there with
     /// the instances and runs (C37).
     pub rooms: crate::kubernetes::tasks::PodRooms,
+    /// What examines a backend in the place of the cluster's own facts
+    /// and probe pods. `None`: the cluster itself, as in every Hub. A
+    /// test of `check` gives a stand-in, as with `api`.
+    pub examine: Option<Examine>,
+}
+
+/// A stand-in for what examines a backend of pods: the facts beside the
+/// pods, and the probe pods.
+#[derive(Clone)]
+pub struct Examine {
+    pub facts: Arc<dyn crate::kubernetes::protect::Facts>,
+    pub probes: Arc<dyn crate::kubernetes::probes::PodProbes>,
 }
 
 /// The entries of the configuration: `[[backends]]`, or without it the one
@@ -353,6 +365,10 @@ fn kubernetes(
         cfg,
         observe,
     );
+    let backend = match &parts.examine {
+        Some(given) => backend.examined_with(given.facts.clone(), given.probes.clone()),
+        None => backend,
+    };
     parts.gates.add(name, backend.remote());
     Ok(backend)
 }
@@ -699,6 +715,7 @@ mod tests {
             // range.
             api: Some(crate::kubernetes::ApiConfig::plain("192.0.2.1", 1, "")),
             rooms: crate::kubernetes::tasks::PodRooms::default(),
+            examine: None,
         }
     }
 
