@@ -258,7 +258,20 @@ pub fn make(
         )),
         // Pods of a cluster, each reached through its agent (stage 6).
         BackendKind::Kubernetes => {
-            Arc::new(kubernetes(config, entry, layout, records, observe, remote)?)
+            builds.backend = "kubernetes".to_owned();
+            Arc::new(
+                kubernetes(config, entry, layout, records, observe, remote)?.with_builds(
+                    crate::kubernetes::tasks::Work::new(
+                        builds,
+                        slots.clone(),
+                        entry.kubernetes_build_uids(),
+                    )
+                    .with_build_sizes(
+                        config.builds.memory.as_bytes(),
+                        ((config.builds.cpu * 1000.0).round() as u64).max(1),
+                    ),
+                ),
+            )
         }
         // The kind that only test builds have is never built here: the
         // test gives its fake (`startup::build_with_backends`).

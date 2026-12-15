@@ -64,7 +64,7 @@ pub const KIND: &str = "kubernetes";
 pub const DIR_MODE: u32 = 0o2770;
 
 /// No capabilities at all, as `/proc/self/status` writes them.
-const NO_CAPABILITIES: &str = "0000000000000000";
+pub(super) const NO_CAPABILITIES: &str = "0000000000000000";
 
 /// What a real cluster needs beside the machine.
 pub struct OnCluster {
@@ -98,6 +98,8 @@ pub struct KubernetesBackend {
     relays: Mutex<BTreeSet<InstanceId>>,
     /// The cluster's version, once it was read.
     version: Mutex<Option<String>>,
+    /// Builds and the work on the volume (piece 6.1-D3).
+    work: super::tasks::Work,
 }
 
 impl std::fmt::Debug for KubernetesBackend {
@@ -130,7 +132,7 @@ fn not_yet(what: &str, piece: &str) -> Error {
 
 /// The architecture as the agent reports it, for the entry's
 /// `architecture`.
-fn reported_architecture(configured: &str) -> String {
+pub(super) fn reported_architecture(configured: &str) -> String {
     match configured {
         "amd64" => "x86_64".to_owned(),
         "arm64" => "aarch64".to_owned(),
@@ -492,6 +494,39 @@ impl KubernetesBackend {
             observe,
             relays: Mutex::default(),
             version: Mutex::default(),
+            work: super::tasks::Work::new(
+                crate::env::BuildSettings::default(),
+                crate::env::BuildSlots::new(1),
+                openseat_types::config::KUBERNETES_BUILD_UIDS,
+            ),
+        }
+    }
+
+    /// The same backend with what its builds are made with: the Hub's
+    /// settings of builds, its build slots, the entry's `build_uids` and
+    /// the sizes of a build's pod (piece 6.1-D3).
+    #[must_use]
+    pub fn with_builds(mut self, work: super::tasks::Work) -> Self {
+        self.work = work;
+        self
+    }
+
+    /// What builds and the work on the volume keep (piece 6.1-D3).
+    pub fn work(&self) -> &super::tasks::Work {
+        &self.work
+    }
+
+    /// What a pod that is not an instance needs of this backend.
+    pub(super) fn tasks(&self) -> super::tasks::Ctx<'_> {
+        super::tasks::Ctx {
+            remote: &self.remote,
+            layout: &self.layout,
+            work: &self.work,
+            on: match &self.mode {
+                Mode::Cluster(on) => Some(on),
+                #[cfg(feature = "host-pod")]
+                Mode::HostPods(_) => None,
+            },
         }
     }
 
@@ -511,10 +546,17 @@ impl KubernetesBackend {
         cfg.sweep_orphans = true;
         cfg.volume_root = Some(layout.data_dir().to_owned());
         let for_logs = layout.clone();
+        let mut work = super::tasks::Work::new(
+            builds.clone(),
+            crate::env::BuildSlots::new(builds.max_concurrent.max(1)),
+            (0, 0),
+        );
+        work.host_agent = Some(cluster.agent_program().to_path_buf());
         let remote = Remote::new(cfg, cluster, records, holders, creds, move |id| {
             crate::host_pod::log_dir(&for_logs, id).join(openseat_agent::logs::LOG_NAME)
         });
         Self {
+            work,
             remote,
             mode: Mode::HostPods(Box::new(crate::process::ProcessBackend::new(
                 layout.clone(),
@@ -560,9 +602,17 @@ impl KubernetesBackend {
     /// refuses it while the protections are not established.
     pub async fn start_planned(&self, spec: InstanceSpec, plan: PodPlan) -> Result<InstanceRef> {
         let id = spec.instance_id.clone();
+        let mounted = super::tasks::mounted_paths(&plan);
         match self.remote.start(&spec, plan).await {
             Ok(()) => Ok(InstanceRef::new(id)),
-            Err(error) => Err(self.start_error(&id, error).await),
+            Err(error) => {
+                // C55: a directory the node made for a pod that is now
+                // deleted.
+                if reason_of(error.code) == Some(reason::VOLUME_MISMATCH) {
+                    self.tasks().remove_strays(&mounted).await;
+                }
+                Err(self.start_error(&id, error).await)
+            }
         }
     }
 
@@ -708,9 +758,7 @@ impl Backend for KubernetesBackend {
         self.declared()
     }
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
-        later!(self, "build environments", "6.1-D3", |inner| inner
-            .prepare(spec, log)
-            .await)
+        self.tasks().prepare_env(spec, log).await
     }
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
         if let Some(refused) = self.not_established() {
@@ -735,17 +783,16 @@ impl Backend for KubernetesBackend {
         self.remote.connect(&instance.instance_id).await
     }
     async fn logs(&self, instance: &InstanceRef, from: u64, follow: bool) -> Result<LogStream> {
-        self.remote.logs(&instance.instance_id, from, follow).await
+        // C29: the log is opened again for each look, and no link at
+        // its place is followed.
+        let file = self.remote.log_place(&instance.instance_id).await?;
+        self.tasks().read_log(&file, from, follow)
     }
     async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
-        later!(self, "make a space's directories", "6.1-D3", |inner| inner
-            .prepare_space(space)
-            .await)
+        self.tasks().prepare_space(space).await
     }
     async fn remove_space(&self, space: SpaceId) -> Result<()> {
-        later!(self, "remove a space's directories", "6.1-D3", |inner| {
-            inner.remove_space(space).await
-        })
+        self.tasks().remove_space(space).await
     }
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
         later!(self, "start runs", "6.2-A", |inner| inner
@@ -843,6 +890,7 @@ impl Backend for KubernetesBackend {
             return Ok(());
         }
         self.remote.settle().await?;
+        self.tasks().sweep().await?;
         if let Some(inner) = self.stand_in() {
             return inner.housekeeping().await;
         }
@@ -907,8 +955,12 @@ impl Environments for KubernetesBackend {
         bundle_dir: &Path,
         space: SpaceId,
     ) -> Result<EnvironmentSpec> {
-        later!(self, "plan environments", "6.1-D3", |inner| inner
-            .plan(plan, bundle_dir, space))
+        if let Some(inner) = self.stand_in() {
+            return inner.plan(plan, bundle_dir, space);
+        }
+        Err(unsupported_here(
+            "a `kubernetes` backend plans an environment on an image: the deployment chooses one",
+        ))
     }
     fn plan_with_steps(
         &self,
@@ -918,8 +970,12 @@ impl Environments for KubernetesBackend {
         steps: &[PlanStep],
         bundle: &str,
     ) -> Result<EnvironmentSpec> {
-        later!(self, "plan environments", "6.1-D3", |inner| inner
-            .plan_with_steps(plan, bundle_dir, space, steps, bundle))
+        if let Some(inner) = self.stand_in() {
+            return inner.plan_with_steps(plan, bundle_dir, space, steps, bundle);
+        }
+        Err(unsupported_here(
+            "a `kubernetes` backend plans an environment on an image: the deployment chooses one",
+        ))
     }
     fn plan_on_image(
         &self,
@@ -930,27 +986,41 @@ impl Environments for KubernetesBackend {
         bundle: &str,
         image: &ImageUse,
     ) -> Result<EnvironmentSpec> {
-        later!(self, "plan environments", "6.1-D3", |inner| inner
-            .plan_on_image(plan, bundle_dir, space, steps, bundle, image))
+        if let Some(inner) = self.stand_in() {
+            return inner.plan_on_image(plan, bundle_dir, space, steps, bundle, image);
+        }
+        if !steps.is_empty() {
+            return Err(super::build::steps_refused());
+        }
+        crate::env::plan_on_image(
+            &self.layout,
+            &self.work.builds,
+            plan,
+            bundle_dir,
+            space,
+            steps,
+            bundle,
+            image,
+        )
+    }
+    fn refused_on_image(&self, plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
+        let _ = plan;
+        if self.stand_in().is_none() && !steps.is_empty() {
+            return Err(super::build::steps_refused());
+        }
+        Ok(())
     }
     fn platform_changed(&self, key: &str) -> Option<bool> {
-        if let Some(inner) = self.stand_in() {
-            return inner.platform_changed(key);
-        }
         // The platform is the image, whose id is in the key.
-        Some(false)
+        self.tasks().env_finished(key).then_some(false)
     }
     fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>> {
-        if let Some(inner) = self.stand_in() {
-            return inner.remove(key, still_unused);
-        }
-        Box::pin(async { Err(not_yet("remove environments", "6.1-D3")) })
+        let key = key.to_owned();
+        Box::pin(async move { self.tasks().remove_env(&key, still_unused).await })
     }
     fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
-        if let Some(inner) = self.stand_in() {
-            return inner.heal(key);
-        }
-        Box::pin(async { Err(not_yet("mend environments", "6.1-D3")) })
+        let key = key.to_owned();
+        Box::pin(async move { self.tasks().heal_env(&key).await })
     }
     fn heal_bare(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
         if let Some(inner) = self.stand_in() {
@@ -962,7 +1032,9 @@ impl Environments for KubernetesBackend {
         if let Some(inner) = self.stand_in() {
             return Environments::resolve(inner, request, log);
         }
-        Box::pin(async { Err(not_yet("choose package versions", "6.1-D3")) })
+        // A resolution needs a sandbox with the package file in it: a
+        // build pod mounts an environment's tree and nothing else (§5).
+        Box::pin(async { Err(crate::backend::cannot_resolve()) })
     }
     fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
         if let Some(inner) = self.stand_in() {
@@ -1387,8 +1459,8 @@ mod tests {
         );
         // What later pieces build is refused by name, and images are
         // listed as not examined.
-        let error = backend.prepare_space(spec.space_id).await.unwrap_err();
-        assert!(error.message.contains("6.1-D3"), "{error}");
+        let data = backend.prepare_space(SpaceId::new()).await.unwrap();
+        assert!(data.is_dir(), "the Hub makes a space's directory itself");
         let images = backend.images().await.unwrap();
         assert_eq!(images.len(), 1);
         assert!(images[0].undecided && !images[0].examined && images[0].id.is_none());

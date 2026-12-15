@@ -104,6 +104,15 @@ impl Fixture {
         &self,
         tune: impl FnOnce(&mut RemoteConfig),
     ) -> openseat_exec::kubernetes::KubernetesBackend {
+        self.kind_built(BuildSettings::default(), tune)
+    }
+
+    /// [`Fixture::kind_with`], with these settings of builds.
+    pub fn kind_built(
+        &self,
+        builds: BuildSettings,
+        tune: impl FnOnce(&mut RemoteConfig),
+    ) -> openseat_exec::kubernetes::KubernetesBackend {
         let mut cfg = self.config();
         tune(&mut cfg);
         let creds = HubCredentials::new(
@@ -114,7 +123,7 @@ impl Fixture {
         );
         openseat_exec::kubernetes::KubernetesBackend::over_host_pods(
             self.layout.clone(),
-            BuildSettings::default(),
+            builds,
             self.cluster.clone(),
             Arc::new(self.records.clone()),
             Arc::new(OnlyMember),

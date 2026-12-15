@@ -19,14 +19,25 @@
 //! * [`kind`]: the backend (piece 6.1-D1): an instance's pod, the answer
 //!   of every method of the trait, and the directories it refuses to
 //!   mount (C55).
+//! * [`files`]: the Hub's own work on the shared volume (piece 6.1-D3):
+//!   the directories it makes before a pod mounts them, their removal,
+//!   and a log read by opening it again, no link followed (§5, C29).
+//! * [`build`]: environments built in place by build pods, finished by
+//!   the agent and read again by the Hub (§5, C30).
+//! * [`tasks`]: pods that are not instances, made by the same machine: a
+//!   build's pod and the maintenance pod (C29, C40), and the removal of a
+//!   space's directories.
 
+pub mod build;
 pub mod client;
 pub mod cluster;
 pub mod compare;
+pub mod files;
 pub mod kind;
 pub mod mapping;
 pub mod pod;
 pub mod quantity;
+pub mod tasks;
 
 pub use client::{Access, ApiClient, ApiConfig, ApiError, PodWatch, Refusal, WatchStep};
 pub use cluster::KubeCluster;

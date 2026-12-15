@@ -163,6 +163,11 @@ impl HostPodCluster {
         ))
     }
 
+    /// The agent's program: what a maintenance pod runs as its command.
+    pub fn agent_program(&self) -> &std::path::Path {
+        &self.agent
+    }
+
     pub fn set_faults(&self, f: Faults) {
         lock(&self.state).faults = f;
     }
