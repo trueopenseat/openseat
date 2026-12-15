@@ -12,11 +12,16 @@
 # and a last line `SUMMARY: <n> passed, <n> failed, <n> skipped`. The exit
 # status is 1 when a case failed, 0 otherwise.
 #
-# This script has not been run on a cluster yet: no cluster was at hand
-# when the piece was written. Each case says what it expects; a case that
-# fails on its first run may be the script's fault. How it puts back what
-# it changes is tried without a cluster, against a stand-in for `kubectl`,
-# by `check-tests-selftest.sh` beside it.
+# It ran on a one-node k3s 1.37 (piece 6.1-H), as a stage of run-all.sh
+# beside it: the faults it makes itself, each named by `check` and put
+# back. The faults of OPENSEAT_TEST_FAULTS and the case of an index
+# digest have not run on a cluster. On that cluster (NFS, runc 1.5) the
+# first case fails: `check` counts the volume as mounted without `nosuid`
+# and `nodev`, which is what a pod sees there whatever the volume's
+# options are (docs/kubernetes.md, "What a first cluster showed"). How
+# the script puts back what it changes is also tried without a cluster,
+# against a stand-in for `kubectl`, by `check-tests-selftest.sh` beside
+# it.
 #
 # The cluster it is for: the one of `protections-tests.sh` (the chart
 # installed, the Hub's pod running, a `kubernetes` backend, the AppArmor

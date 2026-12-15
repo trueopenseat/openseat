@@ -11,13 +11,12 @@
 # and a last line `SUMMARY: <n> passed, <n> failed, <n> skipped`. The exit
 # status is 1 when a case failed, 0 otherwise.
 #
-# This script has not been run on a cluster as a whole yet. What it
-# reads was looked at on a one-node k3s 1.37 (piece 6.1-H): the lines of
-# `admin status` (a protection the probes decided against is shown as
-# `held MISSING: ...` or `held PARTIAL: ...`), the name of the
-# application's container, and the columns of `admin images`. The cases
-# themselves have not run: a case that fails on its first run may be the
-# script's fault.
+# It ran on a one-node k3s 1.37 (piece 6.1-H), as a stage of run-all.sh
+# beside it: every case but the ones that need an image prepared for them
+# (OPENSEAT_TEST_SAME_IMAGE, OPENSEAT_TEST_OTHER_ARCH,
+# OPENSEAT_TEST_BARE_IMAGE) and the one that needs two running pods of
+# content. A protection the probes decided against is shown by
+# `admin status` as `held MISSING: ...` or `held PARTIAL: ...`.
 #
 # The cluster it is for: one node (k3s is enough) with
 #   * the chart installed (packaging/kubernetes/openseat-hub), the Hub's
