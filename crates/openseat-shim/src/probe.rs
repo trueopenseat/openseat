@@ -13,6 +13,8 @@
 //! shim probe cpu                   the cgroup's `cpu.max`
 //! shim probe connect <socket>...   each Unix socket connected to
 //! shim probe net <addr:port>...    each address connected to, 3 s at most
+//! shim probe speak <addr:port>...  each address connected to, one line of plain text sent, and
+//!                                  how many bytes came back within 3 s, with the first of them
 //! shim probe links                 the network interfaces the container has
 //! shim probe userns                unshare(0), then unshare(CLONE_NEWUSER)
 //! shim probe limits                the soft and hard limits of open files and processes
@@ -65,7 +67,7 @@ use std::time::Duration;
 
 const USAGE: &str = "`probe` takes [--out <file>] and `ids <dir>`, `open <path>...`, \
     `write <dir>...`, `alloc <MiB>`, `memory <MiB>`, `fork <n>`, `cpu`, `connect <socket>...`, \
-    `net <addr:port>...`, `links`, `userns`, `limits`, `sleep <s>`, `labels <socket>...`, \
+    `net <addr:port>...`, `speak <addr:port>...`, `links`, `userns`, `limits`, `sleep <s>`, `labels <socket>...`, \
     `procs`, `signal`, `stay <s>` or `seq <probe> [+ <probe>]...`";
 
 /// Where the answer goes when `--out` names a file.
@@ -256,6 +258,7 @@ fn run_one(args: &[OsString]) -> u8 {
             std::os::unix::net::UnixStream::connect(t).map(|_| String::new())
         }),
         (Some("net"), targets) => each("net", targets, net),
+        (Some("speak"), targets) => each("speak", targets, speak),
         (Some("links"), []) => links(),
         (Some("userns"), []) => userns(),
         (Some("limits"), []) => limits(),
@@ -623,6 +626,72 @@ fn net(target: &str) -> std::io::Result<String> {
         })
 }
 
+/// What `speak` sends: a first message as a peer without a certificate
+/// would send it, in plain text.
+const SPOKEN: &[u8] = b"{\"type\":\"hello\"}\n";
+/// The most `speak` reads of an answer.
+const MAX_SPOKEN_ANSWER: usize = 64;
+
+/// A connection as [`net`] makes it, then one line of plain text, and
+/// what came back within 3 s: how many bytes (64 at most), the first 16
+/// in hexadecimal digits, and whether the peer closed the connection. A
+/// listener that speaks only to a peer with a certificate answers
+/// nothing, or a TLS alert (first byte `15`), and closes. `ok` says that
+/// the connection was made, not that anything was answered.
+fn speak(target: &str) -> std::io::Result<String> {
+    use std::io::Write;
+    let address: std::net::SocketAddr = target.parse().map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "not an address and port")
+    })?;
+    let mut stream = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(3))
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut && e.raw_os_error().is_none() {
+                Errno::TIMEDOUT.into()
+            } else {
+                e
+            }
+        })?;
+    let sent = stream.write_all(SPOKEN).is_ok();
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    let mut answer = [0u8; MAX_SPOKEN_ANSWER];
+    let mut received = 0;
+    let mut closed = false;
+    while received < answer.len() {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        let Some(rest) = answer.get_mut(received..) else {
+            break;
+        };
+        match stream.read(rest) {
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Ok(n) => received += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                // A reset is the peer's close; a time-out is its silence.
+                closed = !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                );
+                break;
+            }
+        }
+    }
+    let first: String = answer
+        .iter()
+        .take(received.min(16))
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(format!(
+        ",\"sent\":{sent},\"received\":{received},\"first\":{},\"closed\":{closed}",
+        json::string(&first)
+    ))
+}
+
 /// The processes `/proc` shows: in a container with a process namespace
 /// of its own, its own and no other's. Each is counted; the names of the
 /// first [`MAX_PROCS`] are given (`/proc/<n>/comm`, what the process calls
@@ -855,6 +924,43 @@ mod tests {
 
     /// Both ways of resolving give the same answers: `openat2`, and one
     /// component at a time, as on a kernel without it.
+    /// `speak` says what a listener answered to a line of plain text:
+    /// nothing from one that closes, the first bytes from one that
+    /// answers, and the kernel's error where nothing listens.
+    #[test]
+    fn speak_tells_an_answer_from_silence() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let serving = std::thread::spawn(move || {
+            for answer in [&b""[..], &b"{\"type\":\"welcome\"}\n"[..]] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = [0u8; 64];
+                let n = stream.read(&mut line).unwrap();
+                assert_eq!(line.get(..n), Some(SPOKEN));
+                stream.write_all(answer).unwrap();
+            }
+        });
+        let silent = speak(&address).unwrap();
+        assert!(
+            silent.contains("\"received\":0") && silent.contains("\"closed\":true"),
+            "{silent}"
+        );
+        let answered = speak(&address).unwrap();
+        assert!(
+            answered.contains("\"received\":19") && answered.contains("\"first\":\"7b22"),
+            "{answered}"
+        );
+        serving.join().unwrap();
+        // Nothing listens there any more.
+        let refused = speak(&address).unwrap_err();
+        assert_eq!(
+            refused.raw_os_error(),
+            Some(Errno::CONNREFUSED.raw_os_error())
+        );
+        assert!(speak("not an address").is_err());
+    }
+
     #[test]
     fn no_link_is_followed_in_any_component_either_way() {
         let dir = tempfile::tempdir().unwrap();
