@@ -3074,22 +3074,29 @@ mod tests {
     #[tokio::test]
     async fn a_kubernetes_entry_is_not_examined_and_is_no_fault_of_the_configuration() {
         let dir = tempfile::tempdir().unwrap();
-        let without = process_config(dir.path(), "/nonexistent/python3");
-        let with = HubConfig::parse(&format!(
-            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
-             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
-             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
-             [tools]\nuv = \"{0}/no-uv\"\n\
-             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
-             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\
-             [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\n\
+        let k8s = format!(
+            "[[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\n\
              namespace = \"content\"\nvolume_claim = \"data\"\n\
-             agent_image = \"registry.example.com/openseat/agent@sha256:{1}\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{}\"\n\
              architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"\n",
-            dir.path().display(),
             "0".repeat(64)
-        ))
-        .unwrap();
+        );
+        // The `process` kind stands alone, so the other backend is of the
+        // `systemd` kind.
+        let config = |more: &str| {
+            HubConfig::parse(&format!(
+                "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+                 data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+                 [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                 [tools]\nuv = \"{0}/no-uv\"\n\
+                 [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+                 [[backends]]\nname = \"main\"\nkind = \"systemd\"\ndefault = true\n{more}",
+                dir.path().display()
+            ))
+            .unwrap()
+        };
+        let without = config("");
+        let with = config(&k8s);
         let (text, ok) = report(&with).await;
         assert!(!text.contains("INVALID"), "{text}");
         assert!(
@@ -3098,10 +3105,7 @@ mod tests {
         );
         assert!(text.contains("openseat admin status"), "{text}");
         // The other backend is examined as it is without the entry.
-        assert!(
-            text.contains("backend `testing` (Process): the six protections"),
-            "{text}"
-        );
+        assert!(text.contains("backend `main` (Systemd)"), "{text}");
         let (plain, plain_ok) = report(&without).await;
         let problems = |text: &str| text.matches("PROBLEM").count();
         assert_eq!(problems(&text), problems(&plain), "{text}\n---\n{plain}");
@@ -3115,6 +3119,7 @@ mod tests {
              data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
              [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
              [tools]\nuv = \"{0}/no-uv\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
              [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\n\
              namespace = \"content\"\nvolume_claim = \"data\"\n\
              agent_image = \"registry.example.com/openseat/agent@sha256:{1}\"\n\
