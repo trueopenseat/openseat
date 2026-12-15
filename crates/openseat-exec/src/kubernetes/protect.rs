@@ -472,6 +472,69 @@ pub trait Facts: Send + Sync + 'static {
     fn namespace(&self) -> BoxFuture<'_, NamespaceSeen> {
         Box::pin(async { NamespaceSeen::Unknown("it was not asked for".to_owned()) })
     }
+    /// The persistent volumes behind the shared volume's claims, with the
+    /// mount options the operator set on them (C54), for `check`: the
+    /// content namespace's claim, then the Hub's own (the claim of the
+    /// Hub's pod that is mounted at the data directory).
+    fn volumes(&self) -> BoxFuture<'_, (VolumeSeen, VolumeSeen)> {
+        Box::pin(async {
+            let no = || Err("it was not asked for".to_owned());
+            (no(), no())
+        })
+    }
+}
+
+/// A persistent volume behind a claim, or why it was not read.
+pub type VolumeSeen = Result<crate::backend::PersistentVolumeSeen, String>;
+
+/// The mount options a persistent volume names: its `mountOptions`, and
+/// those of the annotation that older clusters read in their place.
+pub fn volume_mount_options(volume: &Value) -> Vec<String> {
+    let mut options: Vec<String> = volume
+        .pointer("/spec/mountOptions")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(old) = volume
+        .pointer("/metadata/annotations")
+        .and_then(|a| a.get("volume.beta.kubernetes.io/mount-options"))
+        .and_then(Value::as_str)
+    {
+        options.extend(
+            old.split(',')
+                .map(str::trim)
+                .filter(|o| !o.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    options
+}
+
+/// The claim of a pod's volume that one of its containers mounts at
+/// `path`: what the Hub's own pod mounts as the data directory.
+pub fn claim_mounted_at(pod: &Value, path: &str) -> Option<String> {
+    let path = path.trim_end_matches('/');
+    let containers = pod.pointer("/spec/containers")?.as_array()?;
+    let volume = containers.iter().find_map(|c| {
+        c.get("volumeMounts")?.as_array()?.iter().find_map(|m| {
+            let at = m.get("mountPath")?.as_str()?.trim_end_matches('/');
+            (at == path && m.get("subPath").is_none())
+                .then(|| m.get("name")?.as_str())
+                .flatten()
+        })
+    })?;
+    pod.pointer("/spec/volumes")?
+        .as_array()?
+        .iter()
+        .find(|v| v.get("name").and_then(Value::as_str) == Some(volume))?
+        .pointer("/persistentVolumeClaim/claimName")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Whether the admission rules are in force.
@@ -3299,6 +3362,77 @@ impl KubeFacts {
     }
 }
 
+impl KubeFacts {
+    /// One object, or what stood in the way, naming `what`.
+    async fn read(&self, target: &str, what: &str) -> Result<Value, String> {
+        match self.client.get_object(target).await {
+            Ok(object) => Ok(object),
+            Err(ApiError::Refused {
+                refusal: Refusal::Forbidden,
+                ..
+            }) => Err(format!(
+                "the Hub's account may not read {what}: the chart gives `get` on it, by its \
+                 name, since the release whose `check` reads the volume's mount options \
+                 (`helm upgrade` with this chart gives it)"
+            )),
+            Err(e) => Err(format!("{what} could not be read: {e}")),
+        }
+    }
+
+    /// The persistent volume behind a claim, with its mount options.
+    async fn claim_volume(&self, namespace: &str, claim: &str) -> VolumeSeen {
+        let named = format!("{namespace}/{claim}");
+        let object = self
+            .read(
+                &format!("/api/v1/namespaces/{namespace}/persistentvolumeclaims/{claim}"),
+                &format!("the claim `{named}`"),
+            )
+            .await?;
+        let volume = object
+            .pointer("/spec/volumeName")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("the claim `{named}` is bound to no persistent volume"))?
+            .to_owned();
+        let object = self
+            .read(
+                &format!("/api/v1/persistentvolumes/{volume}"),
+                &format!("the persistent volume `{volume}`"),
+            )
+            .await?;
+        Ok(crate::backend::PersistentVolumeSeen {
+            claim: named,
+            volume,
+            options: volume_mount_options(&object),
+        })
+    }
+
+    /// The namespace and the claim of the Hub's own mount of the data
+    /// directory, read from the Hub's pod.
+    async fn own_claim(&self) -> Result<(String, String), String> {
+        let namespace = self.own_namespace().ok_or_else(|| {
+            "the Hub's own namespace is not known: the API is not reached as a pod reaches it"
+                .to_owned()
+        })?;
+        let pod = std::env::var("OPENSEAT_POD_NAME")
+            .ok()
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| "the Hub's own pod is not known by its name".to_owned())?;
+        let object = self
+            .read(
+                &format!("/api/v1/namespaces/{namespace}/pods/{pod}"),
+                &format!("the Hub's own pod `{namespace}/{pod}`"),
+            )
+            .await?;
+        let data_dir = self.layout.data_dir().to_string_lossy().into_owned();
+        let claim = claim_mounted_at(&object, &data_dir)
+            .ok_or_else(|| format!("the Hub's pod `{pod}` mounts no claim whole at {data_dir}"))?;
+        Ok((namespace, claim))
+    }
+}
+
 /// The first name server of a `resolv.conf`, on the port 53.
 pub fn name_server(resolv_conf: &str) -> Option<SocketAddr> {
     resolv_conf.lines().find_map(|line| {
@@ -3476,6 +3610,19 @@ impl Facts for KubeFacts {
                 });
             }
             seen
+        })
+    }
+
+    fn volumes(&self) -> BoxFuture<'_, (VolumeSeen, VolumeSeen)> {
+        Box::pin(async move {
+            let content = self
+                .claim_volume(&self.settings.namespace, &self.settings.volume_claim)
+                .await;
+            let hub = match self.own_claim().await {
+                Ok((namespace, claim)) => self.claim_volume(&namespace, &claim).await,
+                Err(why) => Err(why),
+            };
+            (content, hub)
         })
     }
 

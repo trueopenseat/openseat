@@ -3294,3 +3294,139 @@ impl Facts for RightsAre {
         Box::pin(async { self.1.lock().unwrap().clone() })
     }
 }
+
+/// [6.1-H; C72 (9)] What `check` reads of the shared volume's persistent
+/// volumes: the content claim's volume and its mount options, through
+/// the claim, each by its name; an account without the right, and a
+/// claim bound to nothing, each say why. The Hub's own claim is the one
+/// its pod mounts whole at the data directory.
+#[tokio::test]
+async fn the_persistent_volume_behind_a_claim_is_read_with_its_mount_options() {
+    use kube_api::{Api, Reply};
+    use openseat_exec::kubernetes::protect::{claim_mounted_at, volume_mount_options};
+    use openseat_exec::kubernetes::{ApiClient, ApiConfig};
+    const CLAIM: &str = "/api/v1/namespaces/openseat-content/persistentvolumeclaims/openseat-data";
+    #[derive(Clone, Copy, PartialEq)]
+    enum Cluster {
+        Sound,
+        NoRight,
+        Unbound,
+    }
+    let now = Arc::new(Mutex::new(Cluster::Sound));
+    let seen = now.clone();
+    let api = Api::plain(move |asked, _| {
+        let cluster = *seen.lock().unwrap();
+        let path = asked.path().to_owned();
+        let forbidden = Reply::Json(
+            403,
+            json!({"kind": "Status", "status": "Failure", "reason": "Forbidden",
+                "message": "forbidden", "code": 403})
+            .to_string(),
+        );
+        if asked.method != "GET" {
+            return Reply::Json(405, "{}".to_owned());
+        }
+        match (cluster, path.as_str()) {
+            (Cluster::NoRight, CLAIM) => forbidden,
+            (Cluster::Unbound, CLAIM) => {
+                Reply::Json(200, json!({"spec": {"volumeName": ""}}).to_string())
+            }
+            (_, CLAIM) => Reply::Json(
+                200,
+                json!({"spec": {"volumeName": "openseat-content-pv"}}).to_string(),
+            ),
+            (_, "/api/v1/persistentvolumes/openseat-content-pv") => Reply::Json(
+                200,
+                json!({"spec": {"mountOptions": ["vers=4.2", "hard", "nosuid", "nodev"]}})
+                    .to_string(),
+            ),
+            _ => Reply::Json(404, json!({"kind": "Status", "code": 404}).to_string()),
+        }
+    })
+    .await;
+    let client = Arc::new(ApiClient::new(ApiConfig {
+        request_timeout: Duration::from_secs(10),
+        retry: Duration::from_millis(5),
+        retry_max: Duration::from_millis(20),
+        ..ApiConfig::plain("127.0.0.1", api.addr.port(), "openseat-content")
+    }));
+    let layout = openseat_types::paths::Layout::new(kube::DATA, "/run/openseat");
+    let facts = KubeFacts::new(client, kube::settings(), layout);
+
+    let (content, hub) = facts.volumes().await;
+    let content = content.expect("the content claim's volume is read");
+    assert_eq!(content.claim, "openseat-content/openseat-data");
+    assert_eq!(content.volume, "openseat-content-pv");
+    assert_eq!(content.options, ["vers=4.2", "hard", "nosuid", "nodev"]);
+    // Reached without a pod's account, the Hub's own pod is not known.
+    assert!(hub.unwrap_err().contains("own namespace"));
+
+    *now.lock().unwrap() = Cluster::NoRight;
+    let why = facts.volumes().await.0.unwrap_err();
+    assert!(
+        why.contains("may not read the claim `openseat-content/openseat-data`"),
+        "{why}"
+    );
+    *now.lock().unwrap() = Cluster::Unbound;
+    let why = facts.volumes().await.0.unwrap_err();
+    assert!(why.contains("bound to no persistent volume"), "{why}");
+
+    // The options of the annotation older clusters read count as well.
+    let old = json!({"metadata": {"annotations":
+        {"volume.beta.kubernetes.io/mount-options": "nosuid, nodev"}},
+        "spec": {"mountOptions": ["hard"]}});
+    assert_eq!(volume_mount_options(&old), ["hard", "nosuid", "nodev"]);
+
+    // The Hub's pod as the chart makes it: the shared claim at the data
+    // directory, the state claim elsewhere.
+    let pod = json!({"spec": {
+        "containers": [{"name": "hub", "volumeMounts": [
+            {"name": "config", "mountPath": "/etc/openseat/hub.toml", "subPath": "hub.toml"},
+            {"name": "shared", "mountPath": "/var/lib/openseat"},
+            {"name": "state", "mountPath": "/var/lib/openseat-state"}]}],
+        "volumes": [
+            {"name": "config", "configMap": {"name": "c"}},
+            {"name": "shared", "persistentVolumeClaim": {"claimName": "openseat-shared"}},
+            {"name": "state", "persistentVolumeClaim": {"claimName": "state-openseat-0"}}]}});
+    assert_eq!(
+        claim_mounted_at(&pod, "/var/lib/openseat/").as_deref(),
+        Some("openseat-shared")
+    );
+    assert_eq!(claim_mounted_at(&pod, "/elsewhere"), None);
+}
+
+/// [6.1-H; C72 (9)] The two rules that make `nosuid` and `nodev` of no
+/// use to a content pod are those this run's admission probes refused:
+/// no gain of privilege and no added capability. A case that was not
+/// refused, or not made, says so.
+#[test]
+fn the_rules_of_a_content_pod_are_those_its_probes_showed() {
+    use openseat_types::config::Protection;
+    use openseat_types::helper_protocol::{ProbeCheck, ProbeScope};
+    let case = |name: &str, outcome| ProbeCheck {
+        name: format!("admission-{name}"),
+        protection: Protection::FsIsolation,
+        scope: ProbeScope::Instances,
+        outcome,
+        detail: format!("{name}: said"),
+    };
+    let both = [
+        case("privilege-escalation", ProbeOutcome::Refused),
+        case("capability", ProbeOutcome::Refused),
+    ];
+    assert_eq!(check::pod_rules(&both), Ok(()));
+    let open = [
+        case("privilege-escalation", ProbeOutcome::Allowed),
+        case("capability", ProbeOutcome::Refused),
+    ];
+    let why = check::pod_rules(&open).unwrap_err();
+    assert!(
+        why.contains("no gain of privilege") && why.contains("said"),
+        "{why}"
+    );
+    let why = check::pod_rules(&both[..1]).unwrap_err();
+    assert!(
+        why.contains("no added capability") && why.contains("not probed"),
+        "{why}"
+    );
+}

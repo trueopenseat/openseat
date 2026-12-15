@@ -533,6 +533,13 @@ can no create pods kube-system
 can no list pods "$ns_hub"
 can no get nodes default
 can no create namespaces default
+# The shared volume's claims and persistent volumes by name only, for
+# `check`'s look at their mount options (C72 (9)): no list of either.
+can no list persistentvolumeclaims "$ns_content"
+can no list persistentvolumes default
+can no get persistentvolumes default
+got=$(kc auth can-i get "persistentvolumeclaim/$claim" -n "$ns_content" --as="$sa" 2>/dev/null | head -n 1)
+[ "$got" = yes ] || wrong="$wrong [yes expected: get persistentvolumeclaim/$claim in $ns_content, got ${got:-nothing}]"
 # The Hub may get its own pod by name, and no other (resourceNames).
 got_own=$(kc --as="$sa" get pod "$full-0" -n "$ns_hub" 2>&1)
 case "$got_own" in
