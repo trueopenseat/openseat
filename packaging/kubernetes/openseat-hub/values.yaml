@@ -38,9 +38,12 @@ hub:
   # the Hub is held at no replica and a Job runs `openseat-hub init-admin`
   # once, which needs the database to itself and takes seconds. The
   # one-time password is the last line of `kubectl logs
-  # job/<release name>-init-admin`. Then upgrade without it: the Job and
-  # its log go, and the Hub starts (docs/kubernetes.md, "The first
-  # administrator").
+  # job/<release name>-init-admin`: anyone who may read the logs of pods
+  # in this namespace, and any log collector, can read it, so sign in and
+  # change it at once. Then upgrade without it: the Job and its log go,
+  # and the Hub starts (docs/kubernetes.md, "The first administrator").
+  # On a running installation scale the Hub to none and wait for its pod
+  # to be gone first: the Job runs once and is not retried.
   initAdmin:
     enabled: false
     username: admin

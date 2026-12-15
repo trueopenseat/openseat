@@ -1256,19 +1256,42 @@ helm upgrade openseat packaging/kubernetes/openseat-hub -n openseat -f values.ya
 ```
 
 The one-time password is the last line of the Job's log (the line
-without a space) and is nowhere else; the upgrade without the value
-removes the Job with its log and starts the Hub. Sign in with `openseat
-login --admin`, which asks for a new password. `hub.initAdmin.username`
-(default `admin`) and `hub.initAdmin.email` are the command's own
-options.
+without a space). Sign in with `openseat login --admin` at once, which
+asks for a new password: until then the password is readable by anyone
+who may read the logs of pods in the Hub's namespace (`pods/log`), and by
+any collector that gathers the cluster's container logs, which keeps its
+own copy after the Job is gone. Use it and change it straight away; the
+upgrade without the value then removes the Job with its log and starts
+the Hub. A finished Job is removed by the cluster an hour after it ends
+(`ttlSecondsAfterFinished`) in any case, with its log.
+`hub.initAdmin.username` (default `admin`) and `hub.initAdmin.email` are
+the command's own options.
 
-The same two commands work on an installation that runs (`helm upgrade
-... --set hub.initAdmin.enabled=true`, then the upgrade without it): the
-Hub's pod is ended first, and while it ends the command is refused and
-the Job tries again. On a first installation the chart renders the claim
-of the Hub's own volume itself, under the name the StatefulSet's first
-replica uses (`state-<name>-0`), and keeps it when it is no longer
-rendered.
+The Job runs its pod once and never again (`restartPolicy: Never`,
+`backoffLimit: 0`): a second try of `init-admin` after a first that
+wrote the administrator would be refused, and the first pod's log, the
+only place of the password, would be lost behind it. A try that fails
+stays failed, with its log; read it, remove the Job (the upgrade without
+the value), and set the value again. Its pod has no token of the Hub's
+account (`automountServiceAccountToken: false`): the command speaks to
+no API.
+
+The same two commands work on an installation that runs: scale the Hub
+to none and wait until its pod is gone, then upgrade with the value, and
+upgrade without it afterwards. A command that starts while the Hub's pod
+still ends finds the database in use, is refused, and is not tried
+again.
+
+```bash
+kubectl -n openseat scale statefulset/openseat --replicas=0
+kubectl -n openseat wait --for=delete pod/openseat-0 --timeout=3m
+helm upgrade openseat packaging/kubernetes/openseat-hub -n openseat -f values.yaml \
+    --set hub.initAdmin.enabled=true
+```
+
+On a first installation the chart renders the claim of the Hub's own
+volume itself, under the name the StatefulSet's first replica uses
+(`state-<name>-0`), and keeps it when it is no longer rendered.
 
 The command makes no pod: a command of `openseat-hub` neither establishes
 the protections of a `kubernetes` backend nor examines its images, which
@@ -1281,7 +1304,10 @@ database to themselves. The chart runs either the same way, by
 `hub.command.args`: the command's words without `--config`, which the
 Job adds. The StatefulSet is held at no replica and a Job,
 `<release name>-command`, runs the command once in a pod like the Hub's
-own; its output is the Job's log (neither command prints a secret).
+own, once and never again, as for the first administrator; its output
+is the Job's log (neither command prints a secret). Only `backend ...`
+speaks to the cluster's API (the sweep lists and ends pods), so only its
+pod has the token of the Hub's account; `rotate-keys` has none.
 The first word must be `backend` or `rotate-keys`, and the value is not
 taken together with `hub.initAdmin.enabled`. For the sweep of
 `openseat admin backends` (a backend `k8s`, a release `openseat` in the

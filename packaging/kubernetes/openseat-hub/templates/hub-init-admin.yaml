@@ -23,8 +23,9 @@
 #   kubectl -n <namespace> logs job/{{ $full }}-{{ $job }}
 #
 # Then upgrade the release without the value: the Job goes, with its log,
-# and the Hub starts. While a pod of the Hub still ends, the command is
-# refused (the database is in use) and the Job tries again.
+# and the Hub starts. On an installation that runs, scale the Hub to none
+# and wait for its pod to be gone first: a command that finds the
+# database in use fails once, and is not tried again.
 {{- if not (lookup "v1" "PersistentVolumeClaim" .Release.Namespace $claim) }}
 # The Hub's own volume, under the name the StatefulSet's first replica
 # claims it by, when the StatefulSet has not made it yet (a first
@@ -58,16 +59,26 @@ metadata:
     {{- include "openseat.baseLabels" . | nindent 4 }}
     app.kubernetes.io/component: hub-{{ $job }}
 spec:
-  backoffLimit: 12
+  # One attempt: a second run of `init-admin` would be refused (the
+  # administrator exists) and the one-time password of the first would be
+  # in a log that is gone. A run that failed (the Hub's pod was still
+  # ending) is made again by deleting the Job and upgrading again.
+  backoffLimit: 0
+  # The Job, its pod and its log (which holds the one-time password) are
+  # removed an hour after it finished.
+  ttlSecondsAfterFinished: 3600
   template:
     metadata:
       labels:
         {{- include "openseat.baseLabels" . | nindent 8 }}
         app.kubernetes.io/component: hub-{{ $job }}
     spec:
-      restartPolicy: OnFailure
+      restartPolicy: Never
       serviceAccountName: {{ $full }}
-      automountServiceAccountToken: true
+      # Only `backend sweep` speaks to the cluster's API (it lists and
+      # stops pods); `init-admin` and `rotate-keys` read the database and
+      # the keys alone, and get no token.
+      automountServiceAccountToken: {{ if $h.initAdmin.enabled }}false{{ else }}{{ eq (index $cmd 0) "backend" }}{{ end }}
       {{- with $h.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

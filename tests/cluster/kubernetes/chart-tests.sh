@@ -508,6 +508,25 @@ else
     bad "the Hub's network policy: the Hub's pods, in from its replicas and from the ingress namespace on the Hub's port, nothing else" "$(first_line "$hub_got")"
 fi
 
+# The Job of a command that needs the database to itself: one pod, run
+# once and never again (a second `init-admin` would be refused and the
+# first's one-time password lost with its pod), removed an hour after it
+# ends, and with the token of the Hub's account only for `backend ...`,
+# which speaks to the API.
+job_fields() {
+    helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
+        "$@" --show-only templates/hub-init-admin.yaml 2>&1 |
+        kc create --dry-run=client -f - \
+            -o jsonpath='{range .items[?(@.kind=="Job")]}{.spec.backoffLimit}|{.spec.ttlSecondsAfterFinished}|{.spec.template.spec.restartPolicy}|{.spec.template.spec.automountServiceAccountToken}{"\n"}{end}' 2>&1
+}
+jobs_got="init-admin=$(job_fields --set hub.initAdmin.enabled=true) backend=$(job_fields --set-json 'hub.command.args=["backend","sweep","k8s","--list"]') rotate-keys=$(job_fields --set-json 'hub.command.args=["rotate-keys"]')"
+jobs_want="init-admin=0|3600|Never|false backend=0|3600|Never|true rotate-keys=0|3600|Never|false"
+if [ "$jobs_got" = "$jobs_want" ]; then
+    ok "the Job of a command runs once, goes an hour after it ends, and has the account's token only for backend"
+else
+    bad "the Job of a command runs once, goes an hour after it ends, and has the account's token only for backend" "$(first_line "$jobs_got")"
+fi
+
 # --- The Hub's rights (C42) ------------------------------------------------------
 wrong=
 can() { # WANT VERB RESOURCE[/SUBRESOURCE] NAMESPACE
