@@ -2338,6 +2338,8 @@ pub(crate) async fn runs_something(app: &App) -> bool {
 
 /// Runs the server until it is asked to stop.
 pub async fn serve(config_path: &Path) -> Result<(), String> {
+    // The first process of a container reaps what is given to it.
+    crate::reaper::start_if_first_process();
     let config = config::load(config_path)?;
     // Before telemetry is set up; `build` makes the same refusal.
     refuse_testing_backend(&config, privileges(), present)?;
