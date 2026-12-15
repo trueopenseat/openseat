@@ -56,7 +56,8 @@ fn python_version() -> String {
 /// Any other command is the restore: it must find the project the Hub
 /// wrote in its working directory, a home and a cache it can write, and
 /// then writes into the environment. Files in `gate` change what it
-/// does: `fail`, `setuid`, `slow`.
+/// does: `fail`, `setuid`, `slow`, and `hold` (it waits for as long as
+/// that file is there).
 fn stand_in_uv(gate: &Path) -> PathBuf {
     let script = gate.join("uv");
     std::fs::write(
@@ -81,6 +82,7 @@ fn stand_in_uv(gate: &Path) -> PathBuf {
              cat uv.lock pylock.toml > \"$env/lib/site/locked\" 2>/dev/null\n\
              echo x > \"$env/lib/site/mod.py\"; chmod 755 \"$env/lib/site/mod.py\"\n\
              : > {gate}/inside\n\
+             while [ -e {gate}/hold ]; do sleep 0.1; done\n\
              [ -e {gate}/setuid ] && chmod 4755 \"$env/lib/site/mod.py\"\n\
              [ -e {gate}/fail ] && {{ echo 'error: the package could not be installed' >&2; exit 3; }}\n\
              [ -e {gate}/slow ] && sleep 60\n\
@@ -162,6 +164,29 @@ fn assert_nothing_is_left(f: &Fixture) {
     assert!(f.cluster.pods().is_empty(), "a pod is left");
     for row in f.records.rows() {
         assert_eq!(row.state, RemoteState::Closed, "{row:?}");
+    }
+}
+
+/// C30: the result is in the row of the pod that finished the tree, the
+/// maintenance pod; and that pod was made only after every pod of the
+/// build had ended, so that no other pod had the tree mounted.
+fn assert_finished_by_maintenance(f: &Fixture) {
+    let builds = rows_of(f, RemoteKind::Build);
+    assert!(
+        builds.iter().all(|r| r.finish.is_none()),
+        "the build's pod did not finish the tree"
+    );
+    let maintenance = rows_of(f, RemoteKind::Maintenance);
+    assert_eq!(maintenance.len(), 1);
+    let finish = maintenance[0].finish.as_deref().expect("a result");
+    assert!(finish.contains("\"by\":\"maintenance\""), "{finish}");
+    for build in &builds {
+        let ended = build.ended_at.expect("the build's pod ended");
+        assert!(
+            ended <= maintenance[0].started_at,
+            "a build's pod was still there when the maintenance pod was made: {ended} > {}",
+            maintenance[0].started_at
+        );
     }
 }
 
@@ -321,16 +346,7 @@ async fn an_agent_that_does_not_finish_is_replaced_by_a_maintenance_pod() {
         .prepare(spec.clone(), LogSink::discard())
         .await
         .expect("prepare");
-    let finished: Vec<String> = rows_of(&f, RemoteKind::Build)
-        .iter()
-        .filter_map(|r| r.finish.clone())
-        .collect();
-    assert_eq!(finished.len(), 1);
-    assert!(
-        finished[0].contains("\"by\":\"maintenance\""),
-        "{finished:?}"
-    );
-    assert_eq!(rows_of(&f, RemoteKind::Maintenance).len(), 1);
+    assert_finished_by_maintenance(&f);
     assert!(!built.path.join(".openseat-build").exists());
     assert_eq!(mode_of(&built.path.join("lib/site/mod.py")), 0o550);
     assert_nothing_is_left(&f);
@@ -589,9 +605,9 @@ async fn a_directory_the_node_made_is_removed_after_its_pod_is_deleted() {
 /// Hub could reach. The Hub reaches a pod through its agent only, and
 /// the agent opens the socket's name as it is: the probe fails, a
 /// connection carries nothing, and the other socket sees no connection.
-/// (`lifecycle::never_connects_through_a_link` also wants `connect`
-/// itself to fail; on a remote kind `connect` opens a stream to the
-/// agent, which ends at once when the agent reaches no application.)
+/// `connect` itself fails: the agent answers the stream's opening with
+/// its refusal before any byte flows
+/// (`lifecycle::never_connects_through_a_link` is the same case).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_agent_never_connects_through_a_link() {
     let f = fixture!();
@@ -612,6 +628,7 @@ async fn the_agent_never_connects_through_a_link() {
     .await
     .expect("a response");
     assert_eq!((status, body.as_str()), (200, "relinked"), "{body}");
+    let refused = backend.connect(&instance).await;
     let probed = backend.probe(&instance, &ready_check()).await;
     let answered = http_get(&backend, &instance, "/").await;
     let accepted = decoy.accept().is_ok();
@@ -619,6 +636,7 @@ async fn the_agent_never_connects_through_a_link() {
         .stop(&instance, Duration::from_secs(5))
         .await
         .unwrap();
+    assert!(refused.is_err(), "the Hub connected through a link");
     assert!(!probed.passed(), "the probe passed through a link");
     assert!(answered.is_err(), "a request was answered: {answered:?}");
     assert!(
@@ -780,4 +798,711 @@ async fn an_r_renv_environment_is_restored_through_build_pods() {
     );
     assert_eq!(rows_of(&f, RemoteKind::Build).len(), 2);
     assert_nothing_is_left(&f);
+}
+
+// ----- what the piece's review found (6.1-D3) ------------------------------
+
+use openseat_exec::host_pod::Faults;
+use openseat_exec::kubernetes::tasks::{Crash, PodRoom};
+use openseat_exec::remote::cluster::pod_name;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+const BUILD_UIDS: (u32, u32) = (170_000, 170_001);
+
+fn kept(f: &Fixture) -> PathBuf {
+    f.layout.data_dir().join("kubernetes-envs")
+}
+
+fn claim_of(f: &Fixture, uid: u32) -> PathBuf {
+    kept(f).join(format!("uid-{uid}"))
+}
+
+fn note_of(f: &Fixture, key: &str) -> PathBuf {
+    kept(f).join(format!("building-{key}.json"))
+}
+
+/// A kind whose builds take their ids from `BUILD_UIDS` by claims, as on
+/// a cluster, with the stand-in for uv.
+fn ranged(
+    f: &Fixture,
+    tune: impl FnOnce(&mut BuildSettings),
+) -> (KubernetesBackend, tempfile::TempDir) {
+    let gate = tempfile::Builder::new()
+        .prefix("osg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut settings = builds(stand_in_uv(gate.path()));
+    tune(&mut settings);
+    (f.kind_ranged(settings, BUILD_UIDS, |_| {}), gate)
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let limit = std::time::Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < limit,
+            "waited too long for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// H1 (C18): a pod is gone when a fresh `get` shows it gone, not when its
+/// delete call returned. A build fails while the cluster keeps its pod
+/// (a pod in its grace, a node that does not answer): the tree the pod
+/// has mounted stays, the build's id stays claimed, the note stays, and
+/// the caller gets the build's error. Once the pod is gone the
+/// housekeeping removes all of it, with no call for the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_pod_that_is_still_there_keeps_its_tree_and_its_user_id() {
+    let f = fixture!();
+    let (backend, gate) = ranged(&f, |_| {});
+    backend.work().set_waits(|w| {
+        w.gone = Duration::from_millis(600);
+        w.claim_settle = Duration::ZERO;
+    });
+    std::fs::write(gate.path().join("fail"), b"").unwrap();
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let inside = gate.path().join("inside");
+    let spec = planned(&backend, &bundle(&f), "pylock.toml");
+    let build = backend.prepare(spec.clone(), LogSink::discard());
+    tokio::pin!(build);
+    tokio::select! {
+        ended = &mut build => panic!("the build ended: {ended:?}"),
+        () = until("the build's command", || inside.exists()) => {}
+    }
+    // From here the cluster accepts a delete and keeps the pod.
+    f.cluster.set_faults(Faults {
+        linger_deleted: Some(Duration::from_secs(600)),
+        ..Faults::default()
+    });
+    std::fs::remove_file(gate.path().join("hold")).unwrap();
+    let error = build.await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::RestorePackageBuildFailed, "{error}");
+    let tree = f.layout.environment(&spec.key);
+    let left = f.cluster.pods();
+    assert_eq!(left.len(), 1, "the cluster still has the pod");
+    assert!(left[0].deleting);
+    assert_eq!(left[0].shape.uid, BUILD_UIDS.0, "the pod's user id");
+    assert!(tree.exists(), "the tree a pod may still write is removed");
+    assert!(note_of(&f, &spec.key).exists(), "the note is gone");
+    assert_eq!(
+        std::fs::read_to_string(claim_of(&f, BUILD_UIDS.0)).unwrap(),
+        spec.key,
+        "the id of a pod that is still there is free"
+    );
+    // The housekeeping, and a call for the key, change nothing while the
+    // pod is there.
+    backend.housekeeping().await.expect("housekeeping");
+    let again = backend.heal(&spec.key).await.unwrap_err();
+    assert!(
+        again.message.contains("not shown gone") || again.message.contains("still has it"),
+        "{again}"
+    );
+    assert!(tree.exists() && claim_of(&f, BUILD_UIDS.0).exists());
+    // Another build takes another id.
+    f.cluster.set_faults(Faults::default());
+    std::fs::remove_file(gate.path().join("fail")).unwrap();
+    let other = planned(&backend, &bundle(&f), "uv.lock");
+    backend
+        .prepare(other.clone(), LogSink::discard())
+        .await
+        .expect("another build");
+    let uids: Vec<i64> = rows_of(&f, RemoteKind::Build)
+        .iter()
+        .map(|r| r.uid)
+        .collect();
+    assert!(
+        uids.contains(&i64::from(BUILD_UIDS.1)),
+        "the second build ran as the next id: {uids:?}"
+    );
+    assert!(claim_of(&f, BUILD_UIDS.0).exists());
+    assert!(!claim_of(&f, BUILD_UIDS.1).exists(), "its id is given back");
+    // The pod goes: the housekeeping finishes the job.
+    f.cluster.vanish(&left[0].name);
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(!tree.exists());
+    backend.remove(&other.key, None).await.expect("remove");
+    assert_nothing_is_left(&f);
+}
+
+/// H1: `remove_space` removes nothing while a pod of the space is still
+/// there, also one whose row an earlier stop closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spaces_directory_stays_while_a_pod_of_it_is_not_shown_gone() {
+    let f = fixture!();
+    let backend = kind(&f);
+    backend
+        .work()
+        .set_waits(|w| w.gone = Duration::from_millis(600));
+    let spec = f.harness.spec(&[]);
+    let space = spec.space_id;
+    let data = backend.prepare_space(space).await.unwrap();
+    std::fs::write(data.join("kept"), b"x").unwrap();
+    let instance = backend.start(spec).await.expect("start");
+    wait_ready(&backend, &instance, READY).await;
+    f.cluster.set_faults(Faults {
+        linger_deleted: Some(Duration::from_secs(600)),
+        ..Faults::default()
+    });
+    // The instance is stopped: its delete is accepted and its row
+    // closed, and the cluster still has the pod.
+    backend.stop(&instance, Duration::ZERO).await.expect("stop");
+    assert!(
+        f.records
+            .rows()
+            .iter()
+            .all(|r| r.state == RemoteState::Closed)
+    );
+    assert_eq!(f.cluster.pods().len(), 1);
+    let error = backend.remove_space(space).await.unwrap_err();
+    assert!(error.message.contains("not shown gone"), "{error}");
+    assert!(data.join("kept").exists(), "the data went under a pod");
+    f.cluster.vanish(&pod_name(instance.instance_id.as_str()));
+    backend.remove_space(space).await.expect("remove_space");
+    assert!(!data.exists());
+}
+
+/// M1: what a build that was cut off left is found by the housekeeping,
+/// with no call for its key: its pod, its tree, its logs' directories,
+/// its project, its id and its note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_housekeeping_puts_right_what_a_build_left_without_a_call_for_its_key() {
+    let f = fixture!();
+    let (backend, gate) = ranged(&f, |_| {});
+    backend
+        .work()
+        .set_waits(|w| w.claim_settle = Duration::ZERO);
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let spec = planned(&backend, &bundle(&f), "uv.lock");
+    let inside = gate.path().join("inside");
+    tokio::select! {
+        ended = backend.prepare(spec.clone(), LogSink::discard()) => {
+            panic!("the build ended: {ended:?}");
+        }
+        () = until("the build's command", || inside.exists()) => {}
+    }
+    assert!(f.layout.environment(&spec.key).exists());
+    assert!(claim_of(&f, BUILD_UIDS.0).exists() && note_of(&f, &spec.key).exists());
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(!f.layout.environment(&spec.key).exists());
+    assert_nothing_is_left(&f);
+}
+
+/// M1, C18: a Hub that stops between its claim of a build's id and the
+/// note that names it leaves a claim no note names. The next Hub's
+/// housekeeping gives the id back: not while the claim is as young as
+/// one whose note is being written, and not while a pod runs as it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_that_no_note_names_is_given_back_by_the_next_hub() {
+    let f = fixture!();
+    let (backend, gate) = ranged(&f, |_| {});
+    backend.work().crash_at(Some(Crash::AfterUidClaimed));
+    let spec = planned(&backend, &bundle(&f), "uv.lock");
+    backend
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        std::fs::read_to_string(claim_of(&f, BUILD_UIDS.0)).unwrap(),
+        spec.key
+    );
+    assert!(!note_of(&f, &spec.key).exists());
+    drop(backend);
+    // The next Hub. A young claim may be another Hub's whose note is not
+    // written yet: it stays.
+    let (backend, _gate2) = ranged(&f, |_| {});
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(
+        claim_of(&f, BUILD_UIDS.0).exists(),
+        "a young claim was taken"
+    );
+    backend
+        .work()
+        .set_waits(|w| w.claim_settle = Duration::ZERO);
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(
+        !claim_of(&f, BUILD_UIDS.0).exists(),
+        "the id is lost for good"
+    );
+
+    // What a Hub of an earlier version left when it stopped while it
+    // wrote a claim: a claim that names nobody.
+    std::fs::write(claim_of(&f, BUILD_UIDS.0), b"").unwrap();
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(!claim_of(&f, BUILD_UIDS.0).exists());
+
+    // A claim no note names whose pod the cluster still has stays. The
+    // pod is a build's that was cut off, its note lost.
+    drop(backend);
+    let (backend, gate3) = ranged(&f, |_| {});
+    backend.work().set_waits(|w| {
+        w.claim_settle = Duration::ZERO;
+        w.gone = Duration::from_millis(300);
+    });
+    std::fs::write(gate3.path().join("hold"), b"").unwrap();
+    let inside = gate3.path().join("inside");
+    let spec = planned(&backend, &bundle(&f), "pylock.toml");
+    tokio::select! {
+        ended = backend.prepare(spec.clone(), LogSink::discard()) => {
+            panic!("the build ended: {ended:?}");
+        }
+        () = until("the build's command", || inside.exists()) => {}
+    }
+    let pods = f.cluster.pods();
+    assert_eq!(pods.len(), 1);
+    std::fs::remove_file(note_of(&f, &spec.key)).unwrap();
+    f.cluster.set_faults(Faults {
+        linger_deleted: Some(Duration::from_secs(600)),
+        ..Faults::default()
+    });
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(
+        claim_of(&f, BUILD_UIDS.0).exists(),
+        "an id was given back while a pod ran as it"
+    );
+    f.cluster.vanish(&pods[0].name);
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(!claim_of(&f, BUILD_UIDS.0).exists());
+    drop(gate);
+}
+
+/// C18: every id of `build_uids` held is a build that waits its turn,
+/// answered as busy; an id is another build's as soon as it was given
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_range_of_build_ids_that_is_used_up_refuses_the_next_build() {
+    let f = fixture!();
+    let gate = tempfile::Builder::new()
+        .prefix("osg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut settings = builds(stand_in_uv(gate.path()));
+    settings.max_concurrent = 2;
+    let backend = f.kind_ranged(settings, (170_000, 170_000), |_| {});
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let inside = gate.path().join("inside");
+    let first = planned(&backend, &bundle(&f), "uv.lock");
+    let second = planned(&backend, &bundle(&f), "pylock.toml");
+    let running = backend.prepare(first.clone(), LogSink::discard());
+    tokio::pin!(running);
+    tokio::select! {
+        ended = &mut running => panic!("the build ended: {ended:?}"),
+        () = until("the build's command", || inside.exists()) => {}
+    }
+    let refused = tokio::select! {
+        ended = &mut running => panic!("the build ended: {ended:?}"),
+        refused = backend.prepare(second.clone(), LogSink::discard()) => refused.unwrap_err(),
+    };
+    assert!(refused.message.contains("build_uids"), "{refused}");
+    assert!(!f.layout.environment(&second.key).exists());
+    std::fs::remove_file(gate.path().join("hold")).unwrap();
+    running.await.expect("the first build");
+    backend
+        .prepare(second.clone(), LogSink::discard())
+        .await
+        .expect("the second build, with the id the first gave back");
+    for key in [&first.key, &second.key] {
+        backend.remove(key, None).await.expect("remove");
+    }
+    assert_nothing_is_left(&f);
+}
+
+/// A room for pods that counts what it is asked for (C37).
+#[derive(Default)]
+struct Room {
+    most: usize,
+    held: Arc<AtomicUsize>,
+    memory: Arc<AtomicU64>,
+}
+
+struct Taken(Arc<AtomicUsize>, Arc<AtomicU64>, u64);
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.1.fetch_sub(self.2, Ordering::SeqCst);
+    }
+}
+
+impl PodRoom for Room {
+    fn take(&self, backend: &str, memory: u64) -> Option<Box<dyn Send + Sync>> {
+        assert_eq!(backend, fixture::BACKEND);
+        if self.held.load(Ordering::SeqCst) >= self.most {
+            return None;
+        }
+        Some(self.count(backend, memory))
+    }
+
+    fn count(&self, _backend: &str, memory: u64) -> Box<dyn Send + Sync> {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        self.memory.fetch_add(memory, Ordering::SeqCst);
+        Box::new(Taken(self.held.clone(), self.memory.clone(), memory))
+    }
+}
+
+/// M2 (C25, C37): a build's pod and a maintenance pod count in the
+/// backend's `max_instances` and `max_memory`, where its instances and
+/// runs are counted. A build is one pod of its size for as long as one
+/// of its pods may exist; a backend with no room refuses the next build
+/// and a maintenance pod as `node.at_capacity`, and the room is back
+/// when the pods are gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_builds_pod_and_a_maintenance_pod_count_in_the_backends_limits() {
+    let f = fixture!();
+    let gate = tempfile::Builder::new()
+        .prefix("osg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut settings = builds(stand_in_uv(gate.path()));
+    settings.max_concurrent = 2;
+    let backend = f.kind_built(settings, |_| {});
+    let room = Room {
+        most: 1,
+        ..Room::default()
+    };
+    let (held, memory) = (room.held.clone(), room.memory.clone());
+    backend.work().rooms().set(Arc::new(room));
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let inside = gate.path().join("inside");
+    let first = planned(&backend, &bundle(&f), "uv.lock");
+    let second = planned(&backend, &bundle(&f), "pylock.toml");
+    let running = backend.prepare(first.clone(), LogSink::discard());
+    tokio::pin!(running);
+    tokio::select! {
+        ended = &mut running => panic!("the build ended: {ended:?}"),
+        () = until("the build's command", || inside.exists()) => {}
+    }
+    // One build: one pod at a time, of a build's default size.
+    assert_eq!(held.load(Ordering::SeqCst), 1);
+    assert_eq!(memory.load(Ordering::SeqCst), 2 << 30);
+    let refused = tokio::select! {
+        ended = &mut running => panic!("the build ended: {ended:?}"),
+        refused = backend.prepare(second.clone(), LogSink::discard()) => refused.unwrap_err(),
+    };
+    assert_eq!(refused.code, ErrorCode::NodeAtCapacity, "{refused}");
+    // A maintenance pod is one more, and has no room either.
+    let space = SpaceId::new();
+    let data = backend.prepare_space(space).await.unwrap();
+    std::fs::write(data.join("f"), b"x").unwrap();
+    backend.work().deny_removal_until_empty(&data);
+    let refused = tokio::select! {
+        ended = &mut running => panic!("the build ended: {ended:?}"),
+        refused = backend.remove_space(space) => refused.unwrap_err(),
+    };
+    assert_eq!(refused.code, ErrorCode::NodeAtCapacity, "{refused}");
+    assert!(data.exists());
+    std::fs::remove_file(gate.path().join("hold")).unwrap();
+    running.await.expect("the first build");
+    assert_eq!(held.load(Ordering::SeqCst), 0, "the build's room is back");
+    assert_eq!(memory.load(Ordering::SeqCst), 0);
+    backend.remove_space(space).await.expect("remove_space");
+    assert_eq!(rows_of(&f, RemoteKind::Maintenance).len(), 1);
+    assert_eq!(held.load(Ordering::SeqCst), 0, "the pod's room is back");
+    backend.remove(&first.key, None).await.expect("remove");
+    assert_nothing_is_left(&f);
+}
+
+/// M3 (C40): at most one maintenance pod of a space at once, also when
+/// two builds of the space fail at the same moment and each leaves a
+/// tree only a maintenance pod can empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_failing_builds_of_one_space_never_run_two_maintenance_pods() {
+    let f = fixture!();
+    let gate = tempfile::Builder::new()
+        .prefix("osg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut settings = builds(stand_in_uv(gate.path()));
+    settings.max_concurrent = 2;
+    let backend = f.kind_built(settings, |_| {});
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    std::fs::write(gate.path().join("fail"), b"").unwrap();
+    let space = SpaceId::new();
+    let mut first = planned(&backend, &bundle(&f), "uv.lock");
+    let mut second = planned(&backend, &bundle(&f), "pylock.toml");
+    first.space_id = space;
+    second.space_id = space;
+    let trees = [
+        f.layout.environment(&first.key),
+        f.layout.environment(&second.key),
+    ];
+    // The most maintenance pods of the space the cluster had at once.
+    let most = Arc::new(AtomicUsize::new(0));
+    let watch = {
+        let (records, most) = (f.records.clone(), most.clone());
+        tokio::spawn(async move {
+            loop {
+                let now = records
+                    .rows()
+                    .iter()
+                    .filter(|r| {
+                        r.kind == RemoteKind::Maintenance
+                            && r.space_id == space
+                            && r.state != RemoteState::Closed
+                    })
+                    .count();
+                most.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let both = async {
+        tokio::join!(
+            backend.prepare(first.clone(), LogSink::discard()),
+            backend.prepare(second.clone(), LogSink::discard()),
+        )
+    };
+    tokio::pin!(both);
+    tokio::select! {
+        _ = &mut both => panic!("the builds ended"),
+        () = until("both builds' commands", || {
+            trees.iter().all(|t| t.join("lib/site/mod.py").exists())
+        }) => {}
+    }
+    for tree in &trees {
+        backend.work().deny_removal_until_empty(tree);
+    }
+    std::fs::remove_file(gate.path().join("hold")).unwrap();
+    let (one, two) = both.await;
+    assert_eq!(one.unwrap_err().code, ErrorCode::RestorePackageBuildFailed);
+    assert_eq!(two.unwrap_err().code, ErrorCode::RestorePackageBuildFailed);
+    watch.abort();
+    assert_eq!(rows_of(&f, RemoteKind::Maintenance).len(), 2);
+    assert_eq!(
+        most.load(Ordering::SeqCst),
+        1,
+        "two maintenance pods of one space ran at once"
+    );
+    assert!(trees.iter().all(|t| !t.exists()));
+    assert_nothing_is_left(&f);
+}
+
+/// M3: `remove_space` beside a running build of the space ends no pod
+/// of work under way. The build is told to end itself, discards what it
+/// made under its own locks, and `remove_space` goes on when it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_space_ends_its_running_build_in_order() {
+    let f = fixture!();
+    let (backend, gate, bundle) = with_stand_in(&f);
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let space = SpaceId::new();
+    let data = backend.prepare_space(space).await.unwrap();
+    let mut spec = planned(&backend, &bundle, "uv.lock");
+    spec.space_id = space;
+    let inside = gate.path().join("inside");
+    let build = backend.prepare(spec.clone(), LogSink::discard());
+    tokio::pin!(build);
+    tokio::select! {
+        ended = &mut build => panic!("the build ended: {ended:?}"),
+        () = until("the build's command", || inside.exists()) => {}
+    }
+    let (built, removed) = tokio::join!(&mut build, backend.remove_space(space));
+    let error = built.unwrap_err();
+    assert_eq!(error.code, ErrorCode::DeployCancelled, "{error}");
+    removed.expect("remove_space");
+    assert!(!data.exists());
+    assert!(!f.layout.environment(&spec.key).exists());
+    assert_nothing_is_left(&f);
+    // A build for the space after its removal runs as any other.
+    std::fs::remove_file(gate.path().join("hold")).unwrap();
+    backend
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .expect("a later build");
+    backend.remove(&spec.key, None).await.expect("remove");
+}
+
+/// C30, M4: an agent that takes the request and never answers. The Hub
+/// waits for it within the finishing's time, ends the build's pod, shows
+/// it gone, and only then has a maintenance pod finish the tree, whose
+/// row takes the result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_agent_is_waited_for_and_replaced_after_its_pod_is_gone() {
+    let f = fixture!();
+    let gate = tempfile::Builder::new()
+        .prefix("osg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let backend = f.kind_built(builds(stand_in_uv(gate.path())), |cfg| {
+        cfg.stop_extra = Duration::from_secs(1);
+    });
+    backend
+        .work()
+        .set_waits(|w| w.finish = Duration::from_secs(2));
+    let cluster = f.cluster.clone();
+    backend
+        .work()
+        .before_finish(Some(Arc::new(move |pod, _tree| {
+            // Stopped, not ended: it takes the request and says nothing.
+            cluster.pause_agent(&pod_name(pod.as_str()));
+        })));
+    let spec = planned(&backend, &bundle(&f), "pylock.toml");
+    let built = backend
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .expect("prepare");
+    assert_finished_by_maintenance(&f);
+    assert!(!built.path.join(".openseat-build").exists());
+    assert_eq!(mode_of(&built.path.join("lib/site/mod.py")), 0o550);
+    assert_nothing_is_left(&f);
+}
+
+/// M4: the finishing is inside the build's time. With a silent agent and
+/// no time left for a maintenance pod, the build ends as timed out
+/// within `builds.timeout` and the finishing's allowance, and not after
+/// the ten minutes an agent has by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finishing_that_takes_too_long_ends_the_build_within_its_time() {
+    let f = fixture!();
+    let gate = tempfile::Builder::new()
+        .prefix("osg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut settings = builds(stand_in_uv(gate.path()));
+    settings.timeout = Duration::from_secs(6);
+    // The agent's stop is waited for longer than the build has left.
+    let backend = f.kind_built(settings, |_| {});
+    backend
+        .work()
+        .set_waits(|w| w.finish_allowance = Duration::ZERO);
+    let cluster = f.cluster.clone();
+    backend
+        .work()
+        .before_finish(Some(Arc::new(move |pod, _tree| {
+            cluster.pause_agent(&pod_name(pod.as_str()));
+        })));
+    let spec = planned(&backend, &bundle(&f), "pylock.toml");
+    let began = std::time::Instant::now();
+    let error = backend
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RestoreTimeout, "{error}");
+    assert!(error.message.contains("not finished"), "{error}");
+    assert!(
+        began.elapsed() < Duration::from_secs(60),
+        "the finishing was waited for beyond the build's time: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(backend.platform_changed(&spec.key), None);
+    assert!(!f.layout.environment(&spec.key).exists());
+    assert_nothing_is_left(&f);
+}
+
+/// C30: the Hub's own reading of the tree decides. An agent that
+/// answers `finished` and leaves what the tree rules refuse, or a tree
+/// that is not what the agent counted, fails the build; nothing is
+/// recorded and the tree is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hubs_own_reading_of_a_finished_tree_decides() {
+    let f = fixture!();
+    let (backend, _gate, bundle) = with_stand_in(&f);
+    // What the tree rules refuse, there after the agent said `finished`.
+    backend
+        .work()
+        .after_agent_finished(Some(Arc::new(|_pod, tree: &Path| {
+            let file = tree.join("lib/site/mod.py");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o4555)).unwrap();
+        })));
+    let spec = planned(&backend, &bundle, "uv.lock");
+    let error = backend
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::RestorePackageBuildFailed, "{error}");
+    assert!(error.message.contains("refused"), "{error}");
+    assert_eq!(backend.platform_changed(&spec.key), None);
+    assert!(
+        rows_of(&f, RemoteKind::Build)
+            .iter()
+            .all(|r| r.finish.is_none())
+    );
+    assert_nothing_is_left(&f);
+
+    // A tree that holds more than the agent counted.
+    backend
+        .work()
+        .after_agent_finished(Some(Arc::new(|_pod, tree: &Path| {
+            std::fs::write(tree.join("lib/site/added-later"), b"more").unwrap();
+        })));
+    let error = backend
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendRuntimeRefused, "{error}");
+    assert!(error.message.contains("changed after"), "{error}");
+    assert_eq!(backend.platform_changed(&spec.key), None);
+    assert!(!f.layout.environment(&spec.key).exists());
+    assert!(
+        rows_of(&f, RemoteKind::Build)
+            .iter()
+            .all(|r| r.finish.is_none())
+    );
+    assert_nothing_is_left(&f);
+}
+
+/// L1 (C30): a row that does not take the finishing's result (it holds
+/// one, is closed, or is another holder's) fails the build: an
+/// environment whose result is not in the database is not finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_result_the_row_does_not_take_fails_the_build() {
+    let f = fixture!();
+    let (backend, _gate, bundle) = with_stand_in(&f);
+    let records = f.records.clone();
+    let written = Arc::new(Mutex::new(None));
+    let seen = written.clone();
+    backend
+        .work()
+        .after_agent_finished(Some(Arc::new(move |pod, _tree: &Path| {
+            let mut row = records
+                .rows()
+                .into_iter()
+                .find(|r| &r.id == pod)
+                .expect("the pod's row");
+            row.finish = Some("another's".to_owned());
+            records.put(row);
+            *seen.lock().unwrap() = Some(pod.clone());
+        })));
+    let spec = planned(&backend, &bundle, "uv.lock");
+    let error = backend
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendRuntimeUnavailable, "{error}");
+    assert!(error.message.contains("not taken as finished"), "{error}");
+    assert_eq!(backend.platform_changed(&spec.key), None, "it is recorded");
+    assert!(!f.layout.environment(&spec.key).exists());
+    let pod = written.lock().unwrap().clone().expect("the hook ran");
+    let row = f.records.rows().into_iter().find(|r| r.id == pod).unwrap();
+    assert_eq!(row.finish.as_deref(), Some("another's"));
+    assert_nothing_is_left(&f);
+}
+
+/// L7 (C55): a directory the node made for a maintenance pod is removed
+/// when the pod's start fails as `backend.volume_mismatch`, as it is for
+/// an instance's pod.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_the_node_made_for_a_maintenance_pod_is_removed() {
+    let f = fixture!();
+    let backend = kind(&f);
+    let space = SpaceId::new();
+    let data = backend.prepare_space(space).await.unwrap();
+    std::fs::write(data.join("written-by-the-pod"), b"x").unwrap();
+    // As the node leaves it: not the Hub's (here by its group).
+    let group = std::fs::metadata(f.layout.data_dir()).unwrap().gid();
+    std::os::unix::fs::chown(&data, None, Some(group + 4242)).unwrap();
+    backend.work().deny_removal_until_empty(&data);
+    backend.work().expect_host_mounts(true);
+    // The pod's start fails as a mismatch of the volume; the directory,
+    // which is not the Hub's, is removed with what the pod wrote, and
+    // with it nothing is left for a maintenance pod to empty.
+    backend.remove_space(space).await.expect("remove_space");
+    let rows = rows_of(&f, RemoteKind::Maintenance);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reason.as_deref(), Some("backend.volume_mismatch"));
+    assert!(f.cluster.pods().is_empty(), "the pod is deleted");
+    assert!(!data.exists(), "the directory the node made is removed");
+    assert!(backend.work().strays_left().is_empty());
 }

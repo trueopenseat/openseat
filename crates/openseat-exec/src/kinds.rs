@@ -37,6 +37,10 @@ pub struct RemoteParts {
     /// How the cluster's API is reached. `None`: as a pod of the cluster
     /// reaches it, with its service account.
     pub api: Option<crate::kubernetes::ApiConfig>,
+    /// Where the Hub puts what counts a backend's capacity, once it has
+    /// it: a build's pod and a maintenance pod are counted there with
+    /// the instances and runs (C37).
+    pub rooms: crate::kubernetes::tasks::PodRooms,
 }
 
 /// The entries of the configuration: `[[backends]]`, or without it the one
@@ -269,7 +273,8 @@ pub fn make(
                     .with_build_sizes(
                         config.builds.memory.as_bytes(),
                         ((config.builds.cpu * 1000.0).round() as u64).max(1),
-                    ),
+                    )
+                    .with_rooms(remote.map(|parts| parts.rooms.clone()).unwrap_or_default()),
                 ),
             )
         }
@@ -692,6 +697,7 @@ mod tests {
             // No cluster is asked: the address is of the documentation's
             // range.
             api: Some(crate::kubernetes::ApiConfig::plain("192.0.2.1", 1, "")),
+            rooms: crate::kubernetes::tasks::PodRooms::default(),
         }
     }
 

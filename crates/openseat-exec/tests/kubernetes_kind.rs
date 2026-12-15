@@ -41,15 +41,15 @@ async fn started(f: &Fixture, b: &KubernetesBackend) -> openseat_exec::backend::
     i
 }
 
-/// Every case of `lifecycle::run_all` but `never_connects_through_a_link`
-/// (a host pod shares the host's file system; see `host_pod.rs`), and the
-/// answer of C39: the kind moves no space.
+/// Every case of `lifecycle::run_all`, and the answer of C39: the kind
+/// moves no space.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_kind_passes_the_lifecycle_cases_and_moves_no_space() {
     let f = fixture!();
     let backend = f.kind_with(|_| {});
     let h = &f.harness;
     lifecycle::starts_and_serves(&backend, h).await;
+    lifecycle::never_connects_through_a_link(&backend, h).await;
     lifecycle::gives_only_the_specs_environment(&backend, h).await;
     lifecycle::writes_output_to_its_log(&backend, h).await;
     lifecycle::stops_within_the_grace_period(&backend, h).await;

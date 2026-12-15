@@ -895,7 +895,7 @@ impl Backend for KubernetesBackend {
             return Ok(());
         }
         self.remote.settle().await?;
-        self.tasks().sweep().await?;
+        self.tasks().housekeeping().await?;
         if let Some(inner) = self.stand_in() {
             return inner.housekeeping().await;
         }

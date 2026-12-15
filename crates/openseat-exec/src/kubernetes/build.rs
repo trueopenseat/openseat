@@ -16,11 +16,14 @@
 //!     (`<data dir>/kubernetes-envs/<name>.json`) whose tree is there:
 //!     it is returned and no pod is made. A record without a tree is
 //!     forgotten and the environment built.
-//! 4.  The build takes a turn from the Hub's build slots and a user id of
-//!     `build_uids` that no build holds: the lowest whose claim file
-//!     (`uid-<id>`, made exclusively) is not there. A note
-//!     (`building-<name>.json`) names the build, its id, its space and
-//!     each pod before it is made.
+//! 4.  The build takes a turn from the Hub's build slots, the gate of its
+//!     space (shared; `remove_space` has it whole, and a build of a space
+//!     that is being removed ends itself), room for one pod of its size
+//!     on the backend (C37), and a user id of `build_uids` that no build
+//!     holds and no pod runs as: the lowest whose claim
+//!     ([`super::uids`]) is not there. A note (`building-<name>.json`)
+//!     names the build, its id, its space and each pod before it is
+//!     made.
 //! 5.  The Hub makes the tree's directory (2770, the volume's group; C55)
 //!     and, inside it, the build's scratch `.openseat-build` with the
 //!     project: the lockfile and, for a `uv.lock`, the project file. A
@@ -28,28 +31,38 @@
 //!     `logs/builds/<pod>`, and nothing else; it runs as the build's id
 //!     with the network label `deny` and the agent's proxy port, which
 //!     the Hub answers with its package proxy.
-//! 6.  Each command's end is read from the cluster (C31), within what is
-//!     left of `builds.timeout` on the Hub's clock. Its output is read
+//! 6.  Each command's pod is made, and its end read from the cluster
+//!     (C31), within what is left of `builds.timeout` on the Hub's clock.
+//!     A pod is shown gone before the next is made. Its output is read
 //!     from the log by opening it again for each look, no link followed,
 //!     and written to the build's log and to the caller.
-//! 7.  **Finishing** (C30). The Hub asks the agent of the last pod, which
-//!     has the tree mounted, to `finish`: the scratch is removed and
-//!     stage 1's checks made. An agent that does not answer is replaced
-//!     by a maintenance pod that does the same as the build's id. The Hub
-//!     then reads the tree itself, no link followed, checks the same
-//!     rules and limits, and compares what it counted with the agent's.
-//!     The result is written to the pod's row before the pod or any
-//!     directory is deleted; then the launch scripts, and the record.
+//! 7.  **Finishing** (C30), within `builds.timeout` and
+//!     [`FINISH_ALLOWANCE`](super::tasks::FINISH_ALLOWANCE). The Hub asks
+//!     the agent of the last pod, which has the tree mounted, to
+//!     `finish`: the scratch is removed and stage 1's checks made. An
+//!     agent that does not answer is replaced by a maintenance pod that
+//!     does the same as the build's id, after the build's pod was ended
+//!     and shown gone: no other pod mounts the tree. The Hub then reads
+//!     the tree itself, no link followed, checks the same rules and
+//!     limits, and compares what it counted with the agent's. The result
+//!     is written to the row of the pod that finished before that pod or
+//!     any directory is deleted, and a row that does not take it (it is
+//!     closed, or another holder's) fails the build; then the launch
+//!     scripts, the pod's end, and the record.
 //!
-//! A failure discards what the build made: its pods, the tree (by a
-//! maintenance pod where the Hub may not remove it), its logs'
-//! directories and its id. What could not be removed stays named by the
-//! note, for the next call for the key and for [`Ctx::heal_env`]. A
-//! caller that went away leaves the same: its pods are ended by the next
-//! sweep, and the note is acted on by the next call.
+//! A failure discards what the build made, in this order: its pods, each
+//! deleted **and shown gone by a fresh look** (C18); its logs'
+//! directories; the tree (by a maintenance pod where the Hub may not
+//! remove it); its id, once no pod runs as it; the note. A step that
+//! cannot be done ends the discarding there, and everything after it
+//! stays named by the note: for the next call for the key, for
+//! [`Ctx::heal_env`], and for the housekeeping, which acts on every note
+//! whose key no call holds ([`Ctx::heal_notes`]) and gives back a claimed
+//! id that no note names ([`Ctx::free_claims`]). A caller that went away
+//! leaves the same.
 
 use super::pod::{Mount, PodKind};
-use super::tasks::{Ctx, Held, Task, TaskEnd};
+use super::tasks::{Ctx, Held, Maintained, Task, TaskEnd};
 use crate::backend::{
     EnvKind, EnvironmentRef, EnvironmentSpec, Interpreter, LogSink, ReplaceCheck, io_error,
 };
@@ -65,8 +78,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The Hub's directory of its records and notes of environments of this
@@ -85,9 +98,6 @@ pub const ENV_LIMITS: Limits = Limits {
     max_entries: 8_000_000,
     max_depth: openseat_shim::DEPTH_CEILING,
 };
-
-/// How long the agent has to finish an environment.
-pub const FINISH_WAIT: Duration = Duration::from_secs(600);
 
 /// What the Hub keeps of a finished environment of this kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,12 +131,20 @@ pub struct Note {
     pub pods: Vec<InstanceId>,
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn refused(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::BackendRuntimeRefused, message.into())
+}
+
+/// The name a build's room on the backend is kept under.
+fn room_name(key: &str) -> String {
+    format!("build {key}")
+}
+
+fn space_removed() -> Error {
+    Error::new(
+        ErrorCode::DeployCancelled,
+        "the build was ended: the space it is for is being removed",
+    )
 }
 
 /// A hold for replacing is refused: nothing is moved aside on this kind.
@@ -227,10 +245,6 @@ impl Ctx<'_> {
         self.records_dir().join(format!("building-{key}.json"))
     }
 
-    fn uid_path(&self, uid: u32) -> PathBuf {
-        self.records_dir().join(format!("uid-{uid}"))
-    }
-
     fn staging(&self, build: &str) -> PathBuf {
         self.layout.data_dir().join(PROJECTS_DIR).join(build)
     }
@@ -279,70 +293,65 @@ impl Ctx<'_> {
         }
     }
 
-    /// A user id of `build_uids` that no build holds: the lowest whose
-    /// claim file is not there. Where pods are host processes, the Hub's.
-    async fn take_uid(&self, key: &str) -> Result<u32> {
-        if self.on.is_none() {
-            return Ok(rustix::process::getuid().as_raw());
+    /// A user id of `build_uids` that no build holds and no pod runs as
+    /// (C18): the lowest without a claim. Where pods are host processes
+    /// and no test gave a range, the Hub's. What is answered beside it
+    /// is held until the note that names the id is written.
+    async fn take_uid(&self, key: &str) -> Result<(u32, Option<super::uids::Taken<'_>>)> {
+        if !self.claims_ids() {
+            return Ok((rustix::process::getuid().as_raw(), None));
         }
-        let (first, last) = self.work.build_uids;
-        let dir = self.records_dir();
-        for uid in first..=last {
-            if lock(&self.work.held_uids).contains(&uid) {
-                continue;
-            }
-            let (path, dir, text) = (self.uid_path(uid), dir.clone(), key.to_owned());
-            let made = files::call(move || {
-                use std::io::Write;
-                std::fs::create_dir_all(&dir)?;
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                {
-                    Ok(mut file) => {
-                        file.write_all(text.as_bytes())?;
-                        file.sync_all()?;
-                        Ok(true)
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                    Err(e) => Err(e),
-                }
-            })
+        // The ids of pods the cluster has, whoever made them, and of the
+        // open rows. A list that is not complete adds nothing; the
+        // claims hold what builds hold.
+        let cfg = self.remote.config();
+        let mut elsewhere = std::collections::BTreeSet::new();
+        if let Ok(listed) = self
+            .remote
+            .cluster()
+            .list(&cfg.installation, &cfg.backend)
             .await
-            .map_err(|e| self.kept("claim of a build's user id", &e))?;
-            if made {
-                lock(&self.work.held_uids).insert(uid);
-                return Ok(uid);
-            }
+        {
+            elsewhere.extend(listed.pods.iter().map(|pod| pod.shape.uid));
         }
-        Err(crate::error::busy(
-            "builds",
-            "every user id of `build_uids` is held by a build; raise the range or wait",
-        ))
+        for row in self.remote.records().list(Some(&cfg.backend), true).await? {
+            elsewhere.extend(u32::try_from(row.uid).ok());
+        }
+        match self
+            .claims()
+            .take(key, &elsewhere)
+            .await
+            .map_err(|e| self.kept("claim of a build's user id", &e))?
+        {
+            Some(taken) => Ok((taken.uid(), Some(taken))),
+            None => Err(crate::error::busy(
+                "builds",
+                "every user id of `build_uids` is held by a build, or by a pod that is not \
+                 shown gone; raise the range or wait",
+            )),
+        }
     }
 
-    /// Gives a build's user id back, when its claim file names `key`.
+    /// Gives a build's user id back, when its claim names `key`: only
+    /// once a fresh look shows no pod running as it (C18).
     async fn give_uid(&self, uid: u32, key: &str) -> Result<()> {
-        if self.on.is_none() {
+        if !self.claims_ids() || !self.claims().contains(uid) {
             return Ok(());
         }
-        let (path, key) = (self.uid_path(uid), key.to_owned());
-        files::call(move || match std::fs::read_to_string(&path) {
-            Ok(text) if text == key => match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
-            },
-            // Another build's, or none.
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        })
-        .await
-        .map_err(|e| self.kept("claim of a build's user id", &e))?;
-        lock(&self.work.held_uids).remove(&uid);
-        Ok(())
+        if !self.uid_unused(uid).await? {
+            return Err(crate::error::busy(
+                "a build's user id",
+                format!(
+                    "the user id {uid} of a build is not given back: a pod that runs as it \
+                     is not shown gone"
+                ),
+            ));
+        }
+        self.claims()
+            .give(uid, key)
+            .await
+            .map(|_| ())
+            .map_err(|e| self.kept("claim of a build's user id", &e))
     }
 
     /// The image a build's pods run, and the settings with the image's
@@ -432,7 +441,33 @@ impl Ctx<'_> {
             .acquire_owned()
             .await
             .map_err(|_| refused("the build slots are closed"))?;
-        let uid = self.take_uid(&spec.key).await?;
+        // The space's gate, shared: `remove_space` waits for this build,
+        // and tells it to end.
+        let space = self.work.space(spec.space_id);
+        if space.is_being_removed() {
+            return Err(space_removed());
+        }
+        let _shared = space.gate.clone().read_owned().await;
+        // C37: a build is one pod of its size at a time.
+        let backend = self.remote.config().backend.clone();
+        let room = room_name(&spec.key);
+        if !self.work.reserve(&backend, &room, self.work.build_sizes.0) {
+            return Err(super::tasks::at_capacity("a build's pod"));
+        }
+        let (uid, taken) = match self.take_uid(&spec.key).await {
+            Ok(taken) => taken,
+            Err(e) => {
+                self.work.release(&room);
+                return Err(e);
+            }
+        };
+        #[cfg(feature = "host-pod")]
+        if self.work.crashes_at(super::tasks::Crash::AfterUidClaimed) {
+            // As a Hub that stopped here: its memory is gone, and what
+            // it wrote stays.
+            self.work.release(&room);
+            return Err(refused("stopped by the test after the claim"));
+        }
         let mut note = Note {
             key: spec.key.clone(),
             build: spec.build_id.to_string(),
@@ -443,6 +478,8 @@ impl Ctx<'_> {
         let built = async {
             self.write_kept(self.note_path(&note.key), &note, "note")
                 .await?;
+            // The note names the id now.
+            drop(taken);
             let (image, summary) = self.build(&spec, &mut note, &mount, &sink).await?;
             let record = Record {
                 key: spec.key.clone(),
@@ -458,12 +495,19 @@ impl Ctx<'_> {
             };
             self.write_kept(self.record_path(&spec.key), &record, "record")
                 .await
-        }
-        .await;
+        };
+        let built = tokio::select! {
+            built = built => built,
+            () = async {
+                while !space.is_being_removed() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            } => Err(space_removed()),
+        };
         match built {
             Ok(()) => {
                 // The build's own leftovers; the tree stays.
-                if let Err(e) = self.discard(&note, true).await {
+                if let Err(e) = self.discard_in_space(&note, true).await {
                     tracing::warn!(
                         build = %note.build,
                         error = %e,
@@ -477,7 +521,7 @@ impl Ctx<'_> {
                 })
             }
             Err(error) => {
-                if let Err(e) = self.discard(&note, false).await {
+                if let Err(e) = self.discard_in_space(&note, false).await {
                     tracing::warn!(
                         build = %note.build,
                         error = %e,
@@ -489,11 +533,22 @@ impl Ctx<'_> {
         }
     }
 
-    /// Removes what a build made, from its note: its pods (each confirmed
-    /// gone), its logs' directories and its project; the tree too unless
-    /// `keep_tree`; then its id is given back and the note removed. An
-    /// error leaves the note.
+    /// [`Ctx::discard_in_space`] with the gate of the note's space taken,
+    /// shared, for a caller that does not hold it.
     async fn discard(&self, note: &Note, keep_tree: bool) -> Result<()> {
+        let space = self.work.space(note.space);
+        let _shared = space.gate.clone().read_owned().await;
+        self.discard_in_space(note, keep_tree).await
+    }
+
+    /// Removes what a build made, from its note, in this order: its pods,
+    /// each deleted and shown gone by a fresh look (C18); its logs'
+    /// directories and its project; the tree unless `keep_tree`; its id,
+    /// once no pod runs as it; its room on the backend; the note. An
+    /// error ends it there and leaves the note: while a pod may still be
+    /// there, the tree it mounts stays and its id is nobody else's. The
+    /// caller holds the gate of the note's space.
+    async fn discard_in_space(&self, note: &Note, keep_tree: bool) -> Result<()> {
         let volume = self.volume()?;
         for pod in &note.pods {
             self.end(pod).await?;
@@ -519,13 +574,16 @@ impl Ctx<'_> {
         })
         .await
         .map_err(|e| self.kept("project of a build", &e))?;
+        let room = room_name(&note.key);
         if !keep_tree {
             let env_dir = self.layout.environment(&note.key);
             let mount = self.tree_mount(&note.key, &env_dir)?;
-            self.remove_dir(note.space, &env_dir, &mount, Some(note.uid))
+            let covered = self.work.holds_room(&room);
+            self.remove_dir(note.space, &env_dir, &mount, Some(note.uid), covered)
                 .await?;
         }
         self.give_uid(note.uid, &note.key).await?;
+        self.work.release(&room);
         forget(self.note_path(&note.key))
             .await
             .map_err(|e| self.kept("note", &e))
@@ -540,6 +598,113 @@ impl Ctx<'_> {
                 self.discard(&note, finished).await
             }
             None => Ok(()),
+        }
+    }
+
+    /// The housekeeping's look at the notes: what a build or a removal
+    /// that was cut off left is put right, for every note whose key no
+    /// call of this process holds. What cannot be put right now (a pod
+    /// that is not shown gone) stays noted and is logged.
+    pub(super) async fn heal_notes(&self) {
+        let dir = self.records_dir();
+        let listed = files::call(move || {
+            let list = match std::fs::read_dir(&dir) {
+                Ok(list) => list,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e),
+            };
+            let mut keys = Vec::new();
+            for entry in list {
+                let name = entry?.file_name();
+                if let Some(key) = name
+                    .to_str()
+                    .and_then(|n| n.strip_prefix("building-"))
+                    .and_then(|n| n.strip_suffix(".json"))
+                {
+                    keys.push(key.to_owned());
+                }
+            }
+            Ok(keys)
+        })
+        .await;
+        let keys = match listed {
+            Ok(keys) => keys,
+            Err(e) => {
+                tracing::warn!("the notes of builds could not be listed: {e}");
+                return;
+            }
+        };
+        for key in keys {
+            if parse_tree_name(&key).is_none() {
+                continue;
+            }
+            let turn = self.work.key_lock(&key);
+            let Ok(_turn) = turn.try_lock() else { continue };
+            if let Err(e) = self.heal_locked(&key).await {
+                tracing::warn!(
+                    environment = %key,
+                    error = %e,
+                    "what a build left could not be removed yet; its note stays"
+                );
+            }
+        }
+    }
+
+    /// The housekeeping's look at the claims of build ids: one that no
+    /// note names, that is not being taken now, and that is older than a
+    /// claim whose note is still being written, is what a Hub that
+    /// stopped between the two left. It is given back once a fresh look
+    /// shows no pod running as it (C18).
+    pub(super) async fn free_claims(&self) {
+        if !self.claims_ids() {
+            return;
+        }
+        let claims = match self.claims().claims().await {
+            Ok(claims) => claims,
+            Err(e) => {
+                tracing::warn!("the claims of builds' user ids could not be listed: {e}");
+                return;
+            }
+        };
+        let settle = self.work.waits().claim_settle;
+        for claim in claims {
+            if claim.age < settle || self.claims().is_being_taken(claim.uid) {
+                continue;
+            }
+            // A build holds its key from before its claim to its end.
+            let named = parse_tree_name(&claim.holder).is_some();
+            let turn = named.then(|| self.work.key_lock(&claim.holder));
+            let _turn = match &turn {
+                Some(turn) => match turn.try_lock() {
+                    Ok(held) => Some(held),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            if named {
+                match self.note(&claim.holder).await {
+                    Ok(Some(note)) if note.uid == claim.uid => continue,
+                    Ok(_) => {}
+                    Err(_) => continue,
+                }
+            }
+            if self.claims().is_being_taken(claim.uid) {
+                continue;
+            }
+            match self.uid_unused(claim.uid).await {
+                Ok(true) => match self.claims().give(claim.uid, &claim.holder).await {
+                    Ok(_) => tracing::info!(
+                        uid = claim.uid,
+                        "a claim of a build's user id that no note names was given back"
+                    ),
+                    Err(e) => tracing::warn!(uid = claim.uid, "a claim was not removed: {e}"),
+                },
+                Ok(false) => tracing::info!(
+                    uid = claim.uid,
+                    "a build's user id that no note names stays held: a pod runs as it"
+                ),
+                Err(e) => tracing::warn!(uid = claim.uid, error = %e, "a claim was not looked at"),
+            }
         }
     }
 
@@ -583,25 +748,47 @@ impl Ctx<'_> {
                 Err(e) => Err(self.volume_error("the environment's tree cannot be removed", &e)),
             };
         };
+        let space = self.work.space(record.space);
+        let _shared = space.gate.clone().read_owned().await;
+        // The id the build ran as was given back long ago and may be
+        // another build's now: a pod that empties the tree runs as an id
+        // taken for this removal. A finished tree's directories are the
+        // group's to write (the finishing made them so), so any id of
+        // the volume's group removes it, as the Hub itself does; a
+        // directory whose rights were taken away since is emptied as its
+        // owner only if that id can be claimed ([`Ctx::remove_dir`]).
+        let (uid, taken) = self.take_uid(key).await?;
         let note = Note {
             key: key.to_owned(),
             build: format!("removal-{}", InstanceId::new()),
-            uid: record.uid,
+            uid,
             space: record.space,
             pods: Vec::new(),
         };
         self.write_kept(self.note_path(key), &note, "note").await?;
+        drop(taken);
         forget(self.record_path(key))
             .await
             .map_err(|e| self.kept("record", &e))?;
-        self.discard(&note, false).await
+        self.discard_in_space(&note, false).await
     }
 
     /// Whether the Hub has a record of the environment. The platform is
     /// the image, which is in the key, so a finished environment was never
     /// built for another.
+    ///
+    /// The record is on the volume: it is looked for in a guarded
+    /// thread, within the limit of one call (C29), though the caller is
+    /// no task. A volume that does not answer shows no record.
     pub fn env_finished(&self, key: &str) -> bool {
-        parse_tree_name(key).is_some() && self.record_path(key).is_file()
+        if parse_tree_name(key).is_none() {
+            return false;
+        }
+        let path = self.record_path(key);
+        files::call_blocking(move || {
+            Ok(std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()))
+        })
+        .unwrap_or(false)
     }
 
     /// The build's commands and its finishing. Returns the image and what
@@ -614,6 +801,9 @@ impl Ctx<'_> {
         sink: &LogSink,
     ) -> Result<(String, Summary)> {
         let deadline = tokio::time::Instant::now() + self.work.builds.timeout;
+        // The finishing has what is left of the build's time and a fixed
+        // allowance: nothing of a build waits beyond this.
+        let finish_until = deadline + self.work.waits().finish_allowance;
         let text = env::read_lockfile(&spec.lockfile)?;
         let info = lock_hosts::read(spec.kind, &text)?;
         info.check(&self.work.builds.allowed_hosts)?;
@@ -715,23 +905,28 @@ impl Ctx<'_> {
         let ran = self.run_steps(&run, note).await;
         let report = proxy.stop().await;
         let (last, outcome) = ran?;
-        self.conclude(spec, &settings, note, last, outcome, &report, &log_path)
+        let concluded = Concluded {
+            spec,
+            settings: &settings,
+            note,
+            report: &report,
+            log_path: &log_path,
+            finish_until,
+        };
+        self.conclude(&concluded, last, outcome)
             .await
             .map(|summary| (image, summary))
     }
 
-    /// What follows the commands: the failure's error, or the finishing.
-    #[allow(clippy::too_many_arguments)]
+    /// What follows the commands: the failure's error, or the finishing,
+    /// which ends by [`Concluded::finish_until`].
     async fn conclude(
         &self,
-        spec: &EnvironmentSpec,
-        settings: &BuildSettings,
-        note: &Note,
+        c: &Concluded<'_>,
         last: Option<Held<'_>>,
         outcome: Outcome,
-        report: &ProxyReport,
-        log_path: &Path,
     ) -> Result<Summary> {
+        let (spec, note) = (c.spec, c.note);
         match outcome {
             Outcome::Done => {}
             Outcome::TimedOut => {
@@ -745,17 +940,27 @@ impl Ctx<'_> {
                 ));
             }
             Outcome::Failed { step, code } => {
-                let tail = env::log_tail(log_path, 4096);
-                return Err(env::classify_failure(step, code, &tail, report));
+                let tail = env::log_tail(c.log_path, 4096);
+                return Err(env::classify_failure(step, code, &tail, c.report));
             }
         }
         let Some(last) = last else {
             return Err(refused("the build ran no command"));
         };
         let env_dir = self.layout.environment(&spec.key);
-        let said = self.finish_by_agent(&last.id, &env_dir).await;
-        let said = match said {
-            Ok(counts) => Some(counts),
+        self.work.hook(false, &last.id, &env_dir);
+        // The agent has half of what is left, so that a maintenance pod
+        // has time when it does not answer.
+        let left = c
+            .finish_until
+            .saturating_duration_since(tokio::time::Instant::now());
+        let wait = self.work.waits().finish.min(left / 2);
+        let said = self.finish_by_agent(&last.id, &env_dir, wait).await;
+        let (said, maintained) = match said {
+            Ok(counts) => {
+                self.work.hook(true, &last.id, &env_dir);
+                (Some(counts), None)
+            }
             Err(Finish::Refused(error)) => return Err(error),
             Err(Finish::NoAnswer(why)) => {
                 tracing::warn!(
@@ -763,15 +968,61 @@ impl Ctx<'_> {
                     "the agent of the build's pod did not finish the environment ({why}); a \
                      maintenance pod does"
                 );
-                self.finish_by_maintenance(spec, note, &env_dir).await?;
-                None
+                // C30: no other pod mounts the tree while it is finished.
+                // The build's pod is deleted and shown gone first.
+                self.end(&last.id).await?;
+                let done = self
+                    .finish_by_maintenance(spec, note, &env_dir, c.finish_until)
+                    .await?;
+                (None, Some(done))
             }
         };
-        // The Hub's own reading of the tree: the directory that holds it
-        // opened first, no link followed, the same rules and limits.
+        // The pod that finished the tree: its row takes the result, and
+        // it is ended whatever follows.
+        let finisher = maintained
+            .as_ref()
+            .map_or_else(|| last.id.clone(), |done| done.pod.id.clone());
+        let read = tokio::time::timeout_at(
+            c.finish_until,
+            self.finished_tree(c, &finisher, said, &env_dir),
+        )
+        .await
+        .unwrap_or_else(|_| Err(self.finish_late()));
+        let ended = self.end(&finisher).await;
+        drop(maintained);
+        let summary = read?;
+        // The environment is finished only when no pod has its tree
+        // mounted to write.
+        ended?;
+        Ok(summary)
+    }
+
+    fn finish_late(&self) -> Error {
+        Error::new(
+            ErrorCode::RestoreTimeout,
+            format!(
+                "the environment was not finished within the build's time limit of {} seconds \
+                 and the {} seconds a finishing has beyond it",
+                self.work.builds.timeout.as_secs(),
+                self.work.waits().finish_allowance.as_secs()
+            ),
+        )
+    }
+
+    /// The Hub's own reading of the finished tree, the result written to
+    /// the row of the pod that finished it, and the launch scripts.
+    async fn finished_tree(
+        &self,
+        c: &Concluded<'_>,
+        finisher: &InstanceId,
+        said: Option<(u64, u64)>,
+        env_dir: &Path,
+    ) -> Result<Summary> {
+        // The directory that holds the tree opened first, no link
+        // followed, the same rules and limits.
         let summary = match self
             .volume()?
-            .check_tree(&env_dir, ENV_LIMITS)
+            .check_tree(env_dir, ENV_LIMITS)
             .await
             .map_err(|e| self.volume_error("the finished environment cannot be read", &e))?
         {
@@ -792,8 +1043,8 @@ impl Ctx<'_> {
                 summary.entries, summary.bytes
             )));
         }
-        // C30: the result is in the pod's row before the pod or any
-        // directory is deleted.
+        // C30: the result is in the row of the pod that finished before
+        // that pod or any directory is deleted.
         let result = json!({
             "what": "environment",
             "by": if said.is_some() { "agent" } else { "maintenance" },
@@ -801,12 +1052,23 @@ impl Ctx<'_> {
             "bytes": summary.bytes,
         })
         .to_string();
-        self.remote.record_finish(&last.id, &result).await?;
-        let scripts = if spec.kind == EnvKind::RRenv {
-            settings.r_scripts.clone()
+        if !self.remote.record_finish(finisher, &result).await? {
+            // The row is closed, holds another result, or is another
+            // holder's: nothing says in the database that this tree was
+            // finished, and it is not taken as finished.
+            return Err(Error::new(
+                ErrorCode::BackendRuntimeUnavailable,
+                "the result of the environment's finishing could not be written to its pod's \
+                 row, which was closed or taken meanwhile; the environment is not taken as \
+                 finished",
+            ));
+        }
+        let scripts = if c.spec.kind == EnvKind::RRenv {
+            c.settings.r_scripts.clone()
         } else {
-            settings.python_scripts.clone()
+            c.settings.python_scripts.clone()
         };
+        let env_dir = env_dir.to_path_buf();
         files::call(move || {
             for (name, text) in &scripts {
                 let plain = !name.is_empty()
@@ -825,7 +1087,6 @@ impl Ctx<'_> {
         })
         .await
         .map_err(|e| self.volume_error("the launch scripts cannot be written", &e))?;
-        self.end(&last.id).await?;
         Ok(summary)
     }
 
@@ -834,6 +1095,7 @@ impl Ctx<'_> {
         &self,
         pod: &InstanceId,
         env_dir: &Path,
+        wait: Duration,
     ) -> std::result::Result<(u64, u64), Finish> {
         #[cfg(feature = "host-pod")]
         if self.work.agent_mute.load(Ordering::SeqCst) {
@@ -850,7 +1112,7 @@ impl Ctx<'_> {
         });
         let answer = self
             .remote
-            .request(pod, ask, FINISH_WAIT)
+            .request(pod, ask, wait)
             .await
             .map_err(|e| Finish::NoAnswer(e.message))?;
         let text = |name: &str| answer.get(name).and_then(serde_json::Value::as_str);
@@ -883,13 +1145,15 @@ impl Ctx<'_> {
     }
 
     /// The finishing by a maintenance pod, as the build's id, when the
-    /// agent of the build's pod did not answer (C30).
+    /// agent of the build's pod did not answer (C30), by `until`. The pod
+    /// is answered as it ended, not deleted: its row takes the result.
     async fn finish_by_maintenance(
         &self,
         spec: &EnvironmentSpec,
         note: &Note,
         env_dir: &Path,
-    ) -> Result<()> {
+        until: tokio::time::Instant,
+    ) -> Result<Maintained<'_>> {
         let mount = self.tree_mount(&spec.key, env_dir)?;
         let words = [
             openseat_agent::maintain::FINISH_ENVIRONMENT.to_owned(),
@@ -899,17 +1163,30 @@ impl Ctx<'_> {
             ENV_LIMITS.max_depth.to_string(),
             SCRATCH.to_owned(),
         ];
-        match self.maintain(note.space, note.uid, mount, &words).await? {
-            0 => Ok(()),
-            code if code == i32::from(openseat_agent::maintain::STATUS_REFUSED) => Err(Error::new(
+        let covered = self.work.holds_room(&room_name(&note.key));
+        let done = self
+            .maintain_held(note.space, note.uid, mount, &words, Some(until), covered)
+            .await
+            .map_err(|e| {
+                if tokio::time::Instant::now() >= until {
+                    self.finish_late()
+                } else {
+                    e
+                }
+            })?;
+        let error = match done.status {
+            0 => return Ok(done),
+            code if code == i32::from(openseat_agent::maintain::STATUS_REFUSED) => Error::new(
                 ErrorCode::RestorePackageBuildFailed,
                 "the environment the build made is refused: it breaks a rule or a limit \
                      of an environment's tree",
-            )),
-            code => Err(refused(format!(
+            ),
+            code => refused(format!(
                 "a maintenance pod could not finish the environment (status {code})"
-            ))),
-        }
+            )),
+        };
+        let _ = self.end(&done.pod.id).await;
+        Err(error)
     }
 
     /// Writes the build's scratch into the tree: its directories and the
@@ -959,7 +1236,7 @@ impl Ctx<'_> {
         let env_dir = self.layout.environment(&run.spec.key);
         // The tree: made by the Hub before any pod mounts it (C55). What
         // lies there without a record is no finished environment.
-        self.remove_dir(run.spec.space_id, &env_dir, run.mount, Some(note.uid))
+        self.remove_dir(run.spec.space_id, &env_dir, run.mount, Some(note.uid), true)
             .await?;
         self.make_dir(&env_dir).await?;
         let python = run.spec.kind != EnvKind::RRenv;
@@ -976,13 +1253,18 @@ impl Ctx<'_> {
                 (run.env.clone(), run.workdir.to_path_buf())
             };
             let (pod, end) = self.run_step(run, note, command, env, workdir).await?;
-            match end {
-                TaskEnd::Exited(0) if number + 1 == count => {
+            // A pod of a build that failed is ended, and shown gone, by
+            // the discarding that follows.
+            match (pod, end) {
+                (Some(pod), TaskEnd::Exited(0)) if number + 1 == count => {
                     return Ok((Some(pod), Outcome::Done));
                 }
-                TaskEnd::Exited(0) => self.end(&pod.id).await?,
-                TaskEnd::Exited(code) => {
-                    self.end(&pod.id).await?;
+                // Shown gone before the next pod mounts the tree.
+                (Some(pod), TaskEnd::Exited(0)) => self.end(&pod.id).await?,
+                (None, TaskEnd::Exited(0)) | (_, TaskEnd::TimedOut) => {
+                    return Ok((None, Outcome::TimedOut));
+                }
+                (_, TaskEnd::Exited(code)) => {
                     return Ok((
                         None,
                         Outcome::Failed {
@@ -991,8 +1273,7 @@ impl Ctx<'_> {
                         },
                     ));
                 }
-                TaskEnd::Killed(why) => {
-                    self.end(&pod.id).await?;
+                (_, TaskEnd::Killed(why)) => {
                     let _ = crate::logs::append_line(run.log_path, &format!("the build: {why}"));
                     return Ok((
                         None,
@@ -1002,17 +1283,15 @@ impl Ctx<'_> {
                         },
                     ));
                 }
-                TaskEnd::TimedOut => {
-                    self.end(&pod.id).await?;
-                    return Ok((None, Outcome::TimedOut));
-                }
             }
         }
         Ok((None, Outcome::Done))
     }
 
     /// One command in one build pod, to its end as the cluster reports
-    /// it; its output goes to the build's log and to the caller.
+    /// it; its output goes to the build's log and to the caller. The
+    /// pod's start counts in the build's time: one that is not made by
+    /// the deadline is answered as timed out, with no pod.
     async fn run_step<'a>(
         &'a self,
         run: &Run<'_>,
@@ -1020,7 +1299,7 @@ impl Ctx<'_> {
         command: &[String],
         env: BTreeMap<String, String>,
         workdir: PathBuf,
-    ) -> Result<(Held<'a>, TaskEnd)> {
+    ) -> Result<(Option<Held<'a>>, TaskEnd)> {
         let id = InstanceId::new();
         let log_dir = self.layout.build_logs().join(id.as_str());
         note.pods.push(id.clone());
@@ -1043,7 +1322,11 @@ impl Ctx<'_> {
             proxy_port: self.on.is_some().then_some(BUILD_RELAY_PORT),
             purpose: format!("build {}", note.build),
         };
-        let pod = match self.start_with(id, &task).await {
+        let started = tokio::time::timeout_at(run.deadline, self.start_with(id, &task, true)).await;
+        let Ok(started) = started else {
+            return Ok((None, TaskEnd::TimedOut));
+        };
+        let pod = match started {
             Ok(pod) => pod,
             // A command that cannot be run is the build's failure.
             Err(e) if e.code == ErrorCode::InstanceExitedAtStart => {
@@ -1090,7 +1373,7 @@ impl Ctx<'_> {
         while let Some(line) = rest.next().await {
             pass(&line, run.sink, run.log_path);
         }
-        Ok((pod, end?))
+        Ok((Some(pod), end?))
     }
 
     fn log_settle(&self) -> Duration {
@@ -1129,6 +1412,17 @@ impl Ctx<'_> {
             }
         })
     }
+}
+
+/// What the finishing of a build is given.
+struct Concluded<'a> {
+    spec: &'a EnvironmentSpec,
+    settings: &'a BuildSettings,
+    note: &'a Note,
+    report: &'a ProxyReport,
+    log_path: &'a Path,
+    /// When the whole of the build, its finishing included, is over.
+    finish_until: tokio::time::Instant,
 }
 
 /// What a build's commands are run with.

@@ -769,6 +769,7 @@ async fn remote_parts(
         sweeps,
         gates: openseat_exec::remote::machine::SweepGates::default(),
         api: None,
+        rooms: openseat_exec::kubernetes::tasks::PodRooms::default(),
     }))
 }
 
@@ -1136,6 +1137,11 @@ async fn build_app(
             metrics.clone(),
             options,
         );
+        // C37: a build's pod and a maintenance pod of a `kubernetes`
+        // backend are counted where its instances and runs are.
+        if let Some(parts) = &remote {
+            parts.rooms.set(Arc::new(dispatcher.clone()));
+        }
         let auth = Auth::new(
             store.clone(),
             Arc::clone(&signer),

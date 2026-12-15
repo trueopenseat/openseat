@@ -17,6 +17,36 @@
 //! [`MAINTENANCE_MOST`] run at once, and one per space. The same pod does
 //! an environment's finishing checks when the agent of the build's pod
 //! did not answer (C30).
+//!
+//! **A pod is gone when a fresh `get` shows it gone** (C18), by its name
+//! and its UID, and not when its delete call returned: a pod in its grace,
+//! or on a node that does not answer, still has its directories mounted
+//! and may still write. [`Ctx::end`] deletes and then looks, for a bounded
+//! time; until the pod is shown gone nothing it mounts is removed and the
+//! user id it runs as is not given to anyone, and the caller is told.
+//!
+//! **Capacity** (C25, C37). The backend's `max_instances` and
+//! `max_memory` count every pod of it that has a row: a build is one pod
+//! of its size for as long as any of its pods may exist, and a
+//! maintenance pod is one of its own unless it works for such a build.
+//! The room is the Hub's ([`PodRoom`]), where instances and runs are
+//! counted.
+//!
+//! **Locks, in the order they are taken.** A task that holds one of them
+//! waits only for those after it, so no two tasks wait for each other:
+//!
+//! 1.  an environment's key ([`Work::key_lock`]);
+//! 2.  a build slot of the Hub;
+//! 3.  the space's gate ([`SpaceTurn`]), shared by everything that makes
+//!     pods for the space (a build and what it leaves, the removal of an
+//!     environment) and whole for `remove_space`, which so waits until
+//!     no other call has a pod of the space and then owns every pod it
+//!     ends. A build of the space that runs is told to end itself;
+//! 4.  the space's one maintenance pod at a time;
+//! 5.  one of the [`MAINTENANCE_MOST`] maintenance pods of the backend.
+//!
+//! Whoever holds 4 or 5 waits for nothing but its pod, within the pod's
+//! time limit, so the four places always come free.
 
 use super::files::{Removal, Volume};
 use super::kind::OnCluster;
@@ -24,7 +54,7 @@ use super::pod::{Content, Mount, PodKind};
 use crate::backend::{ExitReason, Status};
 use crate::env::{BuildSettings, BuildSlots};
 use crate::remote::cluster::{Expected, PodPlan, PodShape};
-use crate::remote::machine::Remote;
+use crate::remote::machine::{Remote, reason, reason_of};
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{InstanceId, SpaceId, VersionId};
 use openseat_types::paths::Layout;
@@ -34,6 +64,7 @@ use openseat_types::spec::{InstanceMetadata, InstanceSpec, Limits};
 use openseat_types::units::ByteSize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,6 +73,25 @@ pub const MAINTENANCE_MOST: usize = 4;
 
 /// How long one maintenance pod may take.
 pub const MAINTENANCE_LIMIT: Duration = Duration::from_secs(600);
+
+/// How long a pod that was deleted is looked for until a fresh `get`
+/// shows it gone (C18). A pod that is still there then stays the
+/// housekeeping's to look for.
+pub const GONE_WAIT: Duration = Duration::from_secs(120);
+
+/// How long the agent of a build's pod has to finish an environment.
+pub const FINISH_WAIT: Duration = Duration::from_secs(600);
+
+/// What the finishing of an environment may take beyond `builds.timeout`:
+/// the agent's checks, or a maintenance pod's, and the Hub's own reading
+/// of the tree. The whole of a build, its pods' starts and its finishing
+/// included, ends within `builds.timeout` and this.
+pub const FINISH_ALLOWANCE: Duration = Duration::from_secs(600);
+
+/// How old a claim of a build's user id that no note names is before the
+/// housekeeping takes it for one a stopped Hub left: another Hub process
+/// writes its note within moments of its claim.
+pub const CLAIM_SETTLE: Duration = Duration::from_secs(120);
 
 /// The memory and CPU of a maintenance pod's application container.
 const MAINTENANCE_MEMORY: u64 = 64 * 1024 * 1024;
@@ -61,6 +111,118 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The time limits of this piece: the named constants, which a test
+/// shortens ([`Work::set_waits`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Waits {
+    /// [`GONE_WAIT`].
+    pub gone: Duration,
+    /// [`FINISH_WAIT`].
+    pub finish: Duration,
+    /// [`FINISH_ALLOWANCE`].
+    pub finish_allowance: Duration,
+    /// [`MAINTENANCE_LIMIT`].
+    pub maintenance: Duration,
+    /// [`CLAIM_SETTLE`].
+    pub claim_settle: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Waits {
+            gone: GONE_WAIT,
+            finish: FINISH_WAIT,
+            finish_allowance: FINISH_ALLOWANCE,
+            maintenance: MAINTENANCE_LIMIT,
+            claim_settle: CLAIM_SETTLE,
+        }
+    }
+}
+
+/// Room on a backend for a pod that is not an instance (C25, C37): the
+/// Hub counts it where it counts instances and runs, as one of
+/// `max_instances` with its memory (the agent's is added by whoever
+/// counts).
+pub trait PodRoom: Send + Sync + 'static {
+    /// Takes room for one pod of `memory` bytes on `backend`; `None`
+    /// when either limit has none. The room is given back when the
+    /// answer is dropped.
+    fn take(&self, backend: &str, memory: u64) -> Option<Box<dyn Send + Sync>>;
+    /// Counts a pod that exists already, whether or not there is room.
+    fn count(&self, backend: &str, memory: u64) -> Box<dyn Send + Sync>;
+}
+
+/// Where the Hub puts its [`PodRoom`] once it has one: the backends are
+/// made before what counts their capacity. Until then, and in a program
+/// that counts nothing, every pod has room.
+#[derive(Clone, Default)]
+pub struct PodRooms(Arc<Mutex<Option<Arc<dyn PodRoom>>>>);
+
+impl std::fmt::Debug for PodRooms {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PodRooms").finish_non_exhaustive()
+    }
+}
+
+impl PodRooms {
+    pub fn set(&self, room: Arc<dyn PodRoom>) {
+        *lock(&self.0) = Some(room);
+    }
+
+    fn get(&self) -> Option<Arc<dyn PodRoom>> {
+        lock(&self.0).clone()
+    }
+}
+
+/// What everything that makes pods for one space shares (the locks 3 and
+/// 4 of the module's order).
+#[derive(Debug, Default)]
+pub(super) struct SpaceTurn {
+    /// Shared by every call that has pods of the space; whole for
+    /// `remove_space`.
+    pub(super) gate: Arc<tokio::sync::RwLock<()>>,
+    /// One maintenance pod of the space at a time (C40).
+    one: Arc<tokio::sync::Mutex<()>>,
+    /// How many removals of the space wait or run: a build of the space
+    /// ends itself while there is one.
+    removing: AtomicUsize,
+}
+
+impl SpaceTurn {
+    pub(super) fn is_being_removed(&self) -> bool {
+        self.removing.load(Ordering::SeqCst) > 0
+    }
+}
+
+struct Removing(Arc<SpaceTurn>);
+
+impl Removing {
+    fn new(turn: Arc<SpaceTurn>) -> Removing {
+        turn.removing.fetch_add(1, Ordering::SeqCst);
+        Removing(turn)
+    }
+}
+
+impl Drop for Removing {
+    fn drop(&mut self) {
+        self.0.removing.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A point of a build or a removal at which a test stops the Hub, as a
+/// crash does: nothing after it runs, and nothing is cleaned up.
+#[cfg(feature = "host-pod")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Crash {
+    /// A build's user id is claimed, and its note is not written.
+    AfterUidClaimed,
+}
+
+/// What a test does at a point of the finishing, with the pod and the
+/// tree.
+#[cfg(feature = "host-pod")]
+pub type Hook = Arc<dyn Fn(&InstanceId, &Path) + Send + Sync>;
+
 /// What the kind keeps for builds and for its work on the volume.
 pub struct Work {
     pub(super) builds: BuildSettings,
@@ -68,11 +230,17 @@ pub struct Work {
     pub(super) build_uids: (u32, u32),
     /// The memory in bytes and the CPU in thousandths of a build's pod.
     pub(super) build_sizes: (u64, u64),
-    /// The build ids running builds hold (C18).
-    pub(super) held_uids: Mutex<BTreeSet<u32>>,
+    /// The claims of the build ids (C18), made at the first use: they
+    /// are kept on the volume.
+    pub(super) claims: std::sync::OnceLock<super::uids::UidClaims>,
     pub(super) key_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    space_locks: Mutex<HashMap<SpaceId, Arc<tokio::sync::Mutex<()>>>>,
+    spaces: Mutex<HashMap<SpaceId, Arc<SpaceTurn>>>,
     maintenance: Arc<tokio::sync::Semaphore>,
+    waits: Mutex<Waits>,
+    rooms: PodRooms,
+    /// The room taken for pods and builds that may still exist, by the
+    /// pod's id or the build's key.
+    reserved: Mutex<BTreeMap<String, Box<dyn Send + Sync>>>,
     /// The pods of this piece that this process started and has not
     /// ended: the sweep of leftovers leaves them alone.
     live: Mutex<BTreeSet<InstanceId>>,
@@ -84,11 +252,21 @@ pub struct Work {
     /// The tests' stand-in for a writer that took the group's rights
     /// away: a removal of one of these paths is answered as denied for as
     /// long as the directory holds anything.
-    #[cfg(feature = "host-pod")]
+    #[cfg(any(test, feature = "host-pod"))]
     deny_full: Mutex<BTreeSet<PathBuf>>,
+    /// The tests' stand-in for a directory the node made (C55): a host
+    /// pod's agent is expected to report the task's mounts, which it
+    /// never has, so the start fails as `backend.volume_mismatch`.
+    #[cfg(feature = "host-pod")]
+    host_expects_mounts: std::sync::atomic::AtomicBool,
     /// The tests' stand-in for an agent that does not answer `finish`.
     #[cfg(feature = "host-pod")]
     pub(super) agent_mute: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "host-pod")]
+    crash: Mutex<Option<Crash>>,
+    /// Called before the agent is asked to finish, and after it did.
+    #[cfg(feature = "host-pod")]
+    hooks: Mutex<(Option<Hook>, Option<Hook>)>,
 }
 
 impl std::fmt::Debug for Work {
@@ -104,18 +282,143 @@ impl Work {
             slots,
             build_uids,
             build_sizes: (BUILD_MEMORY, BUILD_CPU_MILLIS),
-            held_uids: Mutex::default(),
+            claims: std::sync::OnceLock::new(),
             key_locks: Mutex::default(),
-            space_locks: Mutex::default(),
+            spaces: Mutex::default(),
             maintenance: Arc::new(tokio::sync::Semaphore::new(MAINTENANCE_MOST)),
+            waits: Mutex::default(),
+            rooms: PodRooms::default(),
+            reserved: Mutex::default(),
             live: Mutex::default(),
             strays: Mutex::default(),
             host_agent: None,
-            #[cfg(feature = "host-pod")]
+            #[cfg(any(test, feature = "host-pod"))]
             deny_full: Mutex::default(),
             #[cfg(feature = "host-pod")]
+            host_expects_mounts: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "host-pod")]
             agent_mute: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "host-pod")]
+            crash: Mutex::default(),
+            #[cfg(feature = "host-pod")]
+            hooks: Mutex::default(),
         }
+    }
+
+    /// The same, counted in the Hub's room for pods (C25, C37).
+    #[must_use]
+    pub fn with_rooms(mut self, rooms: PodRooms) -> Work {
+        self.rooms = rooms;
+        self
+    }
+
+    /// Where the Hub's room for pods is put.
+    pub fn rooms(&self) -> &PodRooms {
+        &self.rooms
+    }
+
+    /// The same over the tests' cluster of host processes, whose
+    /// maintenance pods run this agent.
+    #[cfg(feature = "host-pod")]
+    #[must_use]
+    pub fn with_host_agent(mut self, agent: PathBuf) -> Work {
+        self.host_agent = Some(agent);
+        self
+    }
+
+    /// The time limits now.
+    pub fn waits(&self) -> Waits {
+        *lock(&self.waits)
+    }
+
+    /// For tests: other time limits.
+    pub fn set_waits(&self, change: impl FnOnce(&mut Waits)) {
+        change(&mut lock(&self.waits));
+    }
+
+    /// For tests: the Hub stops at `point`, once.
+    #[cfg(feature = "host-pod")]
+    pub fn crash_at(&self, point: Option<Crash>) {
+        *lock(&self.crash) = point;
+    }
+
+    #[cfg(feature = "host-pod")]
+    pub(super) fn crashes_at(&self, point: Crash) -> bool {
+        let mut set = lock(&self.crash);
+        if *set == Some(point) {
+            *set = None;
+            return true;
+        }
+        false
+    }
+
+    /// For tests: `hook` is called with the build's last pod and the
+    /// tree before its agent is asked to finish.
+    #[cfg(feature = "host-pod")]
+    pub fn before_finish(&self, hook: Option<Hook>) {
+        lock(&self.hooks).0 = hook;
+    }
+
+    /// For tests: `hook` is called after the agent finished the tree and
+    /// before the Hub reads it.
+    #[cfg(feature = "host-pod")]
+    pub fn after_agent_finished(&self, hook: Option<Hook>) {
+        lock(&self.hooks).1 = hook;
+    }
+
+    #[cfg(feature = "host-pod")]
+    pub(super) fn hook(&self, after: bool, pod: &InstanceId, tree: &Path) {
+        let hooks = lock(&self.hooks);
+        let hook = if after {
+            hooks.1.clone()
+        } else {
+            hooks.0.clone()
+        };
+        drop(hooks);
+        if let Some(hook) = hook {
+            hook(pod, tree);
+        }
+    }
+
+    #[cfg(not(feature = "host-pod"))]
+    pub(super) fn hook(&self, _after: bool, _pod: &InstanceId, _tree: &Path) {}
+
+    /// Room for one pod, or a build, of `memory` bytes on `backend`,
+    /// kept under `name` until [`Work::release`]. `false` when the
+    /// backend's limits have none.
+    pub(super) fn reserve(&self, backend: &str, name: &str, memory: u64) -> bool {
+        let Some(room) = self.rooms.get() else {
+            return true;
+        };
+        let mut reserved = lock(&self.reserved);
+        if reserved.contains_key(name) {
+            return true;
+        }
+        match room.take(backend, memory) {
+            Some(taken) => {
+                reserved.insert(name.to_owned(), taken);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Counts under `name` what exists already and has no room yet.
+    fn count(&self, backend: &str, name: &str, memory: u64) {
+        let Some(room) = self.rooms.get() else { return };
+        lock(&self.reserved)
+            .entry(name.to_owned())
+            .or_insert_with(|| room.count(backend, memory));
+    }
+
+    /// Whether room is kept under `name`.
+    pub(super) fn holds_room(&self, name: &str) -> bool {
+        lock(&self.reserved).contains_key(name)
+    }
+
+    pub(super) fn release(&self, name: &str) {
+        let taken = lock(&self.reserved).remove(name);
+        drop(taken);
     }
 
     pub(super) fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -133,8 +436,8 @@ impl Work {
         self
     }
 
-    fn space_lock(&self, space: SpaceId) -> Arc<tokio::sync::Mutex<()>> {
-        lock(&self.space_locks).entry(space).or_default().clone()
+    pub(super) fn space(&self, space: SpaceId) -> Arc<SpaceTurn> {
+        lock(&self.spaces).entry(space).or_default().clone()
     }
 
     /// The directories the node made and the Hub could not remove (C55).
@@ -145,7 +448,7 @@ impl Work {
     /// For tests: a removal of `path` is answered as denied while the
     /// directory holds anything, as when a writer took the group's rights
     /// away: the Hub removes it only once a maintenance pod emptied it.
-    #[cfg(feature = "host-pod")]
+    #[cfg(any(test, feature = "host-pod"))]
     pub fn deny_removal_until_empty(&self, path: &Path) {
         lock(&self.deny_full).insert(path.to_path_buf());
     }
@@ -158,7 +461,15 @@ impl Work {
             .store(on, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// For tests: the agent of a host pod of this piece is expected to
+    /// report the pod's mounts as the Hub made them. It reports none, so
+    /// every such start fails as `backend.volume_mismatch`.
     #[cfg(feature = "host-pod")]
+    pub fn expect_host_mounts(&self, on: bool) {
+        self.host_expects_mounts.store(on, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "host-pod"))]
     fn denied_by_test(&self, path: &Path) -> bool {
         let mut denied = lock(&self.deny_full);
         if !denied.contains(path) {
@@ -171,7 +482,7 @@ impl Work {
         holds
     }
 
-    #[cfg(not(feature = "host-pod"))]
+    #[cfg(not(any(test, feature = "host-pod")))]
     fn denied_by_test(&self, _path: &Path) -> bool {
         false
     }
@@ -244,6 +555,26 @@ fn unavailable(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::BackendRuntimeUnavailable, message.into())
 }
 
+pub(super) fn at_capacity(what: &str) -> Error {
+    Error::new(
+        ErrorCode::NodeAtCapacity,
+        format!(
+            "the backend has no room for {what}: its `max_instances` or `max_memory` is \
+             reached by its instances, builds and runs"
+        ),
+    )
+}
+
+/// A maintenance pod that ended and is not deleted yet: its caller reads
+/// what it left, and ends it ([`Ctx::end`]).
+pub struct Maintained<'a> {
+    pub pod: Held<'a>,
+    /// The application's exit status.
+    pub status: i32,
+    _one: tokio::sync::OwnedMutexGuard<()>,
+    _place: tokio::sync::OwnedSemaphorePermit,
+}
+
 impl Ctx<'_> {
     /// The volume as the Hub has it: its own user, and the group of the
     /// data directory.
@@ -302,8 +633,57 @@ impl Ctx<'_> {
                 let within = |(first, last): (u32, u32)| (first..=last).contains(&uid);
                 within(on.space_uids) || within(self.work.build_uids)
             }
-            None => uid == rustix::process::getuid().as_raw(),
+            // The tests' host processes all run as the Hub's user; a
+            // build id a test configured is a name only.
+            None => uid == rustix::process::getuid().as_raw() || self.names_only(uid),
         }
+    }
+
+    /// Whether `uid` is a build id where pods are host processes: it is
+    /// claimed and recorded as on a cluster, and no process runs as it.
+    fn names_only(&self, uid: u32) -> bool {
+        let (first, last) = self.work.build_uids;
+        self.on.is_none() && (first, last) != (0, 0) && (first..=last).contains(&uid)
+    }
+
+    /// The claims of this backend's build ids.
+    pub(super) fn claims(&self) -> &super::uids::UidClaims {
+        self.work.claims.get_or_init(|| {
+            super::uids::UidClaims::new(
+                self.layout.data_dir().join(super::build::RECORDS_DIR),
+                self.work.build_uids,
+            )
+        })
+    }
+
+    /// Whether builds take their user ids by claims here: on a cluster,
+    /// and where a test gave host pods a range.
+    pub(super) fn claims_ids(&self) -> bool {
+        self.on.is_some() || self.work.build_uids != (0, 0)
+    }
+
+    /// C18: whether a fresh look shows no pod of this backend running as
+    /// `uid`: no open row holds it, and the cluster's complete list has
+    /// no pod of it, one that is being deleted included. A list that is
+    /// not complete shows nothing.
+    pub(super) async fn uid_unused(&self, uid: u32) -> Result<bool> {
+        let cfg = self.remote.config();
+        let rows = self.remote.records().list(Some(&cfg.backend), true).await?;
+        if rows.iter().any(|row| row.uid == i64::from(uid)) {
+            return Ok(false);
+        }
+        let listed = self
+            .remote
+            .cluster()
+            .list(&cfg.installation, &cfg.backend)
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
+        if !listed.complete {
+            return Err(unavailable(
+                "the cluster's list of pods is not complete: no user id is shown unused by it",
+            ));
+        }
+        Ok(!listed.pods.iter().any(|pod| pod.shape.uid == uid))
     }
 
     fn plan(&self, spec: &InstanceSpec, task: &Task) -> Result<PodPlan> {
@@ -312,6 +692,25 @@ impl Ctx<'_> {
             let mut plan = host_plan(self.layout, spec)?;
             if let Some(dir) = &task.log_dir {
                 plan.log_dir.clone_from(dir);
+            }
+            if self.names_only(task.uid) {
+                plan.uid = task.uid;
+                plan.shape.uid = task.uid;
+            }
+            #[cfg(feature = "host-pod")]
+            if self.work.host_expects_mounts.load(Ordering::SeqCst) {
+                let volume = self.volume()?;
+                plan.expected.mounts = Some(
+                    task.mounts
+                        .iter()
+                        .map(|mount| crate::remote::cluster::ExpectedMount {
+                            path: mount.path().to_string_lossy().into_owned(),
+                            owner_uid: volume.hub_uid(),
+                            owner_gid: volume.group(),
+                            mode: super::kind::DIR_MODE,
+                        })
+                        .collect(),
+                );
             }
             return Ok(plan);
         };
@@ -388,14 +787,15 @@ impl Ctx<'_> {
 
     /// Makes the pod of a task and waits for its application's first
     /// word. On a failure the machine has deleted the pod and closed its
-    /// row.
+    /// row. The pod takes room of its own on the backend (C37).
     pub async fn start(&self, task: &Task) -> Result<Held<'_>> {
-        self.start_with(InstanceId::new(), task).await
+        self.start_with(InstanceId::new(), task, false).await
     }
 
     /// [`Ctx::start`] for a pod whose id the caller chose, to name its
-    /// log's directory and to note it before it is made.
-    pub async fn start_with(&self, id: InstanceId, task: &Task) -> Result<Held<'_>> {
+    /// log's directory and to note it before it is made. `covered`: the
+    /// caller holds room for it (a build's, for each of its pods).
+    pub async fn start_with(&self, id: InstanceId, task: &Task, covered: bool) -> Result<Held<'_>> {
         if !self.may_run_as(task.uid) {
             return Err(refused(format!(
                 "a pod is never run as the user id {}: it is in neither `space_uids` nor \
@@ -409,6 +809,11 @@ impl Ctx<'_> {
         };
         let spec = spec_of(&id, task);
         let plan = self.plan(&spec, task)?;
+        let mounted = mounted_paths(&plan);
+        let backend = self.remote.config().backend.clone();
+        if !covered && !self.work.reserve(&backend, id.as_str(), task.memory_bytes) {
+            return Err(at_capacity(&format!("a {} pod", task.kind.label())));
+        }
         lock(&self.work.live).insert(id.clone());
         let held = Held {
             work: self.work,
@@ -419,6 +824,14 @@ impl Ctx<'_> {
             Err(mut error) => {
                 // Whatever the start left is the machine's to end.
                 let _ = self.remote.stop(&id, Duration::ZERO).await;
+                if matches!(self.remote.shown_gone(&id).await, Ok(true)) {
+                    self.work.release(id.as_str());
+                }
+                // C55: a directory the node made for a pod that is now
+                // deleted.
+                if reason_of(error.code) == Some(reason::VOLUME_MISMATCH) {
+                    self.remove_strays(&mounted).await;
+                }
                 error.message =
                     super::kind::without_volume_paths(&error.message, self.layout.data_dir());
                 Err(error)
@@ -457,14 +870,52 @@ impl Ctx<'_> {
         }
     }
 
-    /// Deletes the pod and closes its row.
+    /// Deletes the pod, closes its row, and looks until a fresh `get`
+    /// shows the pod gone (C18), for at most [`GONE_WAIT`]. An error
+    /// says the pod may still be there: nothing it mounts may be removed
+    /// and its user id is not free. Safe to repeat, also for a pod whose
+    /// row is closed or was never written.
     pub async fn end(&self, id: &InstanceId) -> Result<()> {
-        self.remote.stop(id, Duration::ZERO).await
+        self.remote.stop(id, Duration::ZERO).await?;
+        self.gone(id).await
+    }
+
+    /// Looks until the pod is shown gone, for at most [`GONE_WAIT`].
+    async fn gone(&self, id: &InstanceId) -> Result<()> {
+        let until = tokio::time::Instant::now() + self.work.waits().gone;
+        loop {
+            let last = match self.remote.shown_gone(id).await {
+                Ok(true) => {
+                    self.work.release(id.as_str());
+                    return Ok(());
+                }
+                Ok(false) => None,
+                Err(e) => Some(e.message),
+            };
+            if tokio::time::Instant::now() >= until {
+                return Err(crate::error::busy(
+                    "a deleted pod",
+                    match last {
+                        Some(why) => format!(
+                            "a pod was deleted and is not shown gone: the cluster does not \
+                             answer ({why}). What it mounts stays, and its user id is held, \
+                             until it is"
+                        ),
+                        None => "a pod was deleted and the cluster still has it. What it \
+                                 mounts stays, and its user id is held, until a look shows it \
+                                 gone"
+                            .to_owned(),
+                    },
+                ));
+            }
+            tokio::time::sleep(LOOK_EVERY).await;
+        }
     }
 
     /// Ends the pods of this piece that no call of this process holds:
     /// what a Hub that stopped part way left. Their rows say what they
-    /// are; an instance's row is never touched here.
+    /// are; an instance's row is never touched here. One that is not
+    /// shown gone at once is counted on the backend until it is.
     pub async fn sweep(&self) -> Result<()> {
         let cfg = self.remote.config();
         let rows = self.remote.records().list(Some(&cfg.backend), true).await?;
@@ -474,28 +925,67 @@ impl Ctx<'_> {
                 && !lock(&self.work.live).contains(&row.id);
             if ours {
                 let _ = self.remote.stop(&row.id, Duration::ZERO).await;
+                if matches!(self.remote.shown_gone(&row.id).await, Ok(true)) {
+                    self.work.release(row.id.as_str());
+                } else {
+                    let memory = match row.kind {
+                        RemoteKind::Build => self.work.build_sizes.0,
+                        _ => MAINTENANCE_MEMORY,
+                    };
+                    self.work.count(&cfg.backend, row.id.as_str(), memory);
+                }
             }
         }
         Ok(())
     }
 
+    /// The housekeeping of this piece: the pods a stopped Hub left are
+    /// ended ([`Ctx::sweep`]); what its builds and removals left is put
+    /// right from their notes, each whose key no call holds; and a claim
+    /// of a build's user id that no note names is given back once no pod
+    /// runs as it (C18).
+    pub async fn housekeeping(&self) -> Result<()> {
+        self.sweep().await?;
+        self.heal_notes().await;
+        self.free_claims().await;
+        Ok(())
+    }
+
     /// One maintenance pod: `words` after `--maintain`, as `uid`, with
-    /// `mount` as its one directory. At most [`MAINTENANCE_MOST`] at
-    /// once; the caller holds the space's turn. Answers the exit status.
-    pub async fn maintain(
+    /// `mount` as its one directory, run to its end within `until` and
+    /// the pod's own time limit, and **not deleted**: the caller reads
+    /// what it left and ends it. At most [`MAINTENANCE_MOST`] at once,
+    /// and one for the space; the caller holds the space's gate.
+    /// `covered`: the caller holds room on the backend for it.
+    pub async fn maintain_held(
         &self,
         space: SpaceId,
         uid: u32,
         mount: Mount,
         words: &[String],
-    ) -> Result<i32> {
-        let _turn = self
-            .work
-            .maintenance
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| unavailable("the Hub is shutting down"))?;
+        until: Option<tokio::time::Instant>,
+        covered: bool,
+    ) -> Result<Maintained<'_>> {
+        let now = tokio::time::Instant::now();
+        let limit = now + self.work.waits().maintenance;
+        let until = until.map_or(limit, |until| until.min(limit));
+        let late = || {
+            crate::error::busy(
+                "maintenance",
+                "a maintenance pod did not end within its time limit",
+            )
+        };
+        let turn = self.work.space(space);
+        let places = self.work.maintenance.clone();
+        let taken = tokio::time::timeout_at(until, async {
+            let one = turn.one.clone().lock_owned().await;
+            let place = places.acquire_owned().await;
+            (one, place)
+        })
+        .await
+        .map_err(|_| late())?;
+        let (one, place) = taken;
+        let place = place.map_err(|_| unavailable("the Hub is shutting down"))?;
         let agent = match self.on {
             Some(on) => on.cluster.settings().layout.agent.clone(),
             None => self
@@ -526,32 +1016,71 @@ impl Ctx<'_> {
             proxy_port: None,
             purpose: "maintenance".to_owned(),
         };
-        let pod = self.start(&task).await?;
-        let end = self
-            .wait(&pod.id, tokio::time::Instant::now() + MAINTENANCE_LIMIT)
-            .await;
-        let ended = self.end(&pod.id).await;
-        match end? {
-            TaskEnd::Exited(code) => ended.map(|()| code),
-            TaskEnd::Killed(why) => Err(refused(format!("a maintenance pod did not end: {why}"))),
-            TaskEnd::TimedOut => Err(crate::error::busy(
-                "maintenance",
-                "a maintenance pod did not end within its time limit",
-            )),
+        let id = InstanceId::new();
+        let pod = match tokio::time::timeout_at(until, self.start_with(id.clone(), &task, covered))
+            .await
+        {
+            Ok(started) => started?,
+            Err(_) => {
+                // The start was given up part way: what it made is ended.
+                let _ = self.end(&id).await;
+                return Err(late());
+            }
+        };
+        let end = match self.wait(&pod.id, until).await {
+            Ok(TaskEnd::Exited(code)) => Ok(code),
+            Ok(TaskEnd::Killed(why)) => {
+                Err(refused(format!("a maintenance pod did not end: {why}")))
+            }
+            Ok(TaskEnd::TimedOut) => Err(late()),
+            Err(e) => Err(e),
+        };
+        match end {
+            Ok(status) => Ok(Maintained {
+                pod,
+                status,
+                _one: one,
+                _place: place,
+            }),
+            Err(error) => {
+                let _ = self.end(&pod.id).await;
+                Err(error)
+            }
         }
+    }
+
+    /// [`Ctx::maintain_held`], and the pod ended and shown gone. Answers
+    /// the exit status.
+    pub async fn maintain(
+        &self,
+        space: SpaceId,
+        uid: u32,
+        mount: Mount,
+        words: &[String],
+        covered: bool,
+    ) -> Result<i32> {
+        let done = self
+            .maintain_held(space, uid, mount, words, None, covered)
+            .await?;
+        self.end(&done.pod.id).await?;
+        Ok(done.status)
     }
 
     /// Removes the tree at `path`, a directory a pod may mount as
     /// `mount`. The Hub removes it itself; where a writer took the
     /// group's rights away, a maintenance pod empties it as that writer
-    /// (`writer`, or whoever owns what is in it), and the Hub removes it
-    /// then. The caller holds the space's turn.
+    /// (`writer`, an id the caller holds, or whoever owns what is in
+    /// it), and the Hub removes it then. A writer that is a build's id
+    /// is claimed for the pod's time: a pod never runs as an id another
+    /// build holds (C18). The caller holds the space's gate; `covered`
+    /// says that it holds room on the backend for the pods.
     pub async fn remove_dir(
         &self,
         space: SpaceId,
         path: &Path,
         mount: &Mount,
         writer: Option<u32>,
+        covered: bool,
     ) -> Result<()> {
         let volume = self.volume()?;
         let remove = || async {
@@ -597,7 +1126,31 @@ impl Ctx<'_> {
         ];
         let mut last = None;
         for uid in writers {
-            match self.maintain(space, uid, mount.clone(), &words).await {
+            // A build's id that the caller does not hold is taken for
+            // this pod, or left alone while another build holds it.
+            let holder = format!("emptying {}", mount.sub_path());
+            let claimed = Some(uid) != writer && self.claims_ids() && self.claims().contains(uid);
+            if claimed {
+                let taken = self
+                    .claims()
+                    .take_exactly(uid, &holder)
+                    .await
+                    .map_err(|e| self.volume_error("the claim of a build's user id", &e))?;
+                if taken.is_none() {
+                    last = Some(crate::error::busy(
+                        "builds",
+                        format!(
+                            "`{}` holds files of the user id {uid}, which a build holds now",
+                            mount.sub_path()
+                        ),
+                    ));
+                    continue;
+                }
+            }
+            match self
+                .maintain(space, uid, mount.clone(), &words, covered)
+                .await
+            {
                 Ok(0) => {}
                 Ok(code) => {
                     last = Some(refused(format!(
@@ -606,6 +1159,11 @@ impl Ctx<'_> {
                     )))
                 }
                 Err(e) => last = Some(e),
+            }
+            // Given back only when no pod runs as it; otherwise the
+            // housekeeping gives it back.
+            if claimed && matches!(self.uid_unused(uid).await, Ok(true)) {
+                let _ = self.claims().give(uid, &holder).await;
             }
             if remove().await? == Removal::Gone {
                 return Ok(());
@@ -619,11 +1177,52 @@ impl Ctx<'_> {
         }))
     }
 
+    /// Looks until one complete list of the cluster shows no pod of the
+    /// space: none of `names` (the pods of its rows) and none with the
+    /// space's label, one that is being deleted included. At most
+    /// [`GONE_WAIT`].
+    async fn space_pods_gone(&self, space: SpaceId, names: &BTreeSet<String>) -> Result<()> {
+        let cfg = self.remote.config();
+        let label = space.to_string();
+        let until = tokio::time::Instant::now() + self.work.waits().gone;
+        loop {
+            let why = match self
+                .remote
+                .cluster()
+                .list(&cfg.installation, &cfg.backend)
+                .await
+            {
+                Ok(listed) if listed.complete => {
+                    let left = listed.pods.iter().any(|pod| {
+                        names.contains(&pod.name)
+                            || pod.labels.get(super::pod::LABEL_SPACE) == Some(&label)
+                    });
+                    if !left {
+                        return Ok(());
+                    }
+                    "the cluster still has a pod of the space".to_owned()
+                }
+                Ok(_) => "the cluster's list of pods is not complete".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            if tokio::time::Instant::now() >= until {
+                return Err(crate::error::busy(
+                    "a deleted pod",
+                    format!(
+                        "the space's pods were deleted and are not shown gone ({why}); its \
+                         directories stay until they are"
+                    ),
+                ));
+            }
+            tokio::time::sleep(LOOK_EVERY).await;
+        }
+    }
+
     /// `prepare_space`: the space's data directory, made by the Hub
     /// before any pod mounts it.
     pub async fn prepare_space(&self, space: SpaceId) -> Result<PathBuf> {
-        let turn = self.work.space_lock(space);
-        let _turn = turn.lock().await;
+        let turn = self.work.space(space);
+        let _shared = turn.gate.clone().read_owned().await;
         let data = self.layout.space_data(space);
         self.make_dir(&data).await?;
         Ok(data)
@@ -633,17 +1232,37 @@ impl Ctx<'_> {
     /// the directory that held it. Whether the directories are the
     /// space's is the caller's to know from its rows (C40); who owns the
     /// files proves nothing on this volume. Safe to repeat.
+    ///
+    /// It has the space's gate whole: a build of the space that runs is
+    /// told to end itself and is waited for, and so is any other call
+    /// with a pod of the space, so every pod ended here is nobody's work
+    /// under way. Each is shown gone before anything is removed (C18).
     pub async fn remove_space(&self, space: SpaceId) -> Result<()> {
-        let turn = self.work.space_lock(space);
-        let _turn = turn.lock().await;
+        let turn = self.work.space(space);
+        let _removing = Removing::new(turn.clone());
+        let _whole = turn.gate.clone().write_owned().await;
         // Its pods first: nothing may write while its data is removed.
         let cfg = self.remote.config();
-        let rows = self.remote.records().list(Some(&cfg.backend), true).await?;
+        let rows = self
+            .remote
+            .records()
+            .list(Some(&cfg.backend), false)
+            .await?;
+        let mut names = BTreeSet::new();
         for row in rows.iter().filter(|r| r.space_id == space) {
             if matches!(row.kind, RemoteKind::Run) {
                 continue;
             }
-            self.remote.stop(&row.id, Duration::ZERO).await?;
+            if row.state != RemoteState::Closed {
+                self.remote.stop(&row.id, Duration::ZERO).await?;
+            }
+            // A closed row's pod too: closed says that it was deleted,
+            // not that it is gone.
+            names.insert(crate::remote::cluster::pod_name(row.id.as_str()));
+        }
+        self.space_pods_gone(space, &names).await?;
+        for row in rows.iter().filter(|r| r.space_id == space) {
+            self.work.release(row.id.as_str());
         }
         let data = self.layout.space_data(space);
         let name = space.to_string();
@@ -656,7 +1275,7 @@ impl Ctx<'_> {
             },
             None => Some(rustix::process::getuid().as_raw()),
         };
-        self.remove_dir(space, &data, &mount, writer).await?;
+        self.remove_dir(space, &data, &mount, writer, false).await?;
         let volume = self.volume()?;
         if let Some(parent) = data.parent() {
             match volume.remove_tree(parent).await {
@@ -918,4 +1537,25 @@ pub(super) async fn check_planned_pods(
             "{uid}: {error}"
         );
     }
+
+    // A directory the Hub may not remove whose writer is of neither
+    // range: no pod is run as that user, and the operator is told. The
+    // file's owner is read from the volume itself.
+    if !rustix::process::getuid().is_root() {
+        eprintln!("skipped: only root can make a file of another user");
+        return;
+    }
+    let file = data.join("of-nobody-we-run");
+    std::fs::write(&file, b"x").unwrap();
+    let nobody = rustix::fs::Uid::from_raw(99_999);
+    rustix::fs::chown(&file, Some(nobody), None).unwrap();
+    ctx.work.deny_removal_until_empty(&data);
+    let mount = Mount::space_data(&space.to_string(), &data);
+    let error = ctx
+        .remove_dir(space, &data, &mount, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendRuntimeRefused, "{error}");
+    assert!(error.message.contains("the operator removes it"), "{error}");
+    assert!(file.exists());
 }
