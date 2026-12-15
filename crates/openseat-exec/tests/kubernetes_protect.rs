@@ -94,6 +94,8 @@ struct World {
     name_service_down: bool,
     /// The Hub cannot connect to its own listener at its address.
     hub_unreachable: bool,
+    /// The Hub cannot connect to a pod's agent at its address.
+    agent_unreachable: bool,
     /// Something listens in [`EMPTY_RANGE`] and answers the Hub.
     range_listens: bool,
     /// The rules let a pod with the network into [`EMPTY_RANGE`].
@@ -153,6 +155,7 @@ impl World {
             no_route: false,
             name_service_down: false,
             hub_unreachable: false,
+            agent_unreachable: false,
             range_listens: false,
             range_open: false,
             agent_answers_anyone: false,
@@ -424,7 +427,10 @@ impl Facts for Scripted {
             let world = self.world();
             let known = [NAME_SERVICE, API].contains(&target.to_string().as_str());
             let the_hubs_own = target.ip().is_loopback() && !known && target.port() > 7100;
-            world.listens(&target.to_string()) && !(the_hubs_own && world.hub_unreachable)
+            let an_agents = target.ip().is_loopback() && !known && !the_hubs_own;
+            world.listens(&target.to_string())
+                && !(the_hubs_own && world.hub_unreachable)
+                && !(an_agents && world.agent_unreachable)
         })
     }
 }
@@ -1453,6 +1459,143 @@ async fn a_failed_case_of_the_profile_is_never_a_settled_record() {
     assert!(protect.refusal().is_some());
 }
 
+/// What the Hub records after a probe: what the kind declares, with each
+/// state it declares pending replaced by the one the record before
+/// decided, under the kind's version text of now (the Hub's `merged`).
+fn recorded_over(protect: &Protect, before: &LastEstablished) -> LastEstablished {
+    let mut now = record(protect);
+    for one in &mut now.capabilities.protections {
+        let was = report(&before.capabilities.protections, one.protection);
+        for (state, was) in [
+            (&mut one.instances, &was.instances),
+            (&mut one.builds, &was.builds),
+            (&mut one.runs, &was.runs),
+        ] {
+            if matches!(state, Established::Pending { .. })
+                && !matches!(was, Established::Pending { .. })
+            {
+                *state = was.clone();
+            }
+        }
+    }
+    now
+}
+
+/// The Hub starts again with `last`: whether it probes with pods, and
+/// what the backend then is.
+async fn started_again(scripted: &Scripted, entry: &str, last: LastEstablished) -> (bool, Protect) {
+    let again = protect_of(scripted, "openseat-content-1", entry);
+    let needed = again.establish_needed(Some(last), NO_IDS).await;
+    again.establish(NO_IDS).await;
+    (needed, again)
+}
+
+/// [Proof, C49 (6), C46] A failed case of the profile is not reused
+/// through the Hub's own record either. The Hub keeps, for each state a
+/// probe left pending, the one decided before: a backend that passed
+/// once, and whose probe finds the signal refused after an input
+/// changed, is recorded with every column as it was. That record has no
+/// inputs in its version text, so the Hub that starts again, or a second
+/// replica, probes and refuses content again. (Before, the record
+/// carried the new inputs' digest, was taken, and content started where
+/// the launcher cannot stop its workload.)
+#[tokio::test]
+async fn a_failed_case_is_not_reused_through_the_hubs_merged_record() {
+    for fail in [
+        (|w: &mut World| w.signals_refused = true) as fn(&mut World),
+        |w: &mut World| w.stop_refused = true,
+    ] {
+        let (scripted, first) = established(World::sound()).await;
+        let passed = record(&first);
+        assert!(settled(&passed.capabilities.protections));
+        assert!(passed.kind_version.contains("; inputs "), "{passed:?}");
+
+        // An input changes (the entry), and the profile now fails.
+        fail(&mut scripted.world());
+        let (needed, second) = started_again(&scripted, "another entry", passed.clone()).await;
+        assert!(needed, "an input changed");
+        assert!(second.refusal().is_some());
+        let merged = recorded_over(&second, &passed);
+        assert!(
+            settled(&merged.capabilities.protections),
+            "the Hub's record reads as the one before: {merged:?}"
+        );
+
+        // The Hub restarts with that record.
+        let before = scripted.world().opened.len();
+        let (needed, third) = started_again(&scripted, "another entry", merged).await;
+        assert!(needed, "the record of a failed probe is not taken");
+        assert!(scripted.world().opened.len() > before, "probed again");
+        let refusal = third.refusal().expect("content is refused again");
+        assert_eq!(
+            refusal.code,
+            ErrorCode::BackendRuntimeUnavailable,
+            "{refusal}"
+        );
+        assert!(refusal.message.contains("AppArmor profile"), "{refusal}");
+        for failed in [&second, &third] {
+            assert!(
+                !failed.kind_version().contains("; inputs "),
+                "a probe that failed publishes no key: {}",
+                failed.kind_version()
+            );
+        }
+
+        // Once the profile holds, the probe's own record is taken again.
+        *scripted.world() = World::sound();
+        let (_, fourth) = started_again(&scripted, "another entry", record(&third)).await;
+        assert!(fourth.refusal().is_none());
+        let (needed, fifth) = started_again(&scripted, "another entry", record(&fourth)).await;
+        assert!(!needed, "a settled record of this probe is taken");
+        assert!(fifth.refusal().is_none());
+    }
+}
+
+/// [Proof, C46] Nor is a probe that gave no answer: after an input
+/// changed, probe pods that could not run leave every column pending,
+/// the Hub records the states decided before, and the Hub that starts
+/// again probes all the same. (Before, that record carried the new
+/// inputs' digest and was taken: answers of other inputs stood for a
+/// probe nobody made.)
+#[tokio::test]
+async fn an_unanswered_probe_is_not_reused_through_the_hubs_merged_record() {
+    let (scripted, first) = established(World::sound()).await;
+    let passed = record(&first);
+
+    // An input changes; the agent's image is seen, then no probe pod
+    // can run.
+    let second = protect_of(&scripted, "openseat-content-1", "another entry");
+    assert!(second.establish_needed(Some(passed.clone()), NO_IDS).await);
+    scripted.world().fault = Some(ProbeFault::new(
+        reason::RUNTIME_UNAVAILABLE,
+        "the pod did not start in time",
+    ));
+    second.establish(NO_IDS).await;
+    assert!(!settled(&second.protections()));
+    let merged = recorded_over(&second, &passed);
+    assert!(settled(&merged.capabilities.protections), "{merged:?}");
+    let unanswered = second.kind_version();
+
+    // The Hub restarts on a cluster that runs pods again, where content
+    // is not confined as it was: the record is not taken, and the probe
+    // finds it.
+    {
+        let mut world = scripted.world();
+        world.fault = None;
+        world.files_open = true;
+    }
+    let before = scripted.world().opened.len();
+    let (needed, third) = started_again(&scripted, "another entry", merged).await;
+    assert!(needed, "the record of an unanswered probe is not taken");
+    assert!(scripted.world().opened.len() > before, "probed again");
+    assert!(matches!(
+        report(&third.protections(), Protection::FsIsolation).instances,
+        Established::Missing { .. }
+    ));
+    assert!(third.refusal().is_some());
+    assert!(!unanswered.contains("; inputs "), "{unanswered}");
+}
+
 /// [Proof, C20] The probe of the volume's root is a file the Hub wrote
 /// there, not the directory: the directory of that name opens in every
 /// pod (the runtime makes the parents of a mount), which the scripted
@@ -1733,6 +1876,30 @@ async fn without_its_control_a_connection_that_failed_leaves_the_network_pending
         ProbeOutcome::Refused
     );
 
+    // The Hub cannot connect to the first pod's agent at its address:
+    // a pod that could not either was not shown to be refused, by a rule
+    // or for the certificate's sake.
+    let mut world = World::sound();
+    world.agent_unreachable = true;
+    let (_, protect) = established(world).await;
+    let agent = attempt(&protect, "instances-b-other-agent");
+    assert_eq!(agent.outcome, ProbeOutcome::Unknown, "{agent:?}");
+    assert!(
+        agent
+            .detail
+            .contains("could not connect to that agent's address"),
+        "{agent:?}"
+    );
+    assert_eq!(
+        attempt(&protect, "instances-b-hub-listener").outcome,
+        ProbeOutcome::Refused
+    );
+    assert_ne!(
+        attempt(&protect, "builds-a-agent-without-certificate").outcome,
+        ProbeOutcome::Refused
+    );
+    assert!(!settled(&protect.protections()));
+
     // No pod is known to have a network at all.
     let mut world = World::sound();
     world.name_service_down = true;
@@ -1796,7 +1963,7 @@ async fn each_excluded_range_is_tried_and_what_was_not_shown_is_said() {
 
     // More ranges than a pod tries.
     let many: Vec<String> = (0..MAX_RANGES + 3)
-        .map(|n| format!("203.0.{n}.0/24"))
+        .map(|n| format!("203.0.113.{}/28", n * 16))
         .collect();
     let mut except: Vec<&str> = many.iter().map(String::as_str).collect();
     except.push(CLUSTER_RANGE);
@@ -1805,11 +1972,11 @@ async fn each_excluded_range_is_tried_and_what_was_not_shown_is_said() {
     let (_, protect) = established(world).await;
     let beyond = attempt(&protect, "instances-b-excluded-ranges-not-tried");
     assert_eq!(beyond.outcome, ProbeOutcome::NotAttempted);
-    assert!(beyond.detail.contains("203.0.9.0/24"), "{beyond:?}");
+    assert!(beyond.detail.contains("203.0.113.96/28"), "{beyond:?}");
     let note = protect.note().unwrap();
     assert!(
         note.contains("4 of the 12 excluded ranges were not tried")
-            && note.contains("203.0.9.0/24"),
+            && note.contains("203.0.113.96/28"),
         "{note}"
     );
 }

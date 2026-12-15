@@ -323,6 +323,9 @@ fn random_hex() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What a marker of the probes holds.
+const MARKER_TEXT: &[u8] = b"openseat probe\n";
+
 /// Makes a directory as the Hub makes every directory of the volume: its
 /// own, the group given, mode `2770`.
 fn make_dir(dir: &Path, group: Option<u32>) -> std::io::Result<()> {
@@ -435,49 +438,75 @@ impl PodRunner {
         command
     }
 
-    /// The directories of the pod, made, and the plan. Nothing was asked
-    /// of the cluster.
-    fn plan(&self, pod: &ProbePod, nonce: &str) -> Result<(PodPlan, Vec<PathBuf>), ProbeFault> {
+    /// Makes the directories of the pod and the probes' markers. Each is
+    /// one guarded call that is awaited: a volume that does not answer
+    /// holds no thread of the runtime, and fails the pod after the
+    /// pool's limit.
+    async fn make_places(&self, pod: &ProbePod) -> Result<(), ProbeFault> {
+        use openseat_types::shared::files;
         let id = &pod.id;
-        let log = self.log_dir(id);
-        let place = self.place(id);
         let group = match &self.shape {
             Shape::Pods { settings, .. } => Some(settings.volume_group),
             #[cfg(feature = "host-pod")]
             Shape::Host { .. } => None,
         };
-        let mut dirs = vec![log.clone()];
-        let made = |dir: &Path| {
-            make_dir(dir, group).map_err(|e| {
-                tracing::warn!(backend = %self.backend, directory = %dir.display(), error = %e,
+        let made = async |dir: PathBuf| {
+            let at = dir.clone();
+            files::call(move || make_dir(&at, group))
+                .await
+                .map_err(|e| {
+                    tracing::warn!(backend = %self.backend, directory = %dir.display(), error = %e,
                     "a probe pod's directory cannot be made");
-                ProbeFault::new(
-                    reason::VOLUME_MISMATCH,
-                    format!("a directory of the volume for a probe pod cannot be made: {e}"),
-                )
-            })
+                    ProbeFault::new(
+                        reason::VOLUME_MISMATCH,
+                        format!("a directory of the volume for a probe pod cannot be made: {e}"),
+                    )
+                })
         };
-        made(&log)?;
-        if pod.own_dir {
-            dirs.push(place.clone());
-            made(&place)?;
-            std::fs::write(place.join(MARKER), b"openseat probe\n").map_err(|e| {
+        made(self.log_dir(id)).await?;
+        if !pod.own_dir {
+            return Ok(());
+        }
+        let place = self.place(id);
+        made(place.clone()).await?;
+        let marker = place.join(MARKER);
+        files::call(move || std::fs::write(marker, MARKER_TEXT))
+            .await
+            .map_err(|e| {
                 ProbeFault::new(
                     reason::VOLUME_MISMATCH,
                     format!("the marker of a probe pod's directory cannot be written: {e}"),
                 )
             })?;
-            // What no pod may open: without it the probe of the volume's
-            // root would be refused for a file that is not there.
-            let root = self.root_marker();
-            if !root.is_file() {
-                std::fs::write(&root, b"openseat probe\n").map_err(|e| {
-                    ProbeFault::new(
-                        reason::VOLUME_MISMATCH,
-                        format!("the probes' marker at the volume's root cannot be written: {e}"),
-                    )
-                })?;
+        // What no pod may open: without it the probe of the volume's
+        // root would be refused for a file that is not there.
+        let root = self.root_marker();
+        files::call(move || {
+            if root.is_file() {
+                return Ok(());
             }
+            std::fs::write(&root, MARKER_TEXT)
+        })
+        .await
+        .map_err(|e| {
+            ProbeFault::new(
+                reason::VOLUME_MISMATCH,
+                format!("the probes' marker at the volume's root cannot be written: {e}"),
+            )
+        })
+    }
+
+    /// The plan of the pod, and its directories, which [`make_places`]
+    /// made. Nothing was asked of the cluster.
+    ///
+    /// [`make_places`]: Self::make_places
+    fn plan(&self, pod: &ProbePod, nonce: &str) -> Result<(PodPlan, Vec<PathBuf>), ProbeFault> {
+        let id = &pod.id;
+        let log = self.log_dir(id);
+        let place = self.place(id);
+        let mut dirs = vec![log.clone()];
+        if pod.own_dir {
+            dirs.push(place.clone());
         }
         let labels: BTreeMap<String, String> = [
             (LABEL_INSTALLATION, self.installation.clone()),
@@ -640,7 +669,11 @@ impl PodRunner {
             set: self.live.clone(),
             id: id.to_string(),
         };
-        let (plan, dirs) = match self.plan(pod, &nonce) {
+        let planned = match self.make_places(pod).await {
+            Ok(()) => self.plan(pod, &nonce),
+            Err(fault) => Err(fault),
+        };
+        let (plan, dirs) = match planned {
             Ok(planned) => planned,
             Err(fault) => {
                 self.remove_dirs(&[self.log_dir(id), self.place(id)]);

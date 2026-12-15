@@ -55,7 +55,12 @@ See the status and the known limitations in the [README](./README.md).
   agent's and of every configured image, and the AppArmor label). It is
   taken at the next start only when every input is unchanged and no
   answer in it was missing or pending; the images are examined before it
-  is compared, since only a pod shows an image's id.
+  is compared, since only a pod shows an image's id. The digest is in the
+  text only when the probe that was recorded answered everything by
+  itself and no case of the AppArmor profile failed: the Hub keeps, for
+  what a probe left pending, the state decided before, and a record made
+  so after an input changed read as settled under the new inputs and was
+  taken at the next start.
 - **AppArmor.** A profile under which a workload cannot signal its own
   child, or under which the launcher is refused the signal that ends a
   workload, makes the backend start no content, with
@@ -75,7 +80,8 @@ See the status and the known limitations in the [README](./README.md).
   its platform is not verified. An instance's pod whose status names
   another id than the examined one is stopped as `backend.image_changed`;
   a status that names no image yet is waited for, at a start and when the
-  Hub connects to the pod again.
+  Hub connects to the pod again, in both cases for the time a start has;
+  then the instance is ended as `backend.runtime_unavailable`.
 - **User ids of builds.** `build_uids` is now handed out one id at a
   time, never to two pods at once; the probe pods and the images' check
   pods take theirs from it, never one that an open row of a build or a

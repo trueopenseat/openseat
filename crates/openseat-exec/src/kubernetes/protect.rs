@@ -32,8 +32,11 @@
 //! [`Protect::establish_needed`] takes the record only when the Hub's
 //! version and that text are what they would be now, and when no answer
 //! in it was missing, refused or unknown. A failed case of the AppArmor
-//! probe is such an answer ([`profile_fails`]). The admission rules are
-//! probed again even then.
+//! probe is such an answer ([`profile_fails`]). The digest is in the text
+//! only when the probe that computed it answered everything by itself:
+//! the Hub records, for a state a probe left pending, the one decided
+//! before, and such a record must not be taken for the inputs of now.
+//! The admission rules are probed again even then.
 
 use super::client::{ApiClient, ApiError, Refusal};
 use super::identity::{BuildUid, BuildUids};
@@ -1227,7 +1230,17 @@ pub async fn probe_pods(
         Some(api) if facts.reaches(api).await => Ok(by_the_hub.clone()),
         _ => Err("the Hub itself could not connect to it now".to_owned()),
     };
-    let agent_control: Control = Ok("the Hub, which is connected to that agent".to_owned());
+    // The first pod's agent: the Hub connects to its address again, now,
+    // as it connects to its own listener. The link it holds to that agent
+    // says that the agent answered once, not that it answers at that
+    // address while the other pods try it.
+    let agent_control: Control = match a_address {
+        Some(agent) if facts.reaches(agent).await => {
+            Ok("the Hub itself, which connected to that agent's address again".to_owned())
+        }
+        Some(_) => Err("the Hub itself could not connect to that agent's address now".to_owned()),
+        None => Err("the first pod's agent has no address the Hub knows".to_owned()),
+    };
     // An excluded range: a listener that answers the Hub and lies in it,
     // or else one address of it, which may answer nobody.
     struct Range {
@@ -2485,8 +2498,9 @@ impl Protect {
                     Some(key.to_owned())
                 });
             state.attempts = None;
-            // A record is taken only when it is settled, and one with a
-            // failed case of C49 never is ([`profile_fails`]).
+            // A record is taken only when it is settled and has a key,
+            // and a probe with a failed case of C49 never publishes one
+            // ([`profile_fails`], and the key below).
             state.apparmor = None;
             state.fault = None;
             state.observed = Vec::new();
@@ -2553,8 +2567,17 @@ impl Protect {
         };
         // A record whose policies could not be read, or with an image
         // whose id is not known, has no key: it is never taken again.
+        // Nor has one of a probe that did not answer everything by
+        // itself, or in which a case of C49 failed. The Hub keeps, for
+        // each state a probe leaves pending, the one decided before
+        // (so that its safeguards do not lift on a probe that failed):
+        // with a key, that record would read as settled under inputs
+        // whose own probe decided nothing, and the next start would take
+        // it.
+        let answered =
+            found.apparmor.is_none() && settled(&with_admission(reports.clone(), &admission));
         let key = match (&version, &policies) {
-            (Some(version), Some(policies)) => self.key_of(version, policies),
+            (Some(version), Some(policies)) if answered => self.key_of(version, policies),
             _ => None,
         };
         let mut state = self.state();

@@ -725,7 +725,7 @@ nothing listens, with or without rules. Each attempt names its control in
 |---|---|
 | The name service, from a pod without the network | The pod with the network connects to the same address. If it cannot, no pod is known to have a network, and every attempt on the network is not judged. |
 | A listener the Hub opens for the probe | The Hub connects to it itself, at the address the pods are given. What stops the pod, the content namespace's rules or a policy on the Hub's own pods, is not told apart. |
-| Another pod's agent | The Hub is connected to that agent. |
+| Another pod's agent | The Hub connects to that agent's address again, as the pods try it. |
 | The cluster's API (its service address) | The Hub connects to it. |
 | An excluded range | A listener that answers the Hub and lies in the range (its own, the agent, the API); else the metadata address `169.254.169.254:80` if the range holds it, or the range's first address on port 443, if the Hub itself connects there. |
 
@@ -784,7 +784,12 @@ start in any case) before the record is compared; while nothing is
 decided of an image, or no pod has shown the agent's image, no record is
 taken and none that is made then can be taken later. The record's key is the kind's version text,
 for instance `kubernetes v1.37.0; inputs 3f9a...; apparmor
-openseat-content-1 (enforce)`.
+openseat-content-1 (enforce)`. The `inputs` part is there only when the
+probe that was recorded answered everything by itself and no case of the
+AppArmor profile failed. For what a probe left pending the Hub keeps the
+state decided before, so that its safeguards do not lift on a probe that
+failed; such a record has no `inputs` part and is never taken, whatever
+its states read.
 
 What the probes cannot show is said plainly: a range where nothing
 answers the Hub (above); what a space's own id and data would allow
@@ -816,7 +821,9 @@ configured interpreter and tool with `--version`.
 *   **Later pods.** An instance's pod is expected to report the id its
     image was examined with. A pod whose status names another is stopped
     as `backend.image_changed`. A status that names no image yet is
-    waited for, at a start and when the Hub connects to the pod again.
+    waited for, at a start and when the Hub connects to the pod again,
+    for as long as a start may take; a pod that names none by then is
+    stopped as `backend.runtime_unavailable`.
 
 Images are examined once for each start of the Hub, when it records its
 images or compares the record of its protections, and again by

@@ -412,6 +412,9 @@ struct ConnState {
     /// Connections in a row that the agent accepted and that ended again
     /// before they had lasted the first wait of C52.
     short_lived: u32,
+    /// Since when the pod's status has named no image for its
+    /// application at a reconnection (C58); `None` once it named one.
+    image_unnamed_since: Option<Instant>,
 }
 
 struct Conn {
@@ -1145,8 +1148,31 @@ impl Shared {
                 let compared = match self.check_trust(row, link.report()) {
                     Some(reason) => Err(reason),
                     None => match self.compare_again(row, &link).await {
-                        Compared::Same => Ok(()),
+                        Compared::Same => {
+                            lock(&conn.state).image_unnamed_since = None;
+                            Ok(())
+                        }
                         Compared::Differs(reason) => Err(reason),
+                        // C58: a running pod whose image the node does
+                        // not name is waited for as long as a start waits
+                        // for it, and then ended with a start's reason: a
+                        // pod of which nobody can say what it runs is not
+                        // kept, asked at the back-off for ever.
+                        Compared::ImageUnnamed => {
+                            let since = *lock(&conn.state)
+                                .image_unnamed_since
+                                .get_or_insert_with(Instant::now);
+                            if since.elapsed() < self.cfg.startup_timeout {
+                                link.close();
+                                let said = "the node does not say which image the application \
+                                            runs, so the connection is not used";
+                                return Err(self.refused(conn, &said));
+                            }
+                            Err(why(
+                                reason::RUNTIME_UNAVAILABLE,
+                                "the node did not say which image the application runs",
+                            ))
+                        }
                         // The cluster did not say what the pod is now:
                         // the agent's word alone accepts nothing (C28).
                         // Asked again after the wait.
@@ -1510,16 +1536,15 @@ impl Shared {
                     // C58: the image the node runs is the one examined. A
                     // status that names no image yet says nothing of it:
                     // the connection is not used, and it is asked again,
-                    // as a start waits for it.
+                    // as a start waits for it, and no longer than a start
+                    // does.
                     None => match sent.expected.image_changed(pod.image_id.as_deref()) {
                         Some(d) => Compared::Differs(why(reason::IMAGE_CHANGED, d)),
                         None if sent.expected.image_id.is_some()
                             && pod.image_id.is_none()
                             && pod.terminated.is_none() =>
                         {
-                            Compared::Unknown(
-                                "the node does not say which image the application runs".to_owned(),
-                            )
+                            Compared::ImageUnnamed
                         }
                         None => Compared::Same,
                     },
@@ -2083,6 +2108,8 @@ enum Compared {
     Unknown(String),
     /// The cluster answered that there is no pod of that name.
     Gone,
+    /// The pod's status names no image for its application (C58).
+    ImageUnnamed,
 }
 
 enum TrustError {

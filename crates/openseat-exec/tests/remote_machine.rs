@@ -2401,3 +2401,58 @@ async fn a_reconnection_waits_for_the_image_id_too() {
     );
     assert!(f.cluster.pods().is_empty());
 }
+
+/// [C58] A reconnection does not wait for ever: a running pod whose node
+/// never names the image is asked again for as long as a start waits for
+/// the image's id, and is then ended with the reason a start would give,
+/// `backend.runtime_unavailable`, and its pod deleted. (Before, it was
+/// asked at the back-off without end.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reconnection_to_a_pod_that_never_names_its_image_ends() {
+    let f = fixture!();
+    let a = f.backend();
+    name_image(&f, Some(IMAGE_A));
+    let spec = f.harness.spec(&[]);
+    let mut plan = a.pod_plan(&spec);
+    plan.expected.image_id = Some(IMAGE_A.to_owned());
+    a.remote().start(&spec, plan).await.expect("start");
+    let id = spec.instance_id.clone();
+    wait_ready(&a, &InstanceRef::new(id.clone()), READY).await;
+    drop(a);
+
+    name_image(&f, None);
+    let bound = Duration::from_secs(2);
+    let b = f.backend_with(|c| {
+        c.startup_timeout = bound;
+        c.backoff_base = Duration::from_millis(100);
+        c.backoff_max = Duration::from_millis(300);
+    });
+    let began = Instant::now();
+    b.remote().settle().await.expect("settle");
+    tokio::time::sleep(bound / 2).await;
+    let row = row_of(&f, &id);
+    assert_ne!(
+        row.state,
+        RemoteState::Closed,
+        "within the bound nothing is decided: {row:?}"
+    );
+    until(READY, "the row is closed", || async {
+        row_of(&f, &id).state == RemoteState::Closed
+    })
+    .await;
+    assert!(began.elapsed() >= bound, "{:?}", began.elapsed());
+    let row = row_of(&f, &id);
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(reason::RUNTIME_UNAVAILABLE),
+        "{row:?}"
+    );
+    assert!(
+        row.reason_detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("did not say which image"),
+        "{row:?}"
+    );
+    assert!(f.cluster.pods().is_empty(), "the pod is deleted");
+}
