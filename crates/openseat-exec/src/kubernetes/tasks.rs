@@ -237,6 +237,12 @@ pub enum Crash {
 #[cfg(feature = "host-pod")]
 pub type Hook = Arc<dyn Fn(&InstanceId, &Path) + Send + Sync>;
 
+/// Room that is kept on the backend: for one pod, or for a build.
+struct Kept {
+    pod: Option<InstanceId>,
+    _room: Box<dyn Send + Sync>,
+}
+
 /// What the kind keeps for builds and for its work on the volume.
 pub struct Work {
     pub(super) builds: BuildSettings,
@@ -254,7 +260,7 @@ pub struct Work {
     rooms: PodRooms,
     /// The room taken for pods and builds that may still exist, by the
     /// pod's id or the build's key; with the pod, where it is one pod's.
-    reserved: Mutex<BTreeMap<String, (Option<InstanceId>, Box<dyn Send + Sync>)>>,
+    reserved: Mutex<BTreeMap<String, Kept>>,
     /// The pods of this piece that this process started and has not
     /// ended: the sweep of leftovers leaves them alone.
     live: Mutex<BTreeSet<InstanceId>>,
@@ -425,7 +431,13 @@ impl Work {
         }
         match room.take(backend, memory) {
             Some(taken) => {
-                reserved.insert(name.to_owned(), (pod.cloned(), taken));
+                reserved.insert(
+                    name.to_owned(),
+                    Kept {
+                        pod: pod.cloned(),
+                        _room: taken,
+                    },
+                );
                 true
             }
             None => false,
@@ -437,7 +449,10 @@ impl Work {
         let Some(room) = self.rooms.get() else { return };
         lock(&self.reserved)
             .entry(pod.as_str().to_owned())
-            .or_insert_with(|| (Some(pod.clone()), room.count(backend, memory)));
+            .or_insert_with(|| Kept {
+                pod: Some(pod.clone()),
+                _room: room.count(backend, memory),
+            });
     }
 
     /// The pods room is kept for that no call of this process holds.
@@ -445,7 +460,7 @@ impl Work {
         let live = lock(&self.live);
         lock(&self.reserved)
             .values()
-            .filter_map(|(pod, _)| pod.clone())
+            .filter_map(|kept| kept.pod.clone())
             .filter(|pod| !live.contains(pod))
             .collect()
     }
