@@ -7257,6 +7257,71 @@ async fn the_moving_deadline_of_a_run_is_a_file_beside_its_socket_which_the_run_
     assert!(!place.trees.run_h.join(id.as_str()).exists());
 }
 
+/// [C112, C139(6)] A run the shim ended at its moving deadline reads as
+/// ended at the deadline where the Hub cannot read the shim's exit record,
+/// as on a real host (the record is the space's file, 0640): the Hub wrote
+/// the deadline itself, beside the run's socket, and Podman says that the
+/// container ended by `TERM` after it. The same status before the deadline
+/// came is the run's own failure.
+#[tokio::test]
+async fn a_run_ended_at_its_moving_deadline_reads_so_without_the_shims_record() {
+    use openseat_types::spec::{RunEnd, RunStatus};
+    if as_root() {
+        return;
+    }
+    let boot = || {
+        let at = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        Duration::from_secs(u64::try_from(at.tv_sec).unwrap_or(0))
+    };
+    let grace = Duration::from_secs(120);
+    let place = Place::new();
+    let backend = established(&place).await;
+    // The fake ends a run by `TERM` once it started, and writes no record.
+    place.fake.set(|k| k.run_exits = Some(143));
+
+    // Its deadline is still to come: the run's own end.
+    let spec = run_spec(&place, &["/bin/sleep", "300"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    let armed = backend
+        .move_run_deadline(&run, boot() + Duration::from_secs(3600), grace)
+        .await
+        .unwrap();
+    assert_eq!(armed, openseat_exec::backend::DeadlineSet::Armed);
+    assert_eq!(
+        ended_status(&backend, &run).await,
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(143)
+        }
+    );
+    backend.remove_run(&run).await.unwrap();
+
+    // Its deadline had come when the container ended: the deadline's end.
+    let spec = run_spec(&place, &["/bin/sleep", "300"]);
+    let run = run_ref(&spec);
+    backend.start_run(spec.clone()).await.unwrap();
+    let armed = backend
+        .move_run_deadline(&run, boot().saturating_sub(Duration::from_secs(30)), grace)
+        .await
+        .unwrap();
+    assert_eq!(armed, openseat_exec::backend::DeadlineSet::Armed);
+    let exit = place
+        .trees
+        .run_i
+        .join(spec.instance_id.as_str())
+        .join("exit");
+    assert!(!exit.exists(), "no record of the shim is there to read");
+    assert_eq!(
+        ended_status(&backend, &run).await,
+        RunStatus::Ended {
+            end: RunEnd::Deadline,
+            exit_code: None
+        }
+    );
+    backend.remove_run(&run).await.unwrap();
+}
+
 /// [4.3-H] A run's container: an instance's shape in every respect a
 /// probe covers (its id, network, capabilities and limits), its working
 /// copy and output as the space's own trees, its log through a socket in
