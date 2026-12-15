@@ -53,6 +53,8 @@ See the status and the known limitations in the [README](./README.md).
   answered so while the row is still its own takes the row again above
   the epoch the agent names (`highest_epoch`); an epoch more than a day
   ahead of the clock ends the instance as `backend.epoch_ahead` instead.
+  The first such raise is followed by a connection at once; an agent
+  that refuses that one too is asked again after the wait of a refusal.
 - **Renewal.** At two thirds of its certificate's life, and when the
   signing authority changes, a new connection is opened under a new
   certificate; new exchanges go to it and the old one closes when its
@@ -102,6 +104,15 @@ See the status and the known limitations in the [README](./README.md).
   compares them at every connection, ends a pod that holds one it did
   not give as `backend.pod_mutated`, and step 3 names (and with
   `replace` replaces) every instance that did not confirm the drop. The
+  agent changes its authorities only for a connection whose own
+  authority it still holds, in one step with the drop that closes the
+  others, so nothing is added by the holder of a dropped authority; and
+  step 3 and `compromised` end by asking each agent what it holds over a
+  connection made for the question, not by the answer to the drop. Only
+  fingerprints (64 lower-case hexadecimal digits) are heard from an
+  agent, and only those the Hub gave are written to a row. A pod is
+  deleted only by the holder of its row: an end decided on a row that
+  another holder took meanwhile deletes nothing. The
   steps count the open rows of every backend and member; a row of
   another is never replaced, and refuses the step.
 - `openseat-hub rotate-keys --agent-authority 1|2|3 [--replace] [--now]`

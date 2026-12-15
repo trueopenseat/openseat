@@ -415,7 +415,26 @@ impl Rotation<'_> {
         // has not is not passed over.
         let _ = self.remote.sync_authorities().await;
         let rows = self.until(|r| not_only(r, &new).is_empty()).await?;
-        let still = not_only(&rows, &new);
+        let mut still = not_only(&rows, &new);
+        // The answer to the drop says what the agent held when it dropped.
+        // What it holds now is asked over a connection made for it: an
+        // authority added since is seen, and an agent that cannot be
+        // asked has not confirmed. One that does not say is taken at its
+        // row's word.
+        let only_new = vec![new.clone()];
+        for row in open(&rows) {
+            let asked = self.mine(row)
+                && row.state != RemoteState::Stopping
+                && row.cert_fingerprint.is_some()
+                && !still.contains(&row.id);
+            if asked {
+                match self.remote.attest(&row.id).await {
+                    Ok(None) => {}
+                    Ok(Some(held)) if held == only_new => {}
+                    _ => still.push(row.id.clone()),
+                }
+            }
+        }
         if !still.is_empty() {
             let mut left = still.clone();
             if opts.replace || opts.compromised {
@@ -443,8 +462,9 @@ impl Rotation<'_> {
     /// always made, and every earlier one is dropped: the one that does
     /// not sign at once, the one that signs when the agents have the new
     /// one. And an agent that held a stolen authority may have been given
-    /// another by the thief: an instance is kept only when its agent
-    /// itself says, over a connection under the new authority, that it
+    /// another by the thief, also after it answered the drop: an instance
+    /// is kept only when its agent itself says, over a connection made
+    /// under the new authority when everything else is done, that it
     /// trusts that one and no other. Every other instance this backend
     /// holds is replaced.
     pub async fn compromised(&self) -> Result<Vec<Report>, RotationError> {
@@ -470,7 +490,7 @@ impl Rotation<'_> {
                 if row.trusted != only_new || row.authority.as_deref() != Some(new.as_str()) {
                     others.push(row.id.clone());
                 }
-            } else if self.remote.attested(&row.id).as_ref() != Some(&only_new) {
+            } else if self.remote.attest(&row.id).await.ok().flatten().as_ref() != Some(&only_new) {
                 self.remote
                     .replace(&row.id, reason::AUTHORITY_ROTATED)
                     .await?;

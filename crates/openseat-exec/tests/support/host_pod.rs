@@ -11,7 +11,7 @@ use openseat_exec::remote::authority::{
     Authorities, AuthorityKey, AuthoritySet, DEFAULT_CERT_LIFE, HubCredentials,
 };
 use openseat_exec::remote::machine::RemoteConfig;
-use openseat_exec::remote::records::{Holders, MemRecords, OnlyMember};
+use openseat_exec::remote::records::{Holders, MemRecords, OnlyMember, RemoteRecords};
 use openseat_types::paths::Layout;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -72,7 +72,7 @@ impl Fixture {
 
     pub fn backend_over(
         &self,
-        records: Arc<MemRecords>,
+        records: Arc<dyn RemoteRecords>,
         holders: Arc<dyn Holders>,
         tune: impl FnOnce(&mut RemoteConfig),
     ) -> HostPodBackend {

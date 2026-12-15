@@ -14,7 +14,7 @@ use openseat_exec::remote::rotation::AuthorityStore;
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The file's name.
 pub const FILE: &str = "agent-authorities.json";
@@ -32,6 +32,13 @@ struct StoredKey {
     certificate: String,
     /// The key, PKCS#8 DER, base64.
     key: String,
+}
+
+/// The key does not stay in memory behind the entry that carried it.
+impl Drop for StoredKey {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 /// More than any set of authorities takes.
@@ -55,9 +62,13 @@ pub fn load(dir: &Path) -> Result<Option<AuthoritySet>, String> {
         serde_json::from_slice(&text).map_err(|e| format!("{FILE} is not understood: {e}"))?;
     let mut keys = Vec::new();
     for k in &stored.entries {
-        let der = base64::engine::general_purpose::STANDARD
-            .decode(&k.key)
+        // Decoded into a buffer that is wiped, whether the text is base64
+        // to its end or not.
+        let mut der = Zeroizing::new(vec![0u8; base64::decoded_len_estimate(k.key.len())]);
+        let n = base64::engine::general_purpose::STANDARD
+            .decode_slice(&k.key, &mut der)
             .map_err(|e| format!("{FILE}: a key is not base64: {e}"))?;
+        der.truncate(n);
         keys.push(
             AuthorityKey::restore(&k.name, &k.certificate, &der)
                 .map_err(|e| format!("{FILE}: {e}"))?,

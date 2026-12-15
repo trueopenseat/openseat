@@ -6,21 +6,22 @@
 
 #![cfg(feature = "host-pod")]
 
-use openseat_exec::backend::{Backend, InstanceRef, ProbeResult};
+use openseat_exec::backend::{Backend, BoxFuture, InstanceRef, ProbeResult};
 use openseat_exec::conformance::{ready_check, wait_ready};
 use openseat_exec::remote::authority::{AuthorityKey, AuthoritySet, HubCertSpec};
 use openseat_exec::remote::cluster::pod_name;
 use openseat_exec::remote::link::{AgentLink, LinkError, LinkParams, backoff, error_code};
 use openseat_exec::remote::machine::{CrashPoint, reason};
-use openseat_exec::remote::records::RemoteRecords;
+use openseat_exec::remote::records::{MemRecords, OnlyMember, RemoteRecords};
 use openseat_exec::remote::rotation::{
     AuthorityStore, Options, Rotation, RotationError, not_only, unconfirmed_connection,
     unconfirmed_trust,
 };
-use openseat_types::error::ErrorCode;
+use openseat_types::error::{ErrorCode, Result as Stored};
 use openseat_types::id::InstanceId;
-use openseat_types::remote::{RemoteInstance, RemoteState};
+use openseat_types::remote::{MemberPod, RemoteChange, RemoteInstance, RemoteState};
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1148,6 +1149,12 @@ async fn an_authority_the_hub_did_not_give_ends_the_pod_as_mutated() {
     let gone = row_of(&f, &j.instance_id);
     assert_eq!(gone.state, RemoteState::Closed, "{gone:?}");
     assert_eq!(gone.reason.as_deref(), Some(reason::POD_MUTATED));
+    // The row never names an authority the Hub did not give: were the pod
+    // still there, its next connection would be judged against the row.
+    assert!(
+        !gone.trusted.iter().any(|t| t == thiefs.fingerprint()),
+        "{gone:?}"
+    );
     assert_eq!(f.cluster.pods().len(), 1, "its pod is deleted");
     assert_eq!(row_of(&f, &i.instance_id).trusted, vec![new.clone()]);
     assert_eq!(b.remote().attested(&i.instance_id), Some(vec![new]));
@@ -1543,4 +1550,367 @@ async fn an_agent_ahead_of_its_holders_epoch_is_gone_above_or_ended() {
     let row = row_of(&f, &id);
     assert_eq!(row.reason.as_deref(), Some(reason::EPOCH_AHEAD));
     assert!(f.cluster.pods().is_empty());
+}
+
+// ----- what happens beside a change to a row ------------------------------------
+
+type Beside = Arc<dyn Fn(InstanceId, RemoteChange) -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// The rows in memory, with something that happens just before a change
+/// is written: what another holder, or someone at the agent, does between
+/// two steps of this Hub.
+struct Hooked {
+    inner: MemRecords,
+    beside: Mutex<Option<Beside>>,
+}
+
+impl Hooked {
+    fn over(f: &Fixture) -> Arc<Hooked> {
+        Arc::new(Hooked {
+            inner: f.records.clone(),
+            beside: Mutex::new(None),
+        })
+    }
+
+    fn beside(
+        &self,
+        hook: impl Fn(InstanceId, RemoteChange) -> BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) {
+        *self.beside.lock().unwrap() = Some(Arc::new(hook));
+    }
+}
+
+impl RemoteRecords for Hooked {
+    fn insert<'a>(&'a self, row: &'a RemoteInstance) -> BoxFuture<'a, Stored<bool>> {
+        self.inner.insert(row)
+    }
+    fn get<'a>(&'a self, id: &'a InstanceId) -> BoxFuture<'a, Stored<Option<RemoteInstance>>> {
+        self.inner.get(id)
+    }
+    fn list<'a>(
+        &'a self,
+        backend: Option<&'a str>,
+        open_only: bool,
+    ) -> BoxFuture<'a, Stored<Vec<RemoteInstance>>> {
+        self.inner.list(backend, open_only)
+    }
+    fn change<'a>(
+        &'a self,
+        id: &'a InstanceId,
+        member_id: &'a str,
+        epoch: i64,
+        change: &'a RemoteChange,
+    ) -> BoxFuture<'a, Stored<bool>> {
+        Box::pin(async move {
+            let hook = self.beside.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(id.clone(), change.clone()).await;
+            }
+            self.inner.change(id, member_id, epoch, change).await
+        })
+    }
+    fn take<'a>(
+        &'a self,
+        id: &'a InstanceId,
+        member_id: &'a str,
+        owner_name: &'a str,
+        epoch: i64,
+    ) -> BoxFuture<'a, Stored<Option<RemoteInstance>>> {
+        self.inner.take(id, member_id, owner_name, epoch)
+    }
+    fn highest_epoch(&self) -> BoxFuture<'_, Stored<i64>> {
+        self.inner.highest_epoch()
+    }
+    fn delete_ended(&self, ended_before: i64) -> BoxFuture<'_, Stored<u64>> {
+        self.inner.delete_ended(ended_before)
+    }
+    fn set_member_pod<'a>(&'a self, row: &'a MemberPod) -> BoxFuture<'a, Stored<()>> {
+        self.inner.set_member_pod(row)
+    }
+    fn member_pod<'a>(&'a self, member_id: &'a str) -> BoxFuture<'a, Stored<Option<MemberPod>>> {
+        self.inner.member_pod(member_id)
+    }
+}
+
+/// The answer to `trust_drop` says what the agent held when it dropped.
+/// Whoever can still reach the agent may add an authority right after it:
+/// the rotation after a theft asks each agent once more, over a connection
+/// made when everything else is done, and an instance whose agent then
+/// holds anything but the new authority is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authority_added_after_the_drop_was_answered_is_seen_and_the_pod_replaced() {
+    let f = fixture!();
+    let records = Hooked::over(&f);
+    let b = f.backend_over(records.clone(), Arc::new(OnlyMember), |c| {
+        c.request_timeout = Duration::from_millis(500);
+        c.reconcile_every = Duration::from_millis(100);
+    });
+    let i = started(&f, &b).await;
+    let j = started(&f, &b).await;
+    let late = AuthorityKey::generate("an authority added late").unwrap();
+    let added = Arc::new(Mutex::new(None::<serde_json::Value>));
+    {
+        let (rows, authorities) = (f.records.clone(), f.authorities.clone());
+        let (victim, pem, added) = (j.instance_id.clone(), late.pem().to_owned(), added.clone());
+        records.beside(move |id, change| {
+            let (rows, authorities) = (rows.clone(), authorities.clone());
+            let (victim, pem, added) = (victim.clone(), pem.clone(), added.clone());
+            Box::pin(async move {
+                // The Hub is about to write that this agent holds the one
+                // authority the Hub has: the drop has been answered.
+                let set = authorities.get();
+                let dropped = matches!(
+                    &change,
+                    RemoteChange::Trusted { trusted }
+                        if set.entries().len() == 1 && *trusted == set.fingerprints()
+                );
+                if id != victim || !dropped || added.lock().unwrap().is_some() {
+                    return;
+                }
+                let row = rows.get(&id).await.unwrap().unwrap();
+                let link = connect_as(&row, set.signing()).await;
+                let a = link
+                    .request(
+                        json!({"type": "trust_add", "certificate": pem}),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .unwrap();
+                *added.lock().unwrap() = Some(serde_json::Value::Object(a));
+            })
+        });
+    }
+    let store = MemStore::default();
+    let rot = Rotation {
+        remote: b.remote(),
+        store: &store,
+        wait: Duration::from_millis(1500),
+    };
+    let reports = rot.compromised().await.expect("compromised");
+    let new = f.authorities.get().signing().fingerprint().to_owned();
+    let a = added.lock().unwrap().clone().expect("the add was made");
+    assert_eq!(a["type"], "ok", "the agent took it: {a}");
+    let mut both = vec![new.clone(), late.fingerprint().to_owned()];
+    both.sort();
+    assert_eq!(a["authorities"], json!(both), "{a}");
+    // The answer to the drop named the new authority alone, and the row
+    // says so; the agent asked afresh says otherwise.
+    let gone = row_of(&f, &j.instance_id);
+    assert_eq!(gone.trusted, vec![new.clone()], "{gone:?}");
+    assert_eq!(gone.state, RemoteState::Closed, "{gone:?}");
+    assert_eq!(gone.reason.as_deref(), Some(reason::AUTHORITY_ROTATED));
+    assert!(reports[2].replaced.contains(&j.instance_id), "{reports:?}");
+    assert_eq!(f.cluster.pods().len(), 1, "its pod is deleted");
+    // The other one is kept, on its agent's own word.
+    assert_eq!(row_of(&f, &i.instance_id).state, RemoteState::Ready);
+    assert_eq!(b.remote().attested(&i.instance_id), Some(vec![new.clone()]));
+    assert_eq!(
+        b.remote().attest(&i.instance_id).await.unwrap(),
+        Some(vec![new])
+    );
+    assert!(b.probe(&i, &ready_check()).await.passed());
+    b.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
+/// A connection to the agent of `row` as whoever holds a key of
+/// `authority` makes it.
+async fn connect_as(row: &RemoteInstance, authority: &AuthorityKey) -> AgentLink {
+    let identity = Arc::new(
+        authority
+            .issue(&HubCertSpec {
+                member: row.member_id.clone(),
+                installation: INSTALLATION.to_owned(),
+                life: Duration::from_secs(3600),
+            })
+            .unwrap(),
+    );
+    let mut p = LinkParams::new(
+        row.address.as_deref().unwrap().parse().unwrap(),
+        identity,
+        row.id.as_str(),
+        row.owner_epoch as u64,
+    );
+    p.pin = row.cert_fingerprint.clone();
+    AgentLink::connect(p).await.expect("accepted")
+}
+
+/// A row that another holder took between this Hub's look at it and the
+/// end it decided on is that holder's, and so is its pod: nothing is
+/// written and nothing is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_whose_row_another_holder_took_meanwhile_is_not_deleted() {
+    let mut f = fixture!();
+    f.life = Duration::from_secs(3);
+    let records = Hooked::over(&f);
+    let b = f.backend_over(records.clone(), Arc::new(OnlyMember), |c| {
+        c.reconcile_every = Duration::from_millis(100);
+    });
+    let i = started(&f, &b).await;
+    let id = i.instance_id.clone();
+    {
+        let rows = f.records.clone();
+        records.beside(move |id, change| {
+            let rows = rows.clone();
+            Box::pin(async move {
+                // This Hub is about to write that it ends the instance.
+                if matches!(
+                    change,
+                    RemoteChange::Stopping {
+                        reason: Some(_),
+                        ..
+                    }
+                ) {
+                    let row = rows.get(&id).await.unwrap().unwrap();
+                    if row.member_id != "member-elsewhere" {
+                        let next = row.owner_epoch + 1;
+                        rows.take(&id, "member-elsewhere", "elsewhere", next)
+                            .await
+                            .unwrap()
+                            .expect("taken");
+                    }
+                }
+            })
+        });
+    }
+    // The pod differs from its plan: seen when the connection is renewed.
+    f.cluster
+        .inject_container(&pod_name(id.as_str()), "debugger");
+    until(Duration::from_secs(10), "the row is taken", || async {
+        row_of(&f, &id).member_id == "member-elsewhere"
+    })
+    .await;
+    until(Duration::from_secs(5), "this Hub stood down", || async {
+        b.remote().link_status(&id).is_none_or(|s| !s.connected)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let row = row_of(&f, &id);
+    assert_ne!(row.state, RemoteState::Closed, "{row:?}");
+    assert_eq!(
+        row.reason, None,
+        "nothing of this Hub's is written: {row:?}"
+    );
+    assert_eq!(f.cluster.pods().len(), 1, "the pod is its holder's");
+    f.cluster.vanish(&pod_name(id.as_str()));
+}
+
+// ----- an agent that always says `agent.epoch_lower` -----------------------------
+
+/// An agent that refuses every `hello` with `agent.epoch_lower` and names
+/// the epoch it was just shown as the highest it has seen.
+async fn agent_that_is_always_ahead(
+    authority: &AuthorityKey,
+    instance: &str,
+    nonce: &str,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    use openseat_agent::pki::{AgentIdentity, HubVerifier, Trust, provider};
+    use openseat_agent::{mux, proto};
+    let prov = provider();
+    let trust = Arc::new(Trust::new(prov.clone()));
+    trust.add_pem(authority.pem()).unwrap();
+    let identity = AgentIdentity::generate(instance, nonce).unwrap();
+    let verifier = Arc::new(HubVerifier::new(
+        trust,
+        INSTALLATION.to_owned(),
+        prov.clone(),
+    ));
+    let tls = rustls::ServerConfig::builder_with_provider(prov)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(vec![identity.cert.clone()], identity.private_key())
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acceptor, count) = (acceptor.clone(), count.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let token = tokio_util::sync::CancellationToken::new();
+                let mut m = mux::spawn(tls, yamux::Mode::Server, token.clone());
+                let _guard = token.drop_guard();
+                let Some(first) = m.inbound.recv().await else {
+                    return;
+                };
+                let (mut rd, mut wr) = tokio::io::split(first);
+                let Ok(hello) = proto::read_msg(&mut rd).await else {
+                    return;
+                };
+                let mut v =
+                    proto::error_msg("agent.epoch_lower", "a higher epoch was seen", Some(1));
+                v["id"] = json!(1);
+                v["highest_epoch"] = hello["epoch"].clone();
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = proto::write_msg(&mut wr, &v).await;
+                let _ = wr.flush().await;
+                // The Hub closes when it has read the refusal.
+                let mut rest = [0u8; 64];
+                let _ = tokio::time::timeout(Duration::from_secs(2), rd.read(&mut rest)).await;
+            });
+        }
+    });
+    (addr, refused)
+}
+
+/// An agent that answers every epoch with `agent.epoch_lower`, naming the
+/// epoch it was shown, cannot make the Hub connect, issue a certificate
+/// and write its row as fast as it answers: the first raise is followed at
+/// once, and every later one waits as a refusal does (C52).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_is_always_ahead_is_asked_again_only_after_the_wait() {
+    let f = fixture!();
+    let b = f.backend_with(|c| {
+        c.backoff_base = Duration::from_millis(200);
+        c.backoff_max = Duration::from_millis(800);
+        c.reconcile_every = Duration::from_millis(100);
+    });
+    let i = started(&f, &b).await;
+    let id = i.instance_id.clone();
+    let before = row_of(&f, &id);
+    let signing = f.authorities.get().signing().clone();
+    let (addr, refused) = agent_that_is_always_ahead(&signing, id.as_str(), &before.nonce).await;
+    // The instance's agent is now that one: its row leads there, and the
+    // connection to the agent it had ends.
+    let mut moved = before.clone();
+    moved.address = Some(addr.to_string());
+    moved.cert_fingerprint = None;
+    f.records.put(moved);
+    f.cluster.kill_agent(&pod_name(id.as_str()));
+    // The first raise was followed at once; from the second on the wait is
+    // 400 ms, then 800 ms each: a handful in three seconds, not as many as
+    // the agent can answer.
+    until(
+        Duration::from_secs(10),
+        "refused twice, and waiting",
+        || async {
+            b.remote()
+                .link_status(&id)
+                .is_some_and(|s| s.refusals >= 2 && s.retry_in.is_some())
+        },
+    )
+    .await;
+    let st = b.remote().link_status(&id).unwrap();
+    assert!(
+        st.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("epoch")),
+        "{st:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let n = refused.load(Ordering::SeqCst);
+    assert!((4..=8).contains(&n), "{n} connections");
+    let row = row_of(&f, &id);
+    assert_eq!(row.state, before.state, "{row:?}");
+    let raised = (row.owner_epoch - before.owner_epoch) as usize;
+    assert!(raised >= 2 && raised <= n, "{raised} raises, {n} refusals");
+    f.cluster.vanish(&pod_name(id.as_str()));
 }

@@ -436,6 +436,15 @@ impl Remote {
         lock(&self.sh.attested).get(id.as_str()).cloned()
     }
 
+    /// What an agent this Hub holds says it trusts now, over a connection
+    /// made for the question (fingerprints, sorted): not the answer to a
+    /// change, which says what was held when the change was made (C51).
+    /// `None` for an agent that does not say; an error when it cannot be
+    /// asked.
+    pub async fn attest(&self, id: &InstanceId) -> Result<Option<Vec<String>>> {
+        self.sh.attest(id).await
+    }
+
     /// What is known of an instance's connection.
     pub fn link_status(&self, id: &InstanceId) -> Option<LinkStatus> {
         let conn = lock(&self.sh.conns).get(id.as_str()).cloned()?;
@@ -892,6 +901,12 @@ impl Shared {
         match AgentLink::connect(params).await {
             Ok(link) => {
                 let link = Arc::new(link);
+                // What it says it trusts is read once, here: a report that
+                // names anything but fingerprints is not used.
+                if let Err(e) = authorities_in(link.report()) {
+                    link.close();
+                    return Err(self.refused(conn, &e));
+                }
                 // C32: an agent that has seen an epoch above the one it was
                 // just shown has been shown it by someone else.
                 let seen = link.report().get("highest_epoch").and_then(Value::as_u64);
@@ -963,18 +978,9 @@ impl Shared {
                 | LinkError::Agent { .. }
                 | LinkError::Identity(_)
                 | LinkError::Protocol(_) => {
-                    // Counted and given its wait in one step: whoever
-                    // sees the refusal sees when it is retried. An agent
-                    // that breaks the protocol is not asked more often
-                    // than one that refuses.
-                    let mut st = lock(&conn.state);
-                    st.refusals += 1;
-                    st.last_error = Some(brief(&e.to_string(), BRIEF));
-                    st.retry_at = Some(
-                        Instant::now()
-                            + backoff(self.cfg.backoff_base, self.cfg.backoff_max, st.refusals),
-                    );
-                    Err(Stop::Retry)
+                    // An agent that breaks the protocol is not asked more
+                    // often than one that refuses.
+                    Err(self.refused(conn, &e))
                 }
                 _ => {
                     self.note(conn, &e);
@@ -1003,6 +1009,18 @@ impl Shared {
         }
     }
 
+    /// A refusal, counted and given its wait in one step: whoever sees
+    /// the refusal sees when it is retried (C52).
+    fn refused(&self, conn: &Conn, e: &dyn std::fmt::Display) -> Stop {
+        let mut st = lock(&conn.state);
+        st.refusals += 1;
+        st.last_error = Some(brief(&e.to_string(), BRIEF));
+        st.retry_at = Some(
+            Instant::now() + backoff(self.cfg.backoff_base, self.cfg.backoff_max, st.refusals),
+        );
+        Stop::Retry
+    }
+
     /// `agent.epoch_lower` (C32). When the row has moved to another holder
     /// this one stands down for good. While the row is still this
     /// process's own, no holder the database knows showed the agent that
@@ -1011,6 +1029,11 @@ impl Shared {
     /// when it names one that such a cause explains; otherwise the pod is
     /// deleted and the row closed, since nothing can be asked of the agent
     /// ever again and the pod would run unheld.
+    ///
+    /// A raise is a refusal like any other (C52): the first is followed at
+    /// once by a connection with the new epoch, which an agent that had
+    /// truly seen a higher one accepts; an agent that refuses that one too
+    /// is asked again only after the wait, however often it says so.
     async fn epoch_lower(
         self: &Arc<Self>,
         row: &RemoteInstance,
@@ -1067,7 +1090,9 @@ impl Shared {
                     to = next,
                     "the agent had seen a higher epoch than its row's holder; the row is taken again above it"
                 );
-                Err(Stop::Soon)
+                let first = lock(&conn.state).refusals == 0;
+                let wait = self.refused(conn, &said);
+                Err(if first { Stop::Soon } else { wait })
             }
             _ => {
                 lock(&self.raised).remove(fresh.id.as_str());
@@ -1163,9 +1188,12 @@ impl Shared {
                 "the row is no longer ours",
             )));
         }
-        if let Some(held) = authorities_in(link.report()) {
-            if !same_set(&held, &stored.trusted) {
-                let trusted = held.clone();
+        if let Some(held) = authorities_in(link.report()).ok().flatten() {
+            // Only what the Hub gave is written: its set, and what the row
+            // had.
+            let known = self.creds.authorities().get().fingerprints();
+            let trusted = given(&held, &known, &stored.trusted);
+            if !same_set(&trusted, &stored.trusted) {
                 let _ = self
                     .change(&stored, RemoteChange::Trusted { trusted })
                     .await;
@@ -1186,7 +1214,7 @@ impl Shared {
     /// the row records was added by someone else who holds a key the agent
     /// trusts. An agent that does not say is not judged here.
     fn check_trust(&self, row: &RemoteInstance, report: &Msg) -> Option<Why> {
-        let held = authorities_in(report)?;
+        let held = authorities_in(report).ok().flatten()?;
         let set = self.creds.authorities().get().fingerprints();
         let foreign = held
             .iter()
@@ -1414,8 +1442,11 @@ impl Shared {
                 .iter()
                 .find(|f| !known.contains(f) && f.as_str() != link.authority())
                 .cloned();
-            lock(&self.attested).insert(id.to_string(), held.clone());
-            trusted = held;
+            // The row never holds a fingerprint the Hub did not give: if
+            // the pod cannot be ended now, the next connection must find
+            // the foreign one foreign still.
+            trusted = given(&held, &known, &row.trusted);
+            lock(&self.attested).insert(id.to_string(), held);
         }
         // Whatever was confirmed is written, also when a later step failed.
         if !same_set(&trusted, &row.trusted) {
@@ -1460,8 +1491,9 @@ impl Shared {
                 .request(json!({"type": "trust_drop", "fingerprint": fp}), t)
                 .await?;
             answered(&a)?;
+            let held = authorities_in(&a)?;
             trusted.retain(|f| *f != fp);
-            *said = authorities_in(&a).or(said.take());
+            *said = held.or(said.take());
         }
         for key in set.entries() {
             if trusted.iter().any(|f| f == key.fingerprint()) {
@@ -1471,10 +1503,30 @@ impl Shared {
                 .request(json!({"type": "trust_add", "certificate": key.pem()}), t)
                 .await?;
             answered(&a)?;
+            let held = authorities_in(&a)?;
             trusted.push(key.fingerprint().to_owned());
-            *said = authorities_in(&a).or(said.take());
+            *said = held.or(said.take());
         }
         Ok(())
+    }
+
+    /// Asks the agent what it trusts over a connection of its own, which
+    /// is closed again: the connection in use is left as it is.
+    async fn attest(self: &Arc<Self>, id: &InstanceId) -> Result<Option<Vec<String>>> {
+        let row = self.held(id).await?;
+        let params = self.params(&row).map_err(|e| unavailable(e.to_string()))?;
+        let link = AgentLink::connect(params)
+            .await
+            .map_err(|e| unavailable(format!("the agent is unreachable: {e}")))?;
+        let held = authorities_in(link.report());
+        link.close();
+        let held = held.map_err(|e| unavailable(e.to_string()))?;
+        let mut attested = lock(&self.attested);
+        match &held {
+            Some(h) => attested.insert(id.to_string(), h.clone()),
+            None => attested.remove(id.as_str()),
+        };
+        Ok(held)
     }
 
     async fn sync_all(self: &Arc<Self>) -> Result<Vec<InstanceId>> {
@@ -1510,15 +1562,34 @@ impl Shared {
 
     // ----- ending ---------------------------------------------------------
 
+    /// Whether the row has moved to another holder since `row` was read:
+    /// it is open, and neither as it was read nor this process's own.
+    /// What cannot be read is not concluded from.
+    async fn taken(&self, row: &RemoteInstance) -> bool {
+        let Ok(Some(now)) = self.records.get(&row.id).await else {
+            return false;
+        };
+        if now.state == RemoteState::Closed
+            || (now.member_id == row.member_id && now.owner_epoch == row.owner_epoch)
+        {
+            return false;
+        }
+        match self.epoch().await {
+            Ok(epoch) => !self.is_mine(&now, epoch),
+            Err(_) => false,
+        }
+    }
+
     /// Closes a row with its reason. The exit is stored when known. A row
-    /// that was being ended for a reason keeps that one.
+    /// that was being ended for a reason keeps that one. `false` when the
+    /// row is another holder's now, and so not closed.
     async fn close_row(
         &self,
         row: &RemoteInstance,
         reason: &Why,
         code: Option<i64>,
         exit_reason: Option<String>,
-    ) {
+    ) -> bool {
         let closed = RemoteChange::Closed {
             reason: reason.code.to_owned(),
             detail: (!reason.detail.is_empty()).then(|| reason.detail.clone()),
@@ -1526,32 +1597,44 @@ impl Shared {
             exit_code: code,
             exit_reason: exit_reason.map(|r| brief(&r, BRIEF)),
         };
+        let mut ours = true;
         for _ in 0..3 {
-            // `false` is an answer too: closed already, or no longer ours.
-            if self.change(row, closed.clone()).await.is_ok() {
-                break;
+            match self.change(row, closed.clone()).await {
+                Ok(true) => break,
+                // Closed already, or no longer ours.
+                Ok(false) => {
+                    ours = !self.taken(row).await;
+                    break;
+                }
+                Err(_) => {}
             }
         }
         self.drop_conn(&row.id);
+        ours
     }
 
     /// Writes that the instance is being ended for `reason`, before the
     /// pod is touched: whatever then fails, finding pods again finishes it
-    /// (§6, record first).
-    async fn record_failing(&self, row: &RemoteInstance, reason: &Why) {
+    /// (§6, record first). `false` when nothing was written.
+    async fn record_failing(&self, row: &RemoteInstance, reason: &Why) -> bool {
         let stopping = RemoteChange::Stopping {
             reason: Some(reason.code.to_owned()),
             detail: (!reason.detail.is_empty()).then(|| reason.detail.clone()),
         };
-        let _ = self.change(row, stopping).await;
+        self.change(row, stopping).await.unwrap_or(false)
     }
 
     /// Ends an instance because of a reason: the row says so first, then
     /// the pod is deleted, with its UID as the condition, and the row is
     /// closed. A pod the cluster does not delete now is deleted by the
-    /// next look at the pods, which finds the row `stopping`.
+    /// next look at the pods, which finds the row `stopping`. A row that
+    /// another holder took meanwhile is that holder's, and its pod too:
+    /// nothing is deleted.
     async fn fail(&self, row: &RemoteInstance, reason: &Why) {
-        self.record_failing(row, reason).await;
+        if !self.record_failing(row, reason).await && self.taken(row).await {
+            self.stand_down(row, reason);
+            return;
+        }
         if let Err(e) = self.end_pod(row, reason, None).await {
             tracing::warn!(
                 instance = %row.id,
@@ -1562,12 +1645,32 @@ impl Shared {
         }
     }
 
+    /// The row is another holder's: this process keeps no connection for
+    /// it and deletes nothing of it.
+    fn stand_down(&self, row: &RemoteInstance, reason: &Why) {
+        tracing::info!(
+            instance = %row.id,
+            reason = reason.code,
+            "another holder took the instance; its pod is left to that holder"
+        );
+        if let Some(conn) = self.conn(&row.id) {
+            lock(&conn.state).superseded = true;
+        }
+        self.drop_conn(&row.id);
+    }
+
     async fn end_pod(
         &self,
         row: &RemoteInstance,
         reason: &Why,
         exit: Option<(Option<i64>, Option<String>)>,
     ) -> Result<()> {
+        // Asked last before the pod is touched: a pod is deleted by the
+        // holder of its row and by no one else.
+        if self.taken(row).await {
+            self.stand_down(row, reason);
+            return Err(lost(&row.id));
+        }
         let name = super::cluster::pod_name(row.id.as_str());
         let pod = match self.cluster.get(&name).await {
             Ok(p) => p,
@@ -1591,7 +1694,9 @@ impl Shared {
             exit_reason = exit_reason.or(r);
         }
         self.crash_check(CrashPoint::AfterDelete)?;
-        self.close_row(row, reason, code, exit_reason).await;
+        if !self.close_row(row, reason, code, exit_reason).await {
+            return Err(lost(&row.id));
+        }
         // A start that ran beside this may have made the pod after it was
         // looked for above. The row is closed now, which is final, so that
         // start records nothing more; a pod of the instance's name that is
@@ -1603,20 +1708,48 @@ impl Shared {
     }
 }
 
+/// The most authorities an agent is heard to name: the Hub gives it two,
+/// three for a moment.
+const MAX_AUTHORITIES: usize = 16;
+
+/// Whether `text` is a certificate's fingerprint as the Hub and the agent
+/// write it: SHA-256 in 64 lower-case hexadecimal digits.
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The authorities an agent says it holds, in its `report` or in its answer
 /// to a change of them: fingerprints, sorted. `None` when it does not say.
-fn authorities_in(m: &Msg) -> Option<Vec<String>> {
-    let mut held: Vec<String> = m
-        .get("authorities")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
-        .take(16)
-        .map(|f| brief(f, 128))
-        .collect();
+/// Anything but a short list of fingerprints is a fault of the agent's
+/// (§4): none of it is compared, kept or written.
+fn authorities_in(m: &Msg) -> std::result::Result<Option<Vec<String>>, LinkError> {
+    let Some(said) = m.get("authorities") else {
+        return Ok(None);
+    };
+    let bad = |what: &str| LinkError::Protocol(format!("the agent's `authorities` {what}"));
+    let list = said.as_array().ok_or_else(|| bad("is not a list"))?;
+    if list.len() > MAX_AUTHORITIES {
+        return Err(bad("names too many"));
+    }
+    let mut held = Vec::with_capacity(list.len());
+    for f in list {
+        match f.as_str() {
+            Some(f) if is_fingerprint(f) => held.push(f.to_owned()),
+            _ => return Err(bad("names what is not a fingerprint")),
+        }
+    }
     held.sort();
     held.dedup();
-    Some(held)
+    Ok(Some(held))
+}
+
+/// Of what an agent says it holds, what the Hub gave it: the fingerprints
+/// of the Hub's set and those its row had. Only these are written.
+fn given(held: &[String], set: &[String], row: &[String]) -> Vec<String> {
+    held.iter()
+        .filter(|f| set.contains(f) || row.contains(f))
+        .cloned()
+        .collect()
 }
 
 fn same_set(a: &[String], b: &[String]) -> bool {
@@ -2566,6 +2699,52 @@ mod tests {
         let long = why(reason::RUNTIME_UNAVAILABLE, "x\n".repeat(4000));
         assert!(long.detail.len() <= BRIEF);
         assert!(!long.detail.contains('\n'));
+    }
+
+    #[test]
+    fn only_a_short_list_of_fingerprints_is_heard_as_the_agents_authorities() {
+        let msg = |v: Value| match json!({ "authorities": v }) {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        let (a, b) = ("a".repeat(64), "0123456789abcdef".repeat(4));
+        assert_eq!(authorities_in(&Msg::new()).unwrap(), None);
+        assert_eq!(
+            authorities_in(&msg(json!([b, a, b]))).unwrap(),
+            Some(vec![b.clone(), a.clone()])
+        );
+        assert_eq!(authorities_in(&msg(json!([]))).unwrap(), Some(Vec::new()));
+        for bad in [
+            json!("x"),
+            json!(null),
+            json!([7]),
+            json!([""]),
+            json!([&a[..63]]),
+            json!([format!("{a}0")]),
+            json!([a.to_uppercase()]),
+            json!([format!("{},{}", &a[..31], &a[..32])]),
+            json!([format!("{}\n", &a[..63])]),
+            json!([format!("{}g", &a[..63])]),
+            json!(vec![a.clone(); MAX_AUTHORITIES + 1]),
+        ] {
+            assert!(
+                matches!(
+                    authorities_in(&msg(bad.clone())),
+                    Err(LinkError::Protocol(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_what_the_hub_gave_is_written_of_what_an_agent_holds() {
+        let f = |c: &str| c.repeat(64);
+        let held = [f("a"), f("b"), f("c")];
+        assert_eq!(
+            given(&held, &[f("a")], &[f("b"), f("d")]),
+            vec![f("a"), f("b")]
+        );
     }
 
     #[test]
