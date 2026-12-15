@@ -585,10 +585,17 @@ where
 /// protection, so deployments that require it are refused; but it is no
 /// sign of a missing protection either, so the Hub does not stay that way
 /// until it is restarted: the backend is tried again.
-async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safeguards::Observer>) {
+async fn establish_at_start(
+    backends: &Arc<Backends>,
+    observer: &Arc<crate::safeguards::Observer>,
+    apart: &HashSet<String>,
+) {
     // Each backend starts from what its last recorded check decided, so a
     // probe that fails now keeps a protection found missing before.
     for name in backends.names() {
+        if apart.contains(name) {
+            continue;
+        }
         observer.start_from_record(name).await;
         // C83: a kind compares what was recorded and may take it, so that
         // its next establishment runs no probe for it.
@@ -603,7 +610,7 @@ async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safe
             }
         }
     }
-    for (name, result) in backends.establish_all().await {
+    for (name, result) in backends.establish_all_but(apart).await {
         let Some(named) = backends.get(&name) else {
             continue;
         };
@@ -687,9 +694,9 @@ async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safe
 /// and tools configured for it when it is first seen. A backend that
 /// cannot answer now is said in the log; a deployment to it records them
 /// again before it chooses one.
-async fn record_images(backends: &Backends, store: &HubStore) {
+async fn record_images(backends: &Backends, store: &HubStore, apart: &HashSet<String>) {
     use openseat_store::repo::ImageRepo;
-    for (name, found) in backends.images().await {
+    for (name, found) in backends.images_but(apart).await {
         let found = match found {
             Ok(found) => found,
             Err(e) => {
@@ -982,6 +989,21 @@ enum Opening {
     Command,
 }
 
+/// The backends a command neither establishes nor asks for their images:
+/// those whose instances are pods of a cluster. What the first cluster
+/// showed: `init-admin` made every probe pod and check pod of a start and
+/// took as long, to write one row. A Hub leaves none apart.
+fn left_apart(config: &HubConfig, opening: Opening) -> HashSet<String> {
+    match opening {
+        Opening::Hub => HashSet::new(),
+        Opening::Command => kinds::entries(config)
+            .into_iter()
+            .filter(|entry| kinds::runs_elsewhere(entry))
+            .map(|entry| entry.name.clone())
+            .collect(),
+    }
+}
+
 /// What every `build*` comes to: the refusals of a start come first, so
 /// that no way of building a Hub passes them by.
 async fn build_app(
@@ -1124,8 +1146,12 @@ async fn build_app(
             kinds,
             &config,
         ));
-        establish_at_start(&backends, &observer).await;
-        record_images(&backends, &store).await;
+        // A command makes no pod (see `remote_parts`): the backends that
+        // run elsewhere are made, and neither probed nor asked for their
+        // images, which would each be pods of a cluster and minutes.
+        let apart = left_apart(&config, opening);
+        establish_at_start(&backends, &observer, &apart).await;
+        record_images(&backends, &store, &apart).await;
         let signer: Arc<dyn Signer> = Arc::new(keys.signer());
         let mut options = DispatchOptions::from_config(&config.dispatch, &config.limits);
         options.budgets = budgets;
@@ -2457,6 +2483,26 @@ fn register_converters(config: &HubConfig, deployer: &Deployer<HubStore>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the first cluster showed: `init-admin` established the
+    /// `kubernetes` backend as a start does (six probe pods, a pod for
+    /// each image, minutes). A command leaves such a backend apart, and a
+    /// Hub leaves none.
+    #[test]
+    fn a_command_leaves_apart_the_backends_whose_instances_are_pods() {
+        let text = format!(
+            "[[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\n\
+             namespace = \"content\"\nvolume_claim = \"data\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{}\"\n\
+             architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"\n\
+             [[backends]]\nname = \"here\"\nkind = \"process\"\n",
+            "0".repeat(64)
+        );
+        let config: HubConfig = toml::from_str(&text).unwrap();
+        let apart = left_apart(&config, Opening::Command);
+        assert_eq!(apart, HashSet::from(["k8s".to_owned()]));
+        assert!(left_apart(&config, Opening::Hub).is_empty());
+    }
     use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope};
     use std::sync::Mutex;
     use std::time::Instant;
