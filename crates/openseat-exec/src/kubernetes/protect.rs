@@ -2488,6 +2488,11 @@ pub const BUILDS_ARE_THE_CLUSTERS: &str = "a build's pods are the cluster's, not
 /// every kind (the workload outlives the Hub), so it is derived as for
 /// instances. Pending would also keep the Hub probing again for ever
 /// (what the first cluster showed).
+///
+/// **Piece 6.2-A**, which makes the first run pod, must look at this
+/// again: the sentence says no run pod is made, and the test
+/// `runs_are_derived_only_while_the_kind_makes_no_run_pod` (kind.rs)
+/// fails once `run_status` answers.
 pub const RUNS_WOULD_BE: &str = "a run's pod is the cluster's, not a child of the Hub, and a \
      Hub that stops does not end it: with no moving deadline before piece 6.3-B, a run whose \
      holder is lost is `may_still_run`, is not retried by itself, and is taken over when its \
