@@ -520,6 +520,24 @@ struct Shared {
     log_file: Box<dyn Fn(&InstanceId) -> PathBuf + Send + Sync>,
 }
 
+/// The streams the agents of a machine's pods open by themselves
+/// ([`Remote::streams`]).
+pub struct Streams {
+    sh: Arc<Shared>,
+}
+
+impl Streams {
+    /// See [`Remote::incoming`].
+    pub async fn incoming(
+        &self,
+        id: &InstanceId,
+    ) -> Result<Option<tokio::sync::mpsc::Receiver<super::link::Incoming>>> {
+        let row = self.sh.held(id).await?;
+        let link = self.sh.link_for(&row).await?;
+        Ok(link.take_incoming())
+    }
+}
+
 /// The remote kind's machine.
 pub struct Remote {
     sh: Arc<Shared>,
@@ -2684,6 +2702,16 @@ impl Remote {
         }
     }
 
+    /// Where the log of an instance of this backend is, for a kind that
+    /// reads it its own way. An instance of no row here is lost.
+    pub async fn log_place(&self, id: &InstanceId) -> Result<PathBuf> {
+        let sh = &self.sh;
+        match sh.records.get(id).await? {
+            Some(r) if r.backend == sh.cfg.backend => Ok((sh.log_file)(id)),
+            _ => Err(lost(id)),
+        }
+    }
+
     /// One request to the agent of a pod this Hub holds, on its current
     /// connection, answered within `within` (the finishing of §5).
     pub async fn request(&self, id: &InstanceId, msg: Value, within: Duration) -> Result<Msg> {
@@ -2695,6 +2723,21 @@ impl Remote {
             .map_err(|e| unavailable(format!("the agent did not answer: {e}")))
     }
 
+    /// Writes the result of a finishing into the pod's row (§5, C30):
+    /// before the pod or any directory is deleted. `false` when the row
+    /// holds a result already, or is closed.
+    pub async fn record_finish(&self, id: &InstanceId, result: &str) -> Result<bool> {
+        let sh = &self.sh;
+        let row = sh.held(id).await?;
+        sh.change(
+            &row,
+            RemoteChange::Finished {
+                result: result.to_owned(),
+            },
+        )
+        .await
+    }
+
     /// The streams the agent of a pod opens by itself (a build's
     /// connections to the package proxy), from its current connection:
     /// given once for each connection, `None` after.
@@ -2702,10 +2745,15 @@ impl Remote {
         &self,
         id: &InstanceId,
     ) -> Result<Option<tokio::sync::mpsc::Receiver<super::link::Incoming>>> {
-        let sh = &self.sh;
-        let row = sh.held(id).await?;
-        let link = sh.link_for(&row).await?;
-        Ok(link.take_incoming())
+        self.streams().incoming(id).await
+    }
+
+    /// [`Remote::incoming`] for a task of its own, which cannot borrow
+    /// the machine.
+    pub fn streams(&self) -> Streams {
+        Streams {
+            sh: self.sh.clone(),
+        }
     }
 
     /// Finding pods again (§6, C33, C35). Called at start and every

@@ -549,6 +549,28 @@ async fn handle(ctx: Arc<Ctx>, mut m: Msg) {
     }
 }
 
+/// Connects to the application's socket without following a link at its
+/// name (S5 C74). The application shares the socket's directory and may
+/// put a link there; the name is opened as it is, it must be a socket,
+/// and the connection is made to that very file.
+async fn connect_app(path: &std::path::Path) -> std::io::Result<UnixStream> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    use std::os::fd::AsRawFd;
+    let held = rustix::fs::open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = rustix::fs::fstat(&held)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the application's socket is not a socket",
+        ));
+    }
+    UnixStream::connect(format!("/proc/self/fd/{}", held.as_raw_fd())).await
+}
+
 /// `finish`: the finishing checks of a tree this pod has mounted (§5
 /// "Finishing a build or a run", C30). The Hub asks only after the
 /// cluster reported the application's container as terminated (C31). Of
@@ -704,7 +726,7 @@ async fn stream(ctx: Arc<Ctx>, mut s: MuxStream) {
         let _ = s.shutdown().await;
         return;
     }
-    let app = match UnixStream::connect(&ctx.core.cfg.app_socket).await {
+    let app = match connect_app(&ctx.core.cfg.app_socket).await {
         Ok(a) => a,
         Err(_) => {
             let _ = s.shutdown().await;

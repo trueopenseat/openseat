@@ -258,7 +258,11 @@ pub fn finish_shared(
             return Ok(true);
         }
         if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() {
-            let mode = if stat.st_mode & 0o100 == 0 { 0o440 } else { 0o550 };
+            let mode = if stat.st_mode & 0o100 == 0 {
+                0o440
+            } else {
+                0o550
+            };
             if stat.st_mode & 0o7777 != mode {
                 rustix::fs::chmodat(dir, name, Mode::from_bits_truncate(mode), AtFlags::empty())
                     .map_err(|e| refused("cannot be made read-only", name, e))?;
