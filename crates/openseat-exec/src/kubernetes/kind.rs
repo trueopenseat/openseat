@@ -1519,4 +1519,17 @@ mod tests {
                 .is_empty()
         );
     }
+
+    /// Piece 6.1-D3: a build's pod and a maintenance pod, as the builder
+    /// of pods takes them.
+    #[tokio::test]
+    async fn a_builds_pod_and_a_maintenance_pod_are_pods_of_their_own_directories() {
+        let Ok(dir) = tempfile::tempdir_in("/var/tmp") else {
+            eprintln!("skipped: no temporary directory can be made in /var/tmp");
+            return;
+        };
+        let (backend, cluster, _layout, spec) = planned_on(dir.path());
+        super::super::tasks::check_planned_pods(&backend.tasks(), cluster.as_ref(), spec.space_id)
+            .await;
+    }
 }

@@ -8,6 +8,53 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: files and environments (stage 6, piece 6.1-D3; C10, C18, C29, C30, C31, C40, C55)
+
+- **Environments are built by build pods.** `prepare` on a `kubernetes`
+  backend builds an environment in place, under `envs/<key>.<claim>`: one
+  pod for each command of the restore, in the image of the key, as a user
+  id of `build_uids`, with the tree and its own log directory mounted and
+  nothing else. The Hub writes the project into a scratch directory
+  inside the tree, reads each command's exit from the cluster, counts
+  `builds.timeout` itself, and passes the output on from the log file.
+  A finished environment is returned without a pod. A content type's own
+  build steps are refused (`plan.tool_unavailable`), a hold for replacing
+  too; package versions are not chosen on this kind.
+- **Finishing.** The agent has a new request, `finish` (`what:
+  "environment"`, `path`, `remove`, the three limits), answered
+  `finished` with the counts or `error` with the code
+  `agent.finish_failed` and a `refusal` (`content`, `limit`, `io`,
+  `no_space`). It removes the build's scratch and makes stage 1's checks
+  in the tree it has mounted. The Hub then reads the tree itself, no link
+  followed, and compares the counts; the result is written to the pod's
+  row (`remote_instances.finish`) before the pod or a directory is
+  deleted. An agent that does not answer is replaced by a maintenance
+  pod. `finish` for a run's output is not built yet and is answered
+  `agent.finish_failed`.
+- **Maintenance pods.** `openseat-agent --maintain empty <dir>` and
+  `--maintain finish-environment <dir> <limits> [<name>...]` are what a
+  maintenance pod runs: the agent's image as the writer's user id, one
+  directory mounted, no network, no secret, nothing pushed to it. The Hub
+  starts one only when it may not remove a tree itself, or when an agent
+  did not finish; at most four at once and one for a space; recorded with
+  the new row kind `maintenance`, compared with their plan, and deleted
+  by the housekeeping when a stopped Hub left them.
+- **A space's directories** are made by the Hub (`2770`, the volume's
+  group) and removed by it; `remove_space` and the removal of an
+  environment can be repeated.
+- **A directory the node made** for a pod whose directory was missing is
+  removed once that pod is deleted; one that cannot be removed is logged
+  and never mounted.
+- **Logs** of instances and builds are read by opening the file again
+  for each look, and a symbolic link in a log's place is not followed.
+- **The agent opens the application's socket without following a link**
+  put at its name (S5 C74).
+- Not run on a cluster yet. `tests/cluster/kubernetes/files-tests.sh`
+  shows, on one, what the tests on one host cannot: another user id's
+  closed files, the kubelet's directory, and a log read on a second node.
+  The environment suites pass through build pods on the tests' cluster of
+  host processes; through real pods they are owed with the Hub's image.
+
 ### The images for a cluster (stage 6, piece 6.1-H; C26, C41, C58, C68)
 
 - **`openseat-agent --copy-launcher <destination>`**: what the first

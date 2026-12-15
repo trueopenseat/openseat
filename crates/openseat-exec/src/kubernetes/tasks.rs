@@ -407,35 +407,7 @@ impl Ctx<'_> {
             PodKind::Build => RemoteKind::Build,
             _ => RemoteKind::Maintenance,
         };
-        // The machine's part of the spec: who it is for, and what is
-        // pushed to it.
-        let spec = InstanceSpec {
-            instance_id: id.clone(),
-            space_id: task.space,
-            version_id: VersionId::new(),
-            command: task.command.clone(),
-            env: task.env.clone(),
-            workdir: task.workdir.clone(),
-            bundle_path: PathBuf::new(),
-            env_path: PathBuf::new(),
-            interpreter_path: PathBuf::new(),
-            space_data_path: PathBuf::new(),
-            limits: Limits {
-                cpu: task.cpu_millis as f64 / 1000.0,
-                memory: ByteSize::from_bytes(task.memory_bytes),
-                pids: 0,
-            },
-            network: Network::Deny,
-            metadata: InstanceMetadata {
-                instance_id: id.clone(),
-                space_id: task.space,
-                version_id: VersionId::new(),
-                spec_hash: task.purpose.clone(),
-                started_at: now_ms(),
-                user_id: None,
-            },
-            image: None,
-        };
+        let spec = spec_of(&id, task);
         let plan = self.plan(&spec, task)?;
         lock(&self.work.live).insert(id.clone());
         let held = Held {
@@ -743,6 +715,38 @@ impl Ctx<'_> {
     }
 }
 
+/// The machine's part of a task: who it is for, and what is pushed to
+/// it.
+fn spec_of(id: &InstanceId, task: &Task) -> InstanceSpec {
+    InstanceSpec {
+        instance_id: id.clone(),
+        space_id: task.space,
+        version_id: VersionId::new(),
+        command: task.command.clone(),
+        env: task.env.clone(),
+        workdir: task.workdir.clone(),
+        bundle_path: PathBuf::new(),
+        env_path: PathBuf::new(),
+        interpreter_path: PathBuf::new(),
+        space_data_path: PathBuf::new(),
+        limits: Limits {
+            cpu: task.cpu_millis as f64 / 1000.0,
+            memory: ByteSize::from_bytes(task.memory_bytes),
+            pids: 0,
+        },
+        network: Network::Deny,
+        metadata: InstanceMetadata {
+            instance_id: id.clone(),
+            space_id: task.space,
+            version_id: VersionId::new(),
+            spec_hash: task.purpose.clone(),
+            started_at: now_ms(),
+            user_id: None,
+        },
+        image: None,
+    }
+}
+
 /// The directories a plan mounts: those of its content, and those its
 /// agent must report.
 pub fn mounted_paths(plan: &PodPlan) -> Vec<PathBuf> {
@@ -774,4 +778,144 @@ fn host_plan(layout: &Layout, spec: &InstanceSpec) -> Result<PodPlan> {
 #[cfg(not(feature = "host-pod"))]
 fn host_plan(_layout: &Layout, _spec: &InstanceSpec) -> Result<PodPlan> {
     Err(unavailable("this backend has no cluster to make a pod in"))
+}
+
+/// For the kind's tests, which have a backend on a cluster nobody asks:
+/// a build's pod and a maintenance pod are planned with their own
+/// directories and are pods the builder accepts; a user id of neither
+/// range is never run.
+#[cfg(test)]
+pub(super) async fn check_planned_pods(
+    ctx: &Ctx<'_>,
+    cluster: &dyn crate::remote::cluster::Cluster,
+    space: SpaceId,
+) {
+    use super::pod::{LABEL_KIND, LABEL_NETWORK};
+    let on = ctx.on.expect("a cluster");
+    let pod_of = |id: &InstanceId, task: &Task| {
+        let mut plan = ctx.plan(&spec_of(id, task), task).expect("a plan");
+        plan.name = crate::remote::cluster::pod_name(id.as_str());
+        plan.nonce = "0".repeat(32);
+        plan.installation = "inst".to_owned();
+        (cluster.planned(&plan).expect("a pod"), plan)
+    };
+    let subs = |plan: &PodPlan| -> Vec<String> {
+        let content = plan.content.as_deref().unwrap();
+        content
+            .mounts
+            .iter()
+            .map(|m| m.sub_path().to_owned())
+            .collect()
+    };
+
+    // A build's pod: the tree under its build name and its log, as a
+    // build's user id, with the proxy's port and no network.
+    let key = "a".repeat(64);
+    let env_dir = ctx.layout.environment(&format!("{key}.7"));
+    let id = InstanceId::new();
+    let log_dir = ctx.layout.build_logs().join(id.as_str());
+    ctx.make_dir(&env_dir).await.unwrap();
+    ctx.make_dir(&log_dir).await.unwrap();
+    let (first_build, _) = ctx.work.build_uids;
+    let image = on.images[0].reference.clone();
+    let build = Task {
+        kind: PodKind::Build,
+        space,
+        uid: first_build,
+        image: image.clone(),
+        command: vec!["/usr/bin/uv".to_owned(), "venv".to_owned()],
+        env: BTreeMap::new(),
+        workdir: PathBuf::from("/tmp"),
+        mounts: vec![
+            Mount::environment_build(&key, "7", &env_dir),
+            Mount::build_log(id.as_str(), &log_dir),
+        ],
+        log_dir: Some(log_dir.clone()),
+        memory_bytes: 1 << 30,
+        cpu_millis: 500,
+        proxy_port: Some(3128),
+        purpose: "build b".to_owned(),
+    };
+    let (pod, plan) = pod_of(&id, &build);
+    assert_eq!(pod["metadata"]["labels"][LABEL_KIND], "build");
+    assert_eq!(pod["metadata"]["labels"][LABEL_NETWORK], "deny");
+    assert_eq!(pod["spec"]["securityContext"]["runAsUser"], first_build);
+    assert_eq!(
+        subs(&plan),
+        vec![format!("envs/{key}.7"), format!("logs/builds/{id}")]
+    );
+    assert_eq!(plan.expected.uid, Some(first_build));
+    assert_eq!(plan.expected.mounts.as_ref().unwrap().len(), 2);
+    let text = pod.to_string();
+    assert!(text.contains("--proxy-port"), "{text}");
+    assert!(text.contains(&image), "{text}");
+    assert!(
+        !text.contains("bundles/"),
+        "a build's pod has no bundle: {text}"
+    );
+
+    // A maintenance pod: the agent's image, one directory, as the
+    // writer's user id, no proxy.
+    let data = ctx.layout.space_data(space);
+    ctx.make_dir(&data).await.unwrap();
+    let (first_space, _) = on.space_uids;
+    let maintenance = Task {
+        kind: PodKind::Maintenance,
+        space,
+        uid: first_space,
+        image: String::new(),
+        command: vec![
+            on.cluster.settings().layout.agent.clone(),
+            openseat_agent::maintain::MAINTAIN_ARGUMENT.to_owned(),
+            openseat_agent::maintain::EMPTY.to_owned(),
+            data.to_string_lossy().into_owned(),
+        ],
+        env: BTreeMap::new(),
+        workdir: data.clone(),
+        mounts: vec![Mount::space_data(&space.to_string(), &data)],
+        log_dir: None,
+        memory_bytes: MAINTENANCE_MEMORY,
+        cpu_millis: MAINTENANCE_CPU_MILLIS,
+        proxy_port: None,
+        purpose: "maintenance".to_owned(),
+    };
+    let id = InstanceId::new();
+    let (pod, plan) = pod_of(&id, &maintenance);
+    assert_eq!(pod["metadata"]["labels"][LABEL_KIND], "maintenance");
+    assert_eq!(pod["metadata"]["labels"][LABEL_NETWORK], "deny");
+    assert_eq!(pod["spec"]["securityContext"]["runAsUser"], first_space);
+    assert_eq!(subs(&plan), vec![format!("spaces/{space}/data")]);
+    let text = pod.to_string();
+    assert!(!text.contains("--proxy-port"), "{text}");
+    assert!(!text.contains(&image), "only the agent's image: {text}");
+    assert!(
+        !text.contains("secretKeyRef") && !text.contains("\"secret\""),
+        "{text}"
+    );
+
+    // A directory the Hub did not make is no mount of such a pod.
+    let mut missing = maintenance.clone();
+    let other = SpaceId::new();
+    let gone = ctx.layout.space_data(other);
+    missing.mounts = vec![Mount::space_data(&other.to_string(), &gone)];
+    let error = ctx.plan(&spec_of(&id, &missing), &missing).unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendRuntimeRefused, "{error}");
+    assert!(
+        !error
+            .message
+            .contains(ctx.layout.data_dir().to_str().unwrap()),
+        "{error}"
+    );
+
+    // Neither the Hub's user id nor any outside the two ranges is run.
+    for uid in [on.hub_uid, 0, 99_999] {
+        let mut other = maintenance.clone();
+        other.uid = uid;
+        let error = ctx.start(&other).await.unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::BackendRuntimeRefused,
+            "{uid}: {error}"
+        );
+    }
 }

@@ -626,3 +626,158 @@ async fn the_agent_never_connects_through_a_link() {
         "the other socket was connected to through a link"
     );
 }
+
+fn on_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
+/// What an operator behind a network that inspects TLS configures: where
+/// the certificates are. Nothing else of this process reaches a build.
+fn with_certificates(mut settings: BuildSettings) -> BuildSettings {
+    for name in ["SSL_CERT_FILE", "UV_NATIVE_TLS", "UV_SYSTEM_CERTS"] {
+        if let Ok(value) = std::env::var(name) {
+            settings.extra_env.insert(name.to_owned(), value);
+        }
+    }
+    settings.timeout = Duration::from_secs(600);
+    settings
+}
+
+/// The `python_uv` suite through build pods, with the real uv and the
+/// real package index: both lockfiles, each restored by one pod for each
+/// command, finished by the agent, and imported by the environment's own
+/// interpreter. Needs uv on the `PATH` and a network that reaches
+/// `pypi.org` and `files.pythonhosted.org`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn python_uv_environments_are_restored_through_build_pods() {
+    let f = fixture!();
+    let Some(uv) = on_path("uv") else {
+        eprintln!("skipped: uv is not on the PATH");
+        return;
+    };
+    let backend = f.kind_built(with_certificates(builds(uv)), |_| {});
+    let bundle = bundle(&f);
+    for (lockfile, kind) in [
+        ("uv.lock", EnvKind::PythonUvLock),
+        ("pylock.toml", EnvKind::PythonPylock),
+    ] {
+        let spec = planned(&backend, &bundle, lockfile);
+        assert_eq!(spec.kind, kind);
+        let (sink, lines) = LogSink::collect();
+        let built = backend
+            .prepare(spec.clone(), sink)
+            .await
+            .unwrap_or_else(|e| panic!("{lockfile}: {e}\n{:?}", lines.lock().unwrap()));
+        assert!(!built.reused);
+        assert!(!built.path.join(".openseat-build").exists());
+        let said = std::process::Command::new(built.path.join("bin/python"))
+            .args(["-I", "-c", "import idna; print(idna.__version__)"])
+            .output()
+            .expect("the environment's interpreter runs");
+        assert_eq!(
+            String::from_utf8_lossy(&said.stdout).trim(),
+            "3.10",
+            "{lockfile}: {}",
+            String::from_utf8_lossy(&said.stderr)
+        );
+        let pods = rows_of(&f, RemoteKind::Build);
+        assert!(
+            pods.iter()
+                .filter(|r| r.finish.as_deref().is_some_and(|x| x.contains("agent")))
+                .count()
+                >= 1,
+            "{pods:?}"
+        );
+        assert_eq!(backend.platform_changed(&spec.key), Some(false));
+        let again = backend
+            .prepare(planned(&backend, &bundle, lockfile), LogSink::discard())
+            .await
+            .unwrap();
+        assert!(again.reused, "{lockfile}");
+    }
+    assert_eq!(rows_of(&f, RemoteKind::Build).len(), 4, "two pods each");
+    assert_nothing_is_left(&f);
+}
+
+/// The `r_renv` suite through build pods, with the real R, renv and a
+/// real repository: the library is restored under the environment's
+/// tree and R loads the package from it. Needs `R` on the `PATH` and a
+/// network that reaches the repository.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_r_renv_environment_is_restored_through_build_pods() {
+    const REPOSITORY: &str = "https://cloud.r-project.org";
+    let f = fixture!();
+    let Some(r) = on_path("R") else {
+        eprintln!("skipped: R is not on the PATH");
+        return;
+    };
+    let rscript = r.with_file_name("Rscript");
+    let version = std::process::Command::new(&rscript)
+        .args(["--vanilla", "-e", "cat(as.character(getRversion()))"])
+        .output()
+        .expect("Rscript runs");
+    let version = String::from_utf8(version.stdout).unwrap().trim().to_owned();
+    let mut settings = with_certificates(BuildSettings {
+        r: vec![Interpreter {
+            version: version.clone(),
+            path: r,
+        }],
+        r_repository: REPOSITORY.to_owned(),
+        // Source packages: the repository serves no other to this name.
+        r_platform: String::new(),
+        ..BuildSettings::default()
+    });
+    settings.allowed_hosts = vec!["cloud.r-project.org".to_owned()];
+    let backend = f.kind_built(settings, |_| {});
+    let bundle = f.layout.data_dir().join("the-r-bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let lock = serde_json::json!({
+        "R": {
+            "Version": version,
+            "Repositories": [{"Name": "CRAN", "URL": REPOSITORY}],
+        },
+        "Packages": {
+            "R6": {
+                "Package": "R6",
+                "Version": "2.5.1",
+                "Source": "Repository",
+                "Repository": "CRAN",
+            },
+        },
+    });
+    std::fs::write(bundle.join("renv.lock"), lock.to_string()).unwrap();
+    let plan = EnvironmentPlan::RRenv {
+        lockfile: "renv.lock".into(),
+        r: None,
+    };
+    let spec = Environments::plan(&backend, &plan, &bundle, SpaceId::new()).expect("plan");
+    assert_eq!(spec.kind, EnvKind::RRenv);
+    let (sink, lines) = LogSink::collect();
+    let built = backend
+        .prepare(spec.clone(), sink)
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{:?}", lines.lock().unwrap()));
+    assert!(!built.reused);
+    assert!(!built.path.join(".openseat-build").exists());
+    assert!(built.path.join("library/R6/DESCRIPTION").is_file());
+    let said = std::process::Command::new(&rscript)
+        .args([
+            "--vanilla",
+            "-e",
+            "library(R6, lib.loc = commandArgs(TRUE)[1]); cat(as.character(packageVersion('R6', lib.loc = commandArgs(TRUE)[1])))",
+        ])
+        .arg(built.path.join("library"))
+        .output()
+        .expect("Rscript runs");
+    assert_eq!(
+        String::from_utf8_lossy(&said.stdout).trim(),
+        "2.5.1",
+        "{}",
+        String::from_utf8_lossy(&said.stderr)
+    );
+    assert_eq!(rows_of(&f, RemoteKind::Build).len(), 2);
+    assert_nothing_is_left(&f);
+}

@@ -621,8 +621,7 @@ pods are processes of one host.
     (`OOMKilled`) among it; what the agent says is never taken for an
     exit. Readiness probes and requests go through the agent, and the log
     is read from the volume.
-*   **Not yet.** Environments are not built and a space's directories are
-    not made on this kind yet, so no space can be deployed to it; runs
+*   **Not yet.** Runs
     are refused; images are listed as not examined; and no protection is
     probed, so every protection is shown as pending (for instances,
     `survives_hub_restart` alone is established, from the rows) and the
@@ -668,6 +667,68 @@ first, pod after) is then the only guard.
 
 The volume's group is the group of the Hub's data directory. Content
 pods run with it as their group.
+
+A pod that mounted such a directory all the same (the Hub's check and
+the node's making of it can cross) is deleted as above, and the Hub then
+removes the directory the node made. One it cannot remove is named in
+the Hub's log, and no later pod mounts it: every start refuses it until
+the operator has removed it.
+
+### Files and environments
+
+*   **A space's directory** `spaces/<space>/data` is made by the Hub, as
+    above, when the space is first deployed. Deleting the space removes
+    it: the Hub removes the tree itself. Where it may not, because a
+    writer took the group's rights away from a directory (`chmod 700`),
+    it starts a **maintenance pod**: the agent's image as that writer's
+    user id (`openseat-agent --maintain empty <directory>`), with that
+    one directory mounted, the network label `deny`, no secret and an
+    empty environment. The pod empties the directory and the Hub removes
+    it then. At most four maintenance pods run at once, and one for a
+    space; each is recorded and compared with its plan as any pod is,
+    and one that a stopped Hub left is deleted by the next
+    housekeeping. A user id outside `space_uids` and `build_uids` is
+    never run: what such a writer left is the operator's to remove, and
+    the deletion says so.
+*   **An environment** is built in place, under the name its claim gave
+    it (`envs/<key>.<claim>`), by **build pods**: one pod for each
+    command of the restore (two for uv, two for renv), in the image the
+    environment's key names, as a user id of `build_uids` that no other
+    build holds, with the network label `deny` and the package proxy on
+    the agent's loopback port. A build pod mounts the environment's tree
+    and its own log directory and nothing else: no bundle, no cache
+    (only the cache strategy `none` exists), so a content type's own
+    build steps are refused on this kind (`plan.tool_unavailable`). The
+    Hub writes the lockfile into a scratch directory `.openseat-build`
+    inside the tree; the finishing removes it. The time limit is
+    `builds.timeout`, counted by the Hub, and the exit of each command
+    is read from the cluster. The sizes of a build pod are
+    `builds.memory` and `builds.cpu`.
+*   **Finishing.** When the last command has ended, the Hub asks the
+    agent of that pod to finish the tree: the scratch is removed and the
+    tree is checked by the rules of every environment (no device, no
+    set-id file, no link out of the tree, the limits). Then the Hub
+    reads the tree itself, without following a link, checks the same and
+    compares what it counted with what the agent counted. The result is
+    written to the pod's row in the database before the pod is deleted.
+    If the agent does not answer, a maintenance pod does the agent's
+    part. On this volume nothing depends on who owns a file, so the
+    finished tree stays the build user's: directories are left `0770`
+    and files read-only (`0440` or `0550`), and the tree is read-only
+    where a pod mounts it. A build that fails, or a tree that is
+    refused, is removed with everything it made.
+*   **What the Hub keeps** of environments on this kind is in its data
+    directory, in `kubernetes-envs/`: a record of each finished
+    environment, a note of each build under way (which is how the next
+    start puts right what a stopped Hub left), and a file for each build
+    user id that is held. None of it is mounted in a pod.
+*   **Logs.** The log of an instance and the output of a build are files
+    of the volume that the pod's agent writes. The Hub opens the file
+    again for each look, by its names from the data directory, and
+    never through a symbolic link: a link put in the log's place is not
+    read.
+*   **Choosing package versions** for a bundle without a lockfile is not
+    done on this kind (`connect.resolve_failed`).
 
 ### Why an instance did not start
 
@@ -744,3 +805,16 @@ fixtures are written in the API's form. The Hub's own
 network policy is checked as the API server stores it, not by sending
 traffic. The test restores the node's AppArmor label as it found it. See the head
 of the script.
+
+`tests/cluster/kubernetes/files-tests.sh` shows what the kind's handling
+of files relies on and no test on one host can: with a pod of another
+user id, that the Hub's user cannot remove what that pod closed and that
+the agent's image, run as that user, empties it; that the directory the
+kubelet makes for a missing sub-path is not one the Hub made, and that
+the Hub's user removes it once the pod is deleted; and, with
+`OPENSEAT_TEST_SECOND_NODE`, that a log written on another node is read
+within two seconds of its sync. It runs against an installed release, as
+root on a machine that has the shared volume mounted, and acts on the
+volume as the Hub's user. See the head of the script for what it needs.
+What needs the Hub itself in the cluster (the environment suites through
+real build pods, the finishing) it lists as skipped, with what to run.

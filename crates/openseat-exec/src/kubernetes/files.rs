@@ -615,7 +615,7 @@ mod tests {
         v.make_dir(&logs).await.unwrap();
         rustix::fs::mknodat(
             rustix::fs::CWD,
-            &logs.join("instance.log"),
+            logs.join("instance.log"),
             rustix::fs::FileType::Fifo,
             Mode::from_bits_truncate(0o600),
             0,
