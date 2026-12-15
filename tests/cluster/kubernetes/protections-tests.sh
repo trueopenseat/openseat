@@ -11,9 +11,13 @@
 # and a last line `SUMMARY: <n> passed, <n> failed, <n> skipped`. The exit
 # status is 1 when a case failed, 0 otherwise.
 #
-# This script has not been run on a cluster yet: no cluster was at hand
-# when the piece was written. Each case says what it expects; a case that
-# fails on its first run may be the script's fault.
+# This script has not been run on a cluster as a whole yet. What it
+# reads was looked at on a one-node k3s 1.37 (piece 6.1-H): the lines of
+# `admin status` (a protection the probes decided against is shown as
+# `held MISSING: ...` or `held PARTIAL: ...`), the name of the
+# application's container, and the columns of `admin images`. The cases
+# themselves have not run: a case that fails on its first run may be the
+# script's fault.
 #
 # The cluster it is for: one node (k3s is enough) with
 #   * the chart installed (packaging/kubernetes/openseat-hub), the Hub's
@@ -116,21 +120,32 @@ ns=$OPENSEAT_TEST_CONTENT_NS
 interval=${OPENSEAT_TEST_INTERVAL:-390}
 
 # The state of one protection of the default backend, as `admin status`
-# prints it: `present`, `missing`, `PENDING: ...` or `held ...`.
+# prints it: `present`, `missing`, `PENDING: ...` or `held ...`. On a
+# cluster a protection the probes found missing or partial is shown as
+# held (`held MISSING: <the attempt>`, `held PARTIAL: <the limit>`), so
+# `missing` is looked for in both forms ([`is_state`]).
 state_of() {
     $cli admin status 2>/dev/null | awk -v p="$1" '$1 == p { $1 = ""; sub(/^ +/, ""); print; exit }'
 }
+is_state() { # what was seen, wanted first word
+    case "$2" in
+        missing) case "$1" in missing* | "held MISSING"*) return 0 ;; esac ;;
+        *) case "$1" in "$2"*) return 0 ;; esac ;;
+    esac
+    return 1
+}
 expect_state() { # case, protection, wanted first word
     seen=$(state_of "$2")
-    case "$seen" in
-        "$3"*) ok "$1" ;;
-        *) bad "$1" "\`$2\` is \`$(first_line "$seen")\`, and \`$3\` was expected" ;;
-    esac
+    if is_state "$seen" "$3"; then
+        ok "$1"
+    else
+        bad "$1" "\`$2\` is \`$(first_line "$seen")\`, and \`$3\` was expected"
+    fi
 }
 wait_state() { # protection, wanted first word, seconds
     until=$(( $(date +%s) + $3 ))
     while [ "$(date +%s)" -lt "$until" ]; do
-        case "$(state_of "$1")" in "$2"*) return 0 ;; esac
+        is_state "$(state_of "$1")" "$2" && return 0
         sleep 10
     done
     return 1

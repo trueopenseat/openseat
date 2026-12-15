@@ -1107,7 +1107,11 @@ impl PodRunner {
 }
 
 /// The `image` field of a container's status, as the node wrote it.
-fn image_field(object: &Value, container: &str) -> Option<String> {
+///
+/// What a cluster showed (k3s 1.37, containerd 2.3): for an image the
+/// node holds by its digest alone the field is the image's id; for one it
+/// also holds under a tag, the field is that tag, whatever the pod named.
+pub fn image_field(object: &Value, container: &str) -> Option<String> {
     object
         .pointer("/status/containerStatuses")?
         .as_array()?
@@ -1120,7 +1124,7 @@ fn image_field(object: &Value, container: &str) -> Option<String> {
 
 /// Whether a status's `image` field is an image's id (C58): `sha256:`
 /// and 64 hexadecimal digits.
-fn is_image_id(field: &str) -> bool {
+pub fn is_image_id(field: &str) -> bool {
     field
         .strip_prefix("sha256:")
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))

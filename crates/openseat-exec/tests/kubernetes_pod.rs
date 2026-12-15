@@ -1858,3 +1858,32 @@ fn a_pod_that_states_no_user_id_shows_no_user_id_unused() {
         assert!(why.contains("does not state its user id"), "{why}");
     }
 }
+
+/// What a cluster answered (`recorded/container-status-images-recorded.json`):
+/// the status of a pod that names its image by digest carries the image's
+/// id only while the node holds no tag of that image. With a tag beside
+/// the digest, the field is the tag, and the kind, which takes nothing but
+/// an id (C58), does not examine the image: `build-images.sh --import-k3s`
+/// therefore leaves no tag on the node.
+#[test]
+fn a_status_names_an_image_by_its_id_only_while_the_node_holds_no_tag_of_it() {
+    use openseat_exec::kubernetes::probes::{image_field, is_image_id};
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/kubernetes/recorded/container-status-images-recorded.json"),
+    )
+    .unwrap();
+    let recorded: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for container in ["agent", "app"] {
+        let with_tag = image_field(&recorded["held_by_digest_and_by_a_tag"], container).unwrap();
+        assert!(!is_image_id(&with_tag), "{with_tag}");
+        assert!(with_tag.starts_with("localhost/") && !with_tag.contains('@'), "{with_tag}");
+        let alone = image_field(&recorded["held_by_digest_alone"], container).unwrap();
+        assert!(is_image_id(&alone), "{alone}");
+        // Neither form is the digest the pod named.
+        let named = recorded["held_by_digest_alone"]["spec_images"][container]
+            .as_str()
+            .unwrap();
+        assert!(!named.ends_with(alone.trim_start_matches("sha256:")));
+    }
+}
