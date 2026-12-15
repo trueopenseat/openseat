@@ -16,7 +16,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -86,8 +86,13 @@ pub enum LinkError {
     /// end of stream where the answer to `hello` was due (C52).
     Refused(String),
     /// The agent answered `hello` with an error, `agent.epoch_lower` among
-    /// them.
-    Agent { code: String, message: String },
+    /// them; with that one, the highest epoch the agent has seen, when it
+    /// says so.
+    Agent {
+        code: String,
+        message: String,
+        highest_epoch: Option<u64>,
+    },
     /// The certificate the agent showed is not the one expected: another
     /// instance, another one-time value, or not the pinned fingerprint. A
     /// changed fingerprint is fatal (C65 (9)).
@@ -105,7 +110,9 @@ impl std::fmt::Display for LinkError {
         match self {
             LinkError::Unreachable(m) => write!(f, "the agent does not answer at its address: {m}"),
             LinkError::Refused(m) => write!(f, "refused by the agent: {m}"),
-            LinkError::Agent { code, message } => write!(f, "the agent answered {code}: {message}"),
+            LinkError::Agent { code, message, .. } => {
+                write!(f, "the agent answered {code}: {message}")
+            }
             LinkError::Identity(m) => write!(f, "the agent is not the one expected: {m}"),
             LinkError::Protocol(m) => write!(f, "the agent broke the protocol: {m}"),
             LinkError::Closed => f.write_str("the connection to the agent ended"),
@@ -254,9 +261,16 @@ struct Shared {
     wr: AsyncMutex<WriteHalf<MuxStream>>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Msg>>>,
     next_id: AtomicU64,
-    events: broadcast::Sender<Msg>,
+    /// The agent's own messages since the connection was accepted (the
+    /// last [`EVENT_BACKLOG`] of them) and the channel later ones are sent
+    /// on: a subscriber takes both under one lock, so that a message sent
+    /// right after the `report` is not lost to one that subscribes later.
+    events: Mutex<EventLog>,
     token: CancellationToken,
+    /// Relayed streams open or being opened.
     open: Arc<AtomicUsize>,
+    /// Requests that wait for their answer.
+    asking: AtomicUsize,
     refused_streams: AtomicU64,
     incoming: Mutex<Option<mpsc::Receiver<Incoming>>>,
 }
@@ -274,6 +288,63 @@ impl std::fmt::Debug for Incoming {
             .field("kind", &self.kind)
             .finish_non_exhaustive()
     }
+}
+
+struct EventLog {
+    seen: VecDeque<Msg>,
+    tx: broadcast::Sender<Msg>,
+}
+
+/// The agent's own messages on one connection, from the first one after
+/// its `report`.
+pub struct Events {
+    backlog: VecDeque<Msg>,
+    rx: broadcast::Receiver<Msg>,
+}
+
+impl std::fmt::Debug for Events {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Events")
+            .field("backlog", &self.backlog.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Events {
+    /// The next message; as a broadcast receiver's `recv`.
+    pub async fn recv(&mut self) -> Result<Msg, broadcast::error::RecvError> {
+        if let Some(m) = self.backlog.pop_front() {
+            return Ok(m);
+        }
+        self.rx.recv().await
+    }
+}
+
+/// How many of the agent's own messages a connection keeps for those that
+/// subscribe later.
+const EVENT_BACKLOG: usize = 64;
+
+/// The most of an agent's text that is kept in a row, a status or a log
+/// line.
+pub const BRIEF: usize = 300;
+
+/// Text of the agent, or made of it, as it is stored and logged: without
+/// control characters and at most `max` bytes, cut at a character.
+pub fn brief(text: &str, max: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max));
+    for c in text.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if out.len() + c.len_utf8() > max {
+            // Room for the mark that says it was cut.
+            while out.len() + '…'.len_utf8() > max {
+                out.pop();
+            }
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// How long the agent has to send a stream's header.
@@ -309,13 +380,12 @@ impl std::fmt::Debug for AgentLink {
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, v: &Value, max: usize) -> io::Result<()> {
     let mut body = serde_json::to_vec(v).map_err(io::Error::other)?;
     if body.len() > max {
+        // The size is read before the bytes are cleared.
+        let size = body.len();
         zeroize::Zeroize::zeroize(&mut body);
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!(
-                "a message of {} bytes is above the limit of {max}",
-                body.len()
-            ),
+            format!("a message of {size} bytes is above the limit of {max}"),
         ));
     }
     let mut out = Vec::with_capacity(4 + body.len());
@@ -415,22 +485,17 @@ impl AgentLink {
         match report.get("type").and_then(Value::as_str) {
             Some("report") => {}
             Some("error") => {
+                // The agent's own words, cut to what a line holds.
                 return Err(LinkError::Agent {
-                    code: report
-                        .get("code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                    message: report
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
+                    code: brief(report.get("code").and_then(Value::as_str).unwrap_or(""), 64),
+                    message: brief(error_message(&report), BRIEF),
+                    highest_epoch: u64_of(&report, "highest_epoch"),
                 });
             }
             other => {
                 return Err(LinkError::Protocol(format!(
-                    "the answer to `hello` is {other:?}, not `report`"
+                    "the answer to `hello` is {:?}, not `report`",
+                    other.map(|t| brief(t, 64))
                 )));
             }
         }
@@ -455,15 +520,21 @@ impl AgentLink {
             early += 1;
         }
         let (in_tx, in_rx) = mpsc::channel(INCOMING_QUEUE);
-        let (events, _) = broadcast::channel(64);
+        // Made before the reader starts: nothing the agent sends after its
+        // `report` is lost, whenever its readers subscribe.
+        let (events, _) = broadcast::channel(EVENT_BACKLOG);
         let shared = Arc::new(Shared {
             control,
             wr: AsyncMutex::new(wr),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(2),
-            events,
+            events: Mutex::new(EventLog {
+                seen: VecDeque::new(),
+                tx: events,
+            }),
             token: token.clone(),
             open: Arc::new(AtomicUsize::new(0)),
+            asking: AtomicUsize::new(0),
             refused_streams: AtomicU64::new(early),
             incoming: Mutex::new(Some(in_rx)),
         });
@@ -528,7 +599,12 @@ impl AgentLink {
                             }
                         }
                         None => {
-                            let _ = shared.events.send(m);
+                            let mut log = shared.events.lock().unwrap_or_else(|e| e.into_inner());
+                            if log.seen.len() == EVENT_BACKLOG {
+                                log.seen.pop_front();
+                            }
+                            log.seen.push_back(m.clone());
+                            let _ = log.tx.send(m);
                         }
                     }
                 }
@@ -604,9 +680,17 @@ impl AgentLink {
         self.shared.token.cancelled().await;
     }
 
-    /// Relayed streams open now.
+    /// Relayed streams open now, those being opened among them.
     pub fn open_streams(&self) -> usize {
         self.shared.open.load(Ordering::Relaxed)
+    }
+
+    /// Everything that is under way on the connection: relayed streams,
+    /// streams being opened, and requests that wait for their answer. A
+    /// connection that is being replaced closes when this is nothing
+    /// (C51).
+    pub fn busy(&self) -> usize {
+        self.open_streams() + self.shared.asking.load(Ordering::Relaxed)
     }
 
     /// Streams of the agent that were refused: opened before its answer to
@@ -632,9 +716,15 @@ impl AgentLink {
     }
 
     /// The agent's own messages: `started`, `exec_failed`, `ended`,
-    /// `listener`, `signal_refused` (§4).
-    pub fn events(&self) -> broadcast::Receiver<Msg> {
-        self.shared.events.subscribe()
+    /// `listener`, `signal_refused` (§4). Every subscriber is given them
+    /// from the first one after the `report`, whenever it subscribes (the
+    /// last 64 of them, for one that comes late).
+    pub fn events(&self) -> Events {
+        let log = self.shared.events.lock().unwrap_or_else(|e| e.into_inner());
+        Events {
+            backlog: log.seen.clone(),
+            rx: log.tx.subscribe(),
+        }
     }
 
     /// Sends a request and waits for what answers it (`re`). An `error`
@@ -643,6 +733,9 @@ impl AgentLink {
         if self.is_closed() {
             return Err(LinkError::Closed);
         }
+        // Counted from before it is written to after it is answered: a
+        // connection that is being replaced is not closed under it.
+        let _asking = Counted::new(&self.shared.asking);
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         msg["id"] = json!(id);
         let (tx, rx) = oneshot::channel();
@@ -695,15 +788,49 @@ impl AgentLink {
         if self.is_closed() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let mut s = self.shared.control.open_stream().await?;
-        proto::write_msg(&mut s, &json!({"type": "relay"}))
+        // Counted before the stream is opened, not after its header is
+        // written: a connection that is being replaced is not closed
+        // between the two.
+        let mut slot = Slot(Some(self.shared.open.clone()));
+        self.shared.open.fetch_add(1, Ordering::Relaxed);
+        let inner = self.shared.control.open_stream().await?;
+        let mut relay = Relay {
+            inner,
+            open: slot.0.take(),
+        };
+        // From here the count is the relay's: dropping it gives it back.
+        proto::write_msg(&mut relay.inner, &json!({"type": "relay"}))
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
-        self.shared.open.fetch_add(1, Ordering::Relaxed);
-        Ok(boxed(Relay {
-            inner: s,
-            open: Some(self.shared.open.clone()),
-        }))
+        Ok(boxed(relay))
+    }
+}
+
+/// A place in the count of relayed streams, given back unless a relay
+/// took it.
+struct Slot(Option<Arc<AtomicUsize>>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(open) = &self.0 {
+            open.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// One more in a count for as long as it lives.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn new(count: &'a AtomicUsize) -> Counted<'a> {
+        count.fetch_add(1, Ordering::Relaxed);
+        Counted(count)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

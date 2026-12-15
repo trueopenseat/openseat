@@ -589,7 +589,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("update_rebuild_space_remains", Kind::R, Guard::None),
     // remote.rs
     ("insert_remote_instance", Kind::R, Guard::None),
-    ("update_remote_instance", Kind::R, Guard::None),
+    ("change_remote_instance", Kind::R, Guard::None),
     ("take_remote_instance", Kind::R, Guard::None),
     ("delete_ended_remote_instances", Kind::R, Guard::None),
     ("set_member_pod", Kind::R, Guard::None),

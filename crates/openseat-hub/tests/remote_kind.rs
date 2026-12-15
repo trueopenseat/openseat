@@ -174,6 +174,9 @@ async fn restored(f: &Fixture, live: &HubStore, older: &HubStore) {
     wait_ready(&a, &i, Duration::from_secs(20)).await;
     let mut row = live.remote_instance(&i.instance_id).await.unwrap().unwrap();
     drop(a);
+    // The epoch the agent has seen.
+    let live_epoch = row.owner_epoch;
+    assert!(live_epoch > 1, "the live epoch is {live_epoch}");
     row.owner_epoch = 1;
     row.member_id = "a-member-that-is-gone".to_owned();
     assert!(older.insert_remote_instance(&row).await.unwrap());
@@ -185,7 +188,15 @@ async fn restored(f: &Fixture, live: &HubStore, older: &HubStore) {
         .await
         .unwrap()
         .unwrap();
-    assert!(now.owner_epoch > 1);
+    // Above what the agent has seen, not only above the restored row's:
+    // an agent refuses an epoch that is not higher than its highest.
+    assert!(
+        now.owner_epoch > live_epoch,
+        "the epoch {} is not above the agent's {live_epoch}",
+        now.owner_epoch
+    );
+    assert_eq!(now.member_id, b.remote().config().member_id);
+    assert!(b.probe(&i, &ready_check()).await.passed());
     b.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
 

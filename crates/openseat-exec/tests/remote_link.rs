@@ -6,7 +6,7 @@
 
 use openseat_agent::AgentConfig;
 use openseat_exec::remote::authority::{AuthorityKey, HubCertSpec};
-use openseat_exec::remote::link::{AgentLink, LinkError, LinkParams, error_code};
+use openseat_exec::remote::link::{AgentLink, BRIEF, LinkError, LinkParams, brief, error_code};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,7 @@ const INSTALLATION: &str = "install-link";
 const MEMBER: &str = "member-a";
 
 struct Rig {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     authority: AuthorityKey,
     agent: openseat_agent::RunningAgent,
     proxy_port: u16,
@@ -47,7 +47,7 @@ async fn rig() -> Rig {
     cfg.proxy_hub_wait = Duration::from_secs(5);
     let agent = openseat_agent::start(cfg).await.unwrap();
     Rig {
-        _dir: dir,
+        dir,
         authority,
         agent,
         proxy_port,
@@ -183,4 +183,108 @@ async fn an_authority_taken_back_from_its_parts_is_accepted_by_running_agents() 
     assert_eq!(link.report()["instance"], INSTANCE);
     drop(link);
     r.agent.stop().await;
+}
+
+/// The launcher's side of the agent's socket: connected, and silent after
+/// what the test makes it say.
+async fn launcher(r: &Rig) -> tokio::net::UnixStream {
+    use openseat_shim::wire::{self, Frame};
+    let mut s = tokio::net::UnixStream::connect(r.dir.path().join("agent.sock"))
+        .await
+        .unwrap();
+    openseat_agent::launcher::write_frame(
+        &mut s,
+        &Frame::Hello {
+            version: wire::VERSION,
+            pid: 1,
+        },
+    )
+    .await
+    .unwrap();
+    s
+}
+
+/// The agent sends what it has to say right after its `report`: the
+/// workload's `started`, replayed to every newly admitted connection
+/// (C65 (5)). Whoever asks for the connection's messages later is still
+/// given it, and so is everyone who asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_agent_says_right_after_its_report_is_not_lost_to_a_later_reader() {
+    let r = rig().await;
+    let mut l = launcher(&r).await;
+    openseat_agent::launcher::write_frame(&mut l, &openseat_shim::wire::Frame::Started { pid: 42 })
+        .await
+        .unwrap();
+    // The agent has taken it when a connection is told of it.
+    let first = AgentLink::connect(params(&r, &r.authority)).await.unwrap();
+    let mut seen = first.events();
+    let m = tokio::time::timeout(Duration::from_secs(10), seen.recv())
+        .await
+        .expect("the agent says `started`")
+        .unwrap();
+    assert_eq!(m["type"], "started", "{m:?}");
+    // A new connection: the replay follows the report at once, and nobody
+    // reads the connection's messages for a while.
+    let link = AgentLink::connect(params(&r, &r.authority)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for reader in 0..2 {
+        let mut events = link.events();
+        let m = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("reader {reader}: `started` was lost"))
+            .unwrap();
+        assert_eq!(m["type"], "started", "reader {reader}: {m:?}");
+    }
+    drop((first, link));
+    r.agent.stop().await;
+}
+
+/// What is under way on a connection: a request that waits for its answer
+/// and a stream that is open both count, so that a connection that is
+/// being replaced is not closed under either (C51).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_waits_and_an_open_stream_count_as_under_way() {
+    let r = rig().await;
+    let _l = launcher(&r).await;
+    let link = Arc::new(AgentLink::connect(params(&r, &r.authority)).await.unwrap());
+    assert_eq!((link.busy(), link.open_streams()), (0, 0));
+    // The launcher never answers the stop: the request waits.
+    let asking = {
+        let link = link.clone();
+        tokio::spawn(async move {
+            link.request(
+                json!({"type": "stop", "grace_ms": 5000}),
+                Duration::from_millis(800),
+            )
+            .await
+        })
+    };
+    until("the request is counted", || link.busy() == 1).await;
+    assert_eq!(link.open_streams(), 0, "a request is no relayed stream");
+    let relay = link.open_relay().await.expect("a stream");
+    assert_eq!((link.busy(), link.open_streams()), (2, 1));
+    assert_eq!(asking.await.unwrap(), Err(LinkError::Timeout));
+    assert_eq!((link.busy(), link.open_streams()), (1, 1));
+    drop(relay);
+    assert_eq!((link.busy(), link.open_streams()), (0, 0));
+    r.agent.stop().await;
+}
+
+/// An agent's text is cut to what a row and a log line hold, at a
+/// character, and loses its control characters.
+#[test]
+fn an_agents_text_is_cut_at_a_character_and_loses_its_control_characters() {
+    assert_eq!(brief("as it is", BRIEF), "as it is");
+    assert_eq!(brief("a\nb\u{1b}[31mc\0", BRIEF), "a b [31mc ");
+    let long = "é".repeat(1 << 20);
+    let cut = brief(&long, BRIEF);
+    assert!(cut.len() <= BRIEF, "{}", cut.len());
+    assert!(cut.ends_with('…') && cut.starts_with("ééé"));
+    assert!(cut.chars().count() > 100);
+    // Never inside a character, whatever the limit.
+    for max in 3..12 {
+        let cut = brief("aé€𝄞aé€𝄞", max);
+        assert!(cut.len() <= max, "{max}: {cut}");
+    }
+    assert_eq!(brief("abc", 3), "abc");
 }

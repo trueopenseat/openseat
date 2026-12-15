@@ -516,6 +516,11 @@ where
     boxed(races::one_rebuild_of_many_started_at_once, &open().await).await;
     boxed(races::backends_recorded_at_once, &open().await).await;
     boxed(remote::two_takes_at_once_have_one_winner, &open().await).await;
+    boxed(
+        remote::a_close_among_other_changes_at_once_leaves_the_row_closed,
+        &open().await,
+    )
+    .await;
     boxed(images::container_uids_are_the_lowest_free, &open().await).await;
     boxed(
         images::a_deleted_space_s_id_is_held_until_it_is_released,
@@ -560,6 +565,11 @@ where
     )
     .await;
     boxed(remote::a_member_s_pod_is_one_row, &open().await).await;
+    boxed(
+        remote::each_change_has_its_condition_and_a_closed_row_is_final,
+        &open().await,
+    )
+    .await;
     boxed(members::one_member_from_join_to_leave, &open().await).await;
     boxed(
         members::fingerprints_are_recorded_after_the_join,

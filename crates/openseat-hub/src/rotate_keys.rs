@@ -190,7 +190,7 @@ async fn authority_steps(
     args: AuthorityArgs,
 ) -> Result<String, String> {
     use openseat_exec::remote::authority::AuthorityKey;
-    use openseat_exec::remote::rotation::{unconfirmed_connection, unconfirmed_trust};
+    use openseat_exec::remote::rotation::{not_only, unconfirmed_connection, unconfirmed_trust};
     use openseat_store::repo::RemoteRepo;
     let dir = &config.server.keys_dir;
     let set = agent_authority::load_or_create(dir)?;
@@ -206,16 +206,10 @@ async fn authority_steps(
     };
     let mut out = String::new();
     let mut set = set;
-    // After a compromise the three steps run at once; a rotation that was
-    // under way goes on from where it stood, so that the authority that is
-    // dropped is the old one.
-    let steps: Vec<u8> = if !args.compromised {
-        vec![args.step.unwrap_or(1)]
-    } else if set.entries().len() > 1 && set.signing_index() != 0 {
-        vec![3]
-    } else {
-        vec![1, 2, 3]
-    };
+    if args.compromised {
+        return compromised(dir, store, &set, &rows).await;
+    }
+    let steps: Vec<u8> = vec![args.step.unwrap_or(1)];
     for step in steps {
         match step {
             1 => {
@@ -256,7 +250,7 @@ async fn authority_steps(
                         missing.len(),
                         names(&missing)
                     );
-                    return Err(if args.replace || args.compromised {
+                    return Err(if args.replace {
                         no_cluster(&what)
                     } else {
                         format!("{what} Start the Hub so that it reaches them, or give --replace.")
@@ -273,7 +267,31 @@ async fn authority_steps(
                 ));
             }
             _ => {
-                if set.entries().len() < 2 || set.signing_index() == 0 {
+                if set.entries().len() < 2 {
+                    // Step 3 again, after a Hub has run: the instances
+                    // whose agent has not confirmed that it dropped the
+                    // old authority are named, for as long as there are
+                    // any. An agent that keeps an authority the Hub has
+                    // dropped still accepts whoever holds that key.
+                    let only = set.signing().fingerprint().to_owned();
+                    let kept = not_only(&rows, &only);
+                    if kept.is_empty() {
+                        return Err(
+                            "step 3 is refused: there is one authority, and no instance is \
+                             recorded as trusting another; run step 1 to begin a rotation"
+                                .into(),
+                        );
+                    }
+                    return Err(format!(
+                        "Step 3 is not finished: {} instance(s) have not confirmed that they \
+                         trust {only} alone: {}. Start the Hub so that it reaches them; one \
+                         that does not confirm is to be stopped, and is replaced by a step 3 \
+                         with --replace on a Hub that runs.",
+                        kept.len(),
+                        names(&kept)
+                    ));
+                }
+                if set.signing_index() == 0 {
                     return Err(
                         "step 3 is refused: the new authority does not sign yet; run step 2".into(),
                     );
@@ -287,7 +305,7 @@ async fn authority_steps(
                         missing.len(),
                         names(&missing)
                     );
-                    return Err(if args.replace || args.compromised {
+                    return Err(if args.replace {
                         no_cluster(&what)
                     } else {
                         format!(
@@ -301,10 +319,75 @@ async fn authority_steps(
                 agent_authority::save(dir, &set)?;
                 out.push_str(&format!(
                     "Step 3: the old authority is dropped from the keys. A Hub that starts drops \
-                     it from every agent, which closes the connections it issued. {new} remains.\n"
+                     it from every agent, which closes the connections it issued. {new} remains. \
+                     Run step 3 again afterwards: it names every instance whose agent has not \
+                     confirmed the drop.\n"
                 ));
             }
         }
+    }
+    Ok(out)
+}
+
+/// `--compromised` with the Hub stopped (C27, C51). Whoever holds a stolen
+/// key is shut out only by an authority that did not exist when the key
+/// was taken, so one is always made, and every earlier one is dropped: a
+/// rotation that was under way does not shorten this, since its new
+/// authority may have been taken with the old.
+///
+/// The agents of the open instances trust the earlier authorities and
+/// cannot be told otherwise from here, so none of them can be shown clean:
+/// every one is recorded as ending for `backend.authority_rotated` before
+/// the keys change, and the Hub that starts deletes its pod. All of it or
+/// nothing: when a row cannot be written the keys stay as they were, and
+/// the command is run again.
+async fn compromised(
+    dir: &std::path::Path,
+    store: &HubStore,
+    set: &openseat_exec::remote::authority::AuthoritySet,
+    rows: &[openseat_types::remote::RemoteInstance],
+) -> Result<String, String> {
+    use openseat_exec::remote::authority::{AuthorityKey, AuthoritySet};
+    use openseat_exec::remote::machine::reason;
+    use openseat_store::repo::RemoteRepo;
+    use openseat_types::remote::{RemoteChange, RemoteState};
+    let key = AuthorityKey::generate("openseat agent authority").map_err(|e| e.to_string())?;
+    let new = key.fingerprint().to_owned();
+    let dropped = set.fingerprints().join(", ");
+    let mut ended = Vec::new();
+    for row in rows.iter().filter(|r| r.state != RemoteState::Closed) {
+        let ending = RemoteChange::Stopping {
+            reason: Some(reason::AUTHORITY_ROTATED.to_owned()),
+            detail: Some("the authority of its agent was compromised".to_owned()),
+        };
+        // `false` is a row that is being stopped already, or was closed
+        // meanwhile: its pod is deleted all the same.
+        store
+            .change_remote_instance(&row.id, &row.member_id, row.owner_epoch, &ending)
+            .await
+            .map_err(|e| {
+                format!(
+                    "instance {} could not be recorded as ending ({e}); the keys were not \
+                     changed. Run the command again.",
+                    row.id
+                )
+            })?;
+        ended.push(row.id.to_string());
+    }
+    agent_authority::save(dir, &AuthoritySet::single(key))?;
+    let mut out = format!(
+        "Made the authority {new} and dropped every earlier one ({dropped}). The Hub signs \
+         with {new} alone.\n"
+    );
+    if !ended.is_empty() {
+        out.push_str(&format!(
+            "{} open instance(s) run agents that trust a dropped authority and are recorded as \
+             ending (backend.authority_rotated): {}. The Hub that starts deletes their pods and \
+             starts them again when they are next used. Until it has, whoever holds a dropped \
+             key can still reach those pods: start the Hub now, or delete the pods yourself.\n",
+            ended.len(),
+            ended.join(", ")
+        ));
     }
     Ok(out)
 }

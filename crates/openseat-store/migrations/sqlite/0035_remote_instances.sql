@@ -17,7 +17,8 @@
 -- authorities the Hub knows it holds (fingerprints, comma-separated) and
 -- the authority of the Hub certificate of the last connection the agent
 -- accepted: what `rotate-keys` reads before it drops an authority (C27,
--- C51).
+-- C51). `reason` is a code of §6 and nothing else, so that it can be
+-- compared; `reason_detail` is what an operator reads beside it.
 CREATE TABLE remote_instances (
     id TEXT NOT NULL,
     backend TEXT NOT NULL,
@@ -46,6 +47,7 @@ CREATE TABLE remote_instances (
     ended_at INTEGER,
     finish TEXT,
     reason TEXT,
+    reason_detail TEXT,
     PRIMARY KEY (id)
 ) STRICT;
 CREATE INDEX remote_instances_holder ON remote_instances (backend, member_id);

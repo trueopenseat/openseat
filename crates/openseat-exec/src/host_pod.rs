@@ -65,6 +65,10 @@ pub struct Faults {
     pub unschedulable: Option<String>,
     /// Deletes fail as an API that cannot be reached.
     pub fail_delete: bool,
+    /// The pod is admitted as planned, and a container is added to it
+    /// right after: the create call's answer does not show it, every later
+    /// look at the pod does.
+    pub add_container_after_admission: bool,
 }
 
 struct Entry {
@@ -450,6 +454,9 @@ impl Cluster for HostPodCluster {
                 return Err(ClusterError::Exists);
             }
             let pod = self.make(plan).await?;
+            if faults.add_container_after_admission {
+                self.inject_container(&plan.name, "added-later");
+            }
             if faults.lose_next_create_answer {
                 lock(&self.state).faults.lose_next_create_answer = false;
                 return Err(ClusterError::Unavailable("the answer was lost".into()));
@@ -578,7 +585,9 @@ impl HostPodBackend {
         lock(&self.relays)
     }
 
-    fn plan(&self, spec: &InstanceSpec) -> PodPlan {
+    /// The pod this kind plans for an instance: what `start` gives the
+    /// machine. Tests change it to plan what the pod will not be.
+    pub fn pod_plan(&self, spec: &InstanceSpec) -> PodPlan {
         let uid = rustix::process::getuid().as_raw();
         let id = &spec.instance_id;
         PodPlan {
@@ -625,7 +634,7 @@ impl Backend for HostPodBackend {
         self.inner.prepare(spec, log).await
     }
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
-        let plan = self.plan(&spec);
+        let plan = self.pod_plan(&spec);
         let id = spec.instance_id.clone();
         self.remote.start(&spec, plan).await?;
         Ok(InstanceRef::new(id))

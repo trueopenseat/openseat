@@ -1072,16 +1072,32 @@ them.
 | --- | --- | --- |
 | 1 | Makes the new authority and keeps it beside the old one. The Hub that starts sends its certificate to every agent that answers. Repeating it changes nothing. | When the new authority already signs. |
 | 2 | The Hub signs with the new authority and keeps the old one trusted. The Hub that starts opens a connection under the new one to every instance. | While an open instance has not confirmed the new authority; they are named. |
-| 3 | Drops the old authority from the keys. The Hub that starts drops it from every agent, over a connection under the new one, and the agent closes the connections the old one issued. | While an open instance has no connection under the new authority; they are named. |
+| 3 | Drops the old authority from the keys. The Hub that starts drops it from every agent, over a connection under the new one, and the agent closes the connections the old one issued. Run it again afterwards: until every agent has confirmed that it trusts the new authority alone, it names the instances that have not and exits with an error. | While an open instance has no connection under the new authority; they are named. |
 
 "Open instance" is every row of `remote_instances` that is not closed,
 whichever member holds it. `--replace` restarts the instances that have
 not confirmed, as a redeployment does, which ends their sessions; `--now`
 ends the exchanges that connections of the dropped authority still carry.
-`--compromised` is for an authority whose key was stolen: it runs the
-three steps at once with `--replace` and `--now`, and a rotation that
-was under way goes on from step 3. Until it has run, the stolen key can
-open connections to agents.
+
+An agent that keeps an authority the Hub has dropped still accepts
+whoever holds that authority's key, so step 3 is finished only when no
+instance is named. An agent names the authorities it trusts in every
+answer to a connection and to a change of them; one that names an
+authority the Hub did not give it has its pod deleted
+(`backend.pod_mutated`).
+
+`--compromised` is for an authority whose key was stolen. It always makes
+a new authority and drops every earlier one, also the newer one of a
+rotation that was under way, since that key may have been taken with the
+old one. With the Hub stopped no agent can be shown to trust the new
+authority alone, so every open instance is recorded as ending with the
+reason `backend.authority_rotated` and named; the Hub that starts deletes
+their pods, which ends their sessions, and they start again when they are
+next used. This is done before the keys change: when an instance cannot
+be recorded, the keys stay as they were and the command is run again.
+Until the Hub has started and deleted the pods, the stolen key can still
+open connections to their agents: start the Hub at once, or delete the
+pods yourself.
 
 In this release the Hub has no kind that makes content pods, so no
 instance is open and `--replace` has nothing to restart: with an open

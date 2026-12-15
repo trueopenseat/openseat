@@ -245,6 +245,20 @@ impl Trust {
         self.list.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
+    /// The fingerprints of the authorities held, sorted: what the agent
+    /// tells the Hub it trusts, so that the Hub sees one it did not give.
+    pub fn fingerprints(&self) -> Vec<String> {
+        let mut all: Vec<String> = self
+            .list
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|a| a.fingerprint.clone())
+            .collect();
+        all.sort();
+        all
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
