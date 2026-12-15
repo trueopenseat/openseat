@@ -23,9 +23,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openseat_exec::backend::{
-    Backend, BoxStream, Capabilities, Check, EnvironmentRef, EnvironmentSpec, Established,
-    FoundImage, HubSocketPlace, InstanceRef, LastEstablished, ListedInstance, LogSink, ProbeResult,
-    Protection, RunRef, Status,
+    Backend, BoxStream, Capabilities, Check, DeadlineSet, EnvironmentRef, EnvironmentSpec,
+    Established, FoundImage, HubSocketPlace, InstanceRef, LastEstablished, ListedInstance, LogSink,
+    ProbeResult, Protection, RunRef, Status,
 };
 use openseat_exec::conformance::protections::{self, Outcome};
 use openseat_exec::conformance::{Harness, lifecycle};
@@ -171,8 +171,34 @@ impl Backend for WithImage {
     async fn images(&self) -> Result<Vec<FoundImage>> {
         self.inner.images().await
     }
+    async fn images_listed(&self) -> Result<Vec<FoundImage>> {
+        self.inner.images_listed().await
+    }
     async fn unreadable_notes(&self) -> Vec<String> {
         self.inner.unreadable_notes().await
+    }
+    // The trait answers these three for a kind that has no moving
+    // deadline; the kind's own answers are what the suite is to judge.
+    async fn move_run_deadline(
+        &self,
+        run: &RunRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<DeadlineSet> {
+        self.inner.move_run_deadline(run, deadline, grace).await
+    }
+    async fn move_instance_deadline(
+        &self,
+        instance: &InstanceRef,
+        deadline: Duration,
+        grace: Duration,
+    ) -> Result<DeadlineSet> {
+        self.inner
+            .move_instance_deadline(instance, deadline, grace)
+            .await
+    }
+    fn deadline_before_start(&self, instance: &InstanceId, deadline: Duration, grace: Duration) {
+        self.inner.deadline_before_start(instance, deadline, grace);
     }
 }
 
@@ -212,29 +238,7 @@ impl Real {
         {
             podman.accept_version = Some(version);
         }
-        let settings = Settings {
-            name: entry.name.clone(),
-            podman,
-            images: config.images.clone(),
-            layout: openseat_exec::kinds::layout(&config),
-            bundle_limits: openseat_shim::Limits {
-                max_bytes: config.limits.bundle_size.as_bytes(),
-                max_entries: u64::from(config.limits.bundle_files),
-                max_depth: openseat_shim::DEPTH_CEILING,
-            },
-            keys_dir: config.server.keys_dir.clone(),
-            observe: false,
-            builds: openseat_exec::env::BuildSettings {
-                backend: "podman".into(),
-                allowed_hosts: config.repositories.allowed_hosts.clone(),
-                timeout: config.builds.timeout.as_std(),
-                ..openseat_exec::env::BuildSettings::default()
-            },
-            slots: openseat_exec::env::BuildSlots::new(2),
-            build_limits: openseat_exec::podman::kind::build_limits(&config.builds),
-            output_limits: openseat_exec::runs::OutputLimits::default(),
-            run_log_limit: openseat_types::spec::RUN_LOG_LIMIT,
-        };
+        let settings = settings_of(&config, entry.name.clone(), podman);
         assert!(
             !settings.images.is_empty(),
             "the configuration has no [[images]] entry"
@@ -270,6 +274,132 @@ impl Real {
             image: self.settings.images[0].reference.clone(),
         }
     }
+}
+
+/// The kind's settings, from a Hub configuration and its `podman` entry.
+fn settings_of(
+    config: &HubConfig,
+    name: String,
+    podman: openseat_types::config::PodmanConfig,
+) -> Settings {
+    Settings {
+        name,
+        podman,
+        images: config.images.clone(),
+        layout: openseat_exec::kinds::layout(config),
+        bundle_limits: openseat_shim::Limits {
+            max_bytes: config.limits.bundle_size.as_bytes(),
+            max_entries: u64::from(config.limits.bundle_files),
+            max_depth: openseat_shim::DEPTH_CEILING,
+        },
+        keys_dir: config.server.keys_dir.clone(),
+        observe: false,
+        builds: openseat_exec::env::BuildSettings {
+            backend: "podman".into(),
+            allowed_hosts: config.repositories.allowed_hosts.clone(),
+            timeout: config.builds.timeout.as_std(),
+            ..openseat_exec::env::BuildSettings::default()
+        },
+        slots: openseat_exec::env::BuildSlots::new(2),
+        build_limits: openseat_exec::podman::kind::build_limits(&config.builds),
+        output_limits: openseat_exec::runs::OutputLimits::default(),
+        run_log_limit: openseat_types::spec::RUN_LOG_LIMIT,
+    }
+}
+
+/// The wrapper passes the moving deadline on to the kind. No Podman is
+/// needed: the kind answers from the unit's Hub socket directory alone,
+/// which the test makes with the note a start leaves in it. The trait
+/// answers `NotGoing` for a kind that does not say otherwise, so a wrapper
+/// without these methods says that nothing is armed while the kind's
+/// capabilities say that a deadline moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wrapper_passes_a_moving_deadline_on_to_the_kind() {
+    const CONFIG: &str = r#"
+[server]
+hub_host = "hub.example.com"
+
+[content]
+mode = "subdomain"
+domain = "example-apps.com"
+
+[[interpreters.python]]
+version = "3.12"
+path = "/usr/bin/python3.12"
+
+[[backends]]
+name = "default"
+kind = "systemd"
+default = true
+
+[[backends]]
+name = "containers"
+kind = "podman"
+
+[[images]]
+name = "default"
+reference = "localhost/openseat/python:2026-11"
+[[images.python]]
+version = "3.12"
+path = "/usr/bin/python3.12"
+"#;
+    let config = HubConfig::parse(CONFIG).expect("the configuration is valid");
+    let entry = config
+        .backends
+        .iter()
+        .find(|b| b.kind == BackendKind::Podman)
+        .expect("a `podman` entry");
+    let settings = settings_of(
+        &config,
+        entry.name.clone(),
+        entry.podman_settings().expect("the entry's settings"),
+    );
+    let root = tempfile::tempdir().unwrap();
+    let mut host = openseat_exec::podman::check::Host::installed();
+    host.trees = openseat_types::podman::Trees::at(&root.path().join("d"), &root.path().join("r"));
+    let run_h = host.trees.run_h.clone();
+    let records = Arc::new(MemoryRecords::new());
+    let backend = WithImage {
+        inner: PodmanBackend::new(settings.clone(), host, records.clone()),
+        records,
+        image: settings.images[0].reference.clone(),
+    };
+    assert!(backend.capabilities().moving_deadline);
+
+    // A unit's Hub socket directory as a start leaves it.
+    let unit = || {
+        let id = InstanceId::new();
+        let dir = run_h.join(id.as_str());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("deadline-read"), b"").unwrap();
+        (id, dir)
+    };
+    let ahead = Duration::from_secs(1_000_000);
+    let grace = Duration::from_secs(5);
+
+    let (id, dir) = unit();
+    let run = RunRef {
+        run_id: openseat_types::id::RunId::new(),
+        instance_id: id,
+    };
+    assert_eq!(
+        backend.move_run_deadline(&run, ahead, grace).await.unwrap(),
+        DeadlineSet::Armed
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("deadline")).unwrap(),
+        "boottime 1000000\n"
+    );
+
+    let (id, dir) = unit();
+    assert_eq!(
+        backend
+            .move_instance_deadline(&InstanceRef::new(id), ahead, grace)
+            .await
+            .unwrap(),
+        DeadlineSet::Armed
+    );
+    assert!(dir.join("deadline").exists());
 }
 
 /// [4.3-F] The conformance suite passes, `protections` included: every

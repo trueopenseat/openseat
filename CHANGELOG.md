@@ -1688,6 +1688,16 @@ schedule. `openseat-hub backup` does not include outputs.
 
 ### Fixed
 
+- The conformance suite on a real Podman failed its two cases of the moving
+  deadline (`ends_a_run_at_its_moving_deadline`, `RUN-DEADLINE`, and
+  `ends_an_instance_at_its_moving_deadline`) since the run's case was added
+  in piece 5.2c2. The fault was the test's, not the kind's: the wrapper
+  that names the image in each spec (`WithImage` of `podman_conformance`)
+  passed on the kind's capabilities, which say a deadline moves, and not
+  `move_run_deadline`, `move_instance_deadline` and `deadline_before_start`,
+  so the suite got the trait's answer for a kind without one, `NotGoing`,
+  and no deadline file was ever written. The wrapper passes them on, with
+  `images_listed`; a test that needs no Podman holds that it does.
 - The mail library `lettre` is 0.11.26, which mends five advisories
   (RUSTSEC-2026-0665 to 0669) published against 0.11.25.
 - Streamlit and the R types did not start under the packaged Hub: it runs
