@@ -2009,10 +2009,7 @@ impl Backends {
         self.housekeeping_where(|name| names.contains(name)).await
     }
 
-    async fn housekeeping_where(
-        &self,
-        wanted: impl Fn(&str) -> bool,
-    ) -> Vec<(String, Result<()>)> {
+    async fn housekeeping_where(&self, wanted: impl Fn(&str) -> bool) -> Vec<(String, Result<()>)> {
         let mut all = Vec::new();
         for named in self.named.iter().filter(|named| wanted(&named.name)) {
             let done = match self.may_begin("the backend's own clean-up", &named.name) {

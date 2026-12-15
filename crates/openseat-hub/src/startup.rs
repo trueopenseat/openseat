@@ -2385,10 +2385,8 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
             // The first pass a period after the start: the hourly clean-up
             // runs at once and does the same.
             let of_pods = of_pods(&app.config);
-            let mut pods = tokio::time::interval_at(
-                tokio::time::Instant::now() + PODS_PASS,
-                PODS_PASS,
-            );
+            let mut pods =
+                tokio::time::interval_at(tokio::time::Instant::now() + PODS_PASS, PODS_PASS);
             pods.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
