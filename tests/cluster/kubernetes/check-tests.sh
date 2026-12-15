@@ -14,17 +14,38 @@
 #
 # This script has not been run on a cluster yet: no cluster was at hand
 # when the piece was written. Each case says what it expects; a case that
-# fails on its first run may be the script's fault.
+# fails on its first run may be the script's fault. How it puts back what
+# it changes is tried without a cluster, against a stand-in for `kubectl`,
+# by `check-tests-selftest.sh` beside it.
 #
 # The cluster it is for: the one of `protections-tests.sh` (the chart
 # installed, the Hub's pod running, a `kubernetes` backend, the AppArmor
 # profile loaded and its nodes labelled, both images there).
 #
+# IT CHANGES THE CLUSTER, AND PUTS BACK WHAT IT CHANGED. For some cases it
+# removes, as an administrator, what constrains the content namespace:
+# the binding of the admission policy, the network policies. While one is
+# removed the namespace is not constrained. So:
+#
+# * every tool it needs is looked for before anything is changed;
+# * each object is saved, without the fields the server sets, before it
+#   is removed, and the script goes on only when the saved copy can be
+#   read back;
+# * whatever ends the script (its last line, a failed case that stops it,
+#   an unset variable, INT, TERM, HUP) runs the same last step, which puts
+#   back everything that is still owed;
+# * each object that is put back is read again and held against the saved
+#   copy (it is there, with the same `spec`); a label is put back to
+#   exactly what it was (a label that was not there is removed);
+# * where that fails the script stops at once, runs no other case, and
+#   prints `RESTORE FAILED` with what to do by hand and where the saved
+#   copies are. Its exit status is then 1.
+#
 # Faults of two sorts:
 #
 # * Those the script makes itself, as an administrator, and puts back:
 #   a rule removed, the network policies removed (the control run of the
-#   network probe), a namespace labelled for injection, a right given to
+#   network probe), a namespace labelled for injection, rights given to
 #   the Hub's account that the chart does not give.
 # * Those that are a state of the cluster or of the configuration, which
 #   whoever runs the script prepares and names in OPENSEAT_TEST_FAULTS, a
@@ -43,13 +64,20 @@
 #                    a node carries the profile's label and has not the
 #                    profile loaded; OPENSEAT_TEST_UNLOADED_NODE names it
 #   Without the variable the cluster is expected to be sound, and the
-#   first case expects `check` to succeed.
+#   first case expects `check` to succeed and to say "ready".
+#   For that the backend entry's `require` must leave out
+#   `survives_hub_restart` (the chart's `backend.extraBackendConfig`):
+#   this release has it pending for builds on a cluster, and `check`
+#   counts a required protection that is not present, whatever the
+#   cluster is like.
 #
 # What it needs
 #   KUBECONFIG  the cluster, with administrator rights.
-#   kubectl in PATH.
+#   kubectl and jq in PATH (and grep, sed, tr, cut, head, sort, mktemp,
+#   sleep).
 #   OPENSEAT_TEST_HUB_POD="<namespace>/<pod>"
-#               the Hub's pod.
+#               the Hub's pod. Its image must have `sh`, `find`, `sort`
+#               and `cksum`, as the chart's Hub image has.
 #   OPENSEAT_TEST_RELEASE
 #               the chart's full name (`<name>-content` is the binding of
 #               the admission policy and the Hub's role, `<name>` the
@@ -64,6 +92,11 @@
 #                             "openseat-hub check --config /etc/openseat/hub.toml").
 #   OPENSEAT_TEST_KEYS_DIR    the Hub's keys directory (default
 #                             /etc/openseat/keys).
+#   OPENSEAT_TEST_DATA_DIR    the Hub's data directory, the shared volume
+#                             (default /var/lib/openseat).
+#   OPENSEAT_TEST_SETTLE      seconds to wait after a rule, a policy or a
+#                             right was changed, for the cluster to act
+#                             on it (default 10).
 #   OPENSEAT_TEST_INDEX_IMAGE="<name of an entry>"
 #               an entry of `[[images]]` whose reference is an index
 #               digest: it must be accepted and its id shown.
@@ -72,10 +105,11 @@
 #
 # Not here, and why: what `check` says of each finding without a cluster
 # (a rule removed, a right too many, root squashing by the kubelet's
-# message, the profile as the cause, the control run, mount options) is
-# shown by `cargo test -p openseat-exec --features host-pod --test
-# kubernetes_protect --test kubernetes_probe_pods` and `cargo test -p
-# openseat-hub --test check_kubernetes --lib check`.
+# message, the profile as the cause, the control run, mount options, an
+# answer the cluster did not give) is shown by `cargo test -p
+# openseat-exec --features host-pod --test kubernetes_protect --test
+# kubernetes_probe_pods` and `cargo test -p openseat-hub --test
+# check_kubernetes --lib check`.
 set -u
 
 pass=0
@@ -86,21 +120,206 @@ bad() { printf 'FAIL %s: %s\n' "$1" "$2"; fail=$((fail + 1)); }
 skipped() { printf 'SKIP %s: %s\n' "$1" "$2"; skip=$((skip + 1)); }
 first_line() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
 
-undo=
-finish() {
-    # Whatever a case changed and did not put back.
-    [ -n "$undo" ] && eval "$undo" >/dev/null 2>&1
-    echo "SUMMARY: $pass passed, $fail failed, $skip skipped"
-    [ "$fail" -eq 0 ]
-    exit $?
-}
-trap 'finish' INT TERM
+# --- What is changed, and how it is put back ------------------------------------
+#
+# `owed` holds, newest last, one line for each change that is not put back
+# yet: the call that puts it back. `finish` runs what is left of it.
+work=
+owed=
+restore_failed=
+finished=
+completed=
+settle=${OPENSEAT_TEST_SETTLE:-10}
 
-command -v kubectl >/dev/null 2>&1 || { bad setup "kubectl is not in PATH"; finish; }
+# The fields the server sets: an object that carries them is refused when
+# it is created again.
+server_fields='del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp,
+    .metadata.generation, .metadata.managedFields, .metadata.selfLink,
+    .metadata.deletionTimestamp, .metadata.deletionGracePeriodSeconds, .status)'
+
+by_hand() { # what the administrator must do, since the script could not
+    restore_failed="${restore_failed}  $1
+"
+}
+
+kube_in() { # namespace-or-empty, then the arguments of kubectl
+    local ns=$1
+    shift
+    if [ -n "$ns" ]; then
+        kubectl -n "$ns" "$@"
+    else
+        kubectl "$@"
+    fi
+}
+
+# Saves one object without the server's fields. Fails, and nothing may
+# then be changed, unless the saved copy reads back as that object with a
+# `spec`.
+save_object() { # kind, name, file, [namespace]
+    local kind=$1 name=$2 file=$3 ns=${4:-} got
+    got=$(kube_in "$ns" get "$kind" "$name" -o json 2>/dev/null) || return 1
+    printf '%s\n' "$got" | jq "$server_fields" >"$file" 2>/dev/null || return 1
+    [ "$(jq -r '.metadata.name // empty' "$file" 2>/dev/null)" = "$name" ] || return 1
+    [ "$(jq -r '.spec | type' "$file" 2>/dev/null)" = object ] || return 1
+    [ "$(jq -r '.metadata | has("resourceVersion") or has("uid")' "$file" 2>/dev/null)" = false ]
+}
+
+# Whether the object is there now with the `spec` of the saved copy.
+same_spec() { # kind, name, file, [namespace]
+    local kind=$1 name=$2 file=$3 ns=${4:-} now saved
+    now=$(kube_in "$ns" get "$kind" "$name" -o json 2>/dev/null | jq -S -c '.spec' 2>/dev/null)
+    saved=$(jq -S -c '.spec' "$file" 2>/dev/null)
+    [ -n "$now" ] && [ "$now" != null ] && [ "$now" = "$saved" ]
+}
+
+# Puts one saved object back and reads it again. On failure it says what
+# to do by hand and fails.
+restore_object() { # kind, name, file, [namespace]
+    local kind=$1 name=$2 file=$3 ns=${4:-} try
+    for try in 1 2 3; do
+        kubectl apply -f "$file" >/dev/null 2>&1
+        if same_spec "$kind" "$name" "$file" "$ns"; then
+            return 0
+        fi
+        [ "$try" = 3 ] || sleep 2
+    done
+    by_hand "the $kind \`$name\`${ns:+ of the namespace \`$ns\`} is not there as it was: kubectl apply -f $file"
+    return 1
+}
+
+# A label of a namespace as it is: `absent`, or `value=<its value>`.
+# Nothing when the namespace cannot be read.
+label_state() { # namespace, key
+    kubectl get namespace "$1" -o json 2>/dev/null |
+        jq -r --arg k "$2" 'if ((.metadata.labels // {}) | has($k))
+            then "value=" + .metadata.labels[$k] else "absent" end' 2>/dev/null
+}
+
+# Puts a label back to exactly the state `label_state` gave: a label that
+# was not there is removed.
+restore_label() { # namespace, key, state
+    local ns=$1 key=$2 state=$3 how
+    case "$state" in
+        absent) how="$key-" ;;
+        value=*) how="$key=${state#value=}" ;;
+        *)
+            by_hand "the label \`$key\` of the namespace \`$ns\`: its state before was not read (\`$state\`)"
+            return 1
+            ;;
+    esac
+    if [ "$state" = absent ]; then
+        kubectl label namespace "$ns" "$how" >/dev/null 2>&1
+    else
+        kubectl label namespace "$ns" "$how" --overwrite >/dev/null 2>&1
+    fi
+    if [ "$(label_state "$ns" "$key")" = "$state" ]; then
+        return 0
+    fi
+    by_hand "the label \`$key\` of the namespace \`$ns\` is not as it was ($state): kubectl label namespace $ns $how$([ "$state" = absent ] || printf ' --overwrite')"
+    return 1
+}
+
+# Removes a role and its binding of one name that the script made, and
+# sees that both are gone.
+remove_right() { # namespace, name
+    local ns=$1 name=$2 left
+    kubectl -n "$ns" delete rolebinding "$name" --ignore-not-found >/dev/null 2>&1
+    kubectl -n "$ns" delete role "$name" --ignore-not-found >/dev/null 2>&1
+    left="$(kubectl -n "$ns" get rolebinding "$name" -o name 2>/dev/null)$(kubectl -n "$ns" get role "$name" -o name 2>/dev/null)"
+    if [ -z "$left" ]; then
+        return 0
+    fi
+    by_hand "a right the script gave the Hub's account is still there: kubectl -n $ns delete role,rolebinding $name"
+    return 1
+}
+
+owe() { # the call that puts a change back
+    owed="${owed}$1
+"
+}
+
+# Runs the newest call that is owed and takes it off the list. Fails when
+# what it puts back is not as it was.
+settle_newest() {
+    local call rest
+    call=$(printf '%s' "$owed" | sed -n '$p')
+    rest=$(printf '%s' "$owed" | sed '$d')
+    owed=${rest:+$rest
+}
+    [ -n "$call" ] || return 0
+    eval "$call"
+}
+
+# Puts back the newest change. Where that fails the script stops: no
+# other case runs on a cluster that is not as it was found.
+put_back() { # case, for the line that says so
+    if settle_newest; then
+        return 0
+    fi
+    bad "$1" "what the script changed could not be put back"
+    exit 1
+}
+
+# The last step, whatever ended the script. It runs once.
+finish() {
+    local status=$?
+    [ -z "$finished" ] || return 0
+    finished=1
+    trap - EXIT INT TERM HUP
+    while [ -n "$owed" ]; do
+        settle_newest || true
+    done
+    if [ -z "$completed" ] && [ "$status" -ne 0 ] && [ "$fail" -eq 0 ]; then
+        bad "the script ran to its end" "it stopped early with status $status; what it had changed was put back"
+    fi
+    if [ -n "$restore_failed" ]; then
+        fail=$((fail + 1))
+        echo "RESTORE FAILED: the cluster is NOT as this script found it. The content namespace may"
+        echo "be without a rule that constrains it. Put back by hand, now:"
+        printf '%s' "$restore_failed"
+        echo "The saved copies are kept in $work"
+    elif [ -n "$work" ]; then
+        rm -rf "$work"
+    fi
+    echo "SUMMARY: $pass passed, $fail failed, $skip skipped"
+    if [ "$fail" -eq 0 ]; then
+        exit 0
+    fi
+    exit 1
+}
+
+# For `check-tests-selftest.sh`: the functions above, and nothing run.
+if [ -n "${OPENSEAT_CHECK_TESTS_LIB:-}" ]; then
+    # shellcheck disable=SC2317
+    return 0 2>/dev/null || exit 0
+fi
+
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# --- Setup: everything that is needed, before anything is changed ----------------
+for tool in kubectl jq grep sed tr cut head sort mktemp sleep; do
+    command -v "$tool" >/dev/null 2>&1 || {
+        bad setup "$tool is not in PATH (nothing was changed)"
+        exit 1
+    }
+done
 for name in OPENSEAT_TEST_HUB_POD OPENSEAT_TEST_RELEASE OPENSEAT_TEST_CONTENT_NS; do
     eval "value=\${$name:-}"
-    [ -n "$value" ] || { bad setup "$name is not set"; finish; }
+    # shellcheck disable=SC2154
+    [ -n "$value" ] || {
+        bad setup "$name is not set"
+        exit 1
+    }
 done
+case "$settle" in
+    '' | *[!0-9]*)
+        bad setup "OPENSEAT_TEST_SETTLE is not a number of seconds"
+        exit 1
+        ;;
+esac
 hub_ns=${OPENSEAT_TEST_HUB_POD%%/*}
 hub_pod=${OPENSEAT_TEST_HUB_POD#*/}
 full=$OPENSEAT_TEST_RELEASE
@@ -108,8 +327,14 @@ ns=$OPENSEAT_TEST_CONTENT_NS
 backend=${OPENSEAT_TEST_BACKEND:-kubernetes}
 check=${OPENSEAT_TEST_CHECK:-openseat-hub check --config /etc/openseat/hub.toml}
 keys=${OPENSEAT_TEST_KEYS_DIR:-/etc/openseat/keys}
+data=${OPENSEAT_TEST_DATA_DIR:-/var/lib/openseat}
 faults=" ${OPENSEAT_TEST_FAULTS:-} "
 has_fault() { case "$faults" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+sa="system:serviceaccount:$hub_ns:$full"
+work=$(mktemp -d) || {
+    bad setup "no directory for the saved objects could be made"
+    exit 1
+}
 
 in_hub() { kubectl -n "$hub_ns" exec "$hub_pod" -c hub -- "$@"; }
 
@@ -123,7 +348,7 @@ run_check() {
 }
 # The problems of the last run.
 problems() { printf '%s\n' "$out" | grep 'PROBLEM'; }
-names() { # case, a pattern that a PROBLEM line must match
+names() { # case, a pattern that one PROBLEM line must match
     if problems | grep -Eq -- "$2"; then
         ok "$1"
     else
@@ -137,66 +362,150 @@ fails() { # case
         bad "$1" "the command succeeded"
     fi
 }
-
-# What must not change when `check` runs, as far as it can be seen from
-# outside while a Hub writes its own database: the files of the keys
-# directory (an agent authority that `check` made would be written
-# there), the time of the Hub's own record of the protections, and the
-# pods of the content namespace.
-keys_before=$(in_hub sh -c "ls -la '$keys' 2>/dev/null | cksum" 2>/dev/null)
-
-# 0. Setup: the command runs at all, and examines the backend.
-run_check
-case "$out" in
-    *"backend \`$backend\` (Kubernetes): NOT EXAMINED"*)
-        bad setup "check did not examine the backend: $(first_line "$(problems)")"
-        finish
-        ;;
-    *"backend \`$backend\` (Kubernetes)"*) ;;
-    *)
-        bad setup "check printed nothing of a backend \`$backend\` of kind kubernetes: $(first_line "$out")"
-        finish
-        ;;
-esac
-sound_out=$out
-sound_code=$code
-
-# 1. On a sound cluster `check` succeeds. With a fault of the cluster's
-#    state it fails and names the fault.
-if [ "$faults" = "  " ]; then
-    if [ "$sound_code" -eq 0 ] && ! problems >/dev/null; then
-        ok "check succeeds on a sound cluster"
-    else
-        bad "check succeeds on a sound cluster" "status $sound_code: $(first_line "$(problems)")"
-    fi
-else
-    fails "check fails with the faults \`${OPENSEAT_TEST_FAULTS}\`"
-fi
-
-# 2. What is said each time, whatever the cluster.
 said() { # case, a fixed string the output must hold
     case "$out" in
         *"$2"*) ok "$1" ;;
         *) bad "$1" "the output does not hold \`$2\`" ;;
     esac
 }
-said "the rule on ephemeral containers is shown as not probed" "not probed: the rule that refuses every ephemeral container"
-said "the NFS preconditions are shown as not verified" "not verified"
+one_line() { # case, then fixed strings that one line of the output must all hold
+    local what=$1 lines
+    shift
+    lines=$out
+    for word in "$@"; do
+        lines=$(printf '%s\n' "$lines" | grep -F -- "$word")
+    done
+    if [ -n "$lines" ]; then
+        ok "$what"
+    else
+        bad "$what" "no line of the output holds all of: $*"
+    fi
+}
+not_said() { # case, a fixed string the output must not hold
+    case "$out" in
+        *"$2"*) bad "$1" "the output holds \`$2\`" ;;
+        *) ok "$1" ;;
+    esac
+}
+
+# What must not change when `check` runs, as far as it can be seen from
+# outside while a Hub writes its own database and logs: the files of the
+# keys directory, each by name and content (an agent authority that
+# `check` made would be written there); the claims of user ids that a
+# check holds, in the Hub's directory of them on the volume (`check`
+# takes and gives back its own); the probes' directories on the volume;
+# the time of the Hub's own record of the protections; and the pods of
+# the content namespace.
+hub_tools=
+if in_hub sh -c 'command -v find >/dev/null && command -v sort >/dev/null && command -v cksum >/dev/null' >/dev/null 2>&1; then
+    hub_tools=1
+fi
+keys_now() { in_hub sh -c "find '$keys' -type f -exec cksum {} + 2>/dev/null | sort" 2>/dev/null; }
+# The claims of checks and the probes' directories that are there.
+left_now() {
+    in_hub sh -c "{ grep -l '^check:' '$data'/kubernetes-envs/uid-* 2>/dev/null; find '$data/envs' -maxdepth 1 -name 'check-*' 2>/dev/null; } | sort" 2>/dev/null
+}
+stored_case() { # case for the keys, case for what is left on the volume
+    if [ -z "$hub_tools" ]; then
+        skipped "$1" "the Hub's pod has no sh, find, sort and cksum to look with"
+        skipped "$2" "the Hub's pod has no sh, find, sort and cksum to look with"
+        return
+    fi
+    if [ "$keys_before" = "$(keys_now)" ]; then
+        ok "$1"
+    else
+        bad "$1" "a file of $keys was added, removed or changed"
+    fi
+    local left
+    left=$(left_now)
+    if [ -z "$left" ]; then
+        ok "$2"
+    else
+        bad "$2" "$(first_line "$left")"
+    fi
+}
+keys_before=
+[ -z "$hub_tools" ] || keys_before=$(keys_now)
+
+# 0. Setup: the command runs at all, and examines the backend.
+run_check
+case "$out" in
+    *"backend \`$backend\` (Kubernetes): NOT EXAMINED"*)
+        bad setup "check did not examine the backend: $(first_line "$(problems)")"
+        exit 1
+        ;;
+    *"backend \`$backend\` (Kubernetes)"*) ;;
+    *)
+        bad setup "check printed nothing of a backend \`$backend\` of kind kubernetes: $(first_line "$out")"
+        exit 1
+        ;;
+esac
+sound_out=$out
+sound_code=$code
+
+# 1. On a sound cluster `check` succeeds and says "ready". With a fault of
+#    the cluster's state it fails.
+if [ "$faults" = "  " ]; then
+    if [ "$sound_code" -eq 0 ] && ! problems >/dev/null &&
+        printf '%s\n' "$out" | grep -qx 'result: ready'; then
+        ok "check succeeds on a sound cluster and says ready"
+    else
+        bad "check succeeds on a sound cluster and says ready" "status $sound_code: $(first_line "$(problems)")"
+    fi
+    said "on a sound cluster a start of content is not refused" \
+        "a start of content is not refused by this kind"
+else
+    fails "check fails with the faults \`${OPENSEAT_TEST_FAULTS}\`"
+fi
+
+# 2. What is said each time, whatever the cluster.
+said "the rule on ephemeral containers is shown as not probed" \
+    "not probed: the rule that refuses every ephemeral container"
+said "the NFS precondition of the firewall is shown as not verified" \
+    "not probed: NFS precondition, not verified: a firewall on each node"
+said "the NFS precondition of the cluster-wide rule is shown as not verified" \
+    "not probed: NFS precondition, not verified: the chart's cluster-wide admission rule"
 said "traffic from nodes and host-network pods is stated, not claimed" \
     "not probed: connections from the cluster's nodes and from pods on the host network"
-said "the preview line names the cells owed" "PREVIEW"
-said "the user-id ranges are shown" "\`space_uids\`"
-said "the protections are shown by column" "fs_isolation: instances"
-said "the attempts are counted" "the Hub, with dry runs and probe pods, attempted"
-said "the Hub's account is refused reading secrets" "secrets"
-if printf '%s\n' "$out" | grep -q "backend \`$backend\`: the shared volume"; then
+said "the control run is said to be the administrator's" \
+    "not probed: the control run with the rules removed: \`check\` does not make it"
+said "the preview line names the cells owed" "warning: PREVIEW: this kind was tried on"
+one_line "the user-id ranges are shown" "\`space_uids\` " "\`build_uids\` "
+one_line "the protections are shown by column" "fs_isolation: instances " "; builds " "; runs "
+said "the attempts are counted" "probed now: the Hub, with dry runs and probe pods, attempted"
+said "check says that it probed now, and took no record" "backend \`$backend\`: probed now"
+one_line "the Hub's account is refused reading secrets, by a review of its own access" \
+    "refused, as they must be (" "get secrets in the content namespace" \
+    "list secrets in the content namespace"
+one_line "the Hub's account is refused exec, logs and the nodes" \
+    "refused, as they must be (" "create pods/exec in the content namespace" \
+    "get pods/log in the content namespace" "get nodes in the whole cluster"
+one_line "the Hub's account has the rights of the chart" \
+    "allowed, as they must be (" "create pods in the content namespace" \
+    "list networkpolicies in the content namespace"
+if printf '%s\n' "$out" | grep -qxF "backend \`$backend\`: the shared volume"; then
     ok "the volume has its section"
 else
     bad "the volume has its section" "no heading for the shared volume"
 fi
-# With the chart's rights the namespace's own labels are not read.
-said "the namespace's labels are said to be not read with the chart's rights" \
-    "has no right to read its namespace"
+# The namespace's own labels: read where the chart gives the right (it
+# does since the release that reads them), said as not read where not.
+# Asked by the request itself, which is a request in that namespace.
+reads_ns=no
+if [ "$(kubectl get namespace "$ns" --as="$sa" -o name 2>/dev/null)" = "namespace/$ns" ]; then
+    reads_ns=yes
+fi
+if [ "$reads_ns" = yes ]; then
+    one_line "the namespace's own labels are read with the chart's right" \
+        "get namespaces \`$ns\`" "allowed, as they must be ("
+    not_said "with the right, the labels are not said to be unread" "has no right to read its namespace"
+else
+    one_line "without the right the labels are said to be unread, with what gives it" \
+        "not probed: " "has no right to read its namespace" \
+        "kubectl -n $ns create role openseat-read-namespace --verb=get --resource=namespaces --resource-name=$ns"
+    skipped "with the right, the labels are not said to be unread" \
+        "the chart that is installed does not give the right to read the namespace"
+fi
 
 # 3. No probe pod is left, and nothing was stored.
 sleep 5
@@ -206,14 +515,11 @@ if [ -z "$left" ]; then
 else
     bad "no probe pod is left after check" "$(first_line "$left")"
 fi
-keys_after=$(in_hub sh -c "ls -la '$keys' 2>/dev/null | cksum" 2>/dev/null)
-if [ "$keys_before" = "$keys_after" ]; then
-    ok "check leaves the keys directory as it was"
-else
-    bad "check leaves the keys directory as it was" "its listing changed"
-fi
+stored_case "check leaves the keys directory as it was, file by file" \
+    "check leaves no claim of a user id and no probe's directory on the volume"
 # The record of the protections is the running Hub's: its time must be
-# the Hub's last probe, not this check's. `check` prints it.
+# the Hub's last probe, not this check's. `check` prints it. And a second
+# check probes again: it takes no record, its own or the Hub's.
 recorded=$(printf '%s\n' "$sound_out" | grep -m1 'protections last established by the Hub at')
 run_check
 again=$(printf '%s\n' "$out" | grep -m1 'protections last established by the Hub at')
@@ -224,133 +530,143 @@ elif [ "$recorded" = "$again" ]; then
 else
     bad "a second check reads the same record as the first" "\`$recorded\` then \`$again\`"
 fi
+said "a second check probes again" "probed now: the Hub, with dry runs and probe pods, attempted"
+not_said "a second check takes no record" "the protections the Hub recorded for this Hub and runtime are taken"
 
 # 4. A rule removed: named by what it leaves open, and check fails.
 binding="$full-content"
-saved=$(mktemp)
-put_back() { # kind, name, file, [namespace]
-    if command -v jq >/dev/null 2>&1; then
-        jq 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp,
-                .metadata.generation, .metadata.managedFields, .status)' "$3" \
-            | kubectl apply -f - >/dev/null 2>&1
-    else
-        kubectl create -f "$3" >/dev/null 2>&1
-    fi
-}
-if kubectl get validatingadmissionpolicybinding "$binding" -o json >"$saved" 2>/dev/null; then
-    undo="put_back x x $saved"
+saved="$work/binding.json"
+if save_object validatingadmissionpolicybinding "$binding" "$saved"; then
+    owe "restore_object validatingadmissionpolicybinding '$binding' '$saved'"
     kubectl delete validatingadmissionpolicybinding "$binding" >/dev/null 2>&1
     # Admission takes a moment to stop.
-    sleep 10
+    sleep "$settle"
     run_check
     names "a rule removed is named: the namespace is not constrained" \
-        'the content namespace is not constrained.*not in force: '
+        'the content namespace is not constrained: whoever can create pods there can read every space.s files \(not in force: '
+    names "with a rule removed check says that no content starts" \
+        'every start of content on this backend is refused now.*the content namespace is not constrained'
     fails "check fails with a rule removed"
-    if printf '%s\n' "$out" | grep -q 'fs_isolation: instances present'; then
-        bad "fs_isolation is not claimed with a rule removed" "it is shown as present"
+    if printf '%s\n' "$out" | grep -q 'fs_isolation: instances MISSING'; then
+        ok "fs_isolation is missing with a rule removed"
     else
-        ok "fs_isolation is not claimed with a rule removed"
+        bad "fs_isolation is missing with a rule removed" \
+            "$(first_line "$(printf '%s\n' "$out" | grep 'fs_isolation: instances')")"
     fi
-    put_back x x "$saved"
-    undo=
-    if kubectl get validatingadmissionpolicybinding "$binding" >/dev/null 2>&1; then
-        sleep 10
-    else
-        bad "the binding is put back" "it could not be created again from $saved: install the chart again"
-        finish
-    fi
+    put_back "the binding of the admission policy is put back"
+    ok "the binding of the admission policy is put back"
+    sleep "$settle"
 else
-    skipped "a rule removed is named" "no binding \`$binding\`"
+    skipped "a rule removed is named" "the binding \`$binding\` could not be saved, so it was not removed"
 fi
-rm -f "$saved"
 
 # 5. The control run of the network probe (C47): with the namespace's
 #    network policies removed, every connection the probe refuses must
 #    open. `check` cannot remove a rule, so the administrator's script
 #    does, and `check` says that this run is the control run. Not run
 #    where the plug-in enforces nothing: there every run is one.
-saved=$(mktemp)
 if has_fault no-plugin; then
-    names "without an enforcing plug-in the network rules are named" 'network'
-    if printf '%s\n' "$out" | grep -q 'network_policy: instances present'; then
-        bad "network_policy is not claimed without an enforcing plug-in" "it is shown as present"
-    else
-        ok "network_policy is not claimed without an enforcing plug-in"
-    fi
-elif kubectl -n "$ns" get networkpolicies.networking.k8s.io -o json >"$saved" 2>/dev/null \
-    && [ "$(kubectl -n "$ns" get networkpolicies.networking.k8s.io -o name 2>/dev/null | wc -l)" -gt 0 ]; then
-    undo="kubectl apply -f $saved"
-    kubectl -n "$ns" delete networkpolicies.networking.k8s.io --all >/dev/null 2>&1
-    sleep 10
     run_check
-    said "with the policies removed check says it is the control run" "this run is the control run of the network probe"
-    fails "check fails with the network policies removed"
-    control=$(printf '%s\n' "$out" | grep -m1 'control run of the network probe')
-    case "$control" in
-        *" 0 did not open"*) ok "in the control run every connection opened" ;;
-        *) bad "in the control run every connection opened" "$(first_line "$control")" ;;
-    esac
-    if command -v jq >/dev/null 2>&1; then
-        jq '.items |= map(del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp,
-                .metadata.generation, .metadata.managedFields, .status))' "$saved" \
-            | kubectl apply -f - >/dev/null 2>&1
+    if printf '%s\n' "$out" | grep -Eq '^ *network_policy: instances MISSING'; then
+        ok "without an enforcing plug-in network_policy is missing"
     else
-        kubectl apply -f "$saved" >/dev/null 2>&1
+        bad "without an enforcing plug-in network_policy is missing" \
+            "$(first_line "$(printf '%s\n' "$out" | grep 'network_policy: instances')")"
     fi
-    undo=
-    sleep 10
+    said "without an enforcing plug-in the default require refuses every deployment" \
+        "REQUIRED by isolation.require: every deployment is refused with \`isolation.protection_missing\`"
+    one_line "without an enforcing plug-in a connection that opened is listed" \
+        "(network_policy, Instances)"
+    fails "check fails without an enforcing plug-in"
 else
-    skipped "the control run of the network probe" "the content namespace has no network policy to remove"
+    policies=$(kubectl -n "$ns" get networkpolicies.networking.k8s.io -o json 2>/dev/null |
+        jq -r '.items[].metadata.name' 2>/dev/null)
+    saved_all=1
+    for policy in $policies; do
+        save_object networkpolicy "$policy" "$work/policy-$policy.json" "$ns" || saved_all=
+    done
+    if [ -z "$policies" ]; then
+        skipped "the control run of the network probe" "the content namespace has no network policy to remove"
+    elif [ -z "$saved_all" ]; then
+        skipped "the control run of the network probe" \
+            "a network policy could not be saved, so none was removed"
+    else
+        for policy in $policies; do
+            owe "restore_object networkpolicy '$policy' '$work/policy-$policy.json' '$ns'"
+            kubectl -n "$ns" delete networkpolicy "$policy" >/dev/null 2>&1
+        done
+        sleep "$settle"
+        run_check
+        said "with the policies removed check says it is the control run" \
+            "this run is the control run of the network probe"
+        fails "check fails with the network policies removed"
+        control=$(printf '%s\n' "$out" | grep -m1 'control run of the network probe')
+        case "$control" in
+            *" 0 did not open and 0 could not be judged"*) ok "in the control run every connection opened" ;;
+            *) bad "in the control run every connection opened" "$(first_line "$control")" ;;
+        esac
+        for policy in $policies; do
+            put_back "the network policies are put back"
+        done
+        ok "the network policies are put back"
+        sleep "$settle"
+    fi
 fi
-rm -f "$saved"
 
-# 6. A namespace labelled for injection (C45). The chart gives the Hub's
-#    account no right to read its namespace, so the label is named only
-#    where an administrator gave that right: the script gives it for the
-#    case and takes it away.
-role="openseat-check-tests-namespace"
-sa="system:serviceaccount:$hub_ns:$full"
-was=$(kubectl get namespace "$ns" -o jsonpath='{.metadata.labels.istio-injection}' 2>/dev/null)
-undo="kubectl label namespace $ns istio-injection=${was:-disabled} --overwrite; kubectl -n $ns delete role,rolebinding $role"
-kubectl label namespace "$ns" istio-injection=enabled --overwrite >/dev/null 2>&1
-run_check
-said "a label for injection is not looked for without the right, and that is said" \
-    "has no right to read its namespace"
-kubectl -n "$ns" create role "$role" --verb=get --resource=namespaces --resource-name="$ns" >/dev/null 2>&1
-kubectl -n "$ns" create rolebinding "$role" --role="$role" --serviceaccount="$hub_ns:$full" >/dev/null 2>&1
-if [ "$(kubectl auth can-i get namespace "$ns" --as="$sa" 2>/dev/null | head -n 1)" = yes ]; then
+# 6. A namespace labelled for injection (C45): named with its label, and
+#    check fails. The label is put back to what it was: where there was
+#    none, it is removed.
+was=$(label_state "$ns" istio-injection)
+if [ -z "$was" ]; then
+    skipped "a namespace labelled for injection is named with its label" \
+        "the namespace's labels could not be read, so none was changed"
+elif [ "$reads_ns" != yes ]; then
+    skipped "a namespace labelled for injection is named with its label" \
+        "the chart that is installed does not give the Hub's account the right to read the namespace"
+else
+    owe "restore_label '$ns' istio-injection '$was'"
+    kubectl label namespace "$ns" istio-injection=enabled --overwrite >/dev/null 2>&1
     run_check
+    # shellcheck disable=SC2016
     names "a namespace labelled for injection is named with its label" \
         'labelled for injection: the label `istio-injection: enabled`'
     fails "check fails on a namespace labelled for injection"
-else
-    skipped "a namespace labelled for injection is named with its label" \
-        "the account could not be given the right to read the namespace"
+    put_back "the namespace's label is put back"
+    ok "the namespace's label is put back to what it was ($was)"
 fi
-eval "$undo" >/dev/null 2>&1
-undo=
 
-# 7. A right the chart does not give: named, and check fails.
-role="openseat-check-tests-secrets"
-undo="kubectl -n $ns delete role,rolebinding $role"
-kubectl -n "$ns" create role "$role" --verb=list --resource=secrets >/dev/null 2>&1
-kubectl -n "$ns" create rolebinding "$role" --role="$role" --serviceaccount="$hub_ns:$full" >/dev/null 2>&1
-run_check
-names "a right to read secrets is named" 'has a right the chart does not give.*secrets'
-fails "check fails when the account can read secrets"
-eval "$undo" >/dev/null 2>&1
-undo=
+# 7. Rights the chart does not give: each named by its verb and its
+#    resource, and check fails. One right at a time, so that a right to
+#    `get` is not taken for one to `list`, nor `pods/exec` for `pods`.
+give_right() { # case, name, verb, resource, the words of the right
+    local role="openseat-check-tests-$2"
+    owe "remove_right '$ns' '$role'"
+    kubectl -n "$ns" create role "$role" --verb="$3" --resource="$4" >/dev/null 2>&1
+    kubectl -n "$ns" create rolebinding "$role" --role="$role" --serviceaccount="$hub_ns:$full" >/dev/null 2>&1
+    sleep 2
+    run_check
+    names "$1 is named" "has a right the chart does not give.*: $5 in the content namespace"
+    fails "check fails when the account has $1"
+    put_back "the right ($1) is taken away"
+}
+give_right "a right to list secrets" list-secrets list secrets 'list secrets'
+give_right "a right to get secrets" get-secrets get secrets 'get secrets'
+give_right "a right to run a command in a pod" exec create pods/exec 'create pods/exec'
+give_right "a right to read a pod's log" log get pods/log 'get pods/log'
 
 # 8. Images: an index digest is accepted and its id shown; the manifest
 #    of another architecture is named.
 run_check
-image_lines() { printf '%s\n' "$out" | grep -F "\`$1\`"; }
+image_lines() { printf '%s\n' "$out" | grep -F "  $1 ("; }
 if [ -n "${OPENSEAT_TEST_INDEX_IMAGE:-}" ]; then
     lines=$(image_lines "$OPENSEAT_TEST_INDEX_IMAGE")
     case "$lines" in
-        *PROBLEM*) bad "an index digest is accepted" "$(first_line "$lines")" ;;
-        *sha256:*) ok "an index digest is accepted and its id shown" ;;
-        *) bad "an index digest is accepted and its id shown" "no id in: $(first_line "$lines")" ;;
+        *PROBLEM*) bad "an index digest is accepted and its id shown" "$(first_line "$lines")" ;;
+        *) if printf '%s\n' "$lines" | grep -Eq 'usable, id sha256:[0-9a-f]{12},'; then
+            ok "an index digest is accepted and its id shown"
+        else
+            bad "an index digest is accepted and its id shown" "no id in: $(first_line "$lines")"
+        fi ;;
     esac
 else
     skipped "an index digest is accepted and its id shown" "OPENSEAT_TEST_INDEX_IMAGE is not set"
@@ -358,7 +674,8 @@ fi
 if has_fault other-arch; then
     names "a manifest of another architecture is named" 'backend\.image_wrong_platform'
     if [ -n "${OPENSEAT_TEST_OTHER_ARCH:-}" ]; then
-        names "the image of another architecture is named by its entry" "$OPENSEAT_TEST_OTHER_ARCH"
+        names "the image of another architecture is named by its entry" \
+            "PROBLEM: $OPENSEAT_TEST_OTHER_ARCH \(.*backend\.image_wrong_platform"
     fi
 else
     skipped "a manifest of another architecture is named" "the fault \`other-arch\` was not prepared"
@@ -366,12 +683,15 @@ fi
 
 # 9. The volume.
 if has_fault soft; then
+    # shellcheck disable=SC2016
     names "a mount with soft is named" 'NFS mounted with `soft`'
 else
     skipped "a mount with soft is named" "the fault \`soft\` was not prepared"
 fi
 if has_fault root-squash; then
     names "root squashing is named as the cause" 'the cause is root squashing'
+    names "with root squashing check says that no probe pod answered" \
+        'no probe pod answered, so no protection was probed'
     if printf '%s\n' "$out" | grep -q 'fs_isolation: instances present'; then
         bad "nothing is claimed of the volume with root squashing" "fs_isolation is shown as present"
     else
@@ -393,7 +713,8 @@ if has_fault profile-not-loaded; then
     names "a profile that is not loaded on a labelled node is named" \
         'could not run under the profile.*the profile is not loaded there though the node is labelled'
     if [ -n "${OPENSEAT_TEST_UNLOADED_NODE:-}" ]; then
-        names "the node without the profile is named" "$OPENSEAT_TEST_UNLOADED_NODE"
+        names "the node without the profile is named" \
+            "could not run under the profile.*$OPENSEAT_TEST_UNLOADED_NODE"
     else
         skipped "the node without the profile is named" "OPENSEAT_TEST_UNLOADED_NODE is not set"
     fi
@@ -402,7 +723,7 @@ else
         "the fault \`profile-not-loaded\` was not prepared"
 fi
 
-# 11. After everything: no probe pod is left, and the keys are as before.
+# 11. After everything: no probe pod is left, and nothing was stored.
 sleep 5
 left=$(kubectl -n "$ns" get pods -l openseat.io/kind=check -o name 2>&1)
 if [ -z "$left" ]; then
@@ -410,11 +731,8 @@ if [ -z "$left" ]; then
 else
     bad "no probe pod is left at the end" "$(first_line "$left")"
 fi
-keys_after=$(in_hub sh -c "ls -la '$keys' 2>/dev/null | cksum" 2>/dev/null)
-if [ "$keys_before" = "$keys_after" ]; then
-    ok "the keys directory is as it was at the end"
-else
-    bad "the keys directory is as it was at the end" "its listing changed"
-fi
+stored_case "the keys directory is as it was at the end, file by file" \
+    "no claim of a check's user id and no probe's directory is left at the end"
 
-finish
+completed=1
+exit 0

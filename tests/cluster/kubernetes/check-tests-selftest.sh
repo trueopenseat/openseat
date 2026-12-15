@@ -1,0 +1,385 @@
+#!/bin/bash
+# How `check-tests.sh` puts back what it changes on a cluster, tried
+# without a cluster: a stand-in for `kubectl` keeps a few objects in files
+# and answers as the API does where that decides the outcome (it sets
+# `uid` and `resourceVersion` on what it stores, and refuses to create an
+# object that carries them). `check` itself is not run: the stand-in's
+# `exec` prints a fixed text, so the cases of `check-tests.sh` pass or
+# fail as they may, and nothing here looks at them. What is looked at is
+# the state of the stand-in's cluster after the script ended, however it
+# ended.
+#
+#   PASS <case> / FAIL <case>: <what was seen>
+#   SUMMARY: <n> passed, <n> failed
+#
+# It needs bash, jq and the usual tools; no cluster, and no rights.
+#
+#   bash tests/cluster/kubernetes/check-tests-selftest.sh [<script>]
+#
+# `<script>` is the script to try (default: `check-tests.sh` beside this
+# file). Given another, only the cases that run a whole script are tried.
+set -u
+
+here=$(cd "$(dirname "$0")" && pwd)
+script=${1:-$here/check-tests.sh}
+whole_only=${1:+1}
+pass=0
+fail=0
+ok() { printf 'PASS %s\n' "$1"; pass=$((pass + 1)); }
+bad() { printf 'FAIL %s: %s\n' "$1" "$2"; fail=$((fail + 1)); }
+expect() { # case, whether it held (0), what was seen
+    if [ "$2" -eq 0 ]; then ok "$1"; else bad "$1" "$3"; fi
+}
+
+for tool in jq sed grep sort mktemp; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "FAIL setup: $tool is not in PATH"; exit 1; }
+done
+top=$(mktemp -d)
+trap 'rm -rf "$top"' EXIT
+jq_path=$(command -v jq)
+
+# --- The stand-in for kubectl ------------------------------------------------------
+mkdir -p "$top/bin"
+cat >"$top/bin/kubectl" <<'FAKE'
+#!/bin/bash
+# A stand-in for kubectl: objects are files of $OPENSEAT_FAKE_STATE/obj.
+state=$OPENSEAT_FAKE_STATE
+jq=$OPENSEAT_FAKE_JQ
+ns=_ out= file= label= overwrite= ignore= words=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n) ns=$2; shift ;;
+        -o) out=$2; shift ;;
+        -f) file=$2; shift ;;
+        -l) label=$2; shift ;;
+        -c) shift ;;
+        --overwrite) overwrite=1 ;;
+        --ignore-not-found) ignore=1 ;;
+        --) shift; break ;;
+        --*) ;;
+        *) words+=("$1") ;;
+    esac
+    shift
+done
+kind_of() { # a kind as it is written, to the one name the files use
+    local k=${1%%.*}
+    k=$(printf '%s' "$k" | tr 'A-Z' 'a-z')
+    case "$k" in networkpolicies) k=networkpolicy ;; namespaces) k=namespace ;; esac
+    printf '%s' "$k"
+}
+path_of() { printf '%s/obj/%s.%s.%s.json' "$state" "$1" "$2" "$3"; }
+changed() { printf '%s\n' "$*" >>"$state/calls"; }
+case "${words[0]:-}" in
+    exec)
+        if [ "${1:-}" = sh ]; then
+            exit 0
+        fi
+        # While the object named in `kill-when` is away, the script is
+        # sent the signal of `kill-signal`, once.
+        if [ -r "$state/kill-when" ] && [ ! -e "$state/killed" ]; then
+            if ! ls "$state/obj/$(cat "$state/kill-when")".* >/dev/null 2>&1; then
+                : >"$state/killed"
+                kill -s "$(cat "$state/kill-signal")" "$(cat "$state/script-pid")"
+            fi
+        fi
+        cat "$state/check-output"
+        exit 0
+        ;;
+    auth)
+        echo "${OPENSEAT_FAKE_CAN_I:-yes}"
+        ;;
+    get)
+        kind=$(kind_of "${words[1]}")
+        name=${words[2]:-}
+        [ "$kind" = namespace ] || [ "$kind" = validatingadmissionpolicybinding ] && [ -z "$label" ] && scope=_
+        scope=${scope:-$ns}
+        if [ -n "$label" ]; then
+            exit 0
+        fi
+        if [ -z "$name" ]; then
+            "$jq" -s '{items: .}' "$state/obj/$kind.$scope".*.json 2>/dev/null || echo '{"items": []}'
+            exit 0
+        fi
+        f=$(path_of "$kind" "$scope" "$name")
+        if [ ! -e "$f" ]; then
+            echo "Error from server (NotFound): $kind \"$name\" not found" >&2
+            exit 1
+        fi
+        if [ "$out" = name ]; then echo "$kind/$name"; else cat "$f"; fi
+        ;;
+    delete)
+        kind=$(kind_of "${words[1]}")
+        scope=$ns
+        [ "$kind" = validatingadmissionpolicybinding ] && scope=_
+        f=$(path_of "$kind" "$scope" "${words[2]}")
+        changed "delete $kind ${words[2]}"
+        if [ -e "$f" ]; then rm -f "$f"; elif [ -z "$ignore" ]; then exit 1; fi
+        ;;
+    apply)
+        changed "apply $file"
+        [ -z "${OPENSEAT_FAKE_APPLY_FAILS:-}" ] || { echo "error: the server is gone" >&2; exit 1; }
+        kind=$(kind_of "$("$jq" -r '.kind' "$file")")
+        name=$("$jq" -r '.metadata.name' "$file")
+        scope=$("$jq" -r '.metadata.namespace // "_"' "$file")
+        f=$(path_of "$kind" "$scope" "$name")
+        if [ ! -e "$f" ] && [ "$("$jq" -r '.metadata | has("resourceVersion") or has("uid")' "$file")" = true ]; then
+            echo "Error from server: resourceVersion should not be set on objects to be created" >&2
+            exit 1
+        fi
+        "$jq" '.metadata.uid = "u-2" | .metadata.resourceVersion = "22"' "$file" >"$f.new" && mv "$f.new" "$f"
+        ;;
+    label)
+        f=$(path_of namespace _ "${words[2]}")
+        how=${words[3]}
+        changed "label ${words[2]} $how"
+        case "$how" in
+            *=*)
+                key=${how%%=*} value=${how#*=}
+                if [ -z "$overwrite" ] && [ "$("$jq" -r --arg k "$key" '(.metadata.labels // {}) | has($k)' "$f")" = true ]; then
+                    echo "error: the label is there; --overwrite is false" >&2
+                    exit 1
+                fi
+                "$jq" --arg k "$key" --arg v "$value" '.metadata.labels[$k] = $v' "$f" >"$f.new" && mv "$f.new" "$f"
+                ;;
+            *-)
+                "$jq" --arg k "${how%-}" 'del(.metadata.labels[$k])' "$f" >"$f.new" && mv "$f.new" "$f"
+                ;;
+        esac
+        ;;
+    create)
+        kind=$(kind_of "${words[1]}")
+        changed "create $kind ${words[2]}"
+        printf '{"kind": "%s", "metadata": {"name": "%s", "namespace": "%s"}, "spec": {}}\n' \
+            "$kind" "${words[2]}" "$ns" >"$(path_of "$kind" "$ns" "${words[2]}")"
+        ;;
+    *)
+        echo "the stand-in for kubectl does not know: ${words[*]}" >&2
+        exit 2
+        ;;
+esac
+FAKE
+chmod +x "$top/bin/kubectl"
+
+# A cluster as the chart leaves it: the binding of the admission policy,
+# two network policies, the namespace without a label for injection.
+new_cluster() { # directory
+    rm -rf "$1"
+    mkdir -p "$1/obj"
+    : >"$1/calls"
+    cat >"$1/obj/validatingadmissionpolicybinding._.rel-content.json" <<'EOF'
+{"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicyBinding",
+ "metadata": {"name": "rel-content", "uid": "u-1", "resourceVersion": "11",
+   "creationTimestamp": "2020-01-01T00:00:00Z", "generation": 3,
+   "managedFields": [{"manager": "helm"}]},
+ "spec": {"policyName": "rel-content", "validationActions": ["Deny"],
+   "matchResources": {"namespaceSelector": {"matchLabels": {"openseat.io/part": "content"}}}}}
+EOF
+    for policy in deny-all agent; do
+        cat >"$1/obj/networkpolicy.content.$policy.json" <<EOF
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+ "metadata": {"name": "$policy", "namespace": "content", "uid": "u-$policy",
+   "resourceVersion": "12", "generation": 1},
+ "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"], "marker": "$policy"}}
+EOF
+    done
+    cat >"$1/obj/namespace._.content.json" <<'EOF'
+{"apiVersion": "v1", "kind": "Namespace",
+ "metadata": {"name": "content", "uid": "u-ns", "resourceVersion": "13",
+   "labels": {"openseat.io/part": "content", "pod-security.kubernetes.io/enforce": "restricted"}},
+ "spec": {"finalizers": ["kubernetes"]}, "status": {"phase": "Active"}}
+EOF
+    # shellcheck disable=SC2016
+    printf '%s\n' 'backend `kubernetes` (Kubernetes): the six protections' 'result: ready' >"$1/check-output"
+}
+# What a cluster is, without what the server sets: every object by its
+# kind, name, labels and spec.
+digest() { # directory
+    for f in "$1"/obj/*.json; do
+        [ -e "$f" ] || continue
+        jq -S -c '{kind, name: .metadata.name, namespace: .metadata.namespace,
+            labels: .metadata.labels, spec}' "$f"
+    done | sort
+}
+with_fake() { # directory, then a command
+    local dir=$1
+    shift
+    OPENSEAT_FAKE_STATE=$dir OPENSEAT_FAKE_JQ=$jq_path PATH="$top/bin:$PATH" "$@"
+}
+
+# --- The parts: saving, putting back, a label, a failure -----------------------------
+if [ -z "$whole_only" ]; then
+    c=$top/parts
+    new_cluster "$c"
+    sound=$(digest "$c")
+    # shellcheck disable=SC2016
+    out=$(with_fake "$c" bash -c '
+        set -u
+        OPENSEAT_CHECK_TESTS_LIB=1 . "$1"
+        work=$2
+        f=$work/binding.json
+        save_object validatingadmissionpolicybinding rel-content "$f" || echo "NOT SAVED"
+        jq -e ".metadata | has(\"uid\") or has(\"resourceVersion\") or has(\"managedFields\") or has(\"generation\")" "$f" >/dev/null && echo "SERVER FIELDS KEPT"
+        kubectl get validatingadmissionpolicybinding rel-content -o json >"$work/raw.json"
+        kubectl delete validatingadmissionpolicybinding rel-content
+        # The control: the object as the server gave it cannot be created again.
+        kubectl apply -f "$work/raw.json" 2>/dev/null && echo "THE RAW OBJECT WAS CREATED"
+        same_spec validatingadmissionpolicybinding rel-content "$f" && echo "SAME WHILE AWAY"
+        restore_object validatingadmissionpolicybinding rel-content "$f" || echo "NOT RESTORED"
+        save_object validatingadmissionpolicybinding no-such "$work/none.json" && echo "SAVED WHAT IS NOT THERE"
+        save_object networkpolicy agent "$work/p.json" content || echo "POLICY NOT SAVED"
+        kubectl -n content delete networkpolicy agent
+        restore_object networkpolicy agent "$work/p.json" content || echo "POLICY NOT RESTORED"
+        echo "by hand: [$restore_failed]"
+    ' _ "$script" "$top" 2>&1)
+    [ "$out" = "by hand: []" ]
+    expect "an object is saved without the server's fields and put back as it was" $? "$out"
+    [ "$(digest "$c")" = "$sound" ]
+    expect "after saving and putting back the cluster is as before" $? "$(digest "$c")"
+
+    new_cluster "$c"
+    # shellcheck disable=SC2016
+    out=$(with_fake "$c" bash -c '
+        set -u
+        OPENSEAT_CHECK_TESTS_LIB=1 . "$1"
+        echo "before: $(label_state content istio-injection)"
+        state=$(label_state content istio-injection)
+        kubectl label namespace content istio-injection=enabled --overwrite
+        echo "changed: $(label_state content istio-injection)"
+        restore_label content istio-injection "$state" || echo "NOT RESTORED"
+        echo "after: $(label_state content istio-injection)"
+        kubectl label namespace content istio-injection=disabled
+        state=$(label_state content istio-injection)
+        kubectl label namespace content istio-injection=enabled --overwrite
+        restore_label content istio-injection "$state" || echo "NOT RESTORED"
+        echo "a value: $(label_state content istio-injection)"
+        echo "unreadable: [$(label_state no-such-namespace istio-injection)]"
+    ' _ "$script" 2>&1)
+    want='before: absent
+changed: value=enabled
+after: absent
+a value: value=disabled
+unreadable: []'
+    [ "$out" = "$want" ]
+    expect "a label is put back to exactly what it was: absent stays absent" $? "$out"
+
+    new_cluster "$c"
+    # shellcheck disable=SC2016
+    out=$(OPENSEAT_FAKE_APPLY_FAILS=1 with_fake "$c" bash -c '
+        set -u
+        OPENSEAT_CHECK_TESTS_LIB=1 . "$1"
+        sleep() { :; }
+        f=$2/failing.json
+        save_object validatingadmissionpolicybinding rel-content "$f" || echo "NOT SAVED"
+        kubectl delete validatingadmissionpolicybinding rel-content
+        restore_object validatingadmissionpolicybinding rel-content "$f" && echo "SAID RESTORED"
+        printf "%s" "$restore_failed"
+    ' _ "$script" "$top" 2>&1)
+    case "$out" in
+        *"SAID RESTORED"* | *"NOT SAVED"*) false ;;
+        *"validatingadmissionpolicybinding \`rel-content\` is not there as it was: kubectl apply -f $top/failing.json"*) true ;;
+        *) false ;;
+    esac
+    expect "an object that cannot be put back is said so, with what to do by hand" $? "$out"
+
+    # Whatever ends the script runs the last step: here an unset variable.
+    new_cluster "$c"
+    sound=$(digest "$c")
+    # shellcheck disable=SC2016
+    out=$(with_fake "$c" bash -c '
+        set -u
+        OPENSEAT_CHECK_TESTS_LIB=1 . "$1"
+        work=$(mktemp -d)
+        trap finish EXIT
+        save_object validatingadmissionpolicybinding rel-content "$work/b.json"
+        owe "restore_object validatingadmissionpolicybinding rel-content $work/b.json"
+        kubectl delete validatingadmissionpolicybinding rel-content
+        echo "$this_variable_is_not_set"
+        echo "WENT ON"
+    ' _ "$script" 2>&1)
+    status=$?
+    [ "$(digest "$c")" = "$sound" ] && [ "$status" -ne 0 ] && case "$out" in *"WENT ON"*) false ;; *"SUMMARY: "*) true ;; *) false ;; esac
+    expect "an unset variable ends the script through its last step, which puts back" $? "status $status: $out"
+    grep -qx 'trap finish EXIT' "$script"
+    expect "the script's last step is its EXIT trap" $? "no line \`trap finish EXIT\`"
+fi
+
+# --- The whole script ----------------------------------------------------------------
+run_script() { # directory, then variables as `env` takes them
+    local dir=$1
+    shift
+    OPENSEAT_FAKE_STATE=$dir OPENSEAT_FAKE_JQ=$jq_path PATH="$top/bin:$PATH" \
+        OPENSEAT_TEST_HUB_POD=hub/rel-0 OPENSEAT_TEST_RELEASE=rel OPENSEAT_TEST_CONTENT_NS=content \
+        OPENSEAT_TEST_SETTLE=0 env "$@" bash "$script" >"$dir/out" 2>&1 &
+    echo $! >"$dir/script-pid"
+    wait $!
+}
+# A sleep that does not wait, for the script's own pauses.
+cat >"$top/bin/sleep" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+chmod +x "$top/bin/sleep"
+
+c=$top/whole
+new_cluster "$c"
+sound=$(digest "$c")
+run_script "$c"
+grep -q '^SUMMARY: ' "$c/out" && ! grep -q 'RESTORE FAILED' "$c/out"
+expect "a whole run ends with its summary and no failed restore" $? "$(tail -n 5 "$c/out")"
+[ "$(digest "$c")" = "$sound" ]
+expect "after a whole run the cluster is as before: binding, policies, labels, rights" $? \
+    "$(diff <(printf '%s\n' "$sound") <(digest "$c"))"
+grep -q '^delete validatingadmissionpolicybinding rel-content$' "$c/calls" &&
+    grep -q '^delete networkpolicy deny-all$' "$c/calls" &&
+    grep -q '^label content istio-injection=enabled$' "$c/calls" &&
+    grep -q '^create role openseat-check-tests-exec$' "$c/calls"
+expect "the whole run did remove the binding and the policies, label the namespace and give a right" $? \
+    "$(tr '\n' ';' <"$c/calls")"
+
+for signal in TERM HUP INT; do
+    for away in validatingadmissionpolicybinding networkpolicy; do
+        new_cluster "$c"
+        echo "$away" >"$c/kill-when"
+        echo "$signal" >"$c/kill-signal"
+        run_script "$c"
+        status=$?
+        [ -e "$c/killed" ] && [ "$status" -ne 0 ] && grep -q '^SUMMARY: ' "$c/out" &&
+            [ "$(digest "$c")" = "$sound" ]
+        expect "$signal while the $away is away: the script puts it back and fails" $? \
+            "status $status; $(diff <(printf '%s\n' "$sound") <(digest "$c") | tr '\n' ' '); $(tail -n 3 "$c/out" | tr '\n' ' ')"
+    done
+done
+
+new_cluster "$c"
+run_script "$c" OPENSEAT_FAKE_APPLY_FAILS=1
+status=$?
+kept=$(sed -n 's/^The saved copies are kept in //p' "$c/out")
+# shellcheck disable=SC2016
+[ "$status" -eq 1 ] && grep -q '^RESTORE FAILED: the cluster is NOT as this script found it' "$c/out" &&
+    grep -q 'the validatingadmissionpolicybinding `rel-content` is not there as it was: kubectl apply -f ' "$c/out" &&
+    [ -n "$kept" ] && [ -s "$kept/binding.json" ]
+expect "a binding that cannot be put back stops the script loudly, with the saved copy kept" $? \
+    "status $status: $(tail -n 6 "$c/out" | tr '\n' ' ')"
+! grep -q -e '^delete networkpolicy' -e '^label ' -e '^create ' "$c/calls"
+expect "after a failed restore no other case changes the cluster" $? "$(tr '\n' ';' <"$c/calls")"
+[ -z "$kept" ] || rm -rf "$kept"
+
+# Without jq nothing is changed: every tool is looked for first.
+new_cluster "$c"
+mkdir -p "$top/nojq"
+for tool in bash env grep sed tr cut head sort mktemp cat rm ls kill dirname; do
+    ln -sf "$(command -v "$tool")" "$top/nojq/$tool"
+done
+ln -sf "$top/bin/kubectl" "$top/nojq/kubectl"
+ln -sf "$top/bin/sleep" "$top/nojq/sleep"
+OPENSEAT_FAKE_STATE=$c OPENSEAT_FAKE_JQ=$jq_path PATH="$top/nojq" \
+    OPENSEAT_TEST_HUB_POD=hub/rel-0 OPENSEAT_TEST_RELEASE=rel OPENSEAT_TEST_CONTENT_NS=content \
+    OPENSEAT_TEST_SETTLE=0 "$top/nojq/bash" "$script" >"$c/out" 2>&1
+status=$?
+[ "$status" -eq 1 ] && grep -q '^FAIL setup: jq is not in PATH' "$c/out" && [ ! -s "$c/calls" ] &&
+    [ "$(digest "$c")" = "$sound" ]
+expect "without jq the script changes nothing and says what is missing" $? \
+    "status $status: $(tr '\n' ' ' <"$c/out"); calls: $(tr '\n' ';' <"$c/calls")"
+
+echo "SUMMARY: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
