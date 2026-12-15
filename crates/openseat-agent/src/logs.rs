@@ -42,8 +42,16 @@ struct Inner {
 pub const LOG_NAME: &str = "instance.log";
 
 impl LogSink {
-    /// Opens the log in `dir` (created if missing, mode 0700), never
-    /// following a link at the file's name, and starts the writer thread.
+    /// Opens the log in `dir`, never following a link at the file's name,
+    /// and starts the writer thread.
+    ///
+    /// In a pod the directory is a mount: the Hub made it as its own user,
+    /// with the volume's group and mode `2770` (design §5), and the agent
+    /// is another user. It may not change that directory's mode, and must
+    /// not: the Hub reads the log through the group. So a directory that
+    /// is there is left as it is, and the file is readable by its group
+    /// ([`LOG_MODE`]). Only a directory the agent makes itself (no pod) is
+    /// closed to everyone else.
     ///
     /// TODO(6.1-A2 merged): this rotation is a placeholder. Switch to
     /// `openseat_shim::outlog`, which has the rotation of C30 / S4 C96
@@ -60,8 +68,10 @@ impl LogSink {
             echo_stopped: false,
         };
         if let Some(d) = dir {
-            std::fs::create_dir_all(d)?;
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+            if !d.is_dir() {
+                std::fs::create_dir_all(d)?;
+                std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+            }
             inner.file = Some(open_log(&d.join(LOG_NAME))?);
             inner.size = inner
                 .file
@@ -114,13 +124,22 @@ impl LogSink {
     }
 }
 
+/// The mode of a log file: its writer's, and readable by the volume's
+/// group, which is how the Hub (another user of that group) reads it. No
+/// other pod mounts the directory.
+pub const LOG_MODE: u32 = 0o640;
+
 fn open_log(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
-        .mode(0o600)
+        .mode(LOG_MODE)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(path)
+        .open(path)?;
+    // Whatever the process's mask is. A file of another writer (a
+    // generation of an earlier agent) is left as it is.
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(LOG_MODE));
+    Ok(file)
 }
 
 impl Inner {
@@ -222,6 +241,28 @@ mod tests {
         log.flush().await;
         assert!(dir.join(format!("{LOG_NAME}.2")).exists());
         assert!(!dir.join(format!("{LOG_NAME}.3")).exists());
+    }
+
+    /// What a real cluster showed: the Hub makes the directory (mode
+    /// `2770`, the volume's group), the agent runs as another user, and
+    /// an agent that set the mode of the directory did not start
+    /// (`Operation not permitted`); its file, mode 0600, was one the Hub
+    /// could not have read.
+    #[tokio::test]
+    async fn a_directory_made_for_the_agent_keeps_its_mode_and_the_group_reads_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("made-by-the-hub");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2770)).unwrap();
+        let log = LogSink::open(Some(dir.as_path()), 10).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&dir), 0o2770);
+        assert_eq!(mode(&dir.join(LOG_NAME)), LOG_MODE);
+        // Every generation is opened the same way.
+        log.write(false, b"0123456789abcde".to_vec()).await;
+        log.flush().await;
+        assert_eq!(mode(&dir.join(LOG_NAME)), LOG_MODE);
+        assert_eq!(mode(&dir.join(format!("{LOG_NAME}.1"))), LOG_MODE);
     }
 
     #[test]
