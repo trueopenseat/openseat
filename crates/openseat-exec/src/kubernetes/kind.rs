@@ -442,12 +442,12 @@ impl KubernetesBackend {
     }
 
     /// The stand-in for what later pieces build as pods, where the pods
-    /// are host processes.
-    #[cfg(feature = "host-pod")]
+    /// are host processes: never on a cluster.
     fn stand_in(&self) -> Option<&crate::process::ProcessBackend> {
         match &self.mode {
-            Mode::HostPods(inner) => Some(inner),
             Mode::Cluster(_) => None,
+            #[cfg(feature = "host-pod")]
+            Mode::HostPods(inner) => Some(inner),
         }
     }
 
@@ -567,7 +567,6 @@ impl KubernetesBackend {
 /// later piece on a cluster.
 macro_rules! later {
     ($self:ident, $what:literal, $piece:literal, |$inner:ident| $call:expr) => {{
-        #[cfg(feature = "host-pod")]
         if let Some($inner) = $self.stand_in() {
             return $call;
         }
@@ -627,12 +626,10 @@ impl Backend for KubernetesBackend {
             .await)
     }
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
-        #[cfg(feature = "host-pod")]
         if let Some(inner) = self.stand_in() {
             return inner.run_was_started(run).await;
         }
         // No run is ever started here before piece 6.2-A.
-        let _ = run;
         Some(false)
     }
     fn start_record_lasts(&self) -> bool {
@@ -714,7 +711,6 @@ impl Backend for KubernetesBackend {
             return Ok(());
         }
         self.remote.settle().await?;
-        #[cfg(feature = "host-pod")]
         if let Some(inner) = self.stand_in() {
             return inner.housekeeping().await;
         }
@@ -738,13 +734,14 @@ impl Backend for KubernetesBackend {
         self.images_listed().await
     }
     async fn images_listed(&self) -> Result<Vec<FoundImage>> {
-        let Mode::Cluster(on) = &self.mode else {
-            return Ok(Vec::new());
+        let images = match &self.mode {
+            Mode::Cluster(on) => &on.images,
+            #[cfg(feature = "host-pod")]
+            Mode::HostPods(_) => return Ok(Vec::new()),
         };
         // No check pod runs before piece 6.1-D2: every image is not
         // examined, and nothing is decided of it.
-        Ok(on
-            .images
+        Ok(images
             .iter()
             .map(|image| FoundImage {
                 name: image.name.clone(),
@@ -805,51 +802,40 @@ impl Environments for KubernetesBackend {
             .plan_on_image(plan, bundle_dir, space, steps, bundle, image))
     }
     fn platform_changed(&self, key: &str) -> Option<bool> {
-        #[cfg(feature = "host-pod")]
         if let Some(inner) = self.stand_in() {
             return inner.platform_changed(key);
         }
         // The platform is the image, whose id is in the key.
-        let _ = key;
         Some(false)
     }
     fn remove(&self, key: &str, still_unused: Option<ReplaceCheck>) -> BoxFuture<'_, Result<()>> {
-        #[cfg(feature = "host-pod")]
         if let Some(inner) = self.stand_in() {
             return inner.remove(key, still_unused);
         }
-        let _ = (key, still_unused);
         Box::pin(async { Err(not_yet("remove environments", "6.1-D3")) })
     }
     fn heal(&self, key: &str) -> BoxFuture<'_, Result<()>> {
-        #[cfg(feature = "host-pod")]
         if let Some(inner) = self.stand_in() {
             return inner.heal(key);
         }
-        let _ = key;
         Box::pin(async { Err(not_yet("mend environments", "6.1-D3")) })
     }
     fn heal_bare(&self) -> BoxFuture<'_, Vec<(String, Error)>> {
-        #[cfg(feature = "host-pod")]
         if let Some(inner) = self.stand_in() {
             return inner.heal_bare();
         }
         Box::pin(async { Vec::new() })
     }
     fn resolve(&self, request: ResolveRequest, log: LogSink) -> BoxFuture<'_, Result<Resolved>> {
-        #[cfg(feature = "host-pod")]
         if let Some(inner) = self.stand_in() {
             return Environments::resolve(inner, request, log);
         }
-        let _ = (request, log);
         Box::pin(async { Err(not_yet("choose package versions", "6.1-D3")) })
     }
     fn discard_resolution(&self, id: BuildId) -> BoxFuture<'_, Result<()>> {
-        #[cfg(feature = "host-pod")]
         if let Some(inner) = self.stand_in() {
             return Environments::discard_resolution(inner, id);
         }
-        let _ = id;
         Box::pin(async { Ok(()) })
     }
 }

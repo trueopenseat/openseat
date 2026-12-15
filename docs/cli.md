@@ -1001,6 +1001,40 @@ it. Both are recorded as events.
 openseat-hub backend open gpu --config /etc/openseat/hub.toml
 ```
 
+### `openseat-hub backend sweep <NAME> --stop-unknown|--leave-unknown`
+
+For a backend of kind `kubernetes`. A Hub deletes a pod that carries its
+installation's labels and has no row in the database: such a pod is left
+over from a start that failed half way. After a database was restored,
+moved or copied by hand, rows are missing for pods that still run, and
+those pods are somebody's instances. So after every start the Hub deletes
+no pod for having no row until two things hold: the database carries the
+mark that the Hub wrote at its last orderly stop (the same mark is in the
+file `clean_stop.<NAME>` of the data directory), and the first complete
+list of the backend's pods finds a row for each. Where a pod has no row,
+the Hub's log names it and this command, and nothing is deleted.
+
+The command says what those pods are. It lists the backend's pods, and
+for each one without a row:
+
+*   `--stop-unknown` deletes it, with its UID as the condition;
+*   `--leave-unknown` leaves it running and records its UID, and the Hub
+    never deletes it for having no row. Delete it with the cluster's own
+    tools when it is no longer wanted.
+
+One of the two must be given. It prints each pod and what was done with
+it, and turns the sweep on for the next start of the Hub; that start uses
+the permission up. Nothing is changed when the list of pods was not
+complete or a pod could not be deleted: run it again.
+
+Run it while the Hub is stopped, where the Hub runs: in a pod with the
+Hub's service account, its configuration and its data directory. It opens
+the database itself and fails while a Hub holds it.
+
+```bash
+openseat-hub backend sweep k8s --leave-unknown --config /etc/openseat/hub.toml
+```
+
 ### `openseat-hub containers setup --print` and `openseat-hub containers recover --print`
 
 Print the scripts that prepare a host for the `podman` backend. The Hub

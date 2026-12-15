@@ -129,6 +129,57 @@ pub fn given_by_test(entry: &BackendConfig) -> bool {
     }
 }
 
+/// Whether the entry's backend runs its instances elsewhere, as pods of a
+/// cluster the Hub reaches through agents (stage 6): such a kind is made
+/// with [`RemoteParts`].
+pub fn runs_elsewhere(entry: &BackendConfig) -> bool {
+    match entry.kind {
+        BackendKind::Kubernetes => true,
+        BackendKind::Systemd | BackendKind::Process | BackendKind::Podman => false,
+        #[cfg(feature = "test-kind")]
+        BackendKind::Test => false,
+    }
+}
+
+/// The cluster of an entry whose backend runs elsewhere, as the kind
+/// itself reaches it; `None` for any other kind. For the operator's
+/// commands that look at a cluster's pods while the Hub is stopped
+/// (`openseat-hub backend sweep`, C35). `api` is as in [`RemoteParts`].
+pub fn remote_cluster(
+    entry: &BackendConfig,
+    layout: &Layout,
+    api: Option<&crate::kubernetes::ApiConfig>,
+) -> Result<Option<Arc<dyn crate::remote::cluster::Cluster>>, String> {
+    if !runs_elsewhere(entry) {
+        return Ok(None);
+    }
+    let cluster: Arc<dyn crate::remote::cluster::Cluster> = kube_cluster(entry, layout, api)?;
+    Ok(Some(cluster))
+}
+
+fn kube_cluster(
+    entry: &BackendConfig,
+    layout: &Layout,
+    api: Option<&crate::kubernetes::ApiConfig>,
+) -> Result<Arc<crate::kubernetes::KubeCluster>, String> {
+    use crate::kubernetes::{ApiClient, ApiConfig, KubeCluster, kind};
+    let name = &entry.name;
+    let settings =
+        kind::settings_of(entry, layout).map_err(|why| format!("the backend `{name}`: {why}"))?;
+    let api = match api {
+        Some(api) => ApiConfig {
+            namespace: settings.namespace.clone(),
+            ..api.clone()
+        },
+        None => ApiConfig::in_cluster(&settings.namespace)
+            .map_err(|e| format!("the backend `{name}`: {e}"))?,
+    };
+    Ok(Arc::new(KubeCluster::new(
+        Arc::new(ApiClient::new(api)),
+        settings,
+    )))
+}
+
 /// What holds the disk a run of `kind` writes, for `check`'s line of
 /// information (C140(3)): never a refusal. `None` for a kind with no runs'
 /// trees of its own to speak of.
@@ -233,27 +284,18 @@ fn kubernetes(
     observe: bool,
     remote: Option<&RemoteParts>,
 ) -> Result<crate::kubernetes::KubernetesBackend, String> {
-    use crate::kubernetes::{ApiClient, ApiConfig, KubeCluster, kind};
+    use crate::kubernetes::kind;
     use crate::remote::authority::{DEFAULT_CERT_LIFE, HubCredentials};
     use crate::remote::machine::RemoteConfig;
     let name = &entry.name;
     let Some(parts) = remote else {
         return Err(format!(
-            "the backend `{name}` is of kind `kubernetes`, which needs the Hub's database and \
-             its agent authority; neither was given"
+            "the backend `{name}` is of kind `kubernetes`, which only a running Hub makes: it \
+             needs the Hub's database and its agent authority (`openseat-hub check` does not \
+             look at such a backend yet)"
         ));
     };
-    let settings =
-        kind::settings_of(entry, layout).map_err(|why| format!("the backend `{name}`: {why}"))?;
-    let api = match &parts.api {
-        Some(api) => ApiConfig {
-            namespace: settings.namespace.clone(),
-            ..api.clone()
-        },
-        None => ApiConfig::in_cluster(&settings.namespace)
-            .map_err(|e| format!("the backend `{name}`: {e}"))?,
-    };
-    let cluster = Arc::new(KubeCluster::new(Arc::new(ApiClient::new(api)), settings));
+    let cluster = kube_cluster(entry, layout, parts.api.as_ref())?;
     let mut cfg = RemoteConfig::new(
         name,
         &parts.installation,

@@ -145,6 +145,28 @@ enum BackendCommand {
         /// The backend's name in `[[backends]]`.
         name: String,
     },
+    /// Say what the pods are that carry this installation's labels and
+    /// have no row in the database, for a backend whose instances are
+    /// pods: after a restored or copied database the Hub deletes none of
+    /// them until this is run. Turns the sweep of such pods on for the
+    /// next start.
+    Sweep {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// The backend's name in `[[backends]]`.
+        name: String,
+        /// Delete the pods that have no row.
+        #[arg(
+            long,
+            conflicts_with = "leave_unknown",
+            required_unless_present = "leave_unknown"
+        )]
+        stop_unknown: bool,
+        /// Leave them running; the Hub never deletes them for having no
+        /// row.
+        #[arg(long)]
+        leave_unknown: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -326,6 +348,26 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         } => {
             let config = load_to_open(&config)?;
             print!("{}", backend_records::assign_offline(&config, &name).await?);
+        }
+        Command::Backend {
+            command:
+                BackendCommand::Sweep {
+                    config,
+                    name,
+                    stop_unknown,
+                    leave_unknown: _,
+                },
+        } => {
+            let config = load_to_open(&config)?;
+            let unknown = if stop_unknown {
+                openseat_hub::remote_sweep::Unknown::Stop
+            } else {
+                openseat_hub::remote_sweep::Unknown::Leave
+            };
+            print!(
+                "{}",
+                openseat_hub::remote_sweep::sweep_offline(&config, &name, unknown).await?
+            );
         }
         Command::Db {
             command: DbCommand::Copy { config, to },

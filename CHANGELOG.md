@@ -8,6 +8,66 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind, for services (stage 6, piece 6.1-D1; C24, C28, C31, C35, C39, C52, C55)
+
+- **A Hub with a `kubernetes` entry starts**, inside a cluster. The
+  kinds' factory makes the kind from its entry, with the three
+  declarations only this kind may make (`location = remote`, `listen =
+  tcp`, `storage = volume`). This piece is the kind for services, tried
+  on the tests' cluster of host processes and not yet on a real one.
+  Environments, a space's directories, runs, the probes of the
+  protections and the images' check pods are later pieces: until then no
+  space can be deployed to such a backend, every protection but
+  `survives_hub_restart` is pending, and `openseat-hub check` says that
+  it does not look at the backend yet.
+- **Instances**: `start`, `stop`, `list`, `status`, `probe`, `connect`
+  and `logs` through the remote kind's machine. An instance's pod mounts
+  its bundle, its environment, its space's data and its log's directory,
+  each by sub-path; the space's user id is the store's, from
+  `space_uids`. `status` is the pod's status (the exit code, `OOMKilled`)
+  and never the agent's word. Every method of the backend trait has its
+  answer: moves answer `Unsupported`, `move_refusal` takes the volume's
+  paths out of an error, the Hub socket is relayed, and the start record
+  lasts.
+- **Without `require`, a `kubernetes` entry requires** `fs_isolation`,
+  `peer_isolation`, `network_policy` and `survives_hub_restart`.
+- **`pod_template_file`** is read as one JSON object of at most 64 KiB.
+- **A directory the Hub did not make is never mounted** (C55). Before a
+  pod is asked for, each directory it would mount must be there, on the
+  Hub's own mount, with the Hub's user and the volume's group; the agent
+  then reports the owner, group and mode of what it mounted, and a pod
+  whose report differs is deleted before the environment is sent. Both
+  are `backend.volume_mismatch`. Removing the stray directory, and the
+  refusals by mount options, are not built yet.
+- **Each reason an instance did not start has its own error code**:
+  `backend.no_capacity`, `backend.forbidden`, `backend.pod_mutated`,
+  `backend.image_wrong_platform`, `backend.image_changed`,
+  `backend.volume_mismatch`, `backend.listener_exposed`,
+  `backend.pod_evicted`, `backend.pod_gone`, `backend.start_interrupted`,
+  `backend.authority_rotated` and `backend.epoch_ahead`, beside the
+  existing `backend.image_missing`. A start refused for one of them is no
+  crash of the application.
+- **The sweep of pods without a row has its gate** (C35). It is off after
+  every start until the mark of the last orderly stop is the same in the
+  database and in the data directory (`clean_stop.<backend>`), and the
+  first complete list finds a row for every pod. Otherwise nothing is
+  deleted, the log names the pods, and the new command `openseat-hub
+  backend sweep <name> --stop-unknown` or `--leave-unknown`, run with the
+  Hub stopped, says what they are and turns the sweep on for one start.
+  Migration 36 adds `remote_sweeps`.
+- **From the reviews of the earlier pieces.** A new connection to an
+  agent is accepted only when the cluster answered what the pod is now: a
+  failed look is retried with the wait of a refusal, and "no such pod"
+  ends the instance as `backend.pod_gone` after the grace. An agent that
+  accepts connections and closes them is connected to again with the
+  same doubling wait. A pod whose record of what was sent cannot be
+  written, or is larger than a row holds, is not made. Listings of rows
+  no longer read the stored pod. A list whose pages were halved may have
+  as many more pages, and a watch that ended cleanly starts its count of
+  failures over. A maintenance pod may mount an environment's build tree.
+- Online rotation of the agent authority is not wired to a running Hub:
+  `rotate-keys --agent-authority` still needs the Hub stopped.
+
 ### The client of the cluster and the content pod (stage 6, piece 6.1-C; C28, C35, C42, C49, C50, C55, C56, C57, C60)
 
 - `openseat-exec::kubernetes`: the client of the cluster's API, the pod a

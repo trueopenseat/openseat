@@ -3446,10 +3446,7 @@ pub trait RemoteRepo: Send + Sync {
         backend: &str,
     ) -> impl Future<Output = StoreResult<Option<RemoteSweep>>> + Send;
     /// Records it; the backend's one row is replaced.
-    fn set_remote_sweep(
-        &self,
-        row: &RemoteSweep,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+    fn set_remote_sweep(&self, row: &RemoteSweep) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
 /// What deletions and moves still have to remove (C126): rows of their

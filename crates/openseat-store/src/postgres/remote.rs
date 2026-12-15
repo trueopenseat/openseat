@@ -145,14 +145,16 @@ impl RemoteRepo for PgStore {
     ) -> StoreResult<Vec<RemoteInstance>> {
         self.fetch_list(
             // Every column but `sent_pod`, which no listing needs.
-            sql("SELECT id, backend, member_id, owner_name, owner_epoch, kind, space_id,
+            sql(
+                "SELECT id, backend, member_id, owner_name, owner_epoch, kind, space_id,
                     version_id, spec_hash, run_id, bound_user_id, uid, nonce, state, started_at,
                     asked_at, pod_uid, address, cert_fingerprint, image_id, trusted, authority,
                     exit_code, exit_reason, ended_at, finish, reason, reason_detail,
                     NULL::text AS sent_pod
                  FROM remote_instances
                  WHERE ($1::text IS NULL OR backend = $1) AND ($2::bigint = 0 OR state <> 'closed')
-                 ORDER BY started_at, id")
+                 ORDER BY started_at, id",
+            )
             .bind(backend.map(str::to_owned))
             .bind(i64::from(open_only)),
             remote_from,

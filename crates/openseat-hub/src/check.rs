@@ -919,7 +919,7 @@ pub async fn report_with_backends(
     given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
 ) -> (String, bool) {
     let (records, ids, ids_ok) = records_for_check(config).await;
-    match startup::make_backends(config, &config::layout(config), given, records, true) {
+    match startup::make_backends(config, &config::layout(config), given, records, true, None) {
         Ok(made) => {
             let (text, ok) = report_with(config, &made).await;
             (format!("{text}{ids}"), ok && ids_ok)
@@ -2511,6 +2511,7 @@ pub async fn run_again(config_path: &Path, again: bool) -> (String, bool) {
                 Vec::new(),
                 records,
                 true,
+                None,
             ) {
                 Ok(made) => made,
                 Err(problem) => {

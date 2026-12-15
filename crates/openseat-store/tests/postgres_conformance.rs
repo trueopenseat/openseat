@@ -1026,9 +1026,7 @@ fn migration_35_is_sqlite_s_translated() {
 /// Migration 36: one table, the SQLite statement translated.
 #[test]
 fn migration_36_is_sqlite_s_translated() {
-    let sqlite = statements(include_str!(
-        "../migrations/sqlite/0036_remote_sweeps.sql"
-    ));
+    let sqlite = statements(include_str!("../migrations/sqlite/0036_remote_sweeps.sql"));
     let postgres = statements(include_str!(
         "../migrations/postgres/0036_remote_sweeps.sql"
     ));
@@ -1329,8 +1327,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
     assert_eq!(
         applied,
         [
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
-            36
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
         ]
     );
     assert_eq!(

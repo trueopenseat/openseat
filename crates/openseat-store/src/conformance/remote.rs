@@ -1,9 +1,7 @@
 //! The rows of a remote kind (stage 6, piece 6.1-B; §6, C32, C33).
 
 use super::T0;
-use crate::model::{
-    MemberPod, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep,
-};
+use crate::model::{MemberPod, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep};
 use crate::repo::Store;
 use openseat_types::id::{InstanceId, SpaceId, VersionId};
 
