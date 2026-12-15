@@ -42,7 +42,8 @@ use openseat_store::postgres::{
 };
 use openseat_store::repo::{
     DashboardRepo, EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo,
-    ReviewRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo, VariantRepo,
+    RemoteRepo, ReviewRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo,
+    VariantRepo,
 };
 use openseat_store::sqlite::SqliteStore;
 use openseat_store::{LeaseTiming, lease_clock};
@@ -1307,7 +1308,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
     assert_eq!(
         applied,
         [
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
         ]
     );
     assert_eq!(
@@ -2592,6 +2593,36 @@ async fn call(store: &PgStore, method: &str) {
                 .await
                 .unwrap(),
         ),
+        "insert_remote_instance" => ignore(
+            store
+                .insert_remote_instance(&conformance::remote::instance("m", 1))
+                .await
+                .unwrap(),
+        ),
+        "update_remote_instance" => ignore(
+            store
+                .update_remote_instance(&conformance::remote::instance("m", 1))
+                .await
+                .unwrap(),
+        ),
+        "take_remote_instance" => ignore(
+            store
+                .take_remote_instance(&openseat_types::id::InstanceId::new(), "m", "m", 2)
+                .await
+                .unwrap(),
+        ),
+        "delete_ended_remote_instances" => {
+            ignore(store.delete_ended_remote_instances(NOW).await.unwrap());
+        }
+        "set_member_pod" => store
+            .set_member_pod(&openseat_store::model::MemberPod {
+                member_id: "m".to_owned(),
+                namespace: "n".to_owned(),
+                pod_name: "p".to_owned(),
+                pod_uid: "u".to_owned(),
+            })
+            .await
+            .unwrap(),
         other => {
             if !calls::call(store, &owner, other).await
                 && !members::call(store, other).await
