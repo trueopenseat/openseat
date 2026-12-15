@@ -3,11 +3,13 @@
 //! ```text
 //! openseat-agent --instance <id> --nonce <value> --installation <id> --authority <pem>... ...
 //! openseat-agent [--launcher-source <path>] --copy-launcher <destination>
+//! openseat-agent --maintain empty <dir> | finish-environment <dir> <limits...> [<name>...]
 //! ```
 //!
 //! The second form is what the pod's first container runs: it copies the
 //! launcher from the agent's image into the pod's shared directory and
-//! ends (`openseat_agent::copy`).
+//! ends (`openseat_agent::copy`). The third is the command of a
+//! maintenance pod's application container (`openseat_agent::maintain`).
 
 use clap::Parser;
 use openseat_agent::{AgentConfig, make_not_dumpable, start};
@@ -67,6 +69,10 @@ async fn main() -> ExitCode {
     let words: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if openseat_agent::copy::is_copy_request(&words) {
         return ExitCode::from(openseat_agent::copy::run(&words));
+    }
+    // A maintenance pod's command: one piece of work on one directory.
+    if openseat_agent::maintain::is_maintain_request(&words) {
+        return ExitCode::from(openseat_agent::maintain::run(&words));
     }
     let a = Args::parse();
     let mut cfg = AgentConfig::new(&a.instance, &a.nonce, &a.installation, a.authorities);

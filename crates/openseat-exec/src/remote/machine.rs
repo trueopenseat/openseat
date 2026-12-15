@@ -2138,9 +2138,22 @@ impl Remote {
     /// word. On any failure the pod is deleted and the row closed with the
     /// reason, and the call returns it.
     pub async fn start(&self, spec: &InstanceSpec, plan: PodPlan) -> Result<()> {
+        self.start_as(RemoteKind::Instance, spec, plan).await
+    }
+
+    /// [`Remote::start`] for a pod of any kind: a build's pod and a
+    /// maintenance pod are recorded, made, compared and connected to as
+    /// an instance's is, and their rows say what they are for. Only an
+    /// instance's row is listed as an instance ([`Remote::list`]).
+    pub async fn start_as(
+        &self,
+        kind: RemoteKind,
+        spec: &InstanceSpec,
+        plan: PodPlan,
+    ) -> Result<()> {
         let sh = &self.sh;
         let mut recorded = false;
-        let result = self.start_steps(spec, plan, &mut recorded).await;
+        let result = self.start_steps(kind, spec, plan, &mut recorded).await;
         if !recorded {
             return result;
         }
@@ -2171,6 +2184,7 @@ impl Remote {
 
     async fn start_steps(
         &self,
+        kind: RemoteKind,
         spec: &InstanceSpec,
         mut plan: PodPlan,
         recorded: &mut bool,
@@ -2238,7 +2252,7 @@ impl Remote {
             member_id: sh.cfg.member_id.clone(),
             owner_name: sh.cfg.owner_name.clone(),
             owner_epoch: epoch,
-            kind: RemoteKind::Instance,
+            kind,
             space_id: spec.space_id,
             version_id: spec.version_id,
             spec_hash: spec.metadata.spec_hash.clone(),
@@ -2602,7 +2616,8 @@ impl Remote {
             _ => None,
         };
         let mut out = Vec::new();
-        for row in rows {
+        // A build's pod and a maintenance pod are no instances.
+        for row in rows.into_iter().filter(|r| r.kind == RemoteKind::Instance) {
             // A row that is not this Hub's to hold is not listed. A row
             // that cannot be read is another matter: leaving it out would
             // say its instance is not there, so the list fails instead.
@@ -2667,6 +2682,30 @@ impl Remote {
             }
             _ => Err(lost(id)),
         }
+    }
+
+    /// One request to the agent of a pod this Hub holds, on its current
+    /// connection, answered within `within` (the finishing of §5).
+    pub async fn request(&self, id: &InstanceId, msg: Value, within: Duration) -> Result<Msg> {
+        let sh = &self.sh;
+        let row = sh.held(id).await?;
+        let link = sh.link_for(&row).await?;
+        link.request(msg, within)
+            .await
+            .map_err(|e| unavailable(format!("the agent did not answer: {e}")))
+    }
+
+    /// The streams the agent of a pod opens by itself (a build's
+    /// connections to the package proxy), from its current connection:
+    /// given once for each connection, `None` after.
+    pub async fn incoming(
+        &self,
+        id: &InstanceId,
+    ) -> Result<Option<tokio::sync::mpsc::Receiver<super::link::Incoming>>> {
+        let sh = &self.sh;
+        let row = sh.held(id).await?;
+        let link = sh.link_for(&row).await?;
+        Ok(link.take_incoming())
     }
 
     /// Finding pods again (§6, C33, C35). Called at start and every
