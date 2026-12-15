@@ -436,6 +436,8 @@ async fn build_report(core: &Arc<Core>) -> Value {
     v["type"] = json!("report");
     v["version"] = json!(proto::VERSION);
     v["agent_version"] = json!(env!("CARGO_PKG_VERSION"));
+    // This agent answers a `relay` stream opened with `ack` before data.
+    v["relay_ack"] = json!(true);
     v["instance"] = json!(core.cfg.instance);
     v["highest_epoch"] = json!(core.highest_epoch());
     v["authorities"] = json!(core.trust.fingerprints());
@@ -615,7 +617,7 @@ async fn handle_finish(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
         .unwrap_or_default()
     {
         match name.as_str() {
-            Some(name) if !name.is_empty() && !name.contains(['/', '\0']) => {
+            Some(name) if crate::maintain::is_entry_name(std::ffi::OsStr::new(name)) => {
                 remove.push(name.into());
             }
             _ => return bad("`remove` is a list of single names"),
@@ -726,13 +728,33 @@ async fn stream(ctx: Arc<Ctx>, mut s: MuxStream) {
         let _ = s.shutdown().await;
         return;
     }
+    // A Hub that asks for it (`ack`) is told whether the application's
+    // socket was opened before any byte flows: a stream that only ends
+    // does not say that nothing was connected to.
+    let ack = header.get("ack").and_then(Value::as_bool) == Some(true);
     let app = match connect_app(&ctx.core.cfg.app_socket).await {
         Ok(a) => a,
-        Err(_) => {
+        Err(e) => {
+            if ack {
+                let refusal = json!({
+                    "type": "relay_result",
+                    "ok": false,
+                    "code": proto::ERR_APP_UNREACHABLE,
+                    "message": format!("the application's socket was not opened: {e}"),
+                });
+                let _ = proto::write_msg(&mut s, &refusal).await;
+            }
             let _ = s.shutdown().await;
             return;
         }
     };
+    if ack
+        && proto::write_msg(&mut s, &json!({"type": "relay_result", "ok": true}))
+            .await
+            .is_err()
+    {
+        return;
+    }
     copy(&ctx.token, s, app).await;
 }
 

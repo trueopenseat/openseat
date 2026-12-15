@@ -79,8 +79,9 @@ fn restore_rights(dir: BorrowedFd<'_>, depth: u32) -> io::Result<()> {
             continue;
         }
         if stat.st_uid == me && stat.st_mode & 0o700 != 0o700 {
-            let mode = Mode::from_bits_truncate((stat.st_mode & 0o7777) | 0o700);
-            rustix::fs::chmodat(dir, name, mode, AtFlags::empty())?;
+            // Through a descriptor of the directory itself: a name that
+            // was swapped for a link since the look is not followed.
+            finish::chmod_entry(dir, name, &stat, (stat.st_mode & 0o7777) | 0o700)?;
         }
         let flags = OFlags::RDONLY
             | OFlags::DIRECTORY
@@ -114,6 +115,17 @@ pub fn done_json(done: &Done) -> serde_json::Value {
         "bytes": s.bytes,
         "depth": s.depth,
     })
+}
+
+/// Whether `name` names one entry of a directory: not empty, not `.` or
+/// `..`, and without `/` or NUL.
+pub fn is_entry_name(name: &OsStr) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes != b"."
+        && bytes != b".."
+        && !bytes.contains(&b'/')
+        && !bytes.contains(&0)
 }
 
 fn number<T: std::str::FromStr>(word: &OsString) -> Option<T> {
@@ -156,6 +168,11 @@ pub fn run(words: &[OsString]) -> u8 {
                 max_depth: depth,
             };
             let remove: Vec<&OsStr> = words.iter().skip(6).map(OsString::as_os_str).collect();
+            // Names of entries directly in the tree, and nothing that
+            // leads out of it or into it.
+            if !remove.iter().all(|name| is_entry_name(name)) {
+                return usage();
+            }
             let top = match finish::open_tree(Path::new(dir)) {
                 Ok(top) => top,
                 Err(e) => {
@@ -232,6 +249,22 @@ mod tests {
         assert_eq!(finish("3"), STATUS_REFUSED);
         assert_eq!(finish("100"), 0);
         assert!(!env.join("scratch").exists());
+        // A name that is no single entry is a bad command, and nothing
+        // is removed or finished.
+        std::fs::create_dir_all(env.join("scratch")).unwrap();
+        for name in [".", "..", "scratch/..", "a/b", ""] {
+            let line = words(&[
+                MAINTAIN_ARGUMENT,
+                FINISH_ENVIRONMENT,
+                path,
+                "100",
+                "10",
+                "4",
+                name,
+            ]);
+            assert_eq!(run(&line), 2, "{name:?}");
+        }
+        assert!(env.join("scratch").exists() && dir.path().exists());
         assert_eq!(run(&words(&[MAINTAIN_ARGUMENT, "other"])), 2);
         assert_eq!(run(&words(&[MAINTAIN_ARGUMENT, EMPTY])), 2);
         let gone = dir.path().join("gone");

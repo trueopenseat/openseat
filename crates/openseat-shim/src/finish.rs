@@ -145,6 +145,43 @@ fn refused(what: &str, name: &OsStr, e: rustix::io::Errno) -> Refusal {
     .of(RefusalKind::of_errno(e))
 }
 
+/// Gives the entry `name` of `dir` the mode `mode` through a descriptor
+/// of the entry itself: it is opened with `O_PATH | O_NOFOLLOW`, checked
+/// to be the file `seen` (what `statat` saw of the name), and changed by
+/// that descriptor. A name that was swapped for a link, or for anything
+/// else, between the look and the change is refused, and nothing a link
+/// points to is ever changed. `EXDEV` says that it was swapped.
+pub fn chmod_entry(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    seen: &rustix::fs::Stat,
+    mode: u32,
+) -> Result<(), rustix::io::Errno> {
+    use std::os::fd::AsRawFd;
+    let entry = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let now = rustix::fs::fstat(&entry)?;
+    let kind = |stat: &rustix::fs::Stat| rustix::fs::FileType::from_raw_mode(stat.st_mode);
+    if now.st_dev != seen.st_dev
+        || now.st_ino != seen.st_ino
+        || kind(&now) != kind(seen)
+        || kind(&now) == rustix::fs::FileType::Symlink
+    {
+        return Err(rustix::io::Errno::XDEV);
+    }
+    // A descriptor opened with `O_PATH` is changed through its name
+    // under `/proc`, which is the open file and never a path looked up
+    // again.
+    rustix::fs::chmod(
+        format!("/proc/self/fd/{}", entry.as_raw_fd()),
+        Mode::from_bits_truncate(mode),
+    )
+}
+
 /// Calls `each` for every entry beneath `dir` with the directory that
 /// holds it, its name and what `statat` saw of it, a directory before
 /// what it holds when `each` answers `true` for it. No link is followed.
@@ -242,13 +279,8 @@ pub fn finish_shared(
             return Ok(false);
         }
         if stat.st_mode & 0o7777 != SHARED_DIR_MODE {
-            rustix::fs::chmodat(
-                dir,
-                name,
-                Mode::from_bits_truncate(SHARED_DIR_MODE),
-                AtFlags::empty(),
-            )
-            .map_err(|e| refused("cannot be given the directory's mode", name, e))?;
+            chmod_entry(dir, name, stat, SHARED_DIR_MODE)
+                .map_err(|e| refused("cannot be given the directory's mode", name, e))?;
         }
         Ok(true)
     })?;
@@ -264,7 +296,7 @@ pub fn finish_shared(
                 0o550
             };
             if stat.st_mode & 0o7777 != mode {
-                rustix::fs::chmodat(dir, name, Mode::from_bits_truncate(mode), AtFlags::empty())
+                chmod_entry(dir, name, stat, mode)
                     .map_err(|e| refused("cannot be made read-only", name, e))?;
             }
         }
@@ -560,5 +592,56 @@ mod tests {
         assert_eq!(code(RefusalKind::Limit), "limit");
         assert_eq!(code(RefusalKind::Io), "io");
         assert_eq!(code(RefusalKind::NoSpace), "no_space");
+    }
+
+    /// L4: a mode is given to the entry that was looked at and to
+    /// nothing else. A name swapped for a link after the look is refused
+    /// and what the link points to keeps its mode; so is a name swapped
+    /// for another file.
+    #[test]
+    fn a_mode_is_given_to_the_entry_seen_and_never_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        std::fs::create_dir(&top).unwrap();
+        let aside = dir.path().join("aside");
+        std::fs::write(&aside, b"x").unwrap();
+        std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(top.join("file"), b"x").unwrap();
+        std::fs::create_dir(top.join("sub")).unwrap();
+        let fd = open_tree(&top).unwrap();
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+        let look = |name: &str| {
+            rustix::fs::statat(&fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).unwrap()
+        };
+        // The entry that was seen: a file and a directory.
+        let seen = look("file");
+        chmod_entry(fd.as_fd(), OsStr::new("file"), &seen, 0o640).unwrap();
+        assert_eq!(mode(&top.join("file")), 0o640);
+        let seen_dir = look("sub");
+        chmod_entry(fd.as_fd(), OsStr::new("sub"), &seen_dir, 0o2770).unwrap();
+        assert_eq!(mode(&top.join("sub")), 0o2770);
+        // Swapped for a link to a file outside after the look.
+        std::fs::remove_file(top.join("file")).unwrap();
+        symlink(&aside, top.join("file")).unwrap();
+        assert_eq!(
+            chmod_entry(fd.as_fd(), OsStr::new("file"), &seen, 0o666),
+            Err(rustix::io::Errno::XDEV)
+        );
+        assert_eq!(mode(&aside), 0o600);
+        // A link that was seen as one is not changed either.
+        let seen_link = look("file");
+        assert!(chmod_entry(fd.as_fd(), OsStr::new("file"), &seen_link, 0o666).is_err());
+        assert_eq!(mode(&aside), 0o600);
+        // Swapped for another file.
+        std::fs::remove_file(top.join("file")).unwrap();
+        std::fs::write(top.join("file"), b"other").unwrap();
+        std::fs::set_permissions(top.join("file"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let swapped = chmod_entry(fd.as_fd(), OsStr::new("file"), &seen, 0o666);
+        // The same inode number can be given again to the new file; then
+        // it is the file of that name and is changed.
+        if look("file").st_ino != seen.st_ino {
+            assert_eq!(swapped, Err(rustix::io::Errno::XDEV));
+            assert_eq!(mode(&top.join("file")), 0o600);
+        }
     }
 }
