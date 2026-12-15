@@ -952,10 +952,40 @@ counts nothing.
 | The admission rules | A pod that breaks each rule, sent with a dry run under the Hub's account; and a pod that breaks none, compared with what the cluster would have made of it | A rule that is not in force (`the content namespace is not constrained: whoever can create pods there can read every space's files`, with the rules); admission that changes a pod (a mesh's injection, a limit range) |
 | The namespace's own labels | The labels and annotations that turn a mesh's injection or capture on (Istio, Linkerd, Kuma, Consul), and the Pod Security level. The chart gives the account `get` on the content namespace's own object, and on nothing else of a namespace | A label that turns injection on; a namespace that could not be read for another reason than the missing right |
 | The AppArmor profile | The profile and the nodes' label it selects; the label the probe pods' agents report; the cases of the profile that the probe pods run | A probe pod that could not run under the profile (the node is named: the profile is not loaded there though the node is labelled); no node that takes a pod; a profile that does not let content run (`runtime-default` on a node whose default refuses signals): the profile is named as the cause |
-| The shared volume | The Hub's own mount of the data directory and the mounts the probe pods report, with their options; the root marker; whether a pod with one sub-directory mounted starts | A probe pod the node could not prepare the sub-path for: on NFS, **root squashing**, named as the cause; NFS mounted with `soft` or `softerr`, with locks kept locally, or without `nosuid` or `nodev`; a pod that mounts another kind of file system than the Hub (`backend.volume_mismatch`). Another NFS version than 4.2, a file system of one machine and a type that was not tried are warnings |
+| The shared volume | The Hub's own mount of the data directory and the mounts the probe pods report, with their options; the root marker; whether a pod with one sub-directory mounted starts | A probe pod the node could not prepare the sub-path for: on NFS, **root squashing**, named as the cause; NFS mounted with `soft` or `softerr`, or with locks kept locally; a mount without `nosuid` or `nodev` where the persistent volume behind its claim does not name both, could not be read, or where the rules below were not shown (see after the table); a pod that mounts another kind of file system than the Hub (`backend.volume_mismatch`). Another NFS version than 4.2, a file system of one machine and a type that was not tried are warnings, and so is a mount the container runtime made without `nosuid` and `nodev` though the persistent volume names both |
 | The user ids | `space_uids` and `build_uids` with their sizes | Nothing: whether an id is an account on a node is not probed, and no probe pod runs as an id of `space_uids` |
 | The network rules | The policies of the namespace and the excluded ranges; each connection the probe pods tried, with its control | Policies that could not be read. A connection that opened makes `network_policy` or `peer_isolation` missing among the protections, which counts there |
 | Whether content starts | What a start of content would be answered by the kind now | A start that is refused, in the refusal's words; no probe pod that answered |
+
+**A mount without `nosuid` and `nodev`.** The two options are the
+persistent volume's (`storage.nfs.mountOptions`), and the node's mount
+has them; but a container runtime may leave them out of the mount it
+makes in the container: on the first cluster (runc 1.5.3) the mount in
+every container read `rw,relatime`. No option the operator sets changes
+that. What they guard against is a set-user-id file and a device node on
+the export, and a process with `no_new_privs` gains no rights by a
+set-id file, while one without `CAP_MKNOD` makes no device node. So
+`check` judges what the operator controls: it reads the persistent
+volume behind each claim (the chart gives the Hub's account `get` on
+the two claims and on their persistent volumes, each by its name; with
+`storage.mode: existing`, on those listed in `nfsGuard.sharedVolumes`),
+and a mount that lacks the options is a **warning** that says why it is
+no problem where the persistent volume names both and:
+
+*   for a content pod, this run's dry runs showed the admission rules
+    "no gain of privilege" (`allowPrivilegeEscalation: false`, which
+    sets `no_new_privs`) and "no added capability" in force (the Hub's
+    pod builder drops every capability, and a pod is compared with what
+    was sent);
+*   for the Hub's own mount, the Hub's process has `no_new_privs` and no
+    `CAP_MKNOD` in its bounding set (`/proc/self/status`; the chart sets
+    `allowPrivilegeEscalation: false` and drops every capability).
+
+It stays a **problem** where the persistent volume lacks either option,
+could not be read (a chart before this right: upgrade it), or the rules
+were not shown. A device node made on the export from outside the
+cluster is left to the runtime's device rules, which `check` does not
+probe.
 
 What `check` does **not** probe it says each time, on a `not probed:`
 line, and none of it is claimed:
@@ -1242,11 +1272,43 @@ rendered.
 
 The command makes no pod: a command of `openseat-hub` neither establishes
 the protections of a `kubernetes` backend nor examines its images, which
-are a Hub's to do at its start. It takes seconds. `backend sweep` and
-`rotate-keys` also need the database to themselves and have no value of
-the chart yet: scale the StatefulSet to none and run them in a pod made
-from the Job's (`kubectl create job --from` does not apply to a Job;
-copy its pod template and change the arguments).
+are a Hub's to do at its start. It takes seconds.
+
+### Commands that need the Hub stopped
+
+`openseat-hub backend sweep` and `openseat-hub rotate-keys` also need the
+database to themselves. The chart runs either the same way, by
+`hub.command.args`: the command's words without `--config`, which the
+Job adds. The StatefulSet is held at no replica and a Job,
+`<release name>-command`, runs the command once in a pod like the Hub's
+own; its output is the Job's log (neither command prints a secret).
+The first word must be `backend` or `rotate-keys`, and the value is not
+taken together with `hub.initAdmin.enabled`. For the sweep of
+`openseat admin backends` (a backend `k8s`, a release `openseat` in the
+namespace `openseat`):
+
+```bash
+helm upgrade openseat packaging/kubernetes/openseat-hub -n openseat -f values.yaml \
+    --set-json 'hub.command.args=["backend","sweep","k8s","--list"]'
+kubectl -n openseat wait --for=condition=complete job/openseat-command --timeout=3m
+kubectl -n openseat logs job/openseat-command      # the pods without a row
+helm upgrade openseat packaging/kubernetes/openseat-hub -n openseat -f values.yaml \
+    --set-json 'hub.command.args=["backend","sweep","k8s","--leave-unknown"]'
+kubectl -n openseat wait --for=condition=complete job/openseat-command --timeout=3m
+kubectl -n openseat logs job/openseat-command
+helm upgrade openseat packaging/kubernetes/openseat-hub -n openseat -f values.yaml
+```
+
+A Job's command cannot be changed in place: between two commands, upgrade
+without the value first (the Job goes and the Hub starts), or delete the
+Job (`kubectl -n openseat delete job openseat-command`) before the next
+upgrade with another command. The last upgrade, without the value,
+removes the Job with its log and starts the Hub. `rotate-keys` is the
+same with its own words (`["rotate-keys"]`, `["rotate-keys",
+"--agent-authority", "1"]`, ...); it writes the keys directory, which is
+the Hub's own volume unless `hub.keys.existingSecret` is set, whose files
+are mounted read-only: with that secret, rotate the keys where the secret
+is made.
 
 **A changed configuration and a pod that does not start.** `helm upgrade`
 with a changed configuration replaces the Hub's pod. A pod that never
@@ -1264,25 +1326,29 @@ A forward ends when its pod does.
 **The Hub's stop.** A Hub that is stopped in order (the kubelet's `TERM`,
 within the pod's 30 seconds) leaves a mark in its database and on the
 volume, and the Hub that starts next deletes pods without a row only where
-it finds that mark. The image's first process is `tini`, which passes the
-signal on to the Hub. On a node whose default AppArmor profile refuses a
-signal between two processes of one container, `tini` cannot: it ends with
-`Unexpected error when forwarding signal: 'Permission denied'`, the Hub is
-killed with it, no mark is left, and `openseat admin backends` shows the
-sweep `SHUT` after every restart. The kernel log of the node shows the
-refusal (`apparmor="DENIED" operation="signal" ... comm="tini"`). On such
-nodes install with
+it finds that mark. The Hub runs as its container's first process
+(`hub.firstProcess: hub`, the default), so the kubelet's signal reaches it
+with nobody between; as the first process it also reaps any process that
+is given to it. The image's own first process, `tini`, can be chosen with
+`hub.firstProcess: tini`; it passes the signal on to the Hub. The Hub's
+pod names no AppArmor profile (the content profile is for content pods,
+and the `restricted` level of its namespace refuses `Unconfined`), so it
+runs under the runtime's default; on a node whose default refuses a
+signal between two processes of one container, `tini` cannot pass the
+signal on: it ends with `Unexpected error when forwarding signal:
+'Permission denied'`, the Hub is killed with it, no mark is left, and
+`openseat admin backends` shows the sweep `SHUT` after every restart. The
+kernel log of the node shows the refusal (`apparmor="DENIED"
+operation="signal" ... comm="tini"`). The first cluster was such a node:
+its processes carry the label `cri-containerd.apparmor.d//&unconfined`,
+which the runtime's default profile does not name as a peer.
 
-```yaml
-hub:
-  firstProcess: hub
-```
-
-which runs the Hub as the container's first process, so that the
-kubelet's signal reaches it with nobody between. The first cluster was
-such a node: its processes carry the label
-`cri-containerd.apparmor.d//&unconfined`, which the runtime's default
-profile does not name as a peer.
+**A new database.** On a database that never recorded a stop of the
+backend and holds no row of it, there is no clean stop to find: the first
+Hub opens the sweep when its first complete list holds no pod of the
+installation (a check pod aside). Any such pod keeps it shut, as without
+a mark: a restored backup that holds rows is not new, and pods started
+since an empty one was taken are found.
 
 ## What a first cluster showed
 
@@ -1342,34 +1408,27 @@ has each):
 *   The Hub warned at each start that its database's lock file "could not
     be given to the owner of its directory", which it need not be.
 
-**What is open:**
+**What was open after the first cluster, and what was decided:**
 
-*   **`openseat-hub check` does not say `ready` on NFS on that cluster.**
-    It reports two problems, and they are true of what a pod sees: "the
-    Hub's own mount is NFS mounted without `nosuid` and `nodev`" and "the
-    volume as mounted in a pod is NFS mounted without `nosuid` and
-    `nodev`". The persistent volumes carry both options, and the kubelet's
-    mount on the node has them (`rw,nosuid,nodev,relatime`); the mount the
-    container runtime makes of it in the container has not
-    (`rw,relatime`): runc 1.5.3 does not carry them over. No mount option
-    an operator sets changes that, so the advice printed with the problem
-    does not help there. What stands against a set-user-id file or a
-    device on the export in such a pod is then the pod's own rules, which
-    the chart's admission policy enforces (no privilege escalation, no
-    capability) and the runtime's device rules; whether `check` should
-    count the mount as a problem where those rules are in force is not
-    decided. Everything else of `check` passed on the cluster, and each
-    fault `check-tests.sh` makes was named.
-*   **The probe of the memory limit sometimes gives no answer.** At
+*   **`openseat-hub check` did not say `ready` on NFS on that cluster**:
+    the mounts in the containers read `rw,relatime`, without the
+    `nosuid` and `nodev` that the persistent volumes and the node's
+    mount have (runc 1.5.3 does not carry them over). `check` now judges
+    the persistent volumes' mount options and the rules that make the two
+    options of no use in a pod (see "What `check` examines"): on that
+    cluster both lines are warnings, which the next run is to show.
+*   **The probe of the memory limit sometimes gave no answer.** At
     three establishments of about fifteen (two of the Hub, one of
     `check`) `resource_limits` was left pending with "instances-a-memory:
     the probe gave no answer", on a busy node; the next establishment
-    showed it partial as designed. The kind starts no content while a
-    protection is pending. The Hub now probes a backend of pods again
-    while any of its protections is pending, and the reason says what
-    was seen in place of the answer; why the answer is missing was not
-    found. A `check` that meets it reports the probe as not attempted and
-    asks to be run again.
+    showed it partial as designed. A container the cluster ends for its
+    memory ends with its launcher, so no word of the end comes, and when
+    the wait for the workload gave up before the kubelet had written the
+    end into the pod's status, the first look after it was taken as the
+    last. The status is now waited for (20 seconds) whenever the probes
+    were cut short, word or none. If it comes back, the reason now says
+    what was seen in place of the answer (the launcher's word, the
+    container's end in the status): that is what to read.
 *   **A build's download that ends with nothing said.** Ten builds in a
     row failed with the tool's "tunnel error: unexpected end of file" in
     the five minutes after the Hub's pod had been killed (not stopped)
@@ -1377,15 +1436,19 @@ has each):
     the harness, passed. The cause was not found. The agent and the Hub
     now each write a line when such a connection is closed before it
     reaches the proxy.
-*   **An image some pod pulled by a tag** is not examined (see the table
-    under "A one-node k3s without a registry"): the node then names the
-    image by the tag in every pod's status, also in one that names the
-    digest. The refusal names the tag and the command that removes it.
-    For a registry's images that means no pod of the cluster may pull
-    the image by a tag.
-*   On a database that is new, the first Hub shows the sweep of pods
-    without a row `SHUT` until it has been stopped in order once: there
-    is no Hub before it whose clean stop the database could record.
+*   **An image some pod pulled by a tag** is not examined, by design: an
+    image is examined only as it is listed and run, by its digest (see
+    the table under "A one-node k3s without a registry"). A node that
+    holds the image under a tag names it by the tag in every pod's
+    status, also in one that names the digest. The refusal says what to
+    do: list the image by its digest, let no pod of the cluster pull it
+    by a tag, and import it into a node untagged (or remove the tag).
+*   **On a new database** the first Hub showed the sweep of pods without
+    a row `SHUT` until it had been stopped in order once. It now opens it
+    when no pod of the installation is there ("The Hub's stop" above).
+*   **`tini` could not pass the stop on** (the Hub's pod runs under the
+    runtime's default AppArmor profile): the Hub is now the container's
+    first process by default.
 
 Not tried: arm64, a second node, another network plug-in, another minor
 release, R and Quarto content, an image from a registry, the cases of
@@ -1409,7 +1472,6 @@ export OPENSEAT_TEST_CONTENT_IMAGE=$(tests/cluster/kubernetes/import-image.sh \
     tests/images/podman-test.Containerfile tests/images localhost/openseat-content/python | tail -n 1)
 export OPENSEAT_TEST_NFS_SERVER=192.0.2.10        # the address the node mounts from
 export OPENSEAT_TEST_NFS_EXPORT=/srv/openseat-nfs # the exported directory, on this machine
-export OPENSEAT_TEST_FIRST_PROCESS=hub            # on a node where tini cannot pass TERM on
 cargo build -p openseat-cli
 OPENSEAT_TEST_CLI=$PWD/target/debug/openseat tests/cluster/kubernetes/run-all.sh
 ```

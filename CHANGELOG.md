@@ -72,11 +72,43 @@ changed:
   the Hub. The command, like every command that is not the Hub, no
   longer establishes a backend of pods: it made check pods and took
   minutes.
-- **`hub.firstProcess`.** On the cluster's node the default AppArmor
-  profile refused `tini`'s signal to the Hub: a Hub whose pod was deleted
-  was killed, left no mark of a clean stop, and the sweep of pods
-  without a row stayed shut after every restart. `hub.firstProcess: hub`
-  runs the Hub as the container's first process; the default is `tini`.
+- **`hub.firstProcess`, `hub` by default.** The Hub's pod names no
+  AppArmor profile and runs under the runtime's default, which on the
+  cluster's node refused `tini`'s signal to the Hub: a Hub whose pod was
+  deleted was killed, left no mark of a clean stop, and the sweep of pods
+  without a row stayed shut after every restart. The Hub is now the
+  container's first process by default; as such it reaps the processes
+  given to it, a round after each is seen as a zombie. `tini` stays a
+  choice.
+- **A new database opens the sweep.** On a database that never recorded
+  a stop of the backend and holds no row of it, the first Hub kept the
+  sweep of pods without a row shut until it had been stopped once. It
+  opens it when the first complete list holds no pod of the
+  installation; any such pod keeps it shut, and a restored backup that
+  holds rows is not new.
+- **`check` and a mount without `nosuid` and `nodev`.** The container
+  runtime (runc 1.5.3) leaves both out of the mount it makes in each
+  container, whatever the persistent volume names, and `check` reported
+  two problems on a sound install. It now reads the persistent volumes
+  behind the claims (the chart gives `get` on the two claims and their
+  volumes, each by name) and counts such a mount as a warning where the
+  volume names both and the process that has the mount gains no
+  privilege and has no `CAP_MKNOD`: for content pods, as this run's dry
+  runs of the admission rules showed; for the Hub, as its own status
+  shows. A volume without the options, one that could not be read, or
+  rules not shown stay a problem.
+- **`hub.command.args`** runs `openseat-hub backend sweep ...` or
+  `rotate-keys ...` once in a Job with the Hub held at no replica, as
+  `hub.initAdmin` does for `init-admin`.
+- **The memory probe's end is waited for.** When the probes were cut
+  short and the launcher said nothing (the cluster ends the container,
+  launcher and all), the first look at the pod's status after the wait
+  was taken as the last, and an end the kubelet wrote a moment later was
+  missed: `resource_limits` was left pending ("the probe gave no
+  answer"). The status is now waited for up to 20 seconds whenever the
+  probes were cut short.
+- The refusal of an image the node names by a tag says what to do: list
+  the image by its digest and import it untagged.
 - **`network.extraExcludedRanges`.** An API server reached at a public
   address was open to a pod with the network, and `network_policy` was
   rightly missing. The message names the value to set and the command
@@ -105,13 +137,10 @@ changed:
   control run of the network probe, in which an address nothing listens
   on does not open).
 - **Seen on the cluster and not changed** (docs/kubernetes.md, "What a
-  first cluster showed"): `openseat-hub check` counts an NFS volume as
-  mounted without `nosuid` and `nodev` where the container runtime does
-  not carry the options into the container, whatever the volume's own
-  options are, and so does not say `ready` there; ten builds in a row
-  failed with a download that ended with nothing said, in the minutes
-  after the Hub had been killed, and the cause was not found; an image
-  that some pod pulled by a tag is not examined.
+  first cluster showed"): ten builds in a row failed with a download that
+  ended with nothing said, in the minutes after the Hub had been killed,
+  and the cause was not found; an image that some pod pulled by a tag is
+  not examined, by design (C58).
 
 ### `openseat-hub check` examines a `kubernetes` backend (stage 6, piece 6.1-F; C42, C45, C46, C47, C54, C61, C62, C64)
 
