@@ -367,6 +367,7 @@ async fn the_report_gives_every_field_and_each_mounts_owner_group_and_mode() {
         "listeners",
         "launcher",
         "boot_time_ms",
+        "authorities",
         "re",
         "id",
     ] {

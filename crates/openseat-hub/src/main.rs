@@ -25,6 +25,28 @@ struct ConfigArg {
     config: PathBuf,
 }
 
+#[derive(clap::Args)]
+struct RotateArgs {
+    #[command(flatten)]
+    config: ConfigArg,
+    /// Rotate the authority of the agents: step 1 makes and keeps the new
+    /// one, step 2 signs with it, step 3 drops the old one.
+    #[arg(long, value_name = "STEP", value_parser = clap::value_parser!(u8).range(1..=3))]
+    agent_authority: Option<u8>,
+    /// Restart the instances that have not confirmed, which ends their
+    /// sessions (the kubernetes kind).
+    #[arg(long)]
+    replace: bool,
+    /// End the exchanges that a dropped authority's connections still
+    /// carry.
+    #[arg(long)]
+    now: bool,
+    /// The old authority's key is stolen: the three steps at once, with
+    /// `--replace` and `--now`.
+    #[arg(long, conflicts_with = "agent_authority")]
+    compromised: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run the server.
@@ -73,8 +95,10 @@ enum Command {
         dir: PathBuf,
     },
     /// Add a secret-encryption key and seal every stored secret value
-    /// again under it. Run while the Hub is stopped.
-    RotateKeys(ConfigArg),
+    /// again under it. With `--agent-authority STEP` or `--compromised`,
+    /// rotate the authority of the agents instead (three steps). Run while
+    /// the Hub is stopped.
+    RotateKeys(RotateArgs),
     /// Change what the database records of a backend. Run while the Hub
     /// is stopped.
     Backend {
@@ -267,9 +291,29 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             let config = load_to_open(&config)?;
             print!("{}", backup::run(&config, &dir).await?);
         }
-        Command::RotateKeys(config) => {
-            let config = load_to_open(&config)?;
-            print!("{}", rotate_keys::run(&config).await?);
+        Command::RotateKeys(args) => {
+            let config = load_to_open(&args.config)?;
+            if args.agent_authority.is_some() || args.compromised {
+                print!(
+                    "{}",
+                    rotate_keys::run_authority(
+                        &config,
+                        rotate_keys::AuthorityArgs {
+                            step: args.agent_authority,
+                            replace: args.replace,
+                            now: args.now,
+                            compromised: args.compromised,
+                        },
+                    )
+                    .await?
+                );
+            } else if args.replace || args.now {
+                return Err(
+                    "--replace and --now go with --agent-authority STEP or --compromised".into(),
+                );
+            } else {
+                print!("{}", rotate_keys::run(&config).await?);
+            }
         }
         Command::Backend {
             command: BackendCommand::Open { config, name },

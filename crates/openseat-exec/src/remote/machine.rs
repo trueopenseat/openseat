@@ -1,0 +1,2767 @@
+//! The record-first state machine of §6: what the Hub writes before it
+//! acts, what it does when the answer is lost, and what it concludes when
+//! it finds pods again (C24, C31, C32, C33, C35, C51, C52, C53).
+//!
+//! The machine knows a [`Cluster`], the [`RemoteRecords`] and the Hub's
+//! credentials, and nothing of which kind it serves: the Kubernetes client
+//! (6.1-C) and the host-pod cluster of the tests are two clusters.
+
+use super::authority::{Authorities, HubCredentials};
+use super::cluster::{
+    Cluster, ClusterError, LABEL_BACKEND, LABEL_INSTALLATION, LABEL_INSTANCE, LABEL_OWNER, Pod,
+    PodPlan, Waiting,
+};
+use super::link::{
+    AgentLink, BRIEF, LinkError, LinkParams, Msg, backoff, brief, error_code, error_message,
+};
+use super::records::{Holders, RemoteRecords};
+use crate::backend::{BoxStream, Check, ExitReason, ListedInstance, ProbeResult, Status};
+use crate::logs::LogStream;
+use base64::Engine as _;
+use openseat_agent::proto;
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::InstanceId;
+use openseat_types::remote::{RemoteChange, RemoteInstance, RemoteKind, RemoteState};
+use openseat_types::spec::{InstanceMetadata, InstanceSpec};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, watch};
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+/// Why a pod did not start or was ended, in the words of §6.
+pub mod reason {
+    pub const NO_CAPACITY: &str = "backend.no_capacity";
+    pub const IMAGE_MISSING: &str = "backend.image_missing";
+    pub const FORBIDDEN: &str = "backend.forbidden";
+    pub const POD_MUTATED: &str = "backend.pod_mutated";
+    pub const IMAGE_WRONG_PLATFORM: &str = "backend.image_wrong_platform";
+    pub const IMAGE_CHANGED: &str = "backend.image_changed";
+    pub const VOLUME_MISMATCH: &str = "backend.volume_mismatch";
+    pub const RUNTIME_UNAVAILABLE: &str = "backend.runtime_unavailable";
+    pub const LISTENER_EXPOSED: &str = "backend.listener_exposed";
+    pub const POD_EVICTED: &str = "backend.pod_evicted";
+    /// Not in the table of §6: the pod is gone and nothing says why.
+    pub const POD_GONE: &str = "backend.pod_gone";
+    /// Not in the table of §6: the Hub that began the start did not live to
+    /// hand over the environment.
+    pub const START_INTERRUPTED: &str = "backend.start_interrupted";
+    /// Not in the table of §6: the pod was replaced by an authority
+    /// rotation's `--replace` (C51).
+    pub const AUTHORITY_ROTATED: &str = "backend.authority_rotated";
+    /// Not in the table of §6: the agent has seen an epoch above the one
+    /// its row's holder has, and the Hub cannot go above it (C32). Whoever
+    /// showed it that epoch was not a holder the database knows.
+    pub const EPOCH_AHEAD: &str = "backend.epoch_ahead";
+    /// A stop that was asked and done.
+    pub const STOPPED: &str = "stopped";
+
+    /// Whether back-off counts the reason as a crash of the instance (§6).
+    /// A stored reason is a code and nothing else (its detail is beside
+    /// it), so it is compared as it is.
+    pub fn counts_as_crash(reason: &str) -> bool {
+        reason == LISTENER_EXPOSED
+    }
+}
+
+/// Why an instance is ended: a code of §6, which is compared, and what an
+/// operator reads beside it, which never is. The two are kept apart from
+/// where the reason is found to the row's two columns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Why {
+    code: &'static str,
+    detail: String,
+}
+
+/// A reason with its detail, the detail cut to what a row holds: part of
+/// it may be an agent's text.
+fn why(code: &'static str, detail: impl AsRef<str>) -> Why {
+    Why {
+        code,
+        detail: brief(detail.as_ref(), BRIEF),
+    }
+}
+
+/// An agent may be ahead of its holder's epoch by a restored database or a
+/// clock that was wrong; not by more than this (C32, milliseconds).
+const EPOCH_SLACK_MS: i64 = 24 * 3600 * 1000;
+
+/// What the Hub does with an error code of the agent (§4 "Messages"; this
+/// piece owns the list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentFault {
+    /// `agent.epoch_lower`: another Hub holds the instance with a higher
+    /// epoch. This one stands down and never asks again (C32); callers
+    /// get `instance.lost`.
+    Superseded,
+    /// The agent refuses for now, or refuses something this Hub may get
+    /// right later: counted as a refusal, retried with the back-off of
+    /// C52, and the instance is unreachable meanwhile.
+    Refusal,
+    /// The pod cannot do what it was made for: at a start, the pod is
+    /// deleted and the row closed with this reason of §6.
+    Ends(&'static str),
+}
+
+/// The list: each error code of the agent, and what follows from it.
+///
+/// | Code | When | The Hub |
+/// | --- | --- | --- |
+/// | `agent.epoch_lower` | `hello` | stands down for good when the row has moved to another holder; while the row is still its own, takes it again above the epoch the agent names, or ends the instance (`backend.epoch_ahead`) |
+/// | `agent.wrong_instance` | `hello` | a refusal; the address is another pod's, the cluster is asked again |
+/// | `agent.version` | `hello` | a refusal; at a start `backend.runtime_unavailable` (the agent's image is of another release) |
+/// | `agent.bad_message` | any | a refusal; for `env` at a start `backend.runtime_unavailable` |
+/// | `agent.launcher_missing` | `env` | `backend.runtime_unavailable`: the launcher did not connect in the start timeout |
+/// | `agent.not_ready` | `env`, `stop` | a refusal: asked again |
+/// | `agent.finish_failed` | `finish` | the finishing's own failure, when it is built (§5) |
+///
+/// A code that is not in the list is a refusal.
+pub fn agent_fault(code: &str) -> AgentFault {
+    match code {
+        proto::ERR_EPOCH_LOWER => AgentFault::Superseded,
+        proto::ERR_LAUNCHER_MISSING | proto::ERR_VERSION => {
+            AgentFault::Ends(reason::RUNTIME_UNAVAILABLE)
+        }
+        _ => AgentFault::Refusal,
+    }
+}
+
+/// What the machine is configured with. The defaults are those of a real
+/// cluster; tests shorten the waits.
+#[derive(Clone, Debug)]
+pub struct RemoteConfig {
+    pub backend: String,
+    pub installation: String,
+    pub member_id: String,
+    pub owner_name: String,
+    /// From the create call to a pod that answers (the pull time-out).
+    pub startup_timeout: Duration,
+    /// How long a call waits for the connection to an agent.
+    pub connect_wait: Duration,
+    /// A row with no pod, older than this, is closed (§6).
+    pub no_pod_grace: Duration,
+    /// A pod with no row, older than this, is deleted (§6).
+    pub orphan_age: Duration,
+    /// Between the two complete lists that name a pod an orphan.
+    pub orphan_gap: Duration,
+    /// Added to a stop's grace before the pod is deleted (C53).
+    pub stop_extra: Duration,
+    /// How often a pod is asked about while it is waited for.
+    pub poll: Duration,
+    /// The wait after the first refusal, doubled after each, up to `max`
+    /// (C52).
+    pub backoff_base: Duration,
+    pub backoff_max: Duration,
+    /// How often each connection is looked at without a reason to.
+    pub reconcile_every: Duration,
+    /// Whether a listener the agent reports ends the instance (C62). Off
+    /// for the host-pod kind, which shares its host's network.
+    pub check_listeners: bool,
+    /// How long a closed row is kept.
+    pub keep_closed: Duration,
+    /// The wait for the workload's first word after the environment.
+    pub started_wait: Duration,
+    /// How long a message to an agent that changes its trust waits.
+    pub request_timeout: Duration,
+    /// Whether pods with the Hub's labels and no row are deleted. Off:
+    /// C35 allows that deletion only behind a gate this piece does not
+    /// build (the database's record of its last clean stop matches, and
+    /// the first complete list after the start finds a row for every pod
+    /// that names this Hub as holder), and after a restore, a move or a
+    /// hand-copied database file the rows of running pods are missing.
+    /// Piece 6.1-D1 builds the gate and the operator's command
+    /// (`backend sweep --stop-unknown` or `--leave-unknown`) and is the
+    /// caller that turns this on; until then only tests do.
+    pub sweep_orphans: bool,
+}
+
+impl RemoteConfig {
+    pub fn new(backend: &str, installation: &str, member_id: &str, owner_name: &str) -> Self {
+        RemoteConfig {
+            backend: backend.to_owned(),
+            installation: installation.to_owned(),
+            member_id: member_id.to_owned(),
+            owner_name: owner_name.to_owned(),
+            startup_timeout: Duration::from_secs(120),
+            connect_wait: Duration::from_secs(10),
+            no_pod_grace: Duration::from_secs(60),
+            orphan_age: Duration::from_secs(120),
+            orphan_gap: Duration::from_secs(10),
+            stop_extra: Duration::from_secs(10),
+            poll: Duration::from_millis(100),
+            backoff_base: Duration::from_secs(5),
+            backoff_max: Duration::from_secs(300),
+            reconcile_every: Duration::from_secs(30),
+            check_listeners: true,
+            keep_closed: Duration::from_secs(7 * 24 * 3600),
+            started_wait: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(10),
+            sweep_orphans: false,
+        }
+    }
+}
+
+/// A point of §6 at which a test makes the Hub stop, as a crash does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashPoint {
+    /// The row is written (step 1).
+    AfterInsert,
+    /// `asked_at` is set; no pod yet (step 2).
+    AfterAsked,
+    /// The pod exists; nothing of it is recorded.
+    AfterCreate,
+    /// The pod's UID and address are recorded.
+    AfterPodRecorded,
+    /// The agent accepted a connection and its fingerprint is recorded.
+    AfterConnect,
+    /// The environment was handed over.
+    AfterEnv,
+    /// The row says `stopping` (step 5).
+    AfterStopping,
+    /// The agent answered the stop.
+    AfterAgentStop,
+    /// The exit is stored.
+    AfterExitStored,
+    /// The pod is deleted; the row is not closed.
+    AfterDelete,
+}
+
+/// What a caller sees of one instance's connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub connected: bool,
+    /// Connections made since the instance was taken.
+    pub attempts: u32,
+    /// Refusals in a row, as the back-off counts them.
+    pub refusals: u32,
+    /// How the last attempt failed, in words an operator reads.
+    pub last_error: Option<String>,
+    /// The wait before the next attempt, while there is one.
+    pub retry_in: Option<Duration>,
+    /// Another Hub holds a higher epoch; this one has stood down (C32).
+    pub superseded: bool,
+    /// The authority that issued the current connection's certificate.
+    pub authority: Option<String>,
+    /// Connections open now: the current one and those being retired.
+    pub open_connections: usize,
+    /// How many connections have been accepted since the instance was
+    /// taken: a renewal makes one.
+    pub generation: u32,
+    /// The last signal the launcher could not send, as the agent passed it
+    /// on (C49): the workload may outlive a stop.
+    pub signal_refused: Option<String>,
+    /// The authorities the agent itself last said it holds (fingerprints,
+    /// sorted): in its `report`, or in its answer to a change of them.
+    /// `None` for an agent that does not say.
+    pub attested: Option<Vec<String>>,
+}
+
+#[derive(Default)]
+struct ConnState {
+    attempts: u32,
+    generation: u32,
+    refusals: u32,
+    last_error: Option<String>,
+    retry_at: Option<Instant>,
+    superseded: bool,
+    retiring: Vec<Arc<AgentLink>>,
+    signal_refused: Option<String>,
+}
+
+struct Conn {
+    token: CancellationToken,
+    link: watch::Sender<Option<Arc<AgentLink>>>,
+    state: Mutex<ConnState>,
+}
+
+static LAST_EPOCH: AtomicI64 = AtomicI64::new(0);
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn unavailable(message: impl Into<String>) -> Error {
+    Error::new(ErrorCode::BackendRuntimeUnavailable, message.into())
+}
+
+fn lost(id: &InstanceId) -> Error {
+    Error::new(
+        ErrorCode::InstanceLost,
+        format!("instance {id} is not held"),
+    )
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The error a failed start or a lost instance is given: the code of the
+/// reason's nearest, and the reason first in the message.
+fn reason_error(why: &str, detail: &str) -> Error {
+    let code = match why {
+        reason::IMAGE_MISSING => ErrorCode::BackendImageMissing,
+        reason::IMAGE_WRONG_PLATFORM | reason::IMAGE_CHANGED => ErrorCode::BackendImageUnusable,
+        _ => ErrorCode::BackendRuntimeUnavailable,
+    };
+    Error::new(code, format!("{why}: {detail}"))
+}
+
+struct Shared {
+    cfg: RemoteConfig,
+    cluster: Arc<dyn Cluster>,
+    records: Arc<dyn RemoteRecords>,
+    holders: Arc<dyn Holders>,
+    creds: HubCredentials,
+    epoch: OnceCell<i64>,
+    /// Rows this process took again with an epoch above its own, because
+    /// their agent had seen a higher one (C32): the epoch it gave each.
+    raised: Mutex<HashMap<String, i64>>,
+    /// What each agent last said it trusts.
+    attested: Mutex<HashMap<String, Vec<String>>>,
+    /// One change of an agent's authorities at a time.
+    trust_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    conns: Mutex<HashMap<String, Arc<Conn>>>,
+    root: CancellationToken,
+    nudge: Notify,
+    orphans: Mutex<HashMap<String, (String, Instant)>>,
+    /// Instances whose start is in this process's hands: only for these
+    /// may the environment still be on its way.
+    starting: Mutex<std::collections::HashSet<String>>,
+    /// The plan of each instance this process knows the plan of: the pod
+    /// and the agent's report are compared with it at every connection
+    /// (C28).
+    plans: Mutex<HashMap<String, Arc<PodPlan>>>,
+    #[cfg_attr(not(feature = "host-pod"), allow(dead_code))]
+    crash: Mutex<Option<CrashPoint>>,
+    log_file: Box<dyn Fn(&InstanceId) -> PathBuf + Send + Sync>,
+}
+
+/// The remote kind's machine.
+pub struct Remote {
+    sh: Arc<Shared>,
+    _stop: DropGuard,
+}
+
+impl std::fmt::Debug for Remote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Remote")
+            .field("backend", &self.sh.cfg.backend)
+            .field("member", &self.sh.cfg.member_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Remote {
+    pub fn new(
+        cfg: RemoteConfig,
+        cluster: Arc<dyn Cluster>,
+        records: Arc<dyn RemoteRecords>,
+        holders: Arc<dyn Holders>,
+        creds: HubCredentials,
+        log_file: impl Fn(&InstanceId) -> PathBuf + Send + Sync + 'static,
+    ) -> Remote {
+        let root = CancellationToken::new();
+        Remote {
+            sh: Arc::new(Shared {
+                cfg,
+                cluster,
+                records,
+                holders,
+                creds,
+                epoch: OnceCell::new(),
+                raised: Mutex::new(HashMap::new()),
+                attested: Mutex::new(HashMap::new()),
+                trust_locks: Mutex::new(HashMap::new()),
+                conns: Mutex::new(HashMap::new()),
+                root: root.clone(),
+                nudge: Notify::new(),
+                orphans: Mutex::new(HashMap::new()),
+                starting: Mutex::new(std::collections::HashSet::new()),
+                plans: Mutex::new(HashMap::new()),
+                crash: Mutex::new(None),
+                log_file: Box::new(log_file),
+            }),
+            _stop: root.drop_guard(),
+        }
+    }
+
+    pub fn config(&self) -> &RemoteConfig {
+        &self.sh.cfg
+    }
+
+    pub fn authorities(&self) -> &Authorities {
+        self.sh.creds.authorities()
+    }
+
+    pub fn records(&self) -> &Arc<dyn RemoteRecords> {
+        &self.sh.records
+    }
+
+    pub fn cluster(&self) -> &Arc<dyn Cluster> {
+        &self.sh.cluster
+    }
+
+    /// Makes the Hub stop at `point` of the next operation that reaches
+    /// it, as a crash would: the call returns an error and nothing after
+    /// the point is done.
+    #[cfg(feature = "host-pod")]
+    pub fn crash_at(&self, point: Option<CrashPoint>) {
+        *lock(&self.sh.crash) = point;
+    }
+
+    /// This process's epoch (C32): above every epoch stored and above the
+    /// wall clock, so that a database restored from an older copy still
+    /// gives an epoch above the agents'.
+    pub async fn epoch(&self) -> Result<i64> {
+        self.sh.epoch().await
+    }
+
+    /// Asks every connection that has nothing to do to look at the
+    /// authorities again, now. A connection that waits after a refusal
+    /// keeps its wait (C52).
+    pub fn nudge(&self) {
+        self.sh.nudge.notify_waiters();
+    }
+
+    /// The authorities an agent this Hub holds last said it trusts, itself
+    /// (fingerprints, sorted). `None` when it has not said: it was not
+    /// reached, or it is of a release that does not say.
+    pub fn attested(&self, id: &InstanceId) -> Option<Vec<String>> {
+        lock(&self.sh.attested).get(id.as_str()).cloned()
+    }
+
+    /// What an agent this Hub holds says it trusts now, over a connection
+    /// made for the question (fingerprints, sorted): not the answer to a
+    /// change, which says what was held when the change was made (C51).
+    /// `None` for an agent that does not say; an error when it cannot be
+    /// asked.
+    pub async fn attest(&self, id: &InstanceId) -> Result<Option<Vec<String>>> {
+        self.sh.attest(id).await
+    }
+
+    /// What is known of an instance's connection.
+    pub fn link_status(&self, id: &InstanceId) -> Option<LinkStatus> {
+        let conn = lock(&self.sh.conns).get(id.as_str()).cloned()?;
+        let cur = conn.link.borrow().clone();
+        let st = lock(&conn.state);
+        let alive = cur.as_ref().filter(|l| !l.is_closed());
+        Some(LinkStatus {
+            connected: alive.is_some(),
+            attempts: st.attempts,
+            refusals: st.refusals,
+            last_error: st.last_error.clone(),
+            retry_in: st
+                .retry_at
+                .map(|t| t.saturating_duration_since(Instant::now())),
+            superseded: st.superseded,
+            authority: alive.map(|l| l.authority().to_owned()),
+            open_connections: usize::from(alive.is_some())
+                + st.retiring.iter().filter(|l| !l.is_closed()).count(),
+            generation: st.generation,
+            signal_refused: st.signal_refused.clone(),
+            attested: lock(&self.sh.attested).get(id.as_str()).cloned(),
+        })
+    }
+
+    /// Exchanges open on connections of `authority` (a fingerprint),
+    /// across the instances this Hub holds (C51).
+    pub fn open_exchanges_on(&self, authority: &str) -> usize {
+        let conns: Vec<_> = lock(&self.sh.conns).values().cloned().collect();
+        let mut n = 0;
+        for c in conns {
+            let cur = c.link.borrow().clone();
+            n += cur
+                .iter()
+                .filter(|l| l.authority() == authority)
+                .map(|l| l.open_streams())
+                .sum::<usize>();
+            n += lock(&c.state)
+                .retiring
+                .iter()
+                .filter(|l| l.authority() == authority)
+                .map(|l| l.open_streams())
+                .sum::<usize>();
+        }
+        n
+    }
+
+    /// Gives the plan of an instance this Hub did not start itself (one it
+    /// found again, §6): the kind makes it from the stored specification.
+    /// Every later connection compares the pod and the agent's report with
+    /// it (C28). An instance this Hub started has its plan already.
+    pub fn set_plan(&self, id: &InstanceId, plan: PodPlan) {
+        lock(&self.sh.plans).insert(id.to_string(), Arc::new(plan));
+    }
+
+    /// Opens the connection of an instance this Hub holds at once, whether
+    /// or not one is open (C32: the higher epoch drops the earlier
+    /// holder's).
+    pub async fn hold(&self, id: &InstanceId) -> Result<RemoteInstance> {
+        self.sh.held(id).await
+    }
+
+    /// Writes rows and sends what the authorities need to every agent that
+    /// answers: the keys' reconciliation (C27). Returns the instances that
+    /// did not answer.
+    pub async fn sync_authorities(&self) -> Result<Vec<InstanceId>> {
+        self.sh.sync_all().await
+    }
+
+    /// A rotation's replacement (C51): deletes the pod of an instance this
+    /// Hub holds and closes its row, as a redeployment does. The reason is
+    /// recorded first, so that a pod the cluster does not delete now is
+    /// deleted when it answers.
+    pub async fn replace(&self, id: &InstanceId, why_code: &'static str) -> Result<()> {
+        let row = match self.sh.held(id).await {
+            Ok(r) => r,
+            Err(e) if e.code == ErrorCode::InstanceLost => {
+                return match self.sh.records.get(id).await? {
+                    Some(r) if r.state != RemoteState::Closed => Err(e),
+                    _ => Ok(()),
+                };
+            }
+            Err(e) => return Err(e),
+        };
+        let reason = why(why_code, "replaced by a rotation of the agents' authority");
+        self.sh.record_failing(&row, &reason).await;
+        self.sh.end_pod(&row, &reason, None).await
+    }
+}
+
+fn parse_addr(text: &str) -> Option<SocketAddr> {
+    text.parse().ok()
+}
+
+impl Shared {
+    #[cfg(feature = "host-pod")]
+    fn crash_check(&self, point: CrashPoint) -> Result<()> {
+        let mut c = lock(&self.crash);
+        if *c == Some(point) {
+            *c = None;
+            return Err(unavailable(format!("the Hub stopped at {point:?}")));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "host-pod"))]
+    fn crash_check(&self, _point: CrashPoint) -> Result<()> {
+        Ok(())
+    }
+
+    // A limit that matters from piece 6.3: the epoch is fixed for the life
+    // of the process. C32 raises it "wherever the holder changes"; here a
+    // holder changes only by a new process (or by `raised`, for one row),
+    // so a member that loses a row to another replica and takes it back
+    // without a restart would present the epoch it had. 6.3 raises it for
+    // each take.
+    async fn epoch(&self) -> Result<i64> {
+        self.epoch
+            .get_or_try_init(|| async {
+                let highest = self.records.highest_epoch().await?;
+                let mut want = highest.saturating_add(1).max(now_ms());
+                loop {
+                    let last = LAST_EPOCH.load(Ordering::SeqCst);
+                    want = want.max(last + 1);
+                    if LAST_EPOCH
+                        .compare_exchange(last, want, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        return Ok::<i64, Error>(want);
+                    }
+                }
+            })
+            .await
+            .copied()
+    }
+
+    fn labels(&self, id: &InstanceId) -> std::collections::BTreeMap<String, String> {
+        [
+            (LABEL_INSTALLATION, self.cfg.installation.clone()),
+            (LABEL_BACKEND, self.cfg.backend.clone()),
+            (LABEL_INSTANCE, id.to_string()),
+            (LABEL_OWNER, self.cfg.owner_name.clone()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+    }
+
+    /// The row of an instance this Hub holds. A row of a holder that is
+    /// gone is taken (C32); one another live member holds is not mine.
+    async fn held(self: &Arc<Self>, id: &InstanceId) -> Result<RemoteInstance> {
+        let Some(row) = self.records.get(id).await? else {
+            return Err(lost(id));
+        };
+        if row.backend != self.cfg.backend || row.state == RemoteState::Closed {
+            return Err(lost(id));
+        }
+        let epoch = self.epoch().await?;
+        if self.is_mine(&row, epoch) {
+            self.ensure_conn(&row);
+            return Ok(row);
+        }
+        if row.member_id == self.cfg.member_id || self.holders.is_gone(&row.member_id).await {
+            return match self
+                .records
+                .take(id, &self.cfg.member_id, &self.cfg.owner_name, epoch)
+                .await?
+            {
+                Some(taken) => {
+                    self.ensure_conn(&taken);
+                    Ok(taken)
+                }
+                None => Err(lost(id)),
+            };
+        }
+        Err(lost(id))
+    }
+
+    /// Whether this process holds the row: its member, with its epoch or
+    /// with the one it raised the row to itself.
+    fn is_mine(&self, row: &RemoteInstance, epoch: i64) -> bool {
+        row.member_id == self.cfg.member_id
+            && (row.owner_epoch == epoch
+                || lock(&self.raised).get(row.id.as_str()) == Some(&row.owner_epoch))
+    }
+
+    /// One change to a row this process read as its own.
+    async fn change(&self, row: &RemoteInstance, change: RemoteChange) -> Result<bool> {
+        self.records
+            .change(&row.id, &row.member_id, row.owner_epoch, &change)
+            .await
+    }
+
+    fn note(&self, conn: &Conn, error: &dyn std::fmt::Display) {
+        lock(&conn.state).last_error = Some(brief(&error.to_string(), BRIEF));
+    }
+
+    fn conn(&self, id: &InstanceId) -> Option<Arc<Conn>> {
+        lock(&self.conns).get(id.as_str()).cloned()
+    }
+
+    /// Starts the task that keeps a connection to the instance, once.
+    fn ensure_conn(self: &Arc<Self>, row: &RemoteInstance) {
+        self.spawn_conn(row, None);
+    }
+
+    fn spawn_conn(self: &Arc<Self>, row: &RemoteInstance, first: Option<Arc<AgentLink>>) {
+        let mut conns = lock(&self.conns);
+        if let Some(c) = conns.get(row.id.as_str())
+            && !c.token.is_cancelled()
+        {
+            return;
+        }
+        let conn = Arc::new(Conn {
+            token: self.root.child_token(),
+            link: watch::channel(first).0,
+            state: Mutex::new(ConnState::default()),
+        });
+        conns.insert(row.id.to_string(), conn.clone());
+        drop(conns);
+        let sh = self.clone();
+        let id = row.id.clone();
+        tokio::spawn(async move { sh.manage(id, conn).await });
+    }
+
+    fn drop_conn(&self, id: &InstanceId) {
+        if let Some(c) = lock(&self.conns).remove(id.as_str()) {
+            c.token.cancel();
+        }
+        lock(&self.plans).remove(id.as_str());
+        lock(&self.raised).remove(id.as_str());
+        lock(&self.attested).remove(id.as_str());
+        lock(&self.trust_locks).remove(id.as_str());
+    }
+
+    /// The connection of an instance, waiting for the manager to make one.
+    async fn link_for(self: &Arc<Self>, row: &RemoteInstance) -> Result<Arc<AgentLink>> {
+        self.ensure_conn(row);
+        let Some(conn) = self.conn(&row.id) else {
+            return Err(unavailable("no connection to the agent"));
+        };
+        let mut rx = conn.link.subscribe();
+        let deadline = tokio::time::Instant::now() + self.cfg.connect_wait;
+        loop {
+            if let Some(l) = rx.borrow().clone().filter(|l| !l.is_closed()) {
+                return Ok(l);
+            }
+            {
+                let st = lock(&conn.state);
+                if st.superseded {
+                    return Err(Error::new(
+                        ErrorCode::InstanceLost,
+                        "another Hub holds this instance with a higher epoch",
+                    ));
+                }
+            }
+            if conn.token.is_cancelled() {
+                return Err(unavailable("the connection to the agent was given up"));
+            }
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => {}
+                _ => {
+                    let why = lock(&conn.state)
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "no answer".to_owned());
+                    return Err(unavailable(format!("the agent is unreachable: {why}")));
+                }
+            }
+        }
+    }
+
+    // ----- the connection's task -----------------------------------------
+
+    async fn manage(self: Arc<Self>, id: InstanceId, conn: Arc<Conn>) {
+        loop {
+            if conn.token.is_cancelled() {
+                break;
+            }
+            let row = match self.records.get(&id).await {
+                Ok(Some(r)) => r,
+                Ok(None) => break,
+                Err(_) => {
+                    self.sleep(&conn, self.cfg.poll * 10).await;
+                    continue;
+                }
+            };
+            let epoch = match self.epoch().await {
+                Ok(e) => e,
+                Err(_) => {
+                    self.sleep(&conn, self.cfg.poll * 10).await;
+                    continue;
+                }
+            };
+            if row.state == RemoteState::Closed {
+                break;
+            }
+            if !self.is_mine(&row, epoch) {
+                // Taken by another holder: stand down.
+                lock(&conn.state).superseded = true;
+                break;
+            }
+            if row.state == RemoteState::Stopping && row.reason.is_some() {
+                // Being ended for a reason: nothing more is asked of its
+                // agent. Finding pods again deletes the pod when the
+                // cluster answers.
+                break;
+            }
+            let cur = conn.link.borrow().clone().filter(|l| !l.is_closed());
+            let signing = self
+                .creds
+                .authorities()
+                .get()
+                .signing()
+                .fingerprint()
+                .to_owned();
+            let failed = match cur {
+                Some(link) => {
+                    let due = link.renew_at() <= SystemTime::now() || link.authority() != signing;
+                    if due {
+                        self.renew(&row, &conn, &link).await.err()
+                    } else {
+                        {
+                            // Nothing is wanted that was refused: the wait starts over.
+                            let mut st = lock(&conn.state);
+                            st.refusals = 0;
+                            st.last_error = None;
+                            st.retry_at = None;
+                        }
+                        match self.sync_trust(&link, &row.id).await {
+                            Ok(()) => {}
+                            Err(TrustError::Mutated(reason)) => {
+                                link.close();
+                                self.fail(&row, &reason).await;
+                                break;
+                            }
+                            // Asked again at the next look; the row says
+                            // meanwhile what the agent confirmed.
+                            Err(TrustError::Link(e)) => tracing::debug!(
+                                instance = %row.id,
+                                error = %e,
+                                "the agent's authorities are not the Hub's yet"
+                            ),
+                        }
+                        let until = link
+                            .renew_at()
+                            .duration_since(SystemTime::now())
+                            .unwrap_or(Duration::ZERO)
+                            .min(self.cfg.reconcile_every);
+                        // The one wait a nudge cuts short: nothing was
+                        // refused, so nothing is retried early (C52).
+                        tokio::select! {
+                            _ = conn.token.cancelled() => break,
+                            _ = link.closed() => {
+                                conn.link.send_replace(None);
+                            }
+                            _ = tokio::time::sleep(until) => {}
+                            _ = self.nudge.notified() => {}
+                        }
+                        None
+                    }
+                }
+                None => match self.attempt(&row, &conn).await {
+                    Ok(link) => {
+                        conn.link.send_replace(Some(link));
+                        None
+                    }
+                    Err(stop) => Some(stop),
+                },
+            };
+            match failed {
+                None | Some(Stop::Soon) => {}
+                Some(Stop::Fatal) => break,
+                Some(Stop::Retry) => {
+                    let wait = self.wait_after_failure(&conn);
+                    self.sleep(&conn, wait).await;
+                }
+                Some(Stop::Look) => self.sleep(&conn, self.cfg.poll * 10).await,
+            }
+        }
+        conn.link.send_replace(None);
+        {
+            let mut st = lock(&conn.state);
+            for l in st.retiring.drain(..) {
+                l.close();
+            }
+        }
+        // The task is over: whoever asks for this instance's connection
+        // next starts a new one, instead of finding this one for ever.
+        conn.token.cancel();
+    }
+
+    /// A wait that only the end of the connection's task cuts short: the
+    /// wait after a refusal is kept whoever nudges (C52).
+    async fn sleep(&self, conn: &Conn, d: Duration) {
+        tokio::select! {
+            _ = conn.token.cancelled() => {}
+            _ = tokio::time::sleep(d) => {}
+        }
+    }
+
+    fn wait_after_failure(&self, conn: &Conn) -> Duration {
+        let mut st = lock(&conn.state);
+        let wait = backoff(
+            self.cfg.backoff_base,
+            self.cfg.backoff_max,
+            st.refusals.max(1),
+        );
+        st.retry_at = Some(Instant::now() + wait);
+        wait
+    }
+
+    fn params(&self, row: &RemoteInstance) -> std::result::Result<LinkParams, LinkError> {
+        let addr = row
+            .address
+            .as_deref()
+            .and_then(parse_addr)
+            .ok_or_else(|| LinkError::Unreachable("the pod has no address yet".into()))?;
+        let identity = self
+            .creds
+            .issue()
+            .map_err(|e| LinkError::Protocol(e.to_string()))?;
+        let mut p = LinkParams::new(addr, identity, row.id.as_str(), row.owner_epoch as u64);
+        match &row.cert_fingerprint {
+            Some(fp) => p.pin = Some(fp.clone()),
+            None => p.nonce = Some(row.nonce.clone()),
+        }
+        Ok(p)
+    }
+
+    /// One attempt to connect, with what follows an accepted connection.
+    async fn attempt(
+        self: &Arc<Self>,
+        row: &RemoteInstance,
+        conn: &Conn,
+    ) -> std::result::Result<Arc<AgentLink>, Stop> {
+        {
+            let mut st = lock(&conn.state);
+            st.attempts += 1;
+            st.retry_at = None;
+        }
+        let params = match self.params(row) {
+            Ok(p) => p,
+            Err(e) => {
+                self.note(conn, &e);
+                // Nothing was refused: the address is not known yet, and
+                // is looked for again shortly.
+                return Err(if row.address.is_none() {
+                    Stop::Look
+                } else {
+                    Stop::Retry
+                });
+            }
+        };
+        match AgentLink::connect(params).await {
+            Ok(link) => {
+                let link = Arc::new(link);
+                // What it says it trusts is read once, here: a report that
+                // names anything but fingerprints is not used.
+                if let Err(e) = authorities_in(link.report()) {
+                    link.close();
+                    return Err(self.refused(conn, &e));
+                }
+                // C32: an agent that has seen an epoch above the one it was
+                // just shown has been shown it by someone else.
+                let seen = link.report().get("highest_epoch").and_then(Value::as_u64);
+                if seen.is_some_and(|h| h > link.epoch()) {
+                    link.close();
+                    let said = "the agent has seen a higher epoch than the one it accepted";
+                    return self.epoch_lower(row, conn, seen, said).await;
+                }
+                // An agent that was never handed the environment, found by
+                // a Hub that is not starting it: the Hub that was is gone
+                // and the environment with it, so the pod can never run
+                // its workload (C65 (5): `report.env_handed`).
+                let interrupted = link.report().get("env_handed").and_then(Value::as_bool)
+                    == Some(false)
+                    && !lock(&self.starting).contains(row.id.as_str());
+                let accepted = if interrupted {
+                    Err(AcceptFailure::Reason(why(
+                        reason::START_INTERRUPTED,
+                        "the Hub that began the start did not live to hand over the environment",
+                    )))
+                } else if let Some(reason) = self.check_trust(row, link.report()) {
+                    Err(AcceptFailure::Reason(reason))
+                } else if let Some(reason) = self.compare_again(row, &link).await {
+                    Err(AcceptFailure::Reason(reason))
+                } else {
+                    self.accept(row, &link).await
+                };
+                match accepted {
+                    Ok(()) => {
+                        let mut st = lock(&conn.state);
+                        st.generation += 1;
+                        st.refusals = 0;
+                        st.last_error = None;
+                        Ok(link)
+                    }
+                    Err(AcceptFailure::Reason(reason)) => {
+                        link.close();
+                        self.fail(row, &reason).await;
+                        Err(Stop::Fatal)
+                    }
+                    Err(AcceptFailure::Closed) => {
+                        link.close();
+                        Err(Stop::Fatal)
+                    }
+                    Err(AcceptFailure::Record(e)) => {
+                        link.close();
+                        self.note(conn, &e);
+                        Err(Stop::Retry)
+                    }
+                }
+            }
+            Err(e) => match &e {
+                LinkError::Identity(_) if row.cert_fingerprint.is_some() => {
+                    // The pinned fingerprint is not the one shown: the pod
+                    // is not the one the Hub began with (C65 (9)).
+                    self.fail(row, &why(reason::POD_MUTATED, e.to_string()))
+                        .await;
+                    Err(Stop::Fatal)
+                }
+                LinkError::Agent {
+                    code,
+                    highest_epoch,
+                    ..
+                } if agent_fault(code) == AgentFault::Superseded => {
+                    self.epoch_lower(row, conn, *highest_epoch, &e.to_string())
+                        .await
+                }
+                LinkError::Refused(_)
+                | LinkError::Agent { .. }
+                | LinkError::Identity(_)
+                | LinkError::Protocol(_) => {
+                    // An agent that breaks the protocol is not asked more
+                    // often than one that refuses.
+                    Err(self.refused(conn, &e))
+                }
+                _ => {
+                    self.note(conn, &e);
+                    // The pod may be gone.
+                    if matches!(
+                        self.cluster
+                            .get(&super::cluster::pod_name(row.id.as_str()))
+                            .await,
+                        Ok(None)
+                    ) {
+                        let fresh = self.records.get(&row.id).await.ok().flatten();
+                        if let Some(r) = fresh
+                            && r.state != RemoteState::Closed
+                            && r.asked_at.is_some()
+                            && now_ms() - r.asked_at.unwrap_or(0)
+                                > self.cfg.no_pod_grace.as_millis() as i64
+                        {
+                            self.close_row(&r, &why(reason::POD_GONE, ""), None, None)
+                                .await;
+                            return Err(Stop::Fatal);
+                        }
+                    }
+                    Err(Stop::Retry)
+                }
+            },
+        }
+    }
+
+    /// A refusal, counted and given its wait in one step: whoever sees
+    /// the refusal sees when it is retried (C52).
+    fn refused(&self, conn: &Conn, e: &dyn std::fmt::Display) -> Stop {
+        let mut st = lock(&conn.state);
+        st.refusals += 1;
+        st.last_error = Some(brief(&e.to_string(), BRIEF));
+        st.retry_at = Some(
+            Instant::now() + backoff(self.cfg.backoff_base, self.cfg.backoff_max, st.refusals),
+        );
+        Stop::Retry
+    }
+
+    /// `agent.epoch_lower` (C32). When the row has moved to another holder
+    /// this one stands down for good. While the row is still this
+    /// process's own, no holder the database knows showed the agent that
+    /// epoch: a database restored from an older copy, or a clock that was
+    /// wrong. The row is then taken again above the epoch the agent names,
+    /// when it names one that such a cause explains; otherwise the pod is
+    /// deleted and the row closed, since nothing can be asked of the agent
+    /// ever again and the pod would run unheld.
+    ///
+    /// A raise is a refusal like any other (C52): the first is followed at
+    /// once by a connection with the new epoch, which an agent that had
+    /// truly seen a higher one accepts; an agent that refuses that one too
+    /// is asked again only after the wait, however often it says so.
+    async fn epoch_lower(
+        self: &Arc<Self>,
+        row: &RemoteInstance,
+        conn: &Conn,
+        highest: Option<u64>,
+        said: &str,
+    ) -> std::result::Result<Arc<AgentLink>, Stop> {
+        self.note(conn, &said);
+        let epoch = match self.epoch().await {
+            Ok(e) => e,
+            Err(_) => return Err(Stop::Retry),
+        };
+        let fresh = match self.records.get(&row.id).await {
+            Ok(r) => r,
+            Err(_) => return Err(Stop::Retry),
+        };
+        let Some(fresh) =
+            fresh.filter(|r| r.state != RemoteState::Closed && self.is_mine(r, epoch))
+        else {
+            lock(&conn.state).superseded = true;
+            return Err(Stop::Fatal);
+        };
+        if fresh.owner_epoch != row.owner_epoch {
+            // Raised since this attempt read the row: with that one, then.
+            return Err(Stop::Soon);
+        }
+        let above = highest
+            .and_then(|h| i64::try_from(h).ok())
+            .filter(|h| *h < now_ms().saturating_add(EPOCH_SLACK_MS))
+            .map(|h| h + 1);
+        let Some(next) = above else {
+            let detail = match highest {
+                Some(h) => format!(
+                    "the agent has seen epoch {h}, which no holder of its row had and                      which is beyond any this Hub may take"
+                ),
+                None => "the agent has seen a higher epoch than its row's holder has,                          and does not say which"
+                    .to_owned(),
+            };
+            self.fail(&fresh, &why(reason::EPOCH_AHEAD, detail)).await;
+            return Err(Stop::Fatal);
+        };
+        // Said before it is written, so that no other task of this process
+        // sees the row as another holder's in between.
+        lock(&self.raised).insert(fresh.id.to_string(), next);
+        match self
+            .records
+            .take(&fresh.id, &self.cfg.member_id, &self.cfg.owner_name, next)
+            .await
+        {
+            Ok(Some(_)) => {
+                tracing::warn!(
+                    instance = %fresh.id,
+                    from = fresh.owner_epoch,
+                    to = next,
+                    "the agent had seen a higher epoch than its row's holder; the row is taken again above it"
+                );
+                let first = lock(&conn.state).refusals == 0;
+                let wait = self.refused(conn, &said);
+                Err(if first { Stop::Soon } else { wait })
+            }
+            _ => {
+                lock(&self.raised).remove(fresh.id.as_str());
+                Err(Stop::Retry)
+            }
+        }
+    }
+
+    /// A new connection under a new certificate: new exchanges go to it,
+    /// the old one closes when its last ends or it expires (C51).
+    async fn renew(
+        self: &Arc<Self>,
+        row: &RemoteInstance,
+        conn: &Arc<Conn>,
+        old: &Arc<AgentLink>,
+    ) -> std::result::Result<(), Stop> {
+        let link = self.attempt(row, conn).await?;
+        conn.link.send_replace(Some(link));
+        lock(&conn.state).retiring.push(old.clone());
+        let old = old.clone();
+        let token = conn.token.clone();
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            loop {
+                // Requests that wait for their answer and streams being
+                // opened count too: nothing is cut that was begun.
+                if old.is_closed() || old.busy() == 0 {
+                    break;
+                }
+                let left = old
+                    .not_after()
+                    .duration_since(SystemTime::now())
+                    .unwrap_or(Duration::ZERO);
+                if left.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = old.closed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(50).min(left)) => {}
+                }
+            }
+            old.close();
+            lock(&conn.state).retiring.retain(|l| !Arc::ptr_eq(l, &old));
+        });
+        Ok(())
+    }
+
+    /// What follows an accepted connection: the fingerprint and the
+    /// authority are recorded (C52: only now), what the agent says it
+    /// trusts is kept, and the authorities it lacks are pushed.
+    async fn accept(
+        self: &Arc<Self>,
+        row: &RemoteInstance,
+        link: &Arc<AgentLink>,
+    ) -> std::result::Result<(), AcceptFailure> {
+        if let Some(reason) = self.check_report(link.report()) {
+            return Err(AcceptFailure::Reason(reason));
+        }
+        // The row as stored: other fields may have moved.
+        let stored = self
+            .records
+            .get(&row.id)
+            .await
+            .map_err(AcceptFailure::Record)?
+            .unwrap_or_else(|| row.clone());
+        if stored.state == RemoteState::Closed {
+            return Err(AcceptFailure::Closed);
+        }
+        // The fingerprint recorded at first contact is the only one
+        // accepted (§4), whatever this connection was pinned to.
+        if stored
+            .cert_fingerprint
+            .as_deref()
+            .is_some_and(|f| f != link.fingerprint())
+        {
+            return Err(AcceptFailure::Reason(why(
+                reason::POD_MUTATED,
+                "the agent's certificate is not the one recorded at first contact",
+            )));
+        }
+        let accepted = RemoteChange::Accepted {
+            fingerprint: link.fingerprint().to_owned(),
+            authority: link.authority().to_owned(),
+            address: link.addr().to_string(),
+        };
+        if !self
+            .change(&stored, accepted)
+            .await
+            .map_err(AcceptFailure::Record)?
+        {
+            return Err(AcceptFailure::Record(unavailable(
+                "the row is no longer ours",
+            )));
+        }
+        if let Some(held) = authorities_in(link.report()).ok().flatten() {
+            // Only what the Hub gave is written: its set, and what the row
+            // had.
+            let known = self.creds.authorities().get().fingerprints();
+            let trusted = given(&held, &known, &stored.trusted);
+            if !same_set(&trusted, &stored.trusted) {
+                let _ = self
+                    .change(&stored, RemoteChange::Trusted { trusted })
+                    .await;
+            }
+            lock(&self.attested).insert(row.id.to_string(), held);
+        }
+        self.crash_check(CrashPoint::AfterConnect)
+            .map_err(AcceptFailure::Record)?;
+        if let Err(TrustError::Mutated(reason)) = self.sync_trust(link, &row.id).await {
+            return Err(AcceptFailure::Reason(reason));
+        }
+        self.watch_events(&stored, link);
+        Ok(())
+    }
+
+    /// What the agent says it trusts against what the Hub gave it (C27,
+    /// C51): an authority that is neither in the Hub's set nor among those
+    /// the row records was added by someone else who holds a key the agent
+    /// trusts. An agent that does not say is not judged here.
+    fn check_trust(&self, row: &RemoteInstance, report: &Msg) -> Option<Why> {
+        let held = authorities_in(report).ok().flatten()?;
+        let set = self.creds.authorities().get().fingerprints();
+        let foreign = held
+            .iter()
+            .find(|f| !set.contains(f) && !row.trusted.contains(f))?;
+        Some(why(
+            reason::POD_MUTATED,
+            format!("the agent trusts an authority the Hub did not give it: {foreign}"),
+        ))
+    }
+
+    /// C28 at a later connection: the pod as the cluster has it now, and
+    /// what the agent reports now, against the plan. Without a plan (an
+    /// instance found again whose kind has not given one) and without an
+    /// answer of the cluster nothing is concluded.
+    async fn compare_again(&self, row: &RemoteInstance, link: &AgentLink) -> Option<Why> {
+        let plan = lock(&self.plans).get(row.id.as_str()).cloned()?;
+        if let Some(reason) = self.compare_report(link.report(), &plan) {
+            return Some(reason);
+        }
+        match self.cluster.get(&plan.name).await {
+            Ok(Some(pod)) if pod.shape != plan.shape => {
+                Some(why(reason::POD_MUTATED, "the pod differs from the plan"))
+            }
+            _ => None,
+        }
+    }
+
+    fn check_report(&self, report: &Msg) -> Option<Why> {
+        if self.cfg.check_listeners
+            && report
+                .get("listeners")
+                .and_then(Value::as_array)
+                .is_some_and(|l| !l.is_empty())
+        {
+            let first = report["listeners"][0].to_string();
+            return Some(why(reason::LISTENER_EXPOSED, first));
+        }
+        None
+    }
+
+    /// Compares what the agent reports with what the plan expects (C28,
+    /// C55), before anything secret is sent.
+    fn compare_report(&self, report: &Msg, plan: &PodPlan) -> Option<Why> {
+        use super::cluster::Expected;
+        let e: &Expected = &plan.expected;
+        let num = |k: &str| report.get(k).and_then(Value::as_u64);
+        let text = |k: &str| report.get(k).and_then(Value::as_str);
+        let flag = |k: &str| report.get(k).and_then(Value::as_bool);
+        let wrong = |what: &str| {
+            Some(why(
+                reason::POD_MUTATED,
+                format!("the agent reports {what}"),
+            ))
+        };
+        if let Some(u) = e.uid
+            && num("uid") != Some(u64::from(u))
+        {
+            return wrong("another user id");
+        }
+        if let Some(g) = e.gid
+            && num("gid") != Some(u64::from(g))
+        {
+            return wrong("another group id");
+        }
+        if let Some(a) = &e.architecture
+            && text("architecture") != Some(a.as_str())
+        {
+            return Some(why(
+                reason::IMAGE_WRONG_PLATFORM,
+                "the agent runs on another architecture",
+            ));
+        }
+        if let Some(r) = e.readonly_root
+            && flag("readonly_root") != Some(r)
+        {
+            return wrong("another root file system mode");
+        }
+        if let Some(n) = e.no_new_privs
+            && flag("no_new_privs") != Some(n)
+        {
+            return wrong("another no-new-privileges setting");
+        }
+        if let Some(c) = &e.cap_eff
+            && text("cap_eff") != Some(c.as_str())
+        {
+            return wrong("other capabilities");
+        }
+        if let Some(a) = &e.apparmor
+            && text("apparmor") != Some(a.as_str())
+        {
+            return wrong("another AppArmor label");
+        }
+        if let Some(want) = &e.mounts {
+            let got = report.get("mounts").and_then(Value::as_array);
+            for m in want {
+                let found = got.and_then(|g| {
+                    g.iter()
+                        .find(|x| x.get("path").and_then(Value::as_str) == Some(m.path.as_str()))
+                });
+                let ok = found.is_some_and(|x| {
+                    x.get("owner_uid").and_then(Value::as_u64) == Some(u64::from(m.owner_uid))
+                        && x.get("owner_gid").and_then(Value::as_u64)
+                            == Some(u64::from(m.owner_gid))
+                        && x.get("mode").and_then(Value::as_str)
+                            == Some(format!("{:04o}", m.mode).as_str())
+                });
+                if !ok {
+                    return Some(why(
+                        reason::VOLUME_MISMATCH,
+                        format!("the directory {} is not as the Hub made it", m.path),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// What the agent says by itself on a connection (§4 "Messages"):
+    /// `ended` is a hint to look at the pod now (C31), `listener` ends the
+    /// instance (C62), `signal_refused` is kept for the operator (C49).
+    fn watch_events(self: &Arc<Self>, row: &RemoteInstance, link: &Arc<AgentLink>) {
+        let mut rx = link.events();
+        let sh = self.clone();
+        let id = row.id.clone();
+        let link = link.clone();
+        tokio::spawn(async move {
+            loop {
+                let m = tokio::select! {
+                    _ = link.closed() => break,
+                    m = rx.recv() => match m {
+                        Ok(m) => m,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
+                    },
+                };
+                match m.get("type").and_then(Value::as_str) {
+                    Some("listener") if sh.cfg.check_listeners => {
+                        if let Ok(Some(row)) = sh.records.get(&id).await
+                            && row.state != RemoteState::Closed
+                        {
+                            let exposed =
+                                why(reason::LISTENER_EXPOSED, Value::Object(m).to_string());
+                            sh.fail(&row, &exposed).await;
+                            break;
+                        }
+                    }
+                    Some("ended") => sh.note_end(&id).await,
+                    Some("signal_refused") => {
+                        // The agent's text: cut before it is logged or kept.
+                        let text = brief(&Value::Object(m).to_string(), BRIEF);
+                        tracing::warn!(
+                            instance = %id,
+                            refused = %text,
+                            "the launcher could not send a signal to its workload"
+                        );
+                        if let Some(c) = sh.conn(&id) {
+                            lock(&c.state).signal_refused = Some(text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// The agent's `ended` is a claim (C31): the pod's status is read, and
+    /// what the cluster says of the application's end is stored in the row
+    /// before anything deletes the pod.
+    async fn note_end(&self, id: &InstanceId) {
+        let name = super::cluster::pod_name(id.as_str());
+        for _ in 0..50 {
+            let Ok(Some(pod)) = self.cluster.get(&name).await else {
+                return;
+            };
+            if let Some(t) = pod.terminated {
+                if let Ok(Some(row)) = self.records.get(id).await
+                    && row.member_id == self.cfg.member_id
+                {
+                    // The first exit stored stays; a closed row is final.
+                    let exit = RemoteChange::Exit {
+                        code: t.code,
+                        reason: brief(&t.reason, BRIEF),
+                    };
+                    let _ = self.change(&row, exit).await;
+                }
+                return;
+            }
+            // The cluster sees the container's end a moment after the
+            // agent says it.
+            tokio::time::sleep(self.cfg.poll).await;
+        }
+    }
+
+    /// Brings the agent's trusted authorities to the Hub's set (C27): drops
+    /// the ones the set no longer has, adds the ones it lacks. An answer
+    /// that is an error is an error here, a drop that was refused among
+    /// them: the row then still says what the agent trusts, and whoever
+    /// asked knows the agent did not follow (C51). What the agent says it
+    /// holds afterwards is compared with what it was given.
+    async fn sync_trust(
+        &self,
+        link: &Arc<AgentLink>,
+        id: &InstanceId,
+    ) -> std::result::Result<(), TrustError> {
+        let gate = lock(&self.trust_locks)
+            .entry(id.to_string())
+            .or_default()
+            .clone();
+        let _one = gate.lock().await;
+        let set = self.creds.authorities().get();
+        let row = match self.records.get(id).await {
+            Ok(Some(r)) if r.state != RemoteState::Closed => r,
+            _ => return Ok(()),
+        };
+        let mut trusted = row.trusted.clone();
+        let mut said = None;
+        let done = self.trust_steps(link, &set, &mut trusted, &mut said).await;
+        // What the agent holds now, as it says itself: an authority that
+        // is not the Hub's, nor this connection's (which only a later
+        // connection can drop), was given to it by someone else.
+        let mut foreign = None;
+        if let Some(held) = said {
+            let known = set.fingerprints();
+            foreign = held
+                .iter()
+                .find(|f| !known.contains(f) && f.as_str() != link.authority())
+                .cloned();
+            // The row never holds a fingerprint the Hub did not give: if
+            // the pod cannot be ended now, the next connection must find
+            // the foreign one foreign still.
+            trusted = given(&held, &known, &row.trusted);
+            lock(&self.attested).insert(id.to_string(), held);
+        }
+        // Whatever was confirmed is written, also when a later step failed.
+        if !same_set(&trusted, &row.trusted) {
+            let _ = self.change(&row, RemoteChange::Trusted { trusted }).await;
+        }
+        if let Some(f) = foreign {
+            return Err(TrustError::Mutated(why(
+                reason::POD_MUTATED,
+                format!("the agent trusts an authority the Hub did not give it: {f}"),
+            )));
+        }
+        done.map_err(TrustError::Link)
+    }
+
+    async fn trust_steps(
+        &self,
+        link: &Arc<AgentLink>,
+        set: &super::authority::AuthoritySet,
+        trusted: &mut Vec<String>,
+        said: &mut Option<Vec<String>>,
+    ) -> std::result::Result<(), LinkError> {
+        let t = self.cfg.request_timeout;
+        let answered = |a: &Msg| match error_code(a) {
+            None => Ok(()),
+            Some(code) => Err(LinkError::Agent {
+                code: brief(code, 64),
+                message: brief(error_message(a), BRIEF),
+                highest_epoch: None,
+            }),
+        };
+        // Authorities that are in the row and not in the set, first: the
+        // agent holds few. A connection under the one to drop cannot drop
+        // it: it is renewed first.
+        let known = set.fingerprints();
+        let drop_these: Vec<String> = trusted
+            .iter()
+            .filter(|f| !known.contains(f) && f.as_str() != link.authority())
+            .cloned()
+            .collect();
+        for fp in drop_these {
+            let a = link
+                .request(json!({"type": "trust_drop", "fingerprint": fp}), t)
+                .await?;
+            answered(&a)?;
+            let held = authorities_in(&a)?;
+            trusted.retain(|f| *f != fp);
+            *said = held.or(said.take());
+        }
+        for key in set.entries() {
+            if trusted.iter().any(|f| f == key.fingerprint()) {
+                continue;
+            }
+            let a = link
+                .request(json!({"type": "trust_add", "certificate": key.pem()}), t)
+                .await?;
+            answered(&a)?;
+            let held = authorities_in(&a)?;
+            trusted.push(key.fingerprint().to_owned());
+            *said = held.or(said.take());
+        }
+        Ok(())
+    }
+
+    /// Asks the agent what it trusts over a connection of its own, which
+    /// is closed again: the connection in use is left as it is.
+    async fn attest(self: &Arc<Self>, id: &InstanceId) -> Result<Option<Vec<String>>> {
+        let row = self.held(id).await?;
+        let params = self.params(&row).map_err(|e| unavailable(e.to_string()))?;
+        let link = AgentLink::connect(params)
+            .await
+            .map_err(|e| unavailable(format!("the agent is unreachable: {e}")))?;
+        let held = authorities_in(link.report());
+        link.close();
+        let held = held.map_err(|e| unavailable(e.to_string()))?;
+        let mut attested = lock(&self.attested);
+        match &held {
+            Some(h) => attested.insert(id.to_string(), h.clone()),
+            None => attested.remove(id.as_str()),
+        };
+        Ok(held)
+    }
+
+    async fn sync_all(self: &Arc<Self>) -> Result<Vec<InstanceId>> {
+        let rows = self.mine(true).await?;
+        let mut unanswered = Vec::new();
+        for row in rows {
+            match self.link_for(&row).await {
+                Ok(link) => match self.sync_trust(&link, &row.id).await {
+                    Ok(()) => {}
+                    Err(TrustError::Mutated(reason)) => {
+                        link.close();
+                        self.fail(&row, &reason).await;
+                        unanswered.push(row.id.clone());
+                    }
+                    Err(TrustError::Link(_)) => unanswered.push(row.id.clone()),
+                },
+                Err(_) => unanswered.push(row.id.clone()),
+            }
+        }
+        Ok(unanswered)
+    }
+
+    /// The open rows of this backend that this Hub holds.
+    async fn mine(&self, open_only: bool) -> Result<Vec<RemoteInstance>> {
+        Ok(self
+            .records
+            .list(Some(&self.cfg.backend), open_only)
+            .await?
+            .into_iter()
+            .filter(|r| r.member_id == self.cfg.member_id)
+            .collect())
+    }
+
+    // ----- ending ---------------------------------------------------------
+
+    /// Whether the row has moved to another holder since `row` was read:
+    /// it is open, and neither as it was read nor this process's own.
+    /// What cannot be read is not concluded from.
+    async fn taken(&self, row: &RemoteInstance) -> bool {
+        let Ok(Some(now)) = self.records.get(&row.id).await else {
+            return false;
+        };
+        if now.state == RemoteState::Closed
+            || (now.member_id == row.member_id && now.owner_epoch == row.owner_epoch)
+        {
+            return false;
+        }
+        match self.epoch().await {
+            Ok(epoch) => !self.is_mine(&now, epoch),
+            Err(_) => false,
+        }
+    }
+
+    /// Closes a row with its reason. The exit is stored when known. A row
+    /// that was being ended for a reason keeps that one. `false` when the
+    /// row is another holder's now, and so not closed.
+    async fn close_row(
+        &self,
+        row: &RemoteInstance,
+        reason: &Why,
+        code: Option<i64>,
+        exit_reason: Option<String>,
+    ) -> bool {
+        let closed = RemoteChange::Closed {
+            reason: reason.code.to_owned(),
+            detail: (!reason.detail.is_empty()).then(|| reason.detail.clone()),
+            at: now_ms(),
+            exit_code: code,
+            exit_reason: exit_reason.map(|r| brief(&r, BRIEF)),
+        };
+        let mut ours = true;
+        for _ in 0..3 {
+            match self.change(row, closed.clone()).await {
+                Ok(true) => break,
+                // Closed already, or no longer ours.
+                Ok(false) => {
+                    ours = !self.taken(row).await;
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        self.drop_conn(&row.id);
+        ours
+    }
+
+    /// Writes that the instance is being ended for `reason`, before the
+    /// pod is touched: whatever then fails, finding pods again finishes it
+    /// (§6, record first). `false` when nothing was written.
+    async fn record_failing(&self, row: &RemoteInstance, reason: &Why) -> bool {
+        let stopping = RemoteChange::Stopping {
+            reason: Some(reason.code.to_owned()),
+            detail: (!reason.detail.is_empty()).then(|| reason.detail.clone()),
+        };
+        self.change(row, stopping).await.unwrap_or(false)
+    }
+
+    /// Ends an instance because of a reason: the row says so first, then
+    /// the pod is deleted, with its UID as the condition, and the row is
+    /// closed. A pod the cluster does not delete now is deleted by the
+    /// next look at the pods, which finds the row `stopping`. A row that
+    /// another holder took meanwhile is that holder's, and its pod too:
+    /// nothing is deleted.
+    async fn fail(&self, row: &RemoteInstance, reason: &Why) {
+        if !self.record_failing(row, reason).await && self.taken(row).await {
+            self.stand_down(row, reason);
+            return;
+        }
+        if let Err(e) = self.end_pod(row, reason, None).await {
+            tracing::warn!(
+                instance = %row.id,
+                reason = reason.code,
+                error = %e,
+                "the pod could not be deleted; it is deleted when the cluster answers"
+            );
+        }
+    }
+
+    /// The row is another holder's: this process keeps no connection for
+    /// it and deletes nothing of it.
+    fn stand_down(&self, row: &RemoteInstance, reason: &Why) {
+        tracing::info!(
+            instance = %row.id,
+            reason = reason.code,
+            "another holder took the instance; its pod is left to that holder"
+        );
+        if let Some(conn) = self.conn(&row.id) {
+            lock(&conn.state).superseded = true;
+        }
+        self.drop_conn(&row.id);
+    }
+
+    async fn end_pod(
+        &self,
+        row: &RemoteInstance,
+        reason: &Why,
+        exit: Option<(Option<i64>, Option<String>)>,
+    ) -> Result<()> {
+        // Asked last before the pod is touched: a pod is deleted by the
+        // holder of its row and by no one else.
+        if self.taken(row).await {
+            self.stand_down(row, reason);
+            return Err(lost(&row.id));
+        }
+        let name = super::cluster::pod_name(row.id.as_str());
+        let pod = match self.cluster.get(&name).await {
+            Ok(p) => p,
+            Err(e) => return Err(unavailable(e.to_string())),
+        };
+        let mut code = None;
+        let mut exit_reason = None;
+        if let Some(p) = &pod {
+            if let Some(t) = &p.terminated {
+                code = Some(t.code);
+                exit_reason = Some(t.reason.clone());
+            }
+            let uid = row.pod_uid.clone().or_else(|| Some(p.uid.clone()));
+            match self.cluster.delete(&name, uid.as_deref()).await {
+                Ok(()) | Err(ClusterError::Changed) => {}
+                Err(e) => return Err(unavailable(e.to_string())),
+            }
+        }
+        if let Some((c, r)) = exit {
+            code = code.or(c);
+            exit_reason = exit_reason.or(r);
+        }
+        self.crash_check(CrashPoint::AfterDelete)?;
+        if !self.close_row(row, reason, code, exit_reason).await {
+            return Err(lost(&row.id));
+        }
+        // A start that ran beside this may have made the pod after it was
+        // looked for above. The row is closed now, which is final, so that
+        // start records nothing more; a pod of the instance's name that is
+        // there now is the one it made, or one that took the name.
+        if let Ok(Some(p)) = self.cluster.get(&name).await {
+            let _ = self.cluster.delete(&name, Some(&p.uid)).await;
+        }
+        Ok(())
+    }
+}
+
+/// The most authorities an agent is heard to name: the Hub gives it two,
+/// three for a moment.
+const MAX_AUTHORITIES: usize = 16;
+
+/// Whether `text` is a certificate's fingerprint as the Hub and the agent
+/// write it: SHA-256 in 64 lower-case hexadecimal digits.
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The authorities an agent says it holds, in its `report` or in its answer
+/// to a change of them: fingerprints, sorted. `None` when it does not say.
+/// Anything but a short list of fingerprints is a fault of the agent's
+/// (§4): none of it is compared, kept or written.
+fn authorities_in(m: &Msg) -> std::result::Result<Option<Vec<String>>, LinkError> {
+    let Some(said) = m.get("authorities") else {
+        return Ok(None);
+    };
+    let bad = |what: &str| LinkError::Protocol(format!("the agent's `authorities` {what}"));
+    let list = said.as_array().ok_or_else(|| bad("is not a list"))?;
+    if list.len() > MAX_AUTHORITIES {
+        return Err(bad("names too many"));
+    }
+    let mut held = Vec::with_capacity(list.len());
+    for f in list {
+        match f.as_str() {
+            Some(f) if is_fingerprint(f) => held.push(f.to_owned()),
+            _ => return Err(bad("names what is not a fingerprint")),
+        }
+    }
+    held.sort();
+    held.dedup();
+    Ok(Some(held))
+}
+
+/// Of what an agent says it holds, what the Hub gave it: the fingerprints
+/// of the Hub's set and those its row had. Only these are written.
+fn given(held: &[String], set: &[String], row: &[String]) -> Vec<String> {
+    held.iter()
+        .filter(|f| set.contains(f) || row.contains(f))
+        .cloned()
+        .collect()
+}
+
+fn same_set(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().all(|f| b.contains(f))
+}
+
+enum TrustError {
+    /// The agent did not answer, or answered with an error.
+    Link(LinkError),
+    /// The agent holds an authority the Hub did not give it.
+    Mutated(Why),
+}
+
+enum Stop {
+    /// Try again after the back-off.
+    Retry,
+    /// Try again shortly: nothing was refused, something is not known yet.
+    Look,
+    /// Try again at once: what stood in the way was changed.
+    Soon,
+    /// Nothing more is done for this instance.
+    Fatal,
+}
+
+enum AcceptFailure {
+    /// The instance is to be ended for this reason.
+    Reason(Why),
+    /// The row is closed: there is nothing to accept for.
+    Closed,
+    /// The record could not be written; the connection is not used.
+    Record(Error),
+}
+
+/// Marks an instance as being started by this process, for as long as the
+/// start runs.
+struct Starting {
+    sh: Arc<Shared>,
+    id: String,
+}
+
+impl Starting {
+    fn new(sh: &Arc<Shared>, id: &InstanceId) -> Starting {
+        lock(&sh.starting).insert(id.to_string());
+        Starting {
+            sh: sh.clone(),
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        lock(&self.sh.starting).remove(&self.id);
+    }
+}
+
+/// The reason of §6 for an `exec_failed` of the launcher, by its errno
+/// (C58, C65): an exec format error is the wrong platform's image, and
+/// `ESTART` and `ESTARTTIMEOUT` are the launcher's own start faults, not
+/// the image's. Any other errno is the command's: the instance exited at
+/// its start, as on every kind.
+pub fn exec_failure(errno: &str) -> Option<&'static str> {
+    match errno {
+        "ENOEXEC" => Some(reason::IMAGE_WRONG_PLATFORM),
+        "ESTART" | "ESTARTTIMEOUT" => Some(reason::RUNTIME_UNAVAILABLE),
+        _ => None,
+    }
+}
+
+fn random_hex() -> String {
+    let mut b = [0u8; 16];
+    let _ = rustix::rand::getrandom(&mut b, rustix::rand::GetRandomFlags::empty());
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn exit_status(t: &super::cluster::Terminated, stopping: bool) -> Status {
+    let code = i32::try_from(t.code).ok();
+    let reason = if t.reason.eq_ignore_ascii_case("OOMKilled") {
+        ExitReason::OomKilled
+    } else if t.code > 128 && t.code < 160 {
+        ExitReason::Signalled((t.code - 128) as i32)
+    } else if stopping {
+        ExitReason::Stopped
+    } else {
+        ExitReason::Exited
+    };
+    Status::Exited { code, reason }
+}
+
+impl Remote {
+    /// Step 1 to 3 of §6 for a new instance, up to the workload's first
+    /// word. On any failure the pod is deleted and the row closed with the
+    /// reason, and the call returns it.
+    pub async fn start(&self, spec: &InstanceSpec, plan: PodPlan) -> Result<()> {
+        let sh = &self.sh;
+        let mut recorded = false;
+        let result = self.start_steps(spec, plan, &mut recorded).await;
+        if !recorded {
+            return result;
+        }
+        // A stop that ran beside this start may have closed the row before
+        // the pod was made, and so have found no pod to delete. A closed
+        // row is final and has no pod: one that is there is this start's.
+        let id = &spec.instance_id;
+        if let Ok(Some(row)) = sh.records.get(id).await
+            && row.state == RemoteState::Closed
+        {
+            let name = super::cluster::pod_name(id.as_str());
+            if let Ok(Some(p)) = sh.cluster.get(&name).await
+                && let Err(e) = sh.cluster.delete(&name, Some(&p.uid)).await
+            {
+                tracing::warn!(
+                    instance = %id,
+                    error = %e,
+                    "a pod made beside a stop could not be deleted"
+                );
+            }
+            sh.drop_conn(id);
+            if result.is_ok() {
+                return Err(stopped_meanwhile(id));
+            }
+        }
+        result
+    }
+
+    async fn start_steps(
+        &self,
+        spec: &InstanceSpec,
+        mut plan: PodPlan,
+        recorded: &mut bool,
+    ) -> Result<()> {
+        let sh = &self.sh;
+        if spec.command.is_empty() {
+            return Err(Error::new(
+                ErrorCode::InstanceExitedAtStart,
+                "the command is empty",
+            ));
+        }
+        let mut entries = Vec::with_capacity(spec.env.len());
+        let mut total = 0usize;
+        for (k, v) in &spec.env {
+            total += v.len();
+            entries.push(json!({
+                "name": k,
+                "value": base64::engine::general_purpose::STANDARD.encode(v.as_bytes()),
+            }));
+        }
+        if total as u64 > openseat_shim::envfile::MAX_SIZE {
+            return Err(Error::new(
+                ErrorCode::InstanceExitedAtStart,
+                "the environment is larger than the limit of 1 MiB",
+            ));
+        }
+        let epoch = sh.epoch().await?;
+        let id = spec.instance_id.clone();
+        let name = super::cluster::pod_name(id.as_str());
+        let nonce = random_hex();
+        plan.name.clone_from(&name);
+        plan.instance_id = id.to_string();
+        plan.labels = sh.labels(&id);
+        plan.nonce.clone_from(&nonce);
+        plan.installation.clone_from(&sh.cfg.installation);
+        plan.authorities = sh.creds.authorities().get().pems();
+
+        // The row as this start knows it: what it writes, it writes by one
+        // change at a time, each with its condition, so that a stop that
+        // runs beside it is never written over.
+        let mut row = RemoteInstance {
+            id: id.clone(),
+            backend: sh.cfg.backend.clone(),
+            member_id: sh.cfg.member_id.clone(),
+            owner_name: sh.cfg.owner_name.clone(),
+            owner_epoch: epoch,
+            kind: RemoteKind::Instance,
+            space_id: spec.space_id,
+            version_id: spec.version_id,
+            spec_hash: spec.metadata.spec_hash.clone(),
+            run_id: None,
+            bound_user_id: spec.metadata.user_id,
+            uid: i64::from(plan.uid),
+            nonce,
+            state: RemoteState::Creating,
+            started_at: spec.metadata.started_at,
+            asked_at: None,
+            pod_uid: None,
+            address: None,
+            cert_fingerprint: None,
+            image_id: None,
+            // The agent starts with the authorities of the plan, so it
+            // trusts them already.
+            trusted: plan
+                .authorities
+                .iter()
+                .filter_map(|p| sh.creds.authorities().get().fingerprint_of_pem(p))
+                .collect(),
+            authority: None,
+            exit_code: None,
+            exit_reason: None,
+            ended_at: None,
+            finish: None,
+            reason: None,
+            reason_detail: None,
+        };
+        if !sh.records.insert(&row).await? {
+            return Err(Error::new(
+                ErrorCode::InstanceExitedAtStart,
+                format!("instance {id} exists: an id is used once"),
+            ));
+        }
+        *recorded = true;
+        let _starting = Starting::new(sh, &id);
+        sh.crash_check(CrashPoint::AfterInsert)?;
+        let asked = now_ms();
+        if !sh.change(&row, RemoteChange::Asked { at: asked }).await? {
+            return Err(stopped_meanwhile(&id));
+        }
+        row.asked_at = Some(asked);
+        sh.crash_check(CrashPoint::AfterAsked)?;
+
+        // Step 2: the pod; an answer that is lost is looked for by name.
+        let created = match sh.cluster.create(&plan).await {
+            Ok(p) => Ok(p),
+            Err(ClusterError::Refused(m)) => {
+                return Err(sh.abort(&row, reason::FORBIDDEN, &m).await);
+            }
+            Err(e @ (ClusterError::Exists | ClusterError::Unavailable(_))) => {
+                match sh.cluster.get(&name).await {
+                    Ok(Some(p))
+                        if p.labels.get(LABEL_INSTANCE).map(String::as_str)
+                            == Some(id.as_str()) =>
+                    {
+                        Ok(p)
+                    }
+                    Ok(Some(_)) => {
+                        return Err(sh
+                            .abort(&row, reason::POD_MUTATED, "a pod of that name is not ours")
+                            .await);
+                    }
+                    _ => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let pod = match created {
+            Ok(p) => p,
+            // Nothing is known: the row stays `creating`, and finding pods
+            // again decides.
+            Err(e) => return Err(unavailable(e.to_string())),
+        };
+        sh.crash_check(CrashPoint::AfterCreate)?;
+        // C28: the pod as admitted against the plan, before anything secret.
+        if pod.shape != plan.shape {
+            return Err(sh
+                .abort(
+                    &row,
+                    reason::POD_MUTATED,
+                    "the admitted pod differs from the plan",
+                )
+                .await);
+        }
+        let made = RemoteChange::Pod {
+            uid: Some(pod.uid.clone()),
+            address: pod.address.map(|a| a.to_string()),
+        };
+        if !sh.change(&row, made).await? {
+            return Err(stopped_meanwhile(&id));
+        }
+        row.pod_uid = Some(pod.uid.clone());
+        row.address = pod.address.map(|a| a.to_string());
+        sh.crash_check(CrashPoint::AfterPodRecorded)?;
+
+        // Step 3: wait for an address and a running agent.
+        let deadline = tokio::time::Instant::now() + sh.cfg.startup_timeout;
+        let uid = pod.uid.clone();
+        let mut last = pod;
+        loop {
+            if last.address.is_some() && last.agent_running {
+                break;
+            }
+            if let Some(t) = &last.terminated {
+                let why = format!("the pod ended with {} before it answered", t.code);
+                return Err(sh.abort(&row, reason::RUNTIME_UNAVAILABLE, &why).await);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let (why, detail) = match &last.waiting {
+                    Some(Waiting::Unschedulable(m)) => (reason::NO_CAPACITY, m.clone()),
+                    Some(Waiting::ImagePull(m)) => (reason::IMAGE_MISSING, m.clone()),
+                    Some(Waiting::Runtime(m)) => (reason::RUNTIME_UNAVAILABLE, m.clone()),
+                    None => (
+                        reason::RUNTIME_UNAVAILABLE,
+                        "the pod did not start in time".to_owned(),
+                    ),
+                };
+                return Err(sh.abort(&row, why, &detail).await);
+            }
+            tokio::time::sleep(sh.cfg.poll).await;
+            match sh.cluster.get(&name).await {
+                Ok(Some(p)) => last = p,
+                Ok(None) => {
+                    return Err(sh
+                        .abort(&row, reason::POD_GONE, "the pod disappeared")
+                        .await);
+                }
+                Err(_) => {}
+            }
+        }
+        // C28 again: the pod that was waited for is the one that was
+        // admitted, and is still as planned.
+        if let Some(differs) = differs_from(&last, &uid, &plan) {
+            return Err(sh.abort(&row, reason::POD_MUTATED, differs).await);
+        }
+        if let Some(a) = last.address {
+            let address = Some(a.to_string());
+            let moved = RemoteChange::Pod {
+                uid: None,
+                address: address.clone(),
+            };
+            if !sh.change(&row, moved).await? {
+                return Err(stopped_meanwhile(&id));
+            }
+            row.address = address;
+        }
+
+        // The first connection: the one-time value in the certificate.
+        let link = loop {
+            let mut p = sh.params(&row).map_err(|e| unavailable(e.to_string()))?;
+            p.hello_timeout = p.hello_timeout.min(sh.cfg.startup_timeout);
+            match AgentLink::connect(p).await {
+                Ok(l) => break Arc::new(l),
+                Err(LinkError::Identity(m)) => {
+                    return Err(sh
+                        .abort(&row, reason::POD_MUTATED, &format!("the agent: {m}"))
+                        .await);
+                }
+                Err(LinkError::Agent { code, message, .. }) => {
+                    let detail = format!("the agent answered {code}: {message}");
+                    return Err(match agent_fault(&code) {
+                        AgentFault::Superseded => sh.fenced_at_start(&row, &detail).await,
+                        AgentFault::Ends(why) => sh.abort(&row, why, &detail).await,
+                        AgentFault::Refusal => {
+                            sh.abort(&row, reason::RUNTIME_UNAVAILABLE, &detail).await
+                        }
+                    });
+                }
+                Err(e) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(sh
+                            .abort(&row, reason::RUNTIME_UNAVAILABLE, &e.to_string())
+                            .await);
+                    }
+                    // A stop that ran meanwhile has deleted the pod: there
+                    // is nothing to wait for.
+                    if !matches!(
+                        sh.records.get(&id).await?,
+                        Some(r) if r.state == RemoteState::Creating
+                    ) {
+                        return Err(stopped_meanwhile(&id));
+                    }
+                    tokio::time::sleep(sh.cfg.poll * 3).await;
+                }
+            }
+        };
+        match sh.accept(&row, &link).await {
+            Ok(()) => {}
+            Err(AcceptFailure::Reason(reason)) => {
+                link.close();
+                return Err(sh.abort(&row, reason.code, &reason.detail).await);
+            }
+            Err(AcceptFailure::Closed) => {
+                link.close();
+                return Err(stopped_meanwhile(&id));
+            }
+            Err(AcceptFailure::Record(e)) => {
+                link.close();
+                return Err(e);
+            }
+        }
+        let report = sh
+            .compare_report(link.report(), &plan)
+            .or_else(|| sh.check_trust(&row, link.report()));
+        if let Some(reason) = report {
+            link.close();
+            return Err(sh.abort(&row, reason.code, &reason.detail).await);
+        }
+        lock(&sh.plans).insert(id.to_string(), Arc::new(plan.clone()));
+        let mut events = link.events();
+        // The row as stored. A stop that came meanwhile has it: nothing
+        // secret is sent to a pod that is being stopped, and the stop
+        // deletes it.
+        let fresh = match sh.records.get(&id).await? {
+            Some(r) if r.state == RemoteState::Starting => r,
+            _ => {
+                link.close();
+                return Err(stopped_meanwhile(&id));
+            }
+        };
+        sh.spawn_conn(&fresh, Some(link.clone()));
+        if let Some(c) = sh.conn(&id) {
+            lock(&c.state).generation = 1;
+        }
+
+        // C28, immediately before the environment: the pod as the cluster
+        // has it now. Since it was admitted it was waited for and
+        // connected to, and a container may have been added meanwhile.
+        // Nothing secret is sent to a pod that cannot be read.
+        loop {
+            let found = match sh.cluster.get(&name).await {
+                Ok(Some(p)) => differs_from(&p, &uid, &plan).map(|d| (reason::POD_MUTATED, d)),
+                Ok(None) => Some((reason::POD_GONE, "the pod disappeared")),
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(sh.cfg.poll).await;
+                    continue;
+                }
+                Err(_) => Some((
+                    reason::RUNTIME_UNAVAILABLE,
+                    "the pod could not be read again before the environment was sent",
+                )),
+            };
+            if let Some((code, detail)) = found {
+                link.close();
+                return Err(sh.abort(&fresh, code, detail).await);
+            }
+            break;
+        }
+        let answer = link
+            .request(
+                json!({"type": "env", "entries": entries}),
+                Duration::from_secs(30),
+            )
+            .await;
+        match answer {
+            Ok(m) if error_code(&m).is_none() => {}
+            Ok(m) => {
+                let code = brief(error_code(&m).unwrap_or(""), 64);
+                let detail = format!("the agent answered {code}: {}", error_message(&m));
+                return Err(match agent_fault(&code) {
+                    AgentFault::Superseded => sh.fenced_at_start(&fresh, &detail).await,
+                    AgentFault::Ends(why) => sh.abort(&fresh, why, &detail).await,
+                    AgentFault::Refusal => {
+                        sh.abort(&fresh, reason::RUNTIME_UNAVAILABLE, &detail).await
+                    }
+                });
+            }
+            Err(e) => {
+                return Err(sh
+                    .abort(&fresh, reason::RUNTIME_UNAVAILABLE, &e.to_string())
+                    .await);
+            }
+        }
+        sh.crash_check(CrashPoint::AfterEnv)?;
+
+        // The workload's first word: `started`, or why it did not.
+        let until = tokio::time::Instant::now() + sh.cfg.started_wait;
+        loop {
+            match tokio::time::timeout_at(until, events.recv()).await {
+                Ok(Ok(m)) => match m.get("type").and_then(Value::as_str) {
+                    Some("started") | Some("ended") => break,
+                    Some("exec_failed") => {
+                        let errno = m.get("errno").and_then(Value::as_str).unwrap_or("");
+                        let detail =
+                            brief(&format!("exec failed: {}", Value::Object(m.clone())), BRIEF);
+                        return Err(match exec_failure(errno) {
+                            Some(why) => sh.abort(&fresh, why, &detail).await,
+                            None => {
+                                sh.fail(&fresh, &why(reason::STOPPED, &detail)).await;
+                                Error::new(ErrorCode::InstanceExitedAtStart, detail)
+                            }
+                        });
+                    }
+                    _ => {}
+                },
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Step 5: stop, with the agent's help and the pod's deletion at the
+    /// end. An instance that is not held, or is closed, is stopped already.
+    pub async fn stop(&self, id: &InstanceId, grace: Duration) -> Result<()> {
+        let sh = &self.sh;
+        let row = match sh.held(id).await {
+            Ok(r) => r,
+            Err(e) if e.code == ErrorCode::InstanceLost => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        sh.stop_row(row, Some(grace)).await
+    }
+
+    pub async fn status(&self, id: &InstanceId) -> Result<Status> {
+        let row = self.sh.held(id).await?;
+        self.sh.status_of(&row, None).await
+    }
+
+    pub async fn list(&self) -> Result<Vec<ListedInstance>> {
+        let sh = &self.sh;
+        let rows = sh.records.list(Some(&sh.cfg.backend), true).await?;
+        let pods = match sh.cluster.list(&sh.cfg.installation, &sh.cfg.backend).await {
+            Ok(l) if l.complete => Some(
+                l.pods
+                    .into_iter()
+                    .map(|p| (p.name.clone(), p))
+                    .collect::<HashMap<_, _>>(),
+            ),
+            _ => None,
+        };
+        let mut out = Vec::new();
+        for row in rows {
+            let Ok(row) = sh.held(&row.id).await else {
+                continue;
+            };
+            let status = sh.status_of(&row, pods.as_ref()).await?;
+            out.push(ListedInstance {
+                instance: crate::backend::InstanceRef::new(row.id.clone()),
+                metadata: Some(InstanceMetadata {
+                    instance_id: row.id.clone(),
+                    space_id: row.space_id,
+                    version_id: row.version_id,
+                    spec_hash: row.spec_hash.clone(),
+                    started_at: row.started_at,
+                    user_id: row.bound_user_id,
+                }),
+                status,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn probe(&self, id: &InstanceId, check: &Check) -> ProbeResult {
+        let sh = &self.sh;
+        let row = match sh.held(id).await {
+            Ok(r) => r,
+            Err(e) => return ProbeResult::Failed(e.to_string()),
+        };
+        let link = match sh.link_for(&row).await {
+            Ok(l) => l,
+            Err(e) => return ProbeResult::Failed(e.to_string()),
+        };
+        let stream = match sh.relay(&row, link).await {
+            Ok(s) => s,
+            Err(e) => return ProbeResult::Failed(e.to_string()),
+        };
+        let result = crate::probe::probe_connection(stream, check).await;
+        if result.passed() && row.state == RemoteState::Starting {
+            // `starting` becomes `ready`, and no other state does.
+            let _ = sh.change(&row, RemoteChange::Ready).await;
+        }
+        result
+    }
+
+    pub async fn connect(&self, id: &InstanceId) -> Result<BoxStream> {
+        let sh = &self.sh;
+        let row = sh.held(id).await?;
+        let link = sh.link_for(&row).await?;
+        sh.relay(&row, link)
+            .await
+            .map_err(|e| unavailable(format!("a stream to the agent: {e}")))
+    }
+
+    pub async fn logs(&self, id: &InstanceId, from: u64, follow: bool) -> Result<LogStream> {
+        let sh = &self.sh;
+        match sh.records.get(id).await? {
+            Some(r) if r.backend == sh.cfg.backend => {
+                Ok(crate::logs::read((sh.log_file)(id), from, follow))
+            }
+            _ => Err(lost(id)),
+        }
+    }
+
+    /// Finding pods again (§6, C33, C35). Called at start and every
+    /// minute; also by tests, which shorten the waits.
+    pub async fn settle(&self) -> Result<()> {
+        self.sh.settle().await
+    }
+}
+
+impl Shared {
+    /// Ends an instance whose start failed, and gives the error the start
+    /// returns: the reason's code decides the error's.
+    async fn abort(&self, row: &RemoteInstance, code: &'static str, detail: &str) -> Error {
+        let reason = why(code, detail);
+        self.fail(row, &reason).await;
+        reason_error(reason.code, &reason.detail)
+    }
+
+    /// `agent.epoch_lower` at a start (C32). A pod this start has just
+    /// made has seen no holder but this one: while the row is still this
+    /// process's, whoever showed its agent a higher epoch was no holder,
+    /// and the pod is deleted and the row closed rather than left to run
+    /// unheld. A row that has moved is its new holder's.
+    async fn fenced_at_start(&self, row: &RemoteInstance, detail: &str) -> Error {
+        let mine = match (self.records.get(&row.id).await, self.epoch().await) {
+            (Ok(Some(r)), Ok(epoch)) => r.state != RemoteState::Closed && self.is_mine(&r, epoch),
+            _ => false,
+        };
+        if mine {
+            self.abort(row, reason::EPOCH_AHEAD, detail).await
+        } else {
+            Error::new(ErrorCode::InstanceLost, brief(detail, BRIEF))
+        }
+    }
+
+    /// A `relay` stream on the instance's connection. A connection that
+    /// was replaced or closed between the moment it was given and the
+    /// stream's opening is not the caller's failure: once more, on the
+    /// connection that is current now.
+    async fn relay(
+        self: &Arc<Self>,
+        row: &RemoteInstance,
+        link: Arc<AgentLink>,
+    ) -> std::io::Result<BoxStream> {
+        match link.open_relay().await {
+            Ok(s) => Ok(s),
+            Err(first) => {
+                let Ok(current) = self.link_for(row).await else {
+                    return Err(first);
+                };
+                current.open_relay().await
+            }
+        }
+    }
+
+    async fn status_of(
+        &self,
+        row: &RemoteInstance,
+        pods: Option<&HashMap<String, Pod>>,
+    ) -> Result<Status> {
+        let name = super::cluster::pod_name(row.id.as_str());
+        let pod = match pods {
+            Some(map) => map.get(&name).cloned(),
+            None => self
+                .cluster
+                .get(&name)
+                .await
+                .map_err(|e| unavailable(e.to_string()))?,
+        };
+        let stopping = row.state == RemoteState::Stopping;
+        Ok(match pod {
+            None => Status::Exited {
+                code: None,
+                reason: ExitReason::Lost,
+            },
+            Some(p) => match &p.terminated {
+                Some(t) => exit_status(t, stopping),
+                None if row.state == RemoteState::Ready => Status::Running,
+                None => Status::Starting,
+            },
+        })
+    }
+
+    async fn stop_row(
+        self: &Arc<Self>,
+        row: RemoteInstance,
+        grace: Option<Duration>,
+    ) -> Result<()> {
+        if row.state != RemoteState::Stopping {
+            let stopping = RemoteChange::Stopping {
+                reason: None,
+                detail: None,
+            };
+            if !self.change(&row, stopping).await? {
+                // Not written: closed meanwhile (stopped already), being
+                // stopped by another task (which this one joins), or no
+                // longer ours.
+                match self.records.get(&row.id).await? {
+                    None => return Ok(()),
+                    Some(r) if r.state == RemoteState::Closed => return Ok(()),
+                    Some(r)
+                        if r.state == RemoteState::Stopping
+                            && r.member_id == row.member_id
+                            && r.owner_epoch == row.owner_epoch => {}
+                    Some(_) => return Err(unavailable("the row is no longer ours")),
+                }
+            }
+        }
+        self.crash_check(CrashPoint::AfterStopping)?;
+        let name = super::cluster::pod_name(row.id.as_str());
+        let mut acked = false;
+        // The agent is asked only when it was ever accepted (before that
+        // it has no workload to stop) and when the instance is not being
+        // ended for a reason (its pod is then not asked anything).
+        let ask = row.cert_fingerprint.is_some() && row.reason.is_none();
+        if let Some(grace) = grace.filter(|_| ask) {
+            let link = self.current_link(&row).await;
+            if let Some(link) = link {
+                let wait = grace + self.cfg.stop_extra;
+                let msg = json!({"type": "stop", "grace_ms": grace.as_millis() as u64});
+                if let Ok(m) = link.request(msg, wait).await
+                    && m.get("type").and_then(Value::as_str) == Some("stop_result")
+                {
+                    acked = true;
+                }
+            }
+        }
+        self.crash_check(CrashPoint::AfterAgentStop)?;
+        // The exit from the cluster's status (C31); the launcher's end is
+        // seen a moment after its answer.
+        let mut terminated = None;
+        let until = Instant::now()
+            + if acked {
+                Duration::from_secs(5)
+            } else {
+                Duration::ZERO
+            };
+        loop {
+            match self.cluster.get(&name).await {
+                Ok(Some(p)) => {
+                    if let Some(t) = p.terminated {
+                        terminated = Some(t);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => return Err(unavailable(e.to_string())),
+            }
+            if Instant::now() >= until {
+                break;
+            }
+            tokio::time::sleep(self.cfg.poll).await;
+        }
+        if let Some(t) = &terminated {
+            let exit = RemoteChange::Exit {
+                code: t.code,
+                reason: brief(&t.reason, BRIEF),
+            };
+            let _ = self.change(&row, exit).await;
+        }
+        self.crash_check(CrashPoint::AfterExitStored)?;
+        // A reason the row was given when it began to be ended stays.
+        self.end_pod(&row, &why(reason::STOPPED, ""), None).await
+    }
+
+    /// The instance's open connection, if one is made within a short wait.
+    async fn current_link(self: &Arc<Self>, row: &RemoteInstance) -> Option<Arc<AgentLink>> {
+        self.ensure_conn(row);
+        let conn = self.conn(&row.id)?;
+        let mut rx = conn.link.subscribe();
+        let wait = (self.cfg.connect_wait).min(Duration::from_secs(3));
+        let _ = tokio::time::timeout(wait, async {
+            loop {
+                if rx.borrow().as_ref().is_some_and(|l| !l.is_closed()) {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+        let current = conn.link.borrow().clone();
+        current.filter(|l| !l.is_closed())
+    }
+
+    async fn settle(self: &Arc<Self>) -> Result<()> {
+        let list = match self
+            .cluster
+            .list(&self.cfg.installation, &self.cfg.backend)
+            .await
+        {
+            Ok(l) if l.complete => l,
+            // Unknown: nothing is closed, replaced or deleted.
+            _ => return Ok(()),
+        };
+        let pods: HashMap<String, Pod> =
+            list.pods.into_iter().map(|p| (p.name.clone(), p)).collect();
+        let all = self.records.list(Some(&self.cfg.backend), false).await?;
+        for row in all.iter().filter(|r| r.state != RemoteState::Closed) {
+            let Ok(row) = self.held(&row.id).await else {
+                continue;
+            };
+            let name = super::cluster::pod_name(row.id.as_str());
+            match pods.get(&name) {
+                Some(pod) => {
+                    if row.pod_uid.as_deref().is_some_and(|u| u != pod.uid) {
+                        let _ = self.cluster.delete(&name, Some(&pod.uid)).await;
+                        self.close_row(&row, &why(reason::POD_GONE, ""), None, None)
+                            .await;
+                        continue;
+                    }
+                    let mut r = row.clone();
+                    if r.pod_uid.is_none() || (r.address.is_none() && pod.address.is_some()) {
+                        let found = RemoteChange::Pod {
+                            uid: Some(pod.uid.clone()),
+                            address: r
+                                .address
+                                .is_none()
+                                .then(|| pod.address.map(|a| a.to_string()))
+                                .flatten(),
+                        };
+                        if matches!(self.change(&r, found).await, Ok(true)) {
+                            r.pod_uid.get_or_insert_with(|| pod.uid.clone());
+                            if r.address.is_none() {
+                                r.address = pod.address.map(|a| a.to_string());
+                            }
+                        }
+                    }
+                    if r.state == RemoteState::Stopping {
+                        // A stop, or an end for a reason, that was begun
+                        // and not finished: the pod is deleted and the row
+                        // closed with the reason it has.
+                        let _ = self.stop_row(r, None).await;
+                    }
+                }
+                None => {
+                    // By `get` too, not only by the list (§6).
+                    match self.cluster.get(&name).await {
+                        Ok(None) => {}
+                        _ => continue,
+                    }
+                    let since = row.asked_at.unwrap_or(row.started_at);
+                    let old = now_ms() - since > self.cfg.no_pod_grace.as_millis() as i64;
+                    let stopping = row.state == RemoteState::Stopping;
+                    if old || stopping {
+                        let code = if stopping {
+                            reason::STOPPED
+                        } else {
+                            reason::POD_GONE
+                        };
+                        self.close_row(&row, &why(code, ""), None, None).await;
+                    }
+                }
+            }
+        }
+        self.sweep(&all, &pods).await;
+        let _ = self
+            .records
+            .delete_ended(now_ms() - self.cfg.keep_closed.as_millis() as i64)
+            .await;
+        Ok(())
+    }
+
+    /// Pods with the Hub's labels and no row, by two complete lists some
+    /// time apart (C35). Off unless the configuration says otherwise: see
+    /// [`RemoteConfig::sweep_orphans`] for the gate C35 puts before this
+    /// deletion, which piece 6.1-D1 builds.
+    async fn sweep(&self, all: &[RemoteInstance], pods: &HashMap<String, Pod>) {
+        if !self.cfg.sweep_orphans {
+            return;
+        }
+        let mut seen: HashMap<String, (String, Instant)> = HashMap::new();
+        let known: std::collections::HashSet<String> = all
+            .iter()
+            .filter(|r| r.state != RemoteState::Closed)
+            .map(|r| super::cluster::pod_name(r.id.as_str()))
+            .collect();
+        for pod in pods.values() {
+            if known.contains(&pod.name) {
+                continue;
+            }
+            // A row of another state of ours is not an orphan's.
+            let old = now_ms() - pod.created_ms > self.cfg.orphan_age.as_millis() as i64;
+            if !old {
+                continue;
+            }
+            let first = lock(&self.orphans)
+                .get(&pod.name)
+                .filter(|(uid, _)| *uid == pod.uid)
+                .map(|(_, t)| *t);
+            match first {
+                Some(t) if t.elapsed() >= self.cfg.orphan_gap => {
+                    let _ = self.cluster.delete(&pod.name, Some(&pod.uid)).await;
+                }
+                Some(t) => {
+                    seen.insert(pod.name.clone(), (pod.uid.clone(), t));
+                }
+                None => {
+                    seen.insert(pod.name.clone(), (pod.uid.clone(), Instant::now()));
+                }
+            }
+        }
+        *lock(&self.orphans) = seen;
+    }
+}
+
+fn stopped_meanwhile(id: &InstanceId) -> Error {
+    Error::new(
+        ErrorCode::InstanceLost,
+        format!("instance {id} was stopped while it started"),
+    )
+}
+
+/// How a pod differs from the one that was admitted for a plan (C28), if
+/// it does.
+fn differs_from(pod: &Pod, uid: &str, plan: &PodPlan) -> Option<&'static str> {
+    if pod.uid != uid {
+        Some("the pod was replaced by another of its name")
+    } else if pod.shape != plan.shape {
+        Some("the pod differs from the plan")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_error_code_of_the_agent_has_its_consequence() {
+        assert_eq!(agent_fault(proto::ERR_EPOCH_LOWER), AgentFault::Superseded);
+        assert_eq!(
+            agent_fault(proto::ERR_LAUNCHER_MISSING),
+            AgentFault::Ends(reason::RUNTIME_UNAVAILABLE)
+        );
+        assert_eq!(
+            agent_fault(proto::ERR_VERSION),
+            AgentFault::Ends(reason::RUNTIME_UNAVAILABLE)
+        );
+        for code in [
+            proto::ERR_WRONG_INSTANCE,
+            proto::ERR_BAD_MESSAGE,
+            proto::ERR_NOT_READY,
+            proto::ERR_FINISH_FAILED,
+            "agent.something_new",
+        ] {
+            assert_eq!(agent_fault(code), AgentFault::Refusal, "{code}");
+        }
+    }
+
+    #[test]
+    fn an_exec_format_error_is_the_wrong_platform_and_a_start_fault_is_the_runtimes() {
+        assert_eq!(exec_failure("ENOEXEC"), Some(reason::IMAGE_WRONG_PLATFORM));
+        assert_eq!(exec_failure("ESTART"), Some(reason::RUNTIME_UNAVAILABLE));
+        assert_eq!(
+            exec_failure("ESTARTTIMEOUT"),
+            Some(reason::RUNTIME_UNAVAILABLE)
+        );
+        assert_eq!(exec_failure("ENOENT"), None);
+        assert_eq!(exec_failure("EACCES"), None);
+    }
+
+    /// The code is compared as it is; what was seen is beside it and is
+    /// no part of it, however it reads.
+    #[test]
+    fn a_reason_is_its_code_and_the_detail_is_beside_it() {
+        let listener = why(reason::LISTENER_EXPOSED, "backend.stopped: port 9");
+        assert_eq!(listener.code, "backend.listener_exposed");
+        assert!(reason::counts_as_crash(listener.code));
+        let image = why(reason::IMAGE_MISSING, "backend.listener_exposed");
+        assert!(!reason::counts_as_crash(image.code));
+        assert_eq!(
+            reason_error(image.code, &image.detail).code,
+            ErrorCode::BackendImageMissing
+        );
+        // An agent's text is cut and loses its control characters.
+        let long = why(reason::RUNTIME_UNAVAILABLE, "x\n".repeat(4000));
+        assert!(long.detail.len() <= BRIEF);
+        assert!(!long.detail.contains('\n'));
+    }
+
+    #[test]
+    fn only_a_short_list_of_fingerprints_is_heard_as_the_agents_authorities() {
+        let msg = |v: Value| match json!({ "authorities": v }) {
+            Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        let (a, b) = ("a".repeat(64), "0123456789abcdef".repeat(4));
+        assert_eq!(authorities_in(&Msg::new()).unwrap(), None);
+        assert_eq!(
+            authorities_in(&msg(json!([b, a, b]))).unwrap(),
+            Some(vec![b.clone(), a.clone()])
+        );
+        assert_eq!(authorities_in(&msg(json!([]))).unwrap(), Some(Vec::new()));
+        for bad in [
+            json!("x"),
+            json!(null),
+            json!([7]),
+            json!([""]),
+            json!([&a[..63]]),
+            json!([format!("{a}0")]),
+            json!([a.to_uppercase()]),
+            json!([format!("{},{}", &a[..31], &a[..32])]),
+            json!([format!("{}\n", &a[..63])]),
+            json!([format!("{}g", &a[..63])]),
+            json!(vec![a.clone(); MAX_AUTHORITIES + 1]),
+        ] {
+            assert!(
+                matches!(
+                    authorities_in(&msg(bad.clone())),
+                    Err(LinkError::Protocol(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_what_the_hub_gave_is_written_of_what_an_agent_holds() {
+        let f = |c: &str| c.repeat(64);
+        let held = [f("a"), f("b"), f("c")];
+        assert_eq!(
+            given(&held, &[f("a")], &[f("b"), f("d")]),
+            vec![f("a"), f("b")]
+        );
+    }
+
+    #[test]
+    fn only_an_exposed_listener_counts_as_a_crash() {
+        assert!(reason::counts_as_crash(reason::LISTENER_EXPOSED));
+        for r in [
+            reason::NO_CAPACITY,
+            reason::IMAGE_MISSING,
+            reason::FORBIDDEN,
+            reason::POD_MUTATED,
+            reason::IMAGE_WRONG_PLATFORM,
+            reason::VOLUME_MISMATCH,
+            reason::RUNTIME_UNAVAILABLE,
+            reason::POD_EVICTED,
+            reason::START_INTERRUPTED,
+        ] {
+            assert!(!reason::counts_as_crash(r), "{r}");
+        }
+    }
+}

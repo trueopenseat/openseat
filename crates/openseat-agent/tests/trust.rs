@@ -47,6 +47,11 @@ async fn an_added_authority_is_trusted_and_a_dropped_one_is_closed_and_refused()
         .unwrap();
     assert_eq!(msg_type(&r), "ok", "{r:?}");
     assert_eq!(rig.agent.authorities(), 2);
+    // The answer names what the agent holds now, sorted: the Hub sees an
+    // authority it did not give.
+    let mut both = vec![old.fingerprint().to_owned(), new.fingerprint().to_owned()];
+    both.sort();
+    assert_eq!(r["authorities"], json!(both), "{r:?}");
     // Adding it again changes nothing.
     let r = on_old
         .request(json!({"type": "trust_add", "certificate": new.pem()}))
@@ -82,9 +87,27 @@ async fn an_added_authority_is_trusted_and_a_dropped_one_is_closed_and_refused()
         .await
         .unwrap();
     assert_eq!(msg_type(&r), "ok", "{r:?}");
+    assert_eq!(r["authorities"], json!([new.fingerprint()]), "{r:?}");
     assert!(
         on_old.ended(WAIT).await,
         "the old authority's connection is closed"
+    );
+    // A new connection's report says the same.
+    let mut again = Hub::connect(
+        rig.addr(),
+        Some(&new.issue(&HubCertSpec::new("member-b", INSTALLATION))),
+        rig.expect(),
+    )
+    .await
+    .unwrap();
+    let report = again
+        .request(Hub::hello(INSTANCE, 1, "member-b"))
+        .await
+        .unwrap();
+    assert_eq!(
+        report["authorities"],
+        json!([new.fingerprint()]),
+        "{report:?}"
     );
     assert_eq!(rig.agent.authorities(), 1);
     // The new authority's connections stay.

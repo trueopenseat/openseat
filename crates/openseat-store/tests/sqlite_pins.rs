@@ -183,6 +183,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "45f87d9953e7b83d4bc870ce14b9684d9b846043a6656ac5b58b63ba25df614e",
     ),
     (
+        "migrations/sqlite/0035_remote_instances.sql",
+        0,
+        "54013b4296fab75c77a6e7c51468c381ec056d2f103023fdb8c60078efc19fe4",
+    ),
+    (
         "src/sqlite/accounts.rs",
         62,
         "423280099cb628f3035affc99b5d1275274177eba36bd9ddfcb55d93db1e6906",
@@ -301,6 +306,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/remains.rs",
         13,
         "92bd483355888df33d91e7089136c10ae1300a62f5536e216845681e779f01cd",
+    ),
+    (
+        "src/sqlite/remote.rs",
+        17,
+        "276d682c61169c458d12c7f95e7a46f34dc5e87eb791ded906a05fd6ac610c42",
     ),
     (
         "src/sqlite/reviews.rs",

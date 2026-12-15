@@ -80,6 +80,130 @@ See the status and the known limitations in the [README](./README.md).
   `openseat-content-1`) and `agent_cpu_limit` (a Kubernetes quantity of at
   least one CPU), parsed and checked.
 
+### The Hub's side of the agent (stage 6, piece 6.1-B; C21, C27, C28, C31, C32, C51, C52, C53, C58, C65)
+
+- Migration 35, in both dialects and compared statement by statement:
+  `remote_instances` (one row per pod the Hub asked for, written before
+  the pod is made) and `member_pods` (where each Hub member runs). The
+  store's `RemoteRepo` writes a row only for its holder and epoch, and
+  gives a row to a new holder with a higher epoch in one step. The two
+  tables are left out of a database copy. A row is changed by one
+  conditional statement per purpose (`change_remote_instance`), never
+  written whole: a closed row is final in SQL, a state moves only from the
+  states it may follow, and a stop beside a start cannot be written over.
+  The reason's code and its detail are two columns (`reason`,
+  `reason_detail`).
+- `openseat-exec::remote`: the Hub's side of the connection and what the
+  Hub keeps of an instance, written against a `Cluster` and the records,
+  with no Kubernetes in it. The Hub has no kind that uses it yet; the
+  `kubernetes` kind gives it a cluster in a later piece.
+- **The authority** is a P-256 certificate authority among the Hub's keys
+  (`agent-authorities.json` in `keys_dir`, mode 0600, written whole and
+  moved into place, read with the checks of a key file, and made only
+  where no file is, so that two processes at once agree on one authority;
+  a backup copies it with the other keys). It issues the
+  Hub's certificate for each connection: the member and the installation
+  as URI names, `clientAuth`, 24 hours by default and never more than the
+  7 days an agent accepts.
+- **The connection.** TCP with keep-alive and `TCP_USER_TIMEOUT`, TLS 1.3,
+  yamux; `hello` is written first and nothing else is opened before the
+  `report`. The agent's certificate must name the instance and, until its
+  fingerprint is recorded, the one-time value; afterwards only the
+  recorded fingerprint is accepted, and a changed one deletes the pod. A
+  connection counts, and the fingerprint is recorded, only when the agent
+  has answered. What the agent says between its report and the first
+  reader is kept for that reader. An end of stream or an alert where the answer was due is
+  reported as refused by the agent and retried after 5 s, then 10 s, up to
+  5 minutes; a success resets the wait. A stream the agent opens of a type
+  the instance's kind does not use, or before its answer, is refused
+  without ending the connection.
+- **Epochs.** Each Hub process takes an epoch above every stored one and
+  above its wall clock in milliseconds, so a database restored from an
+  older copy still gives an epoch the surviving agents accept. A row of a
+  member that is gone is taken with the new epoch; the earlier holder is
+  answered `agent.epoch_lower` and stands down for good. A holder that is
+  answered so while the row is still its own takes the row again above
+  the epoch the agent names (`highest_epoch`); an epoch more than a day
+  ahead of the clock ends the instance as `backend.epoch_ahead` instead.
+  The first such raise is followed by a connection at once; an agent
+  that refuses that one too is asked again after the wait of a refusal.
+- **Renewal.** At two thirds of its certificate's life, and when the
+  signing authority changes, a new connection is opened under a new
+  certificate; new exchanges go to it and the old one closes when its
+  last exchange ends, or at its expiry. A request that waits for its
+  answer and a stream that is being opened count as exchanges, and an
+  exchange that meets a connection just closed is made once more on the
+  current one.
+- **Record first** (§6): the row is inserted as `creating`, `asked_at` is
+  set immediately before the create call, a create whose answer is lost
+  is looked for by name, the admitted pod and the agent's report are
+  compared with the plan before the environment is sent, the pod is read
+  and compared again after it was waited for and immediately before the
+  environment (a container added meanwhile ends it as
+  `backend.pod_mutated` with nothing sent), and an environment above
+  1 MiB is refused before anything is made. An instance that is ended
+  for a reason is recorded as `stopping` with the reason before its pod
+  is deleted, so a delete that fails is finished by the next look. A stop
+  tells the agent, stores the exit status from the cluster's own report,
+  deletes the pod with its recorded UID as a condition and closes the
+  row; with no acknowledgement within the grace plus 10 seconds the pod
+  is deleted. Finding pods again concludes nothing from a cut or failed
+  list, closes a row whose pod is gone by `get` and by a complete list,
+  and deletes a pod with no row only after two complete lists apart;
+  this last sweep is off unless the kind turns it on (`sweep_orphans`),
+  until the gate of C35 exists (piece 6.1-D1). A
+  pod whose agent was never handed the environment, found by another Hub,
+  is ended as `backend.start_interrupted`: the environment was only in
+  the memory of the Hub that began the start.
+- **Messages.** The agent's error codes each have their consequence in
+  one list (`agent_fault`); `exec_failed` with `ENOEXEC` is
+  `backend.image_wrong_platform`, and `ESTART` and `ESTARTTIMEOUT` are
+  `backend.runtime_unavailable`, not the image's fault; `ended` is a hint
+  to read the pod's status; a `listener` ends the instance as
+  `backend.listener_exposed`; a `signal_refused` is logged and kept with
+  the connection's status.
+- **Rotation of the authority** (`remote::rotation`), three steps that
+  can each be repeated: make the new authority and send it to every agent
+  that answers; sign with it once every open instance has confirmed it;
+  drop the old one once every open instance has a connection under the
+  new one, over that connection. A step that is refused names the
+  instances; `replace` deletes their pods as a redeployment does, `now`
+  ends the exchanges still open on the old authority's connections, and
+  `compromised` always makes a new authority, drops every earlier one
+  and replaces every instance of the backend that is not shown to trust
+  the new one alone. The agent names the authorities it trusts in its
+  `report` and in its answers to `trust_add` and `trust_drop`; the Hub
+  compares them at every connection, ends a pod that holds one it did
+  not give as `backend.pod_mutated`, and step 3 names (and with
+  `replace` replaces) every instance that did not confirm the drop. The
+  agent changes its authorities only for a connection whose own
+  authority it still holds, in one step with the drop that closes the
+  others, so nothing is added by the holder of a dropped authority; and
+  step 3 and `compromised` end by asking each agent what it holds over a
+  connection made for the question, not by the answer to the drop. Only
+  fingerprints (64 lower-case hexadecimal digits) are heard from an
+  agent, and only those the Hub gave are written to a row. A pod is
+  deleted only by the holder of its row: an end decided on a row that
+  another holder took meanwhile deletes nothing. The
+  steps count the open rows of every backend and member; a row of
+  another is never replaced, and refuses the step.
+- `openseat-hub rotate-keys --agent-authority 1|2|3 [--replace] [--now]`
+  and `--compromised`: the same steps on the keys directory, with the Hub
+  stopped, allowed by what the database records of each open instance; a
+  Hub that starts brings each agent to the keys. Step 3 run again names
+  the instances that have not confirmed the drop. `--compromised` makes
+  a new authority, keeps no earlier one, and records every open instance
+  as ending (`backend.authority_rotated`) for the Hub that starts to
+  delete. Without a cluster client in the Hub, `--replace` names the
+  instances it cannot restart. Without
+  the new flags the command adds a secret key as before.
+- A test-only **host-pod kind** (feature `host-pod` of `openseat-exec`):
+  the agent and the launcher as processes of the host under a cluster
+  that can refuse, lose an answer, cut a list or be unreachable. The
+  neutral lifecycle cases pass on it with the rows in memory, in SQLite
+  and in PostgreSQL; a crash at each point of a start and of a stop ends
+  in at most one pod and exactly one row.
+
 ### The agent's network side (stage 6, piece 6.1-A1; C27, C28, C32, C49, C51, C52, C53, C55, C62)
 
 - New crate `openseat-agent`: the agent of a content pod, as a library and

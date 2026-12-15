@@ -19,6 +19,7 @@ openseat-content = { path = "crates/openseat-content" }
 openseat-exec = { path = "crates/openseat-exec" }
 openseat-helper = { path = "crates/openseat-helper" }
 openseat-shim = { path = "crates/openseat-shim" }
+openseat-agent = { path = "crates/openseat-agent" }
 openseat-dispatch = { path = "crates/openseat-dispatch" }
 openseat-auth = { path = "crates/openseat-auth" }
 openseat-proxy = { path = "crates/openseat-proxy" }
