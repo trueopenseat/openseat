@@ -10,6 +10,7 @@
 //!          | finish-build <tree> | pack <tree> <archive> | unpack <archive> <tree> <uid> <gid>
 //! shim probe [--out <file>] ids <dir> | open <path>... | write <path>... | alloc <MiB> | fork <n> | cpu
 //!          | connect <socket>... | net <addr:port>... | links | userns | limits
+//!          | procs | signal | stay <s> | seq <probe> [+ <probe>]...
 //! shim selftest [--out <file>] [--interpreter <path>...] [--tool <path>...]
 //! ```
 //!

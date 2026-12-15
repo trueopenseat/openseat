@@ -2522,6 +2522,14 @@ and then at most every 10 minutes, and its log has a warning at each
 try. Look there for what holds the removal; cancel the run if it is no
 longer wanted.
 
+On a `kubernetes` backend the code is also the refusal of a start while
+the backend starts no content for one of two reasons the message names:
+a probe pod could not run, so its protections are not established; or
+the AppArmor profile does not let content run as it must (a workload
+could not signal its own child, or the launcher was refused the signal
+that ends a workload). See
+[the protections](./kubernetes.md#the-protections-and-how-they-are-established).
+
 ### `backend.runtime_refused`
 
 HTTP none. Fault: operator.
