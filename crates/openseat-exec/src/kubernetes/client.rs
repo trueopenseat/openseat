@@ -913,9 +913,12 @@ impl PodWatch {
                                     *stream = Some(opened);
                                 }
                             }
-                            // The first form of "too old".
+                            // The first form of "too old". The list
+                            // follows after the shortest wait, so that an
+                            // API that answers every watch this way is
+                            // not asked without pause.
                             Err(e) if e.is_expired() => {
-                                self.wait = None;
+                                self.wait = Some(self.client.config().retry);
                                 self.state = Following::List;
                             }
                             Err(e) => {
@@ -947,6 +950,7 @@ impl PodWatch {
                         )) if pod_of(&object, self.agent_port).is_none() => {
                             // An event that names no pod: what follows it
                             // cannot be trusted, so the list is read again.
+                            self.wait = Some(self.client.config().retry);
                             self.state = Following::List;
                         }
                         Ok(Some(WatchEvent::Added(object) | WatchEvent::Modified(object))) => {
@@ -969,7 +973,7 @@ impl PodWatch {
                         }
                         // The second form of "too old".
                         Ok(Some(WatchEvent::TooOld(_))) => {
-                            self.wait = None;
+                            self.wait = Some(self.client.config().retry);
                             self.state = Following::List;
                         }
                         // The API's own time limit: watch again from the

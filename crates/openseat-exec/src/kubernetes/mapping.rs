@@ -351,10 +351,8 @@ pub fn waiting_of_events(object: &Value, events: &[PodEvent]) -> Option<Waiting>
                     return Some(Waiting::ImagePull(message.clone()));
                 }
             }
-            "FailedCreatePodSandBox" | "AppArmor" => {
-                if mentions_apparmor(message) {
-                    return Some(Waiting::Runtime(apparmor_refusal(object, message)));
-                }
+            "FailedCreatePodSandBox" | "AppArmor" if mentions_apparmor(message) => {
+                return Some(Waiting::Runtime(apparmor_refusal(object, message)));
             }
             _ => {}
         }
