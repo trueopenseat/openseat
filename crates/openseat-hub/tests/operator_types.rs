@@ -962,3 +962,65 @@ async fn of_the_new_files_of_a_reload_the_one_that_ends_the_child_is_the_only_on
         }
     }
 }
+
+/// L1 (review of 6.1-H): a child that the Hub may not stop ends itself
+/// after the deadline it was given. In the Hub's pod, under the container
+/// runtime's default AppArmor profile, one process of the container may
+/// not signal another, so the parent's stop at the hard time limit is
+/// refused; and a definition inside one long operation, which the engine
+/// does not look into (here with its time limit far away, and no processor
+/// limit), runs on until it is done. The real child is started and never
+/// stopped here.
+#[test]
+fn a_child_that_is_not_stopped_ends_itself_at_its_deadline() {
+    use std::io::Write;
+    let request = serde_json::json!({
+        "file_name": "spin.star",
+        // One long operation, between two of the engine's looks at the
+        // clock: the decimal form of a number of some 50 million bits
+        // (half a minute and more, unoptimized).
+        "source": "def spin():\n    x = 3\n    for i in range(24):\n        x = x * x\n    return str(x)\n\nspin()\n",
+        "load_only": true,
+        "project": null,
+        "builtin": [],
+        "space_kinds": {},
+        "platform": Platform::default(),
+        "eval_timeout_ms": 600_000,
+        "eval_memory": 64u64 << 20,
+        "max_file": 1u64 << 20,
+        "cpu_seconds": 0,
+        "set_limits": false,
+        "deadline_ms": 1_500,
+    });
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_openseat-hub"))
+        .arg(openseat_hub::eval_child::COMMAND)
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(request.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    let began = std::time::Instant::now();
+    let ended = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if began.elapsed() > std::time::Duration::from_secs(20) {
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let Some(status) = ended else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the child ran on for 20 s past its deadline of 1.5 s");
+    };
+    assert!(!status.success(), "{status:?}");
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
+    assert!(said.contains("hard time limit passed"), "{said}");
+    assert!(began.elapsed() >= std::time::Duration::from_millis(1_400));
+}

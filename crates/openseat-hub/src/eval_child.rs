@@ -13,7 +13,10 @@
 //!
 //! The child opens no database, no key and no socket. It has the
 //! evaluation limits of `[content_types]`; the parent stops it after a
-//! hard time limit, whatever it is doing; and one runs at a time.
+//! hard time limit, whatever it is doing, and the child ends itself two
+//! seconds later where the parent may not stop it (in the Hub's pod under
+//! the container runtime's default AppArmor profile, one process of the
+//! container may not signal another); and one runs at a time.
 //!
 //! Where the Hub's own sandbox lets a process lower its resource limits,
 //! the child also limits its address space, its processor time and the
@@ -109,6 +112,10 @@ const MAX_OUTSIDE_PLANS: usize = 4;
 /// each in a child. Apart from the plans.
 const MAX_OUTSIDE_DETECTS: usize = 2;
 
+/// How long after the parent's hard time limit a child ends itself
+/// (`ChildRequest::deadline_ms`): the parent stops it first where it may.
+const SELF_DEADLINE_GRACE: Duration = Duration::from_secs(2);
+
 /// The most text of new files handed to one child at a reload; more is
 /// spread over several children.
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -203,6 +210,14 @@ struct ChildRequest {
     cpu_seconds: u64,
     /// Whether the child may lower its own resource limits here.
     set_limits: bool,
+    /// Milliseconds after which the child ends itself, a little after
+    /// the parent's hard time limit; 0 for none. The parent's own stop
+    /// can be refused: in the Hub's pod, which runs under the container
+    /// runtime's default AppArmor profile, one process of the container
+    /// may not signal another, and a child that waits for nothing the
+    /// processor limit counts would run on for ever.
+    #[serde(default)]
+    deadline_ms: u64,
     /// Texts to load one after another, instead of `source`. The child
     /// answers with one entry per text: nothing, or why it did not load.
     #[serde(default)]
@@ -237,6 +252,7 @@ impl ChildRequest {
             max_file: 0,
             cpu_seconds: 0,
             set_limits,
+            deadline_ms: 0,
             load_many: Vec::new(),
             outside: None,
             outside_many: Vec::new(),
@@ -272,6 +288,26 @@ fn lower_limits(request: &ChildRequest) {
     ] {
         let _ = setrlimit(resource, limit);
     }
+}
+
+/// Ends this process `after` from now, whatever it is doing: a thread
+/// that sleeps and then aborts it. A process may always signal itself,
+/// also where it may not signal its parent's other children.
+fn end_after(after: Duration) {
+    let _ = std::thread::Builder::new()
+        .name("deadline".to_owned())
+        .spawn(move || {
+            std::thread::sleep(after);
+            eprintln!(
+                "openseat-hub {COMMAND}: the hard time limit passed, and the process ends itself"
+            );
+            std::process::abort();
+        });
+}
+
+/// The deadline a child is given for a hard time limit of `limit`.
+fn deadline_ms(limit: Duration) -> u64 {
+    u64::try_from(limit.saturating_add(SELF_DEADLINE_GRACE).as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Makes this process the first one the kernel ends when memory runs
@@ -388,6 +424,9 @@ pub fn run(probe: bool) -> ExitCode {
         return ExitCode::FAILURE;
     };
     drop(input);
+    if request.deadline_ms > 0 {
+        end_after(Duration::from_millis(request.deadline_ms));
+    }
     if request.set_limits {
         lower_limits(&request);
     }
@@ -693,6 +732,9 @@ impl Program {
             eval_memory: limits.eval_memory,
             max_file: limits.max_file,
             cpu_seconds: per_file.as_secs().saturating_mul(count).saturating_add(1),
+            deadline_ms: deadline_ms(
+                per_file.saturating_mul(u32::try_from(count).unwrap_or(u32::MAX)),
+            ),
             ..ChildRequest::empty(set_limits)
         };
         let input = match serde_json::to_vec(&request) {
@@ -800,6 +842,7 @@ impl Program {
         request.eval_memory = limits.eval_memory;
         request.max_file = limits.max_file;
         request.cpu_seconds = limit.as_secs() + 1;
+        request.deadline_ms = deadline_ms(limit);
         let input = serde_json::to_vec(&request)
             .map_err(|e| ChildFailure::Broken(format!("the request could not be written ({e})")))?;
         let output = self.run_child_unless(&input, limit, given_up).await?;
@@ -1389,6 +1432,48 @@ mod tests {
         assert_eq!(outcome, Err(ChildFailure::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(!marker.exists());
+    }
+
+    /// L1 (review of 6.1-H): every child is told the parent's hard time
+    /// limit, so that it ends itself where the parent may not stop it
+    /// (the real child doing so is shown in `operator_types.rs`).
+    #[test]
+    fn a_child_is_given_a_deadline_a_little_after_the_hard_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = dir.path().join("asked.json");
+        let checker = Checker::new(script(
+            dir.path(),
+            &format!("/bin/cat > {}\necho '{{}}'", asked.display()),
+        ));
+        let limits = Limits {
+            eval_timeout: Duration::from_millis(500),
+            eval_memory: 1 << 20,
+            max_file: 1 << 20,
+        };
+        let limit = Duration::from_secs(7);
+        let _: serde_json::Value = runtime()
+            .block_on(
+                checker
+                    .program
+                    .evaluate(ChildRequest::empty(false), &limits, limit),
+            )
+            .unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&asked).unwrap()).unwrap();
+        assert_eq!(written["deadline_ms"], 9_000, "{written}");
+        let files = [NewFile {
+            file_name: "a.star".to_owned(),
+            source: String::new(),
+        }];
+        let _ = runtime().block_on(checker.program.load_stream(
+            &files,
+            &limits,
+            Duration::from_secs(3),
+            false,
+        ));
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&asked).unwrap()).unwrap();
+        assert_eq!(written["deadline_ms"], 5_000, "{written}");
     }
 
     #[test]
