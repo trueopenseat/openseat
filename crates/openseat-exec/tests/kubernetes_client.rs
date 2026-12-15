@@ -1,0 +1,783 @@
+//! The client of the cluster's API and the cluster the machine uses
+//! (stage 6, piece 6.1-C; C35, C42, C60), against a stand-in for the API
+//! that replays answers shaped as Kubernetes 1.37 gives them. No cluster
+//! is needed.
+
+#[path = "support/kube.rs"]
+mod kube;
+#[path = "support/kube_api.rs"]
+mod kube_api;
+
+use kube::{fixture, fixture_text, member, plan, pod_page, settings};
+use kube_api::{Api, Asked, Reply, tls_pair};
+use openseat_exec::kubernetes::client::{ApiClient, ApiConfig, ApiError, Refusal, WatchEvent};
+use openseat_exec::kubernetes::pod::{PodKind, build};
+use openseat_exec::kubernetes::{KubeCluster, WatchStep};
+use openseat_exec::remote::cluster::{Cluster, ClusterError};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const PODS: &str = "/api/v1/namespaces/openseat-content/pods";
+const SELECTOR: &str = "openseat.io/installation=inst-1,openseat.io/backend=k8s";
+
+fn config(api: &Api) -> ApiConfig {
+    ApiConfig {
+        request_timeout: Duration::from_secs(10),
+        retry: Duration::from_millis(5),
+        retry_max: Duration::from_millis(20),
+        ..ApiConfig::plain("127.0.0.1", api.addr.port(), "openseat-content")
+    }
+}
+
+fn cluster(api: &Api) -> KubeCluster {
+    KubeCluster::new(Arc::new(ApiClient::new(config(api))), settings())
+}
+
+fn refusal(name: &str) -> Reply {
+    let cases = fixture("refusals.json");
+    let case = cases
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no refusal `{name}`"))
+        .clone();
+    Reply::Json(
+        u16::try_from(case["http"].as_u64().unwrap()).unwrap(),
+        case["body"].to_string(),
+    )
+}
+
+fn event(kind: &str, object: &Value) -> String {
+    json!({"type": kind, "object": object}).to_string()
+}
+
+fn bookmark(version: &str) -> String {
+    json!({"type": "BOOKMARK", "object": {
+        "kind": "Pod", "apiVersion": "v1",
+        "metadata": {"resourceVersion": version, "annotations": {"kubernetes.io/initial-events-end": "true"}},
+    }})
+    .to_string()
+}
+
+fn versioned(mut pod: Value, version: &str) -> Value {
+    pod["metadata"]["resourceVersion"] = json!(version);
+    pod
+}
+
+fn is_watch(asked: &Asked) -> bool {
+    asked.query("watch").is_some()
+}
+
+// ---------------------------------------------------------------------
+// Who the client is.
+
+#[tokio::test]
+async fn a_rotated_token_is_read_again_and_the_authority_is_checked() {
+    let (authority, server) = tls_pair();
+    let api = Api::tls(server, |_, _| {
+        Reply::Json(200, fixture_text("pod-running.json"))
+    })
+    .await;
+    let account = tempfile::tempdir().unwrap();
+    std::fs::write(account.path().join("ca.crt"), &authority).unwrap();
+    std::fs::write(account.path().join("token"), "token-one\n").unwrap();
+    let client = ApiClient::new(ApiConfig::with_account(
+        "127.0.0.1",
+        api.addr.port(),
+        account.path(),
+        "openseat-content",
+    ));
+    assert!(
+        client
+            .get_pod("openseat-pod-i-0001")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // The kubelet writes a new token in place (U-E9): the next request
+    // carries it, on the connection that is already open too.
+    std::fs::write(account.path().join("token"), "token-two\n").unwrap();
+    assert!(
+        client
+            .get_pod("openseat-pod-i-0001")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    client
+        .create_pod(&json!({"kind": "Pod"}), true)
+        .await
+        .unwrap();
+    let asked = api.asked();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[0].headers["authorization"], "Bearer token-one");
+    assert_eq!(asked[1].headers["authorization"], "Bearer token-two");
+    assert_eq!(asked[2].headers["authorization"], "Bearer token-two");
+    assert_eq!(
+        asked[0].connection, asked[1].connection,
+        "the connection is kept"
+    );
+    assert_ne!(
+        asked[2].connection, asked[1].connection,
+        "a create has its own"
+    );
+    assert_eq!(asked[0].headers["accept"], "application/json");
+    assert_eq!(asked[2].target, format!("{PODS}?dryRun=All"));
+
+    // A token file that is empty or gone settles nothing, and nothing is
+    // sent without it.
+    std::fs::write(account.path().join("token"), "\n").unwrap();
+    assert!(matches!(
+        client.get_pod("openseat-pod-i-0001").await,
+        Err(ApiError::Transport(m)) if m.contains("token")
+    ));
+    std::fs::remove_file(account.path().join("token")).unwrap();
+    assert!(matches!(
+        client.get_pod("openseat-pod-i-0001").await,
+        Err(ApiError::Transport(m)) if m.contains("token")
+    ));
+    assert_eq!(api.asked().len(), 3);
+
+    // An API whose certificate another authority signed is not spoken to.
+    let (other, _) = tls_pair();
+    let stranger = tempfile::tempdir().unwrap();
+    std::fs::write(stranger.path().join("ca.crt"), other).unwrap();
+    std::fs::write(stranger.path().join("token"), "token-three").unwrap();
+    let client = ApiClient::new(ApiConfig::with_account(
+        "127.0.0.1",
+        api.addr.port(),
+        stranger.path(),
+        "openseat-content",
+    ));
+    assert!(matches!(
+        client.get_pod("openseat-pod-i-0001").await,
+        Err(ApiError::Transport(m)) if m.contains("certificate")
+    ));
+    assert_eq!(api.asked().len(), 3, "the token never left");
+}
+
+// ---------------------------------------------------------------------
+// Create, get, delete: the recorded answers, replayed.
+
+#[tokio::test]
+async fn the_recorded_answers_replay_through_the_cluster() {
+    let api = Api::plain(|asked, _| match (asked.method.as_str(), asked.path()) {
+        ("POST", PODS) => Reply::Json(201, fixture_text("pod-admitted.json")),
+        ("GET", "/api/v1/namespaces/openseat-content/pods/openseat-pod-i-0001") => {
+            Reply::Json(200, fixture_text("pod-running.json"))
+        }
+        ("GET", "/version") => Reply::Json(
+            200,
+            json!({"major": "1", "minor": "37", "gitVersion": "v1.37.3+k3s1", "platform": "linux/amd64"}).to_string(),
+        ),
+        ("DELETE", "/api/v1/namespaces/openseat-content/pods/openseat-pod-i-0001") => {
+            let mut going = fixture("pod-running.json");
+            going["metadata"]["deletionTimestamp"] = json!("2026-11-03T10:30:30Z");
+            going["metadata"]["deletionGracePeriodSeconds"] = json!(30);
+            Reply::Json(200, going.to_string())
+        }
+        ("DELETE", "/api/v1/namespaces/openseat-content/pods/openseat-pod-i-0002") => {
+            refusal("a delete whose UID is not the pod's")
+        }
+        _ => refusal("no such pod, or no such namespace"),
+    })
+    .await;
+    let cluster = cluster(&api);
+    let plan = plan(PodKind::Service);
+
+    // Create: the pod that is sent is the builder's, and the admitted pod
+    // is the planned one.
+    let pod = cluster.create(&plan).await.unwrap();
+    assert_eq!(pod.uid, kube::POD_UID);
+    assert_eq!(cluster.differences(&plan, &pod), Vec::<String>::new());
+    let asked = api.asked();
+    assert_eq!(asked[0].method, "POST");
+    assert_eq!(asked[0].target, PODS);
+    assert_eq!(asked[0].headers["content-type"], "application/json");
+    assert_eq!(asked[0].json(), build(&settings(), &plan).unwrap());
+
+    // Get: the running pod, and one that is not there.
+    let running = cluster.get("openseat-pod-i-0001").await.unwrap().unwrap();
+    assert!(running.agent_running);
+    assert_eq!(running.address, Some("10.42.0.17:7443".parse().unwrap()));
+    assert_eq!(running.node.as_deref(), Some("node-1"));
+    assert_eq!(cluster.differences(&plan, &running), Vec::<String>::new());
+    assert!(cluster.get("openseat-pod-i-0404").await.unwrap().is_none());
+
+    // Delete carries the UID it expects; a pod that is gone is deleted
+    // already; a pod of another UID stays (U-E9).
+    cluster
+        .delete("openseat-pod-i-0001", Some(kube::POD_UID))
+        .await
+        .unwrap();
+    let delete = api
+        .asked()
+        .into_iter()
+        .rfind(|a| a.method == "DELETE")
+        .unwrap();
+    assert_eq!(
+        delete.json()["preconditions"],
+        json!({"uid": kube::POD_UID})
+    );
+    assert_eq!(delete.json()["kind"], "DeleteOptions");
+    cluster
+        .delete("openseat-pod-i-0404", Some("any"))
+        .await
+        .unwrap();
+    assert_eq!(
+        cluster
+            .delete(
+                "openseat-pod-i-0002",
+                Some("11111111-2222-4333-8444-555555555555")
+            )
+            .await,
+        Err(ClusterError::Changed)
+    );
+    cluster.delete("openseat-pod-i-0001", None).await.unwrap();
+    let last = api
+        .asked()
+        .into_iter()
+        .rfind(|a| a.method == "DELETE")
+        .unwrap();
+    assert!(last.json().get("preconditions").is_none());
+
+    assert_eq!(cluster.client().version().await.unwrap(), "v1.37.3+k3s1");
+}
+
+#[tokio::test]
+async fn a_refused_create_is_what_the_machine_acts_on() {
+    let which = Arc::new(Mutex::new(String::new()));
+    let now = which.clone();
+    let api = Api::plain(move |_, _| {
+        let name = now.lock().unwrap().clone();
+        match name.as_str() {
+            "hangup" => Reply::Hangup,
+            "not a pod" => Reply::Json(201, "{\"kind\":\"Status\"}".to_owned()),
+            "not json" => Reply::Json(201, "<html>".to_owned()),
+            name => refusal(name),
+        }
+    })
+    .await;
+    let cluster = cluster(&api);
+    let plan = plan(PodKind::Service);
+    let answer = async |name: &str| {
+        name.clone_into(&mut which.lock().unwrap());
+        cluster.create(&plan).await.unwrap_err()
+    };
+    for name in [
+        "an admission rule of the chart refuses the pod",
+        "the Pod Security level refuses the pod",
+        "the Hub's account has no right to create pods there",
+        "a quota that demands a limit the pod does not set",
+        "the API's own validation refuses a sub-path",
+        "the object is larger than the API takes",
+        "the request itself cannot be read",
+    ] {
+        assert!(
+            matches!(answer(name).await, ClusterError::Refused(_)),
+            "{name}"
+        );
+    }
+    let ClusterError::Refused(why) = answer("an admission rule of the chart refuses the pod").await
+    else {
+        panic!()
+    };
+    assert!(
+        why.contains("shareProcessNamespace must not be set (C49)"),
+        "{why}"
+    );
+    assert!(matches!(
+        answer("the namespace's quota has no room").await,
+        ClusterError::Quota(m) if m.contains("exceeded quota")
+    ));
+    assert_eq!(
+        answer("a pod of that name exists").await,
+        ClusterError::Exists
+    );
+    // Anything else settles nothing: the pod is looked for by its name
+    // before anything is made again (§6).
+    for name in [
+        "the token is not accepted",
+        "no such pod, or no such namespace",
+        "the API asks the client to slow down",
+        "the API fails inside",
+        "the API is not ready",
+        "an answer of no known kind",
+        "hangup",
+        "not a pod",
+        "not json",
+    ] {
+        assert!(
+            matches!(answer(name).await, ClusterError::Unavailable(_)),
+            "{name}"
+        );
+    }
+    // A create is sent once, whatever happens to it (U-E9).
+    let posts = api.asked().iter().filter(|a| a.method == "POST").count();
+    assert_eq!(posts, 19);
+
+    // A plan that cannot become a pod never reaches the API.
+    let mut empty = plan.clone();
+    empty.content = None;
+    assert!(matches!(
+        cluster.create(&empty).await,
+        Err(ClusterError::Refused(_))
+    ));
+    assert_eq!(api.asked().len(), 19);
+}
+
+#[tokio::test]
+async fn a_pod_changed_at_admission_is_answered_with_its_differences() {
+    // A limit range adds a CPU limit to the agent, and a webhook adds a
+    // container: the create call answers the pod as it was admitted.
+    let api = Api::plain(|_, _| {
+        let mut admitted = fixture("pod-admitted.json");
+        admitted["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("200m");
+        admitted["metadata"]["annotations"]["kubernetes.io/limit-ranger"] =
+            json!("LimitRanger plugin set: cpu limit for container agent");
+        admitted["spec"]["containers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "mesh", "image": "registry.example.com/mesh/proxy:1"}));
+        Reply::Json(201, admitted.to_string())
+    })
+    .await;
+    let cluster = cluster(&api);
+    let plan = plan(PodKind::Service);
+    let pod = cluster.create(&plan).await.unwrap();
+    let differs = cluster.differences(&plan, &pod);
+    assert_eq!(differs.len(), 2, "{differs:?}");
+    assert!(
+        differs[0].starts_with("spec.containers[agent].resources.limits.cpu is 200m")
+            && differs[0].contains("LimitRanger plugin set: cpu limit for container agent"),
+        "{differs:?}"
+    );
+    assert!(
+        differs[1].starts_with("spec.containers[mesh] is "),
+        "{differs:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_pod_that_says_nothing_is_explained_by_its_events() {
+    let api = Api::plain(|asked, _| {
+        if asked.path() == "/api/v1/namespaces/openseat-content/events" {
+            return Reply::Json(200, fixture_text("events-apparmor.json"));
+        }
+        let mut pod = fixture("pod-apparmor-runtime.json");
+        pod["status"]
+            .as_object_mut()
+            .unwrap()
+            .remove("initContainerStatuses");
+        Reply::Json(200, pod.to_string())
+    })
+    .await;
+    let cluster = cluster(&api);
+    let pod = cluster.get("openseat-pod-i-0001").await.unwrap().unwrap();
+    let Some(openseat_exec::remote::cluster::Waiting::Runtime(why)) = pod.waiting else {
+        panic!("{:?}", pod.waiting);
+    };
+    assert!(
+        why.contains("node-2") && why.contains("openseat-content-1"),
+        "{why}"
+    );
+    let events = api
+        .asked()
+        .into_iter()
+        .find(|a| a.path().ends_with("/events"))
+        .unwrap();
+    assert_eq!(
+        events.query("fieldSelector").unwrap(),
+        format!(
+            "involvedObject.kind=Pod,involvedObject.name=openseat-pod-i-0001,involvedObject.uid={}",
+            kube::POD_UID
+        )
+    );
+}
+
+// ---------------------------------------------------------------------
+// Lists (C35).
+
+/// 600 pods in pages of 250, as U-E8 read them: three pages.
+fn pages(asked: &Asked) -> Reply {
+    let all: Vec<Value> = (0..600).map(member).collect();
+    let (from, to, next) = match asked.query("continue").as_deref() {
+        None => (0, 250, Some("page-2")),
+        Some("page-2") => (250, 500, Some("page-3")),
+        Some("page-3") => (500, 600, None),
+        Some(other) => panic!("an unknown continuation {other}"),
+    };
+    let remaining = next.map(|_| (600 - to) as u64);
+    Reply::Json(
+        200,
+        pod_page(&all[from..to], "9071", next, remaining).to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_list_is_read_in_pages_of_250_until_the_continuation_ends() {
+    let api = Api::plain(|asked, _| pages(asked)).await;
+    let cluster = cluster(&api);
+    let list = cluster.list("inst-1", "k8s").await.unwrap();
+    assert!(list.complete);
+    assert_eq!(list.pods.len(), 600);
+    assert_eq!(list.pods[0].name, "openseat-pod-i-0000");
+    assert_eq!(list.pods[599].name, "openseat-pod-i-0599");
+    let asked = api.asked();
+    assert_eq!(asked.len(), 3);
+    for a in &asked {
+        assert_eq!(a.path(), PODS);
+        assert_eq!(a.query("limit").as_deref(), Some("250"));
+        assert_eq!(a.query("labelSelector").as_deref(), Some(SELECTOR));
+        assert!(a.query("watch").is_none());
+    }
+    assert_eq!(asked[0].query("continue"), None);
+    assert_eq!(asked[1].query("continue").as_deref(), Some("page-2"));
+    assert_eq!(asked[2].query("continue").as_deref(), Some("page-3"));
+    // The version of the list is its first page's: where a watch starts.
+    let listed = cluster.client().list_pods(SELECTOR).await.unwrap();
+    assert_eq!((listed.complete, listed.pages), (true, 3));
+    assert_eq!(listed.version.as_deref(), Some("9071"));
+}
+
+#[tokio::test]
+async fn a_truncated_or_expired_list_is_unknown_never_empty() {
+    let mode = Arc::new(Mutex::new("expired"));
+    let now = mode.clone();
+    let api = Api::plain(move |asked, _| {
+        let mode = *now.lock().unwrap();
+        let later = asked.query("continue").is_some();
+        match (mode, later) {
+            // The continuation is refused as too old.
+            ("expired", true) => refusal("a list's continuation is too old"),
+            // The connection is cut in the middle of the list.
+            ("cut", true) => Reply::Hangup,
+            // A later page fails inside the API.
+            ("failing", true) => refusal("the API fails inside"),
+            // A later page is not a list at all.
+            ("garbled", true) => Reply::Json(200, "{\"items\": 7}".to_owned()),
+            // The first page already fails.
+            ("down", _) => Reply::Hangup,
+            ("refused", _) => refusal("the API is not ready"),
+            ("not a list", _) => Reply::Json(200, fixture_text("pod-running.json")),
+            // A list with a member that is no pod.
+            ("strange member", _) => Reply::Json(
+                200,
+                pod_page(&[member(1), json!({"metadata": {}})], "9071", None, None).to_string(),
+            ),
+            // No pods at all, and the list says so.
+            ("empty", _) => Reply::Json(200, pod_page(&[], "9071", None, None).to_string()),
+            _ => pages(asked),
+        }
+    })
+    .await;
+    let cluster = cluster(&api);
+    for cut in ["expired", "cut", "failing", "garbled"] {
+        *mode.lock().unwrap() = cut;
+        // What the client says: a list that is not complete, with why.
+        let listed = cluster.client().list_pods(SELECTOR).await.unwrap();
+        assert!(!listed.complete, "{cut}");
+        assert_eq!(listed.items.len(), 250, "{cut}");
+        assert!(listed.why.is_some(), "{cut}");
+        // What the machine reads: nothing is concluded from it.
+        let list = cluster.list("inst-1", "k8s").await.unwrap();
+        assert!(!list.complete, "{cut}");
+    }
+    for failed in ["down", "refused", "not a list"] {
+        *mode.lock().unwrap() = failed;
+        assert!(
+            matches!(
+                cluster.list("inst-1", "k8s").await,
+                Err(ClusterError::Unavailable(_))
+            ),
+            "{failed}"
+        );
+    }
+    *mode.lock().unwrap() = "strange member";
+    let list = cluster.list("inst-1", "k8s").await.unwrap();
+    assert!(!list.complete);
+    assert_eq!(list.pods.len(), 1);
+    // Only a list that was read to its end is empty.
+    *mode.lock().unwrap() = "empty";
+    let list = cluster.list("inst-1", "k8s").await.unwrap();
+    assert!(list.complete);
+    assert!(list.pods.is_empty());
+    // The expired continuation is the API's `410`, as the client names it.
+    *mode.lock().unwrap() = "expired";
+    let direct = cluster
+        .client()
+        .list(PODS, "continue=page-2")
+        .await
+        .unwrap_err();
+    assert!(direct.is_expired());
+    assert!(matches!(
+        direct,
+        ApiError::Refused {
+            refusal: Refusal::Expired,
+            status: 410,
+            ..
+        }
+    ));
+}
+
+// ---------------------------------------------------------------------
+// Watches (C60).
+
+#[tokio::test]
+async fn a_watch_is_read_event_by_event_with_bookmarks() {
+    let api = Api::plain(|_, _| {
+        Reply::Lines(vec![
+            event("ADDED", &versioned(member(1), "9072")),
+            event("MODIFIED", &versioned(member(1), "9075")),
+            bookmark("9080"),
+            event("DELETED", &versioned(member(1), "9081")),
+        ])
+    })
+    .await;
+    let client = ApiClient::new(config(&api));
+    let mut watch = client.watch_pods(SELECTOR, "9071").await.unwrap();
+    assert!(matches!(
+        watch.next().await.unwrap(),
+        Some(WatchEvent::Added(_))
+    ));
+    assert!(matches!(
+        watch.next().await.unwrap(),
+        Some(WatchEvent::Modified(_))
+    ));
+    assert_eq!(
+        watch.next().await.unwrap(),
+        Some(WatchEvent::Bookmark("9080".to_owned()))
+    );
+    assert!(matches!(
+        watch.next().await.unwrap(),
+        Some(WatchEvent::Deleted(_))
+    ));
+    // The API ends a watch at its time limit.
+    assert_eq!(watch.next().await.unwrap(), None);
+    let asked = &api.asked()[0];
+    assert_eq!(asked.path(), PODS);
+    assert_eq!(asked.query("watch").as_deref(), Some("1"));
+    assert_eq!(asked.query("allowWatchBookmarks").as_deref(), Some("true"));
+    assert_eq!(asked.query("resourceVersion").as_deref(), Some("9071"));
+    assert_eq!(asked.query("labelSelector").as_deref(), Some(SELECTOR));
+    assert_eq!(asked.query("timeoutSeconds").as_deref(), Some("240"));
+}
+
+#[tokio::test]
+async fn a_too_old_watch_restarts_the_list_in_both_forms() {
+    let lists = Arc::new(AtomicUsize::new(0));
+    let counted = lists.clone();
+    let api = Api::plain(move |asked, _| {
+        if !is_watch(asked) {
+            // Each list is read at a later version.
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            let (version, pods) = match n {
+                0 => ("948", vec![member(1), member(2)]),
+                1 => ("2730", vec![member(1), member(2)]),
+                _ => ("9034", vec![member(1), member(2), member(3)]),
+            };
+            return Reply::Json(200, pod_page(&pods, version, None, None).to_string());
+        }
+        match asked.query("resourceVersion").as_deref() {
+            // The first form: an HTTP 410.
+            Some("948") => Reply::Json(410, fixture_text("watch-too-old-http.json")),
+            // A change, a bookmark, and the end at the time limit.
+            Some("2730") => Reply::Lines(vec![
+                event("ADDED", &versioned(member(3), "2731")),
+                bookmark("2740"),
+            ]),
+            // The second form, as k3s 1.37 sent it (U-E9): an ERROR event
+            // with 410 Expired inside an HTTP 200.
+            Some("2740") => Reply::Lines(vec![fixture_text("watch-too-old-event.json")]),
+            Some("9034") => {
+                Reply::LinesThenSilence(vec![event("MODIFIED", &versioned(member(2), "9035"))])
+            }
+            other => panic!("a watch from {other:?}"),
+        }
+    })
+    .await;
+    let cluster = cluster(&api);
+    let mut watch = cluster.watch("inst-1", "k8s");
+
+    let WatchStep::Listed(first) = watch.next().await else {
+        panic!("no list")
+    };
+    assert_eq!(first.len(), 2);
+    // HTTP 410: the list is read again, and nothing was said in between.
+    let WatchStep::Listed(second) = watch.next().await else {
+        panic!("the first form did not restart the list")
+    };
+    assert_eq!(second.len(), 2);
+    assert_eq!(watch.lists(), 2);
+    let WatchStep::Changed(added) = watch.next().await else {
+        panic!("no change")
+    };
+    assert_eq!(added.name, "openseat-pod-i-0003");
+    // The watch ended at its time limit and went on from the bookmark's
+    // version, where the API answered the ERROR event: a list again.
+    let WatchStep::Listed(third) = watch.next().await else {
+        panic!("the second form did not restart the list")
+    };
+    assert_eq!(third.len(), 3);
+    assert_eq!(watch.lists(), 3);
+    let WatchStep::Changed(changed) = watch.next().await else {
+        panic!("no change")
+    };
+    assert_eq!(changed.name, "openseat-pod-i-0002");
+
+    let watches: Vec<String> = api
+        .asked()
+        .iter()
+        .filter(|a| is_watch(a))
+        .map(|a| a.query("resourceVersion").unwrap())
+        .collect();
+    assert_eq!(watches, ["948", "2730", "2740", "9034"]);
+    assert_eq!(lists.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn after_an_api_restart_the_watch_restarts_from_a_list_and_closes_nothing_before_it_is_complete()
+ {
+    // The phases of U-E9's restart of the API server.
+    const UP: usize = 0;
+    const DOWN: usize = 1;
+    const BACK: usize = 2;
+    let phase = Arc::new(AtomicUsize::new(UP));
+    let lists_after = Arc::new(AtomicUsize::new(0));
+    let (now, counted) = (phase.clone(), lists_after.clone());
+    let api = Api::plain(move |asked, _| {
+        let watch = is_watch(asked);
+        match now.load(Ordering::SeqCst) {
+            UP if watch => {
+                // The watch is cut when the API server stops.
+                Reply::LinesThenCut(vec![event("MODIFIED", &versioned(member(2), "9033"))])
+            }
+            UP => Reply::Json(
+                200,
+                pod_page(&[member(1), member(2), member(3)], "9030", None, None).to_string(),
+            ),
+            // While it is down nothing answers.
+            DOWN => Reply::Hangup,
+            _ if watch => match asked.query("resourceVersion").as_deref() {
+                // One revision behind is already too old after the
+                // restart: the recorded answer.
+                Some("9033") => Reply::Lines(vec![fixture_text("watch-too-old-event.json")]),
+                Some("9050") => {
+                    Reply::LinesThenSilence(vec![event("DELETED", &versioned(member(1), "9051"))])
+                }
+                other => panic!("a watch from {other:?}"),
+            },
+            _ => {
+                // The first list after the restart is cut after its first
+                // page; the second is complete. Pod 3 went while the API
+                // was away.
+                if asked.query("continue").is_some() {
+                    return Reply::Hangup;
+                }
+                if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Reply::Json(
+                        200,
+                        pod_page(&[member(1)], "9040", Some("more"), Some(1)).to_string(),
+                    )
+                } else {
+                    Reply::Json(
+                        200,
+                        pod_page(&[member(1), member(2)], "9050", None, None).to_string(),
+                    )
+                }
+            }
+        }
+    })
+    .await;
+    let cluster = cluster(&api);
+    let mut watch = cluster.watch("inst-1", "k8s");
+
+    let WatchStep::Listed(before) = watch.next().await else {
+        panic!("no list")
+    };
+    assert_eq!(before.len(), 3);
+    assert!(matches!(watch.next().await, WatchStep::Changed(p) if p.name == "openseat-pod-i-0002"));
+    // The API server stops: the watch breaks, and nothing is known.
+    phase.store(DOWN, Ordering::SeqCst);
+    for _ in 0..3 {
+        assert!(matches!(watch.next().await, WatchStep::Unknown(_)));
+    }
+    assert_eq!(watch.lists(), 1, "a broken watch is not a reason to list");
+    // It is back. Everything up to the first complete list is "unknown":
+    // no pod is said to be gone, and no cut list is given as the pods.
+    phase.store(BACK, Ordering::SeqCst);
+    let mut unknown = 0;
+    let after = loop {
+        match watch.next().await {
+            WatchStep::Unknown(why) => {
+                unknown += 1;
+                assert!(unknown < 20, "the list never completes: {why}");
+            }
+            WatchStep::Listed(pods) => break pods,
+            other => panic!("before the list was complete: {other:?}"),
+        }
+    };
+    assert!(unknown >= 1, "the cut list was not reported as unknown");
+    // The complete list is what says that pod 3 is gone.
+    let names: Vec<&str> = after.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["openseat-pod-i-0001", "openseat-pod-i-0002"]);
+    assert_eq!(watch.lists(), 3);
+    // And the watch goes on from that list's version.
+    assert!(matches!(watch.next().await, WatchStep::Deleted(p) if p.name == "openseat-pod-i-0001"));
+
+    let asked = api.asked();
+    let restart = asked
+        .iter()
+        .position(|a| is_watch(a) && a.query("resourceVersion").as_deref() == Some("9033"))
+        .expect("the watch went on from the last version it saw");
+    let lists: Vec<usize> = asked
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !is_watch(a) && a.query("continue").is_none())
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(lists.len(), 3);
+    assert!(
+        lists[1] > restart,
+        "the list follows the answer that the version is too old"
+    );
+    let last = asked.iter().rfind(|a| is_watch(a)).unwrap();
+    assert_eq!(last.query("resourceVersion").as_deref(), Some("9050"));
+}
+
+#[tokio::test]
+async fn an_error_of_a_watch_that_is_not_too_old_is_not_a_reason_to_list() {
+    let watches = Arc::new(AtomicUsize::new(0));
+    let counted = watches.clone();
+    let api = Api::plain(move |asked, _| {
+        if !is_watch(asked) {
+            return Reply::Json(200, pod_page(&[member(1)], "100", None, None).to_string());
+        }
+        match counted.fetch_add(1, Ordering::SeqCst) {
+            0 => Reply::Lines(vec![
+                json!({"type": "ERROR", "object": {"kind": "Status", "status": "Failure", "reason": "InternalError", "message": "etcdserver: request timed out", "code": 500}}).to_string(),
+            ]),
+            1 => refusal("the API is not ready"),
+            2 => Reply::Lines(vec!["this is not an event".to_owned()]),
+            _ => Reply::LinesThenSilence(vec![event("MODIFIED", &versioned(member(1), "101"))]),
+        }
+    })
+    .await;
+    let cluster = cluster(&api);
+    let mut watch = cluster.watch("inst-1", "k8s");
+    assert!(matches!(watch.next().await, WatchStep::Listed(_)));
+    for _ in 0..3 {
+        assert!(matches!(watch.next().await, WatchStep::Unknown(_)));
+    }
+    assert!(matches!(watch.next().await, WatchStep::Changed(_)));
+    assert_eq!(watch.lists(), 1);
+    assert!(
+        api.asked()
+            .iter()
+            .filter(|a| is_watch(a))
+            .all(|a| a.query("resourceVersion").as_deref() == Some("100"))
+    );
+}

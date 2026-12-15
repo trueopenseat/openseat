@@ -8,6 +8,69 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The client of the cluster and the content pod (stage 6, piece 6.1-C; C28, C35, C42, C49, C50, C55, C56, C57, C60)
+
+- `openseat-exec::kubernetes`: the client of the cluster's API, the pod a
+  plan becomes, the comparison of the admitted pod with the planned one,
+  and what the cluster's answers mean. The Hub has no kind that uses it
+  yet; the `kubernetes` kind is built on it in a later piece.
+- **The client** is the Hub's own, on its HTTP stack, with no new
+  dependency. Inside a cluster it takes the API's address from the
+  environment and the cluster's authority from the service account's
+  directory, and reads the account's token from its file again at every
+  request, so a token the kubelet replaced is used at once. It creates
+  (also as a dry run), gets and deletes pods, lists them and a pod's
+  events, and reads the cluster's version. A delete carries the UID it
+  expects: a pod of another UID stays. A create is sent once, on a
+  connection of its own, and never again.
+- **Lists** are read in pages of 250 until the continuation ends. A list
+  whose page failed, was cut, or whose continuation the API refused as
+  expired is answered as not complete, never as the pods read so far, and
+  so is one with a member that is no pod.
+- **Watches** start from a list's version, ask for bookmarks and go on
+  from the last version seen when the API ends them. "Too old" restarts
+  the list in both of its forms, an HTTP `410` and an `ERROR` event with
+  `410 Expired` inside an HTTP `200`; after a restart of the API server
+  the watch from the last version is answered that way, and nothing is
+  said of any pod until a list was read to its end.
+- **The pod** of the design's §2 is a function of the backend's settings
+  and a plan: a first container that copies the launcher, the agent and
+  the application under the launcher; the plan's user id with the
+  volume's group; the restricted profile and a read-only root file
+  system; the AppArmor profile at pod level, with the node label of its
+  loading step as a node selector for a `Localhost` profile; the
+  `architecture` selector; a shared directory in memory and `/tmp` on the
+  node's disk, both bounded; no service account token, no
+  `shareProcessNamespace`, no `fsGroup`, no `hostUsers`. Each directory of
+  the volume is a mount of its own by the sub-paths the chart's rule
+  admits, every directory of the application is also the agent's, and a
+  plan whose mounts would lie one beneath another is refused. The agent
+  has 64 MiB of memory and 100 millicores of CPU as a request, and a CPU
+  limit only with `agent_cpu_limit`.
+- **A base pod definition** gives labels and annotations of the
+  operator's own, a priority class, a runtime class, a scheduler, node
+  selection, affinity and tolerations. Everything else in it is ignored,
+  `shareProcessNamespace` among it, and nothing in it replaces what the
+  Hub sets.
+- **The comparison.** The admitted pod may differ from the planned one
+  only in the fields the API server sets by defaulting, as recorded on
+  Kubernetes 1.37, in annotations and labels others add, and in the node
+  the scheduler chose. Any other field is a difference that names it: an
+  added container, init container, ephemeral container or volume, a
+  changed AppArmor profile, `shareProcessNamespace`, `fsGroup`,
+  `hostUsers`, and a CPU limit a limit range gave the agent, which is
+  reported with the limit range's annotation. Quantities are compared by
+  their worth. `backend.pod_mutated` now names the fields.
+- **Reasons.** Each refusal of the API has its reason: an admission rule,
+  the Pod Security level, the Hub's rights and the API's own validation
+  are `backend.forbidden`; a quota with no room is `backend.no_capacity`;
+  anything that settles nothing is `backend.runtime_unavailable`. A pod
+  that cannot be placed, whose image cannot be pulled, whose sub-path the
+  kubelet cannot prepare, or that the cluster evicted is read from its
+  status and its events. A pod the kubelet or the runtime refuses for its
+  AppArmor profile fails with `backend.runtime_unavailable`, naming the
+  node and the profile.
+
 ### The Hub's side of the agent (stage 6, piece 6.1-B; C21, C27, C28, C31, C32, C51, C52, C53, C58, C65)
 
 - Migration 35, in both dialects and compared statement by statement:

@@ -141,9 +141,12 @@ each, and a refusal names it:
 
 The mount rule admits exactly these sub-paths of the claim, one directory
 per mount, where `<name>` is one path component of letters, digits, `.`, `_`
-and `-`, not starting with `.` or `-`. This is the contract the pod builder
-(piece 6.1-C) must follow, derived from §5 of the design and from the Hub's
-own path functions (`openseat-types`, `paths.rs`). A pod never mounts a
+and `-`, not starting with `.` or `-`. This is the contract the Hub's pod
+builder follows, derived from §5 of the design and from the Hub's own path
+functions (`openseat-types`, `paths.rs`): a test of the builder reads the
+chart's default pattern and checks every sub-path the builder can emit
+against it, and the builder refuses a plan with a name that is not one
+`<name>`. A pod never mounts a
 parent that content can write beneath, the whole of a space, a run or a log
 directory, or a directory inside an environment's tree:
 
@@ -372,7 +375,17 @@ about 30 MiB/s, with a p99 of 86 ms, from throttling; with a whole CPU
 was 22 MiB in both. A namespace whose quota demands a CPU limit for every
 container needs `content.agentCpuLimit`, at least `1`. A limit range that
 adds a limit to the agent is a difference that the Hub reports as
-`backend.pod_mutated`.
+`backend.pod_mutated`, with the field and the text of the annotation
+`kubernetes.io/limit-ranger` that the API server put on the pod.
+
+A quota of the content namespace must have room for what each pod asks.
+Every container sets requests and limits, so a limit range changes nothing
+in it: the application asks for its memory and CPU as request and limit and
+for 1 GiB of ephemeral storage (its `/tmp`, on the node's disk); the agent,
+and the short first container that copies the launcher, ask for 64 MiB of
+memory, 100 millicores of CPU and 64 MiB of ephemeral storage each, and
+`content.agentCpuLimit` is the CPU limit of both. A pod that the quota has
+no room for fails with `backend.no_capacity`.
 
 ## Loading the AppArmor profile on the nodes
 
