@@ -1837,8 +1837,8 @@ impl Shared {
             }
         })
         .await;
-        let l = conn.link.borrow().clone().filter(|l| !l.is_closed());
-        l
+        let current = conn.link.borrow().clone();
+        current.filter(|l| !l.is_closed())
     }
 
     async fn settle(self: &Arc<Self>) -> Result<()> {

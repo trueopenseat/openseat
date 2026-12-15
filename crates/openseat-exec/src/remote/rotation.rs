@@ -103,7 +103,7 @@ impl From<AuthorityError> for RotationError {
     }
 }
 
-fn open<'a>(rows: &'a [RemoteInstance]) -> impl Iterator<Item = &'a RemoteInstance> {
+fn open(rows: &[RemoteInstance]) -> impl Iterator<Item = &RemoteInstance> {
     rows.iter().filter(|r| r.state != RemoteState::Closed)
 }
 
@@ -224,7 +224,7 @@ impl Rotation<'_> {
             .await?;
         let confirmed = rows
             .iter()
-            .filter(|r| r.trusted.iter().any(|f| *f == fp))
+            .filter(|r| r.trusted.contains(&fp))
             .map(|r| r.id.clone())
             .collect();
         Ok(Report {
