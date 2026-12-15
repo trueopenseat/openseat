@@ -277,15 +277,33 @@ answered, by how the node came to hold the image:
 | pulled by a tag, then named by a digest | **the tag** | name and the digest the pod named |
 
 `imageID` is a manifest's or an index's digest and depends on what the
-node pulled first, so no id is derived from it. An image the node names
-by a tag is therefore not examined, and an instance's pod on such a node
-is ended as `backend.image_changed`; both say why and what to do: "the
-node names the image by a tag, `<name>:<tag>`, and not by its id ...
-Remove the tag from the node (`ctr --namespace k8s.io images rm
-<name>:<tag>` ...)". On k3s that is `k3s ctr -n k8s.io images rm
-<name>:<tag>`; the name by digest stays. Do not let pods of the cluster
-name a content image, or the agent's, by a tag: every node that pulled
-the tag names the image by it from then on.
+node pulled first, so no id is derived from it alone. What follows from
+the table:
+
+*   **Examining an image** needs the id: an image the node names by a
+    tag is not examined, and the refusal says why and what to do: "the
+    node names the image by a tag, `<name>:<tag>`, and not by its id ...
+    remove the tag from the node (`ctr --namespace k8s.io images rm
+    <name>:<tag>` ...)". On k3s that is `k3s ctr -n k8s.io images rm
+    <name>:<tag>`; the name by digest stays.
+*   **Starting an instance** of an examined image on a node that names
+    it by a tag: the start goes on when `imageID` names a digest the
+    image was examined by (the listed reference's own, or the index's
+    its check pod's `imageID` named beside the id), with a warning in
+    the Hub's log and the instance's connection status ("the node names
+    the image by a tag, `<name>:<tag>`; the pod still runs the image
+    sent by digest ..."). When `imageID` names none of them it is
+    `backend.image_changed`, with the tag named as the cause.
+*   **A running instance** whose node came to hold a tag since (another
+    pod, in any namespace, pulled one): at the Hub's next look, after a
+    restart too, the pod's spec still names the image by the digest it
+    was sent with, and a container that runs does not change its image.
+    It is kept, with the same warning.
+
+Do not let pods of the cluster name a content image, or the agent's, by
+a tag all the same: every node that pulled the tag names the image by it
+from then on, and the image is not examined again there until the tag
+is removed.
 
 **A node that is short of disk loses imported images.** Above 85% of the
 disk used, the kubelet removes images no pod uses, and an imported image
@@ -1469,6 +1487,8 @@ has each):
     status, also in one that names the digest. The refusal says what to
     do: list the image by its digest, let no pod of the cluster pull it
     by a tag, and import it into a node untagged (or remove the tag).
+    An instance that already runs is kept, with a warning, and a start
+    goes on when `imageID` names a digest the image was examined by.
 *   **On a new database** the first Hub showed the sweep of pods without
     a row `SHUT` until it had been stopped in order once. It now opens it
     when no pod of the installation is there ("The Hub's stop" above).

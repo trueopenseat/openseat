@@ -69,6 +69,7 @@ fn pod(name: &str, uid: &str) -> Pod {
         node: None,
         image_id: None,
         image_tag: None,
+        image_digest_ref: None,
         failure: None,
         deleting: false,
         object: None,

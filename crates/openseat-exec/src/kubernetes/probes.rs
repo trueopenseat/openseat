@@ -229,6 +229,8 @@ pub struct ProbeRun {
     pub agent_image_id: Option<String>,
     /// That field as the node wrote it, when it is not an id.
     pub image_field: Option<String>,
+    /// The application container's `imageID` (C58).
+    pub image_digest_ref: Option<String>,
     pub fault: Option<ProbeFault>,
     /// Whether the pod was shown gone after its deletion.
     pub gone: bool,
@@ -630,6 +632,7 @@ impl PodRunner {
                     apparmor_stacked: named,
                     apparmor_mode: named.then(|| "enforce".to_owned()),
                     image_id: None,
+                    image_digests: Vec::new(),
                     mounts: Some(expected),
                 };
                 plan.content = Some(Arc::new(Content {
@@ -1089,6 +1092,7 @@ impl PodRunner {
                     .and_then(|o| image_field(o, super::pod::CONTAINER_AGENT))
                     .filter(|id| is_image_id(id));
                 run.image_id = p.image_id;
+                run.image_digest_ref = p.image_digest_ref;
                 if p.terminated.is_some() {
                     run.terminated = p.terminated;
                 }

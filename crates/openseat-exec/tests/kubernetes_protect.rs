@@ -731,19 +731,75 @@ fn another_apparmor_label_is_a_difference() {
 
 /// [Proof, C58] A later pod whose status names another image id than the
 /// one the image was examined with has a changed image; a pod that names
-/// none yet has not.
+/// none yet has not been judged.
 #[test]
 fn another_image_id_is_a_changed_image() {
+    use openseat_exec::remote::cluster::ImageSeen;
     let expected = Expected {
         image_id: Some(IMAGE_ID.to_owned()),
         ..Expected::default()
     };
-    assert!(expected.image_changed(Some(IMAGE_ID)).is_none());
-    assert!(expected.image_changed(None).is_none());
-    let other = IMAGE_ID.replace("b116", "c227");
-    let why = expected.image_changed(Some(&other)).unwrap();
-    assert!(why.contains("sha256:"), "{why}");
-    assert!(Expected::default().image_changed(Some(&other)).is_none());
+    let named = |id: Option<&str>| {
+        let mut pod =
+            openseat_exec::kubernetes::mapping::pod_of(&kube::fixture("pod-running.json"), 7443)
+                .unwrap();
+        pod.image_id = id.map(str::to_owned);
+        pod
+    };
+    for judged in [Expected::image_at_start, Expected::image_running] {
+        assert_eq!(judged(&expected, &named(Some(IMAGE_ID))), ImageSeen::Same);
+        assert_eq!(judged(&expected, &named(None)), ImageSeen::Unnamed);
+        let other = IMAGE_ID.replace("b116", "c227");
+        let ImageSeen::Changed(why) = judged(&expected, &named(Some(&other))) else {
+            panic!("another id is another image");
+        };
+        assert!(why.contains("sha256:c227"), "{why}");
+        assert_eq!(
+            judged(&Expected::default(), &named(Some(&other))),
+            ImageSeen::Same
+        );
+    }
+}
+
+/// [Proof, C58] What names an image when a later pod's status carries a
+/// tag: the listed reference's own digest and the one the check pod's
+/// `imageID` named beside the id (an index the node pulled first), each
+/// once.
+#[tokio::test]
+async fn the_digests_of_an_image_are_its_reference_s_and_its_check_pod_s() {
+    let digest = |r: &str| r.rsplit_once('@').unwrap().1.to_owned();
+    let mut world = World::sound();
+    world.images.insert(
+        PLATFORM.to_owned(),
+        Shown {
+            id: Some(IMAGE_ID.to_owned()),
+            answer: Some(selftest()),
+            digest_ref: Some(INDEX.to_owned()),
+            ..Shown::default()
+        },
+    );
+    world.images.insert(
+        INDEX.to_owned(),
+        Shown {
+            id: Some(IMAGE_ID.to_owned()),
+            answer: Some(selftest()),
+            digest_ref: Some(INDEX.to_owned()),
+            ..Shown::default()
+        },
+    );
+    let scripted = Scripted::new(world);
+    let images = images_of(
+        &scripted,
+        vec![image("by-index", INDEX), image("by-platform", PLATFORM)],
+    );
+    // Before its check pod, only the reference's own.
+    assert_eq!(images.digests_of(PLATFORM), [digest(PLATFORM)]);
+    images.examine(NO_IDS).await;
+    assert_eq!(
+        images.digests_of(PLATFORM),
+        [digest(PLATFORM), digest(INDEX)]
+    );
+    assert_eq!(images.digests_of(INDEX), [digest(INDEX)]);
 }
 
 /// An image with one interpreter: a program of the image that the

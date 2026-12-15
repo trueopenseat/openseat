@@ -21,7 +21,11 @@
 //! * **Later pods.** A pod of content carries the id its image was
 //!   examined with in what its row keeps, and a pod whose status names
 //!   another is stopped as `backend.image_changed`
-//!   ([`crate::remote::cluster::Expected::image_changed`]).
+//!   ([`crate::remote::cluster::Expected::image_at_start`]). A status that
+//!   names a tag (the node came to hold one) is the examined image at a
+//!   start when its `imageID` names a digest the image was examined by
+//!   ([`Images::digests_of`]), and at every later look while the pod's
+//!   spec is as sent: such a pod is kept, with a warning.
 //!
 //! An id is examined once for each Hub process: nothing of it is stored
 //! by the kind. `images_listed` starts no pod: an image no check pod ran
@@ -49,6 +53,11 @@ pub struct Examined {
     /// Whether nothing is decided: the check pod could not run for a
     /// reason that is not the image's. Such an image is examined again.
     pub undecided: bool,
+    /// The digest the check pod's `imageID` named beside the id: the
+    /// reference's own, or that of the index the node pulled first. With
+    /// the reference's digest, what names the image when a later pod's
+    /// status carries a tag ([`Images::digests_of`], C58).
+    pub digest: Option<String>,
 }
 
 /// The configured images of one backend and what their check pods
@@ -213,6 +222,25 @@ impl Images {
         Ok((image.reference.clone(), id))
     }
 
+    /// The digests that name the image of `reference` (C58): the
+    /// reference's own and the one its check pod's `imageID` named beside
+    /// the id, each once.
+    pub fn digests_of(&self, reference: &str) -> Vec<String> {
+        let mut digests: Vec<String> = crate::remote::cluster::digest_of(reference)
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        if let Some(seen) = self
+            .examined()
+            .get(reference)
+            .and_then(|e| e.digest.clone())
+            && !digests.contains(&seen)
+        {
+            digests.push(seen);
+        }
+        digests
+    }
+
     /// The image a pod of content is made with, when `named` is a
     /// configured image that a check pod examined and found usable: its
     /// entry of `[[images]]` and the id every pod of it must report
@@ -336,6 +364,7 @@ impl Images {
                 self.architecture
             )),
             undecided: false,
+            digest: None,
         }
     }
 
@@ -351,6 +380,7 @@ impl Images {
                     "every id of `build_uids` is held; the check pod did not run".to_owned(),
                 ),
                 undecided: true,
+                digest: None,
             };
         };
         let examined = self.examine_as(image, uid.uid()).await;
@@ -363,6 +393,7 @@ impl Images {
             id: None,
             verdict: Err(why),
             undecided: true,
+            digest: None,
         };
         let mut pod = ProbePod::new("image", uid, Work::Launcher(selftest_args(image)));
         pod.image = Some(image.reference.clone());
@@ -375,6 +406,7 @@ impl Images {
                         id: None,
                         verdict: Err(fault.to_string()),
                         undecided: false,
+                        digest: None,
                     },
                     // The launcher itself is a program of the node's
                     // architecture, and an image of another may not let
@@ -444,6 +476,11 @@ impl Images {
             id: Some(id),
             verdict,
             undecided: false,
+            digest: run
+                .image_digest_ref
+                .as_deref()
+                .and_then(crate::remote::cluster::digest_of)
+                .map(str::to_owned),
         }
     }
 

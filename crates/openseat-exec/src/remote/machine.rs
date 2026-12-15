@@ -8,7 +8,7 @@
 
 use super::authority::{Authorities, HubCredentials};
 use super::cluster::{
-    Cluster, ClusterError, Expected, LABEL_BACKEND, LABEL_INSTALLATION, LABEL_INSTANCE,
+    Cluster, ClusterError, Expected, ImageSeen, LABEL_BACKEND, LABEL_INSTALLATION, LABEL_INSTANCE,
     LABEL_OWNER, Pod, PodFailure, PodPlan, Sent, Waiting,
 };
 use super::link::{
@@ -404,6 +404,10 @@ pub struct LinkStatus {
     /// sorted): in its `report`, or in its answer to a change of them.
     /// `None` for an agent that does not say.
     pub attested: Option<Vec<String>>,
+    /// C58: the node names the application's image by a tag, and the pod
+    /// still runs the image it was sent with by digest: it is kept, and
+    /// this says so. Set at the start or the last comparison of the pod.
+    pub image_warning: Option<String>,
 }
 
 #[derive(Default)]
@@ -425,6 +429,8 @@ struct ConnState {
     /// Since when the pod's status has named no image for its
     /// application at a reconnection (C58); `None` once it named one.
     image_unnamed_since: Option<Instant>,
+    /// What [`LinkStatus::image_warning`] shows.
+    image_warning: Option<String>,
 }
 
 struct Conn {
@@ -698,6 +704,7 @@ impl Remote {
             generation: st.generation,
             signal_refused: st.signal_refused.clone(),
             attested: lock(&self.sh.attested).get(id.as_str()).cloned(),
+            image_warning: st.image_warning.clone(),
         })
     }
 
@@ -1193,7 +1200,21 @@ impl Shared {
                     Some(reason) => Err(reason),
                     None => match self.compare_again(row, &link).await {
                         Compared::Same => {
-                            lock(&conn.state).image_unnamed_since = None;
+                            let mut st = lock(&conn.state);
+                            st.image_unnamed_since = None;
+                            st.image_warning = None;
+                            Ok(())
+                        }
+                        // C58: a tag the node came to hold is no other
+                        // image for a pod whose spec still names the
+                        // image by digest: kept, with a warning.
+                        Compared::SameByTag(warning) => {
+                            if lock(&conn.state).image_warning.as_deref() != Some(&warning) {
+                                tracing::warn!(instance = %row.id, "{warning}");
+                            }
+                            let mut st = lock(&conn.state);
+                            st.image_unnamed_since = None;
+                            st.image_warning = Some(warning);
                             Ok(())
                         }
                         Compared::Differs(reason) => Err(reason),
@@ -1582,18 +1603,14 @@ impl Shared {
                     // the connection is not used, and it is asked again,
                     // as a start waits for it, and no longer than a start
                     // does.
-                    None => match sent
-                        .expected
-                        .image_changed(pod.image_id.as_deref().or(pod.image_tag.as_deref()))
-                    {
-                        Some(d) => Compared::Differs(why(reason::IMAGE_CHANGED, d)),
-                        None if sent.expected.image_id.is_some()
-                            && pod.image_id.is_none()
-                            && pod.terminated.is_none() =>
-                        {
-                            Compared::ImageUnnamed
-                        }
-                        None => Compared::Same,
+                    // A tag in the status is no other image while the
+                    // spec names the image by digest as it was sent,
+                    // which `differs_from` has just shown.
+                    None => match sent.expected.image_running(&pod) {
+                        ImageSeen::Changed(d) => Compared::Differs(why(reason::IMAGE_CHANGED, d)),
+                        ImageSeen::ByTag(warning) => Compared::SameByTag(warning),
+                        ImageSeen::Unnamed if pod.terminated.is_none() => Compared::ImageUnnamed,
+                        ImageSeen::Unnamed | ImageSeen::Same => Compared::Same,
                     },
                 }
             }
@@ -2157,6 +2174,9 @@ enum Compared {
     Gone,
     /// The pod's status names no image for its application (C58).
     ImageUnnamed,
+    /// As `Same`, and the node names the image by a tag (C58): the
+    /// warning to show.
+    SameByTag(String),
 }
 
 enum TrustError {
@@ -2627,9 +2647,7 @@ impl Remote {
                 // C58: an application whose image the node has not named
                 // yet is waited for, as a pod that cannot be read is.
                 Ok(Some(p))
-                    if sent.expected.image_id.is_some()
-                        && p.image_id.is_none()
-                        && p.image_tag.is_none()
+                    if sent.expected.image_at_start(&p) == ImageSeen::Unnamed
                         && p.terminated.is_none()
                         && tokio::time::Instant::now() < deadline =>
                 {
@@ -2638,18 +2656,23 @@ impl Remote {
                 }
                 Ok(Some(p)) => differs_from(sh.cluster.as_ref(), &p, Some(&uid), &sent)
                     .map(|d| (reason::POD_MUTATED, d))
-                    .or_else(|| {
-                        sent.expected
-                            .image_changed(p.image_id.as_deref().or(p.image_tag.as_deref()))
-                            .map(|d| (reason::IMAGE_CHANGED, d))
-                    })
-                    .or_else(|| {
-                        (sent.expected.image_id.is_some() && p.image_id.is_none()).then(|| {
-                            (
-                                reason::RUNTIME_UNAVAILABLE,
-                                "the node did not say which image the application runs".to_owned(),
-                            )
-                        })
+                    .or_else(|| match sent.expected.image_at_start(&p) {
+                        ImageSeen::Same => None,
+                        // The examined image by a digest it was examined
+                        // by, which the node names by a tag: started, with
+                        // the warning shown.
+                        ImageSeen::ByTag(warning) => {
+                            tracing::warn!(instance = %id, "{warning}");
+                            if let Some(c) = sh.conn(&id) {
+                                lock(&c.state).image_warning = Some(warning);
+                            }
+                            None
+                        }
+                        ImageSeen::Changed(d) => Some((reason::IMAGE_CHANGED, d)),
+                        ImageSeen::Unnamed => Some((
+                            reason::RUNTIME_UNAVAILABLE,
+                            "the node did not say which image the application runs".to_owned(),
+                        )),
                     }),
                 Ok(None) => Some((reason::POD_GONE, "the pod disappeared".to_owned())),
                 Err(_) if tokio::time::Instant::now() < deadline => {

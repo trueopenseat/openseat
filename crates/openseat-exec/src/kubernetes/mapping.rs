@@ -323,6 +323,16 @@ pub fn pod_of(object: &Value, agent_port: u16) -> Option<Pod> {
                 .take(200)
                 .collect()
         });
+    let image_digest_ref = app
+        .and_then(|s| text(s, "/imageID"))
+        .filter(|field| started && field.contains('@'))
+        .map(|field| {
+            field
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(300)
+                .collect()
+        });
     let mut containers = names(object, "/spec/initContainers");
     containers.extend(names(object, "/spec/containers"));
     containers.extend(names(object, "/spec/ephemeralContainers"));
@@ -354,6 +364,7 @@ pub fn pod_of(object: &Value, agent_port: u16) -> Option<Pod> {
         node: text(object, "/spec/nodeName").map(str::to_owned),
         image_id,
         image_tag,
+        image_digest_ref,
         failure: failure_of(object),
         deleting: object
             .pointer("/metadata/deletionTimestamp")

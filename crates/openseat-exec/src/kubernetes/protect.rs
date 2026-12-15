@@ -3803,7 +3803,7 @@ impl Examiner {
             // The tests' host pods have neither an image nor a profile.
             return Ok(plan);
         }
-        let Some((_, Some(image_id))) = known else {
+        let Some((reference, Some(image_id))) = known else {
             return Err(refusal(
                 reason::IMAGE_MISSING,
                 "no check pod has examined the instance's image on this backend, so its id \
@@ -3812,6 +3812,7 @@ impl Examiner {
             ));
         };
         plan.expected.image_id = Some(image_id);
+        plan.expected.image_digests = self.images.digests_of(&reference);
         self.expect_label(&mut plan.expected)
             .map_err(|why| refusal(reason::RUNTIME_UNAVAILABLE, why))?;
         Ok(plan)

@@ -47,6 +47,8 @@ pub const OTHER_ARCH: &str = "registry.example.com/apps/python@sha256:3333333333
 pub struct Shown {
     pub id: Option<String>,
     pub field: Option<String>,
+    /// The application container's `imageID`.
+    pub digest_ref: Option<String>,
     /// The launcher's own exec failed with this errno.
     pub exec_failed: Option<String>,
     pub answer: Option<Value>,
@@ -417,6 +419,7 @@ impl PodProbes for Scripted {
                     run.image_id = shown.id;
                     run.agent_image_id = world.agent_id.clone();
                     run.image_field = shown.field;
+                    run.image_digest_ref = shown.digest_ref;
                     run.answers = shown.answer.into_iter().collect();
                     if let Some(errno) = shown.exec_failed {
                         run.fault = (errno == "ENOEXEC").then(|| {

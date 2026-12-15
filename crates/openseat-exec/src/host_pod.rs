@@ -91,6 +91,10 @@ pub struct Faults {
     /// The image id every pod's status names for its application (C58):
     /// a host pod has no image, and names none unless told to.
     pub image_id: Option<String>,
+    /// The tag a started pod's status names instead of an id, with the
+    /// `imageID` beside it (a node that came to hold a tag of the image).
+    pub image_tag: Option<String>,
+    pub image_digest_ref: Option<String>,
 }
 
 /// Whether every thread of the process `pid` is stopped (the state `T`
@@ -322,6 +326,7 @@ impl HostPodCluster {
             node: None,
             image_id: None,
             image_tag: None,
+            image_digest_ref: None,
             failure: None,
             deleting: false,
             object: None,
@@ -572,6 +577,8 @@ impl Cluster for HostPodCluster {
             Ok(s.pods.get(name).map(|e| {
                 let mut pod = e.pod.clone();
                 pod.image_id = s.faults.image_id.clone();
+                pod.image_tag = s.faults.image_tag.clone();
+                pod.image_digest_ref = s.faults.image_digest_ref.clone();
                 pod
             }))
         })

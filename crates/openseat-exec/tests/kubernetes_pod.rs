@@ -1894,12 +1894,16 @@ fn a_status_names_an_image_by_its_id_only_while_the_node_holds_no_tag_of_it() {
 /// What a cluster answered, by how the node came to hold the image
 /// (`recorded/container-status-image-cases-recorded.json`, C58): `image`
 /// is the image's config digest whenever the node holds no tag of it, and
-/// the tag whenever it holds one. No id is derived for a tag; the refusal
-/// names the tag and what removes it, not a runtime that is not supported.
+/// the tag whenever it holds one. No id is derived from a tag itself. At a
+/// start, a tag is the examined image when `imageID` names a digest the
+/// image was examined by (the listed reference's, or the index's its check
+/// pod saw), and refused, with the tag named, when it does not; a running
+/// pod whose spec is as sent is kept whatever tag the node came to hold
+/// since, with a warning.
 #[test]
 fn what_a_node_reports_for_an_image_by_how_it_came_to_hold_it() {
     use openseat_exec::kubernetes::probes::image_field;
-    use openseat_exec::remote::cluster::{Expected, named_otherwise};
+    use openseat_exec::remote::cluster::{Expected, ImageSeen, digest_of, named_otherwise};
     let text = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/kubernetes/recorded/container-status-image-cases-recorded.json"),
@@ -1908,21 +1912,42 @@ fn what_a_node_reports_for_an_image_by_how_it_came_to_hold_it() {
     let recorded: serde_json::Value = serde_json::from_str(&text).unwrap();
     let cases = recorded["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 7);
+    // A started pod as the kind reads it, with the case's two fields.
+    let started = |image: &str, image_id: &str| {
+        let mut running = fixture("pod-running.json");
+        let app = running["status"]["containerStatuses"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["name"] == "app")
+            .unwrap();
+        app["image"] = json!(image);
+        app["imageID"] = json!(image_id);
+        pod_of(&running, 7443).unwrap()
+    };
     let (mut ids, mut tags) = (0, 0);
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let field = image_field(case, "c").unwrap();
         let config = case["config_digest"].as_str().unwrap();
-        // `imageID` is never the config digest: nothing is derived from it.
+        let spec_image = case["spec_image"].as_str().unwrap();
         let image_id = case["status"]["containerStatuses"][0]["imageID"]
             .as_str()
             .unwrap();
+        // `imageID` is never the config digest: no id is taken from it.
         assert!(
             !image_id.ends_with(config.trim_start_matches("sha256:")),
             "{name}"
         );
+        let pod = started(&field, image_id);
+        assert_eq!(pod.image_digest_ref.as_deref(), Some(image_id), "{name}");
+        // The image as listed (by the pod's reference) and examined.
         let examined = Expected {
             image_id: Some(config.to_owned()),
+            image_digests: digest_of(spec_image)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
             ..Expected::default()
         };
         match case["image_is"].as_str().unwrap() {
@@ -1930,32 +1955,87 @@ fn what_a_node_reports_for_an_image_by_how_it_came_to_hold_it() {
                 ids += 1;
                 assert_eq!(field, config, "{name}");
                 assert_eq!(named_otherwise(&field), None, "{name}");
-                assert_eq!(examined.image_changed(Some(&field)), None, "{name}");
+                assert_eq!(examined.image_at_start(&pod), ImageSeen::Same, "{name}");
+                assert_eq!(examined.image_running(&pod), ImageSeen::Same, "{name}");
             }
             "tag" => {
                 tags += 1;
                 let why = named_otherwise(&field).unwrap();
                 assert!(why.contains("names the image by a tag"), "{name}: {why}");
                 assert!(why.contains(&format!("images rm {field}")), "{name}: {why}");
-                // What to do: list it by its digest, or import it untagged.
                 assert!(
                     why.contains("list it in `[[images]]` by its digest")
                         && why.contains("import it into a node untagged"),
                     "{name}: {why}"
                 );
                 assert!(!why.contains("not supported"), "{name}: {why}");
-                // A pod of an examined image on a node that came to hold
-                // a tag of it since: stopped, and the reason is the tag.
-                let changed = examined.image_changed(Some(&field)).unwrap();
+                // A pod whose spec is as sent, on a node that holds a tag
+                // of its image: kept, with the warning.
+                let ImageSeen::ByTag(warning) = examined.image_running(&pod) else {
+                    panic!("{name}: a running pod is kept");
+                };
                 assert!(
-                    changed.contains("names the image by a tag"),
-                    "{name}: {changed}"
+                    warning.contains("names the image by a tag")
+                        && warning.contains("still runs the image sent by digest")
+                        && warning.contains(&field),
+                    "{name}: {warning}"
                 );
+                // At a start: the examined image by the digest it is
+                // listed by, which `imageID` names, or refused with the
+                // tag as the cause where nothing names it (a listing by
+                // a tag, which the kind refuses anyway).
+                match digest_of(spec_image) {
+                    Some(listed) => {
+                        assert_eq!(digest_of(image_id), Some(listed), "{name}");
+                        assert!(
+                            matches!(examined.image_at_start(&pod), ImageSeen::ByTag(_)),
+                            "{name}"
+                        );
+                    }
+                    None => {
+                        let ImageSeen::Changed(changed) = examined.image_at_start(&pod) else {
+                            panic!("{name}: nothing names the examined image");
+                        };
+                        assert!(
+                            changed.contains("names the image by a tag")
+                                && changed.contains("names none of the digests"),
+                            "{name}: {changed}"
+                        );
+                    }
+                }
             }
             other => panic!("{name}: {other}"),
         }
     }
     assert_eq!((ids, tags), (4, 3));
+    // An image listed by its platform digest, which the node pulled by its
+    // index first: `imageID` names the index. The index is one of the
+    // image's digests only once its check pod's `imageID` named it beside
+    // the id; a tag the node holds then is the examined image at a start.
+    let after = cases
+        .iter()
+        .find(|c| c["name"] == "pulled_by_a_platform_digest_after_its_index")
+        .unwrap();
+    let image_id = after["status"]["containerStatuses"][0]["imageID"]
+        .as_str()
+        .unwrap();
+    let listed = digest_of(after["spec_image"].as_str().unwrap()).unwrap();
+    assert_ne!(digest_of(image_id), Some(listed));
+    let pod = started("docker.io/library/alpine:3.22", image_id);
+    let mut examined = Expected {
+        image_id: Some(after["config_digest"].as_str().unwrap().to_owned()),
+        image_digests: vec![listed.to_owned()],
+        ..Expected::default()
+    };
+    assert!(
+        matches!(examined.image_at_start(&pod), ImageSeen::Changed(_)),
+        "{:?}",
+        examined.image_at_start(&pod)
+    );
+    examined
+        .image_digests
+        .push(digest_of(image_id).unwrap().to_owned());
+    assert!(matches!(examined.image_at_start(&pod), ImageSeen::ByTag(_)));
     // The pod as the kind reads it: a started application whose status
     // carries a tag has no id, and the tag is kept to say why; one that
     // has not started carries the reference the pod named, which is
