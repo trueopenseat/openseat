@@ -350,6 +350,204 @@ async fn a_refused_connection_is_retried_after_a_wait_that_doubles_and_a_success
     b.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
 
+/// An agent that accepts the Hub's connection, answers its `hello` as a
+/// good agent does and then closes: the connection was accepted, so no
+/// refusal is counted for it.
+async fn agent_that_accepts_and_closes(
+    authority: &AuthorityKey,
+    instance: &str,
+    nonce: &str,
+    uid: u32,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    use openseat_agent::pki::{AgentIdentity, HubVerifier, Trust, provider};
+    use openseat_agent::{mux, proto};
+    let prov = provider();
+    let trust = Arc::new(Trust::new(prov.clone()));
+    trust.add_pem(authority.pem()).unwrap();
+    let identity = AgentIdentity::generate(instance, nonce).unwrap();
+    let verifier = Arc::new(HubVerifier::new(
+        trust,
+        INSTALLATION.to_owned(),
+        prov.clone(),
+    ));
+    let tls = rustls::ServerConfig::builder_with_provider(prov)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(vec![identity.cert.clone()], identity.private_key())
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    let instance = instance.to_owned();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acceptor, count) = (acceptor.clone(), count.clone());
+            let instance = instance.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let token = tokio_util::sync::CancellationToken::new();
+                let mut m = mux::spawn(tls, yamux::Mode::Server, token.clone());
+                let _guard = token.drop_guard();
+                let Some(first) = m.inbound.recv().await else {
+                    return;
+                };
+                let (mut rd, mut wr) = tokio::io::split(first);
+                if proto::read_msg(&mut rd).await.is_err() {
+                    return;
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let report = json!({
+                    "type": "report", "id": 1, "version": proto::VERSION,
+                    "instance": instance, "uid": uid, "env_handed": true,
+                });
+                let _ = proto::write_msg(&mut wr, &report).await;
+                let _ = wr.flush().await;
+                // A moment for the Hub to read the answer, and the
+                // connection ends.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            });
+        }
+    });
+    (addr, accepted)
+}
+
+/// From the review of 6.1-B: an agent that accepts every connection and
+/// closes it again must not be connected to as fast as it accepts. The
+/// first short-lived connection is followed by another at once; each
+/// further one waits as a refusal does (C52).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_accepts_and_closes_is_connected_to_again_only_after_the_wait() {
+    let f = fixture!();
+    let b = f.backend_with(|c| {
+        c.backoff_base = Duration::from_millis(200);
+        c.backoff_max = Duration::from_millis(800);
+        c.reconcile_every = Duration::from_millis(50);
+    });
+    let i = started(&f, &b).await;
+    let id = i.instance_id.clone();
+    let before = row_of(&f, &id);
+    let signing = f.authorities.get().signing().clone();
+    let uid = rustix::process::getuid().as_raw();
+    let (addr, accepted) =
+        agent_that_accepts_and_closes(&signing, id.as_str(), &before.nonce, uid).await;
+    let mut moved = before.clone();
+    moved.address = Some(addr.to_string());
+    moved.cert_fingerprint = None;
+    f.records.put(moved);
+    f.cluster.kill_agent(&pod_name(id.as_str()));
+    until(Duration::from_secs(10), "accepted twice", || async {
+        accepted.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    // 200 ms, 400 ms, then 800 ms each: a handful in three seconds. An
+    // agent that is reconnected at once is asked hundreds of times.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let n = accepted.load(Ordering::SeqCst);
+    assert!((3..=9).contains(&n), "{n} connections");
+    let st = b.remote().link_status(&id).unwrap();
+    assert!(
+        st.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("closed")),
+        "{st:?}"
+    );
+    assert_eq!(row_of(&f, &id).state, before.state);
+    f.cluster.vanish(&pod_name(id.as_str()));
+}
+
+// ----- a new connection while the cluster cannot say what the pod is ----------
+
+/// From the review of 6.1-C: a connection is accepted only when the pod
+/// was compared again with what was sent. While the cluster does not
+/// answer, the comparison is unknown: no new connection is accepted, the
+/// attempts wait as refusals do, and nothing is closed or deleted. When
+/// the cluster answers again the connection is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_connection_is_accepted_while_the_cluster_cannot_say_what_the_pod_is() {
+    let mut f = fixture!();
+    f.life = Duration::from_secs(3);
+    let b = f.backend_with(|c| {
+        c.backoff_base = Duration::from_millis(100);
+        c.backoff_max = Duration::from_millis(400);
+        c.reconcile_every = Duration::from_millis(100);
+    });
+    let i = started(&f, &b).await;
+    let id = i.instance_id.clone();
+    assert_eq!(b.remote().link_status(&id).unwrap().generation, 1);
+    f.cluster.set_faults(openseat_exec::host_pod::Faults {
+        unavailable: true,
+        ..Default::default()
+    });
+    // At two thirds of the certificate's life a new connection is tried.
+    until(Duration::from_secs(8), "refused twice", || async {
+        b.remote().link_status(&id).unwrap().refusals >= 2
+    })
+    .await;
+    let st = b.remote().link_status(&id).unwrap();
+    assert_eq!(st.generation, 1, "no connection was accepted: {st:?}");
+    assert!(st.retry_in.is_some(), "{st:?}");
+    assert!(
+        st.last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("does not answer")),
+        "{st:?}"
+    );
+    assert_eq!(row_of(&f, &id).state, RemoteState::Ready);
+    assert_eq!(f.cluster.pods().len(), 1);
+    f.cluster.set_faults(Default::default());
+    b.remote().nudge();
+    until(Duration::from_secs(5), "connected again", || async {
+        let st = b.remote().link_status(&id).unwrap();
+        st.generation >= 2 && st.refusals == 0 && st.connected
+    })
+    .await;
+    assert!(b.probe(&i, &ready_check()).await.passed());
+    b.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
+/// And when the cluster answers that there is no such pod, the agent that
+/// still answers is not the instance's any more: after the grace of a row
+/// without a pod the row is closed as `backend.pod_gone`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_to_a_pod_the_cluster_no_longer_has_ends_the_instance_as_gone() {
+    let mut f = fixture!();
+    f.life = Duration::from_secs(3);
+    let b = f.backend_with(|c| {
+        c.backoff_base = Duration::from_millis(100);
+        c.backoff_max = Duration::from_millis(400);
+        c.reconcile_every = Duration::from_millis(100);
+        c.no_pod_grace = Duration::from_secs(4);
+    });
+    let i = started(&f, &b).await;
+    let id = i.instance_id.clone();
+    let began = Instant::now();
+    f.cluster.set_faults(openseat_exec::host_pod::Faults {
+        hide_pods: true,
+        ..Default::default()
+    });
+    until(Duration::from_secs(12), "closed as gone", || async {
+        let row = row_of(&f, &id);
+        row.state == RemoteState::Closed && row.reason.as_deref() == Some(reason::POD_GONE)
+    })
+    .await;
+    assert!(
+        began.elapsed() >= Duration::from_millis(1900),
+        "not before a new connection was due: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(b.remote().link_status(&id).map(|s| s.generation), None);
+    f.cluster.set_faults(Default::default());
+    f.cluster.vanish(&pod_name(id.as_str()));
+}
+
 // ----- renewal ----------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -718,6 +916,9 @@ async fn an_unreachable_api_or_a_cut_list_closes_and_deletes_nothing() {
         c.orphan_age = Duration::ZERO;
         c.orphan_gap = Duration::from_millis(100);
         c.sweep_orphans = true;
+        // A row is missing, so the gate of C35 would stay shut: the
+        // operator has said that pods without a row may be stopped.
+        c.sweep_start.allowed = true;
     });
     tokio::time::sleep(Duration::from_millis(20)).await;
     for faults in [

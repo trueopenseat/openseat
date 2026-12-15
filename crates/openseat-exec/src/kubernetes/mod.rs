@@ -16,12 +16,14 @@
 //!   reasons.
 //! * [`cluster`]: all of it as the [`Cluster`](crate::remote::cluster::Cluster)
 //!   of the remote kind's machine.
-//!
-//! No kind uses it yet: piece 6.1-D1 builds the kind on it.
+//! * [`kind`]: the backend (piece 6.1-D1): an instance's pod, the answer
+//!   of every method of the trait, and the directories it refuses to
+//!   mount (C55).
 
 pub mod client;
 pub mod cluster;
 pub mod compare;
+pub mod kind;
 pub mod mapping;
 pub mod pod;
 pub mod quantity;
@@ -29,4 +31,5 @@ pub mod quantity;
 pub use client::{Access, ApiClient, ApiConfig, ApiError, PodWatch, Refusal, WatchStep};
 pub use cluster::KubeCluster;
 pub use compare::{Difference, differences};
+pub use kind::KubernetesBackend;
 pub use pod::{Content, Dir, ImageLayout, Mount, PlanError, PodKind, Settings, build};

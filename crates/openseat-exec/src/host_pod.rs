@@ -72,6 +72,14 @@ pub struct Faults {
     /// right after: the create call's answer does not show it, every later
     /// look at the pod does.
     pub add_container_after_admission: bool,
+    /// The cluster answers that it has no pod: `get` finds none and lists
+    /// are empty, while the processes of the pods run on, as when a pod's
+    /// object was removed from the API under a node that does not hear of
+    /// it.
+    pub hide_pods: bool,
+    /// The status of a pod does not show the end of its application: the
+    /// cluster has not seen it yet.
+    pub hide_exits: bool,
 }
 
 struct Entry {
@@ -203,6 +211,18 @@ impl HostPodCluster {
     pub fn inject_container(&self, name: &str, container: &str) {
         if let Some(e) = lock(&self.state).pods.get_mut(name) {
             e.pod.shape.containers.push(container.to_owned());
+        }
+    }
+
+    /// Writes the end of a pod's application into its status, as the
+    /// cluster says it: with the cluster's own reason (`OOMKilled`).
+    pub fn set_terminated(&self, name: &str, code: i64, reason: &str) {
+        if let Some(e) = lock(&self.state).pods.get_mut(name) {
+            e.pod.terminated = Some(Terminated {
+                code,
+                reason: reason.to_owned(),
+                finished_ms: now_ms(),
+            });
         }
     }
 
@@ -355,7 +375,11 @@ impl HostPodCluster {
                 }
                 Err(_) => 1,
             };
-            if let Some(e) = lock(&state).pods.get_mut(&name) {
+            let mut state = lock(&state);
+            if state.faults.hide_exits {
+                return;
+            }
+            if let Some(e) = state.pods.get_mut(&name) {
                 e.pod.terminated = Some(Terminated {
                     code,
                     reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
@@ -479,6 +503,9 @@ impl Cluster for HostPodCluster {
             if s.faults.unavailable {
                 return Err(ClusterError::Unavailable("the API does not answer".into()));
             }
+            if s.faults.hide_pods {
+                return Ok(None);
+            }
             Ok(s.pods.get(name).map(|e| e.pod.clone()))
         })
     }
@@ -496,6 +523,7 @@ impl Cluster for HostPodCluster {
             let pods = s
                 .pods
                 .values()
+                .filter(|_| !s.faults.hide_pods)
                 .filter(|e| {
                     e.pod.labels.get(LABEL_INSTALLATION).map(String::as_str) == Some(installation)
                         && e.pod.labels.get(LABEL_BACKEND).map(String::as_str) == Some(backend)
@@ -556,7 +584,7 @@ impl std::fmt::Debug for HostPodBackend {
 
 /// Where a host pod's log is: outside the runtime directory, which is
 /// removed with the pod.
-fn log_dir(layout: &Layout, id: &InstanceId) -> PathBuf {
+pub fn log_dir(layout: &Layout, id: &InstanceId) -> PathBuf {
     layout.instance_logs().join(format!("{id}.pod"))
 }
 
@@ -593,33 +621,38 @@ impl HostPodBackend {
     /// The pod this kind plans for an instance: what `start` gives the
     /// machine. Tests change it to plan what the pod will not be.
     pub fn pod_plan(&self, spec: &InstanceSpec) -> PodPlan {
-        let uid = rustix::process::getuid().as_raw();
-        let id = &spec.instance_id;
-        PodPlan {
-            name: String::new(),
-            instance_id: id.to_string(),
-            labels: BTreeMap::new(),
-            nonce: String::new(),
-            installation: String::new(),
-            authorities: Vec::new(),
+        pod_plan(&self.layout, spec)
+    }
+}
+
+/// The pod of an instance where pods are processes of this host.
+pub fn pod_plan(layout: &Layout, spec: &InstanceSpec) -> PodPlan {
+    let uid = rustix::process::getuid().as_raw();
+    let id = &spec.instance_id;
+    PodPlan {
+        name: String::new(),
+        instance_id: id.to_string(),
+        labels: BTreeMap::new(),
+        nonce: String::new(),
+        installation: String::new(),
+        authorities: Vec::new(),
+        uid,
+        command: spec.command.clone(),
+        workdir: spec.workdir.clone(),
+        app_socket: layout.instance_socket(id),
+        run_dir: layout.instance_run_dir(id),
+        log_dir: log_dir(layout, id),
+        shape: PodShape {
+            containers: vec!["agent".to_owned(), "app".to_owned()],
+            volumes: Vec::new(),
             uid,
-            command: spec.command.clone(),
-            workdir: spec.workdir.clone(),
-            app_socket: self.layout.instance_socket(id),
-            run_dir: self.layout.instance_run_dir(id),
-            log_dir: log_dir(&self.layout, id),
-            shape: PodShape {
-                containers: vec!["agent".to_owned(), "app".to_owned()],
-                volumes: Vec::new(),
-                uid,
-                fixed: BTreeMap::new(),
-            },
-            expected: crate::remote::cluster::Expected {
-                uid: Some(uid),
-                ..Default::default()
-            },
-            content: None,
-        }
+            fixed: BTreeMap::new(),
+        },
+        expected: crate::remote::cluster::Expected {
+            uid: Some(uid),
+            ..Default::default()
+        },
+        content: None,
     }
 }
 

@@ -12,7 +12,29 @@ use crate::systemd::SystemdBackend;
 use crate::systemd::helper_client::HelperClient;
 use openseat_types::config::{BackendConfig, BackendKind, HubConfig};
 use openseat_types::paths::{Layout, Prefix};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// What the Hub gives a kind whose instances run elsewhere (stage 6): the
+/// rows of its pods, the proof that another holder is gone, the authority
+/// its certificates are signed with, and who this Hub is.
+#[derive(Clone)]
+pub struct RemoteParts {
+    pub records: Arc<dyn crate::remote::records::RemoteRecords>,
+    pub holders: Arc<dyn crate::remote::records::Holders>,
+    pub authorities: crate::remote::authority::Authorities,
+    pub installation: String,
+    /// This member's id, and its lasting name (C32).
+    pub member_id: String,
+    pub owner_name: String,
+    /// By backend: what the database and the operator say of the sweep of
+    /// pods without a row at this start (C35). A backend that is not
+    /// named starts with the sweep shut.
+    pub sweeps: BTreeMap<String, crate::remote::machine::SweepStart>,
+    /// How the cluster's API is reached. `None`: as a pod of the cluster
+    /// reaches it, with its service account.
+    pub api: Option<crate::kubernetes::ApiConfig>,
+}
 
 /// The entries of the configuration: `[[backends]]`, or without it the one
 /// `systemd` backend named `default`.
@@ -137,7 +159,9 @@ pub fn runs_disk(kind: BackendKind) -> Option<&'static str> {
 /// (the `podman` kind's maintenance) then checks and probes and removes
 /// nothing (C134(4)). `run_log_limit` is the runner's limit of a run's
 /// log (`runs.log_limit`), which the `podman` kind's log server cuts at
-/// with a margin (C139(3), R13).
+/// with a margin (C139(3), R13). `remote` is what a kind whose instances
+/// run elsewhere needs of the Hub; the `kubernetes` kind is not made
+/// without it.
 #[allow(clippy::too_many_arguments)]
 pub fn make(
     config: &HubConfig,
@@ -148,6 +172,7 @@ pub fn make(
     records: Arc<dyn Records>,
     observe: bool,
     run_log_limit: u64,
+    remote: Option<&RemoteParts>,
 ) -> Result<Arc<dyn KindBackend>, String> {
     let backend: Arc<dyn KindBackend> = match entry.kind {
         BackendKind::Process => {
@@ -177,14 +202,9 @@ pub fn make(
             podman_settings(config, entry, layout, builds, slots, observe, run_log_limit)?,
             records,
         )),
-        // Configured and checked since piece 6.0-A; the kind itself is
-        // built in piece 6.1-D1.
+        // Pods of a cluster, each reached through its agent (stage 6).
         BackendKind::Kubernetes => {
-            return Err(format!(
-                "the backend `{}` is of kind `kubernetes`, which this build configures but \
-                 cannot run yet (built in 6.1-D1)",
-                entry.name
-            ));
+            Arc::new(kubernetes(config, entry, layout, records, observe, remote)?)
         }
         // The kind that only test builds have is never built here: the
         // test gives its fake (`startup::build_with_backends`).
@@ -200,6 +220,76 @@ pub fn make(
     check_declarations(entry.kind, &backend.capabilities())
         .map_err(|why| format!("the backend `{}`: {why}", entry.name))?;
     Ok(backend)
+}
+
+/// The `kubernetes` kind for `entry` (stage 6, piece 6.1-D1): the client
+/// of the cluster's API for the entry's namespace, the settings of its
+/// pods and the remote kind's machine over the Hub's rows.
+fn kubernetes(
+    config: &HubConfig,
+    entry: &BackendConfig,
+    layout: &Layout,
+    records: Arc<dyn Records>,
+    observe: bool,
+    remote: Option<&RemoteParts>,
+) -> Result<crate::kubernetes::KubernetesBackend, String> {
+    use crate::kubernetes::{ApiClient, ApiConfig, KubeCluster, kind};
+    use crate::remote::authority::{DEFAULT_CERT_LIFE, HubCredentials};
+    use crate::remote::machine::RemoteConfig;
+    let name = &entry.name;
+    let Some(parts) = remote else {
+        return Err(format!(
+            "the backend `{name}` is of kind `kubernetes`, which needs the Hub's database and \
+             its agent authority; neither was given"
+        ));
+    };
+    let settings =
+        kind::settings_of(entry, layout).map_err(|why| format!("the backend `{name}`: {why}"))?;
+    let api = match &parts.api {
+        Some(api) => ApiConfig {
+            namespace: settings.namespace.clone(),
+            ..api.clone()
+        },
+        None => ApiConfig::in_cluster(&settings.namespace)
+            .map_err(|e| format!("the backend `{name}`: {e}"))?,
+    };
+    let cluster = Arc::new(KubeCluster::new(Arc::new(ApiClient::new(api)), settings));
+    let mut cfg = RemoteConfig::new(
+        name,
+        &parts.installation,
+        &parts.member_id,
+        &parts.owner_name,
+    );
+    // The time a pod has to be pulled and to answer is the least a space
+    // may ask for on this backend.
+    cfg.startup_timeout = std::time::Duration::from_millis(
+        entry
+            .start_timeout_floor
+            .unwrap_or(openseat_types::config::KUBERNETES_START_TIMEOUT_FLOOR)
+            .as_millis(),
+    );
+    cfg.sweep_start = parts.sweeps.get(name).cloned().unwrap_or_default();
+    let creds = HubCredentials::new(
+        parts.authorities.clone(),
+        &parts.member_id,
+        &parts.installation,
+        DEFAULT_CERT_LIFE,
+    );
+    Ok(kind::KubernetesBackend::new(
+        layout.clone(),
+        kind::OnCluster {
+            cluster,
+            records,
+            space_uids: entry.kubernetes_space_uids(),
+            images: config.images.clone(),
+            hub_uid: rustix::process::getuid().as_raw(),
+        },
+        parts.records.clone(),
+        parts.holders.clone(),
+        creds,
+        cfg,
+        observe,
+    ))
 }
 
 /// The settings of the `podman` kind for `entry`, as [`make`] builds it
@@ -475,6 +565,7 @@ mod tests {
             records(),
             false,
             openseat_types::spec::RUN_LOG_LIMIT,
+            None,
         )
         .unwrap();
         let caps = process.capabilities();
@@ -489,6 +580,7 @@ mod tests {
             records(),
             false,
             openseat_types::spec::RUN_LOG_LIMIT,
+            None,
         )
         .unwrap();
         let caps = systemd.capabilities();
@@ -506,6 +598,7 @@ mod tests {
             records(),
             false,
             openseat_types::spec::RUN_LOG_LIMIT,
+            None,
         )
         .unwrap();
         let caps = podman.capabilities();
@@ -519,29 +612,103 @@ mod tests {
         );
     }
 
-    /// [6.0-A] `kubernetes` is configured and checked, and refused at
-    /// start until piece 6.1-D1 builds it, as `podman` was.
-    #[test]
-    fn a_kubernetes_entry_is_refused_until_the_kind_is_built() {
+    const KUBERNETES: &str = "name = \"here\"\nkind = \"kubernetes\"\ndefault = true\n\
+        namespace = \"content\"\nvolume_claim = \"data\"\n\
+        agent_image = \"registry.example.com/openseat/agent@sha256:\
+        0000000000000000000000000000000000000000000000000000000000000000\"\n\
+        architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"";
+
+    fn remote_parts() -> RemoteParts {
+        use crate::remote::authority::{Authorities, AuthorityKey, AuthoritySet};
+        let key = AuthorityKey::generate("test authority").unwrap();
+        RemoteParts {
+            records: Arc::new(crate::remote::records::MemRecords::new()),
+            holders: Arc::new(crate::remote::records::OnlyMember),
+            authorities: Authorities::new(AuthoritySet::single(key)),
+            installation: "inst".to_owned(),
+            member_id: "member-1".to_owned(),
+            owner_name: "hub-0".to_owned(),
+            sweeps: BTreeMap::new(),
+            // No cluster is asked: the address is of the documentation's
+            // range.
+            api: Some(crate::kubernetes::ApiConfig::plain("192.0.2.1", 1, "")),
+        }
+    }
+
+    /// [6.1-D1] The factory makes the `kubernetes` kind from its entry,
+    /// with the three values of C23 together, and still refuses each of
+    /// them alone and on any other kind.
+    #[tokio::test]
+    async fn a_kubernetes_entry_is_made_with_its_three_values_and_each_alone_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
-        let entry: BackendConfig =
-            toml::from_str("name = \"here\"\nkind = \"kubernetes\"").unwrap();
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let entry: BackendConfig = toml::from_str(KUBERNETES).unwrap();
         assert_eq!(entry.kind, BackendKind::Kubernetes);
-        let refused = make(
-            &HubConfig::default(),
-            &entry,
-            &layout,
-            BuildSettings::default(),
-            &BuildSlots::new(2),
-            records(),
-            false,
-            openseat_types::spec::RUN_LOG_LIMIT,
-        )
-        .err()
-        .unwrap();
-        assert!(refused.contains("built in 6.1-D1"), "{refused}");
-        assert!(refused.contains("`here`"), "{refused}");
+        let make_with = |remote: Option<&RemoteParts>| {
+            make(
+                &HubConfig::default(),
+                &entry,
+                &layout,
+                BuildSettings::default(),
+                &BuildSlots::new(2),
+                records(),
+                false,
+                openseat_types::spec::RUN_LOG_LIMIT,
+                remote,
+            )
+        };
+        let parts = remote_parts();
+        let backend = make_with(Some(&parts)).unwrap();
+        let caps = backend.capabilities();
+        assert_eq!(caps.kind, "kubernetes");
+        assert_eq!(caps.location, Location::Remote);
+        assert_eq!(caps.listen_modes, vec![ListenMode::Tcp]);
+        assert_eq!(caps.storage, Storage::Volume);
+        assert_eq!(caps.capacity, Capacity::Own);
+        assert_eq!(caps.file_work, FileWork::Workload);
+        assert_eq!(caps.output, Output::File);
+        assert!(!caps.moving_deadline && !caps.testing_only);
+        check_declarations(BackendKind::Kubernetes, &caps).unwrap();
+        // Nothing is probed yet: only what follows from the rows holds.
+        for report in &caps.protections {
+            let lasting = report.protection == Protection::SurvivesHubRestart;
+            assert_eq!(report.instances.is_present(), lasting, "{report:?}");
+        }
+        assert!(!caps.unprotected());
+
+        // Each of the three alone is refused, on this kind and on another.
+        for strip in 0..3 {
+            let mut alone = caps.clone();
+            match strip {
+                0 => alone.location = Location::Node,
+                1 => alone.listen_modes = vec![ListenMode::Unix],
+                _ => alone.storage = Storage::Path,
+            }
+            let err = check_declarations(BackendKind::Kubernetes, &alone).unwrap_err();
+            assert!(err.contains("needs"), "{strip}: {err}");
+        }
+        let err = check_declarations(BackendKind::Podman, &caps).unwrap_err();
+        for value in [
+            "`location = remote`",
+            "`listen = tcp`",
+            "`storage = volume`",
+        ] {
+            assert!(err.contains(value), "{err}");
+        }
+
+        // Without the Hub's rows and authority the kind is not made, and
+        // neither outside a cluster when no address is given.
+        let refused = make_with(None).err().unwrap();
+        assert!(
+            refused.contains("`here`") && refused.contains("database"),
+            "{refused}"
+        );
+        if std::env::var_os("KUBERNETES_SERVICE_HOST").is_none() {
+            let outside = RemoteParts { api: None, ..parts };
+            let refused = make_with(Some(&outside)).err().unwrap();
+            assert!(refused.contains("does not run in a cluster"), "{refused}");
+        }
         assert!(!runs_as_hub_user(&entry) && !given_by_test(&entry));
         assert!(!served_by_helper(entry.kind));
     }

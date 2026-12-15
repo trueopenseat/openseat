@@ -860,7 +860,10 @@ async fn a_list_whose_pages_were_halved_may_have_as_many_more_pages() {
         max_page: one * 2 + one / 2,
         ..config(&api)
     });
-    let listed = client.pod_events("openseat-pod-i-0001", "uid-1").await.unwrap();
+    let listed = client
+        .pod_events("openseat-pod-i-0001", "uid-1")
+        .await
+        .unwrap();
     assert!(listed.complete, "{:?}", listed.why);
     assert_eq!((listed.items.len(), listed.pages), (7, 4));
     // The cap still holds for what is read: with pages of one item, two
@@ -868,7 +871,10 @@ async fn a_list_whose_pages_were_halved_may_have_as_many_more_pages() {
     let endless = Api::plain(move |asked, _| {
         let limit: usize = asked.query("limit").unwrap().parse().unwrap();
         let items: Vec<Value> = (0..limit).map(big).collect();
-        Reply::Json(200, pod_page(&items, "9000", Some("more"), None).to_string())
+        Reply::Json(
+            200,
+            pod_page(&items, "9000", Some("more"), None).to_string(),
+        )
     })
     .await;
     let client = ApiClient::new(ApiConfig {
@@ -876,7 +882,10 @@ async fn a_list_whose_pages_were_halved_may_have_as_many_more_pages() {
         max_page: one + one / 2,
         ..config(&endless)
     });
-    let listed = client.pod_events("openseat-pod-i-0001", "uid-1").await.unwrap();
+    let listed = client
+        .pod_events("openseat-pod-i-0001", "uid-1")
+        .await
+        .unwrap();
     assert!(!listed.complete);
     assert_eq!(listed.pages, 16);
 }
@@ -1223,7 +1232,11 @@ async fn a_watch_that_ends_at_its_time_limit_starts_the_count_of_failures_over()
         assert!(matches!(watch.next().await, WatchStep::Unknown(_)));
     }
     assert!(matches!(watch.next().await, WatchStep::Changed(_)));
-    assert_eq!(watch.lists(), 1, "a clean end between failures is no third failure");
+    assert_eq!(
+        watch.lists(),
+        1,
+        "a clean end between failures is no third failure"
+    );
 }
 
 #[tokio::test]
