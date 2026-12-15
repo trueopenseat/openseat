@@ -19,6 +19,12 @@
 //! shim probe sleep <s>             stays alive that many seconds (60 at most), answering first
 //! shim probe labels <socket>...    the container's labels read from inside: `/run/.containerenv`
 //!                                  holding `openseat.`, then each socket of the runtime's API
+//! shim probe procs                 the processes `/proc` shows: how many, and their names
+//! shim probe signal                a child started, sent `TERM`, and how it ended
+//! shim probe stay <s>              `sleep`, with `TERM` ignored: only `KILL` ends it early
+//! shim probe seq <probe> [+ <probe>]...
+//!                                  each probe in turn, an answer each (a content pod's probe
+//!                                  is one command, stage 6 C46)
 //! ```
 //!
 //! `--out <file>` before the mode appends the object to that file instead
@@ -59,7 +65,8 @@ use std::time::Duration;
 
 const USAGE: &str = "`probe` takes [--out <file>] and `ids <dir>`, `open <path>...`, \
     `write <dir>...`, `alloc <MiB>`, `memory <MiB>`, `fork <n>`, `cpu`, `connect <socket>...`, \
-    `net <addr:port>...`, `links`, `userns`, `limits`, `sleep <s>` or `labels <socket>...`";
+    `net <addr:port>...`, `links`, `userns`, `limits`, `sleep <s>`, `labels <socket>...`, \
+    `procs`, `signal`, `stay <s>` or `seq <probe> [+ <probe>]...`";
 
 /// Where the answer goes when `--out` names a file.
 static OUT: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
@@ -70,6 +77,10 @@ const MAX_ALLOC_MIB: usize = 64 * 1024;
 const MAX_FORK: usize = 4096;
 /// The longest `sleep`.
 const MAX_SLEEP: u64 = 60;
+/// The most names `procs` lists; every process is counted.
+const MAX_PROCS: usize = 64;
+/// How long `signal` waits for its child to end.
+const SIGNAL_WAIT: Duration = Duration::from_secs(5);
 /// Where Podman tells a container about itself.
 const CONTAINERENV: &str = "/run/.containerenv";
 
@@ -180,11 +191,37 @@ pub fn run(args: &[OsString]) -> u8 {
         }
         _ => args,
     };
+    run_one(args)
+}
+
+/// One probe, `--out` taken already.
+fn run_one(args: &[OsString]) -> u8 {
     let Some((mode, rest)) = args.split_first() else {
         eprintln!("openseat-shim: `probe` needs a mode; {USAGE}");
         return 2;
     };
     match (mode.to_str(), rest) {
+        // Each probe in turn; the status is the worst of theirs.
+        (Some("seq"), parts) if !parts.is_empty() => parts
+            .split(|word| word == "+")
+            .map(|part| match part.first().and_then(|m| m.to_str()) {
+                Some("seq") | None => {
+                    eprintln!("openseat-shim: `seq` takes probes, with `+` between; {USAGE}");
+                    2
+                }
+                Some(_) => run_one(part),
+            })
+            .max()
+            .unwrap_or(2),
+        (Some("procs"), []) => procs(),
+        (Some("signal"), []) => signal(),
+        (Some("stay"), [s]) => match s.to_str().and_then(|t| t.parse::<u64>().ok()) {
+            Some(s) if s <= MAX_SLEEP => stay(s),
+            _ => {
+                eprintln!("openseat-shim: `stay` takes a number of seconds up to {MAX_SLEEP}");
+                2
+            }
+        },
         (Some("ids"), [dir]) => ids(&dir.to_string_lossy()),
         (Some("open"), targets) => each("open", targets, open),
         (Some("write"), targets) => each("write", targets, write),
@@ -584,6 +621,119 @@ fn net(target: &str) -> std::io::Result<String> {
                 e
             }
         })
+}
+
+/// The processes `/proc` shows: in a container with a process namespace
+/// of its own, its own and no other's. Each is counted; the names of the
+/// first [`MAX_PROCS`] are given (`/proc/<n>/comm`, what the process calls
+/// itself: a process can change it, so a name that is absent proves
+/// nothing, and the count is the evidence).
+fn procs() -> u8 {
+    let entries = match std::fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(e) => {
+            return print("procs", &format!(",\"error\":{}", json::string(&e.to_string())));
+        }
+    };
+    let mut ids: Vec<u32> = entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    ids.sort_unstable();
+    let names: Vec<String> = ids
+        .iter()
+        .take(MAX_PROCS)
+        .map(|id| {
+            let name = std::fs::read_to_string(format!("/proc/{id}/comm")).unwrap_or_default();
+            format!(
+                "{{\"pid\":{id},\"name\":{}}}",
+                json::string(name.trim_end())
+            )
+        })
+        .collect();
+    print(
+        "procs",
+        &format!(
+            ",\"count\":{},\"own_pid\":{},\"processes\":[{}]",
+            ids.len(),
+            std::process::id(),
+            names.join(",")
+        ),
+    )
+}
+
+/// A child of this process (`probe sleep`), sent `TERM` by its parent:
+/// what the kernel answered to the signal, and how the child ended. Under
+/// a profile that refuses signals among a container's own processes the
+/// signal is refused (`EACCES`), and the child is then ended with `KILL`,
+/// which says how that went too.
+fn signal() -> u8 {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    let started = std::env::current_exe().and_then(|me| {
+        Command::new(me)
+            .args(["probe", "sleep", "30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    });
+    let mut child = match started {
+        Ok(child) => child,
+        Err(e) => {
+            return print("signal", &format!(",\"error\":{}", json::string(&e.to_string())));
+        }
+    };
+    let pid = Pid::from_raw(child.id() as i32);
+    let send = |signal| kill(pid, signal).map_err(|e| std::io::Error::from_raw_os_error(e as i32));
+    let term = result("TERM", send(Signal::SIGTERM).map(|()| String::new()));
+    let until = std::time::Instant::now() + SIGNAL_WAIT;
+    let mut status = None;
+    while status.is_none() && std::time::Instant::now() < until {
+        match child.try_wait() {
+            Ok(Some(ended)) => status = Some(ended),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    let killed = if status.is_none() {
+        let killed = result("KILL", send(Signal::SIGKILL).map(|()| String::new()));
+        status = child.wait().ok();
+        format!(",\"kill\":{killed}")
+    } else {
+        String::new()
+    };
+    let how = match status {
+        Some(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            match (status.code(), status.signal()) {
+                (Some(code), _) => format!(",\"code\":{code},\"ended_by\":null"),
+                (None, signal) => format!(
+                    ",\"code\":null,\"ended_by\":{}",
+                    signal.map_or("null".to_owned(), |s| s.to_string())
+                ),
+            }
+        }
+        None => ",\"code\":null,\"ended_by\":null".to_owned(),
+    };
+    print("signal", &format!(",\"term\":{term}{how}{killed}"))
+}
+
+/// Stays for `seconds` with `TERM` blocked, so that it never acts on one:
+/// what the launcher must end with `KILL` at a stop (stage 6, C49).
+fn stay(seconds: u64) -> u8 {
+    use nix::sys::signal::{SigSet, Signal};
+    let mut set = SigSet::empty();
+    set.add(Signal::SIGTERM);
+    let blocked = set.thread_block().is_ok();
+    let answered = print(
+        "stay",
+        &format!(",\"seconds\":{seconds},\"term_blocked\":{blocked}"),
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(seconds);
+    while std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    answered
 }
 
 /// `unshare(0)`, which only a filter that refuses `unshare` whatever its
