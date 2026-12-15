@@ -35,9 +35,12 @@
 #   an unset variable, INT, TERM, HUP) runs the same last step, which puts
 #   back everything that is still owed; a signal that comes while it puts
 #   back is ignored, so that it finishes;
-# * each object that is put back is read again and held against the saved
-#   copy (it is there, with the same `spec`); a label is put back to
-#   exactly what it was (a label that was not there is removed);
+# * each object is put back with `kubectl create` (with `kubectl apply`
+#   only where an object of that name is there already and differs, since
+#   `apply` leaves an annotation of its own on it), then read again and
+#   held against the saved copy: it is there, with the same `spec`,
+#   labels and annotations. A label is put back to exactly what it was
+#   (a label that was not there is removed);
 # * where that fails the script stops at once, runs no other case, and
 #   prints `RESTORE FAILED` with what to do by hand and where the saved
 #   copies are. Its exit status is then 1.
@@ -165,26 +168,39 @@ save_object() { # kind, name, file, [namespace]
     [ "$(jq -r '.metadata | has("resourceVersion") or has("uid")' "$file" 2>/dev/null)" = false ]
 }
 
-# Whether the object is there now with the `spec` of the saved copy.
-same_spec() { # kind, name, file, [namespace]
+# What is held against the saved copy: the `spec`, the labels and the
+# annotations, without the one annotation `kubectl apply` writes.
+compared='{spec, labels: (.metadata.labels // {}),
+    annotations: ((.metadata.annotations // {})
+        | del(.["kubectl.kubernetes.io/last-applied-configuration"]))}'
+
+# Whether the object is there now as the saved copy has it.
+same_object() { # kind, name, file, [namespace]
     local kind=$1 name=$2 file=$3 ns=${4:-} now saved
-    now=$(kube_in "$ns" get "$kind" "$name" -o json 2>/dev/null | jq -S -c '.spec' 2>/dev/null)
-    saved=$(jq -S -c '.spec' "$file" 2>/dev/null)
-    [ -n "$now" ] && [ "$now" != null ] && [ "$now" = "$saved" ]
+    now=$(kube_in "$ns" get "$kind" "$name" -o json 2>/dev/null | jq -S -c "$compared" 2>/dev/null)
+    saved=$(jq -S -c "$compared" "$file" 2>/dev/null)
+    [ -n "$now" ] && [ -n "$saved" ] && [ "$now" = "$saved" ]
 }
 
-# Puts one saved object back and reads it again. On failure it says what
-# to do by hand and fails.
+# Puts one saved object back and reads it again. It is created; `apply`
+# is used only where an object of that name is there and is not as the
+# saved copy, because `apply` writes an annotation of its own that an
+# object made by Helm does not carry. On failure it says what to do by
+# hand and fails.
 restore_object() { # kind, name, file, [namespace]
     local kind=$1 name=$2 file=$3 ns=${4:-} try
     for try in 1 2 3; do
-        kubectl apply -f "$file" >/dev/null 2>&1
-        if same_spec "$kind" "$name" "$file" "$ns"; then
+        if ! kubectl create -f "$file" >/dev/null 2>&1 &&
+            kube_in "$ns" get "$kind" "$name" -o name >/dev/null 2>&1 &&
+            ! same_object "$kind" "$name" "$file" "$ns"; then
+            kubectl apply -f "$file" >/dev/null 2>&1
+        fi
+        if same_object "$kind" "$name" "$file" "$ns"; then
             return 0
         fi
         [ "$try" = 3 ] || sleep 2
     done
-    by_hand "the $kind \`$name\`${ns:+ of the namespace \`$ns\`} is not there as it was: kubectl apply -f $file"
+    by_hand "the $kind \`$name\`${ns:+ of the namespace \`$ns\`} is not there as it was: kubectl create -f $file (where it is there and differs: kubectl apply -f $file)"
     return 1
 }
 
