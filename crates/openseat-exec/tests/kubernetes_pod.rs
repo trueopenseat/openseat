@@ -18,11 +18,12 @@ mod kube;
 use kube::{fixture, plan, settings};
 use openseat_exec::kubernetes::compare::{ANNOTATION_LIMIT_RANGER, differences};
 use openseat_exec::kubernetes::mapping::{
-    events_of, failure_reason, pod_of, time_ms, waiting_of_events, waiting_reason,
+    events_of, failure_reason, pod_of, states_uid, time_ms, uid_shown_unused, waiting_of_events,
+    waiting_reason,
 };
 use openseat_exec::kubernetes::pod::{self, Mount, PodKind, Settings, build};
 use openseat_exec::kubernetes::{ApiError, Refusal};
-use openseat_exec::remote::cluster::{PodFailure, Waiting};
+use openseat_exec::remote::cluster::{PodFailure, PodList, Waiting};
 use openseat_exec::remote::machine::reason;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -1823,4 +1824,37 @@ fn the_names_of_the_parts_are_the_ones_other_pieces_use() {
     assert_eq!(pod::PORT_AGENT, "agent");
     assert_eq!(pod::LABEL_NETWORK, "openseat.io/network");
     assert_eq!(pod::NODE_PROFILE_PREFIX, "apparmor.openseat.io/");
+}
+
+/// C18: a pod that does not state its user id at the level of the pod is
+/// read with the id 0, which is not the id it runs as: a list that holds
+/// one shows no user id unused, as a list that is cut shows none.
+#[test]
+fn a_pod_that_states_no_user_id_shows_no_user_id_unused() {
+    let object = fixture("pod-running.json");
+    let stated = pod_of(&object, 7443).unwrap();
+    let uid = stated.shape.uid;
+    assert!(uid != 0 && states_uid(&stated));
+    let mut silent = object.clone();
+    silent["metadata"]["name"] = json!("another");
+    silent["spec"]["securityContext"]
+        .as_object_mut()
+        .unwrap()
+        .remove("runAsUser");
+    // Its containers say it instead, which the reading does not follow.
+    silent["spec"]["containers"][0]["securityContext"]["runAsUser"] = json!(uid + 1);
+    let silent = pod_of(&silent, 7443).unwrap();
+    assert_eq!(silent.shape.uid, 0);
+    assert!(!states_uid(&silent));
+    let list = |pods: Vec<_>, complete| PodList { pods, complete };
+    let whole = list(vec![stated.clone()], true);
+    assert_eq!(uid_shown_unused(&whole, uid), Ok(false));
+    assert_eq!(uid_shown_unused(&whole, uid + 1), Ok(true));
+    assert_eq!(uid_shown_unused(&list(Vec::new(), true), uid), Ok(true));
+    assert!(uid_shown_unused(&list(Vec::new(), false), uid).is_err());
+    let with_silent = list(vec![stated, silent], true);
+    for asked in [uid, uid + 1, uid + 2] {
+        let why = uid_shown_unused(&with_silent, asked).unwrap_err();
+        assert!(why.contains("does not state its user id"), "{why}");
+    }
 }

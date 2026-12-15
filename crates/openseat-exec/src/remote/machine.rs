@@ -526,6 +526,24 @@ struct Shared {
     log_file: Box<dyn Fn(&InstanceId) -> PathBuf + Send + Sync>,
 }
 
+/// The streams the agents of a machine's pods open by themselves
+/// ([`Remote::streams`]).
+pub struct Streams {
+    sh: Arc<Shared>,
+}
+
+impl Streams {
+    /// See [`Remote::incoming`].
+    pub async fn incoming(
+        &self,
+        id: &InstanceId,
+    ) -> Result<Option<tokio::sync::mpsc::Receiver<super::link::Incoming>>> {
+        let row = self.sh.held(id).await?;
+        let link = self.sh.link_for(&row).await?;
+        Ok(link.take_incoming())
+    }
+}
+
 /// The remote kind's machine.
 pub struct Remote {
     sh: Arc<Shared>,
@@ -2200,9 +2218,22 @@ impl Remote {
     /// word. On any failure the pod is deleted and the row closed with the
     /// reason, and the call returns it.
     pub async fn start(&self, spec: &InstanceSpec, plan: PodPlan) -> Result<()> {
+        self.start_as(RemoteKind::Instance, spec, plan).await
+    }
+
+    /// [`Remote::start`] for a pod of any kind: a build's pod and a
+    /// maintenance pod are recorded, made, compared and connected to as
+    /// an instance's is, and their rows say what they are for. Only an
+    /// instance's row is listed as an instance ([`Remote::list`]).
+    pub async fn start_as(
+        &self,
+        kind: RemoteKind,
+        spec: &InstanceSpec,
+        plan: PodPlan,
+    ) -> Result<()> {
         let sh = &self.sh;
         let mut recorded = false;
-        let result = self.start_steps(spec, plan, &mut recorded).await;
+        let result = self.start_steps(kind, spec, plan, &mut recorded).await;
         if !recorded {
             return result;
         }
@@ -2233,6 +2264,7 @@ impl Remote {
 
     async fn start_steps(
         &self,
+        kind: RemoteKind,
         spec: &InstanceSpec,
         mut plan: PodPlan,
         recorded: &mut bool,
@@ -2300,7 +2332,7 @@ impl Remote {
             member_id: sh.cfg.member_id.clone(),
             owner_name: sh.cfg.owner_name.clone(),
             owner_epoch: epoch,
-            kind: RemoteKind::Instance,
+            kind,
             space_id: spec.space_id,
             version_id: spec.version_id,
             spec_hash: spec.metadata.spec_hash.clone(),
@@ -2689,7 +2721,8 @@ impl Remote {
             _ => None,
         };
         let mut out = Vec::new();
-        for row in rows {
+        // A build's pod and a maintenance pod are no instances.
+        for row in rows.into_iter().filter(|r| r.kind == RemoteKind::Instance) {
             // A row that is not this Hub's to hold is not listed. A row
             // that cannot be read is another matter: leaving it out would
             // say its instance is not there, so the list fails instead.
@@ -2753,6 +2786,86 @@ impl Remote {
                 Ok(crate::logs::read((sh.log_file)(id), from, follow))
             }
             _ => Err(lost(id)),
+        }
+    }
+
+    /// Where the log of an instance of this backend is, for a kind that
+    /// reads it its own way. An instance of no row here is lost.
+    pub async fn log_place(&self, id: &InstanceId) -> Result<PathBuf> {
+        let sh = &self.sh;
+        match sh.records.get(id).await? {
+            Some(r) if r.backend == sh.cfg.backend => Ok((sh.log_file)(id)),
+            _ => Err(lost(id)),
+        }
+    }
+
+    /// One request to the agent of a pod this Hub holds, on its current
+    /// connection, answered within `within` (the finishing of §5).
+    pub async fn request(&self, id: &InstanceId, msg: Value, within: Duration) -> Result<Msg> {
+        let sh = &self.sh;
+        let row = sh.held(id).await?;
+        let link = sh.link_for(&row).await?;
+        link.request(msg, within)
+            .await
+            .map_err(|e| unavailable(format!("the agent did not answer: {e}")))
+    }
+
+    /// Writes the result of a finishing into the pod's row (§5, C30):
+    /// before the pod or any directory is deleted. `false` when the row
+    /// holds a result already, or is closed.
+    pub async fn record_finish(&self, id: &InstanceId, result: &str) -> Result<bool> {
+        let sh = &self.sh;
+        let row = sh.held(id).await?;
+        sh.change(
+            &row,
+            RemoteChange::Finished {
+                result: result.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Whether the pod of `id` is shown gone by a fresh `get` (C18): the
+    /// cluster has no pod of its name, or the pod of that name is not the
+    /// one its row knows (another pod that took the name is not the old
+    /// one). A row that knows no pod's UID proves nothing of a pod that
+    /// is there. That a delete call returned says nothing: a pod in its
+    /// grace, or on a node that does not answer, is still there and may
+    /// still write.
+    pub async fn shown_gone(&self, id: &InstanceId) -> Result<bool> {
+        let sh = &self.sh;
+        let name = super::cluster::pod_name(id.as_str());
+        let pod = sh
+            .cluster
+            .get(&name)
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
+        let Some(pod) = pod else {
+            return Ok(true);
+        };
+        Ok(match sh.records.get(id).await? {
+            Some(row) if row.backend == sh.cfg.backend => {
+                row.pod_uid.as_deref().is_some_and(|uid| uid != pod.uid)
+            }
+            _ => false,
+        })
+    }
+
+    /// The streams the agent of a pod opens by itself (a build's
+    /// connections to the package proxy), from its current connection:
+    /// given once for each connection, `None` after.
+    pub async fn incoming(
+        &self,
+        id: &InstanceId,
+    ) -> Result<Option<tokio::sync::mpsc::Receiver<super::link::Incoming>>> {
+        self.streams().incoming(id).await
+    }
+
+    /// [`Remote::incoming`] for a task of its own, which cannot borrow
+    /// the machine.
+    pub fn streams(&self) -> Streams {
+        Streams {
+            sh: self.sh.clone(),
         }
     }
 

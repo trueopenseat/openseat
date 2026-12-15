@@ -19,10 +19,10 @@ use tokio::sync::{mpsc, watch};
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// How often a following reader looks for new output.
-const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
 
 /// The most bytes a reader takes from a log in one guarded call.
-const READ_BYTES: usize = 16 * 1024;
+pub(crate) const READ_BYTES: usize = 16 * 1024;
 
 /// How often the node that writes a log syncs it (C72).
 pub const SYNC_EVERY: Duration = Duration::from_secs(1);
@@ -75,6 +75,12 @@ impl LogStream {
             lines.push(line);
         }
         lines
+    }
+
+    /// A stream of the lines another reader of this crate sends: one that
+    /// opens its file by a rule of its own.
+    pub(crate) fn from_receiver(rx: mpsc::Receiver<LogLine>) -> Self {
+        Self { rx }
     }
 
     /// A stream over lines held in memory, for backends without files.
@@ -167,7 +173,7 @@ async fn pump(
 
 /// Sends the complete lines in `pending`. With `flush`, also what remains.
 /// Returns false when the reader has gone away.
-async fn emit(
+pub(crate) async fn emit(
     pending: &mut Vec<u8>,
     offset: &mut u64,
     tx: &mpsc::Sender<LogLine>,

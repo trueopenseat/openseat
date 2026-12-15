@@ -349,6 +349,9 @@ pub fn brief(text: &str, max: usize) -> String {
 
 /// How long the agent has to send a stream's header.
 const HEADER_WAIT: Duration = Duration::from_secs(5);
+/// How long the agent has to say whether it opened the application's
+/// socket for a `relay` stream.
+const RELAY_ACK_WAIT: Duration = Duration::from_secs(10);
 /// Streams of the agent that wait to be taken; more are refused.
 const INCOMING_QUEUE: usize = 64;
 
@@ -799,9 +802,45 @@ impl AgentLink {
             open: slot.0.take(),
         };
         // From here the count is the relay's: dropping it gives it back.
-        proto::write_msg(&mut relay.inner, &json!({"type": "relay"}))
+        // An agent that says it does (`relay_ack` in its report) is asked
+        // to answer before data flows: whether it opened the
+        // application's socket. Without the answer a stream that ends at
+        // once would be all the Hub sees of a socket that is not there,
+        // or of a link in its place, which the agent does not follow.
+        let ack = self.report.get("relay_ack").and_then(Value::as_bool) == Some(true);
+        let header = if ack {
+            json!({"type": "relay", "ack": true})
+        } else {
+            json!({"type": "relay"})
+        };
+        proto::write_msg(&mut relay.inner, &header)
             .await
             .map_err(|e| io::Error::other(e.to_string()))?;
+        if ack {
+            let answer =
+                tokio::time::timeout(RELAY_ACK_WAIT, proto::read_msg(&mut relay.inner)).await;
+            let answer = match answer {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(e)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("the agent did not say whether the stream was opened: {e}"),
+                    ));
+                }
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the agent did not say in time whether the stream was opened",
+                    ));
+                }
+            };
+            if answer.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    brief(error_message(&answer), BRIEF),
+                ));
+            }
+        }
         Ok(boxed(relay))
     }
 }

@@ -7,7 +7,9 @@
 //! answer of the API gives which.
 
 use super::client::{ApiError, Refusal};
-use crate::remote::cluster::{ClusterError, Pod, PodFailure, PodShape, Terminated, Waiting};
+use crate::remote::cluster::{
+    ClusterError, Pod, PodFailure, PodList, PodShape, Terminated, Waiting,
+};
 use crate::remote::machine::reason;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -352,6 +354,36 @@ pub struct PodEvent {
     pub message: String,
     pub count: i64,
     pub last_ms: i64,
+}
+
+/// Whether the pod's object states the user id its containers run as,
+/// at the level of the pod. One that does not is read with the id 0 in
+/// its shape, which says nothing of the id it runs as. A pod with no
+/// object (the tests' host processes) is as it was planned.
+pub fn states_uid(pod: &Pod) -> bool {
+    pod.object.as_deref().is_none_or(|object| {
+        object
+            .pointer("/spec/securityContext/runAsUser")
+            .and_then(Value::as_u64)
+            .is_some_and(|uid| u32::try_from(uid).is_ok())
+    })
+}
+
+/// C18: whether a list of the backend's pods shows that no pod runs as
+/// `uid`. A list that is not complete, or that holds a pod that does
+/// not state its user id, does not answer the question: the error says
+/// why.
+pub fn uid_shown_unused(listed: &PodList, uid: u32) -> Result<bool, &'static str> {
+    if !listed.complete {
+        return Err("the cluster's list of pods is not complete: no user id is shown unused by it");
+    }
+    if !listed.pods.iter().all(states_uid) {
+        return Err(
+            "the cluster has a pod of this backend that does not state its user id: no user \
+             id is shown unused while it is there",
+        );
+    }
+    Ok(!listed.pods.iter().any(|pod| pod.shape.uid == uid))
 }
 
 /// The events of a list, the latest first.

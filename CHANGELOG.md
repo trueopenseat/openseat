@@ -8,6 +8,138 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: builds and checks as one (stage 6, pieces 6.1-D2 and 6.1-D3; C18, C37, C49, C58)
+
+- **One store of the user ids of `build_uids`.** The probe pods of the
+  protections and the check pods of the images take their ids where
+  builds take theirs: by a file `uid-<n>` in the Hub's
+  `kubernetes-envs/`, written whole or not at all, whose holder is here
+  `check:<process>:<what>`. A build and a check never run as the same
+  id. Two Hub processes never take the same id at the same moment;
+  giving ids back is safe within one Hub process only, which is what
+  release 1 runs (piece 6.3 closes this for more). An id is given back when its check
+  is over and a complete list of the cluster shows no pod running as it;
+  the housekeeping gives back the id of a check that was given up, once
+  its pod is shown gone, and never the id of a check that runs. The ids
+  the Hub kept in its memory for the probes are gone.
+- **A probe pod's directories** are removed once a look shows the pod
+  gone, not when its delete call returned; until then the housekeeping
+  keeps them.
+- **A build runs in an examined image.** A build's pod names the image
+  its check pod examined, must report that image's id and the AppArmor
+  label an instance's pod must report, and an image that was not
+  examined, is built for another platform or is not usable is refused
+  with `backend.image_missing`, `backend.image_wrong_platform` or
+  `backend.image_unusable`.
+- **`survives_hub_restart`** stays pending for builds, and says why: a
+  Hub that starts anew ends the pods a build left and removes its tree.
+- Check pods are not counted in `max_instances` and `max_memory`; they
+  have no row.
+- **Room that comes back.** The room in `max_instances` and
+  `max_memory` of a maintenance pod, or of a build's pod, that was
+  deleted and not yet gone is given back by the housekeeping once a
+  look shows the pod gone; it was kept until the Hub restarted, and a
+  removal that kept failing could fill the backend
+  (`node.at_capacity`). A build's room is given back once its pods are
+  gone, also while its tree cannot be removed yet.
+- **A tree waits for its maintenance pod.** A directory is not removed
+  while the maintenance pod that emptied it is not shown gone:
+  `remove_space` and the removal of an environment answer the error
+  and are tried again. A build's tree is removed only once no pod runs
+  as the build's id.
+- A pod of the backend that states no user id of its own leaves every
+  id of `build_uids` held until it is gone.
+- The examiner's housekeeping (the admission rules, the check pods
+  past their time) is done in every round, also when the rest of the
+  housekeeping fails or waits.
+- The test of cut lists and of an unreachable API
+  (`remote_machine`) no longer rests on how soon a connection notices
+  that its pod is gone, and shows that a cut list that lacks a row's
+  pod closes no row.
+
+### The `kubernetes` kind: files and environments (stage 6, piece 6.1-D3; C10, C18, C29, C30, C31, C40, C55)
+
+- **Environments are built by build pods.** `prepare` on a `kubernetes`
+  backend builds an environment in place, under `envs/<key>.<claim>`: one
+  pod for each command of the restore, in the image of the key, as a user
+  id of `build_uids`, with the tree and its own log directory mounted and
+  nothing else. The Hub writes the project into a scratch directory
+  inside the tree, reads each command's exit from the cluster, counts
+  `builds.timeout` itself, and passes the output on from the log file.
+  A finished environment is returned without a pod. A content type's own
+  build steps are refused (`plan.tool_unavailable`), a hold for replacing
+  too; package versions are not chosen on this kind.
+- **Finishing.** The agent has a new request, `finish` (`what:
+  "environment"`, `path`, `remove`, the three limits), answered
+  `finished` with the counts or `error` with the code
+  `agent.finish_failed` and a `refusal` (`content`, `limit`, `io`,
+  `no_space`). It removes the build's scratch and makes stage 1's checks
+  in the tree it has mounted. The Hub then reads the tree itself, no link
+  followed, and compares the counts; the result is written to the pod's
+  row (`remote_instances.finish`) before the pod or a directory is
+  deleted. An agent that does not answer is replaced by a maintenance
+  pod. `finish` for a run's output is not built yet and is answered
+  `agent.finish_failed`.
+- **Maintenance pods.** `openseat-agent --maintain empty <dir>` and
+  `--maintain finish-environment <dir> <limits> [<name>...]` are what a
+  maintenance pod runs: the agent's image as the writer's user id, one
+  directory mounted, no network, no secret, nothing pushed to it. The Hub
+  starts one only when it may not remove a tree itself, or when an agent
+  did not finish; at most four at once and one for a space; recorded with
+  the new row kind `maintenance`, compared with their plan, and deleted
+  by the housekeeping when a stopped Hub left them.
+- **A space's directories** are made by the Hub (`2770`, the volume's
+  group) and removed by it; `remove_space` and the removal of an
+  environment can be repeated.
+- **A directory the node made** for a pod whose directory was missing is
+  removed once that pod is deleted; one that cannot be removed is logged
+  and never mounted.
+- **Logs** of instances and builds are read by opening the file again
+  for each look, and a symbolic link in a log's place is not followed.
+- **The agent opens the application's socket without following a link**
+  put at its name (S5 C74).
+- **A pod is gone when a fresh look shows it gone.** After the delete
+  of a build's pod or a maintenance pod the Hub looks it up by name and
+  uid for up to two minutes. Until it is gone its tree and its space's
+  directories stay and its user id is held; the call ends with
+  `deploy.in_progress` and the housekeeping finishes the removal. The
+  housekeeping now also puts right every build's note that no call works
+  on, and gives back a held user id that no note names.
+- **Build user ids** are claimed by a file `uid-<n>` in
+  `kubernetes-envs/` that is written whole or not at all and names its
+  holder; an id that a pod of the cluster runs as is not taken. A range
+  that is used up refuses the build with `node.at_capacity`.
+- **Capacity.** A build (one place for all of its pods) and a
+  maintenance pod count in the backend's `max_instances` and
+  `max_memory`, as instances do.
+- **One space at a time.** Deleting a space ends a running build of its
+  environment (`deploy.cancelled`) and waits for every other call with a
+  pod of the space; two calls never run two maintenance pods of one
+  space.
+- **The finishing has a limit**: what is left of `builds.timeout` and
+  ten minutes more, the start of a maintenance pod included; past it the
+  build fails with `restore.timeout`. When the agent does not answer,
+  the build's pod is deleted and seen gone before the maintenance pod
+  starts, and the result is in the maintenance pod's row. A result that
+  the row does not take fails the build. An environment the Hub may not
+  remove is emptied as a build user id taken for that pod.
+- **The agent says whether a relay reached the application.** Its report
+  has `relay_ack: true`; a Hub that sends `ack: true` in the header of a
+  `relay` stream is answered `relay_result` with `ok`, and on a refusal
+  the code `agent.app_unreachable`, before any byte flows. The Hub asks
+  whenever the agent offers it, so a connection to an application that
+  is not there fails as refused and is no stream that only ends. Without
+  `ack` the stream is as before.
+- The agent refuses `.` and `..` as names to remove in `finish` and in
+  `--maintain finish-environment`, and gives a mode to an entry through
+  a descriptor of the entry itself, never through a link put at its
+  name.
+- Not run on a cluster yet. `tests/cluster/kubernetes/files-tests.sh`
+  shows, on one, what the tests on one host cannot: another user id's
+  closed files, the kubelet's directory, a log read on a second node, a
+  pod that still writes after its delete, and the claim by a hard link.
+  The environment suites pass through build pods on the tests' cluster of
+  host processes; through real pods they are owed with the Hub's image.
 ### The `kubernetes` kind: images and protections (stage 6, piece 6.1-D2; C18, C19, C20, C28, C41, C46, C47, C49, C57, C58, C62)
 
 - **The protections are established, and the refusal of content is

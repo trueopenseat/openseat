@@ -57,6 +57,9 @@ pub struct Faults {
     pub lose_next_create_answer: bool,
     /// Every call fails as an API that cannot be reached.
     pub unavailable: bool,
+    /// Every `get` of a pod by its name fails as an API that cannot be
+    /// reached, while the lists are answered.
+    pub fail_get: bool,
     /// Lists are cut: `complete` is false.
     pub incomplete_lists: bool,
     /// The pod is admitted with a container the plan lacks.
@@ -80,9 +83,33 @@ pub struct Faults {
     /// The status of a pod does not show the end of its application: the
     /// cluster has not seen it yet.
     pub hide_exits: bool,
+    /// A delete is accepted and the pod is not gone: it is shown as being
+    /// deleted, and its processes run on, for this long (a pod in its
+    /// grace, or on a node that does not answer). `get` and the lists
+    /// show it until then; [`HostPodCluster::vanish`] ends it sooner.
+    pub linger_deleted: Option<Duration>,
     /// The image id every pod's status names for its application (C58):
     /// a host pod has no image, and names none unless told to.
     pub image_id: Option<String>,
+}
+
+/// Whether every thread of the process `pid` is stopped (the state `T`
+/// in its `stat`), or the process is gone.
+fn all_threads_stopped(pid: u32) -> bool {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return true;
+    };
+    tasks.flatten().all(|task| {
+        match std::fs::read_to_string(task.path().join("stat")) {
+            // The state follows the command's name, which is in
+            // parentheses and may hold any character.
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('T')),
+            // A thread that ended meanwhile.
+            Err(_) => true,
+        }
+    })
 }
 
 struct Entry {
@@ -171,6 +198,11 @@ impl HostPodCluster {
         ))
     }
 
+    /// The agent's program: what a maintenance pod runs as its command.
+    pub fn agent_program(&self) -> &std::path::Path {
+        &self.agent
+    }
+
     pub fn set_faults(&self, f: Faults) {
         lock(&self.state).faults = f;
     }
@@ -199,19 +231,33 @@ impl HostPodCluster {
 
     /// Stops a pod's agent without ending it, as a frozen node does: it
     /// answers nothing until [`HostPodCluster::resume_agent`].
+    /// Stops a pod's agent, and returns when it has stopped. The signal
+    /// is taken by one thread of the agent when that thread next runs;
+    /// until every thread has stopped, another may still answer a
+    /// request, so whoever goes on at once would find an agent that
+    /// answers once more.
     pub fn pause_agent(&self, name: &str) {
-        self.signal_agent(name, rustix::process::Signal::STOP);
+        let Some(pid) = self.signal_agent(name, rustix::process::Signal::STOP) else {
+            return;
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !all_threads_stopped(pid) && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
     }
 
     pub fn resume_agent(&self, name: &str) {
         self.signal_agent(name, rustix::process::Signal::CONT);
     }
 
-    fn signal_agent(&self, name: &str, signal: rustix::process::Signal) {
-        let pid = lock(&self.state).pods.get(name).and_then(|e| e.agent_pid);
-        if let Some(p) = pid.and_then(|p| rustix::process::Pid::from_raw(p as i32)) {
+    /// Sends a signal to a pod's agent. The agent's process id, if it
+    /// has one.
+    fn signal_agent(&self, name: &str, signal: rustix::process::Signal) -> Option<u32> {
+        let pid = lock(&self.state).pods.get(name).and_then(|e| e.agent_pid)?;
+        if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
             let _ = rustix::process::kill_process(p, signal);
         }
+        Some(pid)
     }
 
     /// Adds a container to a pod that runs, as an ephemeral container
@@ -516,7 +562,7 @@ impl Cluster for HostPodCluster {
     ) -> BoxFuture<'a, std::result::Result<Option<Pod>, ClusterError>> {
         Box::pin(async move {
             let s = lock(&self.state);
-            if s.faults.unavailable {
+            if s.faults.unavailable || s.faults.fail_get {
                 return Err(ClusterError::Unavailable("the API does not answer".into()));
             }
             if s.faults.hide_pods {
@@ -574,6 +620,32 @@ impl Cluster for HostPodCluster {
                         return Err(ClusterError::Changed);
                     }
                     Some(_) => {}
+                }
+                if let Some(linger) = s.faults.linger_deleted {
+                    // Accepted, and not gone: the pod is shown as being
+                    // deleted until its time is over.
+                    let Some(e) = s.pods.get_mut(name) else {
+                        return Ok(());
+                    };
+                    if !e.pod.deleting {
+                        e.pod.deleting = true;
+                        let (state, name, uid) =
+                            (self.state.clone(), name.to_owned(), e.pod.uid.clone());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(linger).await;
+                            let entry = {
+                                let mut s = lock(&state);
+                                match s.pods.get(&name) {
+                                    Some(e) if e.pod.uid == uid => s.pods.remove(&name),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(e) = entry {
+                                let _ = tokio::task::spawn_blocking(move || destroy(&e)).await;
+                            }
+                        });
+                    }
+                    return Ok(());
                 }
                 s.pods.remove(name)
             };

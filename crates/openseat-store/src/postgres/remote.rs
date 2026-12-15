@@ -213,6 +213,10 @@ impl RemoteRepo for PgStore {
                 )
                 .bind(*code)
                 .bind(reason),
+                RemoteChange::Finished { result } => sql("UPDATE remote_instances SET finish = $1
+                     WHERE finish IS NULL AND
+                       id = $2 AND member_id = $3 AND owner_epoch = $4 AND state <> 'closed'")
+                .bind(result),
                 RemoteChange::Stopping { reason, detail } => {
                     sql("UPDATE remote_instances SET state = 'stopping',
                         reason = COALESCE($1, reason),

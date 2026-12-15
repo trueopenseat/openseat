@@ -495,6 +495,24 @@ impl Hub {
         Ok(s)
     }
 
+    /// Opens a `relay` stream that asks for the agent's answer before
+    /// data, and reads it: the stream when the application's socket was
+    /// opened, the agent's refusal otherwise.
+    pub async fn open_relay_acked(&mut self) -> io::Result<Result<MuxStream, Map<String, Value>>> {
+        let mut s = self.control.open_stream().await?;
+        proto::write_msg(&mut s, &json!({"type": "relay", "ack": true}))
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let answer = proto::read_msg(&mut s)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        if answer.get("ok").and_then(Value::as_bool) == Some(true) {
+            Ok(Ok(s))
+        } else {
+            Ok(Err(answer))
+        }
+    }
+
     /// Whether the connection has ended, within `within`: the control
     /// stream reads to its end.
     pub async fn ended(&mut self, within: Duration) -> bool {

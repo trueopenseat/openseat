@@ -26,6 +26,10 @@ pub const ERR_VERSION: &str = "agent.version";
 pub const ERR_LAUNCHER_MISSING: &str = "agent.launcher_missing";
 pub const ERR_NOT_READY: &str = "agent.not_ready";
 pub const ERR_FINISH_FAILED: &str = "agent.finish_failed";
+/// In the answer to a `relay` stream opened with `ack`: the application's
+/// socket could not be opened (it is not there, is no socket, or is a
+/// link, which is never followed).
+pub const ERR_APP_UNREACHABLE: &str = "agent.app_unreachable";
 
 #[derive(Debug)]
 pub enum ProtoError {
