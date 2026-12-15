@@ -33,7 +33,8 @@
 #   read back;
 # * whatever ends the script (its last line, a failed case that stops it,
 #   an unset variable, INT, TERM, HUP) runs the same last step, which puts
-#   back everything that is still owed;
+#   back everything that is still owed; a signal that comes while it puts
+#   back is ignored, so that it finishes;
 # * each object that is put back is read again and held against the saved
 #   copy (it is there, with the same `spec`); a label is put back to
 #   exactly what it was (a label that was not there is removed);
@@ -265,7 +266,11 @@ finish() {
     local status=$?
     [ -z "$finished" ] || return 0
     finished=1
-    trap - EXIT INT TERM HUP
+    # A signal that comes now must not end the script before everything
+    # is put back, nor end a `kubectl` that puts something back: ignored
+    # signals stay ignored in the commands the script runs.
+    trap - EXIT
+    trap '' INT TERM HUP
     while [ -n "$owed" ]; do
         settle_newest || true
     done

@@ -31,12 +31,14 @@ expect() { # case, whether it held (0), what was seen
     if [ "$2" -eq 0 ]; then ok "$1"; else bad "$1" "$3"; fi
 }
 
-for tool in jq sed grep sort mktemp; do
+for tool in jq sed grep sort mktemp sleep; do
     command -v "$tool" >/dev/null 2>&1 || { echo "FAIL setup: $tool is not in PATH"; exit 1; }
 done
 top=$(mktemp -d)
 trap 'rm -rf "$top"' EXIT
 jq_path=$(command -v jq)
+# The real one: the script's own pauses get one that does not wait.
+sleep_path=$(command -v sleep)
 
 # --- The stand-in for kubectl ------------------------------------------------------
 mkdir -p "$top/bin"
@@ -69,6 +71,16 @@ kind_of() { # a kind as it is written, to the one name the files use
 }
 path_of() { printf '%s/obj/%s.%s.%s.json' "$state" "$1" "$2" "$3"; }
 changed() { printf '%s\n' "$*" >>"$state/calls"; }
+# The first object that is put back after the script was sent a signal
+# takes a second, and the script is sent the signal of `kill-in-restore`
+# meanwhile, once.
+slow_and_signalled() {
+    if [ -r "$state/kill-in-restore" ] && [ -e "$state/killed" ] && [ ! -e "$state/killed-again" ]; then
+        : >"$state/killed-again"
+        kill -s "$(cat "$state/kill-in-restore")" "$(cat "$state/script-pid")"
+        "$OPENSEAT_FAKE_SLEEP" 1
+    fi
+}
 case "${words[0]:-}" in
     exec)
         if [ "${1:-}" = sh ]; then
@@ -118,6 +130,7 @@ case "${words[0]:-}" in
     apply)
         changed "apply $file"
         [ -z "${OPENSEAT_FAKE_APPLY_FAILS:-}" ] || { echo "error: the server is gone" >&2; exit 1; }
+        slow_and_signalled
         kind=$(kind_of "$("$jq" -r '.kind' "$file")")
         name=$("$jq" -r '.metadata.name' "$file")
         scope=$("$jq" -r '.metadata.namespace // "_"' "$file")
@@ -203,7 +216,8 @@ digest() { # directory
 with_fake() { # directory, then a command
     local dir=$1
     shift
-    OPENSEAT_FAKE_STATE=$dir OPENSEAT_FAKE_JQ=$jq_path PATH="$top/bin:$PATH" "$@"
+    OPENSEAT_FAKE_STATE=$dir OPENSEAT_FAKE_JQ=$jq_path OPENSEAT_FAKE_SLEEP=$sleep_path \
+        PATH="$top/bin:$PATH" "$@"
 }
 
 # --- The parts: saving, putting back, a label, a failure -----------------------------
@@ -307,7 +321,8 @@ fi
 run_script() { # directory, then variables as `env` takes them
     local dir=$1
     shift
-    OPENSEAT_FAKE_STATE=$dir OPENSEAT_FAKE_JQ=$jq_path PATH="$top/bin:$PATH" \
+    OPENSEAT_FAKE_STATE=$dir OPENSEAT_FAKE_JQ=$jq_path OPENSEAT_FAKE_SLEEP=$sleep_path \
+        PATH="$top/bin:$PATH" \
         OPENSEAT_TEST_HUB_POD=hub/rel-0 OPENSEAT_TEST_RELEASE=rel OPENSEAT_TEST_CONTENT_NS=content \
         OPENSEAT_TEST_SETTLE=0 env "$@" bash "$script" >"$dir/out" 2>&1 &
     echo $! >"$dir/script-pid"
@@ -349,6 +364,24 @@ for signal in TERM HUP INT; do
             "status $status; $(diff <(printf '%s\n' "$sound") <(digest "$c") | tr '\n' ' '); $(tail -n 3 "$c/out" | tr '\n' ' ')"
     done
 done
+
+# A second signal while the first object is being put back: the script
+# goes on and puts back the rest. A cluster of its own: a script that
+# is ended there leaves a stand-in behind that still writes.
+for signal in TERM HUP INT; do
+    c=$top/twice-$signal
+    new_cluster "$c"
+    echo networkpolicy >"$c/kill-when"
+    echo TERM >"$c/kill-signal"
+    echo "$signal" >"$c/kill-in-restore"
+    run_script "$c"
+    status=$?
+    [ -e "$c/killed-again" ] && [ "$status" -ne 0 ] && grep -q '^SUMMARY: ' "$c/out" &&
+        ! grep -q 'RESTORE FAILED' "$c/out" && [ "$(digest "$c")" = "$sound" ]
+    expect "$signal while the script puts back after TERM: it puts back everything all the same" $? \
+        "status $status; $(diff <(printf '%s\n' "$sound") <(digest "$c") | tr '\n' ' '); $(tail -n 3 "$c/out" | tr '\n' ' ')"
+done
+c=$top/whole
 
 new_cluster "$c"
 run_script "$c" OPENSEAT_FAKE_APPLY_FAILS=1
