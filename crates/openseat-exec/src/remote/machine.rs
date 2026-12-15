@@ -2738,6 +2738,32 @@ impl Remote {
         .await
     }
 
+    /// Whether the pod of `id` is shown gone by a fresh `get` (C18): the
+    /// cluster has no pod of its name, or the pod of that name is not the
+    /// one its row knows (another pod that took the name is not the old
+    /// one). A row that knows no pod's UID proves nothing of a pod that
+    /// is there. That a delete call returned says nothing: a pod in its
+    /// grace, or on a node that does not answer, is still there and may
+    /// still write.
+    pub async fn shown_gone(&self, id: &InstanceId) -> Result<bool> {
+        let sh = &self.sh;
+        let name = super::cluster::pod_name(id.as_str());
+        let pod = sh
+            .cluster
+            .get(&name)
+            .await
+            .map_err(|e| unavailable(e.to_string()))?;
+        let Some(pod) = pod else {
+            return Ok(true);
+        };
+        Ok(match sh.records.get(id).await? {
+            Some(row) if row.backend == sh.cfg.backend => {
+                row.pod_uid.as_deref().is_some_and(|uid| uid != pod.uid)
+            }
+            _ => false,
+        })
+    }
+
     /// The streams the agent of a pod opens by itself (a build's
     /// connections to the package proxy), from its current connection:
     /// given once for each connection, `None` after.

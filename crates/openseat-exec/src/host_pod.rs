@@ -80,6 +80,11 @@ pub struct Faults {
     /// The status of a pod does not show the end of its application: the
     /// cluster has not seen it yet.
     pub hide_exits: bool,
+    /// A delete is accepted and the pod is not gone: it is shown as being
+    /// deleted, and its processes run on, for this long (a pod in its
+    /// grace, or on a node that does not answer). `get` and the lists
+    /// show it until then; [`HostPodCluster::vanish`] ends it sooner.
+    pub linger_deleted: Option<Duration>,
 }
 
 struct Entry {
@@ -567,6 +572,32 @@ impl Cluster for HostPodCluster {
                         return Err(ClusterError::Changed);
                     }
                     Some(_) => {}
+                }
+                if let Some(linger) = s.faults.linger_deleted {
+                    // Accepted, and not gone: the pod is shown as being
+                    // deleted until its time is over.
+                    let Some(e) = s.pods.get_mut(name) else {
+                        return Ok(());
+                    };
+                    if !e.pod.deleting {
+                        e.pod.deleting = true;
+                        let (state, name, uid) =
+                            (self.state.clone(), name.to_owned(), e.pod.uid.clone());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(linger).await;
+                            let entry = {
+                                let mut s = lock(&state);
+                                match s.pods.get(&name) {
+                                    Some(e) if e.pod.uid == uid => s.pods.remove(&name),
+                                    _ => None,
+                                }
+                            };
+                            if let Some(e) = entry {
+                                let _ = tokio::task::spawn_blocking(move || destroy(&e)).await;
+                            }
+                        });
+                    }
+                    return Ok(());
                 }
                 s.pods.remove(name)
             };

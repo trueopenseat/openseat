@@ -261,6 +261,19 @@ async fn a_request_that_waits_and_an_open_stream_count_as_under_way() {
     };
     until("the request is counted", || link.busy() == 1).await;
     assert_eq!(link.open_streams(), 0, "a request is no relayed stream");
+    // The agent says whether it reached the application before a stream
+    // is given out: with nothing at the socket there is none, and none
+    // is counted.
+    let refused = link.open_relay().await.expect_err("no application");
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    assert_eq!((link.busy(), link.open_streams()), (1, 0));
+    let app = tokio::net::UnixListener::bind(r.dir.path().join("app.sock")).unwrap();
+    let _app = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = app.accept().await {
+            held.push(s);
+        }
+    });
     let relay = link.open_relay().await.expect("a stream");
     assert_eq!((link.busy(), link.open_streams()), (2, 1));
     assert_eq!(asking.await.unwrap(), Err(LinkError::Timeout));
