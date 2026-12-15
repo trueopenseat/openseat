@@ -79,6 +79,10 @@ const STOP_GRACE_MS: u64 = 1000;
 /// the status shows the application's container ended.
 const STATUS_LOOK: Duration = Duration::from_secs(2);
 const ENDED_WORD_WAIT: Duration = Duration::from_secs(2);
+/// How long the pod's status is waited for after a workload that ended
+/// before every probe had answered: a busy node shows a container's end
+/// seconds after the launcher said it.
+const STATUS_WAIT_CUT_SHORT: Duration = Duration::from_secs(20);
 
 /// Whether a pod is a check pod, by its label.
 pub fn is_check_pod(pod: &Pod) -> bool {
@@ -1059,7 +1063,14 @@ impl PodRunner {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // The pod's own status: the application's end and its image.
-        let settle = tokio::time::Instant::now() + Duration::from_secs(5);
+        // A workload that ended before every probe answered was ended by
+        // someone: the status, which says by whom, is waited for longer.
+        let wait = if run.answers.len() < expected {
+            STATUS_WAIT_CUT_SHORT
+        } else {
+            Duration::from_secs(5)
+        };
+        let settle = tokio::time::Instant::now() + wait;
         loop {
             // A look that got no answer is tried again: the status is what
             // tells a container ended for its memory from a probe that

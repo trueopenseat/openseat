@@ -58,9 +58,13 @@ changed:
   Hub waited the probe's whole time limit for a word that could not come.
   The pod's status is read while it waits. Where the look at the status
   after that wait got no answer, `resource_limits` was left pending and
-  every start of content refused; the look is tried again. A probe pod
-  asks for 200 m of CPU, and a start deletes the check pods an
-  interrupted start of the same Hub left.
+  every start of content refused; the look is tried again, and what was
+  seen instead of an answer is in the reason. A backend whose instances
+  are pods starts nothing while a protection is not probed, so the Hub
+  now probes such a backend again while any protection is pending, and
+  not only the required ones: before, it stayed that way until the Hub
+  was started anew. A probe pod asks for 200 m of CPU, and a start
+  deletes the check pods an interrupted start of the same Hub left.
 - **The first administrator in a cluster.** `hub.initAdmin.enabled`
   installs the release with the Hub at no replica and a Job that runs
   `openseat-hub init-admin`; the one-time password is the last line of

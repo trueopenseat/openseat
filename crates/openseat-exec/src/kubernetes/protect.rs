@@ -2242,9 +2242,26 @@ pub async fn probe_pods(
                 )
             }
         } else {
+            // What was seen instead, for whoever reads why: the launcher's
+            // word of the workload's end and the container's end in the
+            // pod's status.
+            let word = match run.and_then(|r| r.ended) {
+                Some((Some(code), _)) => format!("the workload ended with {code}"),
+                Some((None, Some(signal))) => format!("the workload was ended by signal {signal}"),
+                Some((None, None)) => "the workload ended".to_owned(),
+                None => "the launcher said nothing of the workload's end".to_owned(),
+            };
+            let status = match run.and_then(|r| r.terminated.as_ref()) {
+                Some(t) => format!(
+                    "the pod's status shows its container ended with {} (`{}`)",
+                    t.code,
+                    crate::remote::link::brief(&t.reason, 32)
+                ),
+                None => "the pod's status did not show its container's end".to_owned(),
+            };
             (
                 ProbeOutcome::NotAttempted,
-                "the probe gave no answer".to_owned(),
+                format!("the probe gave no answer: {word}; {status}"),
             )
         };
         found.attempts.push(check(

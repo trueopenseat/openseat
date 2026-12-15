@@ -1360,6 +1360,16 @@ has each):
     count the mount as a problem where those rules are in force is not
     decided. Everything else of `check` passed on the cluster, and each
     fault `check-tests.sh` makes was named.
+*   **The probe of the memory limit sometimes gives no answer.** At
+    three establishments of about fifteen (two of the Hub, one of
+    `check`) `resource_limits` was left pending with "instances-a-memory:
+    the probe gave no answer", on a busy node; the next establishment
+    showed it partial as designed. The kind starts no content while a
+    protection is pending. The Hub now probes a backend of pods again
+    while any of its protections is pending, and the reason says what
+    was seen in place of the answer; why the answer is missing was not
+    found. A `check` that meets it reports the probe as not attempted and
+    asks to be run again.
 *   **A build's download that ends with nothing said.** Ten builds in a
     row failed with the tool's "tunnel error: unexpected end of file" in
     the five minutes after the Hub's pod had been killed (not stopped)

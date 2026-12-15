@@ -468,11 +468,23 @@ fn probe_again(
 /// The protections a backend is probed again for while one is pending:
 /// the required ones, with `distinct_identity` and `fs_isolation`, which
 /// decide whether the backend is unprotected (C50) whatever `require` says.
-fn watched(required: &[Protection]) -> Vec<Protection> {
+///
+/// A backend whose instances are pods starts no content at all while a
+/// protection is not probed, whatever `require` names (`every`): there
+/// every protection is watched. A cluster showed why: the probe of the
+/// memory limit gave no answer at one start in four, `resource_limits`
+/// was required by nobody and so never probed again, and every start of
+/// content was refused until the Hub was started anew.
+fn watched(required: &[Protection], every: bool) -> Vec<Protection> {
     let mut watched = required.to_vec();
-    for protection in [Protection::DistinctIdentity, Protection::FsIsolation] {
-        if !watched.contains(&protection) {
-            watched.push(protection);
+    let more: &[Protection] = if every {
+        &Protection::ALL
+    } else {
+        &[Protection::DistinctIdentity, Protection::FsIsolation]
+    };
+    for protection in more {
+        if !watched.contains(protection) {
+            watched.push(*protection);
         }
     }
     watched
@@ -595,6 +607,7 @@ async fn establish_at_start(
     backends: &Arc<Backends>,
     observer: &Arc<crate::safeguards::Observer>,
     apart: &HashSet<String>,
+    of_pods: &HashSet<String>,
 ) {
     // Each backend starts from what its last recorded check decided, so a
     // probe that fails now keeps a protection found missing before.
@@ -645,7 +658,10 @@ async fn establish_at_start(
                 result.is_ok(),
             )
             .await;
-        let required = watched(&crate::state::config_protections(&named.required));
+        let required = watched(
+            &crate::state::config_protections(&named.required),
+            of_pods.contains(&name),
+        );
         let result = result.map_err(|e| e.message);
         let Some(again) = probe_again(&result, &required) else {
             continue;
@@ -1179,7 +1195,7 @@ async fn build_app(
         // run elsewhere are made, and neither probed nor asked for their
         // images, which would each be pods of a cluster and minutes.
         let apart = left_apart(&config, opening);
-        establish_at_start(&backends, &observer, &apart).await;
+        establish_at_start(&backends, &observer, &apart, &of_pods(&config)).await;
         record_images(&backends, &store, &apart).await;
         let signer: Arc<dyn Signer> = Arc::new(keys.signer());
         let mut options = DispatchOptions::from_config(&config.dispatch, &config.limits);
@@ -2544,6 +2560,18 @@ mod tests {
         // every minute: the admission rules are due every five minutes,
         // which an hourly clean-up alone would not keep.
         assert_eq!(of_pods(&config), HashSet::from(["k8s".to_owned()]));
+        // And the ones of which every protection is probed again while it
+        // is pending: such a backend starts nothing meanwhile.
+        let required = [Protection::FsIsolation];
+        assert!(watched(&required, true).contains(&Protection::ResourceLimits));
+        assert_eq!(watched(&required, true).len(), Protection::ALL.len());
+        assert_eq!(
+            watched(&required, false),
+            [Protection::FsIsolation, Protection::DistinctIdentity]
+        );
+        let limits_pending = answer(Protection::ResourceLimits, ProbeOutcome::NotAttempted);
+        assert!(probe_again(&Ok(limits_pending.clone()), &watched(&required, true)).is_some());
+        assert!(probe_again(&Ok(limits_pending), &watched(&required, false)).is_none());
         const {
             assert!(
                 PODS_PASS.as_secs() * 5
