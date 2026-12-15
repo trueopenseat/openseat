@@ -1234,6 +1234,13 @@ runs' trees, is probed again too.
     told apart from one the shim ended, and is read as `timed_out`: that
     reading blames the limit, not the content. Where Podman's times
     cannot be read, the limit is never believed and the status decides.
+    A run that ended by `TERM` or `KILL` at or after its moving deadline
+    (see [cluster.md](./cluster.md#the-moving-deadline-of-a-run)) ended at
+    the deadline: the deadline is the one the Hub wrote into the file
+    beside the run's socket, which the run cannot change, and the end is
+    Podman's time of it, carried to the clock from boot (1 second is
+    allowed between the two). Where Podman's time of the end cannot be
+    read, only an exit record that is read and says so makes it one.
     One the Hub stopped is `stopped`. Status 251 is the watch of the
     run's trees (above): `run.output_too_large`, unless the exit record
     is read and says that the limit did not end the run; then it is a

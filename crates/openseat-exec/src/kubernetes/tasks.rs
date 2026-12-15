@@ -780,6 +780,7 @@ impl Ctx<'_> {
                 cap_eff: Some(super::kind::NO_CAPABILITIES.to_owned()),
                 apparmor: (profile != super::pod::RUNTIME_DEFAULT).then(|| profile.to_owned()),
                 mounts: Some(expected),
+                ..Expected::default()
             },
             content: Some(Arc::new(content)),
         })

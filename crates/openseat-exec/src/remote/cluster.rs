@@ -46,7 +46,20 @@ pub struct Expected {
     pub readonly_root: Option<bool>,
     pub no_new_privs: Option<bool>,
     pub cap_eff: Option<String>,
+    /// The AppArmor label the agent must report (C49 (5)). For a
+    /// `Localhost` profile, its name; for the runtime's default, the label
+    /// the establish probe recorded on the backend.
     pub apparmor: Option<String>,
+    /// Whether the label stacked with `unconfined`
+    /// (`<label>//&unconfined`) is the same profile: so it is for a
+    /// `Localhost` profile, and never for a recorded label, which every
+    /// later pod must report exactly.
+    pub apparmor_stacked: bool,
+    /// The mode the agent must report beside the label (`enforce`).
+    pub apparmor_mode: Option<String>,
+    /// The application image's id, as the image's check pod recorded it
+    /// (C58): the pod's status must name the same, or the image changed.
+    pub image_id: Option<String>,
     /// The mounts the report must list, each with its owner, group and
     /// mode; `None` leaves the mounts unchecked.
     pub mounts: Option<Vec<ExpectedMount>>,
@@ -303,6 +316,56 @@ pub trait Cluster: Send + Sync + 'static {
             Err(e) => vec![format!("the pod that was sent cannot be read: {e}")],
         }
     }
+}
+
+impl Expected {
+    /// C49 (5): whether a reported label and mode are the expected ones.
+    /// `Err` says what was reported instead.
+    pub fn apparmor_is(&self, label: Option<&str>, mode: Option<&str>) -> Result<(), String> {
+        let Some(want) = &self.apparmor else {
+            return Ok(());
+        };
+        let label = label.unwrap_or("");
+        let same = label == want
+            || (self.apparmor_stacked
+                && label
+                    .strip_suffix(APPARMOR_STACKED)
+                    .is_some_and(|l| l == want));
+        if !same {
+            return Err(format!(
+                "the AppArmor label `{}` and not `{want}`",
+                brief_label(label)
+            ));
+        }
+        match &self.apparmor_mode {
+            Some(m) if mode.unwrap_or("") != m => Err(format!(
+                "the AppArmor mode `{}` and not `{m}`",
+                brief_label(mode.unwrap_or(""))
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// C58: whether the pod's status names another image than the one
+    /// that was examined. A status that names none yet says nothing.
+    pub fn image_changed(&self, reported: Option<&str>) -> Option<String> {
+        match (&self.image_id, reported) {
+            (Some(want), Some(got)) if want != got => Some(format!(
+                "the node reports the image `{}`, and the image that was examined is `{want}`",
+                brief_label(got)
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// What AppArmor appends to a label that is stacked with `unconfined`.
+pub const APPARMOR_STACKED: &str = "//&unconfined";
+
+/// A label as the agent reported it, for a reason's detail: at most 128
+/// characters, none of them a control character.
+fn brief_label(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(128).collect()
 }
 
 /// The pod's name for an instance.

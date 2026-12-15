@@ -2280,6 +2280,62 @@ fn a_probe_writes_its_answer_to_the_file_it_is_given() {
     assert_eq!(refused.status.code(), Some(1), "a link is not followed");
 }
 
+/// [Stage 6, C46, C49] The probes of a content pod: several in one
+/// command, an answer each; the processes `/proc` shows; a child signalled
+/// by its parent; and a probe that only `KILL` ends early.
+#[test]
+fn a_sequence_of_probes_answers_each_and_stay_is_ended_only_by_kill() {
+    let output = Command::new(&*SHIM)
+        .args(["probe", "seq", "procs", "+", "signal", "+", "limits"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(
+        lines[0].starts_with(r#"{"probe":"procs","count":"#),
+        "{text}"
+    );
+    assert!(lines[0].contains(r#""name":"#), "{text}");
+    assert!(
+        lines[1].starts_with(r#"{"probe":"signal","term":{"target":"TERM","ok":true}"#),
+        "{text}"
+    );
+    assert!(lines[1].contains(r#""ended_by":15"#), "{text}");
+    assert!(lines[2].starts_with(r#"{"probe":"limits""#), "{text}");
+    // A sequence in a sequence, an empty part and no probe are refused.
+    for bad in [
+        &["probe", "seq"][..],
+        &["probe", "seq", "procs", "+"],
+        &["probe", "seq", "seq", "procs"],
+        &["probe", "stay", "61"],
+    ] {
+        let status = Command::new(&*SHIM).args(bad).output().unwrap();
+        assert_eq!(status.status.code(), Some(2), "{bad:?}");
+    }
+    // `stay` does not act on `TERM`; `KILL` ends it.
+    let mut child = Command::new(&*SHIM)
+        .args(["probe", "stay", "30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first = [0u8; 16];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut first)
+        .unwrap();
+    term(child.id());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(child.try_wait().unwrap().is_none(), "TERM ended it");
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
 /// [C140(2)] A watched tree past its limit ends the workload, as the
 /// deadline does, and the shim exits with the tree's status; the log says
 /// why. With a short interval given, no test waits 5 s. Mutation caught:

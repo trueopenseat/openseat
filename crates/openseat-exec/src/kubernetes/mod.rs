@@ -27,15 +27,23 @@
 //! * [`tasks`]: pods that are not instances, made by the same machine: a
 //!   build's pod and the maintenance pod (C29, C40), and the removal of a
 //!   space's directories.
+//! * [`probes`], [`protect`], [`images`], [`identity`] (piece 6.1-D2):
+//!   the probe pods, the protections they establish with the dry-run
+//!   probes of the admission rules and their record (C46), the images'
+//!   check pods (C58), and the user ids of builds (C18).
 
 pub mod build;
 pub mod client;
 pub mod cluster;
 pub mod compare;
 pub mod files;
+pub mod identity;
+pub mod images;
 pub mod kind;
 pub mod mapping;
 pub mod pod;
+pub mod probes;
+pub mod protect;
 pub mod quantity;
 pub mod tasks;
 pub mod uids;

@@ -91,6 +91,101 @@ See the status and the known limitations in the [README](./README.md).
   pod that still writes after its delete, and the claim by a hard link.
   The environment suites pass through build pods on the tests' cluster of
   host processes; through real pods they are owed with the Hub's image.
+### The `kubernetes` kind: images and protections (stage 6, piece 6.1-D2; C18, C19, C20, C28, C41, C46, C47, C49, C57, C58, C62)
+
+- **The protections are established, and the refusal of content is
+  lifted.** A `kubernetes` backend no longer refuses every start: it
+  establishes its protections at its start, and starts content once no
+  protection of the instances' column is pending and neither
+  `fs_isolation` nor `distinct_identity` is missing. It does so with
+  dry runs of pods that each break one admission rule, and with five
+  probe pods of the kind `check`, whose workload is the launcher's
+  `probe` mode: see "The protections, and how they are established" in
+  [docs/kubernetes.md](./docs/kubernetes.md). `resource_limits` is
+  partial on this kind (memory is enforced and a CPU quota is set; the
+  number of processes is the node's).
+- **The network.** A connection that a probe pod could not make counts
+  as refused only beside a positive control: the pod with the network
+  connects to the name service that the pod without it cannot reach, and
+  the Hub itself connects to its own listener, to the cluster's API, to
+  the other pod's agent and to an address of an excluded range. Without
+  its control an attempt is not judged and the protection is pending;
+  "no route" is never a rule's refusal. An excluded range in which the
+  Hub connects to nothing decides nothing and is named in the note beside
+  the backend's protections, as are the ranges beyond the eight a pod
+  tries. `network_policy` is missing where the network plug-in enforces no
+  policy; whether content starts then is the entry's `require`, and with
+  the kind's default nothing starts.
+- **`peer_isolation` rests on the agent's certificate**, not on the
+  network: the Hub refuses another pod's agent offered as an instance's,
+  and a pod that speaks to another pod's agent without the Hub's
+  certificate must be answered nothing. It is present also on a cluster
+  whose network enforces no policy.
+- **A rule that is removed shows within five minutes.** The dry runs are
+  repeated by the housekeeping. When the cluster would make a pod that
+  breaks a rule, `fs_isolation` and `distinct_identity` are missing at
+  once, with the reason "the content namespace is not constrained:
+  whoever can create pods there can read every space's files". Rules
+  that could not be probed three times in a row count as not probed, and
+  both protections are pending. The API server's own refusal of a runtime
+  class that does not exist is not taken as the chart's rule in force.
+- **The volume's root** is probed by a file the Hub writes there
+  (`.openseat-check`, which stays), not by the directory of that name,
+  which exists and opens in every pod.
+- **The record** of what was established carries its inputs in the
+  kind's version text (the cluster's version, a digest of the Hub's
+  version, the backend's entry, the network policies and the ids of the
+  agent's and of every configured image, and the AppArmor label). It is
+  taken at the next start only when every input is unchanged and no
+  answer in it was missing or pending; the images are examined before it
+  is compared, since only a pod shows an image's id. The digest is in the
+  text only when the probe that was recorded answered everything by
+  itself and no case of the AppArmor profile failed: the Hub keeps, for
+  what a probe left pending, the state decided before, and a record made
+  so after an input changed read as settled under the new inputs and was
+  taken at the next start.
+- **AppArmor.** A profile under which a workload cannot signal its own
+  child, or under which the launcher is refused the signal that ends a
+  workload, makes the backend start no content, with
+  `backend.runtime_unavailable` and the reason. A failed case leaves
+  `distinct_identity` pending, so its record is never taken and a Hub
+  that starts again finds the refusal again. The label every pod's
+  agent reports is compared with the expected one: the profile's name in
+  `enforce` mode, or for `runtime-default` the label the probe pods
+  recorded. A pod that reports another is `backend.pod_mutated`, before
+  its environment is sent.
+- **Images** are examined by a check pod that runs the launcher's
+  self-test in the image. The id is the `image` field of the container's
+  status, the same for an index digest and for a platform's digest;
+  `imageID` is not read. An image whose programs the node cannot execute
+  is `backend.image_wrong_platform`, and an image with no interpreter and
+  no tool configured is unusable, since no program of it was executed and
+  its platform is not verified. An instance's pod whose status names
+  another id than the examined one is stopped as `backend.image_changed`;
+  a status that names no image yet is waited for, at a start and when the
+  Hub connects to the pod again, in both cases for the time a start has;
+  then the instance is ended as `backend.runtime_unavailable`.
+- **User ids of builds.** `build_uids` is now handed out one id at a
+  time, never to two pods at once; the probe pods and the images' check
+  pods take theirs from it, never one that an open row of a build or a
+  check pod still in the cluster holds, and an id is free again only when
+  its pod is shown gone.
+- **The launcher's `probe` mode** has `seq` (several probes in one
+  process, an answer each), `procs` (the processes the caller can see),
+  `signal` (whether it can signal its own child), `stay` (a workload
+  that does not act on `TERM`) and `speak` (a line of plain text sent to
+  a listener, and what came back).
+- **Fixed, from the review of piece 6.1-D1:** a database error during a
+  start on a `kubernetes` backend counted as a crash of the application.
+  Only an exit at start and a reason that is the application's count.
+- Check pods have no row; the sweep of pods without a row leaves them
+  alone, and the kind's housekeeping deletes one that is older than 15
+  minutes, also one whose probe was given up half-way.
+- The probe pods of instances and of runs are shaped as a build's (an id
+  of `build_uids`, the agent's image, a read-only directory): what two
+  spaces' own ids and data allow is the conformance cases' on a cluster.
+- Not run on a cluster yet. `tests/cluster/kubernetes/protections-tests.sh`
+  says what to run on one.
 
 ### The images for a cluster (stage 6, piece 6.1-H; C26, C41, C58, C68)
 
@@ -1926,6 +2021,22 @@ schedule. `openseat-hub backup` does not include outputs.
 
 ### Fixed
 
+- On the `podman` backend a run that was stopped at its moving deadline
+  was recorded as a failure with exit code 143 (`run.failed`), not as
+  stopped at its deadline (`lost` with `"detail": "deadline"`): the
+  content was blamed for what the node's silence did. The kind took the end at the
+  deadline only from the shim's exit record, which the Hub cannot read on
+  a real host (the record is the space's file, mode 0640); the tests with
+  the fake runtime, where the record is readable, never showed it, and the
+  conformance case on a real Podman (`RUN-DEADLINE`) first reached the
+  kind with the fix below. The kind now decides it from what is its own:
+  the deadline it wrote into the file beside the run's socket, which the
+  run cannot change, had come when Podman says the container ended, and
+  the container ended by `TERM` or `KILL`. A record that is read and
+  claims the deadline counts as before. Not verified on a real Podman in
+  this change: the case is held with the fake runtime
+  (`a_run_ended_at_its_moving_deadline_reads_so_without_the_shims_record`)
+  and awaits a run of `scripts/podman-tests.sh`.
 - The conformance suite on a real Podman failed its two cases of the moving
   deadline (`ends_a_run_at_its_moving_deadline`, `RUN-DEADLINE`, and
   `ends_an_instance_at_its_moving_deadline`) since the run's case was added

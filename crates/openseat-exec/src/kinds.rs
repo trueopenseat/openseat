@@ -343,6 +343,7 @@ fn kubernetes(
             cluster,
             records,
             space_uids: entry.kubernetes_space_uids(),
+            build_uids: entry.kubernetes_build_uids(),
             images: config.images.clone(),
             hub_uid: rustix::process::getuid().as_raw(),
         },

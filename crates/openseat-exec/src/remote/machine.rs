@@ -73,9 +73,9 @@ pub mod reason {
 /// operator reads beside it, which never is. The two are kept apart from
 /// where the reason is found to the row's two columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Why {
-    code: &'static str,
-    detail: String,
+pub(crate) struct Why {
+    pub(crate) code: &'static str,
+    pub(crate) detail: String,
 }
 
 /// A reason with its detail, the detail cut to what a row holds: part of
@@ -299,6 +299,9 @@ pub fn unknown_pods(pods: &[Pod], rows: &[RemoteInstance], left: &[String]) -> V
     let mut unknown: Vec<UnknownPod> = pods
         .iter()
         .filter(|p| !named.contains(&p.name) && !left.contains(&p.uid))
+        // A check pod has no row by design (C46): the kind's own
+        // housekeeping deletes one that is past its time.
+        .filter(|p| !crate::kubernetes::probes::is_check_pod(p))
         .map(|p| UnknownPod {
             name: p.name.clone(),
             uid: p.uid.clone(),
@@ -409,6 +412,9 @@ struct ConnState {
     /// Connections in a row that the agent accepted and that ended again
     /// before they had lasted the first wait of C52.
     short_lived: u32,
+    /// Since when the pod's status has named no image for its
+    /// application at a reconnection (C58); `None` once it named one.
+    image_unnamed_since: Option<Instant>,
 }
 
 struct Conn {
@@ -1160,8 +1166,31 @@ impl Shared {
                 let compared = match self.check_trust(row, link.report()) {
                     Some(reason) => Err(reason),
                     None => match self.compare_again(row, &link).await {
-                        Compared::Same => Ok(()),
+                        Compared::Same => {
+                            lock(&conn.state).image_unnamed_since = None;
+                            Ok(())
+                        }
                         Compared::Differs(reason) => Err(reason),
+                        // C58: a running pod whose image the node does
+                        // not name is waited for as long as a start waits
+                        // for it, and then ended with a start's reason: a
+                        // pod of which nobody can say what it runs is not
+                        // kept, asked at the back-off for ever.
+                        Compared::ImageUnnamed => {
+                            let since = *lock(&conn.state)
+                                .image_unnamed_since
+                                .get_or_insert_with(Instant::now);
+                            if since.elapsed() < self.cfg.startup_timeout {
+                                link.close();
+                                let said = "the node does not say which image the application \
+                                            runs, so the connection is not used";
+                                return Err(self.refused(conn, &said));
+                            }
+                            Err(why(
+                                reason::RUNTIME_UNAVAILABLE,
+                                "the node did not say which image the application runs",
+                            ))
+                        }
                         // The cluster did not say what the pod is now:
                         // the agent's word alone accepts nothing (C28).
                         // Asked again after the wait.
@@ -1522,7 +1551,21 @@ impl Shared {
             Ok(Some(pod)) => {
                 match differs_from(self.cluster.as_ref(), &pod, row.pod_uid.as_deref(), &sent) {
                     Some(d) => Compared::Differs(why(reason::POD_MUTATED, d)),
-                    None => Compared::Same,
+                    // C58: the image the node runs is the one examined. A
+                    // status that names no image yet says nothing of it:
+                    // the connection is not used, and it is asked again,
+                    // as a start waits for it, and no longer than a start
+                    // does.
+                    None => match sent.expected.image_changed(pod.image_id.as_deref()) {
+                        Some(d) => Compared::Differs(why(reason::IMAGE_CHANGED, d)),
+                        None if sent.expected.image_id.is_some()
+                            && pod.image_id.is_none()
+                            && pod.terminated.is_none() =>
+                        {
+                            Compared::ImageUnnamed
+                        }
+                        None => Compared::Same,
+                    },
                 }
             }
             Ok(None) => Compared::Gone,
@@ -1546,92 +1589,109 @@ impl Shared {
     /// Compares what the agent reports with what was expected of it when
     /// its pod was made (C28, C55), before anything secret is sent.
     fn compare_report(&self, report: &Msg, e: &Expected) -> Option<Why> {
-        let num = |k: &str| report.get(k).and_then(Value::as_u64);
-        let text = |k: &str| report.get(k).and_then(Value::as_str);
-        let flag = |k: &str| report.get(k).and_then(Value::as_bool);
-        let wrong = |what: &str| {
-            Some(why(
-                reason::POD_MUTATED,
-                format!("the agent reports {what}"),
-            ))
-        };
-        if let Some(u) = e.uid
-            && num("uid") != Some(u64::from(u))
-        {
-            return wrong("another user id");
-        }
-        if let Some(g) = e.gid
-            && num("gid") != Some(u64::from(g))
-        {
-            return wrong("another group id");
-        }
-        if let Some(a) = &e.architecture
-            && text("architecture") != Some(a.as_str())
-        {
-            return Some(why(
-                reason::IMAGE_WRONG_PLATFORM,
-                "the agent runs on another architecture",
-            ));
-        }
-        if let Some(r) = e.readonly_root
-            && flag("readonly_root") != Some(r)
-        {
-            return wrong("another root file system mode");
-        }
-        if let Some(n) = e.no_new_privs
-            && flag("no_new_privs") != Some(n)
-        {
-            return wrong("another no-new-privileges setting");
-        }
-        if let Some(c) = &e.cap_eff
-            && text("cap_eff") != Some(c.as_str())
-        {
-            return wrong("other capabilities");
-        }
-        if let Some(a) = &e.apparmor
-            && text("apparmor") != Some(a.as_str())
-        {
-            return wrong("another AppArmor label");
-        }
-        if let Some(want) = &e.mounts {
-            let got = report.get("mounts").and_then(Value::as_array);
-            for m in want {
-                let found = got.and_then(|g| {
-                    g.iter()
-                        .find(|x| x.get("path").and_then(Value::as_str) == Some(m.path.as_str()))
-                });
-                let ok = found.is_some_and(|x| {
-                    x.get("owner_uid").and_then(Value::as_u64) == Some(u64::from(m.owner_uid))
-                        && x.get("owner_gid").and_then(Value::as_u64)
-                            == Some(u64::from(m.owner_gid))
-                        && x.get("mode").and_then(Value::as_str)
-                            == Some(format!("{:04o}", m.mode).as_str())
-                });
-                if !ok {
-                    // The path and the ids are for the operator, in the
-                    // Hub's log; the reason's detail reaches the row and
-                    // the start's error, and names neither (C39).
-                    tracing::warn!(
-                        backend = %self.cfg.backend,
-                        directory = %m.path,
-                        made_as = %format_args!("{}:{} {:04o}", m.owner_uid, m.owner_gid, m.mode),
-                        reported = %found.map_or_else(|| "nothing".to_owned(), ToString::to_string),
-                        "the agent reports a mounted directory that is not as the Hub made it"
-                    );
-                    let detail = format!("the directory {} is not as the Hub made it", m.path);
-                    return Some(why(
-                        reason::VOLUME_MISMATCH,
-                        match &self.cfg.volume_root {
-                            Some(root) => without_volume_paths(&detail, root),
-                            None => detail,
-                        },
-                    ));
-                }
+        report_differs(
+            report,
+            e,
+            self.cfg.volume_root.as_deref(),
+            &self.cfg.backend,
+        )
+    }
+}
+
+/// Compares what an agent reports with what was expected of it when its
+/// pod was made (C28, C49 (5), C55): the reason of §6 and its detail, or
+/// `None` when the report is as expected. `volume_root` is taken out of
+/// the detail (C39); `backend` is for the Hub's log.
+pub(crate) fn report_differs(
+    report: &Msg,
+    e: &Expected,
+    volume_root: Option<&std::path::Path>,
+    backend: &str,
+) -> Option<Why> {
+    let num = |k: &str| report.get(k).and_then(Value::as_u64);
+    let text = |k: &str| report.get(k).and_then(Value::as_str);
+    let flag = |k: &str| report.get(k).and_then(Value::as_bool);
+    let wrong = |what: &str| {
+        Some(why(
+            reason::POD_MUTATED,
+            format!("the agent reports {what}"),
+        ))
+    };
+    if let Some(u) = e.uid
+        && num("uid") != Some(u64::from(u))
+    {
+        return wrong("another user id");
+    }
+    if let Some(g) = e.gid
+        && num("gid") != Some(u64::from(g))
+    {
+        return wrong("another group id");
+    }
+    if let Some(a) = &e.architecture
+        && text("architecture") != Some(a.as_str())
+    {
+        return Some(why(
+            reason::IMAGE_WRONG_PLATFORM,
+            "the agent runs on another architecture",
+        ));
+    }
+    if let Some(r) = e.readonly_root
+        && flag("readonly_root") != Some(r)
+    {
+        return wrong("another root file system mode");
+    }
+    if let Some(n) = e.no_new_privs
+        && flag("no_new_privs") != Some(n)
+    {
+        return wrong("another no-new-privileges setting");
+    }
+    if let Some(c) = &e.cap_eff
+        && text("cap_eff") != Some(c.as_str())
+    {
+        return wrong("other capabilities");
+    }
+    if let Err(other) = e.apparmor_is(text("apparmor"), text("apparmor_mode")) {
+        return wrong(&other);
+    }
+    if let Some(want) = &e.mounts {
+        let got = report.get("mounts").and_then(Value::as_array);
+        for m in want {
+            let found = got.and_then(|g| {
+                g.iter()
+                    .find(|x| x.get("path").and_then(Value::as_str) == Some(m.path.as_str()))
+            });
+            let ok = found.is_some_and(|x| {
+                x.get("owner_uid").and_then(Value::as_u64) == Some(u64::from(m.owner_uid))
+                    && x.get("owner_gid").and_then(Value::as_u64) == Some(u64::from(m.owner_gid))
+                    && x.get("mode").and_then(Value::as_str)
+                        == Some(format!("{:04o}", m.mode).as_str())
+            });
+            if !ok {
+                // The path and the ids are for the operator, in the
+                // Hub's log; the reason's detail reaches the row and
+                // the start's error, and names neither (C39).
+                tracing::warn!(
+                    backend = %backend,
+                    directory = %m.path,
+                    made_as = %format_args!("{}:{} {:04o}", m.owner_uid, m.owner_gid, m.mode),
+                    reported = %found.map_or_else(|| "nothing".to_owned(), ToString::to_string),
+                    "the agent reports a mounted directory that is not as the Hub made it"
+                );
+                let detail = format!("the directory {} is not as the Hub made it", m.path);
+                return Some(why(
+                    reason::VOLUME_MISMATCH,
+                    match volume_root {
+                        Some(root) => without_volume_paths(&detail, root),
+                        None => detail,
+                    },
+                ));
             }
         }
-        None
     }
+    None
+}
 
+impl Shared {
     /// What the agent says by itself on a connection (§4 "Messages"):
     /// `ended` is a hint to look at the pod now (C31), `listener` ends the
     /// instance (C62), `signal_refused` is kept for the operator (C49).
@@ -2066,6 +2126,8 @@ enum Compared {
     Unknown(String),
     /// The cluster answered that there is no pod of that name.
     Gone,
+    /// The pod's status names no image for its application (C58).
+    ImageUnnamed,
 }
 
 enum TrustError {
@@ -2284,7 +2346,8 @@ impl Remote {
             pod_uid: None,
             address: None,
             cert_fingerprint: None,
-            image_id: None,
+            // C58: the id its image was examined with, where it was.
+            image_id: plan.expected.image_id.clone(),
             // The agent starts with the authorities of the plan, so it
             // trusts them already.
             trusted: plan
@@ -2532,8 +2595,32 @@ impl Remote {
         // Nothing secret is sent to a pod that cannot be read.
         loop {
             let found = match sh.cluster.get(&name).await {
+                // C58: an application whose image the node has not named
+                // yet is waited for, as a pod that cannot be read is.
+                Ok(Some(p))
+                    if sent.expected.image_id.is_some()
+                        && p.image_id.is_none()
+                        && p.terminated.is_none()
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(sh.cfg.poll).await;
+                    continue;
+                }
                 Ok(Some(p)) => differs_from(sh.cluster.as_ref(), &p, Some(&uid), &sent)
-                    .map(|d| (reason::POD_MUTATED, d)),
+                    .map(|d| (reason::POD_MUTATED, d))
+                    .or_else(|| {
+                        sent.expected
+                            .image_changed(p.image_id.as_deref())
+                            .map(|d| (reason::IMAGE_CHANGED, d))
+                    })
+                    .or_else(|| {
+                        (sent.expected.image_id.is_some() && p.image_id.is_none()).then(|| {
+                            (
+                                reason::RUNTIME_UNAVAILABLE,
+                                "the node did not say which image the application runs".to_owned(),
+                            )
+                        })
+                    }),
                 Ok(None) => Some((reason::POD_GONE, "the pod disappeared".to_owned())),
                 Err(_) if tokio::time::Instant::now() < deadline => {
                     tokio::time::sleep(sh.cfg.poll).await;
@@ -3136,6 +3223,11 @@ impl Shared {
             .collect();
         for pod in pods.values() {
             if known.contains(&pod.name) || self.cfg.sweep_start.left.contains(&pod.uid) {
+                continue;
+            }
+            // A check pod has no row by design (C46): the kind's own
+            // housekeeping deletes one that is past its time.
+            if crate::kubernetes::probes::is_check_pod(pod) {
                 continue;
             }
             // A row of another state of ours is not an orphan's.

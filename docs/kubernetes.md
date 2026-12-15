@@ -621,20 +621,14 @@ pods are processes of one host.
     (`OOMKilled`) among it; what the agent says is never taken for an
     exit. Readiness probes and requests go through the agent, and the log
     is read from the volume.
-*   **Not yet.** Runs
-    are refused; images are listed as not examined; and no protection is
-    probed, so every protection is shown as pending (for instances,
-    `survives_hub_restart` alone is established, from the rows) and the
-    backend meets none of the requirements of its `require` (by default
-    `fs_isolation`, `peer_isolation`, `network_policy` and
-    `survives_hub_restart`). A protection that is pending does not by
-    itself stop a start, so the kind refuses content itself: while its
-    protections are not established, a start on a `kubernetes` backend
-    is refused with `isolation.protection_missing` and the words "starts
-    no content yet", and so is the build of an environment. `openseat-hub check` does not look at a
-    `kubernetes` backend yet: it reports the entry as "not examined
-    yet", which is no fault of the configuration and does not make
-    `check` fail.
+*   **Not yet.** Runs are refused. `openseat-hub check` does not look at a
+    `kubernetes` backend yet: it reports the entry as "not examined yet",
+    which is no fault of the configuration and does not make `check` fail.
+*   **Protections** are established with probe pods and dry runs; see
+    [the protections](#the-protections-and-how-they-are-established)
+    below. Until they are, a start on a `kubernetes` backend is refused
+    with `isolation.protection_missing`, and so is the build of an
+    environment.
 *   **An image** is one of `[[images]]`, named by its name or its
     reference. A reference that `[[images]]` does not hold is refused as
     `backend.image_missing`, also one by digest.
@@ -653,6 +647,195 @@ pods are processes of one host.
     is refused with `node.at_capacity`, and so is a removal that needs a
     maintenance pod; the removal is tried again by the housekeeping. A
     pod that was deleted and is still there counts until it is gone.
+
+### The protections, and how they are established
+
+At its start, and again when `openseat-hub check --again` asks, the Hub
+establishes what the cluster enforces. Nothing is taken from the
+configuration: each answer is an attempt that was made.
+
+**Dry runs.** The Hub sends the API server a pod that breaks no rule, and
+then that pod with one thing broken, each as a server-side dry run
+(`dryRun=All`), so that no pod is made: a user id outside `space_uids` and
+`build_uids`, root, another group, another image, a service account
+token, a secret as a volume or in the environment, a host path, the whole
+shared volume or another directory of it, a host namespace, a capability,
+privilege escalation, another seccomp or AppArmor profile, a shared
+process namespace, `hostUsers`, a runtime class and others. The good pod
+must be admitted and every other refused. If the cluster would have made
+one of them, `fs_isolation` and `distinct_identity` are **missing** at
+once, in every column, with the reason "the content namespace is not
+constrained: whoever can create pods there can read every space's
+files" and the rule that is not in force. The dry runs are repeated every
+five minutes while the Hub runs, so a rule that is removed shows within
+that time, and one that is put back likewise. An API that does not answer
+keeps the last answer for three probes (a quarter of an hour); after
+that the rules count as not probed, `fs_isolation` and
+`distinct_identity` are pending, and no content is started until a probe
+answers again. Some rules are not probed: the one on ephemeral
+containers, which the Hub has no right to try; `supplementalGroupsPolicy`;
+and the one on runtime classes wherever the API server itself refuses the
+probe's class as one it does not have (`RuntimeClass ... not found`),
+which it does with or without the rule. `openseat-hub check` lists such
+an attempt as not made.
+
+**Probe pods.** With the rules in force the Hub makes five pods of the
+kind `check` (the label `openseat.io/kind: check`): two shaped as
+instances, one without and one with the network; two as builds, at once,
+under two user ids; one as a run. Each is a content pod in every respect:
+the same containers, the same security settings, the same admission, the
+agent's image as its application's. Its workload is the launcher, which
+is in every pod, in its `probe` mode, and the answers are read from the
+pod's log on the volume. A probe pod is compared with its plan as a pod
+of content is, and one that differs gives no answer; its environment is
+empty, so it never holds a secret; it has no row in the database; it is
+deleted when it is done, with the directory `envs/check-<id>` and the log
+the Hub made for it. The user ids come from `build_uids`, and none is
+used by two pods at once: a check pod is given no id that an open row of
+a build holds, or that a check pod the cluster still has runs as (one of
+a Hub that ended, of another replica, or of a probe that was given up).
+A check pod that a Hub left behind is deleted by the housekeeping after
+15 minutes; the sweep of pods without a row leaves check pods alone. The
+Hub also writes one small file at the volume's root, `.openseat-check`,
+and leaves it there: it is what no pod may be able to open.
+
+**What a probe pod is not.** All five run under ids of `build_uids`, with
+the agent's image and one read-only directory of their own
+(`envs/check-<id>`). The pods "shaped as instances" and "as a run" are so
+in their network label and in what they attempt, not in their user id or
+their mounts: no probe pod runs under a space's id from `space_uids`, and
+none has a writable data directory. What an instance's pod of two spaces
+can do to one another with their own ids and data is tried by the
+conformance cases on a cluster (`protections::check_all`), not here; the
+attempt on the user id says so in `check`.
+
+What each protection rests on:
+
+| Protection | The attempts |
+|---|---|
+| `fs_isolation` | The dry runs; in each pod: the marker in its own directory is read (the control), the marker in another pod's directory and the Hub's marker at the volume's root cannot be opened, nothing is written to its read-only directory or to the image's root, and no user namespace can be made. No directory is a target: the directories above a pod's mount exist in every pod, made by the runtime, and open. |
+| `distinct_identity` | The dry runs; each pod runs as the planned user id, sees only its own container's processes (never the agent's), and cannot open the memory or the environment of its container's first process. Two builds run under two ids. |
+| `peer_isolation` | The certificate. The Hub, offered another pod's agent as an instance's, refuses it; and each pod speaks to another pod's agent in plain text, without the Hub's certificate, and must be answered nothing (a TLS alert, or a closed connection). A pod that cannot even connect to the agent, while the Hub is connected to it, was refused before the certificate. |
+| `network_policy` | A pod with the network connects to the cluster's name service (the control); a pod without it cannot. No pod connects to a listener of the Hub's own, to another pod's agent, to the cluster's API, or into a range the policy excludes. |
+| `resource_limits` | A workload that takes twice its memory is ended (tried). The container's control group has a CPU quota (read from `cpu.max`, not tried; none is **missing**, one that cannot be read is said). Always **partial**: the number of processes is bounded only by the node's own setting, which the Hub cannot read and a pod cannot set; the reason says how many processes a probe held. |
+| `survives_hub_restart` | Follows from the rows for instances. Pending for builds and runs, which this release does not make as pods. |
+
+A protection is **present** when every attempt on it was refused,
+**missing** when one succeeded, and **pending** when one could not be
+made or judged (a probe pod that did not start, a control that failed).
+
+**A connection that fails is a refusal only beside a positive control**:
+a time-out or "connection refused" is also what an address gives where
+nothing listens, with or without rules. Each attempt names its control in
+`check`:
+
+| The attempt | Its control |
+|---|---|
+| The name service, from a pod without the network | The pod with the network connects to the same address. If it cannot, no pod is known to have a network, and every attempt on the network is not judged. |
+| A listener the Hub opens for the probe | The Hub connects to it itself, at the address the pods are given. What stops the pod, the content namespace's rules or a policy on the Hub's own pods, is not told apart. |
+| Another pod's agent | The Hub connects to that agent's address again, as the pods try it. |
+| The cluster's API (its service address) | The Hub connects to it. |
+| An excluded range | A listener that answers the Hub and lies in the range (its own, the agent, the API); else the metadata address `169.254.169.254:80` if the range holds it, or the range's first address on port 443, if the Hub itself connects there. |
+
+Without its control an attempt that failed is listed as **not judged**.
+An error that says the pod had no route or no such address
+(`ENETUNREACH` and the like) is never a rule's refusal. One case decides
+no column: an excluded range in which the Hub itself connects to nothing.
+Nothing is known to listen there, so a pod that cannot connect shows no
+rule, and none is shown missing; the attempt is listed as not judged, the
+range is named in the sentence beside the backend's protections (`check`,
+`openseat admin status`), and a pod that does connect there makes
+`network_policy` missing. A pod tries at most eight ranges; the others
+are named in the same sentence. The design's control run with the rules
+removed for a check's own labels is not made: the chart's rules apply to
+every pod of the namespace.
+
+**What stops content.** While a protection of the instances' column is
+pending, the backend starts no content (`isolation.protection_missing`
+and what is open, or `backend.runtime_unavailable` when a probe pod could
+not run): nothing would have examined the cluster. `fs_isolation` or
+`distinct_identity` missing stops it too. `network_policy` is missing on
+a cluster whose network plug-in enforces no policy, while `peer_isolation`
+is present there, by the certificate; whether content starts then is the
+entry's `require`, and with the default, which names `network_policy`,
+nothing starts.
+
+**The AppArmor profile** is tried in the same pods. A workload must be
+able to signal its own child, and the launcher must be able to end a
+workload that does not act on `TERM`; if either is refused, the profile
+does not let content run as it must, and the backend starts no content
+and says so (`backend.runtime_unavailable`, with the profile's name). A
+case that failed also leaves `distinct_identity` pending in every column,
+so what was established is never taken from the record: a Hub that
+starts again probes again, and refuses again for as long as the profile
+fails. A stop whose workload did not block `TERM` shows nothing and
+leaves the column pending.
+Every pod's agent reports the label it runs under. For a named profile
+the expected label is the profile's name in `enforce` mode (the form
+stacked with `unconfined` is the same profile). For `runtime-default`
+the runtime has its own name for its profile: the label the probe pods
+report is recorded, all of them must report the same, and every later
+pod must report exactly it. A pod that reports another label is deleted
+before it is given its environment, as `backend.pod_mutated`.
+
+**The record.** What was established is recorded with what it was
+established for: the Hub's version, the cluster's version, the backend's
+entry (namespace, claim, images, profile, ranges of user ids, base
+definition and the rest), the network policies of the content namespace
+as the API holds them, and the ids of the agent's image and of every
+configured image as the nodes report them. The next start takes the
+record, and makes no probe pod, only if every one of those is unchanged
+and no answer in it was missing or pending; the dry runs are made at
+every start whatever the record says. An image's id is known only from a
+pod, so the images are examined (a check pod each, as before the first
+start in any case) before the record is compared; while nothing is
+decided of an image, or no pod has shown the agent's image, no record is
+taken and none that is made then can be taken later. The record's key is the kind's version text,
+for instance `kubernetes v1.37.0; inputs 3f9a...; apparmor
+openseat-content-1 (enforce)`. The `inputs` part is there only when the
+probe that was recorded answered everything by itself and no case of the
+AppArmor profile failed. For what a probe left pending the Hub keeps the
+state decided before, so that its safeguards do not lift on a probe that
+failed; such a record has no `inputs` part and is never taken, whatever
+its states read.
+
+What the probes cannot show is said plainly: a range where nothing
+answers the Hub (above); what a space's own id and data would allow
+(above); and that another process's memory cannot be opened stands in for
+an attempt to trace it.
+
+### How an image is examined
+
+An image is examined by a check pod whose application container is the
+image and whose workload is the launcher's self-test: it runs each
+configured interpreter and tool with `--version`.
+
+*   **The id** of an image is the `image` field of that container's
+    status, which for a reference by digest is the image's config digest
+    (`sha256:` and 64 hexadecimal digits). It is the same for an index
+    digest and for a platform's manifest digest of one image, and does
+    not depend on what the node pulled before; `imageID`, which does, is
+    never read. A container runtime that writes something else into that
+    field is not supported: the image is shown as not examined.
+*   **Another architecture.** The cluster pulls a manifest of another
+    architecture without complaint. The self-test then cannot execute
+    the image's programs (exec format error), and the image is unusable
+    with `backend.image_wrong_platform`. The launcher that runs the
+    self-test is the node's own program whatever the image is, so its
+    answer alone says nothing of the image: an image with no interpreter
+    and no tool configured gives it nothing of the image to execute, and
+    is **unusable**, with "its platform was not verified". Configure at
+    least one interpreter or tool of every image.
+*   **Later pods.** An instance's pod is expected to report the id its
+    image was examined with. A pod whose status names another is stopped
+    as `backend.image_changed`. A status that names no image yet is
+    waited for, at a start and when the Hub connects to the pod again,
+    for as long as a start may take; a pod that names none by then is
+    stopped as `backend.runtime_unavailable`.
+
+Images are examined once for each start of the Hub, when it records its
+images or compares the record of its protections, and again by
+`check --again`. Listing images starts no pod.
 
 ### A directory the Hub did not make
 
@@ -858,3 +1041,14 @@ volume as the Hub's user. See the head of the script for what it needs.
 What needs the Hub itself in the cluster (the environment suites through
 real build pods, the finishing, a pod that stays while it is deleted,
 the count of builds in the limits, a refused relay) it lists as skipped, with what to run.
+`tests/cluster/kubernetes/protections-tests.sh` looks at a Hub the chart
+installed on a cluster with the AppArmor profile loaded and both images
+there: the protections `openseat admin status` shows, that no check pod is
+left, that removing the admission policy's binding makes `fs_isolation`
+and `distinct_identity` missing within the housekeeping's interval and
+that putting it back makes them present again, that the probes' marker
+is at the volume's root and no content pod can open it, that a pod of the
+content namespace gets no answer from another pod's agent, and, when two
+entries of `[[images]]` name one image by its index and by its platform's
+digest, that both show one id. It has not been run on a cluster yet. See the head
+of the script.

@@ -484,6 +484,42 @@ pub struct EndNotes {
     pub seen_kills: u64,
     /// The run's time limit, when the note has it.
     pub timeout: Option<Duration>,
+    /// The moving deadline the Hub wrote for the run had come when Podman
+    /// says its container ended ([`moving_deadline_came`]).
+    pub deadline_came: bool,
+}
+
+/// Whether the moving deadline `at` (seconds on the clock that counts
+/// from boot, as the Hub wrote it into the run's deadline file) had come
+/// when the container finished, by the Hub's own clocks: Podman's
+/// `FinishedAt` is a time of day, so it is carried to the clock from boot
+/// by how long ago it is now. The shim ends the run at the first second
+/// that is not before the deadline, so the end is never before it; a
+/// time of day that was set in between may move the end by what it was
+/// set by, and [`LIMIT_TOLERANCE`] is allowed for the two readings.
+/// `None` for the end (Podman's time cannot be read) is no deadline.
+pub fn moving_deadline_came(
+    at: u64,
+    finished: Option<i128>,
+    wall_now: i128,
+    boot_now: Duration,
+) -> bool {
+    let Some(finished) = finished else {
+        return false;
+    };
+    let ago = (wall_now - finished).max(0);
+    let finished_boot = boot_now.as_nanos() as i128 - ago;
+    finished_boot + LIMIT_TOLERANCE.as_nanos() as i128 >= i128::from(at) * 1_000_000_000
+}
+
+/// The moving deadline in the run's Hub socket directory `dir`, when the
+/// Hub wrote one there: only the Hub's user makes or changes that file.
+fn written_deadline(dir: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(dir.join(DEADLINE_FILE)).ok()?;
+    match openseat_shim::exec::parse_deadline_file(&text)? {
+        (openseat_shim::exec::DeadlineClock::Boottime, at) => Some(at),
+        (openseat_shim::exec::DeadlineClock::Monotonic, _) => None,
+    }
 }
 
 /// How much shorter than its limit Podman's own measure of a run may be
@@ -507,7 +543,10 @@ pub const LIMIT_TOLERANCE: Duration = Duration::from_secs(1);
 ///     or with the shim's claim of the deadline. Where Podman's times
 ///     cannot be read, the limit is never believed and the status decides;
 ///     (a run the shim ended at its moving deadline is [`RunEnd::Deadline`],
-///     after this and before 3.);
+///     after this and before 3.: it ended by `TERM` or `KILL`, and either
+///     the deadline the Hub wrote for it had come by then, on the Hub's
+///     own clock, or the record claims so; on a real host the Hub cannot
+///     read the record, and its own file decides);
 /// 3.  stopped by the Hub: the Hub asked, and the status is 143 or 137 or
 ///     the record names a signal that the status carries;
 /// 4.  ended for a tree past its limits: the shim's status 251, unless
@@ -559,10 +598,12 @@ pub fn run_end(
         return without(RunEnd::TimedOut);
     }
     // The moving deadline (C112): the shim ended it at the deadline file's
-    // time, which the Hub keeps on its own clock; a claim of the record
-    // alone, read with the status the kill gives.
-    if claim.is_some_and(|c| c.moved_deadline)
-        && ended.deadline
+    // time. The file is the Hub's own, and the run cannot change it: an
+    // end by the kill's status at or after its time is the deadline's.
+    // The record is mostly unreadable (as above), so it cannot be what
+    // decides; where it is read, its claim counts as before, with the
+    // status the kill gives.
+    if (notes.deadline_came || (claim.is_some_and(|c| c.moved_deadline) && ended.deadline))
         && (matches!(code, Some(143 | 137)) || signalled.is_some())
     {
         return without(RunEnd::Deadline);
@@ -1733,6 +1774,19 @@ impl PodmanBackend {
             limit: self.has_note_file(run.run_id, LIMIT).await,
             seen_kills: seen.max(noted),
             timeout: note.as_ref().map(|n| Duration::from_millis(n.timeout_ms)),
+            deadline_came: written_deadline(&self.host.trees.run_h.join(run.instance_id.as_str()))
+                .is_some_and(|at| {
+                    let boot = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+                    moving_deadline_came(
+                        at,
+                        found.state.finished_at.as_deref().and_then(epoch_nanos),
+                        now_nanos(),
+                        Duration::new(
+                            u64::try_from(boot.tv_sec).unwrap_or(0),
+                            u32::try_from(boot.tv_nsec).unwrap_or(0),
+                        ),
+                    )
+                }),
         };
         let ended = run_end(&found, claims, notes);
         if note.is_some() {
@@ -2593,6 +2647,50 @@ mod tests {
                 exit_code: None
             }
         );
+        // No record read, as on a real host: the Hub's own deadline file
+        // and Podman's end decide, with a kill's status only.
+        let came = EndNotes {
+            deadline_came: true,
+            ..limit
+        };
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), None, came),
+            RunStatus::Ended {
+                end: RunEnd::Deadline,
+                exit_code: None
+            }
+        );
+        assert_eq!(
+            run_end(&exited(3, false, SHORT), None, came),
+            RunStatus::Ended {
+                end: RunEnd::Failed,
+                exit_code: Some(3)
+            }
+        );
+        assert_eq!(
+            run_end(&exited(143, false, SHORT), None, limit),
+            RunStatus::Ended {
+                end: RunEnd::Failed,
+                exit_code: Some(143)
+            }
+        );
+    }
+
+    /// [C112] The Hub's deadline had come when the container ended: the
+    /// end, a time of day, is carried to the clock from boot by how long
+    /// ago it is; an end before the deadline, or one not read, is none.
+    #[test]
+    fn the_moving_deadline_is_compared_with_the_end_on_the_clock_from_boot() {
+        const S: i128 = 1_000_000_000;
+        let (wall_now, boot_now) = (5_000 * S, Duration::from_secs(1_000));
+        // Ended 10 s ago, at second 990 from boot.
+        let finished = Some(wall_now - 10 * S);
+        assert!(moving_deadline_came(990, finished, wall_now, boot_now));
+        assert!(moving_deadline_came(700, finished, wall_now, boot_now));
+        assert!(moving_deadline_came(991, finished, wall_now, boot_now));
+        assert!(!moving_deadline_came(992, finished, wall_now, boot_now));
+        assert!(!moving_deadline_came(4_000, finished, wall_now, boot_now));
+        assert!(!moving_deadline_came(1, None, wall_now, boot_now));
     }
 
     /// [4.3-H, C139(6)] How a run's container ended, decided from Podman's

@@ -13,22 +13,22 @@
 //! What later pieces build answers `Unsupported` here, with the piece in
 //! the message: environments as build pods and the spaces' directories
 //! (6.1-D3), runs (6.2-A). The probes of the protections and the images'
-//! check pods are piece 6.1-D2's: until then every protection but
-//! `survives_hub_restart` is `Pending`. A pending protection does not
-//! stop a start (the set of backends refuses one that is missing or
-//! partial, and lets a pending one through), so the kind refuses content
-//! itself: `start` on a cluster is refused (`not_established`) while a
-//! protection of the instances' column is pending. Piece 6.1-D2 lifts the
-//! refusal by establishing the protections; nothing here changes then.
+//! check pods are in `protect`, `probes` and `images`: until `establish`
+//! has run every protection but `survives_hub_restart` is `Pending`. A
+//! pending protection does not stop a start (the set of backends refuses
+//! one that is missing or partial, and lets a pending one through), so
+//! the kind refuses content itself: `start` on a cluster is refused
+//! (`not_established`) while a protection of the instances' column is not
+//! established.
 
 use super::client::ApiClient;
 use super::cluster::KubeCluster;
 use super::pod::{Content, Mount, PodKind, Settings};
 use crate::backend::{
     Backend, BoxFuture, BoxStream, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
-    Environments, Established, FileWork, FoundImage, HubSocketPlace, ImageUse, InstanceRef,
-    LastEstablished, ListedInstance, ListenMode, Location, LogSink, Output, ProbeResult,
-    Protection, ProtectionReport, ReplaceCheck, RunRef, Status, Storage,
+    Environments, FileWork, FoundImage, HubSocketPlace, ImageUse, InstanceRef, LastEstablished,
+    ListedInstance, ListenMode, Location, LogSink, Output, ProbeResult, ReplaceCheck, RunRef,
+    Status, Storage,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::{mark_not_started, mark_start_no_crash, unsupported_here};
@@ -39,8 +39,7 @@ pub use crate::remote::machine::without_volume_paths;
 use crate::remote::machine::{Remote, RemoteConfig, reason, reason_of};
 use crate::remote::records::{Holders, RemoteRecords};
 use crate::set::Records;
-use openseat_types::api::images::ImageState;
-use openseat_types::config::{ImageConfig, InterpretersConfig};
+use openseat_types::config::ImageConfig;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::helper_protocol::ProbeCheck;
 use openseat_types::id::{BuildId, InstanceId, SpaceId};
@@ -64,7 +63,7 @@ pub const KIND: &str = "kubernetes";
 pub const DIR_MODE: u32 = 0o2770;
 
 /// No capabilities at all, as `/proc/self/status` writes them.
-pub(super) const NO_CAPABILITIES: &str = "0000000000000000";
+pub(crate) const NO_CAPABILITIES: &str = "0000000000000000";
 
 /// What a real cluster needs beside the machine.
 pub struct OnCluster {
@@ -73,6 +72,8 @@ pub struct OnCluster {
     /// (the store's `container_uids`, C18).
     pub records: Arc<dyn Records>,
     pub space_uids: (u32, u32),
+    /// `build_uids` (C18): the ids of builds, and of the probe pods.
+    pub build_uids: (u32, u32),
     /// `[[images]]`: a spec names its image by one of these.
     pub images: Vec<ImageConfig>,
     /// The user the Hub runs as: the owner of every directory it makes.
@@ -100,6 +101,9 @@ pub struct KubernetesBackend {
     version: Mutex<Option<String>>,
     /// Builds and the work on the volume (piece 6.1-D3).
     work: super::tasks::Work,
+    /// The protections and the images (piece 6.1-D2). `None` over the
+    /// tests' host pods unless a test gives one ([`Self::examined_by`]).
+    examiner: Option<super::protect::Examiner>,
 }
 
 impl std::fmt::Debug for KubernetesBackend {
@@ -132,7 +136,7 @@ fn not_yet(what: &str, piece: &str) -> Error {
 
 /// The architecture as the agent reports it, for the entry's
 /// `architecture`.
-pub(super) fn reported_architecture(configured: &str) -> String {
+pub(crate) fn reported_architecture(configured: &str) -> String {
     match configured {
         "amd64" => "x86_64".to_owned(),
         "arm64" => "aarch64".to_owned(),
@@ -456,9 +460,11 @@ impl OnCluster {
                 no_new_privs: Some(true),
                 cap_eff: Some(NO_CAPABILITIES.to_owned()),
                 // The runtime's default profile has the runtime's name
-                // for it, which the Hub does not know.
+                // for it, which the probes record: `start` sets what a
+                // pod must report (C49 (5)), and its image's id (C58).
                 apparmor: (profile != super::pod::RUNTIME_DEFAULT).then(|| profile.to_owned()),
                 mounts: Some(expected),
+                ..Expected::default()
             },
             content: Some(Arc::new(content)),
         })
@@ -484,6 +490,7 @@ impl KubernetesBackend {
         cfg.volume_root = Some(layout.data_dir().to_owned());
         let for_logs = layout.clone();
         let cluster: Arc<dyn Cluster> = on.cluster.clone();
+        let examiner = super::protect::Examiner::on_cluster(&on, &layout, &creds, &cfg);
         let remote = Remote::new(cfg, cluster, records, holders, creds, move |id| {
             log_dir(&for_logs, id).join(openseat_agent::logs::LOG_NAME)
         });
@@ -499,6 +506,7 @@ impl KubernetesBackend {
                 crate::env::BuildSlots::new(1),
                 openseat_types::config::KUBERNETES_BUILD_UIDS,
             ),
+            examiner: Some(examiner),
         }
     }
 
@@ -566,7 +574,23 @@ impl KubernetesBackend {
             observe: false,
             relays: Mutex::default(),
             version: Mutex::default(),
+            examiner: None,
         }
+    }
+
+    /// The same kind with protections and images that are established as
+    /// on a cluster, by the examiner a test gives.
+    #[cfg(feature = "host-pod")]
+    #[must_use]
+    pub fn examined_by(mut self, examiner: super::protect::Examiner) -> Self {
+        self.examiner = Some(examiner);
+        self
+    }
+
+    /// The protections and the images of this backend, where they are
+    /// established.
+    pub fn examiner(&self) -> Option<&super::protect::Examiner> {
+        self.examiner.as_ref()
     }
 
     pub fn remote(&self) -> &Remote {
@@ -627,8 +651,13 @@ impl KubernetesBackend {
     /// says so, so that the instance is stopped and no crash is counted.
     async fn start_error(&self, id: &InstanceId, mut error: Error) -> Error {
         error.message = without_volume_paths(&error.message, self.layout.data_dir());
-        let not_a_crash = reason_of(error.code).is_some_and(|why| !reason::counts_as_crash(why));
-        if !not_a_crash {
+        // A crash is said by a reason that counts as one, or is the
+        // instance's own exit at its start. Anything else (a reason of
+        // the cluster, a database that failed, a stop beside the start)
+        // is no crash of the application, and the row says the rest.
+        let crash = error.code == ErrorCode::InstanceExitedAtStart
+            || reason_of(error.code).is_some_and(reason::counts_as_crash);
+        if crash {
             return error;
         }
         match self.remote.records().get(id).await {
@@ -641,66 +670,33 @@ impl KubernetesBackend {
     /// Why this backend starts no content now, if it does not (C13, C19).
     /// A protection that is `Pending` is not refused by the set of
     /// backends, which lets a start through while a probe is under way;
-    /// here nothing has probed at all, and content would run on a cluster
-    /// nobody examined. So the kind refuses by itself while a protection
-    /// of the instances' column is pending. Piece 6.1-D2 establishes the
-    /// protections with its probes, and this refusal ends with the last
-    /// pending one; the tests' host pods run no content of anyone and are
-    /// not refused.
+    /// here, before `establish` has run, nothing has probed at all, and
+    /// content would run on a cluster nobody examined. So the kind refuses
+    /// by itself while a protection of the instances' column is not
+    /// established; the tests' host pods without an examiner run no
+    /// content of anyone and are not refused.
     fn not_established(&self) -> Option<Error> {
-        if matches!(self.mode, Mode::Cluster(_)) {
-            let pending: Vec<&str> = self
-                .declared()
-                .protections
-                .iter()
-                .filter(|report| matches!(report.instances, Established::Pending { .. }))
-                .map(|report| report.protection.as_str())
-                .collect();
-            if !pending.is_empty() {
-                return Some(mark_not_started(Error::new(
-                    ErrorCode::IsolationProtectionMissing,
-                    format!(
-                        "the `kubernetes` kind starts no content yet: its protections ({}) \
-                         are not established, and this version has no probes that establish \
-                         them (piece 6.1-D2)",
-                        pending.join(", ")
-                    ),
-                )));
-            }
-        }
-        None
+        // Established by piece 6.1-D2's probes: what is missing, pending
+        // or stopped by the AppArmor profile is said there.
+        self.examiner.as_ref()?.protect.refusal()
     }
 
-    /// The declarations of §1. The probes are piece 6.1-D2's: until they
-    /// exist nothing but what follows from the rows is established.
+    /// The declarations of §1: what the probes established, and until
+    /// they have run nothing but what follows from the rows.
     fn declared(&self) -> Capabilities {
-        let pending = Established::Pending {
-            reason: "this version does not probe a `kubernetes` backend's protections yet"
-                .to_owned(),
+        // What the probes established (piece 6.1-D2); over the tests' host
+        // pods without an examiner nothing probes, and nothing but what
+        // follows from the rows is established.
+        let protections = match &self.examiner {
+            Some(examiner) => examiner.protect.protections(),
+            None => super::protect::all_pending(
+                "the tests' host pods are not probed for their protections",
+            ),
         };
-        let lasting = Established::Derived {
-            from: "pods are the cluster's, and their rows are in the database".to_owned(),
-        };
-        // What follows from the rows follows for what has rows: this
-        // piece records instances. Builds and runs are pods of later
-        // pieces (6.1-D3, 6.2-A), and nothing is derived for them yet.
-        let protections = Protection::ALL
-            .into_iter()
-            .map(|protection| ProtectionReport {
-                protection,
-                instances: if protection == Protection::SurvivesHubRestart {
-                    lasting.clone()
-                } else {
-                    pending.clone()
-                },
-                builds: pending.clone(),
-                runs: pending.clone(),
-            })
-            .collect();
-        let platforms = match &self.mode {
-            Mode::Cluster(on) => on.images.iter().map(|i| i.reference.clone()).collect(),
-            #[cfg(feature = "host-pod")]
-            Mode::HostPods(_) => Vec::new(),
+        // The platform is the image: the ids the check pods reported.
+        let platforms = match &self.examiner {
+            Some(examiner) => examiner.images.ids(),
+            None => Vec::new(),
         };
         // C50, §2 "Sizes": the agent's container is in every pod, and its
         // memory counts in `max_memory`.
@@ -715,11 +711,21 @@ impl KubernetesBackend {
             listen_modes: vec![ListenMode::Tcp],
             warning: None,
             // C20: ownership on the volume is a fact, not a protection.
+            // C47: and what the probes of the network did not show.
             note: Some(
-                "every space's files on the shared volume belong to the Hub's user and the \
-                 volume's group; what keeps spaces apart is that a pod mounts only its own \
-                 directories"
-                    .to_owned(),
+                [
+                    Some(
+                        "every space's files on the shared volume belong to the Hub's user \
+                         and the volume's group; what keeps spaces apart is that a pod \
+                         mounts only its own directories"
+                            .to_owned(),
+                    ),
+                    self.examiner.as_ref().and_then(|e| e.protect.note()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("; "),
             ),
             location: Location::Remote,
             storage: Storage::Volume,
@@ -769,7 +775,10 @@ impl Backend for KubernetesBackend {
         if let Some(refused) = self.not_established() {
             return Err(refused);
         }
-        let plan = self.pod_plan(&spec).await?;
+        let plan = match &self.examiner {
+            Some(examiner) => examiner.plan_examined(self, &spec).await?,
+            None => self.pod_plan(&spec).await?,
+        };
         self.start_planned(spec, plan).await
     }
     async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
@@ -881,7 +890,12 @@ impl Backend for KubernetesBackend {
         error
     }
     async fn establish(&self) -> Result<Capabilities> {
-        if let Some(client) = self.client() {
+        if let Some(examiner) = &self.examiner {
+            // C46: the admission rules always, the probe pods unless a
+            // record was taken.
+            let held = examiner.held_build_uids(&self.remote).await;
+            examiner.protect.establish(&held).await;
+        } else if let Some(client) = self.client() {
             // The version is for the record only: a cluster that does not
             // answer now is asked again at the next establishment.
             if let Ok(version) = client.version().await {
@@ -896,56 +910,56 @@ impl Backend for KubernetesBackend {
         }
         self.remote.settle().await?;
         self.tasks().housekeeping().await?;
+        if let Some(examiner) = &self.examiner {
+            // C46: the admission rules every five minutes, and the check
+            // pods past their time.
+            examiner.protect.housekeep().await;
+        }
         if let Some(inner) = self.stand_in() {
             return inner.housekeeping().await;
         }
         Ok(())
     }
     fn kind_version(&self) -> String {
+        if let Some(examiner) = &self.examiner {
+            return examiner.protect.kind_version();
+        }
         let version = self.version.lock().unwrap_or_else(|e| e.into_inner());
         match version.as_deref() {
             Some(version) => format!("{KIND} {version}"),
             None => format!("{KIND} (the cluster's version was not read)"),
         }
     }
-    async fn establish_needed(&self, _last: Option<LastEstablished>) -> bool {
-        // Nothing is kept of an earlier establishment yet.
-        true
+    async fn establish_needed(&self, last: Option<LastEstablished>) -> bool {
+        match &self.examiner {
+            Some(examiner) => {
+                if last.is_none() && self.observe {
+                    // `check --again` examines the images again too.
+                    examiner.images.forget();
+                }
+                let held = examiner.held_build_uids(&self.remote).await;
+                examiner.protect.establish_needed(last, &held).await
+            }
+            None => true,
+        }
     }
     fn attempts(&self) -> Option<Vec<ProbeCheck>> {
-        None
+        self.examiner.as_ref()?.protect.attempts()
     }
     async fn images(&self) -> Result<Vec<FoundImage>> {
-        self.images_listed().await
+        match &self.examiner {
+            Some(examiner) => {
+                let held = examiner.held_build_uids(&self.remote).await;
+                Ok(examiner.images.examine(&held).await)
+            }
+            None => Ok(Vec::new()),
+        }
     }
     async fn images_listed(&self) -> Result<Vec<FoundImage>> {
-        let images = match &self.mode {
-            Mode::Cluster(on) => &on.images,
-            #[cfg(feature = "host-pod")]
-            Mode::HostPods(_) => return Ok(Vec::new()),
-        };
-        // No check pod runs before piece 6.1-D2: every image is not
-        // examined, and nothing is decided of it.
-        Ok(images
-            .iter()
-            .map(|image| FoundImage {
-                name: image.name.clone(),
-                reference: image.reference.clone(),
-                id: None,
-                platform: None,
-                state: ImageState::Unusable,
-                reason: Some("no check pod has run for the image".to_owned()),
-                interpreters: InterpretersConfig {
-                    python: image.python.clone(),
-                    r: image.r.clone(),
-                },
-                tools: image.tools.clone(),
-                r_platform: image.r_platform.clone(),
-                undecided: true,
-                notes: Vec::new(),
-                examined: false,
-            })
-            .collect())
+        match &self.examiner {
+            Some(examiner) => Ok(examiner.images.listed()),
+            None => Ok(Vec::new()),
+        }
     }
     async fn unreadable_notes(&self) -> Vec<String> {
         // This kind keeps its notes in the database.
@@ -1104,6 +1118,7 @@ pub fn read_base(path: &Path) -> std::result::Result<serde_json::Value, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{Established, Protection};
 
     #[test]
     fn a_volume_path_is_taken_out_of_a_message() {
@@ -1234,6 +1249,7 @@ mod tests {
                 cluster: cluster.clone(),
                 records: Arc::new(records),
                 space_uids: entry.kubernetes_space_uids(),
+                build_uids: entry.kubernetes_build_uids(),
                 images: vec![image],
                 hub_uid: std::fs::metadata(layout.data_dir()).unwrap().uid(),
             },
@@ -1508,7 +1524,8 @@ mod tests {
         let error = backend.start(spec.clone()).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::IsolationProtectionMissing, "{error}");
         assert!(
-            error.message.contains("starts no content yet") && error.message.contains("6.1-D2"),
+            error.message.contains("starts no content")
+                && error.message.contains("not established"),
             "{error}"
         );
         assert!(error.message.contains("fs_isolation"), "{error}");
