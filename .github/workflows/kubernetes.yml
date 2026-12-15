@@ -56,7 +56,7 @@ jobs:
       - name: Install the NFS server, AppArmor's tools and helm
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nfs-kernel-server apparmor-utils podman
+          sudo apt-get install -y --no-install-recommends nfs-kernel-server apparmor-utils podman jq
           curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | sudo bash
       # The export of the shared volume: this machine, to itself, without
       # root squashing (docs/kubernetes.md, "Storage").

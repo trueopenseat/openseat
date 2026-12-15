@@ -90,11 +90,8 @@
 #                    profile loaded; OPENSEAT_TEST_UNLOADED_NODE names it
 #   Without the variable the cluster is expected to be sound, and the
 #   first case expects `check` to succeed and to say "ready".
-#   For that the backend entry's `require` must leave out
-#   `survives_hub_restart` (the chart's `backend.extraBackendConfig`):
-#   this release has it pending for builds on a cluster, and `check`
-#   counts a required protection that is not present, whatever the
-#   cluster is like.
+#   The backend entry needs no `require` of its own for that: the
+#   kind's default holds on a sound cluster.
 #
 # What it needs
 #   KUBECONFIG  the cluster, with administrator rights.

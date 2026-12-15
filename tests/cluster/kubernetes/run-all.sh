@@ -69,7 +69,7 @@
 #               hold "openseat". Passed on to chart-tests.sh.
 #   OPENSEAT_TEST_STAGES
 #               the stages to run, as words. Default "chart install
-#               status content protections restart delete files", which
+#               status content protections restart delete check files", which
 #               is also their order whatever the order of the words.
 #               `install` is needed by every later one, and `content` by
 #               `restart` and `delete`. `chart` is chart-tests.sh, which
@@ -139,7 +139,7 @@ python_path=${OPENSEAT_TEST_PYTHON_PATH:-/usr/local/bin/python3.13}
 uv_dir=${OPENSEAT_TEST_UV_DIR:-/opt/uv}
 port=${OPENSEAT_TEST_PORT:-18480}
 require=${OPENSEAT_TEST_REQUIRE:-default}
-stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart delete files}
+stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart delete check files}
 fixture=${OPENSEAT_TEST_FIXTURE:-$repo/crates/openseat-hub/tests/fixtures/fastapi}
 has_stage() { case " $stages " in *" $1 "*) return 0 ;; esac; return 1; }
 
@@ -162,6 +162,8 @@ content_domain=apps.test
 hub_url="http://localhost:$port"
 hub_uid=10001
 group=99000
+backend_name=k8s                       # the chart's default `content.backendName`
+keys_dir=/var/lib/openseat-state/keys  # the chart's keys directory without a secret
 aa_name=openseat-content-1
 aa_label="apparmor.openseat.io/$aa_name"
 work=$(mktemp -d)
@@ -594,6 +596,26 @@ if has_stage delete && [ "$deployed" = yes ]; then
         ok "no claim of a build's user id is left"
     else
         bad "no claim of a build's user id is left" "$(first_line "$(ls "$volume/kubernetes-envs" 2>&1)")"
+    fi
+fi
+
+# --- check: `openseat-hub check` in the Hub's pod, and check-tests.sh ------------
+if has_stage check && [ "$installed" = yes ]; then
+    out=$(kc -n "$ns_hub" exec "$hub_pod" -- openseat-hub check --config /etc/openseat/hub.toml 2>&1)
+    code=$?
+    if [ "$code" = 0 ] && printf '%s\n' "$out" | grep -q '^result: ready'; then
+        ok "openseat-hub check in the Hub's pod succeeds and says ready"
+    else
+        bad "openseat-hub check in the Hub's pod succeeds and says ready" \
+            "exit $code: $(first_line "$(printf '%s\n' "$out" | grep -E 'MISSING|PENDING|REFUSED|FAIL|not |result:' | head -n 8)")"
+    fi
+    printf '%s\n' "$out" | cut -c1-240 | sed 's/^/INFO check: /'
+    if command -v jq >/dev/null 2>&1; then
+        OPENSEAT_TEST_HUB_POD="$ns_hub/$hub_pod" OPENSEAT_TEST_RELEASE="$full" OPENSEAT_TEST_CONTENT_NS="$ns" \
+            OPENSEAT_TEST_BACKEND="$backend_name" OPENSEAT_TEST_KEYS_DIR="$keys_dir" \
+            run_script check-tests.sh "$here/check-tests.sh"
+    else
+        skipped "check-tests.sh" "jq is not in PATH"
     fi
 fi
 
