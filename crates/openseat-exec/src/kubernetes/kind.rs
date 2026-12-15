@@ -984,6 +984,23 @@ impl Backend for KubernetesBackend {
         // This kind keeps its notes in the database.
         Vec::new()
     }
+    async fn check_report(&self) -> crate::backend::KindReport {
+        let Some(examiner) = &self.examiner else {
+            return crate::backend::KindReport::default();
+        };
+        let on = match &self.mode {
+            Mode::Cluster(on) => Some(on),
+            #[cfg(feature = "host-pod")]
+            Mode::HostPods(_) => None,
+        };
+        let build_uids = examiner.claims().range();
+        let entry = super::check::Entry {
+            settings: on.map(|on| on.cluster.settings()),
+            space_uids: on.map_or((0, 0), |on| on.space_uids),
+            build_uids,
+        };
+        super::check::report(examiner, &entry).await
+    }
 }
 
 impl Environments for KubernetesBackend {

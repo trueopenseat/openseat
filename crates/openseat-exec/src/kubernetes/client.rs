@@ -641,6 +641,25 @@ impl ApiClient {
         }
     }
 
+    /// One object by its path, for what the kind reads beside pods (the
+    /// content namespace's own object, for `check`).
+    pub async fn get_object(&self, target: &str) -> Result<Value, ApiError> {
+        self.object(Method::GET, target, None).await
+    }
+
+    /// One request made only to learn whether the account may make it
+    /// (C42, for `check`): a `GET` of `target`, or with `body` a `POST`,
+    /// which the caller sends with `dryRun=All` so that nothing is made.
+    /// The answer's body is read and dropped: nothing of it is kept.
+    pub async fn may(&self, target: &str, body: Option<&Value>) -> Result<(), ApiError> {
+        let method = if body.is_some() {
+            Method::POST
+        } else {
+            Method::GET
+        };
+        self.object(method, target, body).await.map(|_| ())
+    }
+
     /// Creates a pod and answers it as admitted. With `dry_run` nothing is
     /// kept: admission runs all the same (U-E6).
     pub async fn create_pod(&self, pod: &Value, dry_run: bool) -> Result<Value, ApiError> {

@@ -359,6 +359,9 @@ impl DynBackend for SocketBackend {
     fn unreadable_notes(&self) -> BoxFuture<'_, Vec<String>> {
         self.inner.unreadable_notes()
     }
+    fn check_report(&self) -> BoxFuture<'_, openseat_exec::backend::KindReport> {
+        self.inner.check_report()
+    }
 
     fn move_run_deadline<'a>(
         &'a self,

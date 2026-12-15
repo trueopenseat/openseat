@@ -918,13 +918,54 @@ pub async fn report_with_backends(
     config: &HubConfig,
     given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
 ) -> (String, bool) {
+    report_on(config, given, None).await
+}
+
+/// [`report`] with the cluster's API reached as `api` says, for an entry
+/// whose instances are pods of a cluster (stage 6, piece 6.1-F): a test
+/// gives a stand-in for the API so.
+pub async fn report_with_cluster(
+    config: &HubConfig,
+    api: openseat_exec::kubernetes::ApiConfig,
+) -> (String, bool) {
+    report_on(config, Vec::new(), Some(api)).await
+}
+
+async fn report_on(
+    config: &HubConfig,
+    given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
+    api: Option<openseat_exec::kubernetes::ApiConfig>,
+) -> (String, bool) {
     let (records, ids, ids_ok) = records_for_check(config).await;
-    match startup::make_backends(config, &config::layout(config), given, records, true, None) {
+    let (remote, unexamined) = remote_for_check(config, api).await;
+    match startup::make_backends(
+        config,
+        &config::layout(config),
+        given,
+        records,
+        true,
+        remote.as_ref(),
+    ) {
         Ok(made) => {
-            let (text, ok) = report_with(config, &made).await;
+            let (text, ok, _) =
+                report_and_identity(config, &made, false, unexamined.as_deref()).await;
             (format!("{text}{ids}"), ok && ids_ok)
         }
         Err(problem) => (format!("backend: INVALID\n  {problem}\n{ids}"), false),
+    }
+}
+
+/// What a backend whose instances are pods of a cluster is made with for
+/// `check` ([`crate::check_cluster::parts`]), or why such a backend is
+/// not examined from here: it is then left out of what is made, and the
+/// report says the reason and counts it.
+async fn remote_for_check(
+    config: &HubConfig,
+    api: Option<openseat_exec::kubernetes::ApiConfig>,
+) -> (Option<openseat_exec::kinds::RemoteParts>, Option<String>) {
+    match crate::check_cluster::parts(config, api).await {
+        Ok(parts) => (parts, None),
+        Err(why) => (None, Some(why)),
     }
 }
 
@@ -1068,8 +1109,9 @@ pub async fn check_content_types(
 }
 
 /// `report` for backends that are already made.
+#[cfg(test)]
 async fn report_with(config: &HubConfig, made: &[startup::Made]) -> (String, bool) {
-    let (text, ok, _) = report_and_identity(config, made, false).await;
+    let (text, ok, _) = report_and_identity(config, made, false, None).await;
     (text, ok)
 }
 
@@ -1781,6 +1823,7 @@ async fn report_and_identity(
     config: &HubConfig,
     made: &[startup::Made],
     again: bool,
+    unexamined: Option<&str>,
 ) -> (String, bool, Vec<String>) {
     let mut out = String::new();
     let mut problems = 0u32;
@@ -1788,6 +1831,8 @@ async fn report_and_identity(
     // systemd backend the helper now attempts each forbidden action in
     // probe units; nothing is taken from a setting.
     let mut established: Vec<(&BackendConfig, Capabilities, Probed)> = Vec::new();
+    // What each kind says of its own beside its protections (6.1-F).
+    let mut said: Vec<openseat_exec::backend::KindReport> = Vec::new();
     let mut images: Vec<(String, Result<Vec<openseat_exec::FoundImage>, String>)> = Vec::new();
     let mut unreadable: Vec<(String, Vec<String>)> = Vec::new();
     // What C50's start refusal looks at: the declarations before anything
@@ -1848,7 +1893,13 @@ async fn report_and_identity(
         };
         // C138(6): each listed image resolved, and those not examined
         // self-tested under `check`'s own label; nothing is stored.
-        if made_it.is_ok() && !backend.capabilities().platforms.is_empty() {
+        // A kind whose platform is the image has images whether or not
+        // one was given an id: an image that no check pod could examine
+        // is a finding, not an absence.
+        if made_it.is_ok()
+            && (!backend.capabilities().platforms.is_empty()
+                || openseat_exec::kinds::runs_elsewhere(entry))
+        {
             images.push((
                 entry.name.clone(),
                 backend.images().await.map_err(|e| e.to_string()),
@@ -1857,6 +1908,16 @@ async fn report_and_identity(
         // C139(5): a note of the kind's own that cannot be read keeps its
         // run or build undecided; it is said here, with what to do.
         unreadable.push((entry.name.clone(), backend.unreadable_notes().await));
+        let mut report = backend.check_report().await;
+        if openseat_exec::kinds::runs_elsewhere(entry) {
+            // The volume is the data directory: the Hub's own mount of it
+            // and the mounts the probe pods reported, judged alike.
+            let data_dir = config.server.data_dir.clone();
+            let own = crate::mounts::of(&data_dir);
+            let lines = crate::check_cluster::volume_lines(&data_dir, own.as_ref(), &report.mounts);
+            crate::check_cluster::with_volume(&mut report, lines);
+        }
+        said.push(report);
         established.push((entry, backend.capabilities(), probed));
     }
     let all: Vec<Capabilities> = established
@@ -2020,37 +2081,38 @@ async fn report_and_identity(
         }
     }
 
-    for (entry, caps, probed) in &established {
+    for ((entry, caps, probed), report) in established.iter().zip(&said) {
         protections_of(
             &mut out,
             entry,
             &config.required_protections(entry),
             caps,
             probed.as_ref(),
+            report,
             &mut problems,
         );
+        crate::check_cluster::write_report(&mut out, &entry.name, report, &mut problems);
     }
 
-    // A backend whose instances are pods of a cluster is made by a
-    // running Hub only (its database, its agent authority): `check` has
-    // not looked at it, which is neither a finding nor a fault of the
-    // configuration, and does not fail the check.
+    // A backend whose instances are pods of a cluster is examined from
+    // inside that cluster, with the Hub's database to read (6.1-F).
+    // Where that cannot be, nothing of it was probed: the check is
+    // incomplete, and says so as a problem.
     for entry in openseat_exec::kinds::entries(config) {
         if openseat_exec::kinds::runs_elsewhere(entry)
             && !made.iter().any(|(m, _)| m.name == entry.name)
         {
+            problems += 1;
             let _ = writeln!(
                 out,
-                "backend `{}` ({:?}): not examined yet",
+                "backend `{}` ({:?}): NOT EXAMINED",
                 entry.name, entry.kind
             );
             let _ = writeln!(
                 out,
-                "  `openseat-hub check` does not look at a backend whose instances are pods \
-                 of a cluster in this version: its protections are not probed and its images \
-                 are not examined here, and nothing is said of them. What the running Hub \
-                 knows of it is in `openseat admin status`: its state, and whether the sweep \
-                 of pods without a row in the database is on."
+                "  PROBLEM: {}. Its admission rules, its protections, its images and its \
+                 volume were not probed, and nothing is said of them",
+                unexamined.unwrap_or("this backend was not made for the check")
             );
         }
     }
@@ -2376,6 +2438,7 @@ fn protections_of(
     required: &[Protection],
     caps: &Capabilities,
     probed: Option<&Result<Vec<ProbeCheck>, String>>,
+    said: &openseat_exec::backend::KindReport,
     problems: &mut u32,
 ) {
     let _ = writeln!(
@@ -2383,15 +2446,33 @@ fn protections_of(
         "backend `{}` ({:?}): the six protections",
         entry.name, entry.kind
     );
+    // What the kind tells among what it did not probe, because the
+    // cluster cannot be asked it, is no attempt here (6.1-F).
+    let kept: Option<Result<Vec<ProbeCheck>, String>> = probed.map(|probed| {
+        probed.clone().map(|checks| {
+            checks
+                .into_iter()
+                .filter(|c| !said.set_aside.contains(&c.name))
+                .collect()
+        })
+    });
+    let probed = kept.as_ref();
     match probed {
         Some(Ok(checks)) => {
             let count = |outcome| checks.iter().filter(|c| c.outcome == outcome).count();
             let not_attempted = count(ProbeOutcome::NotAttempted);
+            let made = checks.len() - not_attempted;
+            let attempted = if said.attempts_made_by.is_empty() {
+                format!("the helper attempted {made} forbidden actions in probe units")
+            } else {
+                format!(
+                    "{} attempted {made} forbidden actions",
+                    said.attempts_made_by
+                )
+            };
             let _ = writeln!(
                 out,
-                "  probed now: the helper attempted {} forbidden actions in probe units; {} \
-                 were refused",
-                checks.len() - not_attempted,
+                "  probed now: {attempted}; {} were refused",
                 count(ProbeOutcome::Refused)
             );
             if not_attempted > 0 {
@@ -2529,20 +2610,22 @@ pub async fn run_again(config_path: &Path, again: bool) -> (String, bool) {
         Ok(config) => {
             listener::install_crypto_provider();
             let (records, ids, ids_ok) = records_for_check(&config).await;
+            let (remote, unexamined) = remote_for_check(&config, None).await;
             let made = match startup::make_backends(
                 &config,
                 &config::layout(&config),
                 Vec::new(),
                 records,
                 true,
-                None,
+                remote.as_ref(),
             ) {
                 Ok(made) => made,
                 Err(problem) => {
                     return (format!("backend: INVALID\n  {problem}\n{ids}"), false);
                 }
             };
-            let (mut text, ok, identity_missing) = report_and_identity(&config, &made, again).await;
+            let (mut text, ok, identity_missing) =
+                report_and_identity(&config, &made, again, unexamined.as_deref()).await;
             text.push_str(&ids);
             let ok = ok && ids_ok;
             // With the other warnings, after them: the testing line stays
