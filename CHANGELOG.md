@@ -49,9 +49,46 @@ See the status and the known limitations in the [README](./README.md).
   for each look, and a symbolic link in a log's place is not followed.
 - **The agent opens the application's socket without following a link**
   put at its name (S5 C74).
+- **A pod is gone when a fresh look shows it gone.** After the delete
+  of a build's pod or a maintenance pod the Hub looks it up by name and
+  uid for up to two minutes. Until it is gone its tree and its space's
+  directories stay and its user id is held; the call ends with
+  `deploy.in_progress` and the housekeeping finishes the removal. The
+  housekeeping now also puts right every build's note that no call works
+  on, and gives back a held user id that no note names.
+- **Build user ids** are claimed by a file `uid-<n>` in
+  `kubernetes-envs/` that is written whole or not at all and names its
+  holder; an id that a pod of the cluster runs as is not taken. A range
+  that is used up refuses the build with `node.at_capacity`.
+- **Capacity.** A build (one place for all of its pods) and a
+  maintenance pod count in the backend's `max_instances` and
+  `max_memory`, as instances do.
+- **One space at a time.** Deleting a space ends a running build of its
+  environment (`deploy.cancelled`) and waits for every other call with a
+  pod of the space; two calls never run two maintenance pods of one
+  space.
+- **The finishing has a limit**: what is left of `builds.timeout` and
+  ten minutes more, the start of a maintenance pod included; past it the
+  build fails with `restore.timeout`. When the agent does not answer,
+  the build's pod is deleted and seen gone before the maintenance pod
+  starts, and the result is in the maintenance pod's row. A result that
+  the row does not take fails the build. An environment the Hub may not
+  remove is emptied as a build user id taken for that pod.
+- **The agent says whether a relay reached the application.** Its report
+  has `relay_ack: true`; a Hub that sends `ack: true` in the header of a
+  `relay` stream is answered `relay_result` with `ok`, and on a refusal
+  the code `agent.app_unreachable`, before any byte flows. The Hub asks
+  whenever the agent offers it, so a connection to an application that
+  is not there fails as refused and is no stream that only ends. Without
+  `ack` the stream is as before.
+- The agent refuses `.` and `..` as names to remove in `finish` and in
+  `--maintain finish-environment`, and gives a mode to an entry through
+  a descriptor of the entry itself, never through a link put at its
+  name.
 - Not run on a cluster yet. `tests/cluster/kubernetes/files-tests.sh`
   shows, on one, what the tests on one host cannot: another user id's
-  closed files, the kubelet's directory, and a log read on a second node.
+  closed files, the kubelet's directory, a log read on a second node, a
+  pod that still writes after its delete, and the claim by a hard link.
   The environment suites pass through build pods on the tests' cluster of
   host processes; through real pods they are owed with the Hub's image.
 

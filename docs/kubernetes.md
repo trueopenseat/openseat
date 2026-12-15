@@ -644,7 +644,15 @@ pods are processes of one host.
     Hub counts against them and not against `[limits]`. Each pod counts
     in `max_memory` with its application's memory limit and the agent's
     64 MiB, as the cluster's quota counts it: 100 instances of 512 MiB
-    need a `max_memory` of 57600 MiB, not of 51200.
+    need a `max_memory` of 57600 MiB, not of 51200. A build's pod and a
+    maintenance pod count as an instance does, each as one of
+    `max_instances` and with its memory and the agent's (`builds.memory`
+    and 64 MiB for a build; 128 MiB for a maintenance pod, which is
+    more than it takes): a build holds one place for all of its pods,
+    which run one after another. A build that finds no room
+    is refused with `node.at_capacity`, and so is a removal that needs a
+    maintenance pod; the removal is tried again by the housekeeping. A
+    pod that was deleted and is still there counts until it is gone.
 
 ### A directory the Hub did not make
 
@@ -689,7 +697,19 @@ the operator has removed it.
     and one that a stopped Hub left is deleted by the next
     housekeeping. A user id outside `space_uids` and `build_uids` is
     never run: what such a writer left is the operator's to remove, and
-    the deletion says so.
+    the deletion says so. Deleting a space ends a build of its
+    environment that runs (the deployment fails with
+    `deploy.cancelled`) and waits for it; builds of one space run beside
+    each other, and nothing else of the space runs beside its deletion.
+*   **A pod is gone when the cluster no longer shows it.** A delete that
+    the cluster accepted leaves the pod's processes running for a while,
+    longer on a node that does not answer. After every delete of a
+    build's pod or a maintenance pod the Hub looks the pod up again, by
+    name and uid, for up to two minutes. Until a look shows it gone,
+    nothing the pod mounts is removed and its user id is given to no
+    other pod: the build, or the deletion of the space, ends with
+    `deploy.in_progress`, what it left stays noted, and the housekeeping
+    (at the start, then every hour) removes it once the pod is gone.
 *   **An environment** is built in place, under the name its claim gave
     it (`envs/<key>.<claim>`), by **build pods**: one pod for each
     command of the restore (two for uv, two for renv), in the image the
@@ -702,26 +722,42 @@ the operator has removed it.
     Hub writes the lockfile into a scratch directory `.openseat-build`
     inside the tree; the finishing removes it. The time limit is
     `builds.timeout`, counted by the Hub, and the exit of each command
-    is read from the cluster. The sizes of a build pod are
-    `builds.memory` and `builds.cpu`.
+    is read from the cluster; the wait for a pod to start is within it.
+    The sizes of a build pod are `builds.memory` and `builds.cpu`.
 *   **Finishing.** When the last command has ended, the Hub asks the
     agent of that pod to finish the tree: the scratch is removed and the
     tree is checked by the rules of every environment (no device, no
     set-id file, no link out of the tree, the limits). Then the Hub
     reads the tree itself, without following a link, checks the same and
     compares what it counted with what the agent counted. The result is
-    written to the pod's row in the database before the pod is deleted.
-    If the agent does not answer, a maintenance pod does the agent's
-    part. On this volume nothing depends on who owns a file, so the
+    written to the pod's row in the database before the pod is deleted;
+    a row that does not take it fails the build. If the agent does not
+    answer, the build's pod is deleted and seen gone, and then a
+    maintenance pod does the agent's part, as the build's user id; the
+    result is then in the maintenance pod's row. The finishing may take
+    what is left of `builds.timeout` and ten minutes more, whichever way
+    it goes; past that the build fails with `restore.timeout`. On this
+    volume nothing depends on who owns a file, so the
     finished tree stays the build user's: directories are left `0770`
     and files read-only (`0440` or `0550`), and the tree is read-only
     where a pod mounts it. A build that fails, or a tree that is
     refused, is removed with everything it made.
 *   **What the Hub keeps** of environments on this kind is in its data
     directory, in `kubernetes-envs/`: a record of each finished
-    environment, a note of each build under way (which is how the next
-    start puts right what a stopped Hub left), and a file for each build
-    user id that is held. None of it is mounted in a pod.
+    environment, a note of each build under way, and a file `uid-<n>`
+    for each build user id that is held, which names its holder. A
+    build's id is the lowest of `build_uids` that has no such file and
+    that no pod the cluster lists runs as; the file is written whole or
+    not at all, so two Hubs never hold one id. The housekeeping reads
+    the notes and the files: what a build left that no call works on is
+    removed (its pods first, seen gone), and a file that no note names
+    is removed once no pod runs as that id and it is two minutes old.
+    When every id is held a build is refused with `node.at_capacity`.
+    None of it is mounted in a pod.
+*   **Removing an environment** that the Hub may not remove itself is
+    done by a maintenance pod as a build user id taken for that pod,
+    not as the id that built it, which may long be another build's:
+    any user of the volume's group can remove a finished tree.
 *   **Logs.** The log of an instance and the output of a build are files
     of the volume that the pod's agent writes. The Hub opens the file
     again for each look, by its names from the data directory, and
@@ -813,8 +849,12 @@ the agent's image, run as that user, empties it; that the directory the
 kubelet makes for a missing sub-path is not one the Hub made, and that
 the Hub's user removes it once the pod is deleted; and, with
 `OPENSEAT_TEST_SECOND_NODE`, that a log written on another node is read
-within two seconds of its sync. It runs against an installed release, as
+within two seconds of its sync; that a pod whose delete was accepted is
+still shown, and still writes, until a look shows it gone; that a claim
+made by a hard link is taken once on the volume; and that a finished
+tree is removed by another user of the volume's group. It runs against an installed release, as
 root on a machine that has the shared volume mounted, and acts on the
 volume as the Hub's user. See the head of the script for what it needs.
 What needs the Hub itself in the cluster (the environment suites through
-real build pods, the finishing) it lists as skipped, with what to run.
+real build pods, the finishing, a pod that stays while it is deleted,
+the count of builds in the limits, a refused relay) it lists as skipped, with what to run.

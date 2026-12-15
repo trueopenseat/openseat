@@ -42,8 +42,9 @@
 #   OPENSEAT_TEST_SECOND_NODE the name of a second node, for the case of
 #               a log read on another node.
 #
-# What it leaves: nothing. Its directories are under `spaces/ft-<random>`
-# and `logs/instances/ft-<random>.log` and are removed at the end.
+# What it leaves: nothing. Its directories are under `spaces/ft-<random>`,
+# `spaces/ft-<random>-*` and `logs/instances/ft-<random>.log` and are
+# removed at the end.
 #
 # Not run by this script, because they need the Hub itself in the cluster
 # (the harness of piece 6.1-H): the two environment suites through a real
@@ -95,13 +96,14 @@ hub_dir() { hub "mkdir -p '$1' && chmod 2770 '$1'"; }
 
 cleanup() {
     kc delete pod -l "openseat.io/files-test=$tag" --wait=true --ignore-not-found >/dev/null 2>&1
-    rm -rf "$vol/spaces/$tag" "$vol/spaces/$tag-stray" "$vol/logs/instances/$tag.log"
+    rm -rf "$vol/spaces/$tag" "$vol/spaces/$tag-stray" "$vol/spaces/$tag-grace" \
+        "$vol/spaces/$tag-claims" "$vol/spaces/$tag-tree" "$vol/logs/instances/$tag.log"
 }
 trap cleanup EXIT
 
 # `emit_pod NAME UID IMAGE SUBPATH COMMAND...`: a pod that meets the
 # chart's rules, with one directory of the volume at /data. P_NODE names
-# a node for it.
+# a node for it, P_GRACE its grace in seconds (1 without).
 emit_pod() {
     local name=$1 uid=$2 img=$3 sub=$4
     shift 4
@@ -128,7 +130,7 @@ metadata:
 spec:
   automountServiceAccountToken: false
   restartPolicy: Never
-  terminationGracePeriodSeconds: 1
+  terminationGracePeriodSeconds: ${P_GRACE:-1}
 ${P_NODE:+  nodeName: $P_NODE}
   securityContext:
     runAsNonRoot: true
@@ -260,10 +262,106 @@ else
     fi
 fi
 
+# --- A deleted pod that is still there (C18) ----------------------------------
+# What the Hub's wait for "shown gone" is for: a delete is accepted while
+# the pod's processes still run and still write. Only a `get` that shows
+# no pod of that uid says that nothing writes any more.
+case4="a pod whose delete was accepted is still shown, and still writes, until a get shows it gone"
+grace="$vol/spaces/$tag-grace"
+if ! out=$(hub_dir "$grace" 2>&1 && hub_dir "$grace/data" 2>&1); then
+    bad "$case4" "the Hub's user cannot make the directory: $(first_line "$out")"
+else
+    P_GRACE=20 emit_pod "$tag-grace" "$space_uid" "$image" "spaces/$tag-grace/data" \
+        sh -c "umask 0007; trap '' TERM; while :; do date +%s > /data/alive; sleep 1; done" |
+        kubectl create -f - >/dev/null 2>&1
+    for i in $(seq 1 60); do [ -f "$grace/data/alive" ] && break; sleep 1; done
+    uid_before=$(kc get pod "$tag-grace" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+    if [ ! -f "$grace/data/alive" ] || [ -z "$uid_before" ]; then
+        kc delete pod "$tag-grace" --wait=true >/dev/null 2>&1
+        skipped "$case4" "the pod did not start within a minute"
+    else
+        kc delete pod "$tag-grace" --wait=false >/dev/null 2>&1
+        sleep 5
+        marked=$(kc get pod "$tag-grace" -o 'jsonpath={.metadata.deletionTimestamp}' 2>/dev/null)
+        uid_during=$(kc get pod "$tag-grace" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+        wrote=$(cat "$grace/data/alive" 2>/dev/null || echo 0)
+        age=$(( $(date +%s) - wrote ))
+        gone=no
+        for i in $(seq 1 90); do
+            if ! kc get pod "$tag-grace" >/dev/null 2>&1; then gone=yes; break; fi
+            sleep 1
+        done
+        if [ -z "$marked" ] || [ "$uid_during" != "$uid_before" ]; then
+            bad "$case4" "five seconds after the delete the pod was not shown as being deleted (a grace of 20 s was asked for)"
+        elif [ "$age" -gt 3 ]; then
+            bad "$case4" "the pod was shown as being deleted and had not written for $age s: the image's sh did not ignore the signal"
+        elif [ "$gone" != yes ]; then
+            bad "$case4" "the pod was still shown 90 s after its delete"
+        else
+            last=$(cat "$grace/data/alive" 2>/dev/null || echo 0)
+            sleep 3
+            if [ "$(cat "$grace/data/alive" 2>/dev/null || echo 0)" = "$last" ]; then
+                ok "$case4"
+            else
+                bad "$case4" "the file was written after a get showed no pod"
+            fi
+        fi
+    fi
+    rm -rf "$grace"
+fi
+
+# --- A claim of a build's user id (C18) ---------------------------------------
+# The Hub claims an id by writing a file whole under another name and
+# linking it to `uid-<n>`: the link is refused when the name is there.
+case5="a claim made by a hard link is taken once on this volume"
+claims="$vol/spaces/$tag-claims"
+if ! out=$(hub_dir "$claims" 2>&1); then
+    bad "$case5" "the Hub's user cannot make the directory: $(first_line "$out")"
+else
+    hub "echo one > '$claims/claiming-1' && echo two > '$claims/claiming-2'" >/dev/null 2>&1
+    if ! out=$(hub "ln '$claims/claiming-1' '$claims/uid-1'" 2>&1); then
+        bad "$case5" "the first link was refused: $(first_line "$out")"
+    elif hub "ln '$claims/claiming-2' '$claims/uid-1'" >/dev/null 2>&1; then
+        bad "$case5" "a second link to the same name was accepted"
+    elif [ "$(cat "$claims/uid-1")" != one ]; then
+        bad "$case5" "the claim does not hold what its first writer wrote"
+    else
+        ok "$case5"
+    fi
+    rm -rf "$claims"
+fi
+
+# --- A finished tree is removed by any user of the volume's group ------------
+# The Hub removes an environment itself, and where it may not, a
+# maintenance pod does as a build id taken for that pod, which need not be
+# the id that built the tree.
+case6="a finished tree (directories 0770, files 0440) is removed by another user of the volume's group"
+tree="$vol/spaces/$tag-tree"
+if ! out=$(hub_dir "$tree" 2>&1 && hub_dir "$tree/data" 2>&1); then
+    bad "$case6" "the Hub's user cannot make the directory: $(first_line "$out")"
+else
+    emit_pod "$tag-tree" "$space_uid" "$image" "spaces/$tag-tree/data" \
+        sh -c "umask 0007; mkdir -p /data/env/lib && echo x > /data/env/lib/f && chmod 440 /data/env/lib/f && chmod 770 /data/env /data/env/lib" |
+        kubectl create -f - >/dev/null 2>&1
+    built=$(ran "$tag-tree")
+    kc delete pod "$tag-tree" --wait=true >/dev/null 2>&1
+    if [ "$built" != 0 ]; then
+        bad "$case6" "the writer's pod ended with $built"
+    elif out=$(hub "rm -rf '$tree/data/env'" 2>&1) && [ ! -e "$tree/data/env" ]; then
+        ok "$case6"
+    else
+        bad "$case6" "the Hub's user could not remove it: $(first_line "$out")"
+    fi
+    rm -rf "$tree"
+fi
+
 # --- What needs the Hub in the cluster (piece 6.1-H) ------------------------
 skipped "the python_uv suite through a build pod" "needs the Hub in the cluster: deploy a bundle with a uv.lock and one with a pylock.toml to a space on the kubernetes backend, and see one build pod for each command, the environment under envs/<key>.<claim> with no .openseat-build in it, and an instance that imports the package"
 skipped "the r_renv suite through a build pod" "needs the Hub in the cluster and an image with R: deploy a bundle with a renv.lock, and see the library under envs/<key>.<claim>/library"
-skipped "the finishing by the agent, and by a maintenance pod when the agent is gone" "needs the Hub in the cluster: the build pod's row has finish with by=agent; kill the agent's container of the last build pod before its command ends and the row has by=maintenance"
+skipped "the finishing by the agent, and by a maintenance pod when the agent is gone" "needs the Hub in the cluster: the build pod's row has finish with by=agent; kill the agent's container of the last build pod before its command ends, and the result with by=maintenance is in the maintenance pod's row, which was started after the build pod's row ended"
+skipped "a pod that is being deleted holds its tree and its user id" "needs the Hub in the cluster: stop the kubelet of the node a build's pod runs on and let the build fail; the build answers deploy.in_progress, envs/<key>.<claim> and kubernetes-envs/uid-<n> stay, and both are gone after the first housekeeping that follows the pod's end"
+skipped "a build's pod and a maintenance pod count in max_instances and max_memory" "needs the Hub in the cluster: with max_instances = 1 a build on the backend refuses the start of an instance with node.at_capacity until its pods are gone"
+skipped "a relay is refused when the application's socket is not there" "needs the Hub in the cluster: a request to an instance whose application removed its socket is refused by the agent (agent.app_unreachable) before any byte flows, and is not a stream that only ends"
 skipped "a build's downloads pass the package proxy through the agent" "needs the Hub in the cluster: a build with a host that is not allowed fails with restore.repository_denied and names the host"
 
 summary
