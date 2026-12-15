@@ -1,0 +1,32 @@
+{
+  "kind": "EventList",
+  "apiVersion": "v1",
+  "metadata": {"resourceVersion": "9102"},
+  "items": [
+    {
+      "metadata": {"name": "openseat-pod-i-0001.18a1f0c2d3e4f501", "namespace": "openseat-content", "uid": "0b0e7d0a-2a55-4d5e-9d61-7a1f5a1e3c01", "resourceVersion": "9080", "creationTimestamp": "2026-11-03T10:15:02Z"},
+      "involvedObject": {"kind": "Pod", "namespace": "openseat-content", "name": "openseat-pod-i-0001", "uid": "6f1b2a54-6c0d-4b53-9b53-0a3c1f1f8e21", "apiVersion": "v1", "resourceVersion": "9071"},
+      "reason": "Scheduled",
+      "message": "Successfully assigned openseat-content/openseat-pod-i-0001 to node-1",
+      "source": {"component": "default-scheduler"},
+      "firstTimestamp": null,
+      "lastTimestamp": null,
+      "eventTime": "2026-11-03T10:15:02.118431Z",
+      "type": "Normal",
+      "reportingComponent": "default-scheduler"
+    },
+    {
+      "metadata": {"name": "openseat-pod-i-0001.18a1f0c2f1a2b302", "namespace": "openseat-content", "uid": "0b0e7d0a-2a55-4d5e-9d61-7a1f5a1e3c02", "resourceVersion": "9096", "creationTimestamp": "2026-11-03T10:15:04Z"},
+      "involvedObject": {"kind": "Pod", "namespace": "openseat-content", "name": "openseat-pod-i-0001", "uid": "6f1b2a54-6c0d-4b53-9b53-0a3c1f1f8e21", "apiVersion": "v1", "resourceVersion": "9073", "fieldPath": "spec.containers{agent}"},
+      "reason": "Failed",
+      "message": "Error: failed to prepare subPath for volumeMount \"data\" of container \"agent\"",
+      "source": {"component": "kubelet", "host": "node-1"},
+      "firstTimestamp": "2026-11-03T10:15:04Z",
+      "lastTimestamp": "2026-11-03T10:15:31Z",
+      "count": 4,
+      "type": "Warning",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "node-1"
+    }
+  ]
+}

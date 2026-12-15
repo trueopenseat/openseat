@@ -141,9 +141,12 @@ each, and a refusal names it:
 
 The mount rule admits exactly these sub-paths of the claim, one directory
 per mount, where `<name>` is one path component of letters, digits, `.`, `_`
-and `-`, not starting with `.` or `-`. This is the contract the pod builder
-(piece 6.1-C) must follow, derived from §5 of the design and from the Hub's
-own path functions (`openseat-types`, `paths.rs`). A pod never mounts a
+and `-`, not starting with `.` or `-`. This is the contract the Hub's pod
+builder follows, derived from §5 of the design and from the Hub's own path
+functions (`openseat-types`, `paths.rs`): a test of the builder reads the
+chart's default pattern and checks every sub-path the builder can emit
+against it, and the builder refuses a plan with a name that is not one
+`<name>`. A pod never mounts a
 parent that content can write beneath, the whole of a space, a run or a log
 directory, or a directory inside an environment's tree:
 
@@ -181,6 +184,21 @@ privilege; the policy says them again (and the seccomp profile
 `supplementalGroupsPolicy: Strict` where set), so that they hold if someone
 changes the namespace's labels. A pod names no runtime class, except those
 of `content.allowedRuntimeClasses` (none by default).
+
+**A RuntimeClass with `overhead` or `scheduling` is not supported** with this
+kind. For a pod that names such a class the API server adds `spec.overhead`,
+and the class's node selectors and tolerations, to the pod. The Hub compares
+every pod the cluster admitted with the pod it sent, field by field (it
+keeps what it sent in the instance's row, so a pod made before an upgrade
+is compared with what was sent then, and a change of the agent's image, of
+`agent_cpu_limit`, of the AppArmor profile or of the base pod definition
+applies to pods made from then on), and
+none of these is a field the API server sets for every pod: each pod would
+read as changed (`backend.pod_mutated`), and the message names
+`spec.overhead` and says that the class is the cause. A class you list in
+`content.allowedRuntimeClasses` and name in the base pod definition must
+have neither part; put node selection and tolerations into the base pod
+definition itself, where they are part of what the Hub sends.
 
 **The Hub's rights** are these, and nothing else: in the content namespace,
 `create`, `get`, `list`, `watch` and `delete` on pods, `list` on events and
@@ -333,6 +351,17 @@ The Hub cannot read the first two and says so each time it checks:
 3.  **The mount options** `nosuid,nodev` beside `vers=4.2,hard`, which the
     chart's volumes carry.
 
+**Where `nosuid,nodev` are set.** They are options of the PersistentVolume:
+`storage.nfs.mountOptions` in the chart's values with `storage.mode: nfs`,
+and the `mountOptions` of your own volumes with `storage.mode: existing`. A
+pod cannot set them: a volume mount in a pod has a sub-path and `readOnly`
+and no mount options, so the Hub's pods carry none and the pod the Hub sends
+does not show them. What a pod really has is in the agent's report at first
+contact, which lists the options of every mount of its pod; the Hub refuses
+or warns on that report (a `soft` mount, local locks, another file-system
+kind than the Hub's own mount), and shows the options there. So a volume
+made without `nosuid,nodev` is seen in the report, not prevented by the pod.
+
 NFS with root squashing is not supported, and a type of volume that has not
 been tried is not promised. With `storage.mode: existing` the chart makes no volume or claim; you make the claim `content.volumeClaim` in the content namespace and `storage.hubClaim` (default `<release>-shared`) in the Hub's, and, if they are NFS, name their persistent volumes in `nfsGuard.sharedVolumes` and give each a `claimRef` to its claim (precondition 2 above). On a cluster of one node, k3s's `local-path`
 volume was tried, with one claim shared by pods of that node; the chart
@@ -372,7 +401,17 @@ about 30 MiB/s, with a p99 of 86 ms, from throttling; with a whole CPU
 was 22 MiB in both. A namespace whose quota demands a CPU limit for every
 container needs `content.agentCpuLimit`, at least `1`. A limit range that
 adds a limit to the agent is a difference that the Hub reports as
-`backend.pod_mutated`.
+`backend.pod_mutated`, with the field and the text of the annotation
+`kubernetes.io/limit-ranger` that the API server put on the pod.
+
+A quota of the content namespace must have room for what each pod asks.
+Every container sets requests and limits, so a limit range changes nothing
+in it: the application asks for its memory and CPU as request and limit and
+for 1 GiB of ephemeral storage (its `/tmp`, on the node's disk); the agent,
+and the short first container that copies the launcher, ask for 64 MiB of
+memory, 100 millicores of CPU and 64 MiB of ephemeral storage each, and
+`content.agentCpuLimit` is the CPU limit of both. A pod that the quota has
+no room for fails with `backend.no_capacity`.
 
 ## Loading the AppArmor profile on the nodes
 
@@ -437,7 +476,16 @@ ConfigMap with `load-apparmor-profile.sh` and removes it again if it loaded
 it. `OPENSEAT_TEST_NFS_SERVER` and `OPENSEAT_TEST_NFS_PATH` name an export
 that does not squash root for the node (for the case that mounts it);
 `OPENSEAT_TEST_IMAGE` an image by digest that the node can pull;
-`OPENSEAT_TEST_NODE` the node to use on a cluster of several. The Hub's own
+`OPENSEAT_TEST_NODE` the node to use on a cluster of several.
+`OPENSEAT_TEST_RECORD_DIR` names an existing directory: the case that sends
+the pod builder's own pod (`pod-planned.json` of the `openseat-exec` tests,
+with this installation's namespace, claim, group, user id, AppArmor profile
+and images in it) as the Hub's account then writes there what it sent and
+what the API server answered, for a server-side dry run and for the pod
+created and read back. Those files, copied into
+`crates/openseat-exec/tests/fixtures/kubernetes/recorded/`, are the only
+fixtures of that crate that come from a cluster; its other Kubernetes
+fixtures are written in the API's form. The Hub's own
 network policy is checked as the API server stores it, not by sending
 traffic. The test restores the node's AppArmor label as it found it. See the head
 of the script.

@@ -9,7 +9,7 @@
 use openseat_exec::backend::{Backend, BoxFuture, InstanceRef, ProbeResult};
 use openseat_exec::conformance::{ready_check, wait_ready};
 use openseat_exec::remote::authority::{AuthorityKey, AuthoritySet, HubCertSpec};
-use openseat_exec::remote::cluster::pod_name;
+use openseat_exec::remote::cluster::{PodFailure, Sent, pod_name};
 use openseat_exec::remote::link::{AgentLink, LinkError, LinkParams, backoff, error_code};
 use openseat_exec::remote::machine::{CrashPoint, reason};
 use openseat_exec::remote::records::{MemRecords, OnlyMember, RemoteRecords};
@@ -504,6 +504,171 @@ async fn a_pod_that_differs_from_the_plan_is_deleted_before_anything_secret_is_s
     assert_eq!(rows[0].reason.as_deref(), Some(reason::POD_MUTATED));
     // The agent never saw a connection of the Hub: no fingerprint.
     assert!(rows[0].cert_fingerprint.is_none());
+}
+
+/// What a pod is compared with is in its row from before the pod is made
+/// (C28, §6): the Hub that finds it again compares with that, as the Hub
+/// that made it does, and nothing is left out for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_found_again_is_compared_with_what_its_row_says_was_sent() {
+    let mut f = fixture!();
+    f.life = Duration::from_secs(3);
+    let a = f.backend();
+    let i = started(&f, &a).await;
+    let id = i.instance_id.clone();
+    let record = row_of(&f, &id)
+        .sent_pod
+        .expect("the row keeps what was sent");
+    let sent = Sent::of_row(Some(&record)).expect("a record");
+    assert_eq!(sent.expected, a.pod_plan(&f.harness.spec(&[])).expected);
+    drop(a);
+
+    // The next Hub has the row and nothing else of the start. The pod as
+    // it is: left alone, and it serves.
+    let b = f.backend_with(|c| c.reconcile_every = Duration::from_millis(100));
+    b.remote().settle().await.expect("settle");
+    wait_ready(&b, &i, READY).await;
+    assert_eq!(row_of(&f, &id).member_id, b.remote().config().member_id);
+    assert_eq!(row_of(&f, &id).sent_pod.as_deref(), Some(record.as_str()));
+    assert_eq!(f.cluster.pods().len(), 1);
+
+    // The pod changed: seen at the next connection, by the row alone.
+    f.cluster
+        .inject_container(&pod_name(id.as_str()), "debugger");
+    until(Duration::from_secs(10), "the row is closed", || async {
+        row_of(&f, &id).state == RemoteState::Closed
+    })
+    .await;
+    let row = row_of(&f, &id);
+    assert_eq!(row.reason.as_deref(), Some(reason::POD_MUTATED));
+    assert!(
+        row.reason_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("differs from the one that was sent")),
+        "{row:?}"
+    );
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// A Hub that stops between the create call and the comparison leaves a
+/// pod nobody compared. The row has held what was sent since before the
+/// call, so the next Hub compares the pod it finds: one that was changed
+/// at admission is named as that, and deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_changed_at_admission_is_found_as_changed_after_a_crash_before_the_comparison() {
+    let f = fixture!();
+    let a = f.backend();
+    a.remote().crash_at(Some(CrashPoint::AfterCreate));
+    let mut faults = f.cluster.faults();
+    faults.mutate_shape = true;
+    f.cluster.set_faults(faults);
+    let spec = f.harness.spec(&[]);
+    let id = spec.instance_id.clone();
+    let err = a.start(spec).await.expect_err("the Hub stopped");
+    assert!(err.to_string().contains("stopped at"), "{err}");
+    drop(a);
+    // What the crash left: the changed pod, and a row that was never
+    // told of it but knows what was sent.
+    assert_eq!(f.cluster.pods().len(), 1);
+    let row = row_of(&f, &id);
+    assert_eq!(row.state, RemoteState::Creating);
+    assert!(row.pod_uid.is_none() && row.sent_pod.is_some(), "{row:?}");
+
+    let b = f.backend();
+    b.remote().settle().await.expect("settle");
+    until(READY, "the row is closed", || async {
+        row_of(&f, &id).state == RemoteState::Closed
+    })
+    .await;
+    let row = row_of(&f, &id);
+    assert_eq!(row.reason.as_deref(), Some(reason::POD_MUTATED), "{row:?}");
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// A row that does not say what was sent for its pod has nothing to
+/// compare the pod with: the pod is not accepted on trust.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_whose_row_does_not_say_what_was_sent_is_deleted_as_mutated() {
+    let f = fixture!();
+    let a = f.backend();
+    let i = started(&f, &a).await;
+    let id = i.instance_id.clone();
+    drop(a);
+    let mut row = row_of(&f, &id);
+    row.sent_pod = None;
+    f.records.put(row);
+    let b = f.backend();
+    b.remote().settle().await.expect("settle");
+    until(READY, "the row is closed", || async {
+        row_of(&f, &id).state == RemoteState::Closed
+    })
+    .await;
+    let row = row_of(&f, &id);
+    assert_eq!(row.reason.as_deref(), Some(reason::POD_MUTATED));
+    assert!(
+        row.reason_detail
+            .as_deref()
+            .is_some_and(|d| d.contains("holds no record of the pod that was sent")),
+        "{row:?}"
+    );
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// A pod the cluster ends as a whole before its agent answers (§6). One
+/// that exceeded its own limit (a workload that fills its ephemeral
+/// storage as it starts) is the instance's own end: it exited at its
+/// start, which counts as its crash, and no node is blamed. An eviction
+/// and a node that cannot run the pod are the cluster's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_ended_before_its_agent_answers_is_the_instances_or_the_clusters_by_its_cause() {
+    let storage = "Evicted: Pod ephemeral local storage usage exceeds the total limit of \
+                   containers 1Gi.";
+    for (failure, code, own) in [
+        (
+            PodFailure::OverOwnLimit(storage.to_owned()),
+            reason::STOPPED,
+            true,
+        ),
+        (
+            PodFailure::Evicted("Evicted: The node was low on resource: memory.".to_owned()),
+            reason::POD_EVICTED,
+            false,
+        ),
+        (
+            PodFailure::Runtime("node-1: the AppArmor profile is not loaded".to_owned()),
+            reason::RUNTIME_UNAVAILABLE,
+            false,
+        ),
+        (
+            PodFailure::Other("Failed: something else".to_owned()),
+            reason::RUNTIME_UNAVAILABLE,
+            false,
+        ),
+    ] {
+        let f = fixture!();
+        let b = f.backend();
+        let mut faults = f.cluster.faults();
+        faults.fail_pods = Some(failure.clone());
+        f.cluster.set_faults(faults);
+        let err = b.start(f.harness.spec(&[])).await.expect_err("ended");
+        assert_eq!(
+            err.code == ErrorCode::InstanceExitedAtStart,
+            own,
+            "{failure:?}: {err}"
+        );
+        assert_eq!(
+            err.to_string().contains("backend."),
+            !own,
+            "{failure:?}: {err}"
+        );
+        assert!(err.to_string().contains(failure.detail()), "{err}");
+        assert!(f.cluster.pods().is_empty(), "{failure:?}");
+        let rows = f.records.rows();
+        assert_eq!(rows[0].state, RemoteState::Closed);
+        assert_eq!(rows[0].reason.as_deref(), Some(code), "{failure:?}");
+        assert_eq!(rows[0].reason_detail.as_deref(), Some(failure.detail()));
+        assert!(!reason::counts_as_crash(code) || own);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

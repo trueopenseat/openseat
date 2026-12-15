@@ -111,6 +111,11 @@ pub struct RemoteInstance {
     pub reason: Option<String>,
     /// What an operator reads beside the reason: never compared.
     pub reason_detail: Option<String>,
+    /// The pod as it was sent to the cluster and what its agent must
+    /// report, as JSON: written with the row, before the pod is made, and
+    /// never changed. Every later answer of the cluster for the pod is
+    /// compared with it (C28). Nothing in it is secret.
+    pub sent_pod: Option<String>,
 }
 
 /// One change to a row of `remote_instances`. Each is one statement with

@@ -63,6 +63,9 @@ pub struct Faults {
     pub mutate_shape: bool,
     /// Pods stay pending with this reason and nothing runs.
     pub unschedulable: Option<String>,
+    /// The cluster ends every pod as a whole before anything runs in it,
+    /// for this reason.
+    pub fail_pods: Option<crate::remote::cluster::PodFailure>,
     /// Deletes fail as an API that cannot be reached.
     pub fail_delete: bool,
     /// The pod is admitted as planned, and a container is added to it
@@ -234,9 +237,15 @@ impl HostPodCluster {
             terminated: None,
             shape,
             waiting: None,
+            node: None,
+            image_id: None,
+            failure: None,
+            deleting: false,
+            object: None,
         };
-        if let Some(why) = faults.unschedulable {
-            pod.waiting = Some(Waiting::Unschedulable(why));
+        if faults.unschedulable.is_some() || faults.fail_pods.is_some() {
+            pod.waiting = faults.unschedulable.map(Waiting::Unschedulable);
+            pod.failure = faults.fail_pods;
             lock(&self.state).pods.insert(
                 plan.name.clone(),
                 Entry {
@@ -436,6 +445,7 @@ impl Cluster for HostPodCluster {
     fn create<'a>(
         &'a self,
         plan: &'a PodPlan,
+        _sent: &'a serde_json::Value,
     ) -> BoxFuture<'a, std::result::Result<Pod, ClusterError>> {
         Box::pin(async move {
             let faults = self.faults();
@@ -608,6 +618,7 @@ impl HostPodBackend {
                 uid: Some(uid),
                 ..Default::default()
             },
+            content: None,
         }
     }
 }

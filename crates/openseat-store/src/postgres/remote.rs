@@ -43,6 +43,7 @@ fn remote_from(row: &PgRow) -> StoreResult<RemoteInstance> {
         finish: get(row, "finish")?,
         reason: get(row, "reason")?,
         reason_detail: get(row, "reason_detail")?,
+        sent_pod: get(row, "sent_pod")?,
     })
 }
 
@@ -70,10 +71,10 @@ impl RemoteRepo for PgStore {
                             owner_epoch, kind, space_id, version_id, spec_hash, run_id,
                             bound_user_id, uid, nonce, state, started_at, asked_at, pod_uid,
                             address, cert_fingerprint, image_id, trusted, authority, exit_code,
-                            exit_reason, ended_at, finish, reason, reason_detail)
+                            exit_reason, ended_at, finish, reason, reason_detail, sent_pod)
                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
                             $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
-                            $28)
+                            $28, $29)
                          ON CONFLICT (id) DO NOTHING",
                     )
                     .bind(row.id.to_string())
@@ -103,7 +104,8 @@ impl RemoteRepo for PgStore {
                     .bind(row.ended_at)
                     .bind(&row.finish)
                     .bind(&row.reason)
-                    .bind(&row.reason_detail),
+                    .bind(&row.reason_detail)
+                    .bind(&row.sent_pod),
                 )
                 .await?
                 > 0;
