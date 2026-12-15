@@ -38,6 +38,13 @@ mod kube;
 mod stand_in;
 
 fn runner(f: &Fixture) -> PodRunner {
+    let owner = f.config().owner_name;
+    runner_of(f, &owner)
+}
+
+/// A runner of the Hub named `owner`: each call of the fixture's
+/// configuration is another Hub.
+fn runner_of(f: &Fixture, owner: &str) -> PodRunner {
     let cfg = f.config();
     let creds = HubCredentials::new(
         f.authorities.clone(),
@@ -51,7 +58,7 @@ fn runner(f: &Fixture) -> PodRunner {
         f.layout.clone(),
         fixture::BACKEND,
         fixture::INSTALLATION,
-        &cfg.owner_name,
+        owner,
         Shape::Host {
             launcher: f.cluster.shim().to_path_buf(),
         },
@@ -227,6 +234,36 @@ async fn a_check_pod_is_left_by_the_orphan_sweep_and_deleted_past_its_time() {
     assert!(f.cluster.pods().is_empty());
     assert!(!later.place(&pod.id).exists());
     drop(opened);
+}
+
+/// What the first cluster showed: a Hub whose start was interrupted left
+/// its probe pods, and the next start made its own beside them. At its
+/// first establishment a Hub deletes the check pods that carry its own
+/// name and that it is not probing with, young as they are; another
+/// Hub's young pod, and one of its own that it is using, are left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_deletes_the_check_pods_an_interrupted_start_of_the_same_hub_left() {
+    let f = fixture!();
+    let before = runner_of(&f, "hub-0");
+    let mut pod = ProbePod::new("instances-a", 170_000, Work::Probes(vec![text(&["procs"])]));
+    pod.own_dir = true;
+    let left = before.open(&pod).await.expect("the pod opens");
+    // The same process: it is probing with the pod.
+    assert_eq!(before.sweep_own().await.unwrap(), 0);
+    assert_eq!(f.cluster.pods().len(), 1);
+    // The process after it, of another Hub: not its pod, and young.
+    let other = runner_of(&f, "hub-1");
+    assert_eq!(other.sweep_own().await.unwrap(), 0);
+    assert_eq!(f.cluster.pods().len(), 1);
+    // The process after it, of the same Hub: the housekeeping's sweep
+    // leaves a young pod, the start's deletes it with its directory.
+    let after = runner_of(&f, "hub-0");
+    assert_eq!(after.sweep().await.unwrap(), 0);
+    assert_eq!(f.cluster.pods().len(), 1);
+    assert_eq!(after.sweep_own().await.unwrap(), 1);
+    assert!(f.cluster.pods().is_empty());
+    assert!(!after.place(&pod.id).exists());
+    drop(left);
 }
 
 /// The answers of an examiner whose cluster is not there: what the kind

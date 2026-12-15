@@ -52,6 +52,12 @@ use std::time::Duration;
 pub const CHECK_POD_LIFE: Duration = Duration::from_secs(15 * 60);
 /// The memory of a probe pod's application container.
 pub const PROBE_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The CPU a probe pod's application asks for and is held to. What the
+/// first cluster showed: at 500 m, with the agent's 100 m beside it, the
+/// six pods of an establishment asked for 3.6 CPUs at once, and a small
+/// node left some of them pending. No probe computes anything.
+pub const PROBE_CPU_MILLIS: u64 = 200;
 /// The most of a probe's output the Hub reads.
 pub const MAX_ANSWER_BYTES: u64 = 256 * 1024;
 /// The name every directory of the volume that is made for a probe
@@ -254,6 +260,16 @@ pub trait PodProbes: Send + Sync + 'static {
     /// Deletes the check pods that are past their time, and what is left
     /// of their directories. The number of pods deleted.
     fn sweep(&self) -> BoxFuture<'_, Result<usize, String>>;
+    /// As [`Self::sweep`], and deletes as well, whatever their age, the
+    /// check pods that carry this Hub's own name as their owner and that
+    /// this process is not probing with: what a start of the same Hub
+    /// that was interrupted left. For the first establishment of a
+    /// process. What the first cluster showed: a Hub whose start was cut
+    /// short left its six probe pods, and the next start made six more
+    /// beside them, on a node without room for twelve.
+    fn sweep_own(&self) -> BoxFuture<'_, Result<usize, String>> {
+        self.sweep()
+    }
     /// The user ids every pod of this backend the cluster has now runs
     /// as, check pods and all others, one that is being deleted
     /// included, from a complete list: an id that is not among them is
@@ -618,7 +634,7 @@ impl PodRunner {
                         .clone()
                         .unwrap_or_else(|| settings.agent_image.clone()),
                     memory_bytes: PROBE_MEMORY_BYTES,
-                    cpu_millis: 500,
+                    cpu_millis: PROBE_CPU_MILLIS,
                     mounts,
                     proxy_port: None,
                 }));
@@ -1044,7 +1060,7 @@ impl PodRunner {
         }
     }
 
-    async fn sweep_now(&self) -> Result<usize, String> {
+    async fn sweep_now(&self, own_too: bool) -> Result<usize, String> {
         // What deleted pods left, once they are shown gone.
         let waiting = std::mem::take(&mut *self.deleted.lock().unwrap_or_else(|e| e.into_inner()));
         for pod in waiting {
@@ -1065,7 +1081,10 @@ impl PodRunner {
         for pod in listed.pods.iter().filter(|p| is_check_pod(p)) {
             let id = pod.labels.get(LABEL_INSTANCE).cloned().unwrap_or_default();
             kept.insert(id.clone());
-            if live.contains(&id) || pod.created_ms > old {
+            // A pod of this Hub's own name that this process does not
+            // probe with was left by the process before it.
+            let left_by_me = own_too && pod.labels.get(LABEL_OWNER) == Some(&self.owner_name);
+            if live.contains(&id) || (pod.created_ms > old && !left_by_me) {
                 continue;
             }
             if self.cluster.delete(&pod.name, Some(&pod.uid)).await.is_ok() {
@@ -1198,7 +1217,11 @@ impl PodProbes for PodRunner {
     }
 
     fn sweep(&self) -> BoxFuture<'_, Result<usize, String>> {
-        Box::pin(self.sweep_now())
+        Box::pin(self.sweep_now(false))
+    }
+
+    fn sweep_own(&self) -> BoxFuture<'_, Result<usize, String>> {
+        Box::pin(self.sweep_now(true))
     }
 
     fn pod_uids(&self) -> BoxFuture<'_, Result<BTreeSet<u32>, String>> {

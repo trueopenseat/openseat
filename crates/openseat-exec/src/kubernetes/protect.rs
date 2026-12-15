@@ -2220,6 +2220,9 @@ pub struct Protect {
     state: Mutex<State>,
     /// One establishment at a time.
     establishing: tokio::sync::Mutex<()>,
+    /// Whether this process looked for the check pods the process before
+    /// it left.
+    swept_own: std::sync::atomic::AtomicBool,
 }
 
 impl Protect {
@@ -2251,6 +2254,7 @@ impl Protect {
             admission_every: ADMISSION_EVERY,
             state: Mutex::new(State::default()),
             establishing: tokio::sync::Mutex::new(()),
+            swept_own: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2508,6 +2512,20 @@ impl Protect {
     /// open rows of builds hold.
     pub async fn establish(&self, held: &BTreeSet<u32>) {
         let _one = self.establishing.lock().await;
+        // Before a probe pod is made: what an interrupted start of this
+        // Hub left is deleted, so that the pods of this one have room.
+        if !self
+            .swept_own
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            match self.probes.sweep_own().await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(
+                    "{n} check pods that an earlier start of this Hub left were deleted"
+                ),
+                Err(e) => tracing::warn!("the check pods could not be looked for: {e}"),
+            }
+        }
         let adopted = self.state().adopted.take();
         let (admission, admission_attempts) = match self.admission_now().await {
             Some(found) => found,
@@ -2770,7 +2788,7 @@ impl Facts for KubeFacts {
                 spec_hash: String::new(),
                 image: self.settings.agent_image.clone(),
                 memory_bytes: super::probes::PROBE_MEMORY_BYTES,
-                cpu_millis: 500,
+                cpu_millis: super::probes::PROBE_CPU_MILLIS,
                 mounts: vec![
                     Mount::environment(&key, &self.layout.environment(&key)),
                     Mount::instance_log(id.as_str(), &log),
