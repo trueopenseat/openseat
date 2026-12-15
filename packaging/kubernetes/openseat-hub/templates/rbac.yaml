@@ -1,7 +1,10 @@
 # The Hub's account and its rights (design §1, C42). Pods, events and
-# network policies in the content namespace; one `get` on its own pod
-# (named replicas only) in the Hub's namespace for C33. No secrets, no
-# logs, no exec, no nodes, no cluster-scoped object.
+# network policies in the content namespace, and `get` on that one
+# namespace's own object, by its name, so that `openseat-hub check` can
+# read its labels (C45: a label that turns a mesh's injection on); one
+# `get` on its own pod (named replicas only) in the Hub's namespace for
+# C33. No secrets, no logs, no exec, no nodes, no other cluster-scoped
+# object, and no list of namespaces.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -28,6 +31,13 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "list"]
+  # A Role grants `get` of the namespace it is in: the API server reads
+  # the namespace of `GET /api/v1/namespaces/<name>` from the path, so
+  # the bindings of that namespace are asked.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+    resourceNames: [{{ .Values.content.namespace | quote }}]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
