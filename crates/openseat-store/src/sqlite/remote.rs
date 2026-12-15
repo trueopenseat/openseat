@@ -2,7 +2,7 @@
 //! C33).
 
 use super::{SqliteStore, execute, fetch_list, fetch_opt, get, parsed, parsed_opt, word};
-use crate::model::{MemberPod, Millis, RemoteInstance, RemoteKind, RemoteState};
+use crate::model::{MemberPod, Millis, RemoteChange, RemoteInstance, RemoteKind, RemoteState};
 use crate::repo::{RemoteRepo, StoreResult};
 use openseat_types::id::InstanceId;
 use sqlx::sqlite::SqliteRow;
@@ -41,6 +41,7 @@ fn remote_from(row: &SqliteRow) -> StoreResult<RemoteInstance> {
         ended_at: get(row, "ended_at")?,
         finish: get(row, "finish")?,
         reason: get(row, "reason")?,
+        reason_detail: get(row, "reason_detail")?,
     })
 }
 
@@ -60,9 +61,10 @@ impl RemoteRepo for SqliteStore {
                 "INSERT INTO remote_instances (id, backend, member_id, owner_name, owner_epoch,
                     kind, space_id, version_id, spec_hash, run_id, bound_user_id, uid, nonce,
                     state, started_at, asked_at, pod_uid, address, cert_fingerprint, image_id,
-                    trusted, authority, exit_code, exit_reason, ended_at, finish, reason)
+                    trusted, authority, exit_code, exit_reason, ended_at, finish, reason,
+                    reason_detail)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?)
+                    ?, ?, ?, ?, ?)
                  ON CONFLICT (id) DO NOTHING",
             )
             .bind(row.id.to_string())
@@ -91,7 +93,8 @@ impl RemoteRepo for SqliteStore {
             .bind(&row.exit_reason)
             .bind(row.ended_at)
             .bind(&row.finish)
-            .bind(&row.reason),
+            .bind(&row.reason)
+            .bind(&row.reason_detail),
             &self.writer,
         )
         .await?;
@@ -126,30 +129,88 @@ impl RemoteRepo for SqliteStore {
         .await
     }
 
-    async fn update_remote_instance(&self, row: &RemoteInstance) -> StoreResult<bool> {
-        let changed = execute(
-            sqlx::query(
-                "UPDATE remote_instances SET state = ?, asked_at = ?, pod_uid = ?, address = ?,
-                    cert_fingerprint = ?, image_id = ?, trusted = ?, authority = ?,
-                    exit_code = ?, exit_reason = ?, ended_at = ?, finish = ?, reason = ?
-                 WHERE id = ? AND member_id = ? AND owner_epoch = ?",
+    async fn change_remote_instance(
+        &self,
+        id: &InstanceId,
+        member_id: &str,
+        epoch: i64,
+        change: &RemoteChange,
+    ) -> StoreResult<bool> {
+        // One statement for each change: its own columns, and its own
+        // condition beside the holder's, the epoch's and "not closed".
+        let query = match change {
+            RemoteChange::Asked { at } => sqlx::query(
+                "UPDATE remote_instances SET asked_at = ?
+                 WHERE state = 'creating' AND asked_at IS NULL AND
+                   id = ? AND member_id = ? AND owner_epoch = ? AND state <> 'closed'",
             )
-            .bind(row.state.as_str())
-            .bind(row.asked_at)
-            .bind(&row.pod_uid)
-            .bind(&row.address)
-            .bind(&row.cert_fingerprint)
-            .bind(&row.image_id)
-            .bind(row.trusted.join(","))
-            .bind(&row.authority)
-            .bind(row.exit_code)
-            .bind(&row.exit_reason)
-            .bind(row.ended_at)
-            .bind(&row.finish)
-            .bind(&row.reason)
-            .bind(row.id.to_string())
-            .bind(&row.member_id)
-            .bind(row.owner_epoch),
+            .bind(*at),
+            RemoteChange::Pod { uid, address } => sqlx::query(
+                "UPDATE remote_instances SET pod_uid = COALESCE(pod_uid, ?1),
+                    address = COALESCE(?2, address)
+                 WHERE (pod_uid IS NULL OR ?1 IS NULL OR pod_uid = ?1) AND
+                   id = ?3 AND member_id = ?4 AND owner_epoch = ?5 AND state <> 'closed'",
+            )
+            .bind(uid)
+            .bind(address),
+            RemoteChange::Accepted {
+                fingerprint,
+                authority,
+                address,
+            } => sqlx::query(
+                "UPDATE remote_instances SET cert_fingerprint = ?1, authority = ?2, address = ?3,
+                    state = CASE WHEN state = 'creating' THEN 'starting' ELSE state END
+                 WHERE (cert_fingerprint IS NULL OR cert_fingerprint = ?1) AND
+                   id = ?4 AND member_id = ?5 AND owner_epoch = ?6 AND state <> 'closed'",
+            )
+            .bind(fingerprint)
+            .bind(authority)
+            .bind(address),
+            RemoteChange::Ready => sqlx::query(
+                "UPDATE remote_instances SET state = 'ready' WHERE state = 'starting' AND
+                   id = ? AND member_id = ? AND owner_epoch = ? AND state <> 'closed'",
+            ),
+            RemoteChange::Trusted { trusted } => sqlx::query(
+                "UPDATE remote_instances SET trusted = ?
+                 WHERE id = ? AND member_id = ? AND owner_epoch = ? AND state <> 'closed'",
+            )
+            .bind(trusted.join(",")),
+            RemoteChange::Exit { code, reason } => sqlx::query(
+                "UPDATE remote_instances SET exit_code = ?, exit_reason = ?
+                 WHERE exit_code IS NULL AND
+                   id = ? AND member_id = ? AND owner_epoch = ? AND state <> 'closed'",
+            )
+            .bind(*code)
+            .bind(reason),
+            RemoteChange::Stopping { reason, detail } => sqlx::query(
+                "UPDATE remote_instances SET state = 'stopping', reason = COALESCE(?1, reason),
+                    reason_detail = CASE WHEN ?1 IS NULL THEN reason_detail ELSE ?2 END
+                 WHERE state <> 'stopping' AND
+                   id = ?3 AND member_id = ?4 AND owner_epoch = ?5 AND state <> 'closed'",
+            )
+            .bind(reason)
+            .bind(detail),
+            RemoteChange::Closed {
+                reason,
+                detail,
+                at,
+                exit_code,
+                exit_reason,
+            } => sqlx::query(
+                "UPDATE remote_instances SET state = 'closed', reason = COALESCE(reason, ?1),
+                    reason_detail = CASE WHEN reason IS NULL THEN ?2 ELSE reason_detail END,
+                    ended_at = ?3, exit_code = COALESCE(exit_code, ?4),
+                    exit_reason = COALESCE(exit_reason, ?5)
+                 WHERE id = ?6 AND member_id = ?7 AND owner_epoch = ?8 AND state <> 'closed'",
+            )
+            .bind(reason)
+            .bind(detail)
+            .bind(*at)
+            .bind(*exit_code)
+            .bind(exit_reason),
+        };
+        let changed = execute(
+            query.bind(id.to_string()).bind(member_id).bind(epoch),
             &self.writer,
         )
         .await?;

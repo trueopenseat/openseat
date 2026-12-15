@@ -11,7 +11,19 @@
 //!     under the new one;
 //! 3.  when every open instance has confirmed a connection under the new
 //!     authority, the old one is dropped from the Hub's set and from every
-//!     agent, which closes the connections it issued.
+//!     agent, which closes the connections it issued. An agent that does
+//!     not confirm the drop is named, and replaced with `--replace`.
+//!
+//! "Every open instance" is every open row of the installation, whichever
+//! backend and member holds it (C51): each holder answers for its own
+//! rows, so a row of another backend or member that has not confirmed
+//! refuses the step, and is never replaced from here.
+//!
+//! After a compromise ([`Rotation::compromised`]) every authority the Hub
+//! had may be in the thief's hands, the second one of a rotation that was
+//! under way too: a new one is always made, every earlier one is dropped,
+//! and an instance whose agent does not itself say that it trusts the new
+//! authority and no other is replaced.
 //!
 //! The checks that a step is allowed are pure functions of the rows
 //! ([`unconfirmed_trust`], [`unconfirmed_connection`]): the offline command
@@ -52,6 +64,16 @@ pub enum RotationError {
     },
     /// Exchanges that would end, and `--now` was not given.
     ExchangesOpen(usize),
+    /// The old authority is out of the Hub's keys, and these instances'
+    /// agents have not confirmed that they dropped it.
+    NotDropped {
+        instances: Vec<InstanceId>,
+    },
+    /// After a compromise: instances of another backend or member whose
+    /// rows do not say that their agent trusts the new authority alone.
+    NotClean {
+        instances: Vec<InstanceId>,
+    },
     /// A step that has nothing to act on: the set says which.
     NotAllowed(String),
     Authority(AuthorityError),
@@ -63,7 +85,6 @@ impl std::fmt::Display for RotationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RotationError::Unconfirmed { step, instances } => {
-                let names: Vec<String> = instances.iter().map(ToString::to_string).collect();
                 let what = if *step == 2 {
                     "has not confirmed the new authority"
                 } else {
@@ -72,11 +93,29 @@ impl std::fmt::Display for RotationError {
                 write!(
                     f,
                     "step {step} is refused: {} instance(s) {what}: {}; run the step again \
-                     when they have, or give --replace to restart them (which ends their sessions)",
+                     when they have, or give --replace to restart those this backend holds \
+                     (which ends their sessions)",
                     instances.len(),
-                    names.join(", ")
+                    names(instances)
                 )
             }
+            RotationError::NotDropped { instances } => write!(
+                f,
+                "the old authority is dropped from the Hub's keys, but {} instance(s) have \
+                 not confirmed that their agent dropped it: {}; run step 3 again when they \
+                 answer, or give --replace to restart those this backend holds (which ends \
+                 their sessions)",
+                instances.len(),
+                names(instances)
+            ),
+            RotationError::NotClean { instances } => write!(
+                f,
+                "{} instance(s) held by another backend or member are not recorded as \
+                 trusting the new authority alone: {}; run the command for their backend, \
+                 or delete their pods",
+                instances.len(),
+                names(instances)
+            ),
             RotationError::ExchangesOpen(n) => write!(
                 f,
                 "{n} exchange(s) on connections of the old authority would end; give --now to end them"
@@ -87,6 +126,14 @@ impl std::fmt::Display for RotationError {
             RotationError::Records(e) => write!(f, "{e}"),
         }
     }
+}
+
+fn names(instances: &[InstanceId]) -> String {
+    instances
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 impl std::error::Error for RotationError {}
@@ -125,6 +172,16 @@ pub fn unconfirmed_connection(rows: &[RemoteInstance], fingerprint: &str) -> Vec
         .collect()
 }
 
+/// The open instances whose agent is recorded as trusting anything but the
+/// authority `fingerprint`, or not that one: those that have not confirmed
+/// the drop of every other (the end of step 3).
+pub fn not_only(rows: &[RemoteInstance], fingerprint: &str) -> Vec<InstanceId> {
+    open(rows)
+        .filter(|r| r.trusted.len() != 1 || r.trusted[0] != fingerprint)
+        .map(|r| r.id.clone())
+        .collect()
+}
+
 /// What a step did.
 #[derive(Clone, Debug, Default)]
 pub struct Report {
@@ -147,12 +204,17 @@ pub struct Rotation<'a> {
 }
 
 impl Rotation<'_> {
+    /// Every open row of the installation, whichever backend and member
+    /// holds it (C51): the authority is the installation's.
     async fn rows(&self) -> Result<Vec<RemoteInstance>, RotationError> {
-        Ok(self
-            .remote
-            .records()
-            .list(Some(&self.remote.config().backend), true)
-            .await?)
+        Ok(self.remote.records().list(None, true).await?)
+    }
+
+    /// Whether this backend may replace the row's instance: its own
+    /// backend's, held by its own member.
+    fn mine(&self, row: &RemoteInstance) -> bool {
+        let cfg = self.remote.config();
+        row.backend == cfg.backend && row.member_id == cfg.member_id
     }
 
     fn save(&self, set: AuthoritySet) -> Result<(), RotationError> {
@@ -171,13 +233,16 @@ impl Rotation<'_> {
             if done(&rows) || Instant::now() >= end {
                 return Ok(rows);
             }
+            // Wakes the connections that have nothing to do; one that
+            // waits after a refusal keeps its wait (C52).
             self.remote.nudge();
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
-    /// Replaces the instances this Hub holds among `ids`; returns those it
-    /// replaced.
+    /// Replaces the instances this backend holds among `ids`; returns those
+    /// it replaced. A row of another backend or member is never replaced
+    /// from here.
     async fn replace(
         &self,
         ids: &[InstanceId],
@@ -185,10 +250,7 @@ impl Rotation<'_> {
     ) -> Result<Vec<InstanceId>, RotationError> {
         let mut done = Vec::new();
         for id in ids {
-            let mine = rows
-                .iter()
-                .any(|r| r.id == *id && r.member_id == self.remote.config().member_id);
-            if mine {
+            if rows.iter().any(|r| r.id == *id && self.mine(r)) {
                 self.remote.replace(id, reason::AUTHORITY_ROTATED).await?;
                 done.push(id.clone());
             }
@@ -209,10 +271,14 @@ impl Rotation<'_> {
                 "step 1 is refused: the new authority already signs; run step 3".into(),
             ));
         } else {
-            let key = AuthorityKey::generate(&format!("openseat agent authority {}", unix_secs()))?;
+            let key = new_authority()?;
             let fp = key.fingerprint().to_owned();
             (set.with(key), fp)
         };
+        self.push(next, fp).await
+    }
+
+    async fn push(&self, next: AuthoritySet, fp: String) -> Result<Report, RotationError> {
         self.save(next)?;
         let unanswered = self.remote.sync_authorities().await?;
         let rows = self
@@ -291,57 +357,76 @@ impl Rotation<'_> {
 
     /// Step 3: the old authority is dropped from the Hub's set and from
     /// every agent, once every open instance has a connection under the new
-    /// one.
+    /// one. An agent that does not confirm the drop is named, and replaced
+    /// with `--replace`; the step can be run again for those.
     pub async fn step3(&self, opts: Options) -> Result<Report, RotationError> {
         let set = self.remote.authorities().get();
-        if set.entries().len() < 2 || set.signing_index() == 0 {
+        let new = set.signing().fingerprint().to_owned();
+        let mut replaced = Vec::new();
+        let mut exchanges = 0;
+        if set.entries().len() >= 2 {
+            if set.signing_index() == 0 {
+                return Err(RotationError::NotAllowed(
+                    "step 3 is refused: the new authority does not sign yet; run step 2".into(),
+                ));
+            }
+            let olds: Vec<String> = set
+                .fingerprints()
+                .into_iter()
+                .filter(|f| *f != new)
+                .collect();
+            let rows = self
+                .until(|r| unconfirmed_connection(r, &new).is_empty())
+                .await?;
+            let missing = unconfirmed_connection(&rows, &new);
+            if !missing.is_empty() {
+                if !(opts.replace || opts.compromised) {
+                    return Err(RotationError::Unconfirmed {
+                        step: 3,
+                        instances: missing,
+                    });
+                }
+                replaced = self.replace(&missing, &rows).await?;
+                let left: Vec<InstanceId> = missing
+                    .into_iter()
+                    .filter(|i| !replaced.contains(i))
+                    .collect();
+                if !left.is_empty() {
+                    return Err(RotationError::Unconfirmed {
+                        step: 3,
+                        instances: left,
+                    });
+                }
+            }
+            exchanges = olds.iter().map(|f| self.remote.open_exchanges_on(f)).sum();
+            if exchanges > 0 && !(opts.now || opts.compromised) {
+                return Err(RotationError::ExchangesOpen(exchanges));
+            }
+            self.save(set.only_signing())?;
+        } else if not_only(&self.rows().await?, &new).is_empty() {
+            // One authority, and no agent recorded as trusting another:
+            // there is nothing to drop.
             return Err(RotationError::NotAllowed(
                 "step 3 is refused: the new authority does not sign yet; run step 2".into(),
             ));
         }
-        let new = set.signing().fingerprint().to_owned();
-        let olds: Vec<String> = set
-            .fingerprints()
-            .into_iter()
-            .filter(|f| *f != new)
-            .collect();
-        let mut rows = self
-            .until(|r| unconfirmed_connection(r, &new).is_empty())
-            .await?;
-        let missing = unconfirmed_connection(&rows, &new);
-        let mut replaced = Vec::new();
-        if !missing.is_empty() {
-            if !(opts.replace || opts.compromised) {
-                return Err(RotationError::Unconfirmed {
-                    step: 3,
-                    instances: missing,
-                });
+        // The agents are told to drop what the set no longer has. Each
+        // answers for itself: the row says so when it has, and one that
+        // has not is not passed over.
+        let _ = self.remote.sync_authorities().await;
+        let rows = self.until(|r| not_only(r, &new).is_empty()).await?;
+        let still = not_only(&rows, &new);
+        if !still.is_empty() {
+            let mut left = still.clone();
+            if opts.replace || opts.compromised {
+                let gone = self.replace(&still, &rows).await?;
+                left.retain(|i| !gone.contains(i));
+                replaced.extend(gone);
             }
-            replaced = self.replace(&missing, &rows).await?;
-            let left: Vec<InstanceId> = missing
-                .into_iter()
-                .filter(|i| !replaced.contains(i))
-                .collect();
             if !left.is_empty() {
-                return Err(RotationError::Unconfirmed {
-                    step: 3,
-                    instances: left,
-                });
+                return Err(RotationError::NotDropped { instances: left });
             }
-            rows = self.rows().await?;
         }
-        let exchanges: usize = olds.iter().map(|f| self.remote.open_exchanges_on(f)).sum();
-        if exchanges > 0 && !(opts.now || opts.compromised) {
-            return Err(RotationError::ExchangesOpen(exchanges));
-        }
-        self.save(set.only_signing())?;
-        self.remote.nudge();
-        // The agents are told to drop what the set no longer has; the rows
-        // show it when they have.
-        let _ = self
-            .until(|r| open(r).all(|row| row.trusted.iter().all(|f| *f == new)))
-            .await?;
-        let _ = rows;
         Ok(Report {
             authority: new,
             replaced,
@@ -352,25 +437,59 @@ impl Rotation<'_> {
 
     /// After a compromise: the three steps at once, with `replace` and
     /// `now` implied (C51).
+    ///
+    /// Whoever has the Hub's keys has every authority in them, the second
+    /// one of a rotation that was under way too. So a new authority is
+    /// always made, and every earlier one is dropped: the one that does
+    /// not sign at once, the one that signs when the agents have the new
+    /// one. And an agent that held a stolen authority may have been given
+    /// another by the thief: an instance is kept only when its agent
+    /// itself says, over a connection under the new authority, that it
+    /// trusts that one and no other. Every other instance this backend
+    /// holds is replaced.
     pub async fn compromised(&self) -> Result<Vec<Report>, RotationError> {
         let opts = Options {
             replace: true,
             now: true,
             compromised: true,
         };
-        let set = self.remote.authorities().get();
-        let mut done = Vec::new();
-        // A rotation that was under way goes on from where it stood, so
-        // that the authority that is dropped is the old one.
-        if set.entries().len() < 2 || set.signing_index() == 0 {
-            done.push(self.step1().await?);
-            done.push(self.step2(opts).await?);
-        }
+        let key = new_authority()?;
+        let new = key.fingerprint().to_owned();
+        let next = self.remote.authorities().get().only_signing().with(key);
+        let mut done = vec![self.push(next, new.clone()).await?];
+        done.push(self.step2(opts).await?);
         // Connections are renewed under the new authority; those that are
         // not within the wait are replaced by step 3.
-        done.push(self.step3(opts).await?);
+        let mut three = self.step3(opts).await?;
+        let rows = self.rows().await?;
+        let only_new = vec![new.clone()];
+        let mut others = Vec::new();
+        for row in rows.iter().filter(|r| r.state != RemoteState::Closed) {
+            if !self.mine(row) {
+                // Its holder answers for it, by what it recorded.
+                if row.trusted != only_new || row.authority.as_deref() != Some(new.as_str()) {
+                    others.push(row.id.clone());
+                }
+            } else if self.remote.attested(&row.id).as_ref() != Some(&only_new) {
+                self.remote
+                    .replace(&row.id, reason::AUTHORITY_ROTATED)
+                    .await?;
+                three.replaced.push(row.id.clone());
+            }
+        }
+        done.push(three);
+        if !others.is_empty() {
+            return Err(RotationError::NotClean { instances: others });
+        }
         Ok(done)
     }
+}
+
+fn new_authority() -> Result<AuthorityKey, RotationError> {
+    Ok(AuthorityKey::generate(&format!(
+        "openseat agent authority {}",
+        unix_secs()
+    ))?)
 }
 
 fn unix_secs() -> u64 {

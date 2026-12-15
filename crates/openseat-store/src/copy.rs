@@ -96,9 +96,11 @@ impl TableSpec {
 /// (C50). So do the members of a cluster, their heartbeats and where the
 /// instances of a space are placed, the builds and the caches they claim: the Hubs that start on the target
 /// join it anew. So do the pods of a remote kind and where each member
-/// runs (stage 6, 6.1-B): a row names a member of the source, and the pods
-/// it describes are found again by the Hub that starts on the target (§6,
-/// "Finding pods again").
+/// runs (stage 6, 6.1-B): a row names a member of the source. Without their
+/// rows, the pods that still run are pods with no row for the Hub that
+/// starts on the target: it does not find them again, and none is deleted
+/// until the operator decides (C35: the sweep of such pods is off after a
+/// move).
 pub const NOT_COPIED: [&str; 11] = [
     "bound_instances",
     "cache_claims",

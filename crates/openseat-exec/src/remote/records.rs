@@ -7,7 +7,7 @@
 use crate::backend::BoxFuture;
 use openseat_types::error::Result;
 use openseat_types::id::InstanceId;
-use openseat_types::remote::{MemberPod, RemoteInstance};
+use openseat_types::remote::{MemberPod, RemoteChange, RemoteInstance};
 
 /// The rows of `remote_instances` and `member_pods`.
 pub trait RemoteRecords: Send + Sync + 'static {
@@ -22,9 +22,17 @@ pub trait RemoteRecords: Send + Sync + 'static {
         backend: Option<&'a str>,
         open_only: bool,
     ) -> BoxFuture<'a, Result<Vec<RemoteInstance>>>;
-    /// Writes what changes in an instance's life; `false` when the row's
-    /// holder or epoch is no longer the one given.
-    fn update<'a>(&'a self, row: &'a RemoteInstance) -> BoxFuture<'a, Result<bool>>;
+    /// Makes one change to a row: its own columns, under its own condition
+    /// ([`RemoteChange`]). `false` when nothing was written: the row is
+    /// closed (which is final), is no longer held by `member_id` with
+    /// `epoch`, or is not in a state the change starts from.
+    fn change<'a>(
+        &'a self,
+        id: &'a InstanceId,
+        member_id: &'a str,
+        epoch: i64,
+        change: &'a RemoteChange,
+    ) -> BoxFuture<'a, Result<bool>>;
     /// Gives a row to a new holder with a higher epoch in one step.
     fn take<'a>(
         &'a self,
@@ -66,8 +74,7 @@ mod mem {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
-    /// The rows in memory, for tests of the kind. `fail_after` makes the
-    /// `n`th write from now fail, as a database that goes away does.
+    /// The rows in memory, for tests of the kind.
     #[derive(Clone, Default)]
     pub struct MemRecords {
         inner: Arc<Mutex<Inner>>,
@@ -98,6 +105,12 @@ mod mem {
                 }
             }
             r
+        }
+
+        /// Adds a row as it is, whatever its holder: another backend's or
+        /// another member's.
+        pub fn put(&self, row: RemoteInstance) {
+            self.lock().rows.insert(row.id.to_string(), row);
         }
 
         /// Removes a row, as a database restored from an older copy lacks
@@ -148,41 +161,20 @@ mod mem {
             })
         }
 
-        fn update<'a>(&'a self, row: &'a RemoteInstance) -> BoxFuture<'a, Result<bool>> {
+        fn change<'a>(
+            &'a self,
+            id: &'a InstanceId,
+            member_id: &'a str,
+            epoch: i64,
+            change: &'a RemoteChange,
+        ) -> BoxFuture<'a, Result<bool>> {
             Box::pin(async move {
                 let mut g = self.lock();
-                match g.rows.get_mut(&row.id.to_string()) {
+                match g.rows.get_mut(&id.to_string()) {
                     Some(stored)
-                        if stored.member_id == row.member_id
-                            && stored.owner_epoch == row.owner_epoch =>
+                        if stored.member_id == member_id && stored.owner_epoch == epoch =>
                     {
-                        let (backend, kind, space, version, hash, run, bound, uid, nonce, started) = (
-                            stored.backend.clone(),
-                            stored.kind,
-                            stored.space_id,
-                            stored.version_id,
-                            stored.spec_hash.clone(),
-                            stored.run_id,
-                            stored.bound_user_id,
-                            stored.uid,
-                            stored.nonce.clone(),
-                            stored.started_at,
-                        );
-                        let owner_name = stored.owner_name.clone();
-                        *stored = row.clone();
-                        // Only the columns that change are written.
-                        stored.backend = backend;
-                        stored.kind = kind;
-                        stored.space_id = space;
-                        stored.version_id = version;
-                        stored.spec_hash = hash;
-                        stored.run_id = run;
-                        stored.bound_user_id = bound;
-                        stored.uid = uid;
-                        stored.nonce = nonce;
-                        stored.started_at = started;
-                        stored.owner_name = owner_name;
-                        Ok(true)
+                        Ok(change.apply(stored))
                     }
                     _ => Ok(false),
                 }

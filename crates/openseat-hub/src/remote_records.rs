@@ -9,7 +9,7 @@ use openseat_store::HubStore;
 use openseat_store::repo::{MemberRepo, RemoteRepo};
 use openseat_types::error::Result;
 use openseat_types::id::{InstanceId, NodeId};
-use openseat_types::remote::{MemberPod, RemoteInstance};
+use openseat_types::remote::{MemberPod, RemoteChange, RemoteInstance};
 
 /// The rows in the Hub's database.
 #[derive(Clone)]
@@ -29,8 +29,19 @@ impl RemoteRecords for StoreRecords {
     ) -> BoxFuture<'a, Result<Vec<RemoteInstance>>> {
         Box::pin(async move { Ok(self.0.remote_instances(backend, open_only).await?) })
     }
-    fn update<'a>(&'a self, row: &'a RemoteInstance) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move { Ok(self.0.update_remote_instance(row).await?) })
+    fn change<'a>(
+        &'a self,
+        id: &'a InstanceId,
+        member_id: &'a str,
+        epoch: i64,
+        change: &'a RemoteChange,
+    ) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .change_remote_instance(id, member_id, epoch, change)
+                .await?)
+        })
     }
     fn take<'a>(
         &'a self,

@@ -566,6 +566,8 @@ cases! {
         conformance::races::one_rebuild_of_many_started_at_once,
     races_backends_recorded_at_once => conformance::races::backends_recorded_at_once,
     remote_two_takes_at_once_have_one_winner => conformance::remote::two_takes_at_once_have_one_winner,
+    remote_a_close_among_other_changes_at_once_leaves_the_row_closed =>
+        conformance::remote::a_close_among_other_changes_at_once_leaves_the_row_closed,
     images_container_uids_are_the_lowest_free =>
         conformance::images::container_uids_are_the_lowest_free,
     images_a_deleted_space_s_id_is_held_until_it_is_released =>
@@ -583,6 +585,8 @@ cases! {
         conformance::remains::a_move_writes_and_ends_its_rows_with_its_phase,
     remote_a_row_is_recorded_first_and_changes_under_its_holder =>
         conformance::remote::a_row_is_recorded_first_and_changes_under_its_holder,
+    remote_each_change_has_its_condition_and_a_closed_row_is_final =>
+        conformance::remote::each_change_has_its_condition_and_a_closed_row_is_final,
     remote_a_new_holder_takes_a_row_with_a_higher_epoch =>
         conformance::remote::a_new_holder_takes_a_row_with_a_higher_epoch,
     remote_rows_are_listed_and_ended_rows_go_by_age =>
@@ -2198,7 +2202,7 @@ const WRITE_METHODS: &[&str] = &[
     "delete_space_leaving",
     "insert_remain",
     "insert_remote_instance",
-    "update_remote_instance",
+    "change_remote_instance",
     "take_remote_instance",
     "delete_ended_remote_instances",
     "set_member_pod",
@@ -2599,9 +2603,14 @@ async fn call(store: &PgStore, method: &str) {
                 .await
                 .unwrap(),
         ),
-        "update_remote_instance" => ignore(
+        "change_remote_instance" => ignore(
             store
-                .update_remote_instance(&conformance::remote::instance("m", 1))
+                .change_remote_instance(
+                    &openseat_types::id::InstanceId::new(),
+                    "m",
+                    1,
+                    &openseat_store::model::RemoteChange::Ready,
+                )
                 .await
                 .unwrap(),
         ),

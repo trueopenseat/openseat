@@ -2517,4 +2517,6 @@ pub enum NotifySealed {
 // Remote instances (stage 6, piece 6.1-B): the rows are defined in
 // `openseat_types::remote`, which the backend crate shares.
 
-pub use openseat_types::remote::{MemberPod, RemoteInstance, RemoteKind, RemoteState};
+pub use openseat_types::remote::{
+    MemberPod, RemoteChange, RemoteInstance, RemoteKind, RemoteState,
+};

@@ -43,7 +43,7 @@ use crate::model::{
     SpaceNotify,
 };
 use crate::model::{DeploymentEnd, EndedDeployment};
-use crate::model::{MemberPod, RemoteInstance};
+use crate::model::{MemberPod, RemoteChange, RemoteInstance};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -3403,15 +3403,17 @@ pub trait RemoteRepo: Send + Sync {
         backend: Option<&str>,
         open_only: bool,
     ) -> impl Future<Output = StoreResult<Vec<RemoteInstance>>> + Send;
-    /// Writes the columns that change in the life of an instance: its
-    /// state, what was learned of the pod, what the agent confirmed, the
-    /// exit, the finish and the reason. The row must still have `row`'s
-    /// holder and epoch (the stored ones, which the caller read): `false`
-    /// when the row has moved to another holder or is gone, and nothing is
-    /// written.
-    fn update_remote_instance(
+    /// Makes one change to an instance's row ([`RemoteChange`]): the
+    /// columns of that change only, under its own condition, in one
+    /// statement. The row must be held by `member_id` with `epoch` and must
+    /// not be closed: a closed row is final. `false` when nothing was
+    /// written, whichever condition failed.
+    fn change_remote_instance(
         &self,
-        row: &RemoteInstance,
+        id: &InstanceId,
+        member_id: &str,
+        epoch: i64,
+        change: &RemoteChange,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Gives an instance to a new holder with a higher epoch, in one step
     /// (C32): `Some` with the stored row when the stored epoch was lower,

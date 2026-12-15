@@ -53,6 +53,12 @@ impl Ctx {
     fn ok(&self, re: u64) {
         self.send(proto::ok_msg(re));
     }
+    /// `ok` to a change of the authorities, with the ones held after it.
+    fn ok_trust(&self, re: u64) {
+        let mut v = proto::ok_msg(re);
+        v["authorities"] = json!(self.core.trust.fingerprints());
+        self.send(v);
+    }
     fn err(&self, code: &str, message: &str, re: u64) {
         self.send(proto::error_msg(code, message, Some(re)));
     }
@@ -133,7 +139,16 @@ pub async fn serve(
     };
     let hello_id = u64_of(&hello, "id").unwrap_or(0);
 
-    let refuse = |code: &str, message: &str| json!({"type": "error", "id": 1, "re": hello_id, "code": code, "message": message});
+    // A lower epoch is told the highest one seen, so that a Hub that still
+    // holds the row can tell how far it is behind (C32).
+    let refuse = |code: &str, message: &str| {
+        let mut v =
+            json!({"type": "error", "id": 1, "re": hello_id, "code": code, "message": message});
+        if code == ERR_EPOCH_LOWER {
+            v["highest_epoch"] = json!(core.highest_epoch());
+        }
+        v
+    };
     let epoch = match check_hello(&core, &info, &hello) {
         Ok(e) => e,
         Err((code, message)) => {
@@ -421,6 +436,7 @@ async fn build_report(core: &Arc<Core>) -> Value {
     v["agent_version"] = json!(env!("CARGO_PKG_VERSION"));
     v["instance"] = json!(core.cfg.instance);
     v["highest_epoch"] = json!(core.highest_epoch());
+    v["authorities"] = json!(core.trust.fingerprints());
     v["listeners"] = report::listeners_json(&listeners);
     v["listeners_truncated"] = json!(listeners.len().saturating_sub(report::MAX_REPORT_LISTENERS));
     v["launcher"] = json!(core.launcher.is_connected());
@@ -457,7 +473,7 @@ async fn handle(ctx: Arc<Ctx>, mut m: Msg) {
         }
         "trust_add" => match str_of(&m, "certificate") {
             Some(pem) => match ctx.core.trust.add_pem(pem) {
-                Ok(_) => ctx.ok(id),
+                Ok(_) => ctx.ok_trust(id),
                 Err(e) => ctx.err(ERR_BAD_MESSAGE, &e, id),
             },
             None => ctx.err(ERR_BAD_MESSAGE, "`certificate` is a PEM string", id),
@@ -474,7 +490,7 @@ async fn handle(ctx: Arc<Ctx>, mut m: Msg) {
                     Ok(DropOutcome::Last) => {
                         ctx.err(ERR_BAD_MESSAGE, "the last authority is not dropped", id)
                     }
-                    Ok(_) => ctx.ok(id),
+                    Ok(_) => ctx.ok_trust(id),
                 }
             }
             None => ctx.err(ERR_BAD_MESSAGE, "`fingerprint` is a string", id),

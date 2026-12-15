@@ -340,6 +340,8 @@ async fn a_lower_epoch_is_refused_for_good() {
             ("error", Some("agent.epoch_lower")),
             "{m:?}"
         );
+        // It is told the highest epoch seen (C32).
+        assert_eq!(m["highest_epoch"], 10, "{m:?}");
         assert!(hub.ended(WAIT).await);
     }
     assert_eq!(rig.agent.highest_epoch(), 10);

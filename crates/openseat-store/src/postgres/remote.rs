@@ -3,7 +3,7 @@
 
 use super::tx::End;
 use super::{PgStore, get, parsed, parsed_opt, sql, word};
-use crate::model::{MemberPod, Millis, RemoteInstance, RemoteKind, RemoteState};
+use crate::model::{MemberPod, Millis, RemoteChange, RemoteInstance, RemoteKind, RemoteState};
 use crate::repo::{RemoteRepo, StoreResult};
 use openseat_types::id::InstanceId;
 use sqlx::postgres::PgRow;
@@ -42,6 +42,7 @@ fn remote_from(row: &PgRow) -> StoreResult<RemoteInstance> {
         ended_at: get(row, "ended_at")?,
         finish: get(row, "finish")?,
         reason: get(row, "reason")?,
+        reason_detail: get(row, "reason_detail")?,
     })
 }
 
@@ -69,9 +70,10 @@ impl RemoteRepo for PgStore {
                             owner_epoch, kind, space_id, version_id, spec_hash, run_id,
                             bound_user_id, uid, nonce, state, started_at, asked_at, pod_uid,
                             address, cert_fingerprint, image_id, trusted, authority, exit_code,
-                            exit_reason, ended_at, finish, reason)
+                            exit_reason, ended_at, finish, reason, reason_detail)
                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                            $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+                            $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
+                            $28)
                          ON CONFLICT (id) DO NOTHING",
                     )
                     .bind(row.id.to_string())
@@ -100,7 +102,8 @@ impl RemoteRepo for PgStore {
                     .bind(&row.exit_reason)
                     .bind(row.ended_at)
                     .bind(&row.finish)
-                    .bind(&row.reason),
+                    .bind(&row.reason)
+                    .bind(&row.reason_detail),
                 )
                 .await?
                 > 0;
@@ -132,35 +135,88 @@ impl RemoteRepo for PgStore {
         .await
     }
 
-    async fn update_remote_instance(&self, row: &RemoteInstance) -> StoreResult<bool> {
+    async fn change_remote_instance(
+        &self,
+        id: &InstanceId,
+        member_id: &str,
+        epoch: i64,
+        change: &RemoteChange,
+    ) -> StoreResult<bool> {
         // Kind R: one statement whose condition is on the row it changes.
-        with_retry!(self, "update_remote_instance", |tx| {
-            let changed = tx
-                .execute(
-                    sql(
-                        "UPDATE remote_instances SET state = $1, asked_at = $2, pod_uid = $3,
-                            address = $4, cert_fingerprint = $5, image_id = $6, trusted = $7,
-                            authority = $8, exit_code = $9, exit_reason = $10, ended_at = $11,
-                            finish = $12, reason = $13
-                         WHERE id = $14 AND member_id = $15 AND owner_epoch = $16",
-                    )
-                    .bind(row.state.as_str())
-                    .bind(row.asked_at)
-                    .bind(&row.pod_uid)
-                    .bind(&row.address)
-                    .bind(&row.cert_fingerprint)
-                    .bind(&row.image_id)
-                    .bind(row.trusted.join(","))
-                    .bind(&row.authority)
-                    .bind(row.exit_code)
-                    .bind(&row.exit_reason)
-                    .bind(row.ended_at)
-                    .bind(&row.finish)
-                    .bind(&row.reason)
-                    .bind(row.id.to_string())
-                    .bind(&row.member_id)
-                    .bind(row.owner_epoch),
+        // One statement for each change: its own columns, and its own
+        // condition beside the holder's, the epoch's and "not closed".
+        with_retry!(self, "change_remote_instance", |tx| {
+            let query = match change {
+                RemoteChange::Asked { at } => sql("UPDATE remote_instances SET asked_at = $1
+                     WHERE state = 'creating' AND asked_at IS NULL AND
+                       id = $2 AND member_id = $3 AND owner_epoch = $4 AND state <> 'closed'")
+                .bind(*at),
+                RemoteChange::Pod { uid, address } => sql(
+                    "UPDATE remote_instances SET pod_uid = COALESCE(pod_uid, $1),
+                        address = COALESCE($2, address)
+                     WHERE (pod_uid IS NULL OR $1::text IS NULL OR pod_uid = $1) AND
+                       id = $3 AND member_id = $4 AND owner_epoch = $5 AND state <> 'closed'",
                 )
+                .bind(uid)
+                .bind(address),
+                RemoteChange::Accepted {
+                    fingerprint,
+                    authority,
+                    address,
+                } => sql(
+                    "UPDATE remote_instances SET cert_fingerprint = $1, authority = $2,
+                        address = $3,
+                        state = CASE WHEN state = 'creating' THEN 'starting' ELSE state END
+                     WHERE (cert_fingerprint IS NULL OR cert_fingerprint = $1) AND
+                       id = $4 AND member_id = $5 AND owner_epoch = $6 AND state <> 'closed'",
+                )
+                .bind(fingerprint)
+                .bind(authority)
+                .bind(address),
+                RemoteChange::Ready => sql(
+                    "UPDATE remote_instances SET state = 'ready' WHERE state = 'starting' AND
+                       id = $1 AND member_id = $2 AND owner_epoch = $3 AND state <> 'closed'",
+                ),
+                RemoteChange::Trusted { trusted } => sql("UPDATE remote_instances SET trusted = $1
+                     WHERE id = $2 AND member_id = $3 AND owner_epoch = $4 AND state <> 'closed'")
+                .bind(trusted.join(",")),
+                RemoteChange::Exit { code, reason } => sql(
+                    "UPDATE remote_instances SET exit_code = $1, exit_reason = $2
+                     WHERE exit_code IS NULL AND
+                       id = $3 AND member_id = $4 AND owner_epoch = $5 AND state <> 'closed'",
+                )
+                .bind(*code)
+                .bind(reason),
+                RemoteChange::Stopping { reason, detail } => {
+                    sql("UPDATE remote_instances SET state = 'stopping',
+                        reason = COALESCE($1, reason),
+                        reason_detail = CASE WHEN $1::text IS NULL THEN reason_detail ELSE $2 END
+                     WHERE state <> 'stopping' AND
+                       id = $3 AND member_id = $4 AND owner_epoch = $5 AND state <> 'closed'")
+                    .bind(reason)
+                    .bind(detail)
+                }
+                RemoteChange::Closed {
+                    reason,
+                    detail,
+                    at,
+                    exit_code,
+                    exit_reason,
+                } => sql(
+                    "UPDATE remote_instances SET state = 'closed', reason = COALESCE(reason, $1),
+                        reason_detail = CASE WHEN reason IS NULL THEN $2 ELSE reason_detail END,
+                        ended_at = $3, exit_code = COALESCE(exit_code, $4),
+                        exit_reason = COALESCE(exit_reason, $5)
+                     WHERE id = $6 AND member_id = $7 AND owner_epoch = $8 AND state <> 'closed'",
+                )
+                .bind(reason)
+                .bind(detail)
+                .bind(*at)
+                .bind(*exit_code)
+                .bind(exit_reason),
+            };
+            let changed = tx
+                .execute(query.bind(id.to_string()).bind(member_id).bind(epoch))
                 .await?
                 > 0;
             Ok(End::Commit(changed))
