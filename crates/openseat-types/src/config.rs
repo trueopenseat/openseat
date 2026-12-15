@@ -3548,9 +3548,8 @@ impl HubConfig {
         // not counted.
         // So does a Hub in a cluster, whose image holds no interpreter:
         // content of the `kubernetes` kind runs in `[[images]]` too.
-        let in_images = |b: &&BackendConfig| {
-            matches!(b.kind, BackendKind::Podman | BackendKind::Kubernetes)
-        };
+        let in_images =
+            |b: &&BackendConfig| matches!(b.kind, BackendKind::Podman | BackendKind::Kubernetes);
         let only_images = self
             .backends
             .iter()

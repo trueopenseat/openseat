@@ -34,8 +34,8 @@ use openseat_exec::kubernetes::probes::{
 };
 use openseat_exec::kubernetes::protect::{
     ADMISSION_UNKNOWN_MOST, Admission, Control, DryRun, Facts, KubeFacts, MAX_RANGES, Protect,
-    address_in, admission_cases, class_not_found, net_verdict, probe_admission, range_holds, recorded_label,
-    settled, speak_verdict,
+    address_in, admission_cases, class_not_found, net_verdict, probe_admission, range_holds,
+    recorded_label, settled, speak_verdict,
 };
 use openseat_exec::kubernetes::uids::UidClaims;
 use openseat_exec::remote::cluster::{APPARMOR_STACKED, Expected, Terminated};
@@ -1942,10 +1942,19 @@ fn the_address_tried_in_an_excluded_range_lies_in_the_range() {
         assert!(range_holds(range, tried.ip()), "{range}: {tried}");
         assert_eq!(tried.port(), 443, "{range}");
     }
-    assert_eq!(address_in("192.0.2.7/32").unwrap().to_string(), "192.0.2.7:443");
-    assert_eq!(address_in("198.51.100.0/24").unwrap().to_string(), "198.51.100.1:443");
+    assert_eq!(
+        address_in("192.0.2.7/32").unwrap().to_string(),
+        "192.0.2.7:443"
+    );
+    assert_eq!(
+        address_in("198.51.100.0/24").unwrap().to_string(),
+        "198.51.100.1:443"
+    );
     // The metadata address, where the range holds it.
-    assert_eq!(address_in("169.254.0.0/16").unwrap().to_string(), "169.254.169.254:80");
+    assert_eq!(
+        address_in("169.254.0.0/16").unwrap().to_string(),
+        "169.254.169.254:80"
+    );
 }
 
 /// [Proof, C47] The controls in an establishment: without a route, with

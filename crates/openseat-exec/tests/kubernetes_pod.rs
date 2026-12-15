@@ -1877,7 +1877,10 @@ fn a_status_names_an_image_by_its_id_only_while_the_node_holds_no_tag_of_it() {
     for container in ["agent", "app"] {
         let with_tag = image_field(&recorded["held_by_digest_and_by_a_tag"], container).unwrap();
         assert!(!is_image_id(&with_tag), "{with_tag}");
-        assert!(with_tag.starts_with("localhost/") && !with_tag.contains('@'), "{with_tag}");
+        assert!(
+            with_tag.starts_with("localhost/") && !with_tag.contains('@'),
+            "{with_tag}"
+        );
         let alone = image_field(&recorded["held_by_digest_alone"], container).unwrap();
         assert!(is_image_id(&alone), "{alone}");
         // Neither form is the digest the pod named.
