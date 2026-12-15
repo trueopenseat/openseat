@@ -705,8 +705,12 @@ impl ApiClient {
             why: None,
         };
         let mut next: Option<String> = None;
-        let mut limit = self.cfg.page.max(1);
-        for _ in 0..max_pages {
+        let first = self.cfg.page.max(1);
+        let mut limit = first;
+        // The cap is on what is read, not on how it is cut: after a page
+        // was halved the pages that follow are smaller, and as many more
+        // of them are allowed.
+        while listed.pages < max_pages.saturating_mul(first / limit.max(1)) {
             let mut rest = String::new();
             if !query.is_empty() {
                 rest.push('&');
@@ -759,7 +763,9 @@ impl ApiClient {
                 return Ok(listed);
             }
         }
-        listed.why = Some(format!("the list has more than {max_pages} pages"));
+        listed.why = Some(format!(
+            "the list has more than {max_pages} pages of {first} items"
+        ));
         Ok(listed)
     }
 
@@ -1137,6 +1143,9 @@ impl PodWatch {
                         Ok(None) => {
                             *stream = None;
                             self.wait = Some(self.client.config().retry);
+                            // A clean end is no failure: the count of
+                            // failures in a row starts over.
+                            self.failures = 0;
                         }
                         // Cut, silent, or an `ERROR` that is not `410`.
                         Err(e) => {

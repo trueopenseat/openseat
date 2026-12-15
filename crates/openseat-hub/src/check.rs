@@ -919,7 +919,7 @@ pub async fn report_with_backends(
     given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
 ) -> (String, bool) {
     let (records, ids, ids_ok) = records_for_check(config).await;
-    match startup::make_backends(config, &config::layout(config), given, records, true) {
+    match startup::make_backends(config, &config::layout(config), given, records, true, None) {
         Ok(made) => {
             let (text, ok) = report_with(config, &made).await;
             (format!("{text}{ids}"), ok && ids_ok)
@@ -2031,6 +2031,30 @@ async fn report_and_identity(
         );
     }
 
+    // A backend whose instances are pods of a cluster is made by a
+    // running Hub only (its database, its agent authority): `check` has
+    // not looked at it, which is neither a finding nor a fault of the
+    // configuration, and does not fail the check.
+    for entry in openseat_exec::kinds::entries(config) {
+        if openseat_exec::kinds::runs_elsewhere(entry)
+            && !made.iter().any(|(m, _)| m.name == entry.name)
+        {
+            let _ = writeln!(
+                out,
+                "backend `{}` ({:?}): not examined yet",
+                entry.name, entry.kind
+            );
+            let _ = writeln!(
+                out,
+                "  `openseat-hub check` does not look at a backend whose instances are pods \
+                 of a cluster in this version: its protections are not probed and its images \
+                 are not examined here, and nothing is said of them. What the running Hub \
+                 knows of it is in `openseat admin status`: its state, and whether the sweep \
+                 of pods without a row in the database is on."
+            );
+        }
+    }
+
     for (name, found) in &images {
         images_of(&mut out, name, found, &mut problems);
     }
@@ -2511,6 +2535,7 @@ pub async fn run_again(config_path: &Path, again: bool) -> (String, bool) {
                 Vec::new(),
                 records,
                 true,
+                None,
             ) {
                 Ok(made) => made,
                 Err(problem) => {
@@ -3038,6 +3063,80 @@ mod tests {
             dir.display()
         ))
         .unwrap()
+    }
+
+    /// Stage 6, piece 6.1-D1: an entry of the `kubernetes` kind, which
+    /// only a running Hub makes, is said to be not examined yet. It is no
+    /// fault of the configuration: the report is not `INVALID`, the entry
+    /// adds no problem, and the other backends are examined as without
+    /// it, so that a deployment that waits for `check` does not fail for
+    /// it.
+    #[tokio::test]
+    async fn a_kubernetes_entry_is_not_examined_and_is_no_fault_of_the_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let k8s = format!(
+            "[[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\n\
+             namespace = \"content\"\nvolume_claim = \"data\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{}\"\n\
+             architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"\n",
+            "0".repeat(64)
+        );
+        // The `process` kind stands alone, so the other backend is of the
+        // `systemd` kind.
+        let config = |more: &str| {
+            HubConfig::parse(&format!(
+                "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+                 data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+                 [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                 [tools]\nuv = \"{0}/no-uv\"\n\
+                 [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+                 [[backends]]\nname = \"main\"\nkind = \"systemd\"\ndefault = true\n{more}",
+                dir.path().display()
+            ))
+            .unwrap()
+        };
+        let without = config("");
+        let with = config(&k8s);
+        let (text, ok) = report(&with).await;
+        assert!(!text.contains("INVALID"), "{text}");
+        assert!(
+            text.contains("backend `k8s` (Kubernetes): not examined yet"),
+            "{text}"
+        );
+        assert!(text.contains("openseat admin status"), "{text}");
+        // The other backend is examined as it is without the entry.
+        assert!(text.contains("backend `main` (Systemd)"), "{text}");
+        let (plain, plain_ok) = report(&without).await;
+        let problems = |text: &str| text.matches("PROBLEM").count();
+        assert_eq!(problems(&text), problems(&plain), "{text}\n---\n{plain}");
+        assert_eq!(ok, plain_ok, "{text}");
+        // Nothing of the kind was made: no key of an agent authority.
+        assert!(!with.server.keys_dir.join("agent-authorities.json").exists());
+
+        // The same where it is the only backend, and the default.
+        let alone = HubConfig::parse(&format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [tools]\nuv = \"{0}/no-uv\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+             [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\n\
+             namespace = \"content\"\nvolume_claim = \"data\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{1}\"\n\
+             architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"\n\
+             [[images]]\nname = \"py\"\n\
+             reference = \"registry.example.com/py@sha256:{2}\"\n",
+            dir.path().display(),
+            "0".repeat(64),
+            "1".repeat(64)
+        ))
+        .unwrap();
+        let (text, _) = report(&alone).await;
+        assert!(!text.contains("INVALID"), "{text}");
+        assert!(
+            text.contains("backend `k8s` (Kubernetes): not examined yet"),
+            "{text}"
+        );
     }
 
     /// `check` reads the stored container-side ids from the data

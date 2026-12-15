@@ -2611,6 +2611,141 @@ overlap. The set-up need not be run again: it gives the runtime user
 accepts. Never narrow `space_uids` below an id a space holds: the Hub
 then refuses to start and names the space.
 
+### `backend.no_capacity`
+
+HTTP 503. Fault: operator.
+
+The cluster of a `kubernetes` backend could not place the pod within the
+start time-out, or the content namespace's quota has no room for it. The
+message has the cluster's words (which resource is short, or why no node
+fits). It is not counted as a crash of the space. Add nodes or raise the
+quota; `max_instances` and `max_memory` of the backend's entry should
+not exceed what the namespace's quota allows. A start refused because
+`max_instances` or `max_memory` themselves are reached is
+`node.at_capacity`.
+
+### `backend.forbidden`
+
+HTTP 503. Fault: operator.
+
+The cluster refused the pod of a `kubernetes` backend: an admission rule,
+the Pod Security level of the content namespace, or the Hub's rights.
+The message has the cluster's words. The Hub's pods meet the chart's
+rules as shipped, so look for a rule or a right that was changed, or a
+key of the backend's entry (`apparmor_profile`, `space_uids`, the base
+definition in `pod_template_file`) that the chart's values do not agree
+with. The same code is given when the pod cannot be planned at all (a
+directory that is not on the shared volume, an object larger than the
+limit): nothing was asked of the cluster then.
+
+### `backend.pod_mutated`
+
+HTTP 503. Fault: operator.
+
+The pod the cluster admitted, or holds now, is not the pod the Hub sent:
+a container or a volume was added, a field was changed by a mutating
+admission webhook, a mesh's injection or a limit range, the agent
+reports another identity than planned, or the agent trusts an authority
+the Hub did not give it. The message names the first difference. The pod
+is deleted and no secret of the space was sent to it. Exclude the
+content namespace from whatever changes pods there (the chart labels it
+against injection); see `docs/kubernetes.md`, "What the cluster enforces
+in the content namespace".
+
+### `backend.image_wrong_platform`
+
+HTTP 409. Fault: operator.
+
+The pod of a `kubernetes` backend runs on another architecture than the
+backend's `architecture`, or the launcher could not execute the image's
+command (an exec format error): the image is of another platform. Give
+the image's digest for the backend's architecture, or the digest of an
+index that holds it.
+
+### `backend.image_changed`
+
+HTTP 409. Fault: operator.
+
+The image a pod of a `kubernetes` backend runs is not the one that was
+recorded for its reference: the node reports another image id. The pod
+is deleted. Refer to images by digest: a tag can be moved to another
+image while pods of the earlier one run.
+
+### `backend.volume_mismatch`
+
+HTTP 503. Fault: operator.
+
+A directory of the shared volume in a pod of a `kubernetes` backend is
+not as the Hub made it: the agent reports another owner, group or mode
+for it, the cluster could not mount it, or the Hub found it missing or
+made by someone else before it planned the pod. The kubelet creates a
+missing sub-directory itself, as root, so a directory owned by root
+under the volume is one the Hub never made. The pod is deleted before
+any secret of the space is sent. The message names the directory. Remove
+a stray directory as an administrator of the volume, check the volume's
+mount options and its group against `docs/kubernetes.md`, "Storage", and
+start the space again.
+
+### `backend.listener_exposed`
+
+HTTP 409. Fault: bundle.
+
+The application in a pod of a `kubernetes` backend listens on an address
+other than loopback, which nodes and pods on the host network can reach
+whatever the network rules say. The message has the address and the
+port. The instance is ended, and it counts as a crash of the space. Make
+the application listen on the Unix socket the Hub names, or on
+`127.0.0.1`.
+
+### `backend.pod_evicted`
+
+HTTP 503. Fault: operator.
+
+The cluster ended a pod of a `kubernetes` backend to free a node or for
+the node's sake (a drain, pressure on the node's memory or disk, a
+preemption). It is not counted as a crash of the space; the next request
+starts a new instance. A pod ended for exceeding its own memory or
+storage limit is the instance's own end, as on other backends.
+
+### `backend.pod_gone`
+
+HTTP 503. Fault: operator.
+
+The pod of an instance on a `kubernetes` backend is no longer in the
+cluster and nothing says why: its node was lost, or someone deleted it.
+The Hub concludes this only from an answer of the cluster for the pod's
+name, or a complete list; an API that does not answer closes nothing.
+
+### `backend.start_interrupted`
+
+HTTP 503. Fault: operator.
+
+The Hub that began to start an instance on a `kubernetes` backend
+stopped before it had handed the environment to the pod's agent. The
+environment was only in that Hub's memory, so the pod can never run its
+workload: the Hub that finds it deletes it. The next request starts a
+new instance.
+
+### `backend.authority_rotated`
+
+HTTP 503. Fault: operator.
+
+An instance on a `kubernetes` backend was replaced by a rotation of the
+agents' authority (`openseat-hub rotate-keys --agent-authority` with
+`--replace`, or `--compromised`): its agent had not confirmed the new
+authority. The pod is deleted when the Hub next reaches the cluster, and
+the next request starts a new instance.
+
+### `backend.epoch_ahead`
+
+HTTP 503. Fault: operator.
+
+The agent of a pod on a `kubernetes` backend has seen a holder's epoch
+that no holder the database knows had, and that the Hub cannot go above:
+more than 24 hours ahead of the Hub's clock. The pod is deleted. Check
+the clocks of the Hub's hosts and whether a second installation uses the
+same content namespace and authority.
+
 ## Webhooks
 
 ### `hook.not_found`

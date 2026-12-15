@@ -723,6 +723,55 @@ async fn record_images(backends: &Backends, store: &HubStore) {
     }
 }
 
+/// What the backends whose instances are pods of a cluster need of this
+/// Hub; `None` when no such backend is configured, so that an
+/// installation without one gets no agent authority among its keys.
+async fn remote_parts(
+    config: &HubConfig,
+    layout: &Layout,
+    store: &HubStore,
+    holding: &crate::database::Holding,
+) -> Result<Option<kinds::RemoteParts>, String> {
+    if !kinds::entries(config)
+        .into_iter()
+        .any(kinds::runs_elsewhere)
+    {
+        return Ok(None);
+    }
+    let set = crate::agent_authority::load_or_create(&config.server.keys_dir)?;
+    let installation = store
+        .installation_id()
+        .await
+        .map_err(|e| format!("the installation's id cannot be read: {e}"))?;
+    // The member's id is its holder's name in the rows, and the node's
+    // lasting name is the hint on the pods (C32). A command has no
+    // member and makes no pod; it neither reads nor uses up the mark of
+    // the last stop, which is for the Hub that starts next.
+    let (member_id, owner_name, sweeps) = match holding.member() {
+        Some(member) => (
+            member.id().as_str().to_owned(),
+            member.name().to_owned(),
+            crate::remote_sweep::at_start(store, layout, config).await?,
+        ),
+        None => (
+            "command".to_owned(),
+            "command".to_owned(),
+            std::collections::BTreeMap::new(),
+        ),
+    };
+    Ok(Some(kinds::RemoteParts {
+        records: Arc::new(crate::remote_records::StoreRecords(store.clone())),
+        holders: Arc::new(crate::remote_records::StoreHolders(store.clone())),
+        authorities: openseat_exec::remote::authority::Authorities::new(set),
+        installation,
+        member_id,
+        owner_name,
+        sweeps,
+        gates: openseat_exec::remote::machine::SweepGates::default(),
+        api: None,
+    }))
+}
+
 /// A configured backend with what was made for it.
 pub(crate) type Made = (BackendConfig, Arc<dyn KindBackend>);
 
@@ -733,13 +782,19 @@ pub(crate) type Made = (BackendConfig, Arc<dyn KindBackend>);
 /// container-side ids).
 ///
 /// `observe` is set by `openseat-hub check`: kinds then check and probe,
-/// and remove nothing (C134(4)).
+/// and remove nothing (C134(4)). `remote` is what a kind whose instances
+/// run elsewhere needs of a running Hub (stage 6); without it such a kind
+/// is not made. `check` has none to give: the entries of such kinds are
+/// then left out of what is made, and `check` says of each that it was
+/// not examined ([`crate::check`]), which is no fault of the
+/// configuration.
 pub(crate) fn make_backends(
     config: &HubConfig,
     layout: &Layout,
     given: Vec<(String, Arc<dyn KindBackend>)>,
     records: Arc<dyn Records>,
     observe: bool,
+    remote: Option<&kinds::RemoteParts>,
 ) -> Result<Vec<Made>, String> {
     let builds = config::build_settings(config);
     // The runner's limit of a run's log, which a kind's log server follows
@@ -750,6 +805,9 @@ pub(crate) fn make_backends(
     let mut given: HashMap<String, Arc<dyn KindBackend>> = given.into_iter().collect();
     let mut made = Vec::new();
     for entry in kinds::entries(config) {
+        if observe && remote.is_none() && kinds::runs_elsewhere(entry) {
+            continue;
+        }
         let backend = match given.remove(&entry.name) {
             Some(backend) if kinds::given_by_test(entry) => backend,
             Some(_) => {
@@ -768,6 +826,7 @@ pub(crate) fn make_backends(
                 Arc::clone(&records),
                 observe,
                 run_log_limit,
+                remote,
             )?,
         };
         kinds::check_declarations(entry.kind, &backend.capabilities())
@@ -982,7 +1041,22 @@ async fn build_app(
         // The records of backends, over the store: the set reads them, and
         // the kinds keep what is theirs there.
         let records: Arc<dyn Records> = Arc::new(StoreRecords::new(Arc::new(store.clone())));
-        let made = make_backends(&config, &layout, given, Arc::clone(&records), false)?;
+        // What a backend of pods needs of this Hub (stage 6): its rows,
+        // its authority, who it is, and what the last stop and the
+        // operator said of the sweep of pods without a row (C35).
+        let remote = remote_parts(&config, &layout, &store, &holding).await?;
+        let sweep_gates = remote
+            .as_ref()
+            .map(|parts| parts.gates.clone())
+            .unwrap_or_default();
+        let made = make_backends(
+            &config,
+            &layout,
+            given,
+            Arc::clone(&records),
+            false,
+            remote.as_ref(),
+        )?;
         let budgets = own_budgets(&made)?;
         // C50: a backend unprotected by its declarations, before anything is
         // established, refuses a start over what it should not hold.
@@ -1403,6 +1477,7 @@ async fn build_app(
             notifications,
             hub_sockets,
             socket_backends,
+            sweep_gates,
             integrations,
             hub_origin: config::hub_origin(&config),
             // Refuses a start whose dashboard host is an address of a space.
@@ -2321,6 +2396,10 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
     }
     // Dispatching ends; the instances stay for the next Hub to adopt.
     app.dispatcher.shutdown();
+    // Nothing starts an instance any more: the mark of an orderly stop,
+    // which the next start needs before it deletes a pod without a row
+    // (stage 6, C35).
+    crate::remote_sweep::at_stop(&app.store, &app.layout, &app.config).await;
     app.events.flush().await;
     let limit = shutdown::TELEMETRY_LIMIT;
     let _ = tokio::task::spawn_blocking(move || telemetry.shutdown(limit)).await;

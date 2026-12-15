@@ -96,6 +96,34 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// The `kubernetes` kind over this cluster of host processes: its
+    /// answers and its sweep, with pods planned as the host-pod kind
+    /// plans them.
+    pub fn kind_with(
+        &self,
+        tune: impl FnOnce(&mut RemoteConfig),
+    ) -> openseat_exec::kubernetes::KubernetesBackend {
+        let mut cfg = self.config();
+        tune(&mut cfg);
+        let creds = HubCredentials::new(
+            self.authorities.clone(),
+            &cfg.member_id,
+            INSTALLATION,
+            self.life,
+        );
+        openseat_exec::kubernetes::KubernetesBackend::over_host_pods(
+            self.layout.clone(),
+            BuildSettings::default(),
+            self.cluster.clone(),
+            Arc::new(self.records.clone()),
+            Arc::new(OnlyMember),
+            creds,
+            cfg,
+        )
+    }
+}
+
 #[macro_export]
 macro_rules! fixture {
     () => {

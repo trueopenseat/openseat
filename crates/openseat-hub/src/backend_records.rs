@@ -166,7 +166,10 @@ pub fn missing_notes(
 
 /// Opens the database for an offline command. A running Hub holds it:
 /// the lock on the SQLite file, or the `hub` lease on PostgreSQL (C44).
-async fn open_store(config: &HubConfig, command: &str) -> Result<crate::database::Opened, String> {
+pub(crate) async fn open_store(
+    config: &HubConfig,
+    command: &str,
+) -> Result<crate::database::Opened, String> {
     crate::database::open_for_command(config, command)
         .await
         .map_err(|e| format!("the database cannot be opened: {e}\n{STOP_FIRST}"))

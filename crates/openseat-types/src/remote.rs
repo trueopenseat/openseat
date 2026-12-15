@@ -278,6 +278,25 @@ impl RemoteChange {
     }
 }
 
+/// What a remote kind's backend records of the sweep of pods without a
+/// row (C35): the gate that is shut after every start.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteSweep {
+    pub backend: String,
+    /// The mark of the last orderly stop: written by the Hub that stops,
+    /// here and outside the database, and cleared by the Hub that starts.
+    pub clean_stop: Option<String>,
+    /// The operator's word that this database is the right one although no
+    /// clean stop is recorded (`openseat-hub backend sweep`): a value the
+    /// command writes here and outside the database, as the mark of a stop
+    /// is written, and that the next start compares and clears. A database
+    /// restored from a backup taken after the command has no file that
+    /// matches.
+    pub allowed: Option<String>,
+    /// The UIDs of the pods the operator chose to leave.
+    pub left: Vec<String>,
+}
+
 /// Where a Hub member runs, for the proof of a succession (C33).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberPod {

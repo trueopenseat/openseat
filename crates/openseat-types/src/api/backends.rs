@@ -161,6 +161,39 @@ where
         .collect())
 }
 
+/// Whether a backend whose instances are pods deletes a pod that carries
+/// the Hub's labels and has no row in the database (stage 6, C35).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepState {
+    /// No complete list of the pods was read since the Hub started:
+    /// nothing is known, and nothing is deleted.
+    Waiting,
+    /// Such a pod is deleted.
+    Open,
+    /// No such pod is deleted until the operator's command.
+    Shut,
+    /// A value this program does not know, from a newer Hub.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The sweep of pods without a row on one backend (stage 6, C35).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepInfo {
+    pub state: SweepState,
+    /// Why it is shut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The names of the pods the Hub found without a row when it judged:
+    /// none of them is deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_pods: Vec<String>,
+    /// What the operator does to turn the sweep on, when it is shut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_open: Option<String>,
+}
+
 /// One backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendInfo {
@@ -192,6 +225,10 @@ pub struct BackendInfo {
     pub instances: u32,
     /// The Hub groups whose members may deploy to it; empty: everyone.
     pub publishers: Vec<String>,
+    /// The sweep of pods without a row, for a backend whose instances are
+    /// pods; left out for any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep: Option<SweepInfo>,
 }
 
 #[cfg(test)]
@@ -241,6 +278,7 @@ mod tests {
                 spaces: 3,
                 instances: 2,
                 publishers: vec![],
+                sweep: None,
             },
             json!({
                 "name": "default", "kind": "systemd", "state": "open", "default": true,
@@ -284,6 +322,40 @@ mod tests {
         assert_eq!(info.protections[0].runs, ProtectionLevel::Unknown);
         assert_eq!(BackendState::parse("unknown"), None);
         assert!(serde_json::from_value::<SetBackendState>(json!({"state": "draining"})).is_err());
+    }
+
+    #[test]
+    fn the_sweep_of_a_backend_of_pods_round_trips_and_is_left_out_elsewhere() {
+        let shut = SweepInfo {
+            state: SweepState::Shut,
+            why: Some("no clean stop is recorded".into()),
+            unknown_pods: vec!["openseat-pod-a".into()],
+            to_open: Some("stop the Hub".into()),
+        };
+        round_trip(
+            &shut,
+            json!({
+                "state": "shut", "why": "no clean stop is recorded",
+                "unknown_pods": ["openseat-pod-a"], "to_open": "stop the Hub"
+            }),
+        );
+        round_trip(
+            &SweepInfo {
+                state: SweepState::Open,
+                why: None,
+                unknown_pods: Vec::new(),
+                to_open: None,
+            },
+            json!({"state": "open"}),
+        );
+        let info: BackendInfo = serde_json::from_value(json!({
+            "name": "k8s", "kind": "kubernetes", "state": "open", "default": true,
+            "testing_only": false, "unprotected": false, "protections": [],
+            "spaces": 0, "instances": 0, "publishers": [],
+            "sweep": {"state": "ajar"}
+        }))
+        .unwrap();
+        assert_eq!(info.sweep.unwrap().state, SweepState::Unknown);
     }
 
     #[test]

@@ -12,8 +12,8 @@ the volumes, the Hub's workload as the API server sees it), and its test
 (below) has run on a single-node k3s 1.37.3 cluster with AppArmor: the
 admission rules, the profile loaded and the node labelled, a pod under the
 profile, no pod on an unlabelled node, and the NFS mount. The `kubernetes`
-kind itself, which starts the pods, comes in the other pieces of stage 6: a
-Hub with a `kubernetes` entry does not start yet. Only Kubernetes 1.37 has
+kind itself starts with its services (below, "What the kind does so
+far"); the rest comes in the other pieces of stage 6. Only Kubernetes 1.37 has
 been tried; the oldest minor release the chart should serve (1.30, where
 `ValidatingAdmissionPolicy` became generally available) has not, and a
 second network plug-in has not.
@@ -603,6 +603,121 @@ processes of one container signal one another, set
 `openseat-content-1` is also what `apparmor_profile` defaults to in the
 backend entry; for another name the chart writes the key. The same goes for
 `agent_cpu_limit`, a Kubernetes quantity of at least one CPU.
+
+## What the kind does so far
+
+A Hub with an entry of kind `kubernetes` starts, inside the cluster: it
+reaches the API as its pod does, with its service account, and refuses to
+start anywhere else. This release builds the kind for **services** only,
+and has not run it on a real cluster yet: its tests use a stand-in whose
+pods are processes of one host.
+
+*   **Instances.** A start writes the instance's row, asks the cluster
+    for the pod, compares the pod that was admitted with the one that was
+    sent, connects to the agent in it, compares what the agent reports,
+    and only then hands over the environment. Stopping tells the agent,
+    waits the grace and deletes the pod. The state of an instance is the
+    pod's status as the cluster says it, the exit code and a memory kill
+    (`OOMKilled`) among it; what the agent says is never taken for an
+    exit. Readiness probes and requests go through the agent, and the log
+    is read from the volume.
+*   **Not yet.** Environments are not built and a space's directories are
+    not made on this kind yet, so no space can be deployed to it; runs
+    are refused; images are listed as not examined; and no protection is
+    probed, so every protection is shown as pending (for instances,
+    `survives_hub_restart` alone is established, from the rows) and the
+    backend meets none of the requirements of its `require` (by default
+    `fs_isolation`, `peer_isolation`, `network_policy` and
+    `survives_hub_restart`). A protection that is pending does not by
+    itself stop a start, so the kind refuses content itself: while its
+    protections are not established, a start on a `kubernetes` backend
+    is refused with `isolation.protection_missing` and the words "starts
+    no content yet". `openseat-hub check` does not look at a
+    `kubernetes` backend yet: it reports the entry as "not examined
+    yet", which is no fault of the configuration and does not make
+    `check` fail.
+*   **An image** is one of `[[images]]`, named by its name or its
+    reference. A reference that `[[images]]` does not hold is refused as
+    `backend.image_missing`, also one by digest.
+*   **Moving a space** to or from a `kubernetes` backend is refused:
+    every backend of the kind uses the one shared volume.
+*   **Capacity** is the entry's `max_instances` and `max_memory`; the
+    Hub counts against them and not against `[limits]`. Each pod counts
+    in `max_memory` with its application's memory limit and the agent's
+    64 MiB, as the cluster's quota counts it: 100 instances of 512 MiB
+    need a `max_memory` of 57600 MiB, not of 51200.
+
+### A directory the Hub did not make
+
+The Hub makes every directory of the volume before a pod mounts it: as
+its own user, with the group of the data directory, mode `2770`. A
+sub-directory that is missing would be made by the node, as root, and the
+pod would start in it. So before it asks for a pod, the Hub looks at each
+directory the pod will mount, on its own mount of the volume: one that is
+missing, is not a directory, is reached through a symbolic link, or has
+another owner or group is refused as `backend.volume_mismatch`, and no
+pod is asked for; so is a directory of another space than the
+instance's. The refusal names the directory by its place on the volume;
+the Hub's own path of it and the numeric owner are in the Hub's log
+only. The agent then
+reports the owner, the group and the mode of every directory it has
+mounted, and a pod whose report differs is deleted before the environment
+is sent, with the same reason. On a volume that shows every file as one
+user's the check cannot tell who made a directory; the order (directory
+first, pod after) is then the only guard.
+
+The volume's group is the group of the Hub's data directory. Content
+pods run with it as their group.
+
+### Why an instance did not start
+
+Each reason has an error code of its own, described in
+[troubleshooting.md](./troubleshooting.md): `backend.no_capacity`,
+`backend.image_missing`, `backend.forbidden`, `backend.pod_mutated`,
+`backend.image_wrong_platform`, `backend.image_changed`,
+`backend.volume_mismatch`, `backend.listener_exposed`,
+`backend.pod_evicted`, `backend.pod_gone`, `backend.start_interrupted`,
+`backend.authority_rotated` and `backend.epoch_ahead`, beside
+`backend.runtime_unavailable` for a cluster whose API cannot be reached,
+a pod that did not answer in its time and a node that cannot run the pod
+(its AppArmor profile is not loaded). A start that failed for one of
+them is not counted as a crash of the application and does not make the
+space back off, whether or not the Hub could already delete the pod; a
+pod that may be left is stopped. A listener the application opened where
+the Hub cannot guard it (`backend.listener_exposed`), and an exit at
+start, are the application's and are counted.
+
+### Pods the database does not know
+
+"Not seen" is never "gone": a list of pods that was cut, or an API that
+does not answer, closes no instance and deletes no pod. An instance is
+lost only when the cluster answers that its pod is not there.
+
+A pod with the installation's labels and no row is deleted, after two
+complete lists that agree. That deletion is off after every start until
+the database is known to be the one the Hub stopped with and the first
+complete list finds a row for every pod; after a restored or copied
+database it stays off. `openseat admin status` and `openseat admin
+backends` show the sweep of each `kubernetes` backend: open, not judged
+yet, or shut, and when it is shut why, how many pods were found without
+a row and their names, and what to run. The Hub's log says the same once.
+The operator decides with
+[`openseat-hub backend sweep`](./cli.md#openseat-hub-backend-sweep-name---list--stop-unknown--leave-unknown),
+run with the Hub stopped: first with `--list`, which shows each such pod
+with its age and its labels and changes nothing, then with
+`--stop-unknown` or `--leave-unknown`.
+
+The command's word that the database is the right one is kept as the
+mark of an orderly stop is: one value in the database and in a file of
+the data directory, used up by the next start. A backup of the database
+taken after the command does not carry it to a later restore, and the
+word never opens the sweep while a pod without a row is there: the pods
+started since a backup are not deleted when the backup is restored.
+
+### The agent's authority while the Hub runs
+
+`openseat-hub rotate-keys --agent-authority` still runs with the Hub
+stopped. A running Hub reads the authority once, at its start.
 
 ## Testing the chart on a cluster
 

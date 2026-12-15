@@ -463,7 +463,16 @@ impl SpaceCore {
             && instance.state == InstanceState::Starting
         {
             if openseat_exec::error::refused_before_start(&error) {
-                self.refuse_start(id, &error, now);
+                self.refuse_start(id, &error, false, now);
+                return;
+            }
+            // A start that failed for a reason that is not the
+            // application's (stage 6, §6: the cluster could not be
+            // reached, a node refused the pod) is no crash either, but
+            // something of it may be left: it is stopped as an instance
+            // that started is.
+            if openseat_exec::error::start_failed_without_crash(&error) {
+                self.refuse_start(id, &error, true, now);
                 return;
             }
             self.event(
@@ -486,7 +495,19 @@ impl SpaceCore {
     /// off. Those waiting are told the refusal's own code, and the next
     /// start waits a moment, so that a backend that stays stopped is not
     /// asked again without pause.
-    fn refuse_start(&mut self, id: &InstanceId, error: &openseat_types::Error, now: u64) {
+    ///
+    /// With `may_remain` a backend was asked and failed the start for a
+    /// reason that is not the application's, and may have left something
+    /// of it: the same holds, except that the instance is stopped, and
+    /// keeps its room in the budget until the backend has answered the
+    /// stop.
+    fn refuse_start(
+        &mut self,
+        id: &InstanceId,
+        error: &openseat_types::Error,
+        may_remain: bool,
+        now: u64,
+    ) {
         let Some(instance) = self.instances.get(id) else {
             return;
         };
@@ -495,7 +516,11 @@ impl SpaceCore {
         self.event(
             "instance.start_failed",
             Some(error.code),
-            json!({ "instance": id.as_str(), "message": error.message, "refused": true }),
+            if may_remain {
+                json!({ "instance": id.as_str(), "message": error.message, "crash": false })
+            } else {
+                json!({ "instance": id.as_str(), "message": error.message, "refused": true })
+            },
         );
         self.detach(id);
         let asked_again = match role {
@@ -520,6 +545,16 @@ impl SpaceCore {
             });
             self.refuse_waiters(error.code, &error.message);
             self.page_demand.clear();
+        }
+        if may_remain {
+            // The stop is sent at the next look and asked again until the
+            // backend answers it; the instance is retired then.
+            if let Some(instance) = self.instances.get_mut(id) {
+                instance.state = InstanceState::Stopping;
+                instance.role = Role::Normal;
+                instance.next_check = now;
+            }
+            return;
         }
         self.rollout_output(id, Vec::new());
         self.retire(id, InstanceState::Exited);

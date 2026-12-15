@@ -118,6 +118,9 @@ pub async fn status_of(app: &App) -> AdminStatus {
         }
     }
     let meta = meta_of(app);
+    // What the store cannot say is left at nothing: the status is shown
+    // also while the database is not reachable.
+    let backends = super::backends::status_backend_infos(app).await;
     AdminStatus {
         node: NodeStatus {
             // The node's name: `local` on SQLite unless `node.name` is set.
@@ -162,11 +165,11 @@ pub async fn status_of(app: &App) -> AdminStatus {
             let mut warnings = app.all_warnings().await;
             warnings.extend(held_warnings(app).await);
             warnings.extend(app.backends.unreadable_notes().await);
+            // C35: a sweep that is shut waits for the operator.
+            warnings.extend(super::backends::sweep_warnings(&backends));
             warnings
         },
-        // What the store cannot say is left at nothing: the status is shown
-        // also while the database is not reachable.
-        backends: super::backends::status_backend_infos(app).await,
+        backends,
         environments_held: app
             .backends
             .held_environments()

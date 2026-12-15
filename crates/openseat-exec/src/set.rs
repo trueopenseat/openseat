@@ -1004,6 +1004,15 @@ impl Backends {
         }
     }
 
+    /// The memory each instance, build and run of the backend takes beside
+    /// its spec's limit, counted with it wherever memory is reserved
+    /// ([`Capabilities::instance_memory`]). Nothing for a name that is not
+    /// configured.
+    pub fn instance_memory(&self, name: &str) -> u64 {
+        self.get(name)
+            .map_or(0, |n| n.backend.capabilities().instance_memory)
+    }
+
     /// Starts an instance on its version's backend. Refused on a stopped
     /// backend, and when a required protection is established missing or
     /// partial; a pending one does not refuse it.

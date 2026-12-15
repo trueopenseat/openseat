@@ -240,6 +240,34 @@ pub fn refused_before_start(error: &CodedError) -> bool {
     )
 }
 
+/// The mark of a start that failed for a reason that is not the
+/// application's (stage 6, §6: the cluster, a node or the Hub), and that
+/// may have left something behind: it is no crash, and the instance is
+/// stopped as one that started is.
+const NO_CRASH: &str = "start_failed_no_crash";
+
+/// Marks `error` as the failure of a start that counts as no crash of the
+/// application and may have left something to stop (for the kinds, and
+/// for the fakes of tests). One that left nothing is marked with
+/// [`mark_not_started`] instead.
+pub fn mark_start_no_crash(mut error: CodedError) -> CodedError {
+    error.internal = serde_json::to_value(Detail {
+        backend_error: NO_CRASH.to_owned(),
+        backend: None,
+        chosen: None,
+    })
+    .ok();
+    error
+}
+
+/// Whether `error` is the failure of a start that is no crash of the
+/// application though something may be left of it
+/// ([`mark_start_no_crash`]). It is not a refusal made before the start
+/// ([`refused_before_start`]): the instance must still be stopped.
+pub fn start_failed_without_crash(error: &CodedError) -> bool {
+    backend_error(error).as_deref() == Some(NO_CRASH)
+}
+
 /// The mark of a start that a kind refused because it refuses its runtime
 /// (C149): the refusal stood before the start, or the start was the one
 /// let through as the test of the refusal, no source of liveness saw it,

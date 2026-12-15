@@ -893,9 +893,7 @@ pub enum BackendKind {
     /// 4.3-F, and until then such an entry is refused at start.
     Podman,
     /// Pods in a Kubernetes cluster, reached through an agent in each pod
-    /// (stage 6). Parsed and checked from piece 6.0-A; the kind itself is
-    /// built by piece 6.1-D1, and until then such an entry is refused at
-    /// start.
+    /// (stage 6).
     Kubernetes,
     /// A backend whose implementation a test gives (stage 4). Only test
     /// builds have it, through the feature `test-kind`; a release refuses
@@ -1013,8 +1011,8 @@ pub struct BackendConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publishers: Vec<String>,
     /// The protections it must have. Without it a `systemd` entry takes
-    /// `isolation.require` and any other kind requires none (the default
-    /// of a `kubernetes` entry, design §1, is applied by piece 6.1-D1).
+    /// `isolation.require`, a `kubernetes` entry
+    /// [`KUBERNETES_REQUIRE`], and any other kind requires none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require: Option<Vec<Protection>>,
     /// The budget of a kind that counts its own capacity: instances.
@@ -1080,12 +1078,21 @@ pub const KUBERNETES_SPACE_UIDS: (u32, u32) = (100_000, 165_535);
 /// The default `build_uids` of a `kubernetes` entry.
 pub const KUBERNETES_BUILD_UIDS: (u32, u32) = (170_000, 170_999);
 
+/// What a `kubernetes` entry requires when it gives no `require` (stage
+/// 6, §1, C13). `distinct_identity` is not among them, and its absence
+/// makes the backend unprotected all the same (C19).
+pub const KUBERNETES_REQUIRE: [Protection; 4] = [
+    Protection::FsIsolation,
+    Protection::PeerIsolation,
+    Protection::NetworkPolicy,
+    Protection::SurvivesHubRestart,
+];
+
 /// The default `start_timeout_floor` of a `kubernetes` entry.
 pub const KUBERNETES_START_TIMEOUT_FLOOR: Duration = Duration::from_mins(3);
 
 /// The largest base pod definition (C16), in bytes. Enforced where the
-/// file is read, by the kind (piece 6.1-D1); the configuration only checks
-/// the path.
+/// file is read, by the kind; the configuration only checks the path.
 pub const KUBERNETES_POD_TEMPLATE_MAX: u64 = 64 * 1024;
 
 impl BackendConfig {
@@ -4153,8 +4160,7 @@ impl HubConfig {
     /// The `kubernetes` entries (stage 6, §1, C18, C25): the keys only
     /// such an entry takes, those it must give, and ranges of ids that are
     /// well formed, apart, the same on every entry and large enough for
-    /// the builds. The kind itself is built by piece 6.1-D1; an entry that
-    /// passes here is refused at start until then.
+    /// the builds.
     fn validate_kubernetes(&self) -> Check {
         let mut space_uids = None;
         let mut namespaces = std::collections::HashSet::new();
@@ -4603,11 +4609,13 @@ impl HubConfig {
     }
 
     /// The protections a backend must have: its `require`; without it,
-    /// `isolation.require` for `systemd` and none for any other kind.
+    /// `isolation.require` for `systemd`, [`KUBERNETES_REQUIRE`] for
+    /// `kubernetes`, and none for any other kind.
     pub fn required_protections(&self, backend: &BackendConfig) -> Vec<Protection> {
         match &backend.require {
             Some(require) => require.clone(),
             None if backend.kind == BackendKind::Systemd => self.isolation.require.clone(),
+            None if backend.kind == BackendKind::Kubernetes => KUBERNETES_REQUIRE.to_vec(),
             None => Vec::new(),
         }
     }
@@ -7319,6 +7327,18 @@ path = "/usr/bin/python3.12"
         assert_eq!(entry.kubernetes_space_uids(), (100_000, 165_535));
         assert_eq!(entry.kubernetes_build_uids(), (170_000, 170_999));
         assert_eq!(entry.start_timeout_floor, None);
+        // Without `require` the entry requires the four of §1; its own
+        // `require` replaces them.
+        assert_eq!(entry.require, None);
+        assert_eq!(
+            config.required_protections(entry),
+            KUBERNETES_REQUIRE.to_vec()
+        );
+        let own = HubConfig::parse(&kubernetes("require = [\"fs_isolation\"]")).unwrap();
+        assert_eq!(
+            own.required_protections(own.backend("k8s").unwrap()),
+            vec![Protection::FsIsolation]
+        );
         assert_eq!(
             config
                 .backend("default")

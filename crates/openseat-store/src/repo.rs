@@ -43,7 +43,7 @@ use crate::model::{
     SpaceNotify,
 };
 use crate::model::{DeploymentEnd, EndedDeployment};
-use crate::model::{MemberPod, RemoteChange, RemoteInstance};
+use crate::model::{MemberPod, RemoteChange, RemoteInstance, RemoteSweep};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -3397,7 +3397,8 @@ pub trait RemoteRepo: Send + Sync {
     ) -> impl Future<Output = StoreResult<Option<RemoteInstance>>> + Send;
     /// The rows of a backend (of every backend with `None`), those not
     /// closed only with `open_only`, whichever member holds them; oldest
-    /// first.
+    /// first. A listed row is without `sent_pod`: the column is large, no
+    /// listing needs it, and [`RemoteRepo::remote_instance`] reads it.
     fn remote_instances(
         &self,
         backend: Option<&str>,
@@ -3438,6 +3439,14 @@ pub trait RemoteRepo: Send + Sync {
         &self,
         member_id: &str,
     ) -> impl Future<Output = StoreResult<Option<MemberPod>>> + Send;
+    /// What a backend records of the sweep of pods without a row (C35);
+    /// `None` when it has recorded nothing yet.
+    fn remote_sweep(
+        &self,
+        backend: &str,
+    ) -> impl Future<Output = StoreResult<Option<RemoteSweep>>> + Send;
+    /// Records it; the backend's one row is replaced.
+    fn set_remote_sweep(&self, row: &RemoteSweep) -> impl Future<Output = StoreResult<()>> + Send;
 }
 
 /// What deletions and moves still have to remove (C126): rows of their
