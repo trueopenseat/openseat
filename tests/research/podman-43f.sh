@@ -78,6 +78,7 @@
 #   RUNS     piece 4.3-H: runs (jobs) in containers. A run that ends by
 #            itself with its output handed over (RUN-SUCCESS), one that
 #            fails (RUN-FAIL), one cut by its time limit (RUN-LIMIT), one
+#            ended at its moving deadline (RUN-DEADLINE), one
 #            stopped (RUN-CANCEL), one taken up by a new backend object as
 #            after a restart of the Hub (RUN-RESTART), outputs that hold
 #            what an output may not (RUN-OUTPUT-REFUSED), an output past
@@ -116,8 +117,14 @@
 #            The helper (built here) runs as a transient unit named for
 #            this run, on a configuration with a `systemd` backend `sys`
 #            (the default) and the `podman` backend `pod`, in a data
-#            directory of its own; another process listening on the
-#            helper's socket is a FAIL, never used. The Hub's test
+#            directory of its own and the namespace `podtest`
+#            (`isolation.namespace`, C156): its units are
+#            `openseat-ns-podtest-*`, its runtime directory
+#            /run/openseat-ns-podtest and the helper's socket
+#            /run/openseat-ns-podtest-helper/helper.sock, so an
+#            installation's helper and units are neither used nor
+#            stopped; another process listening on that socket is a
+#            FAIL, never used. The Hub's test
 #            `e2e_move` runs as the Hub's user in a scope named for this
 #            run, stopped at a bound of $OPENSEAT_MOVE_BOUND seconds (5400
 #            by default); each move in it has a bound of twenty minutes. A
@@ -223,6 +230,15 @@ CONFIG=$WORK/hub.toml
 IMAGE=localhost/openseat-test:1
 # What BUILD leaves, where the Hub's user can run it.
 HUBBIN=$WORK/openseat-hub
+# The namespace of every configuration the Hub's tests read here
+# (`isolation.namespace`, C156): those tests refuse a configuration
+# without one (`host_prefix`, tests/common/mod.rs), so that nothing they
+# list, wait for or stop bears a name of the default prefix, which an
+# installation on this host may hold. Not `t` or `hostile`, which are
+# those of scripts/host-tests.sh. With it the units, the runtime
+# directory and the helper's socket of MOVE are this prefix's.
+TEST_NS=podtest
+TEST_PREFIX=openseat-ns-$TEST_NS
 SUITEBIN=$WORK/podman_conformance
 FAILED=0
 # A Podman outside the tested line (4.9.x) on a test host: the exact
@@ -516,6 +532,12 @@ s_SUITE() {
     res SUITE PASS "$(grep 'test result' "$WORK/suite.log" | tail -n 1)"
   else
     res SUITE FAIL "$(panics suite) $(grep 'test result' "$WORK/suite.log" | tail -n 1)"
+    # The checks of `runs_on_the_real_podman` that failed, each by name
+    # with what it saw: the panic alone does not say which run it was.
+    local line
+    while IFS= read -r line; do
+      res SUITE-CHECK INFO "$line"
+    done < <(grep -o 'F43-FAILED|.*' "$WORK/suite.log" | cut -c1-600)
     panic_lines SUITE suite
     probe_state SUITE "$since"
     show suite 60
@@ -851,7 +873,7 @@ s_RUNS() {
     res RUNS FAIL "the test was skipped: $(grep -m1 '^skipped' "$WORK/runs.log")"
     return
   fi
-  for check in RUN-SUCCESS RUN-FAIL RUN-LIMIT RUN-CANCEL RUN-OUTPUT-REFUSED RUN-RESTART RUN-TREE-WATCH RUN-LOG-BOUND RUN-RETENTION RUN-REMOVED; do
+  for check in RUN-SUCCESS RUN-FAIL RUN-LIMIT RUN-DEADLINE RUN-CANCEL RUN-OUTPUT-REFUSED RUN-RESTART RUN-TREE-WATCH RUN-LOG-BOUND RUN-RETENTION RUN-REMOVED; do
     line=$(grep -m1 -o "F43-CHECK|$check|.*" "$WORK/runs.log" | cut -d'|' -f3-)
     failed=$(grep -m1 -o "F43-FAILED|$check|.*" "$WORK/runs.log" | cut -d'|' -f3-)
     if [ -n "$line" ]; then
@@ -1077,6 +1099,7 @@ domain = "apps.test"
 
 [isolation]
 uid_range = [61184, 63999]
+namespace = "$TEST_NS"
 
 [repositories]
 allowed_hosts = ["pypi.org", "files.pythonhosted.org"]
@@ -1110,11 +1133,12 @@ EOF
 
 # The units of MOVE have names of this run: the helper's unit, and the
 # scope of the test with the Hubs and CLIs it starts. The helper itself
-# listens where every Hub looks for it; another helper there is a FAIL,
-# never used.
+# listens where the Hubs of this script's namespace look for it (an
+# installation's helper has the default prefix's socket and is not asked);
+# another process there is a FAIL, never used.
 MOVE_UNIT=openseat-move-helper-$$
 MOVE_SCOPE=openseat-move-test-$$
-HELPER_SOCK=/run/openseat-helper/helper.sock
+HELPER_SOCK=/run/$TEST_PREFIX-helper/helper.sock
 PODMAN_ROOT=/var/lib/openseat-podman
 # The bound of the test as a whole, in seconds; each move in it has its
 # own bound of twenty minutes.
@@ -1183,7 +1207,7 @@ stop_move_units() {
   systemctl stop "$MOVE_SCOPE.scope" 2> /dev/null
   systemctl stop "$MOVE_UNIT.service" 2> /dev/null
   local unit
-  for unit in $(systemctl list-units --all --plain --no-legend 'openseat-[ibprn]-*' 2> /dev/null | awk '{print $1}'); do
+  for unit in $(systemctl list-units --all --plain --no-legend "$TEST_PREFIX-[ibprn]-*" 2> /dev/null | awk '{print $1}'); do
     grep -qxF "$unit" "$WORK/move-units-before" 2> /dev/null && continue
     systemctl cat "$unit" 2> /dev/null | grep -qF "$MOVE_DATA" || continue
     timeout 120 systemctl stop "$unit" 2> /dev/null
@@ -1270,15 +1294,15 @@ s_MOVE() {
   write_move_config "$version" "$python" "$WORK/bin/uv"
   # What is there before the section: units and operation directories of
   # others are never stopped or removed.
-  systemctl list-units --all --plain --no-legend 'openseat-[ibprn]-*' 2> /dev/null | awk '{print $1}' \
+  systemctl list-units --all --plain --no-legend "$TEST_PREFIX-[ibprn]-*" 2> /dev/null | awk '{print $1}' \
     > "$WORK/move-units-before"
   find "$PODMAN_ROOT/transfer" -maxdepth 1 -name 'op-*' -printf '%f\n' 2> /dev/null > "$WORK/move-ops-before"
-  # The runtime directories, made only when they are not there: a shared
-  # one keeps its owner and modes.
-  [ -d /run/openseat ] || install -d -o "$HUB" -g "$HUB" -m 0711 /run/openseat
-  [ -d /run/openseat/i ] || install -d -o "$HUB" -g "$HUB" -m 0711 /run/openseat/i
-  [ -d /run/openseat-helper ] || install -d -o root -g "$HUB" -m 0750 /run/openseat-helper
-  res MOVE-RUNDIRS INFO "$(stat -c '%n %U:%G %a' /run/openseat /run/openseat/i /run/openseat-helper | tr '\n' ' ')"
+  # The runtime directories of the namespace, made only when they are not
+  # there: one an earlier run left keeps its owner and modes.
+  [ -d "/run/$TEST_PREFIX" ] || install -d -o "$HUB" -g "$HUB" -m 0711 "/run/$TEST_PREFIX"
+  [ -d "/run/$TEST_PREFIX/i" ] || install -d -o "$HUB" -g "$HUB" -m 0711 "/run/$TEST_PREFIX/i"
+  [ -d "/run/$TEST_PREFIX-helper" ] || install -d -o root -g "$HUB" -m 0750 "/run/$TEST_PREFIX-helper"
+  res MOVE-RUNDIRS INFO "$(stat -c '%n %U:%G %a' "/run/$TEST_PREFIX" "/run/$TEST_PREFIX/i" "/run/$TEST_PREFIX-helper" | tr '\n' ' ')"
   if ! systemd-run --quiet --unit="$MOVE_UNIT" --collect \
     -p StandardOutput="append:$WORK/move-helper.log" -p StandardError="append:$WORK/move-helper.log" \
     "$ROOT/target/debug/openseat-helper" --config "$MOVE_CONFIG" --socket "$HELPER_SOCK"; then
@@ -1352,7 +1376,7 @@ s_MOVE() {
     show move-helper 60
     echo "  | the units of the run and the containers of its Hub:"
     {
-      systemctl list-units --all --plain --no-legend 'openseat-*' 2> /dev/null | grep -vxFf "$WORK/move-units-before"
+      systemctl list-units --all --plain --no-legend "$TEST_PREFIX-*" 2> /dev/null | grep -vxFf "$WORK/move-units-before"
       [ -n "$(move_installation)" ] && tpm 60 ps -a --filter "label=openseat.hub=$(move_installation)" \
         --format '{{.Names}} {{.Status}} {{.Labels}}' 2>&1
     } | head -n 40 | sed 's/^/  | /'
@@ -1469,7 +1493,8 @@ build_hub_tests() {
 # A configuration for the Hub's tests on the `podman` backend `pod`: the
 # data directory $1, the keys directory, uv and the host's Python (which
 # `check` lists), the package index's hosts, and the images given as
-# further arguments, each `name=reference`. Written to $2, readable by the
+# further arguments, each `name=reference`, and the namespace the tests
+# require of the configuration they read. Written to $2, readable by the
 # Hub's group only.
 write_tests_config() {
   local data=$1 config=$2 image name ref
@@ -1492,6 +1517,9 @@ allow_insecure_cookies = true
 [content]
 mode = "subdomain"
 domain = "apps.test"
+
+[isolation]
+namespace = "$TEST_NS"
 
 [repositories]
 allowed_hosts = ["pypi.org", "files.pythonhosted.org"]
@@ -1902,6 +1930,16 @@ if [ ${#sections[@]} = 0 ]; then
 fi
 if [ -n "$ACCEPT_VERSION" ]; then
   res ACCEPT-VERSION INFO "Podman $ACCEPT_VERSION is accepted by OPENSEAT_TEST_PODMAN_ACCEPT_VERSION (accept_version in every configuration written here); it is not a tested version (4.9.x), so what this run shows holds for $ACCEPT_VERSION only"
+fi
+# Beside an installation (C156): said once, at the start. Its units are
+# left alone, and the Hub's tests use names of the namespace only; the
+# runtime user and its Podman are the host's one, shared with it.
+installed=""
+for unit in openseat-hub.service openseat-helper.socket openseat-helper.service; do
+  if systemctl is-active --quiet "$unit" 2> /dev/null; then installed="${installed:+$installed, }$unit"; fi
+done
+if [ -n "$installed" ]; then
+  res INSTALLED INFO "an installed Hub runs here ($installed) and is left alone: the Hub's tests (NEUTRAL, CUJ, MOVE) use the namespace $TEST_NS (units $TEST_PREFIX-*, /run/$TEST_PREFIX, /run/$TEST_PREFIX-helper); every section shares the runtime user $RT and its Podman with it, so a time bound that fails here may be the load of both"
 fi
 s_BUILD
 s_SETUP
