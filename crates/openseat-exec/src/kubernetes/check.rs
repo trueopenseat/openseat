@@ -325,10 +325,12 @@ async fn namespace(examiner: &Examiner) -> ReportSection {
             }
         }
         NamespaceSeen::NoRight => s.not_probed(
-            "the Hub's account may not read the namespace's own object, so its labels were \
-             not looked at (the chart's role gives `get` on it; an earlier chart did not). \
-             What still stands: the dry run above, and the Hub's comparison of every pod \
-             with what it sent",
+            "the namespace's own labels and annotations: the Hub's account has no right to \
+             read its namespace (a cluster-scoped object; the chart gives none), so a label \
+             that turns a mesh's injection on was not looked for. An administrator sees them \
+             with `kubectl get namespace <content namespace> -o yaml`. What was probed: the \
+             dry run above, which an injector's admission takes part in, and the Hub compares \
+             every pod it makes with what it sent and deletes one that was changed",
         ),
         NamespaceSeen::Unknown(why) => {
             s.not_probed(format!("the namespace's labels were not read: {why}"));

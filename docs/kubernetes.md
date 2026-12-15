@@ -621,9 +621,9 @@ pods are processes of one host.
     (`OOMKilled`) among it; what the agent says is never taken for an
     exit. Readiness probes and requests go through the agent, and the log
     is read from the volume.
-*   **Not yet.** Runs are refused. `openseat-hub check` does not look at a
-    `kubernetes` backend yet: it reports the entry as "not examined yet",
-    which is no fault of the configuration and does not make `check` fail.
+*   **Not yet.** Runs are refused.
+*   **`openseat-hub check`** examines the backend from the Hub's pod; see
+    [what `check` examines](#what-check-examines) below.
 *   **Protections** are established with probe pods and dry runs; see
     [the protections](#the-protections-and-how-they-are-established)
     below. Until they are, a start on a `kubernetes` backend is refused
@@ -759,8 +759,10 @@ range is named in the sentence beside the backend's protections (`check`,
 `openseat admin status`), and a pod that does connect there makes
 `network_policy` missing. A pod tries at most eight ranges; the others
 are named in the same sentence. The design's control run with the rules
-removed for a check's own labels is not made: the chart's rules apply to
-every pod of the namespace.
+removed for a check's own labels is not made by the Hub: the chart's rules
+apply to every pod of the namespace, and the Hub's account can neither
+remove a rule nor make a pod that no rule covers. An administrator makes
+it, with `check`: see [what `check` examines](#what-check-examines).
 
 **What stops content.** While a protection of the instances' column is
 pending, the backend starts no content (`isolation.protection_missing`
@@ -815,6 +817,108 @@ What the probes cannot show is said plainly: a range where nothing
 answers the Hub (above); what a space's own id and data would allow
 (above); and that another process's memory cannot be opened stands in for
 an attempt to trace it.
+
+### What `check` examines
+
+Run `openseat-hub check` in the Hub's pod, as the Hub runs there:
+
+```
+kubectl -n <the Hub's namespace> exec <the Hub's pod> -c hub -- \
+    openseat-hub check --config /etc/openseat/hub.toml
+```
+
+It examines a `kubernetes` backend as a start of the Hub does, with the
+kind's own probes (there is no second implementation of any of them),
+makes its own probe pods and check pods, removes them, and **stores
+nothing**: no record of the protections, no row, no key. It reads the
+database once, read-only, for the installation's id (which its pods
+carry as a label, so that the running Hub's housekeeping removes one it
+left behind) and for the user ids the open rows hold, and it runs beside
+a serving Hub. The admission rules, the account's rights and the
+namespace are examined every time. The probe pods run unless the Hub's
+own record of the protections can be taken (SQLite only; the same
+cluster version, images, settings, ranges, Hub version and network
+policies, and every answer settled): `check` then says so, and says of
+the mounts in a pod, the AppArmor cases and the connections that
+`openseat-hub check --again` probes them. `--again` takes no record and
+makes every probe pod. Where the keys directory has no agent authority
+yet, it makes one in memory for the run and writes it nowhere. On the
+shared volume it makes what a start makes for its probes and removes it:
+a directory `envs/check-<id>` and a log directory for each of its pods,
+and the probes' marker `.openseat-check` at the volume's root where the
+Hub has not written it yet (the one file that stays; it is the same for
+every writer). The directories of a pod that was not shown gone when
+`check` ended stay until the running Hub's housekeeping removes them.
+
+Outside a cluster, before the Hub's first start (no database, so no
+installation's id), or with a database it cannot read, the backend is
+`NOT EXAMINED`: that is one problem, and `check` exits 1. A deployment
+that waits for `check` must run it in the Hub's pod.
+
+Beside the six protections, by column, with how each was established,
+and the images with their ids (an index digest is accepted: the id is
+the one the node reports), it prints a section for each of these under
+``backend `<name>`: <section>``. A line that starts with `PROBLEM:`
+counts as one problem, as for every other kind, and any problem makes
+the exit status 1. A line that starts with `not probed:` or `warning:`
+counts nothing.
+
+| Section | What is probed | What is a problem |
+|---|---|---|
+| The cluster | The version, the namespace, the claim, the architecture; the **preview** line with what was tried and the cells owed before the kind leaves preview | Nothing |
+| The Hub's account | Each right, asked for by a request that changes nothing: the lists the chart gives, and reads the chart does not give (secrets in both namespaces, a pod's log, `exec`, a network policy created on a dry run, the pods of every namespace, nodes) | A right the Hub needs and is refused; a right the chart does not give. The pull secret is named by pods and never read: that the account is refused reading secrets is what is expected |
+| The admission rules | A pod that breaks each rule, sent with a dry run under the Hub's account; and a pod that breaks none, compared with what the cluster would have made of it | A rule that is not in force (`the content namespace is not constrained: whoever can create pods there can read every space's files`, with the rules); admission that changes a pod (a mesh's injection, a limit range) |
+| The namespace's own labels | The labels and annotations that turn a mesh's injection on (Istio, Linkerd, Kuma, Consul), and the Pod Security level, **where the account may read its namespace** | A label that turns injection on |
+| The AppArmor profile | The profile and the nodes' label it selects; the label the probe pods' agents report; the cases of the profile that the probe pods run | A probe pod that could not run under the profile (the node is named: the profile is not loaded there though the node is labelled); no node that takes a pod; a profile that does not let content run (`runtime-default` on a node whose default refuses signals): the profile is named as the cause |
+| The shared volume | The Hub's own mount of the data directory and the mounts the probe pods report, with their options; the root marker; whether a pod with one sub-directory mounted starts | A probe pod the node could not prepare the sub-path for: on NFS, **root squashing**, named as the cause; NFS mounted with `soft` or `softerr`, with locks kept locally, or without `nosuid` or `nodev`; a pod that mounts another kind of file system than the Hub (`backend.volume_mismatch`). Another NFS version than 4.2, a file system of one machine and a type that was not tried are warnings |
+| The user ids | `space_uids` and `build_uids` with their sizes | Nothing: whether an id is an account on a node is not probed, and no probe pod runs as an id of `space_uids` |
+| The network rules | The policies of the namespace and the excluded ranges; each connection the probe pods tried, with its control | Nothing in this section: a connection that opened makes `network_policy` or `peer_isolation` missing among the protections, which counts there |
+
+What `check` does **not** probe it says each time, on a `not probed:`
+line, and none of it is claimed:
+
+*   **The rule on ephemeral containers.** The Hub's account has no right
+    to `pods/ephemeralcontainers`, so a dry run would be refused by its
+    rights and show nothing of the rule. `chart-tests.sh` shows it as an
+    administrator.
+*   **A case the cluster cannot be asked**: a runtime class the cluster
+    does not have, a field an older cluster drops. These are not counted
+    as attempts that were not made.
+*   **The namespace's labels**, with the chart as it is: a namespace is
+    a cluster-scoped object and the chart gives the account no right to
+    one, so the labels are not read and `check` says so. What it does
+    probe is the dry run of a pod that breaks no rule, in which an
+    injector's admission takes part. An administrator who wants the
+    labels examined gives the account `get` on that one namespace (a
+    role in the content namespace on `namespaces`, with the namespace as
+    its resource name); `check` then fails a namespace labelled for
+    injection, with the label.
+*   **The NFS preconditions** (the firewall that keeps the export to the
+    nodes, the cluster-wide rule against NFS volumes that name the
+    server, the export's own options): `not verified`, each time. See
+    [storage](#storage-nfs-without-root-squashing-and-its-preconditions).
+*   **The nodes' labels**: the account may not read nodes. A node is
+    named from what a probe pod on it reported.
+*   **Connections from the cluster's nodes and from pods on the host
+    network** to a content pod, on any port: `check` cannot place a pod
+    on the host network. On the plug-in that was tried the rules did not
+    stop them, and nothing says they do; what protects the agent's port
+    is the Hub's certificate, and the agent ends an instance whose
+    application listens beyond loopback (`backend.listener_exposed`).
+*   **The control run of the network probe with the rules removed.**
+    `check` names the control of each connection (the table above). The
+    run with the rules removed is the administrator's: remove the
+    namespace's network policies, run `check` (it says that this run is
+    the control run, counts the connections that opened and those that
+    did not, and fails, since `network_policy` is then missing), and
+    install the policies again before any content runs. A connection
+    that does not open even then is one the probe cannot judge.
+*   **The ingress keeping a browser on its replica** (the cookie the Hub
+    computes for Traefik): from the release that runs several replicas.
+
+`check` takes four ids of `build_uids` for its probe pods and one for
+each image's check pod, as a start does, and gives them back; it needs
+room for them beside the builds that run.
 
 ### How an image is examined
 
@@ -1072,3 +1176,17 @@ content namespace gets no answer from another pod's agent, and, when two
 entries of `[[images]]` name one image by its index and by its platform's
 digest, that both show one id. It has not been run on a cluster yet. See the head
 of the script.
+
+`tests/cluster/kubernetes/check-tests.sh` runs `openseat-hub check` in
+the Hub's pod and expects each fault to be named, with its cause, and
+the command to fail: a rule removed, the network policies removed (the
+control run), a namespace labelled for injection (with and without the
+right to read the namespace), a right to read secrets given to the Hub's
+account; and, for the faults that are a state of the cluster and that
+whoever runs it prepares and names in `OPENSEAT_TEST_FAULTS`: no
+enforcing plug-in, a manifest of another architecture, a mount with
+`soft`, an export with root squashing, `runtime-default` on a node whose
+default refuses signals, and the profile not loaded on a labelled node.
+It also expects an index digest to be accepted, no probe pod to be left
+and the keys directory to stay as it was. It has not been run on a
+cluster yet. See the head of the script.

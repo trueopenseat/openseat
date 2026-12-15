@@ -955,6 +955,21 @@ file in the data directory; where it cannot (PostgreSQL, or a database
 with only one of its side files), it says that the ids were not checked.
 See [podman.md](./podman.md#the-backend-at-work).
 
+A `kubernetes` backend is examined from inside its cluster: run `check`
+in the Hub's pod. The Hub itself, with dry runs and with probe pods it
+removes, tries each admission rule and each forbidden action, and `check`
+prints a section for the Hub's account, the admission rules, the
+namespace, the AppArmor profile, the shared volume, the user ids and the
+network rules, each under ``backend `<name>`: <section>``. In them a line
+`PROBLEM:` counts as a problem like any other; a line `not probed:` names
+what this command cannot examine (the rule on ephemeral containers, the
+NFS preconditions, traffic from nodes and host-network pods, the control
+run with the network rules removed) and counts nothing. It stores nothing;
+`--again` makes every probe pod also where the Hub's record could be
+taken. Outside a cluster, or before the Hub's first
+start, the backend is `NOT EXAMINED`, which is a problem: the exit status
+is 1. See [kubernetes.md](./kubernetes.md#what-check-examines).
+
 | Option | Meaning |
 | --- | --- |
 | `--again` | Probe every protection again instead of taking the record; store nothing. |

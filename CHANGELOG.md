@@ -8,6 +8,47 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### `openseat-hub check` examines a `kubernetes` backend (stage 6, piece 6.1-F; C42, C45, C46, C47, C54, C61, C62, C64)
+
+- **`check` examines the backend from the Hub's pod**, with the kind's
+  own probes: each admission rule by a dry run under the Hub's account,
+  the protections by probe pods (unless the Hub's own record can be
+  taken; `--again` takes none), the images by check pods. It removes its
+  pods and stores nothing: it reads the database read-only and writes
+  no record, no row and no key.
+  **Changed:** such an entry was reported as "not examined yet", which
+  was no problem. Outside a cluster, without a database or with one it
+  cannot read, the entry is now `NOT EXAMINED`, which is a problem, and
+  `check` exits 1: a check that examined nothing of a backend does not
+  pass.
+- **What it prints beside the protections**, a section each: the
+  cluster with the preview line and the cells owed; the rights of the
+  Hub's account, each asked for by a request that changes nothing (a
+  right the chart does not give, such as reading secrets, is a problem);
+  the admission rules, with a rule that is not in force named as "the
+  content namespace is not constrained"; whether admission changes a
+  pod; the namespace's labels for a mesh's injection, where the account
+  may read its namespace (the chart gives no such right, and `check`
+  says then that it did not look); the AppArmor profile, with the node
+  where it is not loaded or the profile as the cause; the shared volume,
+  with root squashing named when a node cannot prepare a sub-path, and
+  the mount options of the Hub's mount and of the pods' (`soft`, locks
+  kept locally, no `nosuid` or `nodev` are problems); the user-id
+  ranges; the network rules with each attempt's control.
+- **What it does not probe it says, each time**, as `not probed:`: the
+  rule on ephemeral containers, the NFS preconditions (`not verified`),
+  the nodes' labels, connections from nodes and from host-network pods
+  to any port, the ingress's cookie, and the control run of the network
+  probe with the rules removed. That run is an administrator's: with the
+  namespace's network policies removed, `check` says that the run is the
+  control run and counts what opened.
+- A problem in these sections counts as one, as for every other kind,
+  and the exit status is 1 with any. A case the cluster cannot be asked
+  (a runtime class it does not have) is told as not probed and is not
+  counted as an attempt that was not made.
+- `tests/cluster/kubernetes/check-tests.sh` is the case for a real
+  cluster. It has not been run on one.
+
 ### The `kubernetes` kind: builds and checks as one (stage 6, pieces 6.1-D2 and 6.1-D3; C18, C37, C49, C58)
 
 - **One store of the user ids of `build_uids`.** The probe pods of the

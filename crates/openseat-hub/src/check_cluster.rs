@@ -424,3 +424,198 @@ pub fn write_report(out: &mut String, name: &str, report: &KindReport, problems:
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nfs(options: &str) -> MountFacts {
+        MountFacts::from_parts("/var/lib/openseat".into(), "nfs4", "rw,relatime", options)
+    }
+
+    fn seen(by: &str, fs_type: &str, options: &str) -> SeenMount {
+        SeenMount {
+            seen_by: by.to_owned(),
+            fs_type: fs_type.to_owned(),
+            options: "ro,relatime".to_owned(),
+            super_options: options.to_owned(),
+        }
+    }
+
+    fn problems(lines: &[ReportLine]) -> Vec<&str> {
+        lines
+            .iter()
+            .filter(|l| l.level == ReportLevel::Problem)
+            .map(|l| l.text.as_str())
+            .collect()
+    }
+
+    const GOOD: &str = "rw,vers=4.2,hard,nosuid,nodev,proto=tcp";
+
+    /// The mount the design asks for (`vers=4.2,hard,nosuid,nodev`) is
+    /// shown and is no problem and no warning, for the Hub's own mount
+    /// and for a pod's; a pod's mount is read-only by the probe's plan
+    /// and that is no problem either.
+    #[test]
+    fn the_mount_the_design_asks_for_is_shown_and_nothing_more() {
+        let own = nfs(GOOD);
+        let lines = volume_lines(
+            std::path::Path::new("/var/lib/openseat"),
+            Some(&own),
+            &[
+                seen("pod a on node n1", "nfs4", GOOD),
+                seen("pod b on node n1", "nfs4", GOOD),
+            ],
+        );
+        assert!(
+            lines.iter().all(|l| l.level == ReportLevel::Shown),
+            "{lines:?}"
+        );
+        // Two pods that saw the same mount are one line, with both named.
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].text.contains("pod a on node n1; pod b on node n1"));
+        assert!(lines[0].text.contains("vers=4.2"), "{lines:?}");
+    }
+
+    /// `soft`, a lock kept locally and a mount without `nosuid` or
+    /// `nodev` are each a problem that names the option (C54 (3), §5).
+    #[test]
+    fn a_mount_option_that_breaks_the_volume_is_a_problem_by_name() {
+        let own = nfs("rw,vers=4.2,soft,nosuid,nodev");
+        let lines = volume_lines(std::path::Path::new("/d"), Some(&own), &[]);
+        let found = problems(&lines);
+        assert_eq!(found.len(), 1, "{lines:?}");
+        assert!(found[0].contains("`soft`"), "{lines:?}");
+
+        let own = nfs("rw,vers=4.2,hard,nodev");
+        let lines = volume_lines(std::path::Path::new("/d"), Some(&own), &[]);
+        let found = problems(&lines);
+        assert_eq!(found.len(), 1, "{lines:?}");
+        assert!(found[0].contains("without `nosuid`"), "{lines:?}");
+        assert!(!found[0].contains("`nodev`"), "{lines:?}");
+
+        let own = nfs("rw,vers=4.2,hard,nosuid,nodev,local_lock=all");
+        let lines = volume_lines(std::path::Path::new("/d"), Some(&own), &[]);
+        let found = problems(&lines);
+        assert_eq!(found.len(), 1, "{lines:?}");
+        assert!(found[0].contains("local_lock"), "{lines:?}");
+
+        // In a pod as well: the pod's own mount is judged, not only the
+        // Hub's.
+        let own = nfs(GOOD);
+        let lines = volume_lines(
+            std::path::Path::new("/d"),
+            Some(&own),
+            &[seen("pod a", "nfs4", "rw,vers=4.2,soft,nosuid,nodev")],
+        );
+        let found = problems(&lines);
+        assert_eq!(found.len(), 1, "{lines:?}");
+        assert!(
+            found[0].starts_with("the volume as mounted in a pod is NFS mounted with `soft`"),
+            "{lines:?}"
+        );
+    }
+
+    /// What was not tried is a warning, not a problem: another NFS
+    /// version, a disk of one machine, a type nobody tried.
+    #[test]
+    fn what_was_not_tried_is_a_warning() {
+        let warnings = |own: &MountFacts| -> Vec<String> {
+            let lines = volume_lines(std::path::Path::new("/d"), Some(own), &[]);
+            assert!(problems(&lines).is_empty(), "{lines:?}");
+            lines
+                .into_iter()
+                .filter(|l| l.level == ReportLevel::Warning)
+                .map(|l| l.text)
+                .collect()
+        };
+        let found = warnings(&nfs("rw,vers=4.1,hard,nosuid,nodev"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("version 4.1"), "{found:?}");
+
+        let local = MountFacts::from_parts("/d".into(), "ext4", "rw,relatime", "rw");
+        let found = warnings(&local);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("one node only"), "{found:?}");
+
+        let other = MountFacts::from_parts("/d".into(), "ceph", "rw", "rw");
+        let found = warnings(&other);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("not tried with (`ceph`)"), "{found:?}");
+    }
+
+    /// A pod that mounts another kind of file system than the Hub does
+    /// not mount the Hub's volume (C29).
+    #[test]
+    fn a_pod_that_mounts_another_volume_than_the_hub_is_a_problem() {
+        let own = nfs(GOOD);
+        let lines = volume_lines(
+            std::path::Path::new("/d"),
+            Some(&own),
+            &[seen("pod a", "ext4", "rw")],
+        );
+        let found = problems(&lines);
+        assert_eq!(found.len(), 1, "{lines:?}");
+        assert!(found[0].contains("backend.volume_mismatch"), "{lines:?}");
+
+        // Without a mount of the Hub's own in the table, that is said and
+        // nothing is compared.
+        let lines = volume_lines(
+            std::path::Path::new("/d"),
+            None,
+            &[seen("pod a", "nfs4", GOOD)],
+        );
+        assert_eq!(lines[0].level, ReportLevel::NotProbed, "{lines:?}");
+        assert!(problems(&lines).is_empty(), "{lines:?}");
+    }
+
+    /// Each problem of a kind's report counts as one; what was not probed
+    /// and what is a warning is said and counts nothing. The lines on the
+    /// volume go first in the kind's section on it.
+    #[test]
+    fn the_report_is_written_with_what_each_line_is_and_problems_are_counted() {
+        let mut volume = ReportSection::new(VOLUME_SECTION);
+        volume.shown("the root marker is there");
+        let mut other = ReportSection::new("admission");
+        other.problem("a rule is not in force");
+        other.not_probed("ephemeral containers");
+        other.warning("a namespace label");
+        let mut report = KindReport {
+            sections: vec![other, volume],
+            ..KindReport::default()
+        };
+        with_volume(
+            &mut report,
+            vec![line(ReportLevel::Problem, "mounted with `soft`".to_owned())],
+        );
+        let mut out = String::new();
+        let mut count = 3;
+        write_report(&mut out, "k8s", &report, &mut count);
+        assert_eq!(count, 5, "{out}");
+        assert_eq!(
+            out,
+            "backend `k8s`: admission\n\
+             \x20 PROBLEM: a rule is not in force\n\
+             \x20 not probed: ephemeral containers\n\
+             \x20 warning: a namespace label\n\
+             backend `k8s`: the shared volume\n\
+             \x20 PROBLEM: mounted with `soft`\n\
+             \x20 the root marker is there\n"
+        );
+
+        // A report without the section gets one.
+        let mut empty = KindReport::default();
+        with_volume(&mut empty, vec![line(ReportLevel::Shown, "x".to_owned())]);
+        assert_eq!(empty.sections.len(), 1);
+        assert_eq!(empty.sections[0].title, VOLUME_SECTION);
+    }
+
+    /// Nothing is written through the rows `check` reads.
+    #[tokio::test]
+    async fn the_rows_of_check_refuse_every_write() {
+        let rows = ReadRows(Vec::new());
+        assert!(rows.highest_epoch().await.is_err());
+        assert!(rows.delete_ended(0).await.is_err());
+        assert!(rows.list(None, true).await.unwrap().is_empty());
+    }
+}

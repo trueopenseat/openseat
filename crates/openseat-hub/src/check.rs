@@ -359,6 +359,34 @@ fn provided_by(protection: Protection) -> &'static str {
     }
 }
 
+/// The same for a backend whose instances are pods of a cluster.
+fn provided_on_a_cluster(protection: Protection) -> &'static str {
+    match protection {
+        Protection::FsIsolation => {
+            "the chart's admission rules and the shared volume mounted by sub-directory: a pod \
+             mounts only its own directories"
+        }
+        Protection::DistinctIdentity => {
+            "the chart's admission rules and `space_uids`: the pods of each space run as a \
+             user id of their own"
+        }
+        Protection::ResourceLimits => {
+            "the limits of each pod, which the node enforces: memory and CPU (the number of \
+             processes is the node's own setting)"
+        }
+        Protection::PeerIsolation => {
+            "the agent in each pod, which answers only the Hub's certificate, and the chart's \
+             network policies"
+        }
+        Protection::NetworkPolicy => {
+            "the chart's network policies, on a network plug-in that enforces them"
+        }
+        Protection::SurvivesHubRestart => {
+            "the cluster: pods are its own, and their rows are in the database"
+        }
+    }
+}
+
 /// The version an interpreter reports, if it runs.
 async fn interpreter_version(kind: &str, path: &Path) -> Option<String> {
     let mut command = tokio::process::Command::new(path);
@@ -2518,7 +2546,12 @@ fn protections_of(
         if let Some(protection) = protection
             && !present
         {
-            let _ = writeln!(out, "      provided by {}", provided_by(protection));
+            let provided = if openseat_exec::kinds::runs_elsewhere(entry) {
+                provided_on_a_cluster(protection)
+            } else {
+                provided_by(protection)
+            };
+            let _ = writeln!(out, "      provided by {provided}");
             if is_required {
                 *problems += 1;
                 // Each column gates its own work (C139(2)).
@@ -3148,14 +3181,19 @@ mod tests {
         .unwrap()
     }
 
-    /// Stage 6, piece 6.1-D1: an entry of the `kubernetes` kind, which
-    /// only a running Hub makes, is said to be not examined yet. It is no
-    /// fault of the configuration: the report is not `INVALID`, the entry
-    /// adds no problem, and the other backends are examined as without
-    /// it, so that a deployment that waits for `check` does not fail for
-    /// it.
+    /// A `kubernetes` entry is examined from inside its cluster, with the
+    /// Hub's database to read (6.1-F). Outside a cluster nothing of it
+    /// can be probed: the report says so as a problem of its own, which
+    /// it counts, so that a deployment that waits for `check` does not
+    /// pass on a backend nobody examined. It is no fault of the
+    /// configuration (the report is not `INVALID`), the other backends
+    /// are examined as without it, and nothing is written.
     #[tokio::test]
-    async fn a_kubernetes_entry_is_not_examined_and_is_no_fault_of_the_configuration() {
+    async fn a_kubernetes_entry_outside_a_cluster_is_not_examined_and_counts() {
+        if std::env::var_os("KUBERNETES_SERVICE_HOST").is_some() {
+            // In a pod of a cluster the entry would be examined.
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let k8s = format!(
             "[[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\n\
@@ -3183,18 +3221,26 @@ mod tests {
         let (text, ok) = report(&with).await;
         assert!(!text.contains("INVALID"), "{text}");
         assert!(
-            text.contains("backend `k8s` (Kubernetes): not examined yet"),
+            text.contains("backend `k8s` (Kubernetes): NOT EXAMINED"),
             "{text}"
         );
-        assert!(text.contains("openseat admin status"), "{text}");
-        // The other backend is examined as it is without the entry.
+        assert!(text.contains("run it in the Hub's pod"), "{text}");
+        assert!(text.contains("were not probed"), "{text}");
+        assert!(!ok, "{text}");
+        // The other backend is examined as it is without the entry, and
+        // the entry adds exactly its one problem.
         assert!(text.contains("backend `main` (Systemd)"), "{text}");
-        let (plain, plain_ok) = report(&without).await;
+        let (plain, _) = report(&without).await;
         let problems = |text: &str| text.matches("PROBLEM").count();
-        assert_eq!(problems(&text), problems(&plain), "{text}\n---\n{plain}");
-        assert_eq!(ok, plain_ok, "{text}");
-        // Nothing of the kind was made: no key of an agent authority.
+        assert_eq!(
+            problems(&text),
+            problems(&plain) + 1,
+            "{text}\n---\n{plain}"
+        );
+        // Nothing of the kind was made: no key of an agent authority, and
+        // no database.
         assert!(!with.server.keys_dir.join("agent-authorities.json").exists());
+        assert!(!config::layout(&with).database().exists());
 
         // The same where it is the only backend, and the default.
         let alone = HubConfig::parse(&format!(
@@ -3214,12 +3260,13 @@ mod tests {
             "1".repeat(64)
         ))
         .unwrap();
-        let (text, _) = report(&alone).await;
+        let (text, ok) = report(&alone).await;
         assert!(!text.contains("INVALID"), "{text}");
         assert!(
-            text.contains("backend `k8s` (Kubernetes): not examined yet"),
+            text.contains("backend `k8s` (Kubernetes): NOT EXAMINED"),
             "{text}"
         );
+        assert!(!ok, "{text}");
     }
 
     /// `check` reads the stored container-side ids from the data

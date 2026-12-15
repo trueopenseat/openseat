@@ -2638,7 +2638,7 @@ async fn check_names_a_namespace_labelled_for_injection() {
     let (_, _, report) = checked(world, "openseat-content-1").await;
     assert!(lines(&report, ReportLevel::Problem).is_empty());
     let unread = lines(&report, ReportLevel::NotProbed).join("\n");
-    assert!(unread.contains("may not read the namespace's own object"));
+    assert!(unread.contains("has no right to read its namespace"));
 
     let mut world = World::sound();
     world.sidecar = true;
