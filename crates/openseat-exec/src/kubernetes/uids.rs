@@ -278,6 +278,27 @@ impl UidClaims {
     /// Gives `uid` back when its claim is `holder`'s. The caller has
     /// seen that no pod runs as it (C18). `false` when the claim is
     /// another holder's, which stays.
+    ///
+    /// **Not safe between two Hub processes** (release 1 runs one, and
+    /// the chart refuses more). Three gaps are open, and piece 6.3 must
+    /// close them before a second process shares a backend:
+    ///
+    /// 1. The claim is read and then unlinked, in two steps. Between
+    ///    them another process may give the same claim back and a
+    ///    [`UidClaims::take`] may claim the id again: the unlink then
+    ///    removes the new holder's claim, and the id is free while a
+    ///    build or a check holds it.
+    /// 2. An `emptying` claim (a maintenance pod that empties a tree as
+    ///    a build's id) is known as being taken only in the process
+    ///    that made it. Another process's housekeeping gives it back
+    ///    once it is older than the claims' settling time (120 s) and no
+    ///    pod is listed as the id, which is so before the pod is made
+    ///    and between two tries.
+    /// 3. A check of another process is taken to exist until its claim
+    ///    is as old as a check pod may become (15 minutes), counted
+    ///    from when the claim was made and never refreshed: a check
+    ///    that is still running after that, between two of its pods,
+    ///    loses its id to the other process's housekeeping.
     pub async fn give(&self, uid: u32, holder: &str) -> io::Result<bool> {
         let (path, holder) = (self.path(uid), holder.to_owned());
         files::call(move || match std::fs::read_to_string(&path) {

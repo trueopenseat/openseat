@@ -15,7 +15,9 @@ See the status and the known limitations in the [README](./README.md).
   builds take theirs: by a file `uid-<n>` in the Hub's
   `kubernetes-envs/`, written whole or not at all, whose holder is here
   `check:<process>:<what>`. A build and a check never run as the same
-  id, also across two Hub processes. An id is given back when its check
+  id. Two Hub processes never take the same id at the same moment;
+  giving ids back is safe within one Hub process only, which is what
+  release 1 runs (piece 6.3 closes this for more). An id is given back when its check
   is over and a complete list of the cluster shows no pod running as it;
   the housekeeping gives back the id of a check that was given up, once
   its pod is shown gone, and never the id of a check that runs. The ids
@@ -33,9 +35,27 @@ See the status and the known limitations in the [README](./README.md).
   Hub that starts anew ends the pods a build left and removes its tree.
 - Check pods are not counted in `max_instances` and `max_memory`; they
   have no row.
+- **Room that comes back.** The room in `max_instances` and
+  `max_memory` of a maintenance pod, or of a build's pod, that was
+  deleted and not yet gone is given back by the housekeeping once a
+  look shows the pod gone; it was kept until the Hub restarted, and a
+  removal that kept failing could fill the backend
+  (`node.at_capacity`). A build's room is given back once its pods are
+  gone, also while its tree cannot be removed yet.
+- **A tree waits for its maintenance pod.** A directory is not removed
+  while the maintenance pod that emptied it is not shown gone:
+  `remove_space` and the removal of an environment answer the error
+  and are tried again. A build's tree is removed only once no pod runs
+  as the build's id.
+- A pod of the backend that states no user id of its own leaves every
+  id of `build_uids` held until it is gone.
+- The examiner's housekeeping (the admission rules, the check pods
+  past their time) is done in every round, also when the rest of the
+  housekeeping fails or waits.
 - The test of cut lists and of an unreachable API
   (`remote_machine`) no longer rests on how soon a connection notices
-  that its pod is gone.
+  that its pod is gone, and shows that a cut list that lacks a row's
+  pod closes no row.
 
 ### The `kubernetes` kind: files and environments (stage 6, piece 6.1-D3; C10, C18, C29, C30, C31, C40, C55)
 
