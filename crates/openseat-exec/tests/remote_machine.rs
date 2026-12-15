@@ -885,6 +885,16 @@ async fn a_pod_that_cannot_be_placed_ends_as_no_capacity_after_the_timeout() {
     );
 }
 
+/// What a list that is cut, or an API that does not answer, shows is
+/// unknown, never empty (C35): no pod is deleted for having no row, and
+/// no row is closed for having no pod.
+///
+/// What closes a row is a look that shows its pod gone, and a `get` by
+/// the pod's name is such a look whatever the lists are: the connection
+/// to an instance asks it when the agent cannot be reached. So the pod
+/// of the row is taken away only while the API answers nothing, and what
+/// is claimed is looked at while it still answers nothing: nothing here
+/// rests on how soon a connection notices that its pod is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreachable_api_or_a_cut_list_closes_and_deletes_nothing() {
     let f = fixture!();
@@ -905,23 +915,32 @@ async fn an_unreachable_api_or_a_cut_list_closes_and_deletes_nothing() {
     b.remote().settle().await.unwrap();
     assert_eq!(b.remote().sweep_gate(), SweepGate::Open);
     f.records.forget(&i.instance_id);
-    f.cluster.vanish(&pod_name(j.instance_id.as_str()));
-    for faults in [
-        openseat_exec::host_pod::Faults {
-            incomplete_lists: true,
-            ..Default::default()
-        },
-        openseat_exec::host_pod::Faults {
-            unavailable: true,
-            ..Default::default()
-        },
-    ] {
-        f.cluster.set_faults(faults);
+    // Two lists, further apart than the gap after which a pod without a
+    // row is an orphan: they would delete it, were they taken for lists.
+    let settle_twice = || async {
         b.remote().settle().await.ok();
         tokio::time::sleep(Duration::from_millis(150)).await;
         b.remote().settle().await.ok();
-    }
-    f.cluster.set_faults(Default::default());
+    };
+
+    // Lists that are cut: the pod with no row stays, and so does the row
+    // whose pod is there though no list is whole.
+    f.cluster.set_faults(openseat_exec::host_pod::Faults {
+        incomplete_lists: true,
+        ..Default::default()
+    });
+    settle_twice().await;
+    assert_eq!(f.cluster.pods().len(), 2, "the pod with no row is there");
+    assert_eq!(row_of(&f, &j.instance_id).state, RemoteState::Ready);
+
+    // An API that does not answer, and the row's pod goes meanwhile: no
+    // list and no `get` shows it gone, so the row stays open.
+    f.cluster.set_faults(openseat_exec::host_pod::Faults {
+        unavailable: true,
+        ..Default::default()
+    });
+    f.cluster.vanish(&pod_name(j.instance_id.as_str()));
+    settle_twice().await;
     assert_eq!(
         f.cluster.pods().len(),
         1,
@@ -932,6 +951,16 @@ async fn an_unreachable_api_or_a_cut_list_closes_and_deletes_nothing() {
         RemoteState::Ready,
         "the row with no pod is open"
     );
+    // The same with lists that are cut as well.
+    f.cluster.set_faults(openseat_exec::host_pod::Faults {
+        unavailable: true,
+        incomplete_lists: true,
+        ..Default::default()
+    });
+    settle_twice().await;
+    assert_eq!(f.cluster.pods().len(), 1);
+    assert_eq!(row_of(&f, &j.instance_id).state, RemoteState::Ready);
+    f.cluster.set_faults(Default::default());
     // Complete lists: the row with no pod is closed at once, the pod with
     // no row only after a second list some time later.
     b.remote().settle().await.unwrap();

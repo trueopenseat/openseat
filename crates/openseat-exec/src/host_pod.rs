@@ -90,6 +90,25 @@ pub struct Faults {
     pub image_id: Option<String>,
 }
 
+/// Whether every thread of the process `pid` is stopped (the state `T`
+/// in its `stat`), or the process is gone.
+fn all_threads_stopped(pid: u32) -> bool {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return true;
+    };
+    tasks.flatten().all(|task| {
+        match std::fs::read_to_string(task.path().join("stat")) {
+            // The state follows the command's name, which is in
+            // parentheses and may hold any character.
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('T')),
+            // A thread that ended meanwhile.
+            Err(_) => true,
+        }
+    })
+}
+
 struct Entry {
     pod: Pod,
     run_dir: PathBuf,
@@ -209,19 +228,33 @@ impl HostPodCluster {
 
     /// Stops a pod's agent without ending it, as a frozen node does: it
     /// answers nothing until [`HostPodCluster::resume_agent`].
+    /// Stops a pod's agent, and returns when it has stopped. The signal
+    /// is taken by one thread of the agent when that thread next runs;
+    /// until every thread has stopped, another may still answer a
+    /// request, so whoever goes on at once would find an agent that
+    /// answers once more.
     pub fn pause_agent(&self, name: &str) {
-        self.signal_agent(name, rustix::process::Signal::STOP);
+        let Some(pid) = self.signal_agent(name, rustix::process::Signal::STOP) else {
+            return;
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !all_threads_stopped(pid) && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
     }
 
     pub fn resume_agent(&self, name: &str) {
         self.signal_agent(name, rustix::process::Signal::CONT);
     }
 
-    fn signal_agent(&self, name: &str, signal: rustix::process::Signal) {
-        let pid = lock(&self.state).pods.get(name).and_then(|e| e.agent_pid);
-        if let Some(p) = pid.and_then(|p| rustix::process::Pid::from_raw(p as i32)) {
+    /// Sends a signal to a pod's agent. The agent's process id, if it
+    /// has one.
+    fn signal_agent(&self, name: &str, signal: rustix::process::Signal) -> Option<u32> {
+        let pid = lock(&self.state).pods.get(name).and_then(|e| e.agent_pid)?;
+        if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
             let _ = rustix::process::kill_process(p, signal);
         }
+        Some(pid)
     }
 
     /// Adds a container to a pod that runs, as an ephemeral container
