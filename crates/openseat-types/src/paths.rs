@@ -38,6 +38,8 @@ pub struct Layout {
     /// Where the member's lock is, when it is not in `run_dir`
     /// (`node.runtime_dir`, C116(3)).
     lock_dir: Option<PathBuf>,
+    /// Where `hub.db` is, when it is not in `data_dir` (`server.state_dir`).
+    state_dir: Option<PathBuf>,
     /// The names of the `systemd` kind's units, accounts and sockets
     /// (C156): the default prefix unless `isolation.namespace` is set.
     prefix: Prefix,
@@ -55,6 +57,7 @@ impl Layout {
             data_dir: data_dir.into(),
             run_dir: run_dir.into(),
             lock_dir: None,
+            state_dir: None,
             prefix: Prefix::default(),
         }
     }
@@ -86,12 +89,23 @@ impl Layout {
         self
     }
 
+    /// The same layout with the database in `dir` (`server.state_dir`).
+    /// Nothing else moves.
+    #[must_use]
+    pub fn with_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(dir.into());
+        self
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
 
     pub fn database(&self) -> PathBuf {
-        self.data_dir.join("hub.db")
+        self.state_dir
+            .as_deref()
+            .unwrap_or(&self.data_dir)
+            .join("hub.db")
     }
 
     pub fn layout_version_file(&self) -> PathBuf {
@@ -686,6 +700,18 @@ mod tests {
             assert_eq!(parse_run_started(other.as_bytes()), None, "{other:?}");
         }
         assert_eq!(parse_run_started(&[0xff, b' ', 0xff, b'\n']), None);
+    }
+
+    #[test]
+    fn the_database_is_in_the_state_directory_when_there_is_one() {
+        let l = Layout::default().with_state_dir("/var/lib/openseat-state");
+        assert_eq!(l.database(), Path::new("/var/lib/openseat-state/hub.db"));
+        // Nothing else moves.
+        assert_eq!(
+            l.layout_version_file(),
+            Path::new("/var/lib/openseat/layout_version")
+        );
+        assert_eq!(l.data_dir(), Path::new("/var/lib/openseat"));
     }
 
     #[test]

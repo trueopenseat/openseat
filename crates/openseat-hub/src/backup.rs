@@ -213,6 +213,7 @@ async fn refuse_postgres(config: &HubConfig) -> Result<(), String> {
     let refused = crate::database::refuse_postgres_database(
         &store,
         config::layout(config).data_dir(),
+        &config::layout(config).database(),
         &config.database,
         false,
     )

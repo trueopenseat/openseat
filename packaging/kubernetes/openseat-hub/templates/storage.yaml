@@ -1,0 +1,87 @@
+{{- /*
+The shared volume with `storage.mode: nfs` (design §5, C54): one NFS export,
+two persistent volumes on it (the content namespace's claim and the Hub's
+namespace's), mounted `vers=4.2,hard,nosuid,nodev`. The export must not
+squash root for the cluster's nodes, and its preconditions are in
+docs/kubernetes.md. With `storage.mode: existing` the operator makes both
+claims and the chart makes none.
+*/ -}}
+{{- if eq .Values.storage.mode "nfs" }}
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ include "openseat.pvContent" . }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  capacity:
+    storage: {{ .Values.storage.size }}
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Filesystem
+  mountOptions:
+    {{- toYaml .Values.storage.nfs.mountOptions | nindent 4 }}
+  claimRef:
+    namespace: {{ .Values.content.namespace }}
+    name: {{ .Values.content.volumeClaim }}
+  nfs:
+    server: {{ .Values.storage.nfs.server | quote }}
+    path: {{ .Values.storage.nfs.path | quote }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Values.content.volumeClaim }}
+  namespace: {{ .Values.content.namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: ""
+  volumeName: {{ include "openseat.pvContent" . }}
+  resources:
+    requests:
+      storage: {{ .Values.storage.size }}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ include "openseat.pvHub" . }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  capacity:
+    storage: {{ .Values.storage.size }}
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Filesystem
+  mountOptions:
+    {{- toYaml .Values.storage.nfs.mountOptions | nindent 4 }}
+  claimRef:
+    namespace: {{ .Release.Namespace }}
+    name: {{ include "openseat.hubClaim" . }}
+  nfs:
+    server: {{ .Values.storage.nfs.server | quote }}
+    path: {{ .Values.storage.nfs.path | quote }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "openseat.hubClaim" . }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: ""
+  volumeName: {{ include "openseat.pvHub" . }}
+  resources:
+    requests:
+      storage: {{ .Values.storage.size }}
+{{- end }}

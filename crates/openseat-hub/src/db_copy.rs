@@ -731,8 +731,14 @@ async fn back_under_lease(
             .await
             .map_err(|e| database::store_refusal(&e))?,
     )?;
-    database::refuse_on_postgres(data_dir, database_table, Some(&installation), left_pending)
-        .or_else(|why| said_for_copy_back(data_dir, target.path(), why))?;
+    database::refuse_on_postgres(
+        data_dir,
+        target.path(),
+        database_table,
+        Some(&installation),
+        left_pending,
+    )
+    .or_else(|why| said_for_copy_back(data_dir, target.path(), why))?;
 
     // 2. The installation, read strictly (C61(6)), the schema's version, a
     // free place.

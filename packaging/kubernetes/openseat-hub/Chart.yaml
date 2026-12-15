@@ -1,0 +1,21 @@
+apiVersion: v2
+name: openseat-hub
+description: True Open Seat Hub for Kubernetes (the `kubernetes` backend kind, stage 6)
+type: application
+# The chart's own version. It changes with the chart: a changed rule, a
+# changed profile, a changed default.
+version: 0.1.0
+# The Hub release the chart is made for; a release's image is named by
+# `hub.image` and not by this field.
+appVersion: "0.1.0"
+# ValidatingAdmissionPolicy (admissionregistration.k8s.io/v1) is generally
+# available from Kubernetes 1.30. Tried on 1.37 only (design C64 (1)).
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/trueopenseat/openseat
+sources:
+  - https://github.com/trueopenseat/openseat
+keywords:
+  - openseat
+  - kubernetes
+maintainers:
+  - name: trueseat

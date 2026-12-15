@@ -1,0 +1,211 @@
+{{/* The names and labels of the chart. */}}
+
+{{- define "openseat.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 40 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "openseat.fullname" -}}
+{{- if .Values.fullnameOverride -}}
+{{- .Values.fullnameOverride | trunc 40 | trimSuffix "-" -}}
+{{- else -}}
+{{- if contains "openseat" .Release.Name -}}
+{{- .Release.Name | trunc 40 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-openseat" .Release.Name | trunc 40 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "openseat.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "openseat.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: hub
+{{- end -}}
+
+{{- define "openseat.baseLabels" -}}
+app.kubernetes.io/name: {{ include "openseat.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{- end -}}
+
+{{- define "openseat.labels" -}}
+{{ include "openseat.selectorLabels" . }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+{{- end -}}
+
+{{/* The claim of the shared volume in the Hub's namespace. */}}
+{{- define "openseat.hubClaim" -}}
+{{- default (printf "%s-shared" (include "openseat.fullname" .)) .Values.storage.hubClaim -}}
+{{- end -}}
+
+{{/* The persistent volumes the chart makes on the NFS export. */}}
+{{- define "openseat.pvContent" -}}{{ printf "%s-content" (include "openseat.fullname" .) }}{{- end -}}
+{{- define "openseat.pvHub" -}}{{ printf "%s-hub" (include "openseat.fullname" .) }}{{- end -}}
+
+{{/* The Hub's image: a digest wins over a tag. */}}
+{{- define "openseat.hubImage" -}}
+{{- if .Values.hub.image.digest -}}
+{{- printf "%s@%s" .Values.hub.image.repository .Values.hub.image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.hub.image.repository .Values.hub.image.tag -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The name of the node label of the AppArmor profile (C49). */}}
+{{- define "openseat.apparmorLabel" -}}
+apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
+{{- end -}}
+
+{{/* Refuse a configuration the chart cannot make sense of, naming it. */}}
+{{- define "openseat.validate" -}}
+{{- $v := .Values -}}
+{{- if eq .Release.Namespace $v.content.namespace -}}
+{{- fail "content.namespace must not be the release's namespace: content pods run in a namespace of their own (C28)" -}}
+{{- end -}}
+{{- if or (lt (int $v.hub.replicas) 1) (gt (int $v.hub.replicas) 1) -}}
+{{- fail "hub.replicas must be 1: several replicas come with release 3 (design §7)" -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $v.content.namespace) -}}
+{{- fail "content.namespace is not a name a namespace can have" -}}
+{{- end -}}
+{{- range $n := list $v.content.volumeClaim (include "openseat.hubClaim" .) -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $n) -}}
+{{- fail (printf "%q is not a name the cluster accepts for a claim (DNS-1123)" $n) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $v.content.backendName) -}}
+{{- fail "content.backendName is not a DNS-1123 label" -}}
+{{- end -}}
+{{- range $n := concat $v.content.imagePullSecrets $v.content.allowedRuntimeClasses $v.nfsGuard.allowedVolumes $v.nfsGuard.sharedVolumes -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $n) -}}
+{{- fail (printf "%q is not a name the cluster accepts (DNS-1123)" $n) -}}
+{{- end -}}
+{{- end -}}
+{{- range $n := $v.nfsGuard.sharedVolumes -}}
+{{- if has $n $v.nfsGuard.allowedVolumes -}}
+{{- fail (printf "nfsGuard.sharedVolumes: %q is in nfsGuard.allowedVolumes too, which would admit it by its name alone, whatever claim it is bound to. A volume of the shared volume goes in sharedVolumes only" $n) -}}
+{{- end -}}
+{{- end -}}
+{{- range $n := $v.nfsGuard.allowedOtherServers -}}
+{{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9.:_-]*$" $n) -}}
+{{- fail (printf "nfsGuard.allowedOtherServers: %q is not a server name or address" $n) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$" ($v.content.agentImage | toString)) -}}
+{{- fail "content.agentImage is required, by digest: <repository>@sha256:<64 hexadecimal digits>, lower-case letters, digits and . _ / : - only (C26)" -}}
+{{- end -}}
+{{- if not (has $v.content.architecture (list "amd64" "arm64")) -}}
+{{- fail "content.architecture must be amd64 or arm64" -}}
+{{- end -}}
+{{- if lt (int $v.content.maxInstances) 1 -}}
+{{- fail "content.maxInstances is required (at least 1): the most instances, builds and runs this backend may have at once (C25)" -}}
+{{- end -}}
+{{- if not $v.content.maxMemory -}}
+{{- fail "content.maxMemory is required, for example \"512GiB\": the most memory, as the sum of the pods' limits (C25)" -}}
+{{- end -}}
+{{- range $r := list $v.content.spaceUids $v.content.buildUids -}}
+{{- if or (ne (len $r) 2) (gt (int (index $r 0)) (int (index $r 1))) (lt (int (index $r 0)) 1000) -}}
+{{- fail "content.spaceUids and content.buildUids are each two numbers, first and last, first not above last and at least 1000" -}}
+{{- end -}}
+{{- end -}}
+{{- if not (or (lt (int (index $v.content.spaceUids 1)) (int (index $v.content.buildUids 0))) (lt (int (index $v.content.buildUids 1)) (int (index $v.content.spaceUids 0)))) -}}
+{{- fail "content.spaceUids and content.buildUids must not overlap" -}}
+{{- end -}}
+{{- if lt (int $v.content.volumeGroup) 1 -}}
+{{- fail "content.volumeGroup is the group the volume is set up for, at least 1" -}}
+{{- end -}}
+{{- if $v.content.agentCpuLimit -}}
+{{- if not (regexMatch "^([1-9][0-9]*(\\.[0-9]{1,3})?|[1-9][0-9]{3,}m)$" (toString $v.content.agentCpuLimit)) -}}
+{{- fail "content.agentCpuLimit must be a Kubernetes quantity of at least one CPU: \"1\", \"2\", \"1.5\" or \"1500m\" (C50)" -}}
+{{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^(runtime-default|[A-Za-z0-9][A-Za-z0-9._-]*)$" $v.content.apparmorProfile) -}}
+{{- fail "content.apparmorProfile is runtime-default or the name of a Localhost profile (C49)" -}}
+{{- end -}}
+{{- range $p := $v.content.allowedImagePrefixes -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9._/:-]*/$" $p) -}}
+{{- fail (printf "content.allowedImagePrefixes: %q must end with / (so that a prefix cannot admit a neighbour) and hold only lower-case letters, digits and . _ / : - (C48)" $p) -}}
+{{- end -}}
+{{- end -}}
+{{- range $e := $v.content.exactImages -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$" $e) -}}
+{{- fail (printf "content.exactImages: %q is not <repository>@sha256:<64 hexadecimal digits>" $e) -}}
+{{- end -}}
+{{- end -}}
+{{- if contains "'" $v.content.subPathPattern -}}
+{{- fail "content.subPathPattern must hold no single quote" -}}
+{{- end -}}
+{{- if not (contains "{name}" $v.content.subPathPattern) -}}
+{{- fail "content.subPathPattern must hold {name}, which stands for one path component (it was N in an earlier chart)" -}}
+{{- end -}}
+{{- if not $v.network.excludedRanges -}}
+{{- fail "network.excludedRanges must list the ranges open pods must not reach: the cluster's pod, service and node ranges, 169.254.0.0/16, the storage and the database (C14)" -}}
+{{- end -}}
+{{- if and $v.network.ipv6 (not $v.network.clusterRangesV6) -}}
+{{- fail "network.clusterRangesV6 is required with network.ipv6: list the cluster's IPv6 pod, service and node ranges, so that open pods cannot reach them" -}}
+{{- end -}}
+{{- range $r := concat $v.network.excludedRanges $v.network.extraExcludedRanges -}}
+{{- if not (regexMatch "^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}$" $r) -}}
+{{- fail (printf "network.excludedRanges: %q is not an IPv4 range in CIDR form (IPv6 ranges go in network.excludedRangesV6)" $r) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (has $v.storage.mode (list "nfs" "existing")) -}}
+{{- fail "storage.mode must be nfs or existing" -}}
+{{- end -}}
+{{- if eq $v.storage.mode "nfs" -}}
+{{- if or (not $v.storage.nfs.server) (not $v.storage.nfs.path) -}}
+{{- fail "storage.nfs.server and storage.nfs.path are required with storage.mode nfs" -}}
+{{- end -}}
+{{- end -}}
+{{- if $v.hub.enabled -}}
+{{- if not $v.hub.hubHost -}}
+{{- fail "hub.hubHost is required (server.hub_host)" -}}
+{{- end -}}
+{{- if not $v.hub.image.repository -}}
+{{- fail "hub.image.repository is required" -}}
+{{- end -}}
+{{- if not (or $v.hub.image.digest $v.hub.image.tag) -}}
+{{- fail "hub.image.digest or hub.image.tag is required" -}}
+{{- end -}}
+{{- /* The Hub's namespace must carry the Pod Security level `restricted`,
+which a chart cannot set on the namespace it is installed into. `lookup`
+returns nothing without a cluster (`helm template`, a client-side dry run)
+and for a namespace that does not exist yet (`--create-namespace`): the
+check is then passed over. */ -}}
+{{- if $v.hub.requireRestrictedNamespace -}}
+{{- $ns := lookup "v1" "Namespace" "" .Release.Namespace -}}
+{{- if $ns -}}
+{{- $level := "" -}}
+{{- if $ns.metadata.labels -}}
+{{- $level = index $ns.metadata.labels "pod-security.kubernetes.io/enforce" | default "" -}}
+{{- end -}}
+{{- if ne $level "restricted" -}}
+{{- fail (printf "the Hub's namespace %s does not carry the label pod-security.kubernetes.io/enforce=restricted. A chart cannot label the namespace it is installed into: run `kubectl label namespace %s pod-security.kubernetes.io/enforce=restricted`, or set hub.requireRestrictedNamespace to false if the cluster enforces the level by other means" .Release.Namespace .Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* `server.keys_dir`: a secret's mount, or a directory of the Hub's own volume. */}}
+{{- define "openseat.keysDir" -}}
+{{- if .Values.hub.keys.existingSecret -}}
+/etc/openseat/keys
+{{- else -}}
+{{- printf "%s/keys" .Values.hub.stateDir -}}
+{{- end -}}
+{{- end -}}
+
+{{/* What open pods must not reach (IPv4): the operator's list, the extra
+list, and the NFS server's own address when it is an address. */}}
+{{- define "openseat.excludedV4" -}}
+{{- $l := concat .Values.network.excludedRanges .Values.network.extraExcludedRanges -}}
+{{- if and (eq .Values.storage.mode "nfs") (regexMatch "^[0-9]{1,3}(\\.[0-9]{1,3}){3}$" (toString .Values.storage.nfs.server)) -}}
+{{- $l = append $l (printf "%s/32" .Values.storage.nfs.server) -}}
+{{- end -}}
+{{- toJson (uniq $l) -}}
+{{- end -}}

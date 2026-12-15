@@ -1,0 +1,948 @@
+#!/bin/bash
+# The chart's own tests (stage 6, piece 6.1-E): installs
+# packaging/kubernetes/openseat-hub into a pair of test namespaces on a
+# real cluster and shows each item of the piece's proof, one line each:
+#
+#   PASS <case>
+#   FAIL <case>: <what was seen>
+#   SKIP <case>: <why it was not run>
+#
+# and a last line `SUMMARY: <n> passed, <n> failed, <n> skipped`. The exit
+# status is 1 when a case failed, 0 otherwise.
+#
+# What it needs
+#   KUBECONFIG  the cluster, with administrator rights (the test creates
+#               namespaces, cluster-scoped admission rules and volumes, and
+#               impersonates the Hub's service account). One of the volumes,
+#               `<release>-shared-pv`, exists for a moment: it names a server
+#               that does not exist and no claim binds it.
+#   helm 3.14 or later, and kubectl, in PATH. Kubernetes 1.30 or later
+#               (ValidatingAdmissionPolicy); 1.37 is the minor tried.
+#
+# What it can use (environment; each is optional)
+#   OPENSEAT_TEST_NFS_SERVER, OPENSEAT_TEST_NFS_PATH
+#               an NFS export that does not squash root for the nodes (an
+#               address and an exported directory). Without them the chart
+#               is installed with a documentation address (192.0.2.10), the
+#               admission cases run, and the one case that mounts the
+#               export by a sub-path is skipped.
+#   OPENSEAT_TEST_IMAGE
+#               an image BY DIGEST that has `sleep` and `cat`, pullable by
+#               the nodes. Default: a pinned busybox of registry.k8s.io.
+#   OPENSEAT_TEST_NODE
+#               the node the AppArmor cases use (default: the cluster's
+#               only node; with several nodes the cases are skipped unless
+#               it is named). The script must run ON that node, as root,
+#               for the cases that load the profile: it uses
+#               packaging/kubernetes/load-apparmor-profile.sh, which needs
+#               apparmor_parser 3.0 or later, and loads the profile from the
+#               ConfigMap the chart installed (so the chart's text is what
+#               is tested). A profile that was loaded before the test is
+#               left loaded; one the test loaded is unloaded again.
+#   OPENSEAT_TEST_KEEP=1
+#               leave the namespaces and the release in place for a look.
+#
+# Names: the release `openseat-ct-<random>`, the namespaces
+# `<release>-hub`, `<release>-content` and `<release>-other`; everything
+# cluster-scoped it makes carries the release's name and is removed at the
+# end, whatever happens. The one thing it can leave: an empty directory
+# `spaces/chart-test-<random>` on the NFS export, which the kubelet makes
+# when it mounts the sub-path.
+set -u
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+chart="$repo/packaging/kubernetes/openseat-hub"
+loader="$repo/packaging/kubernetes/load-apparmor-profile.sh"
+profile_file="$repo/packaging/kubernetes/openseat-content-1.apparmor"
+
+pass=0
+fail=0
+skip=0
+ok() { printf 'PASS %s\n' "$1"; pass=$((pass + 1)); }
+bad() { printf 'FAIL %s: %s\n' "$1" "$2"; fail=$((fail + 1)); }
+skipped() { printf 'SKIP %s: %s\n' "$1" "$2"; skip=$((skip + 1)); }
+first_line() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+
+for tool in helm kubectl; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "FAIL setup: $tool is not in PATH"; echo "SUMMARY: 0 passed, 1 failed, 0 skipped"; exit 1; }
+done
+if [ -z "${KUBECONFIG:-}" ] && [ ! -r "$HOME/.kube/config" ]; then
+    echo "FAIL setup: KUBECONFIG is not set"
+    echo "SUMMARY: 0 passed, 1 failed, 0 skipped"
+    exit 1
+fi
+
+rand=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+rel="openseat-ct-$rand"
+ns_hub="$rel-hub"
+ns_content="$rel-content"
+ns_other="$rel-other"
+full="$rel" # the release name holds "openseat": the chart's names are the release's
+sa="system:serviceaccount:$ns_hub:$full"
+work=$(mktemp -d)
+nfs_server=${OPENSEAT_TEST_NFS_SERVER:-}
+nfs_path=${OPENSEAT_TEST_NFS_PATH:-}
+real_nfs=yes
+if [ -z "$nfs_server" ] || [ -z "$nfs_path" ]; then
+    real_nfs=no
+    nfs_server=192.0.2.10
+    nfs_path=/export/openseat
+fi
+image=${OPENSEAT_TEST_IMAGE:-registry.k8s.io/e2e-test-images/busybox@sha256:a9155b13325b2abef48e71de77bb8ac015412a566829f621d06bfae5c699b1b9}
+case "$image" in
+*@sha256:????????????????????????????????????????????????????????????????) ;;
+*) echo "FAIL setup: OPENSEAT_TEST_IMAGE must be named by digest (repository@sha256:...)"; echo "SUMMARY: 0 passed, 1 failed, 0 skipped"; exit 1 ;;
+esac
+prefix="registry.example.com/openseat-allowed/"
+digest64=$(printf 'b%.0s' $(seq 64))
+uid=100001
+group=99000
+aa_name=openseat-content-1
+aa_label="apparmor.openseat.io/$aa_name"
+node=
+loaded_by_us=no
+node_touched=no
+orig_present=no
+orig_value=
+
+# --- Cleanup, whatever happens ------------------------------------------
+cleanup() {
+    status=$?
+    trap - EXIT INT TERM
+    if [ "${OPENSEAT_TEST_KEEP:-}" = 1 ]; then
+        echo "INFO kept: release $rel, namespaces $ns_hub $ns_content $ns_other (work $work)"
+    else
+        kubectl delete pod --all -n "$ns_content" --wait=false >/dev/null 2>&1
+        if [ -n "$node" ] && [ "$node_touched" = yes ]; then
+            # Put the node's label back as it was before the test.
+            if [ "$orig_present" = yes ]; then
+                kubectl label node "$node" "$aa_label=$orig_value" --overwrite >/dev/null 2>&1
+            else
+                kubectl label node "$node" "$aa_label-" >/dev/null 2>&1
+            fi
+        fi
+        [ "$loaded_by_us" = yes ] && "$loader" --unload "$profile_file" >/dev/null 2>&1
+        helm uninstall "$rel" -n "$ns_hub" >/dev/null 2>&1
+        kubectl delete namespace "$ns_hub" "$ns_content" "$ns_other" --wait=true --timeout=120s >/dev/null 2>&1
+        # PVs and policies belong to the release; remove any left over.
+        kubectl delete pv -l "app.kubernetes.io/instance=$rel" --wait=false >/dev/null 2>&1
+        kubectl delete pv "$rel-shared-pv" --wait=false >/dev/null 2>&1
+        kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy -l "app.kubernetes.io/instance=$rel" >/dev/null 2>&1
+        rm -rf "$work"
+    fi
+    exit $status
+}
+trap cleanup EXIT INT TERM
+
+kc() { kubectl "$@"; }
+as_hub() { kubectl --as="$sa" "$@"; }
+
+# --- Values and the install ----------------------------------------------
+cat >"$work/values.yaml" <<EOF
+hub:
+  enabled: false
+content:
+  namespace: $ns_content
+  agentImage: "$image"
+  maxInstances: 10
+  maxMemory: 64GiB
+  volumeGroup: $group
+  allowedImagePrefixes:
+    - $prefix
+storage:
+  mode: nfs
+  nfs:
+    server: "$nfs_server"
+    path: "$nfs_path"
+nfsGuard:
+  allowedOtherServers: ["198.51.100.77"]
+  allowedVolumes: ["$rel-allowed-pv"]
+  sharedVolumes: ["$rel-shared-pv"]
+EOF
+cat >"$work/hub-values.yaml" <<EOF
+hub:
+  enabled: true
+  hubHost: hub.example.com
+  image:
+    repository: registry.example.com/openseat/hub
+    digest: sha256:$digest64
+EOF
+
+if out=$(helm lint "$chart" -f "$work/values.yaml" 2>&1) && out2=$(helm lint "$chart" -f "$work/values.yaml" -f "$work/hub-values.yaml" 2>&1); then
+    ok "helm lint (the Hub's workload off and on)"
+else
+    bad "helm lint (the Hub's workload off and on)" "$(first_line "${out2:-$out}")"
+fi
+
+kc create namespace "$ns_hub" >/dev/null 2>&1
+# The Hub's namespace is labelled Pod Security restricted (docs/kubernetes.md).
+kc label namespace "$ns_hub" pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null 2>&1
+kc create namespace "$ns_other" >/dev/null 2>&1
+if out=$(helm install "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" 2>&1); then
+    ok "helm install into the namespace pair"
+else
+    bad "helm install into the namespace pair" "$(first_line "$out")"
+    echo "SUMMARY: $pass passed, $((fail)) failed, $skip skipped"
+    exit 1
+fi
+
+# --- The pod of the cases --------------------------------------------------
+# A pod that meets every rule, with knobs. Each case sets the P_ variables in
+# a subshell and calls emit_pod; an unset variable is the good value.
+emit_pod() {
+    local name=${P_NAME:-chart-test} ns=${P_NS:-$ns_content}
+    local default_volumes default_mounts
+    default_volumes=$(printf '  volumes:\n  - name: tmp\n    emptyDir:\n      sizeLimit: 64Mi')
+    default_mounts=$(printf '    volumeMounts:\n    - name: tmp\n      mountPath: /tmp')
+    cat <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $name
+  namespace: $ns
+  labels:
+    openseat.io/backend: chart-test
+    openseat.io/network: deny
+${P_META-}
+spec:
+${P_AUTOMOUNT-  automountServiceAccountToken: false}
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+${P_SPEC-}
+  securityContext:
+    runAsNonRoot: true
+${P_RUNASUSER-    runAsUser: ${P_UID:-$uid}}
+    supplementalGroups: [${P_GROUP:-$group}]
+${P_SECCOMP-    seccompProfile:
+      type: RuntimeDefault}
+${P_APPARMOR-    appArmorProfile:
+      type: Localhost
+      localhostProfile: $aa_name}
+${P_POD_SC-}
+  nodeSelector:
+    ${P_NODESEL-$aa_label: loaded}
+  containers:
+  - name: app
+    image: ${P_IMAGE:-$image}
+    command: ["sleep", "3600"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+${P_CSC-}
+${P_CEXTRA-}
+${P_MOUNTS-$default_mounts}
+${P_VOLUMES-$default_volumes}
+EOF
+}
+
+# `refused NAME SNIPPET WHO VARIANT`: the pod made by VARIANT (a function
+# that sets P_ variables) must be refused by a dry-run create, WHO being
+# `admin` or `hub` (the Hub's account), with SNIPPET in the answer.
+refused() {
+    local name=$1 snippet=$2 who=$3 variant=$4 out rc
+    if [ "$who" = hub ]; then
+        out=$( ( "$variant"; emit_pod ) | as_hub create --dry-run=server -f - 2>&1)
+    else
+        out=$( ( "$variant"; emit_pod ) | kc create --dry-run=server -f - 2>&1)
+    fi
+    rc=$?
+    if [ $rc -eq 0 ]; then
+        bad "$name" "admitted, but it breaks the rule"
+    elif printf '%s' "$out" | grep -q -F -- "$snippet"; then
+        ok "$name"
+    else
+        bad "$name" "refused, but not by the rule (wanted \"$snippet\"): $(first_line "$out")"
+    fi
+}
+admitted() {
+    local name=$1 who=$2 variant=$3 out
+    if [ "$who" = hub ]; then
+        out=$( ( "$variant"; emit_pod ) | as_hub create --dry-run=server -f - 2>&1)
+    else
+        out=$( ( "$variant"; emit_pod ) | kc create --dry-run=server -f - 2>&1)
+    fi
+    if [ $? -eq 0 ]; then ok "$name"; else bad "$name" "refused: $(first_line "$out")"; fi
+}
+
+v_good() { :; }
+v_uid0() { P_UID=0; }
+v_uid_hub() { P_UID=10001; }
+v_uid_low() { P_UID=99999; }
+v_no_uid() { P_RUNASUSER=; }
+v_group() { P_GROUP=12345; }
+v_image_tag() { P_IMAGE=registry.example.com/openseat-allowed/app:1; }
+v_image_other_repo() { P_IMAGE=registry.example.com/other/app@sha256:$digest64; }
+v_image_neighbour() { P_IMAGE=registry.example.com/openseat-allowed-evil/app@sha256:$digest64; }
+v_image_allowed() { P_IMAGE=${prefix}app@sha256:$digest64; }
+v_claim_whole() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: openseat-data')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data')
+}
+claim_volume() { P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: openseat-data'); }
+sub_path() { claim_volume; P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data\n      subPath: %s' "$1"); }
+v_sub_spaces_data() { sub_path spaces/s1/data; }
+v_sub_bundle() { sub_path bundles/s1/b1; }
+v_sub_env() { sub_path envs/0123abcd.2; }
+v_sub_log() { sub_path logs/instances/i1.log; }
+v_sub_run_output() { sub_path runs/r1/output; }
+v_sub_run_work() { sub_path runs/r1/work; }
+v_sub_other() { sub_path etc/passwd-dir; }
+v_sub_deep() { sub_path spaces/s1/data/evil; }
+v_sub_space_whole() { sub_path spaces/s1; }
+v_sub_logs_whole() { sub_path logs/instances; }
+v_sub_run_whole() { sub_path runs/r1; }
+v_sub_env_data() { sub_path envs/0123abcd/data; }
+v_sub_dotdot() { sub_path spaces/../s1/data; }
+v_sub_root() { sub_path ''; }
+v_claim_expr() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: openseat-data')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data\n      subPathExpr: $(POD_NAME)')
+}
+v_claim_other() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: shared\n    persistentVolumeClaim:\n      claimName: some-other-claim')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: shared\n      mountPath: /data\n      subPath: spaces/s1')
+}
+v_secret_volume() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: s\n    secret:\n      secretName: x')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: s\n      mountPath: /s')
+}
+v_secret_env() { P_CEXTRA=$(printf '    env:\n    - name: X\n      valueFrom:\n        secretKeyRef:\n          name: x\n          key: "y"'); }
+v_token() { P_AUTOMOUNT=; }
+v_token_true() { P_AUTOMOUNT='  automountServiceAccountToken: true'; }
+v_apparmor_other() { P_APPARMOR=$(printf '    appArmorProfile:\n      type: Localhost\n      localhostProfile: some-other-profile'); }
+v_apparmor_runtime() { P_APPARMOR=$(printf '    appArmorProfile:\n      type: RuntimeDefault'); }
+v_apparmor_unconfined() { P_APPARMOR=$(printf '    appArmorProfile:\n      type: Unconfined'); }
+v_apparmor_none() { P_APPARMOR=' '; }
+v_apparmor_container() { P_CSC=$(printf '      appArmorProfile:\n        type: RuntimeDefault'); }
+v_apparmor_annotation() { P_META='  annotations:
+    container.apparmor.security.beta.kubernetes.io/app: unconfined'; }
+v_share_process() { P_SPEC='  shareProcessNamespace: true'; }
+v_share_process_false() { P_SPEC='  shareProcessNamespace: false'; }
+v_fsgroup() { P_POD_SC='    fsGroup: 99000'; }
+v_fsgroup_policy() { P_POD_SC=$(printf '    fsGroup: 99000\n    fsGroupChangePolicy: OnRootMismatch'); }
+v_hostusers_false() { P_SPEC='  hostUsers: false'; }
+v_hostpid() { P_SPEC='  hostPID: true'; }
+v_hostnetwork() { P_SPEC='  hostNetwork: true'; }
+v_group_run() { P_POD_SC='    runAsGroup: 12345'; }
+v_group_run_container() { P_CSC='      runAsGroup: 0'; }
+v_group_run_ok() { P_POD_SC="    runAsGroup: $group"; }
+v_policy_strict() { P_POD_SC='    supplementalGroupsPolicy: Strict'; }
+v_policy_merge() { P_POD_SC='    supplementalGroupsPolicy: Merge'; }
+v_seccomp_unconfined() { P_SECCOMP=$(printf '    seccompProfile:\n      type: Unconfined'); }
+v_seccomp_localhost() { P_SECCOMP=$(printf '    seccompProfile:\n      type: Localhost\n      localhostProfile: x.json'); }
+v_seccomp_none() { P_SECCOMP=' '; }
+v_seccomp_container() { P_CSC=$(printf '      seccompProfile:\n        type: Unconfined'); }
+v_uid_container() { P_CSC='      runAsUser: 5'; }
+v_init_uid() { P_SPEC='  initContainers:
+  - name: init
+    image: '$image'
+    command: ["true"]
+    securityContext:
+      runAsUser: 5
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]'; }
+v_env_from_secret() { P_CEXTRA=$(printf '    envFrom:\n    - secretRef:\n        name: x'); }
+v_no_escalation_flag() { P_CSC='      allowPrivilegeEscalation: true'; }
+v_projected() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: p\n    projected:\n      sources:\n      - serviceAccountToken:\n          path: t\n          expirationSeconds: 3600')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: p\n      mountPath: /p')
+}
+v_configmap() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: c\n    configMap:\n      name: x')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: c\n      mountPath: /c')
+}
+v_csi() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: c\n    csi:\n      driver: csi.example.com')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: c\n      mountPath: /c')
+}
+v_image_volume() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: i\n    image:\n      reference: registry.example.com/openseat-allowed/x@sha256:%s' "$digest64")
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: i\n      mountPath: /i')
+}
+v_hostpath() {
+    P_VOLUMES=$(printf '  volumes:\n  - name: h\n    hostPath:\n      path: /\n      type: Directory')
+    P_MOUNTS=$(printf '    volumeMounts:\n    - name: h\n      mountPath: /h')
+}
+v_init_bad_image() { P_SPEC='  initContainers:
+  - name: init
+    image: registry.example.com/other/init@sha256:'$digest64'
+    command: ["true"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]'; }
+
+# The rules take a moment to be in force after they are created.
+probe_ready() {
+    local i out
+    for i in $(seq 1 60); do
+        out=$( ( v_uid_low; emit_pod ) | kc create --dry-run=server -f - 2>&1)
+        printf '%s' "$out" | grep -q -F "ValidatingAdmissionPolicy" && return 0
+        sleep 2
+    done
+    return 1
+}
+
+# The default service account is made by a controller; make it where none is.
+for ns in "$ns_content" "$ns_other"; do
+    for i in 1 2 3 4 5; do
+        kc get serviceaccount default -n "$ns" >/dev/null 2>&1 && break
+        sleep 1
+    done
+    kc get serviceaccount default -n "$ns" >/dev/null 2>&1 || kc create serviceaccount default -n "$ns" >/dev/null 2>&1
+done
+
+if probe_ready; then
+    ok "the admission rules are in force within two minutes"
+else
+    bad "the admission rules are in force within two minutes" "a pod with a user id outside the ranges was not refused by the chart's policy"
+fi
+
+# --- What the chart made -----------------------------------------------------
+labels=$(kc get namespace "$ns_content" -o jsonpath='{.metadata.labels}' 2>&1)
+anns=$(kc get namespace "$ns_content" -o jsonpath='{.metadata.annotations}' 2>&1)
+missing=
+for want in '"pod-security.kubernetes.io/enforce":"restricted"' '"istio-injection":"disabled"' '"kuma.io/sidecar-injection":"disabled"'; do
+    printf '%s' "$labels" | grep -q -F "$want" || missing="$missing $want"
+done
+printf '%s' "$anns" | grep -q -F '"linkerd.io/inject":"disabled"' || missing="$missing linkerd.io/inject"
+if [ -z "$missing" ]; then
+    ok "the content namespace is restricted and labelled against injection"
+else
+    bad "the content namespace is restricted and labelled against injection" "missing:$missing"
+fi
+
+np=$(kc get networkpolicy -n "$ns_content" -o name 2>&1 | sort | tr '\n' ' ')
+if [ "$np" = "networkpolicy.networking.k8s.io/$full-base networkpolicy.networking.k8s.io/$full-open " ]; then
+    ok "the two network policies are in the content namespace"
+else
+    bad "the two network policies are in the content namespace" "$(first_line "$np")"
+fi
+base_in=$(kc get networkpolicy "$full-base" -n "$ns_content" -o jsonpath='{.spec.ingress[0].ports[0].port}/{.spec.ingress[0].from[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name}/{.spec.egress}' 2>&1)
+if [ "$base_in" = "7443/$ns_hub/" ]; then
+    ok "the base policy admits the Hub's pods to the agent's port and nothing goes out"
+else
+    bad "the base policy admits the Hub's pods to the agent's port and nothing goes out" "$base_in"
+fi
+open_except=$(kc get networkpolicy "$full-open" -n "$ns_content" -o jsonpath='{.spec.egress[1].to[0].ipBlock.except}' 2>&1)
+case "$open_except" in
+*169.254.0.0/16*) ok "the open policy excludes the link-local range" ;;
+*) bad "the open policy excludes the link-local range" "$(first_line "$open_except")" ;;
+esac
+
+cm=$(kc get configmap "$full-apparmor" -n "$ns_hub" -o jsonpath='{.data.openseat-content-1\.apparmor}' 2>&1)
+if [ "$cm" = "$(cat "$profile_file")" ]; then
+    ok "the chart's ConfigMap carries the profile's text unchanged"
+else
+    bad "the chart's ConfigMap carries the profile's text unchanged" "the text differs from packaging/kubernetes/openseat-content-1.apparmor"
+fi
+
+pvc=$(kc get pvc "openseat-data" -n "$ns_content" -o jsonpath='{.spec.volumeName}' 2>&1)
+pvopts=$(kc get pv "$full-content" -o jsonpath='{.spec.mountOptions}{.spec.nfs.server}' 2>&1)
+if [ "$pvc" = "$full-content" ] && [ "$pvopts" = "[\"vers=4.2\",\"hard\",\"nosuid\",\"nodev\"]$nfs_server" ]; then
+    ok "the NFS volumes carry vers=4.2,hard,nosuid,nodev and the claim names its volume"
+else
+    bad "the NFS volumes carry vers=4.2,hard,nosuid,nodev and the claim names its volume" "claim -> $pvc; $pvopts"
+fi
+
+if out=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" --dry-run=server 2>&1); then
+    ok "the Hub's StatefulSet, services and configuration are accepted by the API server"
+else
+    bad "the Hub's StatefulSet, services and configuration are accepted by the API server" "$(first_line "$out")"
+fi
+
+# The Hub's namespace must carry the Pod Security label, which only the
+# operator can set: the chart reads it from the cluster and refuses without.
+kc label namespace "$ns_hub" pod-security.kubernetes.io/enforce- >/dev/null 2>&1
+out=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" --dry-run=server 2>&1)
+if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'does not carry the label pod-security.kubernetes.io/enforce=restricted'; then
+    ok "the Hub is refused in a namespace without the Pod Security label restricted"
+else
+    bad "the Hub is refused in a namespace without the Pod Security label restricted" "$(first_line "$out")"
+fi
+if out=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" --set hub.requireRestrictedNamespace=false --dry-run=server 2>&1); then
+    ok "hub.requireRestrictedNamespace false turns that check off (control)"
+else
+    bad "hub.requireRestrictedNamespace false turns that check off (control)" "$(first_line "$out")"
+fi
+kc label namespace "$ns_hub" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null 2>&1
+
+# The Hub's own network policy, as the API server would store it (the test
+# installs no Hub, so it is rendered and sent as a dry run): the Hub's pods;
+# in from the Hub's replicas, and from the ingress controller's namespace on
+# the Hub's port; nothing else.
+hub_sel="{\"matchLabels\":{\"app.kubernetes.io/component\":\"hub\",\"app.kubernetes.io/instance\":\"$rel\",\"app.kubernetes.io/name\":\"openseat-hub\"}}"
+hub_want="$full-hub|$ns_hub|$hub_sel|[\"Ingress\"]|[{\"from\":[{\"podSelector\":$hub_sel}]},{\"from\":[{\"namespaceSelector\":{\"matchLabels\":{\"kubernetes.io/metadata.name\":\"$ns_other\"}}}],\"ports\":[{\"port\":8080,\"protocol\":\"TCP\"}]}]|"
+hub_got=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
+    --set "hub.networkPolicy.ingressNamespace=$ns_other" --show-only templates/networkpolicy.yaml 2>&1 |
+    kc apply --dry-run=server -f - \
+        -o jsonpath='{range .items[*]}{.metadata.name}|{.metadata.namespace}|{.spec.podSelector}|{.spec.policyTypes}|{.spec.ingress}|{.spec.egress}{"\n"}{end}' 2>&1 |
+    grep "^$full-hub|")
+if [ "$hub_got" = "$hub_want" ]; then
+    ok "the Hub's network policy: the Hub's pods, in from its replicas and from the ingress namespace on the Hub's port, nothing else"
+else
+    bad "the Hub's network policy: the Hub's pods, in from its replicas and from the ingress namespace on the Hub's port, nothing else" "$(first_line "$hub_got")"
+fi
+
+# --- The Hub's rights (C42) ------------------------------------------------------
+wrong=
+can() { # WANT VERB RESOURCE[/SUBRESOURCE] NAMESPACE
+    local want=$1 got res=${3%%/*} sub=
+    case "$3" in */*) sub="--subresource=${3#*/}" ;; esac
+    got=$(kc auth can-i "$2" "$res" $sub -n "$4" --as="$sa" 2>/dev/null | head -n 1)
+    [ "$got" = "$want" ] || wrong="$wrong [$want expected: $2 $3 in $4, got ${got:-nothing}]"
+}
+for verb in create get list watch delete; do can yes "$verb" pods "$ns_content"; done
+can yes list events "$ns_content"
+can yes get networkpolicies.networking.k8s.io "$ns_content"
+can yes list networkpolicies.networking.k8s.io "$ns_content"
+can no create networkpolicies.networking.k8s.io "$ns_content"
+can no delete networkpolicies.networking.k8s.io "$ns_content"
+can no get secrets "$ns_content"
+can no get secrets "$ns_hub"
+can no get pods/log "$ns_content"
+can no create pods/exec "$ns_content"
+can no create pods/ephemeralcontainers "$ns_content"
+can no update pods "$ns_content"
+can no create pods "$ns_hub"
+can no create pods kube-system
+can no list pods "$ns_hub"
+can no get nodes default
+can no create namespaces default
+# The Hub may get its own pod by name, and no other (resourceNames).
+got_own=$(kc --as="$sa" get pod "$full-0" -n "$ns_hub" 2>&1)
+case "$got_own" in
+*Forbidden*) wrong="$wrong [get of the Hub's own pod $full-0 is refused]" ;;
+esac
+got_other=$(kc --as="$sa" get pod some-other-pod -n "$ns_hub" 2>&1)
+case "$got_other" in
+*Forbidden*) ;;
+*) wrong="$wrong [get of another pod of the Hub's namespace is not refused]" ;;
+esac
+if [ -z "$wrong" ]; then
+    ok "the Hub's service account has the rights of C42 and no more"
+else
+    bad "the Hub's service account has the rights of C42 and no more" "$wrong"
+fi
+
+# --- The admission rules ----------------------------------------------------------
+admitted "a pod that meets every rule is admitted (administrator)" admin v_good
+admitted "a pod that meets every rule is admitted (the Hub's account)" hub v_good
+admitted "an image of an allowed repository by digest is admitted" admin v_image_allowed
+admitted "layout: spaces/<space>/data is admitted" admin v_sub_spaces_data
+admitted "layout: bundles/<space>/<bundle> is admitted" hub v_sub_bundle
+admitted "layout: envs/<tree> is admitted" admin v_sub_env
+admitted "layout: logs/instances/<id>.log is admitted" admin v_sub_log
+admitted "layout: runs/<run>/output is admitted" admin v_sub_run_output
+admitted "layout: runs/<run>/work is admitted" admin v_sub_run_work
+admitted "runAsGroup of the volume's group is admitted" admin v_group_run_ok
+refused "rule: not root (Pod Security)" 'violates PodSecurity' admin v_uid0
+refused "rule: host PID (Pod Security)" 'violates PodSecurity' admin v_hostpid
+refused "rule: a host path (Pod Security)" 'violates PodSecurity' admin v_hostpath
+refused "rule: user id outside the ranges (the Hub's own id)" 'every user id must be set' hub v_uid_hub
+refused "rule: user id outside the ranges (just below)" 'every user id must be set' admin v_uid_low
+refused "rule: no user id set" 'every user id must be set' admin v_no_uid
+refused "rule: a supplementary group other than the volume's" 'only supplementary group' admin v_group
+refused "rule: an image by tag" 'every image must be' hub v_image_tag
+refused "rule: an image of another repository" 'every image must be' hub v_image_other_repo
+refused "rule: an image of a neighbouring repository (prefix ends with /)" 'every image must be' admin v_image_neighbour
+refused "rule: an init container with another image" 'every image must be' admin v_init_bad_image
+refused "rule: the claim mounted whole" 'mounted only by sub-directory' hub v_claim_whole
+refused "layout: a sub-directory under another prefix" 'mounted only by sub-directory' admin v_sub_other
+refused "layout: a sub-directory beneath a writable directory" 'mounted only by sub-directory' admin v_sub_deep
+refused "layout: spaces/<space> whole (a parent)" 'mounted only by sub-directory' admin v_sub_space_whole
+refused "layout: logs/instances whole (a parent)" 'mounted only by sub-directory' admin v_sub_logs_whole
+refused "layout: runs/<run> whole (a parent)" 'mounted only by sub-directory' admin v_sub_run_whole
+refused "layout: envs/<tree>/data (beneath a tree)" 'mounted only by sub-directory' admin v_sub_env_data
+refused "layout: a path with .." 'must not contain' admin v_sub_dotdot
+refused "rule: subPathExpr" 'mounted only by sub-directory' hub v_claim_expr
+refused "rule: another claim" 'only emptyDir volumes and the claim' admin v_claim_other
+refused "rule: a secret volume" 'only emptyDir volumes and the claim' hub v_secret_volume
+refused "rule: a secret in the environment" 'takes no secret into its environment' admin v_secret_env
+refused "rule: a service account token (automount not false)" 'automountServiceAccountToken: false' hub v_token
+refused "rule: a service account token (automount true)" 'automountServiceAccountToken: false' admin v_token_true
+refused "rule: another AppArmor profile at pod level" 'AppArmor profile of every container' hub v_apparmor_other
+refused "rule: the runtime's default AppArmor profile where Localhost is configured" 'AppArmor profile of every container' admin v_apparmor_runtime
+refused "rule: AppArmor unconfined" 'violates PodSecurity' admin v_apparmor_unconfined
+refused "rule: no AppArmor profile at pod level" 'AppArmor profile of every container' admin v_apparmor_none
+refused "rule: another AppArmor profile at container level" 'AppArmor profile of every container' admin v_apparmor_container
+refused "rule: the AppArmor profile named by an annotation" 'AppArmor' admin v_apparmor_annotation
+refused "rule: shareProcessNamespace true" 'shareProcessNamespace must not be set' hub v_share_process
+refused "rule: shareProcessNamespace false (not set at all)" 'shareProcessNamespace must not be set' admin v_share_process_false
+refused "rule: fsGroup" 'fsGroup and fsGroupChangePolicy must not be set' hub v_fsgroup
+refused "rule: fsGroup with fsGroupChangePolicy" 'fsGroup and fsGroupChangePolicy must not be set' admin v_fsgroup_policy
+refused "rule: hostUsers false" 'hostUsers must not be false' hub v_hostusers_false
+refused "rule: hostNetwork" 'forbidden' admin v_hostnetwork
+refused "rule: allowPrivilegeEscalation true" 'forbidden' admin v_no_escalation_flag
+refused "rule: runAsGroup of another group (pod level)" 'runAsGroup, where set' hub v_group_run
+refused "rule: runAsGroup 0 (container level)" 'runAsGroup, where set' admin v_group_run_container
+refused "rule: a container's user id out of range under a good pod level" 'every user id must be set' admin v_uid_container
+refused "rule: an init container's user id out of range" 'every user id must be set' admin v_init_uid
+refused "rule: envFrom a secret" 'takes no secret into its environment' admin v_env_from_secret
+refused "rule: a projected service account token volume" 'only emptyDir volumes and the claim' admin v_projected
+refused "rule: a config map volume" 'only emptyDir volumes and the claim' admin v_configmap
+refused "rule: an inline CSI volume" 'only emptyDir volumes and the claim' admin v_csi
+refused "rule: an image volume" 'forbidden' admin v_image_volume
+refused "rule: seccomp unconfined at pod level" 'forbidden' admin v_seccomp_unconfined
+refused "rule: no seccomp profile at pod level" 'seccomp' admin v_seccomp_none
+refused "rule: a Localhost seccomp profile (Pod Security admits it)" 'seccomp profile of every container' admin v_seccomp_localhost
+refused "rule: seccomp unconfined at container level" 'forbidden' admin v_seccomp_container
+case "$(kc version 2>/dev/null | sed -n 's/^Server Version: v1\.\([0-9]*\).*/\1/p')" in
+''|[0-9]|1[0-9]|2[0-9]|3[0-2])
+    skipped "rule: supplementalGroupsPolicy Merge" "the cluster is older than 1.33" ;;
+*)
+    admitted "supplementalGroupsPolicy Strict is admitted" admin v_policy_strict
+    refused "rule: supplementalGroupsPolicy Merge" 'supplementalGroupsPolicy' admin v_policy_merge ;;
+esac
+
+# An ephemeral container, added by an administrator (C61). The pod it is
+# added to is a good pod that no node can take (a selector nothing meets).
+never=$(printf 'P_NAME=target; P_NODESEL="openseat.io/chart-test-never: x"')
+if ( eval "$never"; emit_pod ) | kc create -f - >/dev/null 2>"$work/eph.err"; then
+    body="{\"spec\":{\"ephemeralContainers\":[{\"name\":\"debugger\",\"image\":\"$image\",\"command\":[\"sleep\",\"60\"],\"securityContext\":{\"allowPrivilegeEscalation\":false,\"runAsNonRoot\":true,\"runAsUser\":$uid,\"capabilities\":{\"drop\":[\"ALL\"]},\"seccompProfile\":{\"type\":\"RuntimeDefault\"}}}]}}"
+    out=$(kc patch pod target -n "$ns_content" --subresource=ephemeralcontainers --type=strategic -p "$body" 2>&1)
+    rc=$?
+    if [ $rc -ne 0 ] && printf '%s' "$out" | grep -q -F 'no ephemeral container may be added'; then
+        ok "an ephemeral container with the agent's image is refused, as an administrator"
+    elif [ $rc -eq 0 ]; then
+        bad "an ephemeral container with the agent's image is refused, as an administrator" "admitted"
+    else
+        bad "an ephemeral container with the agent's image is refused, as an administrator" "refused, but not by the rule: $(first_line "$out")"
+    fi
+    # The control: the same in a namespace the rule does not cover.
+    if ( P_NAME=target; P_NS=$ns_other; P_NODESEL="openseat.io/chart-test-never: x"; P_APPARMOR=' '; emit_pod ) | kc create -f - >/dev/null 2>&1; then
+        out=$(kc patch pod target -n "$ns_other" --subresource=ephemeralcontainers --type=strategic -p "$body" 2>&1)
+        if [ $? -eq 0 ]; then
+            ok "the same ephemeral container is admitted outside the content namespace (control)"
+        else
+            skipped "the same ephemeral container is admitted outside the content namespace (control)" "the cluster refused it for another reason: $(first_line "$out")"
+        fi
+    else
+        skipped "the same ephemeral container is admitted outside the content namespace (control)" "the control pod could not be made"
+    fi
+    # An UPDATE is judged too: setting the image of a running pod.
+    out=$(kc patch pod target -n "$ns_content" --type=strategic -p "{\"spec\":{\"containers\":[{\"name\":\"app\",\"image\":\"registry.example.com/other/x@sha256:$digest64\"}]}}" 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'every image must be'; then
+        ok "setting another image on an existing pod (an UPDATE) is refused"
+    else
+        bad "setting another image on an existing pod (an UPDATE) is refused" "$(first_line "$out")"
+    fi
+    kc delete pod target -n "$ns_content" --wait=false >/dev/null 2>&1
+else
+    bad "an ephemeral container with the agent's image is refused, as an administrator" "the pod to add it to was refused: $(first_line "$(cat "$work/eph.err")")"
+fi
+
+# --- The cluster-wide rules against NFS (C54): an allow-list ---------------------------
+nfs_pod() { # NAMESPACE SERVER
+    cat <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nfs-test
+  namespace: $1
+spec:
+  containers:
+  - name: c
+    image: $image
+    command: ["sleep", "1"]
+    volumeMounts:
+    - name: v
+      mountPath: /v
+  volumes:
+  - name: v
+    nfs:
+      server: "$2"
+      path: /export
+EOF
+}
+nfs_pod_refused() { # SERVER LABEL
+    local out
+    out=$(nfs_pod "$ns_other" "$1" | kc create --dry-run=server -f - 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'mount NFS by an inline volume'; then
+        ok "an inline nfs volume naming $2 is refused"
+    else
+        bad "an inline nfs volume naming $2 is refused" "$(first_line "$out")"
+    fi
+}
+nfs_pod_refused "$nfs_server" "the server (in another namespace)"
+nfs_pod_refused "nfs-alias.example.com" "an alias name"
+nfs_pod_refused "3221225994" "the server's address in decimal"
+nfs_pod_refused "0xc000020a" "the server's address in hexadecimal"
+nfs_pod_refused "$nfs_server." "the server's address with a trailing dot"
+nfs_pod_refused "::ffff:$nfs_server" "the server's address as an IPv6 form"
+nfs_pod_refused "198.51.100.77." "an allowed server with a trailing dot (exact strings only)"
+out=$(nfs_pod "$ns_other" "198.51.100.77" | kc create --dry-run=server -f - 2>&1)
+if [ $? -eq 0 ]; then
+    ok "an inline nfs volume naming an exact server of nfsGuard.allowedOtherServers is admitted (control)"
+else
+    bad "an inline nfs volume naming an exact server of nfsGuard.allowedOtherServers is admitted (control)" "$(first_line "$out")"
+fi
+pv_manifest() { # NAME SERVER [CLAIM_NAMESPACE CLAIM_NAME]
+    cat <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: $1
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  nfs:
+    server: "$2"
+    path: "$nfs_path"
+EOF
+    if [ $# -ge 4 ]; then
+        printf '  claimRef:\n    namespace: %s\n    name: %s\n' "$3" "$4"
+    fi
+}
+pv_csi_manifest() { # NAME ATTRIBUTE_KEY
+    cat <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: $1
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  csi:
+    driver: nfs.csi.k8s.io
+    volumeHandle: "$nfs_server#export#share"
+    volumeAttributes:
+      $2: "$nfs_server"
+      share: /export
+EOF
+}
+pv_refused() { # LABEL
+    local out
+    out=$(kc create --dry-run=server -f - 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'persistent volume of NFS or of an NFS CSI driver is refused'; then
+        ok "$1 is refused"
+    else
+        bad "$1 is refused" "$(first_line "$out")"
+    fi
+}
+pv_refused "a persistent volume naming the server" < <(pv_manifest "$rel-other-pv" "$nfs_server")
+pv_refused "a persistent volume naming an alias of the server" < <(pv_manifest "$rel-alias-pv" "nfs-alias.example.com")
+pv_refused "a persistent volume naming the server in decimal" < <(pv_manifest "$rel-decimal-pv" "3221225994")
+pv_refused "a persistent volume of the NFS CSI driver" < <(pv_csi_manifest "$rel-csi-pv" server)
+pv_refused "a persistent volume of the NFS CSI driver with the key spelt Server" < <(pv_csi_manifest "$rel-csi-pv2" Server)
+# The chart's own name exists already: ask by an update, not a create.
+out=$(pv_manifest "$full-content" "$nfs_server" "$ns_other" "openseat-data" | kc replace --dry-run=server -f - 2>&1)
+if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'persistent volume of NFS or of an NFS CSI driver is refused'; then
+    ok "the chart's volume pointed at another claim is refused"
+else
+    bad "the chart's volume pointed at another claim is refused" "$(first_line "$out")"
+fi
+out=$(pv_manifest "$rel-other-pv" "198.51.100.77" | kc create --dry-run=server -f - 2>&1)
+if [ $? -eq 0 ]; then
+    ok "a persistent volume naming an exact server of nfsGuard.allowedOtherServers is admitted (control)"
+else
+    bad "a persistent volume naming an exact server of nfsGuard.allowedOtherServers is admitted (control)" "$(first_line "$out")"
+fi
+out=$(pv_manifest "$rel-allowed-pv" "nfs-alias.example.com" | kc create --dry-run=server -f - 2>&1)
+if [ $? -eq 0 ]; then
+    ok "a persistent volume listed in nfsGuard.allowedVolumes is admitted (control)"
+else
+    bad "a persistent volume listed in nfsGuard.allowedVolumes is admitted (control)" "$(first_line "$out")"
+fi
+
+# The operator's own volumes on the shared volume's export
+# (nfsGuard.sharedVolumes): admitted only bound beforehand to one of the two
+# claims, when made and at every update. Without the claimRef a claim in any
+# namespace that names the volume would bind to it.
+pv_refused "a volume of nfsGuard.sharedVolumes with no claimRef" < <(pv_manifest "$rel-shared-pv" "nfs-alias.example.com")
+pv_refused "a volume of nfsGuard.sharedVolumes bound to a claim of another namespace" < <(pv_manifest "$rel-shared-pv" "nfs-alias.example.com" "$ns_other" "openseat-data")
+pv_refused "a volume of nfsGuard.sharedVolumes bound to another claim of the content namespace" < <(pv_manifest "$rel-shared-pv" "nfs-alias.example.com" "$ns_content" "some-other-claim")
+pv_refused "a volume that is not listed, bound to the content namespace's claim" < <(pv_manifest "$rel-unlisted-pv" "nfs-alias.example.com" "$ns_content" "openseat-data")
+out=$(pv_manifest "$rel-shared-pv" "nfs-alias.example.com" "$ns_hub" "$full-shared" | kc create --dry-run=server -f - 2>&1)
+if [ $? -eq 0 ]; then
+    ok "a volume of nfsGuard.sharedVolumes bound to the Hub's claim is admitted"
+else
+    bad "a volume of nfsGuard.sharedVolumes bound to the Hub's claim is admitted" "$(first_line "$out")"
+fi
+# Made for real (it names a server that does not exist and nothing mounts
+# it), so that the updates below have something to update.
+out=$(pv_manifest "$rel-shared-pv" "nfs-alias.example.com" "$ns_content" "openseat-data" | kc create -f - 2>&1)
+if [ $? -eq 0 ]; then
+    ok "a volume of nfsGuard.sharedVolumes bound to the content namespace's claim is admitted"
+    out=$(pv_manifest "$rel-shared-pv" "nfs-alias.example.com" "$ns_other" "openseat-data" | kc replace --dry-run=server -f - 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'persistent volume of NFS or of an NFS CSI driver is refused'; then
+        ok "pointing that volume's claimRef at another namespace's claim (an UPDATE) is refused"
+    else
+        bad "pointing that volume's claimRef at another namespace's claim (an UPDATE) is refused" "$(first_line "$out")"
+    fi
+    out=$(kc patch pv "$rel-shared-pv" --type=json -p '[{"op":"remove","path":"/spec/claimRef"}]' --dry-run=server 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'persistent volume of NFS or of an NFS CSI driver is refused'; then
+        ok "taking that volume's claimRef away (an UPDATE) is refused"
+    else
+        bad "taking that volume's claimRef away (an UPDATE) is refused" "$(first_line "$out")"
+    fi
+    out=$(kc label pv "$rel-shared-pv" openseat.io/chart-test=x --dry-run=server 2>&1)
+    if [ $? -eq 0 ]; then
+        ok "an update that leaves that volume's claimRef alone is admitted (control)"
+    else
+        bad "an update that leaves that volume's claimRef alone is admitted (control)" "$(first_line "$out")"
+    fi
+    kc delete pv "$rel-shared-pv" --wait=false >/dev/null 2>&1
+else
+    bad "a volume of nfsGuard.sharedVolumes bound to the content namespace's claim is admitted" "$(first_line "$out")"
+fi
+# The two lists must not overlap: a name in allowedVolumes passes by name alone.
+out=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" --set "nfsGuard.allowedVolumes={$rel-shared-pv}" 2>&1)
+if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'is in nfsGuard.allowedVolumes too'; then
+    ok "the chart refuses a volume listed in both nfsGuard.sharedVolumes and nfsGuard.allowedVolumes"
+else
+    bad "the chart refuses a volume listed in both nfsGuard.sharedVolumes and nfsGuard.allowedVolumes" "$(first_line "$out")"
+fi
+
+# --- AppArmor: the profile loaded and the node labelled (C49, Q110) --------------------
+nodes=$(kc get nodes -o name 2>/dev/null | sed 's|^node/||')
+if [ -n "${OPENSEAT_TEST_NODE:-}" ]; then
+    node=$OPENSEAT_TEST_NODE
+elif [ "$(printf '%s\n' "$nodes" | grep -c .)" = 1 ]; then
+    node=$nodes
+fi
+if [ -n "$node" ]; then
+    # What the node's label was, to put it back at the end.
+    cur=$(kc get node "$node" -o jsonpath="{.metadata.labels.apparmor\.openseat\.io/$aa_name}" 2>/dev/null)
+    if [ -n "$cur" ]; then orig_present=yes; orig_value=$cur; fi
+fi
+
+wait_phase() { # NAME SECONDS PHASE : 0 when the pod reaches the phase
+    local i
+    for i in $(seq 1 "$2"); do
+        [ "$(kc get pod "$1" -n "$ns_content" -o jsonpath='{.status.phase}' 2>/dev/null)" = "$3" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+pod_events() { # NAME
+    kc get events -n "$ns_content" --field-selector "involvedObject.name=$1" \
+        -o jsonpath='{range .items[*]}{.reason}: {.message}{"\n"}{end}' 2>&1 | tail -n 4
+}
+
+# Each case that needs the profile sets its own precondition: loaded, and the
+# node labelled; and the case that needs it gone unloads it itself.
+profile_is_loaded() { grep -q "^$aa_name (" /sys/kernel/security/apparmor/profiles 2>/dev/null; }
+can_load=yes
+reason=
+if [ "$(id -u)" != 0 ]; then can_load=no; reason="not root"; fi
+command -v apparmor_parser >/dev/null 2>&1 || { can_load=no; reason="no apparmor_parser here"; }
+ensure_loaded() {
+    profile_is_loaded && return 0
+    printf '%s\n' "$cm" >"$work/$aa_name.apparmor"
+    if out=$("$loader" "$work/$aa_name.apparmor" 2>&1); then
+        loaded_by_us=yes
+        return 0
+    fi
+    reason="the profile did not load: $(first_line "$out")"
+    return 1
+}
+ensure_labelled() {
+    node_touched=yes
+    kc label node "$node" "$aa_label=loaded" --overwrite >/dev/null 2>&1
+}
+
+if [ -z "$node" ]; then
+    skipped "on an unlabelled node no content pod is placed" "the cluster has no node, or several (name one in OPENSEAT_TEST_NODE)"
+    skipped "with the profile loaded and the node labelled, a content pod starts under it" "no node to use"
+    skipped "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "no node to use"
+    skipped "a node that carries the label but not the profile: the kubelet refuses the pod" "no node to use"
+else
+    node_touched=yes
+    kc label node "$node" "$aa_label-" >/dev/null 2>&1
+    out=$( ( P_NAME=unlabelled; emit_pod ) | kc create -f - 2>&1)
+    if [ $? -ne 0 ]; then
+        bad "on an unlabelled node no content pod is placed" "the pod was refused: $(first_line "$out")"
+    else
+        sched=
+        for i in $(seq 1 30); do
+            sched=$(kc get events -n "$ns_content" --field-selector involvedObject.name=unlabelled,reason=FailedScheduling -o name 2>/dev/null)
+            [ -n "$sched" ] && break
+            sleep 1
+        done
+        placed=$(kc get pod unlabelled -n "$ns_content" -o jsonpath='{.spec.nodeName}/{.status.phase}' 2>&1)
+        if [ "$placed" = "/Pending" ] && [ -n "$sched" ]; then
+            ok "on an unlabelled node no content pod is placed (FailedScheduling)"
+        else
+            bad "on an unlabelled node no content pod is placed (FailedScheduling)" "node/phase: $placed; FailedScheduling event: ${sched:-none}"
+        fi
+        kc delete pod unlabelled -n "$ns_content" --wait=false >/dev/null 2>&1
+    fi
+
+    if [ "$can_load" = no ] || ! ensure_loaded; then
+        skipped "with the profile loaded and the node labelled, a content pod starts under it" "$reason (run on the node, as root)"
+        skipped "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "$reason (run on the node, as root)"
+        skipped "a node that carries the label but not the profile: the kubelet refuses the pod" "$reason"
+    else
+        ensure_labelled
+        out=$( ( P_NAME=started; emit_pod ) | kc create -f - 2>&1)
+        if [ $? -ne 0 ]; then
+            bad "with the profile loaded and the node labelled, a content pod starts under it" "the pod was refused: $(first_line "$out")"
+        elif wait_phase started 180 Running; then
+            label=$(kc exec started -n "$ns_content" -- cat /proc/self/attr/current 2>&1)
+            case "$label" in
+            "$aa_name"*"(enforce)"*) ok "with the profile loaded and the node labelled, a content pod starts under it" ;;
+            *) bad "with the profile loaded and the node labelled, a content pod starts under it" "it runs, under: $(first_line "$label")" ;;
+            esac
+        else
+            bad "with the profile loaded and the node labelled, a content pod starts under it" "not running after 180 s: $(first_line "$(pod_events started)")"
+        fi
+        kc delete pod started -n "$ns_content" --wait=true --timeout=60s >/dev/null 2>&1
+
+        # A sub-directory of the export, mounted by a content pod (C54).
+        if [ "$real_nfs" = no ]; then
+            skipped "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "OPENSEAT_TEST_NFS_SERVER and OPENSEAT_TEST_NFS_PATH are not set"
+        else
+            ensure_loaded && ensure_labelled
+            v_nfs_mount() { sub_path "spaces/chart-test-$rand/data"; }
+            out=$( ( v_nfs_mount; P_NAME=nfsmount; emit_pod ) | kc create -f - 2>&1)
+            if [ $? -ne 0 ]; then
+                bad "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "refused: $(first_line "$out")"
+            elif wait_phase nfsmount 180 Running; then
+                ok "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)"
+            else
+                ev=$(pod_events nfsmount)
+                hint=
+                case "$ev" in
+                *"failed to prepare subPath"*) hint=" (this is what root squashing looks like: the export must give root to the node)" ;;
+                *"access denied"*) hint=" (the export does not allow this node's address)" ;;
+                *"apparmor"*) hint=" (the profile is not loaded)" ;;
+                esac
+                bad "a content pod mounts a sub-directory of the NFS export (root not squashed for the node)" "not running after 180 s$hint: $(first_line "$ev")"
+            fi
+            kc delete pod nfsmount -n "$ns_content" --wait=true --timeout=60s >/dev/null 2>&1
+        fi
+
+        if [ "$loaded_by_us" = yes ]; then
+            "$loader" --unload "$work/$aa_name.apparmor" >/dev/null 2>&1 && loaded_by_us=no
+            out=$( ( P_NAME=notloaded; emit_pod ) | kc create -f - 2>&1)
+            sleep 20
+            phase=$(kc get pod notloaded -n "$ns_content" -o jsonpath='{.status.phase}/{.status.reason}/{.status.message}' 2>&1)
+            ev=$(pod_events notloaded)
+            if printf '%s %s' "$phase" "$ev" | grep -q -i apparmor; then
+                ok "a node that carries the label but not the profile: the kubelet refuses the pod"
+            else
+                bad "a node that carries the label but not the profile: the kubelet refuses the pod" "no AppArmor refusal seen after 20 s: $(first_line "$phase $ev")"
+            fi
+            kc delete pod notloaded -n "$ns_content" --wait=false >/dev/null 2>&1
+        else
+            skipped "a node that carries the label but not the profile: the kubelet refuses the pod" "the profile was loaded before the test and is left loaded"
+        fi
+    fi
+fi
+
+echo "SUMMARY: $pass passed, $fail failed, $skip skipped"
+if [ "$fail" -gt 0 ]; then
+    exit 1
+fi
+exit 0
