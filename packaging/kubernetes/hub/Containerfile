@@ -1,0 +1,82 @@
+# The Hub's image for a cluster: what the chart's StatefulSet runs
+# (`hub.image` in packaging/kubernetes/openseat-hub). See README.md beside
+# this file.
+#
+# It is not the image of packaging/container, which is for trying the Hub
+# on one machine with its `process` backend and says so in its labels. This
+# one holds the Hub alone: no interpreter and no uv, since in a cluster
+# content is built and run in pods.
+#
+# The build context is a directory with the workspace's Cargo.toml and
+# Cargo.lock, its `crates` and `xtask` directories, and a file
+# `build-ca.pem` (empty, or the certificates of a network that inspects
+# TLS). packaging/kubernetes/build-images.sh makes that directory and
+# builds this file; it also checks that the compiler here is the one
+# rust-toolchain.toml names.
+
+# The compiler, on Debian 12, whose C library is older than the one of the
+# image the Hub runs in. Pinned by digest (the index of every
+# architecture).
+FROM docker.io/library/rust:1.97.0-slim-bookworm@sha256:6d220bf85c74e842a79da63997af8d2e74455c0b8847d8bb3a5888572334991d AS build
+
+# How many compilations run at once. Empty: one for each processor.
+ARG CARGO_BUILD_JOBS=""
+
+WORKDIR /src
+COPY build-ca.pem /etc/openseat-build-ca.pem
+COPY Cargo.toml Cargo.lock ./
+COPY xtask xtask
+COPY crates crates
+
+RUN set -eu; \
+    if [ -s /etc/openseat-build-ca.pem ]; then export CARGO_HTTP_CAINFO=/etc/openseat-build-ca.pem; fi; \
+    if [ -z "${CARGO_BUILD_JOBS}" ]; then unset CARGO_BUILD_JOBS; fi; \
+    cargo build --locked --release -p openseat-hub --bin openseat-hub; \
+    install -d -m 0755 /out/usr/bin; \
+    install -m 0755 target/release/openseat-hub /out/usr/bin/openseat-hub; \
+    strip /out/usr/bin/openseat-hub; \
+    /out/usr/bin/openseat-hub --version
+
+# Ubuntu 24.04, the distribution of the package, pinned by digest (the
+# index of every architecture).
+FROM docker.io/library/ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+
+ARG VERSION=unknown
+
+LABEL org.opencontainers.image.title="True Open Seat Hub, for a cluster" \
+      org.opencontainers.image.description="The Hub for the Helm chart of the Kubernetes kind: it runs as user 10001 with a read-only root file system and no capability, and holds no interpreter. Content runs in pods of the agent's image and of the operator's images." \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/trueopenseat/openseat" \
+      org.opencontainers.image.base.name="docker.io/library/ubuntu:24.04"
+
+# tini is the first process: it reaps every orphan and, with -g, passes a
+# signal to the Hub's whole process group. The certificate authorities are
+# for the Hub's own connections (sign-in providers, mail, integrations).
+#
+# The user openseat, 10001, is the chart's `hub.runAsUser`; it has no home
+# of its own and no shell. The directories are the chart's default mount
+# points: the shared volume, the Hub's own volume and its runtime
+# directory. The bits set-user-id and set-group-id are removed from every
+# file and directory, and the build fails if one is left.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tini ca-certificates \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/log/apt /var/log/dpkg.log \
+    && groupadd --system --gid 10001 openseat \
+    && useradd --system --uid 10001 --gid 10001 --no-create-home \
+        --home-dir /var/lib/openseat-state --shell /usr/sbin/nologin openseat \
+    && find / -xdev -perm /6000 -exec chmod ug-s {} + \
+    && test -z "$(find / -xdev -perm /6000 -print -quit)" \
+    && install -d -o 10001 -g 10001 -m 0700 /var/lib/openseat-state /run/openseat \
+    && install -d -o 10001 -g 10001 -m 0750 /var/lib/openseat \
+    && install -d -m 0755 /etc/openseat
+
+COPY --from=build /out/ /
+
+USER 10001:10001
+WORKDIR /var/lib/openseat-state
+EXPOSE 8080
+
+# The chart gives the arguments: `serve --config /etc/openseat/hub.toml`.
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/bin/openseat-hub"]
+CMD ["serve"]

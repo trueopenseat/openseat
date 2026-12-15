@@ -115,6 +115,114 @@ Upgrades go with `helm upgrade`. A changed profile gets a new name
 (`openseat-content-2`), and so a new label on the nodes: load it and label
 the nodes first, change `content.apparmorProfile` after.
 
+## The images
+
+A cluster needs two images of Open Seat, and the images content runs in,
+which are yours.
+
+| Image | The chart's value | What it is |
+| --- | --- | --- |
+| The Hub | `hub.image` | `packaging/kubernetes/hub/Containerfile`: the Hub, `tini` and the certificate authorities on Ubuntu 24.04, as user 10001. No interpreter |
+| The agent | `content.agentImage`, by digest | `packaging/kubernetes/agent/Containerfile`: two static programs on nothing, `/usr/local/bin/openseat-agent` and `/usr/local/bin/openseat-launcher` |
+| An application's | A version's image, by digest, under `content.allowedImagePrefixes` | Any image that has what the content needs to run. Nothing of Open Seat |
+
+**What `agentImage` must contain.** The Hub's pod builder starts
+`/usr/local/bin/openseat-agent` in two containers of every content pod:
+once as `openseat-agent --copy-launcher <shared directory>/openseat-launcher`,
+which copies the launcher of the image (`/usr/local/bin/openseat-launcher`)
+into the pod's shared, memory-backed directory and ends, and then as the
+agent. Both run as the pod's user, which is not root and has no entry in
+any account file, with a read-only root file system and no capability; the
+image needs no shell and has none. The launcher must be a static program.
+
+**The application's image needs nothing from Open Seat.** Its first process
+is the launcher, but the launcher is not in it: it is copied into the pod,
+and the application's container starts the copy from the shared directory.
+Because the launcher is static it runs in an image of any C library
+(Debian, Alpine) and in one with none ("distroless", or built from
+nothing).
+
+**One backend, one architecture.** `content.architecture` (`amd64` or
+`arm64`) is a node selector on every pod of the backend, and `agentImage`
+and every application image must be of that architecture: the launcher of
+the agent's image is what the application's container executes first, and
+the agent reports the architecture it runs on. An application image of
+another architecture is pulled all the same; its command cannot be
+executed, and the Hub refuses the image as `backend.image_wrong_platform`.
+Name images by the digest of one platform's manifest where you can. The
+digest of an index of several platforms is accepted: the Hub records the
+image a node reports for the version's first pod and stops any later pod
+that reports another (`backend.image_changed`). A cluster with nodes of
+both architectures needs a backend entry, and so an agent image, for each.
+
+### Building them
+
+`packaging/kubernetes/build-images.sh` builds both images with podman, or
+with docker where podman is not installed. Everything is compiled inside
+the build, so the machine needs neither Rust nor a C compiler. The build
+downloads the base images (pinned by digest), the crates `Cargo.lock`
+names, and for the Hub's image the packages `tini` and `ca-certificates`.
+
+```bash
+packaging/kubernetes/build-images.sh
+```
+
+It builds `localhost/openseat-agent:<version>` and
+`localhost/openseat-hub:<version>` for this machine's architecture and
+prints each image's name and local digest. The options:
+
+*   `--tag <tag>`: another tag than the version of `Cargo.toml`.
+*   `--arch amd64` or `--arch arm64`: the other architecture is compiled
+    under emulation, which the machine must have set up, and takes long;
+    building on a machine of that architecture is the plain way.
+*   `--prefix registry.example.com/openseat/`: the images' names for a
+    registry. The script pushes nothing: push with your tool, and give the
+    chart the digest the registry answers.
+*   `--only agent` or `--only hub`.
+*   `--jobs <n>`: how many compilations run at once.
+*   `--ca-file <pem>`: where the network inspects TLS, the certificates the
+    compiling stage must trust to download crates. They are in no image.
+*   `--import-k3s`: below.
+
+The build checks what it made: it fails if the agent or the launcher is not
+static, if the launcher does not run, or if the copy the first container
+makes differs from the launcher.
+
+### A one-node k3s without a registry
+
+On the node itself, `--import-k3s` also imports both images into the
+cluster's containerd (`k3s ctr images import`) and names each there by its
+digest, since a pod that names an image by digest finds it only under that
+name. It needs root, or `sudo`.
+
+```bash
+packaging/kubernetes/build-images.sh --import-k3s
+```
+
+Its last lines hold the references for the chart, for instance:
+
+```text
+agent: localhost/openseat-agent:0.1.0 sha256:...
+agent, in k3s: localhost/openseat-agent@sha256:<digest>
+hub: localhost/openseat-hub:0.1.0 sha256:...
+hub, in k3s: localhost/openseat-hub@sha256:<digest>
+```
+
+```yaml
+hub:
+  image:
+    repository: localhost/openseat-hub
+    digest: sha256:<digest>
+content:
+  agentImage: localhost/openseat-agent@sha256:<digest>
+```
+
+Both use the pull policy `IfNotPresent`, so the node asks no registry for
+an image it has. The digests are the ones the node's containerd holds the
+images under; they need not be the ones the building tool printed. An
+application's image for such a cluster is imported the same way, or pulled
+from a registry the node reaches.
+
 ## What the cluster enforces in the content namespace
 
 A pod there is refused unless the cluster's `restricted` Pod Security

@@ -312,7 +312,9 @@ The `kubernetes` kind has its own files in `packaging/kubernetes/`, none
 installed by the Debian package: the Helm chart `openseat-hub`, the AppArmor
 profile `openseat-content-1.apparmor` (the chart carries a copy, which a
 test keeps equal) and `load-apparmor-profile.sh`, which loads it on a node
-and labels the node. They are described in
+and labels the node; and the two images of a cluster, `agent/Containerfile`
+(the agent and the launcher of a content pod) and `hub/Containerfile` (the
+Hub), which `build-images.sh` builds. They are described in
 [kubernetes.md](../docs/kubernetes.md); the chart's test for a real cluster
 is `tests/cluster/kubernetes/chart-tests.sh`.
 

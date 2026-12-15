@@ -156,11 +156,9 @@ pub fn copy_launcher(source: &Path, dest: &Path) -> Result<(), CopyError> {
     };
 
     // The source: a regular file with something in it.
-    let from = rustix::fs::open(source, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
-        .map_err(io_error(format!(
-            "cannot open the launcher `{}`",
-            source.display()
-        )))?;
+    let from = rustix::fs::open(source, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).map_err(
+        io_error(format!("cannot open the launcher `{}`", source.display())),
+    )?;
     let from_stat = rustix::fs::fstat(&from).map_err(io_error(format!(
         "cannot read the state of the launcher `{}`",
         source.display()
