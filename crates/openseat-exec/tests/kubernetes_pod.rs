@@ -2075,6 +2075,132 @@ fn what_a_node_reports_for_an_image_by_how_it_came_to_hold_it() {
     assert!(odd.contains("not supported"), "{odd}");
 }
 
+/// `packaging/kubernetes/build-images.sh --import-k3s` leaves each image
+/// on the node under its digest alone (review of 6.1-H): run against
+/// stand-ins of `podman`, `sudo` and the cluster's `ctr`, which records
+/// every call it is given, the calls are exactly the import, the name by
+/// digest and its checks, and the removal of the tag.
+#[test]
+fn build_images_imports_into_k3s_and_removes_the_tag() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = root.join("packaging/kubernetes/build-images.sh");
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => {
+            eprintln!("skipped: the script builds for amd64 and arm64 only, not {other}");
+            return;
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let names = dir.path().join("names");
+    let calls = dir.path().join("calls");
+    std::fs::write(&names, "").unwrap();
+    std::fs::write(&calls, "").unwrap();
+    let digest = format!("sha256:{}", "cd".repeat(32));
+    let put = |name: &str, text: String| {
+        let path = bin.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    put(
+        "podman",
+        format!(
+            r#"#!/bin/bash
+case "$1 $2" in
+"image inspect")
+    case "$4" in
+    *Architecture*) echo {arch} ;;
+    *) echo "sha256:{id}" ;;
+    esac ;;
+"save --format") : >"$5" ;;
+build*) ;;
+*) exit 2 ;;
+esac
+exit 0
+"#,
+            id = "ef".repeat(32),
+        ),
+    );
+    put("sudo", "#!/bin/bash\nexec \"$@\"\n".into());
+    put(
+        "ctr",
+        format!(
+            r#"#!/bin/bash
+names={names}
+echo "$*" >>{calls}
+[ "$1" = --namespace ] && shift 2
+[ "$1" = images ] || exit 2
+case "$2" in
+import) echo "localhost/openseat-agent:t1" >>"$names" ;;
+ls)
+    if [ "$3" = --quiet ]; then grep -xF "${{4#name==}}" "$names"
+    else echo "REF TYPE DIGEST SIZE"; grep -qxF "${{3#name==}}" "$names" && echo "${{3#name==}} type {digest} 1"
+    fi ;;
+tag) [ "$3" = --force ] && shift; grep -qxF "$3" "$names" && echo "$4" >>"$names" ;;
+rm) grep -vxF "$3" "$names" >"$names.new"; mv "$names.new" "$names" ;;
+*) exit 2 ;;
+esac
+exit 0
+"#,
+            names = names.display(),
+            calls = calls.display(),
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let done = std::process::Command::new("bash")
+        .arg(&script)
+        .args(["--only", "agent", "--tag", "t1", "--import-k3s"])
+        .current_dir(&root)
+        .env("PATH", &path)
+        .env("OPENSEAT_CONTAINER_TOOL", "podman")
+        .env("OPENSEAT_K3S_CTR", bin.join("ctr"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&done.stdout);
+    assert!(
+        done.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let by_digest = format!("localhost/openseat-agent@{digest}");
+    assert_eq!(
+        out.lines().last(),
+        Some(format!("agent, in k3s: {by_digest}").as_str())
+    );
+    let ns = "--namespace k8s.io images";
+    let recorded = std::fs::read_to_string(&calls).unwrap();
+    let mut recorded: Vec<String> = recorded.lines().map(str::to_owned).collect();
+    // The archive is a temporary file of the script's.
+    let first = recorded.first().cloned().unwrap_or_default();
+    assert!(
+        first.starts_with(&format!("{ns} import /")) && first.ends_with("/image.tar"),
+        "{first}"
+    );
+    recorded[0] = format!("{ns} import <archive>");
+    assert_eq!(
+        recorded,
+        [
+            format!("{ns} import <archive>"),
+            format!("{ns} ls name==localhost/openseat-agent:t1"),
+            format!("{ns} tag --force localhost/openseat-agent:t1 {by_digest}"),
+            format!("{ns} ls --quiet name=={by_digest}"),
+            format!("{ns} ls name=={by_digest}"),
+            format!("{ns} rm localhost/openseat-agent:t1"),
+            format!("{ns} ls --quiet name=={by_digest}"),
+        ]
+    );
+    // The node holds the image by its digest alone.
+    assert_eq!(std::fs::read_to_string(&names).unwrap().trim(), by_digest);
+}
+
 /// `tests/cluster/kubernetes/import-image.sh` leaves the image on the
 /// node under its digest alone: the tag an import needs is removed again,
 /// since a node that holds a tag of an image names the image by it (the
