@@ -1,0 +1,117 @@
+name: kubernetes
+
+# The cluster harness of the `kubernetes` kind (stage 6, piece 6.1-H): a
+# one-node k3s on a hosted machine, an NFS export of that machine without
+# root squashing, both images built from this tree and imported, and
+# tests/cluster/kubernetes/run-all.sh: the chart's tests, the Hub in the
+# cluster with its protections established in real pods, an application
+# published and served, the Hub restarted, the space deleted, and the
+# scripts of the protections and of the files.
+#
+# Never on a push: it builds two images and takes about an hour. It is
+# started by hand, and once a week.
+#
+# NOT RUN YET: this workflow was written without a repository to run it
+# in, and run-all.sh itself has not run to its end on a cluster (see its
+# head). Read its first run with care. What it leaves open: arm64, a
+# second node, a second network plug-in.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stages:
+        description: "The stages of run-all.sh to run, as words (see its head). Empty: all."
+        required: false
+        default: ""
+  schedule:
+    # Sundays, 02:41 UTC.
+    - cron: "41 2 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kubernetes
+  cancel-in-progress: false
+
+jobs:
+  cluster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: "0"
+      KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      # A scheduled run has no inputs.
+      OPENSEAT_TEST_STAGES: ${{ inputs.stages }}
+    steps:
+      - uses: actions/checkout@v4
+      # A kubelet that is short of disk removes the imported images and
+      # evicts pods: the harness needs more than 15% of the disk free.
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+          save-if: false
+      - name: Install the NFS server, AppArmor's tools and helm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nfs-kernel-server apparmor-utils podman
+          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | sudo bash
+      # The export of the shared volume: this machine, to itself, without
+      # root squashing (docs/kubernetes.md, "Storage").
+      - name: Export a directory
+        run: |
+          address=$(hostname -I | awk '{ print $1 }')
+          sudo install -d -m 0755 /srv/openseat-nfs
+          echo "/srv/openseat-nfs $address(rw,sync,no_subtree_check,no_root_squash)" | sudo tee /etc/exports.d/openseat.exports
+          sudo exportfs -ra
+          echo "OPENSEAT_TEST_NFS_SERVER=$address" >> "$GITHUB_ENV"
+          echo "OPENSEAT_TEST_NFS_EXPORT=/srv/openseat-nfs" >> "$GITHUB_ENV"
+      # One node; its own network-policy controller enforces the rules.
+      - name: Install k3s
+        run: |
+          curl -sfL https://get.k3s.io | sudo sh -s - --write-kubeconfig-mode 644
+          for _ in $(seq 1 60); do
+            sudo k3s kubectl get nodes 2>/dev/null | grep -q ' Ready ' && break
+            sleep 5
+          done
+          sudo k3s kubectl get nodes
+      - name: Build both images and import them
+        run: |
+          set -o pipefail
+          sudo packaging/kubernetes/build-images.sh --import-k3s | tee images.txt
+          echo "OPENSEAT_TEST_AGENT_IMAGE=$(awk '/^agent, in k3s:/ { print $NF }' images.txt)" >> "$GITHUB_ENV"
+          echo "OPENSEAT_TEST_HUB_IMAGE=$(awk '/^hub, in k3s:/ { print $NF }' images.txt)" >> "$GITHUB_ENV"
+      - name: Build the content image and import it
+        run: |
+          set -o pipefail
+          image=$(sudo tests/cluster/kubernetes/import-image.sh tests/images/podman-test.Containerfile \
+            tests/images localhost/openseat-content/python | tail -n 1)
+          echo "OPENSEAT_TEST_CONTENT_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Build the client
+        run: cargo build --locked -p openseat-cli
+      - name: The harness
+        run: |
+          set -o pipefail
+          [ -n "$OPENSEAT_TEST_STAGES" ] || unset OPENSEAT_TEST_STAGES
+          sudo --preserve-env=KUBECONFIG,OPENSEAT_TEST_STAGES,OPENSEAT_TEST_AGENT_IMAGE,OPENSEAT_TEST_HUB_IMAGE,OPENSEAT_TEST_CONTENT_IMAGE,OPENSEAT_TEST_NFS_SERVER,OPENSEAT_TEST_NFS_EXPORT \
+            env "PATH=$PATH" OPENSEAT_TEST_CLI="$PWD/target/debug/openseat" \
+            tests/cluster/kubernetes/run-all.sh | tee harness.txt
+      - name: The cluster, for a look
+        if: always()
+        run: |
+          sudo k3s kubectl get pods -A -o wide > pods.txt || true
+          sudo k3s kubectl get events -A --sort-by=.lastTimestamp | tail -n 300 > events.txt || true
+          sudo journalctl --no-pager --unit=k3s | tail -n 3000 > k3s.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kubernetes-harness
+          path: |
+            harness.txt
+            images.txt
+            pods.txt
+            events.txt
+            k3s.txt
+          if-no-files-found: warn

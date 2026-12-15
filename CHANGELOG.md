@@ -8,6 +8,52 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: the Hub in a real cluster for the first time (stage 6, piece 6.1-H)
+
+The Hub ran in a one-node k3s 1.37 from the chart and both images, and
+established its protections in real pods. What that showed, and what was
+changed:
+
+- **A Hub of `kubernetes` alone starts.** The chart writes one backend
+  entry and no interpreter, since the Hub's image holds none; the
+  configuration demanded an `[[interpreters.python]]` or
+  `[[interpreters.r]]` entry unless every backend was of kind `podman`,
+  and the Hub's first pod ended at once. Content of the `kubernetes`
+  kind runs in `[[images]]` too, and needs none.
+- **The agent starts in a pod.** It set the mode of its log directory,
+  which the Hub makes as another user (mode `2770`, the volume's group),
+  and ended with "Operation not permitted": no content pod had an agent.
+  Its log file was mode `0600`, which the Hub could not have read. A
+  directory that is there is left as it is, and the file is `0640`.
+- **`network_policy` on a cluster that enforces its rules.** For an
+  excluded range of one address (the NFS server's, which the chart
+  writes as a `/32`) the probe tried the address after it, which is
+  another machine; a pod with the network connected there and the
+  protection was shown missing. The address tried now lies in the range.
+- **`build-images.sh --import-k3s` leaves no tag on the node.** A pod's
+  status names an image the node also holds under a tag by that tag, not
+  by its id, and the Hub then shows the image as not examined. The
+  import removes the tag again; `tests/cluster/kubernetes/import-image.sh`
+  does the same for the image content runs in.
+- **The harness.** `tests/cluster/kubernetes/run-all.sh` installs the
+  chart on a prepared one-node cluster, makes the first administrator,
+  waits for the protections, publishes an application, restarts the Hub,
+  deletes the space and runs the other cluster scripts, one line for
+  each case; the workflow `kubernetes` runs it when it is started by
+  hand and once a week. Its first two stages were done by hand on the
+  cluster; the script as a whole has not run to its end yet, and neither
+  has the workflow: the node that was at hand ran out of disk.
+- The scripts `protections-tests.sh` and `files-tests.sh` are corrected
+  where the cluster disproved them (how `admin status` shows a missing
+  protection; the node label of the AppArmor profile).
+- **Seen on the cluster and not changed** (see docs/kubernetes.md, "What a
+  first cluster showed"): the default `require` of the kind names
+  `survives_hub_restart`, which stays pending for builds, so a
+  deployment that builds an environment is refused until the entry's
+  `require` leaves it out; `openseat-hub init-admin` has no documented
+  place in a cluster and establishes the backend as a start does; an
+  image the node holds under a tag is not examined.
+
 ### The `kubernetes` kind: builds and checks as one (stage 6, pieces 6.1-D2 and 6.1-D3; C18, C37, C49, C58)
 
 - **One store of the user ids of `build_uids`.** The probe pods of the

@@ -13,7 +13,10 @@ the volumes, the Hub's workload as the API server sees it), and its test
 admission rules, the profile loaded and the node labelled, a pod under the
 profile, no pod on an unlabelled node, and the NFS mount. The `kubernetes`
 kind itself starts with its services (below, "What the kind does so
-far"); the rest comes in the other pieces of stage 6. Only Kubernetes 1.37 has
+far"). The Hub itself has now run in that cluster, from this chart and
+both images, and established its protections in real pods; an application
+has not been published there yet ("What a first cluster showed", below).
+The rest comes in the other pieces of stage 6. Only Kubernetes 1.37 has
 been tried; the oldest minor release the chart should serve (1.30, where
 `ValidatingAdmissionPolicy` became generally available) has not, and a
 second network plug-in has not.
@@ -252,8 +255,29 @@ Both use the pull policy `IfNotPresent`, so the node asks no registry for
 an image it has. The digests are the ones the node's containerd holds the
 images under, read back from it after the import, and have nothing to do
 with the image ids. An
-application's image for such a cluster is imported the same way, or pulled
-from a registry the node reaches.
+application's image for such a cluster is imported with
+`tests/cluster/kubernetes/import-image.sh`, or pulled from a registry the
+node reaches.
+
+**The node holds an imported image by its digest alone.** The import
+names the image by a tag first and removes that tag again. The Hub reads
+an image's id from the `image` field of a pod's status, and for an image
+that the node also holds under a tag, k3s 1.37 (containerd 2.3) writes
+that tag there, whatever the pod named: the Hub then shows the image as
+unusable ("the node reports the image as `...`, which is not an image id")
+and runs nothing in it. The same happens on any node that pulled the image
+by a tag before: remove the tag from the node (`k3s ctr -n k8s.io images
+rm <name>:<tag>`; the name by digest stays), or do not pull content images
+by tag on the nodes of this kind.
+
+**A node that is short of disk loses imported images.** Above 85% of the
+disk used, the kubelet removes images no pod uses, and an imported image
+that no registry holds is then gone: the next pod stays in
+`ErrImagePull`. Below 5% free k3s evicts pods, the Hub's among them, and
+keeps the node closed to new pods (`disk-pressure`) for as long as it has
+not won back enough: on the cluster that was tried it stayed closed with
+9% free. Keep the disk of a node well below 85%, and import again
+(`build-images.sh --import-k3s --only agent`) when an image is gone.
 
 ## What the cluster enforces in the content namespace
 
@@ -359,6 +383,22 @@ every build and every check pod. `network.excludedRanges` must cover the
 cluster's pod, service and node ranges, the link-local range (cloud
 providers serve node credentials at `169.254.169.254`, and they answered
 pods in the test), the storage behind the shared volume and the database.
+**The API server's own address, and the nodes', where they are public.**
+A plug-in that applies its rules after a service's address was translated
+(kube-router, which k3s runs) judges a connection to the cluster's API by
+the API server's own address, not by its service address. Where that
+address is not a private one, the default list does not hold it, a pod
+with the network reaches the API, and the Hub's probe rightly shows
+`network_policy` as missing ("a connection to the cluster's API: it
+succeeded"). Put those addresses into `network.extraExcludedRanges`, each
+as a `/32`:
+
+```bash
+kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes \
+    -o jsonpath='{range .items[*].endpoints[*].addresses[*]}{@}{"\n"}{end}'
+kubectl get nodes -o jsonpath='{range .items[*].status.addresses[*]}{.type} {.address}{"\n"}{end}'
+```
+
 The default is the private and special-use IPv4 ranges: narrow it only for
 a reason. `network.extraExcludedRanges` adds to it (your database, your
 storage); the NFS server's own address is added as a /32 when it is an
@@ -608,9 +648,10 @@ backend entry; for another name the chart writes the key. The same goes for
 
 A Hub with an entry of kind `kubernetes` starts, inside the cluster: it
 reaches the API as its pod does, with its service account, and refuses to
-start anywhere else. This release builds the kind for **services** only,
-and has not run it on a real cluster yet: its tests use a stand-in whose
-pods are processes of one host.
+start anywhere else. This release builds the kind for **services** only.
+Its tests use a stand-in whose pods are processes of one host; on a real
+cluster the Hub has started and established its protections, and no
+application has been published yet ("What a first cluster showed").
 
 *   **Instances.** A start writes the instance's row, asks the cluster
     for the pod, compares the pod that was admitted with the one that was
@@ -1019,6 +1060,162 @@ started since a backup are not deleted when the backup is restored.
 `openseat-hub rotate-keys --agent-authority` still runs with the Hub
 stopped. A running Hub reads the authority once, at its start.
 
+## The first administrator, and other commands of `openseat-hub`
+
+`openseat-hub init-admin`, like `backend sweep` and `rotate-keys`, needs
+the database to itself: while the Hub's pod runs it answers "another
+process has the database". In a cluster the Hub is the pod's own process,
+so the command runs in a pod of its own while the StatefulSet is scaled to
+none: the same image, configuration, volumes, labels and user, with other
+arguments. With `kubectl` and `jq`, for a release `openseat` in the
+namespace `openseat`:
+
+```bash
+kubectl -n openseat scale statefulset/openseat --replicas=0
+kubectl -n openseat wait --for=delete pod/openseat-0 --timeout=120s
+kubectl -n openseat get statefulset openseat -o json | jq '{
+    apiVersion: "v1", kind: "Pod",
+    metadata: {name: "init-admin", namespace: .metadata.namespace,
+               labels: .spec.template.metadata.labels},
+    spec: (.spec.template.spec
+        | .restartPolicy = "Never"
+        | .containers[0].args = ["init-admin", "--config", "/etc/openseat/hub.toml"]
+        | del(.containers[0].readinessProbe, .containers[0].livenessProbe,
+              .containers[0].startupProbe)
+        | .volumes += [{name: "state",
+                        persistentVolumeClaim: {claimName: "state-openseat-0"}}])
+}' | kubectl apply -f -
+kubectl -n openseat wait --for=jsonpath='{.status.phase}'=Succeeded pod/init-admin --timeout=10m
+kubectl -n openseat logs init-admin     # two lines: the explanation, and the one-time password
+kubectl -n openseat delete pod init-admin
+kubectl -n openseat scale statefulset/openseat --replicas=1
+```
+
+The pod's log holds both of the command's streams; the one-time password
+is the line without a space. The command builds the backend as a start of
+the Hub does, so it examines the images and establishes the protections
+with their pods, and takes as long as a first start (two to three minutes
+on the cluster that was tried). The pod must carry the labels of the
+Hub's pods: without them the network rules keep it from the agents, and
+it waits for them in vain. This is what worked on a cluster; the chart
+has nothing for it yet.
+
+**A changed configuration and a pod that does not start.** `helm upgrade`
+with a changed configuration replaces the Hub's pod. A pod that never
+became ready (a configuration the Hub refuses) is not replaced by the
+StatefulSet: delete it (`kubectl -n openseat delete pod openseat-0`) after
+the upgrade that puts the configuration right.
+
+**The Hub's name.** The Hub serves only requests that name `hub.hubHost`
+(the port is not compared). For a look without an ingress, install with
+`hub.hubHost: localhost`, forward a port (`kubectl -n openseat port-forward
+pod/openseat-0 8080:8080`) and use `http://localhost:8080`; a space is
+then named in the `Host` header (`curl -H "Host: <space>.<content domain>"`).
+A forward ends when its pod does.
+
+## What a first cluster showed
+
+The Hub ran from this chart on a one-node k3s 1.37.3 (containerd 2.3.7,
+its own network-policy controller, AppArmor, an NFS export of the node
+without root squashing, amd64). `openseat admin status` then showed:
+
+| Protection | On that cluster | Expected there |
+| --- | --- | --- |
+| `fs_isolation` | present | present |
+| `distinct_identity` | present | present |
+| `peer_isolation` | present | present |
+| `resource_limits` | partial: "the memory limit is enforced, as a probe that took twice its limit showed; a CPU quota is set on the container (`cpu.max` is `50000 100000`); ... a probe pod held all 256 processes it tried" | partial |
+| `network_policy` | missing, twice, for two reasons that are not the cluster's rules failing: the API server's own, public address was not excluded (above), and then a fault of the probe, which tried an address outside a range of one address (corrected) | present; not yet seen present with the corrected probe |
+| `survives_hub_restart` | pending: derived for instances, pending for builds and runs | as designed |
+
+The image of content (Python 3.13 and uv on Alpine) was examined in a
+check pod and shown `usable`, with its id and platform. An establishment
+took about two minutes, most of it in the probe whose workload is ended
+for its memory.
+
+**What was changed for it** is in the changelog: the configuration of a
+Hub of `kubernetes` alone, the agent's log directory and file, the address
+a probe tries in a range of one address, and the tag an import left.
+
+**What is open**, and waits for a decision:
+
+*   **Nothing is deployed with the default `require`.** The kind's default
+    names `survives_hub_restart`; this release leaves it pending for
+    builds (a build does not outlive the Hub), and a deployment needs
+    every required protection for its builds too. The Hub says so at its
+    start ("the required protection `survives_hub_restart` is not
+    present (for builds: PENDING ...)") and refuses every deployment with
+    `isolation.protection_missing`. Until that is decided, give the entry
+    its own list, in the chart's `content.extraBackendConfig`:
+
+    ```yaml
+    content:
+      extraBackendConfig: |
+        require = ["fs_isolation", "peer_isolation", "network_policy"]
+    ```
+
+*   **Commands of `openseat-hub` in a cluster** have no place of their
+    own (the section above is what worked), and `init-admin` makes check
+    pods, which it does not need.
+*   **An image a node holds under a tag** is not examined (above): the
+    id is read from a field that then holds the tag.
+*   **The Hub's lock file.** At each start the Hub warns that the lock
+    file of its database "could not be given to the owner of its
+    directory": the state volume's directory is root's, with the pod's
+    `fsGroup`, and the Hub is not root. The file works; the warning is
+    wrong there.
+*   **Six pods at once.** The probes are five pods and the image's one,
+    each asking for 600 m of CPU: on a node with less than that free, some
+    stay `Pending` ("Insufficient cpu") and the protections are pending.
+    A Hub that is stopped while it establishes leaves its check pods for
+    the housekeeping (15 minutes), and a Hub that is started and stopped
+    several times in a row fills the node with them.
+
+Not tried: publishing an application (build pods, the finishing, an
+instance, the log, a restart of the Hub with the instance kept, the
+deletion of a space), the cluster scripts of the protections and of the
+files as a whole, arm64, a second node, another network plug-in, another
+minor release.
+
+## Running the harness
+
+`tests/cluster/kubernetes/run-all.sh` does all of this on a prepared
+one-node cluster and prints one line for each case and a final count. It
+runs on the node, as root. With k3s, an NFS export of the node and this
+tree:
+
+```bash
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+packaging/kubernetes/build-images.sh --import-k3s | tee images.txt
+export OPENSEAT_TEST_AGENT_IMAGE=$(awk '/^agent, in k3s:/ { print $NF }' images.txt)
+export OPENSEAT_TEST_HUB_IMAGE=$(awk '/^hub, in k3s:/ { print $NF }' images.txt)
+export OPENSEAT_TEST_CONTENT_IMAGE=$(tests/cluster/kubernetes/import-image.sh \
+    tests/images/podman-test.Containerfile tests/images localhost/openseat-content/python | tail -n 1)
+export OPENSEAT_TEST_NFS_SERVER=192.0.2.10        # the address the node mounts from
+export OPENSEAT_TEST_NFS_EXPORT=/srv/openseat-nfs # the exported directory, on this machine
+cargo build -p openseat-cli
+OPENSEAT_TEST_CLI=$PWD/target/debug/openseat tests/cluster/kubernetes/run-all.sh
+```
+
+It makes a release and two namespaces of its own (`openseat-h-<random>`),
+a directory in the export, and removes all of it at the end; the images
+stay. Its stages are `chart` (chart-tests.sh), `install` (the volume's
+directory, the AppArmor profile, the chart, the first administrator, the
+Hub ready, a sign-in through a forwarded port), `status` (the protections
+as above, the image usable, no check pod left), `content` (a FastAPI
+bundle with a `uv.lock` deployed and fetched through the Hub, its log),
+`protections` (protections-tests.sh), `restart` (the Hub's pod replaced,
+the same pod of content and the same instance after it, the sweep open),
+`delete` (the space gone, with its pod, its directory and the builds'
+user ids) and `files` (files-tests.sh); `OPENSEAT_TEST_STAGES` names the
+ones to run. It installs the backend entry with a `require` that leaves
+`survives_hub_restart` out, for the reason above. The stages `install`
+and `status` were done by hand on the cluster, with the script's
+commands; the script as a whole has not run to its end yet. The workflow
+`kubernetes` (`.github/workflows/kubernetes.yml`) runs it on a hosted
+machine when it is started by hand and once a week, never on a push; it
+has not run yet either. See the head of the script for every variable.
+
 ## Testing the chart on a cluster
 
 `tests/cluster/kubernetes/chart-tests.sh` installs the chart into a pair of
@@ -1070,5 +1267,6 @@ that putting it back makes them present again, that the probes' marker
 is at the volume's root and no content pod can open it, that a pod of the
 content namespace gets no answer from another pod's agent, and, when two
 entries of `[[images]]` name one image by its index and by its platform's
-digest, that both show one id. It has not been run on a cluster yet. See the head
+digest, that both show one id. What it reads of `admin status` was checked
+against a cluster; the script as a whole has not run on one yet. See the head
 of the script.

@@ -1,0 +1,613 @@
+#!/bin/bash
+# The cluster harness of the `kubernetes` kind (stage 6, piece 6.1-H): the
+# Hub in a real cluster, from the chart to a served page, end to end. It
+# installs the chart with the Hub's own workload on a prepared one-node
+# cluster, lets the Hub establish its protections in real pods, publishes
+# a small application through the Hub's API, restarts the Hub, deletes the
+# space, and runs the other cluster scripts of this directory against that
+# installation. One line for each case:
+#
+#   PASS <case>
+#   FAIL <case>: <what was seen>
+#   SKIP <case>: <why it was not run>
+#
+# and a last line `SUMMARY: <n> passed, <n> failed, <n> skipped`, which
+# counts the cases of the scripts it runs as well (their lines are passed
+# on, each after the script's name). The exit status is 1 when a case
+# failed, 0 otherwise.
+#
+# HOW FAR IT HAS RUN. On a one-node k3s 1.37.3 the stages `install` and
+# `status` were done by hand, step by step, with the commands that are
+# here (the first administrator, the Hub ready, the six protections as
+# `admin status` shows them). The script as a whole, and the stages
+# `protections`, `content`, `restart`, `delete` and `files`, have NOT run
+# on a cluster yet: the node that was at hand ran out of disk. Read a
+# first run with care; a case that fails then may be the script's fault.
+#
+# The cluster it is for: ONE node (k3s is enough), Kubernetes 1.30 or
+# later, a network plug-in that enforces NetworkPolicy, and an NFS export
+# that does not squash root for the node. Run it ON that node, as root:
+# it loads the AppArmor profile, makes a directory in the export, and acts
+# on the volume as the Hub's user. The node needs about 4 CPUs that no pod
+# has requested (the probes are six pods at once, of 600 m each) and more
+# than 15% of its disk free: a kubelet that is short of disk removes the
+# images no pod uses, the imported ones among them, and then evicts pods.
+#
+# What it needs (environment)
+#   KUBECONFIG  the cluster, with administrator rights.
+#   helm 3.14 or later, kubectl, curl, python3 and setpriv in PATH.
+#   OPENSEAT_TEST_HUB_IMAGE, OPENSEAT_TEST_AGENT_IMAGE
+#               both images BY DIGEST, as the node holds them: the lines
+#               `hub, in k3s:` and `agent, in k3s:` of
+#               `packaging/kubernetes/build-images.sh --import-k3s`.
+#   OPENSEAT_TEST_CONTENT_IMAGE
+#               an image BY DIGEST with a Python and uv that the node
+#               holds by its digest alone (no tag beside it): the image of
+#               tests/images/podman-test.Containerfile, built and imported
+#               by tests/cluster/kubernetes/import-image.sh.
+#   OPENSEAT_TEST_NFS_SERVER
+#               the address the node mounts the export from.
+#   OPENSEAT_TEST_NFS_EXPORT
+#               the exported directory, which is also a directory of this
+#               machine (the node is its own NFS server, or has the export
+#               mounted at the same path). The harness makes
+#               `<export>/openseat-h-<random>` and removes it at the end.
+#   OPENSEAT_TEST_CLI
+#               the `openseat` client program of this tree (`cargo build
+#               -p openseat-cli` makes `target/debug/openseat`). Default:
+#               `openseat` in PATH.
+#
+# What it can use (each is optional)
+#   OPENSEAT_TEST_PYTHON_VERSION, OPENSEAT_TEST_PYTHON_PATH,
+#   OPENSEAT_TEST_UV_DIR
+#               the interpreter and the directory of uv in the content
+#               image. Default: 3.13, /usr/local/bin/python3.13, /opt/uv
+#               (tests/images/podman-test.Containerfile).
+#   OPENSEAT_TEST_PORT
+#               a free port of this machine's loopback address, for the
+#               port-forward to the Hub. Default 18480.
+#   OPENSEAT_TEST_REQUIRE
+#               the backend entry's `require`, as words. Default
+#               "fs_isolation peer_isolation network_policy": the kind's
+#               own default names `survives_hub_restart` as well, which
+#               this release leaves pending for builds, and a deployment
+#               that builds an environment is refused while a required
+#               protection is pending for builds. `default` leaves the
+#               key out, to see exactly that.
+#   OPENSEAT_TEST_STAGES
+#               the stages to run, as words. Default "chart install
+#               status content protections restart delete files", which
+#               is also their order whatever the order of the words.
+#               `install` is needed by every later one, and `content` by
+#               `restart` and `delete`. `chart` is chart-tests.sh, which
+#               installs a release of its own before this one.
+#   OPENSEAT_TEST_INTERVAL
+#               passed on to protections-tests.sh: the seconds it waits
+#               for the housekeeping's admission probe (default 390, twice).
+#   OPENSEAT_TEST_FIXTURE
+#               the bundle to publish. Default: the FastAPI fixture of the
+#               Hub's tests (crates/openseat-hub/tests/fixtures/fastapi),
+#               which has a uv.lock; its build reaches pypi.org through
+#               the Hub.
+#   OPENSEAT_TEST_KEEP=1
+#               leave everything in place for a look, and say where.
+#
+# Names: the release `openseat-h-<random>` in the namespace `<release>-hub`,
+# the content namespace `<release>-content`. Everything cluster-scoped it
+# makes carries the release's name. At the end, whatever happened, it
+# removes the release, both namespaces, the volumes, the admission rules,
+# the directory in the export, and the node's label and the profile if it
+# set them. The images stay.
+set -u
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../../.." && pwd)
+chart="$repo/packaging/kubernetes/openseat-hub"
+loader="$repo/packaging/kubernetes/load-apparmor-profile.sh"
+profile_file="$repo/packaging/kubernetes/openseat-content-1.apparmor"
+
+pass=0
+fail=0
+skip=0
+ok() { printf 'PASS %s\n' "$1"; pass=$((pass + 1)); }
+bad() { printf 'FAIL %s: %s\n' "$1" "$2"; fail=$((fail + 1)); }
+skipped() { printf 'SKIP %s: %s\n' "$1" "$2"; skip=$((skip + 1)); }
+first_line() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+summary() { echo "SUMMARY: $pass passed, $fail failed, $skip skipped"; }
+
+# --- What it was given ------------------------------------------------------
+for tool in helm kubectl curl python3 setpriv; do
+    command -v "$tool" >/dev/null 2>&1 || { bad setup "$tool is not in PATH"; summary; exit 1; }
+done
+[ "$(id -u)" = 0 ] || { bad setup "run as root, on the node"; summary; exit 1; }
+for name in KUBECONFIG OPENSEAT_TEST_HUB_IMAGE OPENSEAT_TEST_AGENT_IMAGE OPENSEAT_TEST_CONTENT_IMAGE \
+    OPENSEAT_TEST_NFS_SERVER OPENSEAT_TEST_NFS_EXPORT; do
+    [ -n "${!name:-}" ] || { bad setup "$name is not set"; summary; exit 1; }
+done
+by_digest() {
+    case "$1" in
+    *@sha256:????????????????????????????????????????????????????????????????) return 0 ;;
+    esac
+    return 1
+}
+for name in OPENSEAT_TEST_HUB_IMAGE OPENSEAT_TEST_AGENT_IMAGE OPENSEAT_TEST_CONTENT_IMAGE; do
+    by_digest "${!name}" || { bad setup "$name must be named by digest (repository@sha256:...)"; summary; exit 1; }
+done
+hub_image=$OPENSEAT_TEST_HUB_IMAGE
+agent_image=$OPENSEAT_TEST_AGENT_IMAGE
+content_image=$OPENSEAT_TEST_CONTENT_IMAGE
+nfs_server=$OPENSEAT_TEST_NFS_SERVER
+export_dir=$OPENSEAT_TEST_NFS_EXPORT
+[ -d "$export_dir" ] || { bad setup "OPENSEAT_TEST_NFS_EXPORT ($export_dir) is not a directory of this machine"; summary; exit 1; }
+read -r -a cli <<<"${OPENSEAT_TEST_CLI:-openseat}"
+command -v "${cli[0]}" >/dev/null 2>&1 || { bad setup "the client \`${cli[0]}\` was not found (OPENSEAT_TEST_CLI)"; summary; exit 1; }
+python_version=${OPENSEAT_TEST_PYTHON_VERSION:-3.13}
+python_path=${OPENSEAT_TEST_PYTHON_PATH:-/usr/local/bin/python3.13}
+uv_dir=${OPENSEAT_TEST_UV_DIR:-/opt/uv}
+port=${OPENSEAT_TEST_PORT:-18480}
+require=${OPENSEAT_TEST_REQUIRE:-fs_isolation peer_isolation network_policy}
+stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart delete files}
+fixture=${OPENSEAT_TEST_FIXTURE:-$repo/crates/openseat-hub/tests/fixtures/fastapi}
+has_stage() { case " $stages " in *" $1 "*) return 0 ;; esac; return 1; }
+
+rand=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+rel="openseat-h-$rand"
+ns_hub="$rel-hub"
+ns="$rel-content"
+full="$rel" # the release's name holds "openseat": the chart's names are the release's
+sts="statefulset/$full"
+hub_pod="$full-0"
+content_prefix="${content_image%/*}/"
+volume="$export_dir/$rel"
+space="h$rand"
+content_domain=apps.test
+hub_url="http://localhost:$port"
+hub_uid=10001
+group=99000
+aa_name=openseat-content-1
+aa_label="apparmor.openseat.io/$aa_name"
+work=$(mktemp -d)
+export OPENSEAT_CONFIG_DIR="$work/client"
+node=
+loaded_by_us=no
+label_by_us=no
+forward_pid=
+
+kc() { kubectl "$@"; }
+
+# --- Cleanup, whatever happens ------------------------------------------------
+cleanup() {
+    status=$?
+    trap - EXIT INT TERM
+    [ -n "$forward_pid" ] && kill "$forward_pid" >/dev/null 2>&1
+    if [ "${OPENSEAT_TEST_KEEP:-}" = 1 ]; then
+        echo "INFO kept: release $rel, namespaces $ns_hub $ns, the volume $volume, the client's directory $OPENSEAT_CONFIG_DIR (the port-forward is ended)"
+        exit $status
+    fi
+    kc delete pod --all -n "$ns" --wait=false >/dev/null 2>&1
+    helm uninstall "$rel" -n "$ns_hub" >/dev/null 2>&1
+    # The chart keeps the content namespace and the claims: they are
+    # removed here by name.
+    kc delete namespace "$ns_hub" "$ns" --wait=true --timeout=180s >/dev/null 2>&1
+    kc delete pv -l "app.kubernetes.io/instance=$rel" --wait=false >/dev/null 2>&1
+    kc delete validatingadmissionpolicybinding,validatingadmissionpolicy \
+        -l "app.kubernetes.io/instance=$rel" >/dev/null 2>&1
+    if [ -n "$node" ] && [ "$label_by_us" = yes ]; then
+        kc label node "$node" "$aa_label-" >/dev/null 2>&1
+    fi
+    [ "$loaded_by_us" = yes ] && "$loader" --unload "$profile_file" >/dev/null 2>&1
+    case "$volume" in "$export_dir"/openseat-h-*) rm -rf "$volume" ;; esac
+    rm -rf "$work"
+    exit $status
+}
+trap cleanup EXIT INT TERM
+
+# `run_script NAME COMMAND...`: runs one of the other scripts, passes its
+# lines on after its name, and adds its counts to this script's.
+run_script() {
+    local name=$1 out line
+    shift
+    out=$("$@" 2>&1)
+    while IFS= read -r line; do
+        case "$line" in
+        "PASS "*) pass=$((pass + 1)); printf 'PASS %s: %s\n' "$name" "${line#PASS }" ;;
+        "FAIL "*) fail=$((fail + 1)); printf 'FAIL %s: %s\n' "$name" "${line#FAIL }" ;;
+        "SKIP "*) skip=$((skip + 1)); printf 'SKIP %s: %s\n' "$name" "${line#SKIP }" ;;
+        "SUMMARY: "*) ;;
+        *) [ -n "$line" ] && printf 'INFO %s: %s\n' "$name" "$line" ;;
+        esac
+    done <<<"$out"
+    printf '%s\n' "$out" | grep -q '^SUMMARY: ' ||
+        bad "$name ran to its end" "it printed no summary: $(first_line "$(printf '%s\n' "$out" | tail -n 3)")"
+}
+
+# `wait_for SECONDS COMMAND...`: until the command succeeds.
+wait_for() {
+    local until=$(( $(date +%s) + $1 ))
+    shift
+    while ! "$@" >/dev/null 2>&1; do
+        [ "$(date +%s)" -lt "$until" ] || return 1
+        sleep 3
+    done
+}
+
+hub_ready() {
+    [ "$(kc -n "$ns_hub" get pod "$hub_pod" -o 'jsonpath={.status.containerStatuses[0].ready}' 2>/dev/null)" = true ]
+}
+hub_log() { first_line "$(kc -n "$ns_hub" logs "$hub_pod" --tail=5 2>&1)"; }
+
+# The Hub answers on this machine's loopback address under its own name:
+# it serves only requests that name `hub.hubHost` (the port is not
+# compared), so the chart is given `localhost`, and kubectl forwards a
+# local port to the pod. A forward ends with its pod: it is made again
+# after every restart of the Hub.
+forward() {
+    [ -n "$forward_pid" ] && kill "$forward_pid" >/dev/null 2>&1
+    kubectl -n "$ns_hub" port-forward "pod/$hub_pod" "$port:8080" --address 127.0.0.1 >"$work/forward.log" 2>&1 &
+    forward_pid=$!
+    wait_for 30 curl --silent --fail --max-time 3 --output /dev/null "$hub_url/api/v1/meta"
+}
+
+# The state of one protection of the default backend, as `admin status`
+# prints it: `present`, `missing`, `PENDING: ...`, `held MISSING: ...` or
+# `held PARTIAL: ...`, with `, required` after it.
+state_of() {
+    "${cli[@]}" admin status 2>/dev/null | awk -v p="$1" '$1 == p { $1 = ""; sub(/^ +/, ""); print; exit }'
+}
+
+# What a space answers through the Hub: the content domain does not
+# resolve, so the space is named in the Host header.
+token=
+ask() {
+    curl --silent --fail --max-time 15 -H "Host: $space.$content_domain:$port" \
+        -H "Authorization: Bearer $token" "$hub_url/"
+}
+instance_of() { python3 -c 'import json, sys; print(json.loads(sys.argv[1])["instance"])' "$1" 2>/dev/null; }
+# The pods of content (not the probes'), as `name uid` lines.
+content_pods() {
+    kc -n "$ns" get pods -l 'openseat.io/kind!=check' \
+        -o 'jsonpath={range .items[*]}{.metadata.name} {.metadata.uid}{"\n"}{end}' 2>/dev/null
+}
+
+# --- The chart's own tests -----------------------------------------------------
+if has_stage chart; then
+    OPENSEAT_TEST_NFS_PATH="$export_dir" run_script chart-tests.sh "$here/chart-tests.sh"
+fi
+
+# --- install: the node, the chart, the first administrator, the Hub ready -----
+installed=no
+if has_stage install; then
+    node=$(kc get nodes -o 'jsonpath={.items[*].metadata.name}' 2>/dev/null)
+    case "$node" in
+    "" | *" "*) bad "the cluster has one node" "its nodes: \`$node\`"; summary; exit 1 ;;
+    esac
+
+    # The volume's root: the Hub's user, the volume's group, mode 2770
+    # (docs/kubernetes.md, "The volume's root").
+    if install -d -o "$hub_uid" -g "$group" -m 2770 "$volume"; then
+        ok "the directory of the volume is made in the export"
+    else
+        bad "the directory of the volume is made in the export" "$volume"
+        summary
+        exit 1
+    fi
+
+    # The AppArmor profile, as the operator's step loads it; one that was
+    # loaded, and a label that was set, are left as they were.
+    if grep -qx "$aa_name (enforce)" /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+        :
+    elif out=$("$loader" "$profile_file" 2>&1); then
+        loaded_by_us=yes
+    else
+        bad "the AppArmor profile is loaded" "$(first_line "$out")"
+        summary
+        exit 1
+    fi
+    if [ "$(kc get node "$node" -o "jsonpath={.metadata.labels['apparmor\.openseat\.io/$aa_name']}" 2>/dev/null)" != loaded ]; then
+        kc label node "$node" "$aa_label=loaded" --overwrite >/dev/null 2>&1 && label_by_us=yes
+    fi
+    ok "the AppArmor profile is loaded and the node is labelled"
+
+    # What open pods must not reach, beyond the chart's default (the
+    # private ranges): the API server's own address and the node's, as a
+    # range of one address each. A plug-in that applies its rules after
+    # the service's address is translated (kube-router, as in k3s) lets a
+    # pod with the network reach the API through its service address when
+    # the API server's own address is public and not excluded; the Hub's
+    # probe then finds `network_policy` missing, rightly.
+    excluded=$( (
+        kc get endpointslices -n default -l kubernetes.io/service-name=kubernetes \
+            -o 'jsonpath={range .items[*].endpoints[*].addresses[*]}{@}{"\n"}{end}'
+        kc get nodes -o 'jsonpath={range .items[*].status.addresses[*]}{.type} {.address}{"\n"}{end}' |
+            awk '$1 ~ /IP$/ { print $2 }'
+    ) 2>/dev/null | grep -v : | sort -u | sed 's|$|/32|' | paste -sd, -)
+
+    extra_backend=
+    if [ "$require" != default ]; then
+        extra_backend="require = [$(printf '"%s", ' $require | sed 's/, $//')]"
+    fi
+    cat >"$work/values.yaml" <<EOF
+hub:
+  hubHost: localhost
+  image:
+    repository: "${hub_image%@*}"
+    digest: "${hub_image#*@}"
+  serverExtra: |
+    allow_insecure_cookies = true
+  extraConfig: |
+    [content]
+    mode = "subdomain"
+    domain = "$content_domain"
+
+    [defaults.resources]
+    cpu = 1
+    memory = "512MiB"
+    pids = 256
+    network = "allow"
+
+    [builds]
+    concurrent = 2
+    cpu = 2
+    memory = "1GiB"
+    timeout = "15m"
+
+    [[images]]
+    name = "python"
+    reference = "$content_image"
+    python = [{ version = "$python_version", path = "$python_path" }]
+    tools = { uv = "$uv_dir" }
+content:
+  namespace: $ns
+  agentImage: "$agent_image"
+  maxInstances: 12
+  maxMemory: 6GiB
+  volumeGroup: $group
+  allowedImagePrefixes:
+    - "$content_prefix"
+  extraBackendConfig: |
+    $extra_backend
+network:
+  extraExcludedRanges: [$excluded]
+storage:
+  size: 10Gi
+  nfs:
+    server: "$nfs_server"
+    path: "$volume"
+  state:
+    size: 1Gi
+EOF
+    kc create namespace "$ns_hub" >/dev/null 2>&1
+    kc label namespace "$ns_hub" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null 2>&1
+    if out=$(helm install "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" 2>&1); then
+        ok "helm install with the Hub's workload"
+    else
+        bad "helm install with the Hub's workload" "$(first_line "$out")"
+        summary
+        exit 1
+    fi
+
+    # The first administrator. `openseat-hub init-admin` needs the
+    # database to itself, so the Hub is scaled to none and the command
+    # runs in a pod made from the StatefulSet's own pod (same image,
+    # configuration, volumes, labels and user). The command builds the
+    # backend as a start does, probes included, so it takes as long as a
+    # first start.
+    kc -n "$ns_hub" scale "$sts" --replicas=0 >/dev/null 2>&1
+    kc -n "$ns_hub" wait --for=delete "pod/$hub_pod" --timeout=120s >/dev/null 2>&1
+    kc -n "$ns_hub" get "$sts" -o json | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+spec = s["spec"]["template"]["spec"]
+spec["restartPolicy"] = "Never"
+c = spec["containers"][0]
+c["args"] = ["init-admin", "--config", "/etc/openseat/hub.toml"]
+for probe in ("readinessProbe", "livenessProbe", "startupProbe"):
+    c.pop(probe, None)
+spec["volumes"].append({"name": "state", "persistentVolumeClaim": {"claimName": "state-" + s["metadata"]["name"] + "-0"}})
+json.dump({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "init-admin", "namespace": s["metadata"]["namespace"], "labels": s["spec"]["template"]["metadata"]["labels"]}, "spec": spec}, sys.stdout)
+' | kc apply -f - >/dev/null 2>&1
+    phase=
+    for _ in $(seq 1 200); do
+        phase=$(kc -n "$ns_hub" get pod init-admin -o 'jsonpath={.status.phase}' 2>/dev/null)
+        case "$phase" in Succeeded | Failed) break ;; esac
+        sleep 3
+    done
+    # The pod's log holds both streams: the password is the line without
+    # a space, the explanation the other.
+    one_time=$(kc -n "$ns_hub" logs init-admin 2>/dev/null | grep -v ' ' | head -n 1)
+    if [ "$phase" = Succeeded ] && [ -n "$one_time" ]; then
+        ok "the first administrator is made by a pod of the Hub's image while the Hub is scaled to none"
+    else
+        bad "the first administrator is made by a pod of the Hub's image while the Hub is scaled to none" \
+            "the pod is \`$phase\`: $(first_line "$(kc -n "$ns_hub" logs init-admin --tail=5 2>&1 | grep ' ')")"
+    fi
+    kc -n "$ns_hub" delete pod init-admin --wait=true >/dev/null 2>&1
+    kc -n "$ns_hub" scale "$sts" --replicas=1 >/dev/null 2>&1
+
+    # The Hub is ready once it has examined its images and established
+    # its protections: five probe pods and one pod for each image.
+    if wait_for 600 hub_ready; then
+        ok "the Hub's pod is ready"
+    else
+        bad "the Hub's pod is ready" "after 10 minutes: $(hub_log)"
+        summary
+        exit 1
+    fi
+    admin_password=$(od -An -N18 -tx1 /dev/urandom | tr -d ' \n')
+    if forward && out=$(printf '%s\n%s\n' "$one_time" "$admin_password" |
+        "${cli[@]}" login --admin --server "$hub_url" --username admin --password-stdin 2>&1); then
+        ok "the administrator signs in through a forwarded port"
+        installed=yes
+    else
+        bad "the administrator signs in through a forwarded port" "$(first_line "${out:-no answer at $hub_url}" | sed "s/$one_time/<password>/g")"
+    fi
+fi
+
+# --- status: the six protections, as the probes in real pods decided them -----
+if has_stage status && [ "$installed" = yes ]; then
+    status=$("${cli[@]}" admin status 2>&1)
+    if printf '%s\n' "$status" | grep -q '(kubernetes)'; then
+        ok "admin status shows the kubernetes backend"
+    else
+        bad "admin status shows the kubernetes backend" "$(first_line "$status")"
+    fi
+    for protection in fs_isolation distinct_identity peer_isolation network_policy; do
+        seen=$(state_of "$protection")
+        case "$seen" in
+        present*) ok "$protection is present" ;;
+        *) bad "$protection is present" "$(first_line "$seen")" ;;
+        esac
+    done
+    # Partial by design: memory is tried, the bound on processes is the
+    # node's own.
+    seen=$(state_of resource_limits)
+    case "$seen" in
+    "held PARTIAL"*) ok "resource_limits is partial" ;;
+    *) bad "resource_limits is partial" "$(first_line "$seen")" ;;
+    esac
+    # Pending in this release: established for instances, not for builds
+    # (a build does not outlive the Hub) or runs, and one line shows the
+    # three.
+    seen=$(state_of survives_hub_restart)
+    case "$seen" in
+    PENDING* | present*) ok "survives_hub_restart is present or pending (builds and runs)" ;;
+    *) bad "survives_hub_restart is present or pending (builds and runs)" "$(first_line "$seen")" ;;
+    esac
+    if printf '%s\n' "$("${cli[@]}" admin images 2>&1)" | awk '$1 == "python" && $2 == "current"' | grep -q ' usable '; then
+        ok "the content image was examined in a pod and is usable"
+    else
+        bad "the content image was examined in a pod and is usable" "$(first_line "$("${cli[@]}" admin images 2>&1)")"
+    fi
+    left=$(kc -n "$ns" get pods -l openseat.io/kind=check -o name 2>&1)
+    if [ -z "$left" ]; then
+        ok "no check pod is left after the establishment"
+    else
+        bad "no check pod is left after the establishment" "$(first_line "$left")"
+    fi
+fi
+
+# --- content: an application through the Hub's API ------------------------------
+deployed=no
+if has_stage content && [ "$installed" = yes ]; then
+    mkdir "$work/$space" && cp -r "$fixture"/. "$work/$space/"
+    if out=$(cd "$work/$space" && "${cli[@]}" init --name "$space" 2>&1 && timeout 1200 "${cli[@]}" deploy 2>&1); then
+        ok "a bundle with a uv.lock is deployed: its environment is built in build pods and an instance starts"
+        deployed=yes
+    else
+        bad "a bundle with a uv.lock is deployed: its environment is built in build pods and an instance starts" \
+            "$(first_line "$(printf '%s\n' "$out" | tail -n 6)")"
+    fi
+fi
+if [ "$deployed" = yes ]; then
+    token=$(cd "$work/$space" && "${cli[@]}" tokens create --label harness --scope read 2>/dev/null |
+        awk '$1 == "token:" { print $2 }')
+    answer=
+    served() { answer=$(ask) && [ -n "$(instance_of "$answer")" ]; }
+    if [ -n "$token" ] && wait_for 60 served; then
+        answer=$(ask)
+        ok "a page of the application is fetched through the Hub"
+    else
+        bad "a page of the application is fetched through the Hub" "$(first_line "${answer:-no answer}")"
+    fi
+    pods=$(content_pods)
+    if [ "$(printf '%s\n' "$pods" | grep -c .)" = 1 ]; then
+        ok "one pod of content runs, and no build pod is left"
+    else
+        bad "one pod of content runs, and no build pod is left" "$(first_line "$pods")"
+    fi
+    # The finished environment: under envs/, without the build's scratch.
+    env_dir=$(find "$volume/envs" -mindepth 1 -maxdepth 1 -type d ! -name 'check-*' 2>/dev/null | head -n 1)
+    if [ -n "$env_dir" ] && [ ! -e "$env_dir/.openseat-build" ]; then
+        ok "the environment is on the volume, finished (no .openseat-build in it)"
+    else
+        bad "the environment is on the volume, finished (no .openseat-build in it)" \
+            "$(first_line "$(ls -a "$volume/envs" "$env_dir" 2>&1)")"
+    fi
+    logs_show() { (cd "$work/$space" && "${cli[@]}" logs 2>/dev/null) | grep -q "Uvicorn running"; }
+    if wait_for 60 logs_show; then
+        ok "the instance's log is read from the volume"
+    else
+        bad "the instance's log is read from the volume" \
+            "$(first_line "$(cd "$work/$space" && "${cli[@]}" logs --limit 5 2>&1)")"
+    fi
+fi
+
+# --- protections-tests.sh, while a pod of content runs --------------------------
+if has_stage protections && [ "$installed" = yes ]; then
+    OPENSEAT_TEST_CLI="${cli[*]}" OPENSEAT_TEST_RELEASE="$full" OPENSEAT_TEST_CONTENT_NS="$ns" \
+        OPENSEAT_TEST_HUB_POD="$ns_hub/$hub_pod" \
+        run_script protections-tests.sh "$here/protections-tests.sh"
+fi
+
+# --- restart: the Hub's pod is replaced, the instance stays ---------------------
+if has_stage restart && [ "$deployed" = yes ]; then
+    before=$(content_pods)
+    instance_before=$(instance_of "$(ask)")
+    kc -n "$ns_hub" delete pod "$hub_pod" --wait=true --timeout=120s >/dev/null 2>&1
+    if wait_for 600 hub_ready && forward; then
+        ok "the Hub's pod is replaced and is ready again"
+        after=$(content_pods)
+        if [ -n "$before" ] && [ "$before" = "$after" ]; then
+            ok "the instance's pod is the same pod after the restart"
+        else
+            bad "the instance's pod is the same pod after the restart" "before \`$(first_line "$before")\`, after \`$(first_line "$after")\`"
+        fi
+        answer=$(ask)
+        if [ -n "$instance_before" ] && [ "$(instance_of "$answer")" = "$instance_before" ]; then
+            ok "the same instance answers through the new Hub"
+        else
+            bad "the same instance answers through the new Hub" "$(first_line "${answer:-no answer}")"
+        fi
+        # C35: the stop was clean and every pod has a row, so the sweep
+        # of pods without a row is on.
+        swept() { "${cli[@]}" admin backends 2>/dev/null | grep -q 'sweep of pods without a row in the database: open'; }
+        if wait_for 120 swept; then
+            ok "after a clean stop the sweep of pods without a row is open"
+        else
+            bad "after a clean stop the sweep of pods without a row is open" \
+                "$(first_line "$("${cli[@]}" admin backends 2>&1 | grep sweep)")"
+        fi
+    else
+        bad "the Hub's pod is replaced and is ready again" "after 10 minutes: $(hub_log)"
+    fi
+fi
+
+# --- delete: the space, its pod, its directories, the user ids ------------------
+if has_stage delete && [ "$deployed" = yes ]; then
+    if out=$(cd "$work/$space" && "${cli[@]}" delete --yes 2>&1); then
+        ok "the space is deleted"
+    else
+        bad "the space is deleted" "$(first_line "$out")"
+    fi
+    no_pod() { [ -z "$(content_pods)" ]; }
+    if wait_for 180 no_pod; then
+        ok "no pod of content is left"
+    else
+        bad "no pod of content is left" "$(first_line "$(content_pods)")"
+    fi
+    no_space() { [ -z "$(ls -A "$volume/spaces" 2>/dev/null)" ]; }
+    if wait_for 180 no_space; then
+        ok "the space's directory is removed from the volume"
+    else
+        bad "the space's directory is removed from the volume" "$(first_line "$(ls -A "$volume/spaces" 2>&1)")"
+    fi
+    # A claim that no note names is removed once no pod runs as its id
+    # and it is two minutes old.
+    no_claim() { [ -z "$(find "$volume/kubernetes-envs" -name 'uid-*' 2>/dev/null)" ]; }
+    if wait_for 300 no_claim; then
+        ok "no claim of a build's user id is left"
+    else
+        bad "no claim of a build's user id is left" "$(first_line "$(ls "$volume/kubernetes-envs" 2>&1)")"
+    fi
+fi
+
+# --- files-tests.sh, on the installed release -----------------------------------
+if has_stage files && [ "$installed" = yes ]; then
+    OPENSEAT_TEST_NAMESPACE="$ns" OPENSEAT_TEST_VOLUME_DIR="$volume" OPENSEAT_TEST_HUB_UID="$hub_uid" \
+        OPENSEAT_TEST_GROUP="$group" OPENSEAT_TEST_SPACE_UID=165000 \
+        OPENSEAT_TEST_AGENT_IMAGE="$agent_image" OPENSEAT_TEST_IMAGE="$content_image" \
+        run_script files-tests.sh "$here/files-tests.sh"
+fi
+
+summary
+[ "$fail" -eq 0 ]
