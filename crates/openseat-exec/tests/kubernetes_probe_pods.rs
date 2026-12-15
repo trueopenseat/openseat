@@ -347,6 +347,56 @@ async fn a_start_deletes_the_check_pods_an_interrupted_start_of_the_same_hub_lef
     drop(left);
 }
 
+/// L2 (review of 6.1-H): two runs of `openseat-hub check` at once. Each
+/// has an owner name of its own, so the start of the one does not delete
+/// the probe pods the other is probing with, young as they are; a run
+/// that died leaves pods that go by their age.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_runs_of_check_at_once_leave_each_other_s_pods_alone() {
+    use openseat_exec::kubernetes::probes::{CHECK_OWNER_PREFIX, check_run_owner};
+    let f = fixture!();
+    let (one, two) = (check_run_owner(), check_run_owner());
+    assert_ne!(one, two);
+    for owner in [&one, &two] {
+        // A label's value: at most 63 letters, digits and `-`.
+        assert!(
+            owner.starts_with(CHECK_OWNER_PREFIX) && owner.len() <= 63,
+            "{owner}"
+        );
+        assert!(
+            owner
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        );
+    }
+    let first = runner_of(&f, &one);
+    let second = runner_of(&f, &two);
+    let pod_of = |name: &str| {
+        let mut pod = ProbePod::new(name, 170_000, Work::Probes(vec![text(&["procs"])]));
+        pod.own_dir = true;
+        pod
+    };
+    let (a, b) = (pod_of("instances-a"), pod_of("instances-b"));
+    let (opened_a, opened_b) = tokio::join!(first.open(&a), second.open(&b));
+    let (opened_a, opened_b) = (opened_a.expect("a opens"), opened_b.expect("b opens"));
+    // Both starts sweep what they take for their own leftovers, at once.
+    let (swept_one, swept_two) = tokio::join!(first.sweep_own(), second.sweep_own());
+    assert_eq!((swept_one.unwrap(), swept_two.unwrap()), (0, 0));
+    assert_eq!(f.cluster.pods().len(), 2, "each run's pod is left");
+    assert!(first.place(&a.id).exists() && second.place(&b.id).exists());
+    // The second run dies; a third run leaves its young pod, and deletes
+    // it once it is past its time, as any other's.
+    drop(opened_b);
+    drop(second);
+    let mut third = runner_of(&f, &check_run_owner());
+    assert_eq!(third.sweep_own().await.unwrap(), 0);
+    assert_eq!(f.cluster.pods().len(), 2);
+    third.life = Duration::ZERO;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(third.sweep().await.unwrap(), 2);
+    drop(opened_a);
+}
+
 /// The answers of an examiner whose cluster is not there: what the kind
 /// does with them is what is tried here.
 #[derive(Default)]

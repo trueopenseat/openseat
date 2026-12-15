@@ -1199,6 +1199,19 @@ pub fn image_field(object: &Value, container: &str) -> Option<String> {
 
 pub use crate::remote::cluster::is_image_id;
 
+/// What the owner name of a run of `openseat-hub check` begins with.
+pub const CHECK_OWNER_PREFIX: &str = "check-";
+
+/// The owner name of one run of `openseat-hub check`: `check-` and 12
+/// random letters and digits, its own for each run. A run deletes, young
+/// as they are, only the check pods of its own name that it is not
+/// probing with ([`PodProbes::sweep_own`]): two runs at once leave each
+/// other's alone, and what a run that died left goes by its age, as any
+/// other check pod does.
+pub fn check_run_owner() -> String {
+    format!("{CHECK_OWNER_PREFIX}{}", InstanceId::new())
+}
+
 impl PodProbes for PodRunner {
     fn place(&self, id: &InstanceId) -> PathBuf {
         self.layout.environment(&format!("{CHECK_DIR_PREFIX}{id}"))

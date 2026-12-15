@@ -29,10 +29,6 @@ use openseat_types::id::InstanceId;
 use openseat_types::remote::{MemberPod, RemoteChange, RemoteInstance};
 use std::sync::Arc;
 
-/// The name `check` gives as the holder and the owner of what it makes:
-/// it makes probe pods only, which have no row.
-pub const CHECK_MEMBER: &str = "check";
-
 /// The open rows as they were read at the start of the check. Nothing is
 /// written through it.
 pub struct ReadRows(pub Vec<RemoteInstance>);
@@ -213,13 +209,17 @@ pub async fn parts(
             AuthorityKey::generate("openseat check authority").map_err(|e| e.to_string())?,
         ),
     };
+    // The holder and the owner of what this run makes, probe pods only,
+    // which have no row: its own name, so that two runs at once do not
+    // take each other's pods for ones an earlier run left.
+    let owner = openseat_exec::kubernetes::probes::check_run_owner();
     Ok(Some(kinds::RemoteParts {
         records: Arc::new(ReadRows(rows)),
         holders: Arc::new(OnlyMember),
         authorities: Authorities::new(set),
         installation,
-        member_id: CHECK_MEMBER.to_owned(),
-        owner_name: CHECK_MEMBER.to_owned(),
+        member_id: owner.clone(),
+        owner_name: owner,
         sweeps: std::collections::BTreeMap::new(),
         gates: openseat_exec::remote::machine::SweepGates::default(),
         api,
