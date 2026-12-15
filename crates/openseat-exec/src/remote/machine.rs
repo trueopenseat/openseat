@@ -234,6 +234,7 @@ struct Shared {
     root: CancellationToken,
     nudge: Notify,
     orphans: Mutex<HashMap<String, (String, Instant)>>,
+    #[cfg_attr(not(feature = "host-pod"), allow(dead_code))]
     crash: Mutex<Option<CrashPoint>>,
     log_file: Box<dyn Fn(&InstanceId) -> PathBuf + Send + Sync>,
 }

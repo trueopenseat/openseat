@@ -7,6 +7,7 @@
 //! operator's content types, and [`eval_child`] checks one in a process of
 //! its own.
 
+pub mod agent_authority;
 pub mod api;
 pub mod backend_records;
 pub mod backup;
@@ -33,6 +34,7 @@ pub mod mounts;
 pub mod notify;
 pub mod origin;
 pub mod placement;
+pub mod remote_records;
 pub mod rotate_keys;
 pub mod safeguards;
 pub mod shared;

@@ -2,7 +2,17 @@
 //! stored secret value again under it: space secrets, integrations' client
 //! secrets, connections' tokens, push hooks' secrets and notifications'
 //! addresses and secrets. Run while the Hub is stopped.
+//!
+//! With `--agent-authority STEP` (or `--compromised`) it rotates the
+//! authority of the agents instead, in the three steps of C27 (stage 6,
+//! piece 6.1-B): the step is allowed by what the database records of each
+//! open remote instance, and the set of authorities in the keys directory
+//! is changed. A Hub that starts afterwards sends each agent what its set
+//! needs and drops what it no longer has. The running Hub's own form, with
+//! the pods deleted by `--replace`, is
+//! `openseat_exec::remote::rotation::Rotation`.
 
+use crate::agent_authority;
 use crate::config;
 use openseat_secrets::{
     Keys, hook_secret_binding, notify_secret_binding, notify_url_binding, secret_binding,
@@ -142,4 +152,154 @@ async fn rotate(config: &HubConfig, store: &HubStore) -> Result<String, String> 
          made before can still be opened; remove one only when no backup needs it.\n",
         dir.display()
     ))
+}
+
+/// What `rotate-keys` is asked for the agents' authority.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AuthorityArgs {
+    /// 1, 2 or 3; `None` with `compromised` is all three.
+    pub step: Option<u8>,
+    pub replace: bool,
+    pub now: bool,
+    pub compromised: bool,
+}
+
+/// What a step needs the cluster for, when this build has none to give.
+fn no_cluster(what: &str) -> String {
+    format!(
+        "{what} The Hub of this build has no cluster client (the kubernetes kind comes with \
+         piece 6.1-D1), so `--replace` cannot restart them; stop them first, or run the step \
+         again when they have confirmed."
+    )
+}
+
+/// Rotates the authority of the agents, with the Hub stopped.
+pub async fn run_authority(config: &HubConfig, args: AuthorityArgs) -> Result<String, String> {
+    if (args.replace || args.now) && args.step.is_none() && !args.compromised {
+        return Err("--replace and --now go with --agent-authority STEP or --compromised".into());
+    }
+    let opened = crate::database::open_for_command(config, "openseat-hub rotate-keys").await?;
+    let result = authority_steps(config, &opened.store, args).await;
+    opened.finish().await;
+    result
+}
+
+async fn authority_steps(
+    config: &HubConfig,
+    store: &HubStore,
+    args: AuthorityArgs,
+) -> Result<String, String> {
+    use openseat_exec::remote::authority::AuthorityKey;
+    use openseat_exec::remote::rotation::{unconfirmed_connection, unconfirmed_trust};
+    use openseat_store::repo::RemoteRepo;
+    let dir = &config.server.keys_dir;
+    let set = agent_authority::load_or_create(dir)?;
+    let rows = store
+        .remote_instances(None, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    let names = |ids: &[openseat_types::id::InstanceId]| {
+        ids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = String::new();
+    let steps: Vec<u8> = if args.compromised {
+        vec![1, 2, 3]
+    } else {
+        vec![args.step.unwrap_or(1)]
+    };
+    let mut set = set;
+    for step in steps {
+        match step {
+            1 => {
+                if set.entries().len() > 1 && set.signing_index() == 0 {
+                    out.push_str(
+                        "Step 1 was done: the new authority is kept beside the old. A Hub that \
+                         starts sends its certificate to every agent that answers.\n",
+                    );
+                } else if set.entries().len() > 1 {
+                    return Err(
+                        "step 1 is refused: the new authority already signs; run step 3".into(),
+                    );
+                } else {
+                    let key = AuthorityKey::generate("openseat agent authority")
+                        .map_err(|e| e.to_string())?;
+                    let fp = key.fingerprint().to_owned();
+                    set = set.with(key);
+                    agent_authority::save(dir, &set)?;
+                    out.push_str(&format!(
+                        "Step 1: made the authority {fp}. Start the Hub: it sends the certificate \
+                         to every agent that answers. When every instance has confirmed, run step 2.\n"
+                    ));
+                }
+            }
+            2 => {
+                if set.entries().len() < 2 || set.signing_index() != 0 {
+                    return Err(
+                        "step 2 is refused: run step 1 first, and not twice after it".into(),
+                    );
+                }
+                let new = set.entries()[set.entries().len() - 1]
+                    .fingerprint()
+                    .to_owned();
+                let missing = unconfirmed_trust(&rows, &new);
+                if !missing.is_empty() {
+                    let what = format!(
+                        "Step 2 is refused: {} instance(s) have not confirmed the new authority: {}.",
+                        missing.len(),
+                        names(&missing)
+                    );
+                    return Err(if args.replace || args.compromised {
+                        no_cluster(&what)
+                    } else {
+                        format!("{what} Start the Hub so that it reaches them, or give --replace.")
+                    });
+                }
+                set = set
+                    .signing_with(&new)
+                    .ok_or("the new authority is not in the set")?;
+                agent_authority::save(dir, &set)?;
+                out.push_str(&format!(
+                    "Step 2: the Hub signs with {new} and keeps the old authority trusted. Start \
+                     the Hub: it opens a connection under the new one to every instance. When \
+                     every instance has one, run step 3.\n"
+                ));
+            }
+            _ => {
+                if set.entries().len() < 2 || set.signing_index() == 0 {
+                    return Err(
+                        "step 3 is refused: the new authority does not sign yet; run step 2".into(),
+                    );
+                }
+                let new = set.signing().fingerprint().to_owned();
+                let missing = unconfirmed_connection(&rows, &new);
+                if !missing.is_empty() {
+                    let what = format!(
+                        "Step 3 is refused: {} instance(s) have not confirmed a connection under \
+                         the new authority: {}.",
+                        missing.len(),
+                        names(&missing)
+                    );
+                    return Err(if args.replace || args.compromised {
+                        no_cluster(&what)
+                    } else {
+                        format!(
+                            "{what} Start the Hub so that it connects to them, or give --replace."
+                        )
+                    });
+                }
+                // With the Hub stopped no exchange is open, so `--now` has
+                // nothing to end.
+                set = set.only_signing();
+                agent_authority::save(dir, &set)?;
+                out.push_str(&format!(
+                    "Step 3: the old authority is dropped from the keys. A Hub that starts drops \
+                     it from every agent, which closes the connections it issued. {new} remains.\n"
+                ));
+            }
+        }
+    }
+    Ok(out)
 }

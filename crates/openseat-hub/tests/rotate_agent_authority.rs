@@ -1,0 +1,183 @@
+//! `openseat-hub rotate-keys --agent-authority STEP` and `--compromised`
+//! (stage 6, piece 6.1-B; C27, C51): the steps are allowed by what the
+//! database records of each open remote instance, and change the set of
+//! authorities among the Hub's keys.
+
+mod common;
+
+use common::*;
+use openseat_hub::agent_authority;
+use openseat_store::repo::RemoteRepo;
+use openseat_types::id::{InstanceId, SpaceId, VersionId};
+use openseat_types::remote::{RemoteInstance, RemoteKind, RemoteState};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+/// A Hub that has not started has no data directory yet: made, as a start
+/// makes it.
+fn offline() -> Hub {
+    let hub = Hub::new();
+    for dir in [hub.data_dir(), keys_dir(&hub)] {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    hub
+}
+
+fn keys_dir(hub: &Hub) -> PathBuf {
+    hub.data_dir().parent().unwrap().join("keys")
+}
+
+fn row(id: &InstanceId) -> RemoteInstance {
+    RemoteInstance {
+        id: id.clone(),
+        backend: "cluster".to_owned(),
+        member_id: "m".to_owned(),
+        owner_name: "m".to_owned(),
+        owner_epoch: 5,
+        kind: RemoteKind::Instance,
+        space_id: SpaceId::new(),
+        version_id: VersionId::new(),
+        spec_hash: "h".to_owned(),
+        run_id: None,
+        bound_user_id: None,
+        uid: 1000,
+        nonce: "n".to_owned(),
+        state: RemoteState::Ready,
+        started_at: 1,
+        asked_at: Some(1),
+        pod_uid: Some("p".to_owned()),
+        address: Some("127.0.0.1:1".to_owned()),
+        cert_fingerprint: Some("f".to_owned()),
+        image_id: None,
+        trusted: Vec::new(),
+        authority: None,
+        exit_code: None,
+        exit_reason: None,
+        ended_at: None,
+        finish: None,
+        reason: None,
+    }
+}
+
+fn set_of(hub: &Hub) -> openseat_exec::remote::authority::AuthoritySet {
+    agent_authority::load(&keys_dir(hub))
+        .unwrap()
+        .expect("the file is there")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_three_steps_follow_what_the_database_records() {
+    let hub = offline();
+    let id = InstanceId::new();
+    // No file yet; step 3 and step 2 are refused before step 1.
+    let out = hub
+        .operator(&["rotate-keys", "--agent-authority", "3"])
+        .all();
+    assert!(out.contains("step 3 is refused"), "{out}");
+    let out = hub
+        .operator(&["rotate-keys", "--agent-authority", "2"])
+        .all();
+    assert!(out.contains("step 2 is refused"), "{out}");
+
+    let one = hub
+        .operator(&["rotate-keys", "--agent-authority", "1"])
+        .ok();
+    assert!(one.stdout.contains("Step 1"), "{}", one.all());
+    let set = set_of(&hub);
+    assert_eq!(set.entries().len(), 2);
+    assert_eq!(set.signing_index(), 0);
+    let (old, new) = (
+        set.entries()[0].fingerprint().to_owned(),
+        set.entries()[1].fingerprint().to_owned(),
+    );
+    let mode = std::fs::metadata(keys_dir(&hub).join(agent_authority::FILE))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // Repeating step 1 changes nothing.
+    hub.operator(&["rotate-keys", "--agent-authority", "1"]).ok();
+    assert_eq!(set_of(&hub).entries()[1].fingerprint(), new);
+
+    // An open instance that has not confirmed: step 2 refuses, naming it;
+    // `--replace` cannot restart it in this build and says so.
+    let store = store_of(&hub.config_path()).await;
+    let mut r = row(&id);
+    r.trusted = vec![old.clone()];
+    assert!(store.insert_remote_instance(&r).await.unwrap());
+    drop(store);
+    let out = hub
+        .operator(&["rotate-keys", "--agent-authority", "2"])
+        .all();
+    assert!(out.contains("step 2 is refused") && out.contains(id.as_str()), "{out}");
+    let out = hub
+        .operator(&["rotate-keys", "--agent-authority", "2", "--replace"])
+        .all();
+    assert!(out.contains(id.as_str()) && out.contains("no cluster client"), "{out}");
+    assert_eq!(set_of(&hub).signing_index(), 0, "nothing changed");
+
+    // It confirmed: step 2 signs with the new authority.
+    let store = store_of(&hub.config_path()).await;
+    r.trusted = vec![old.clone(), new.clone()];
+    r.owner_epoch = 5;
+    assert!(store.update_remote_instance(&r).await.unwrap());
+    drop(store);
+    hub.operator(&["rotate-keys", "--agent-authority", "2"]).ok();
+    let set = set_of(&hub);
+    assert_eq!(set.signing().fingerprint(), new);
+    assert_eq!(set.entries().len(), 2);
+
+    // It has no connection under the new authority: step 3 refuses.
+    let out = hub
+        .operator(&["rotate-keys", "--agent-authority", "3"])
+        .all();
+    assert!(out.contains("step 3 is refused") && out.contains(id.as_str()), "{out}");
+    assert_eq!(set_of(&hub).entries().len(), 2);
+    let store = store_of(&hub.config_path()).await;
+    r.authority = Some(new.clone());
+    assert!(store.update_remote_instance(&r).await.unwrap());
+    drop(store);
+    hub.operator(&["rotate-keys", "--agent-authority", "3"]).ok();
+    let set = set_of(&hub);
+    assert_eq!(set.entries().len(), 1);
+    assert_eq!(set.signing().fingerprint(), new);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compromised_makes_a_new_authority_and_drops_the_old_when_nothing_is_open() {
+    let hub = offline();
+    hub.operator(&["rotate-keys", "--agent-authority", "1"]).ok();
+    let before = set_of(&hub).entries()[0].fingerprint().to_owned();
+    let out = hub.operator(&["rotate-keys", "--compromised"]).ok();
+    assert!(out.stdout.contains("Step 3"), "{}", out.all());
+    let set = set_of(&hub);
+    assert_eq!(set.entries().len(), 1);
+    assert_ne!(set.signing().fingerprint(), before);
+    // `--replace` and `--now` alone mean nothing.
+    let out = hub.operator(&["rotate-keys", "--replace"]).all();
+    assert!(out.contains("--agent-authority"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compromised_with_open_instances_needs_the_cluster_to_restart_them() {
+    let hub = offline();
+    hub.operator(&["rotate-keys", "--agent-authority", "1"]).ok();
+    let id = InstanceId::new();
+    let store = store_of(&hub.config_path()).await;
+    assert!(store.insert_remote_instance(&row(&id)).await.unwrap());
+    drop(store);
+    let before = set_of(&hub);
+    let out = hub.operator(&["rotate-keys", "--compromised"]).all();
+    assert!(out.contains(id.as_str()) && out.contains("no cluster client"), "{out}");
+    // The steps that were allowed are kept, as a step run again would
+    // find them.
+    assert!(set_of(&hub).entries().len() >= before.entries().len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotate_keys_without_the_flags_still_adds_a_secret_key() {
+    let hub = Hub::new();
+    let out = hub.operator(&["rotate-keys"]).ok();
+    assert!(out.stdout.contains("Added key"), "{}", out.all());
+}
