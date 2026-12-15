@@ -224,10 +224,18 @@ pub async fn each_change_has_its_condition_and_a_closed_row_is_final<S: Store>(s
             exit_reason: text("Error"),
         },
         closed("backend.pod_gone", T0 + 10),
+        // A finishing's result is stored once.
+        RemoteChange::Finished {
+            result: "{\"ok\":true}".to_owned(),
+        },
+        RemoteChange::Finished {
+            result: "{\"ok\":false}".to_owned(),
+        },
     ];
     // Every row is brought to a state by a prefix of changes, and then
     // each change is tried on a copy of it.
-    let prefixes: [&[usize]; 8] = [
+    let prefixes: [&[usize]; 9] = [
+        &[0, 3, 5, 10, 16],
         &[],
         &[0],
         &[0, 3],
@@ -275,6 +283,8 @@ pub async fn each_change_has_its_condition_and_a_closed_row_is_final<S: Store>(s
         ("starting", "asked", false),
         ("creating", "asked", true),
         ("stopping", "closed", true),
+        ("starting", "finished", true),
+        ("closed", "finished", false),
     ] {
         assert!(seen.contains(&case), "{case:?} was not tried");
     }
