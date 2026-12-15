@@ -476,7 +476,10 @@ impl Ctx<'_> {
         // C37: a build is one pod of its size at a time.
         let backend = self.remote.config().backend.clone();
         let room = room_name(&spec.key);
-        if !self.work.reserve(&backend, &room, self.work.build_sizes.0) {
+        if !self
+            .work
+            .reserve(&backend, &room, None, self.work.build_sizes.0)
+        {
             return Err(super::tasks::at_capacity("a build's pod"));
         }
         let (uid, taken) = match self.take_uid(&spec.key).await {
@@ -568,11 +571,13 @@ impl Ctx<'_> {
 
     /// Removes what a build made, from its note, in this order: its pods,
     /// each deleted and shown gone by a fresh look (C18); its logs'
-    /// directories and its project; the tree unless `keep_tree`; its id,
-    /// once no pod runs as it; its room on the backend; the note. An
-    /// error ends it there and leaves the note: while a pod may still be
-    /// there, the tree it mounts stays and its id is nobody else's. The
-    /// caller holds the gate of the note's space.
+    /// directories and its project; the tree unless `keep_tree`, once no
+    /// pod runs as the build's id; its id; the note. An error ends it
+    /// there and leaves the note: while a pod may still be there, the
+    /// tree it mounts stays and its id is nobody else's. The build's
+    /// room on the backend is given back once its pods are shown gone,
+    /// whatever of the rest is done. The caller holds the gate of the
+    /// note's space.
     async fn discard_in_space(&self, note: &Note, keep_tree: bool) -> Result<()> {
         let volume = self.volume()?;
         for pod in &note.pods {
@@ -591,6 +596,17 @@ impl Ctx<'_> {
                 }
             }
         }
+        // The build's pods are shown gone: its room is given back, also
+        // when what follows cannot be done yet. A maintenance pod of it
+        // that is still there counts by itself.
+        let room = room_name(&note.key);
+        let rest = self.discard_rest(note, keep_tree, &room).await;
+        self.work.release(&room);
+        rest
+    }
+
+    /// [`Ctx::discard_in_space`] after the build's pods.
+    async fn discard_rest(&self, note: &Note, keep_tree: bool, room: &str) -> Result<()> {
         let staging = self.staging(&note.build);
         files::call(move || match std::fs::remove_dir_all(&staging) {
             Ok(()) => Ok(()),
@@ -599,16 +615,30 @@ impl Ctx<'_> {
         })
         .await
         .map_err(|e| self.kept("project of a build", &e))?;
-        let room = room_name(&note.key);
         if !keep_tree {
+            // C18: a pod of the build that the note does not name (the
+            // maintenance pod of its finishing) may still write into
+            // the tree: it runs as the build's id.
+            if self.claims_ids()
+                && self.claims().contains(note.uid)
+                && !self.uid_unused(note.uid).await?
+            {
+                return Err(crate::error::busy(
+                    "a build's tree",
+                    format!(
+                        "the tree of a build is not removed: a pod that runs as its user id \
+                         {} is not shown gone",
+                        note.uid
+                    ),
+                ));
+            }
             let env_dir = self.layout.environment(&note.key);
             let mount = self.tree_mount(&note.key, &env_dir)?;
-            let covered = self.work.holds_room(&room);
+            let covered = self.work.holds_room(room);
             self.remove_dir(note.space, &env_dir, &mount, Some(note.uid), covered)
                 .await?;
         }
         self.give_uid(note.uid, &note.key).await?;
-        self.work.release(&room);
         forget(self.note_path(&note.key))
             .await
             .map_err(|e| self.kept("note", &e))

@@ -253,8 +253,8 @@ pub struct Work {
     waits: Mutex<Waits>,
     rooms: PodRooms,
     /// The room taken for pods and builds that may still exist, by the
-    /// pod's id or the build's key.
-    reserved: Mutex<BTreeMap<String, Box<dyn Send + Sync>>>,
+    /// pod's id or the build's key; with the pod, where it is one pod's.
+    reserved: Mutex<BTreeMap<String, (Option<InstanceId>, Box<dyn Send + Sync>)>>,
     /// The pods of this piece that this process started and has not
     /// ended: the sweep of leftovers leaves them alone.
     live: Mutex<BTreeSet<InstanceId>>,
@@ -406,10 +406,16 @@ impl Work {
     #[cfg(not(feature = "host-pod"))]
     pub(super) fn hook(&self, _after: bool, _pod: &InstanceId, _tree: &Path) {}
 
-    /// Room for one pod, or a build, of `memory` bytes on `backend`,
-    /// kept under `name` until [`Work::release`]. `false` when the
-    /// backend's limits have none.
-    pub(super) fn reserve(&self, backend: &str, name: &str, memory: u64) -> bool {
+    /// Room for one pod (`pod`), or a build, of `memory` bytes on
+    /// `backend`, kept under `name` until [`Work::release`]. `false`
+    /// when the backend's limits have none.
+    pub(super) fn reserve(
+        &self,
+        backend: &str,
+        name: &str,
+        pod: Option<&InstanceId>,
+        memory: u64,
+    ) -> bool {
         let Some(room) = self.rooms.get() else {
             return true;
         };
@@ -419,19 +425,29 @@ impl Work {
         }
         match room.take(backend, memory) {
             Some(taken) => {
-                reserved.insert(name.to_owned(), taken);
+                reserved.insert(name.to_owned(), (pod.cloned(), taken));
                 true
             }
             None => false,
         }
     }
 
-    /// Counts under `name` what exists already and has no room yet.
-    fn count(&self, backend: &str, name: &str, memory: u64) {
+    /// Counts a pod that exists already and has no room of its own yet.
+    fn count(&self, backend: &str, pod: &InstanceId, memory: u64) {
         let Some(room) = self.rooms.get() else { return };
         lock(&self.reserved)
-            .entry(name.to_owned())
-            .or_insert_with(|| room.count(backend, memory));
+            .entry(pod.as_str().to_owned())
+            .or_insert_with(|| (Some(pod.clone()), room.count(backend, memory)));
+    }
+
+    /// The pods room is kept for that no call of this process holds.
+    fn pods_left_with_room(&self) -> Vec<InstanceId> {
+        let live = lock(&self.live);
+        lock(&self.reserved)
+            .values()
+            .filter_map(|(pod, _)| pod.clone())
+            .filter(|pod| !live.contains(pod))
+            .collect()
     }
 
     /// Whether room is kept under `name`.
@@ -851,14 +867,20 @@ impl Ctx<'_> {
         let plan = self.plan(&spec, task)?;
         let mounted = mounted_paths(&plan);
         let backend = self.remote.config().backend.clone();
-        if !covered && !self.work.reserve(&backend, id.as_str(), task.memory_bytes) {
-            return Err(at_capacity(&format!("a {} pod", task.kind.label())));
-        }
+        // Held before its room is taken: the sweep gives back the room
+        // of a pod that no call holds and that is shown gone.
         lock(&self.work.live).insert(id.clone());
         let held = Held {
             work: self.work,
             id: id.clone(),
         };
+        if !covered
+            && !self
+                .work
+                .reserve(&backend, id.as_str(), Some(&id), task.memory_bytes)
+        {
+            return Err(at_capacity(&format!("a {} pod", task.kind.label())));
+        }
         match self.remote.start_as(kind, &spec, plan).await {
             Ok(()) => Ok(held),
             Err(mut error) => {
@@ -866,6 +888,10 @@ impl Ctx<'_> {
                 let _ = self.remote.stop(&id, Duration::ZERO).await;
                 if matches!(self.remote.shown_gone(&id).await, Ok(true)) {
                     self.work.release(id.as_str());
+                } else if kind == RemoteKind::Maintenance {
+                    // Still there: counted by itself until the sweep
+                    // sees it gone, whatever covered it.
+                    self.work.count(&backend, &id, task.memory_bytes);
                 }
                 // C55: a directory the node made for a pod that is now
                 // deleted.
@@ -933,6 +959,7 @@ impl Ctx<'_> {
                 Err(e) => Some(e.message),
             };
             if tokio::time::Instant::now() >= until {
+                self.count_left(id).await;
                 return Err(crate::error::busy(
                     "a deleted pod",
                     match last {
@@ -952,10 +979,28 @@ impl Ctx<'_> {
         }
     }
 
+    /// A maintenance pod that was deleted and is not shown gone is
+    /// counted on the backend by itself, where the room of a build
+    /// covered it: the build's room is not kept for it, and the sweep
+    /// gives its own back once it is gone. A build's pod is named by
+    /// the build's note, whose room stays until the pod is gone.
+    async fn count_left(&self, id: &InstanceId) {
+        let cfg = self.remote.config();
+        if let Ok(Some(row)) = self.remote.records().get(id).await
+            && row.backend == cfg.backend
+            && row.kind == RemoteKind::Maintenance
+        {
+            self.work.count(&cfg.backend, id, MAINTENANCE_MEMORY);
+        }
+    }
+
     /// Ends the pods of this piece that no call of this process holds:
     /// what a Hub that stopped part way left. Their rows say what they
     /// are; an instance's row is never touched here. One that is not
-    /// shown gone at once is counted on the backend until it is.
+    /// shown gone at once is counted on the backend until it is: every
+    /// sweep looks again at each pod room is kept for that no call
+    /// holds, its row closed or not, and gives the room back once a
+    /// fresh `get` shows the pod gone. A `get` that fails shows nothing.
     pub async fn sweep(&self) -> Result<()> {
         let cfg = self.remote.config();
         let rows = self.remote.records().list(Some(&cfg.backend), true).await?;
@@ -972,8 +1017,13 @@ impl Ctx<'_> {
                         RemoteKind::Build => self.work.build_sizes.0,
                         _ => MAINTENANCE_MEMORY,
                     };
-                    self.work.count(&cfg.backend, row.id.as_str(), memory);
+                    self.work.count(&cfg.backend, &row.id, memory);
                 }
+            }
+        }
+        for pod in self.work.pods_left_with_room() {
+            if matches!(self.remote.shown_gone(&pod).await, Ok(true)) {
+                self.work.release(pod.as_str());
             }
         }
         Ok(())
@@ -999,6 +1049,23 @@ impl Ctx<'_> {
     /// `covered`: the caller holds room on the backend for it.
     pub async fn maintain_held(
         &self,
+        space: SpaceId,
+        uid: u32,
+        mount: Mount,
+        words: &[String],
+        until: Option<tokio::time::Instant>,
+        covered: bool,
+    ) -> Result<Maintained<'_>> {
+        self.maintain_as(InstanceId::new(), space, uid, mount, words, until, covered)
+            .await
+    }
+
+    /// [`Ctx::maintain_held`] for a pod whose id the caller chose, to
+    /// look for the pod after a failure.
+    #[allow(clippy::too_many_arguments)]
+    async fn maintain_as(
+        &self,
+        id: InstanceId,
         space: SpaceId,
         uid: u32,
         mount: Mount,
@@ -1057,7 +1124,6 @@ impl Ctx<'_> {
             proxy_port: None,
             purpose: "maintenance".to_owned(),
         };
-        let id = InstanceId::new();
         let pod = match tokio::time::timeout_at(until, self.start_with(id.clone(), &task, covered))
             .await
         {
@@ -1088,23 +1154,6 @@ impl Ctx<'_> {
                 Err(error)
             }
         }
-    }
-
-    /// [`Ctx::maintain_held`], and the pod ended and shown gone. Answers
-    /// the exit status.
-    pub async fn maintain(
-        &self,
-        space: SpaceId,
-        uid: u32,
-        mount: Mount,
-        words: &[String],
-        covered: bool,
-    ) -> Result<i32> {
-        let done = self
-            .maintain_held(space, uid, mount, words, None, covered)
-            .await?;
-        self.end(&done.pod.id).await?;
-        Ok(done.status)
     }
 
     /// Removes the tree at `path`, a directory a pod may mount as
@@ -1188,10 +1237,23 @@ impl Ctx<'_> {
                     continue;
                 }
             }
-            match self
-                .maintain(space, uid, mount.clone(), &words, covered)
+            let pod = InstanceId::new();
+            let ran = match self
+                .maintain_as(
+                    pod.clone(),
+                    space,
+                    uid,
+                    mount.clone(),
+                    &words,
+                    None,
+                    covered,
+                )
                 .await
             {
+                Ok(done) => self.end(&done.pod.id).await.map(|()| done.status),
+                Err(e) => Err(e),
+            };
+            match ran {
                 Ok(0) => {}
                 Ok(code) => {
                     last = Some(refused(format!(
@@ -1199,7 +1261,14 @@ impl Ctx<'_> {
                         mount.sub_path()
                     )))
                 }
-                Err(e) => last = Some(e),
+                Err(e) => {
+                    // C18: a pod that is not shown gone may still write
+                    // into the tree, which stays; its user id stays held.
+                    if !matches!(self.remote.shown_gone(&pod).await, Ok(true)) {
+                        return Err(e);
+                    }
+                    last = Some(e);
+                }
             }
             // Given back only when no pod runs as it; otherwise the
             // housekeeping gives it back.

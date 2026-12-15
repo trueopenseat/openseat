@@ -1410,3 +1410,138 @@ async fn a_directory_the_node_made_for_a_maintenance_pod_is_removed() {
     assert!(!data.exists(), "the directory the node made is removed");
     assert!(backend.work().strays_left().is_empty());
 }
+
+/// C37: the room of a maintenance pod that was deleted and is not shown
+/// gone (a pod in its grace) is kept, and is given back by the
+/// housekeeping once a look shows the pod gone, though its row is closed
+/// by then and no call for its space comes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_room_of_a_maintenance_pod_is_given_back_once_it_is_shown_gone() {
+    let f = fixture!();
+    let backend = kind(&f);
+    backend
+        .work()
+        .set_waits(|w| w.gone = Duration::from_millis(300));
+    let room = Room {
+        most: 2,
+        ..Room::default()
+    };
+    let held = room.held.clone();
+    backend.work().rooms().set(Arc::new(room));
+    let space = SpaceId::new();
+    let data = backend.prepare_space(space).await.unwrap();
+    std::fs::write(data.join("f"), b"x").unwrap();
+    backend.work().deny_removal_until_empty(&data);
+    // The cluster accepts a delete and keeps the pod.
+    f.cluster.set_faults(Faults {
+        linger_deleted: Some(Duration::from_secs(600)),
+        ..Faults::default()
+    });
+    let _ = backend.remove_space(space).await;
+    let left = f.cluster.pods();
+    assert_eq!(left.len(), 1, "the cluster still has the pod");
+    let rows = rows_of(&f, RemoteKind::Maintenance);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, RemoteState::Closed);
+    assert_eq!(held.load(Ordering::SeqCst), 1, "a pod that is there counts");
+    // While it is there, and while the cluster does not say, it counts.
+    backend.housekeeping().await.expect("housekeeping");
+    assert_eq!(held.load(Ordering::SeqCst), 1);
+    f.cluster.set_faults(Faults {
+        unavailable: true,
+        ..Faults::default()
+    });
+    f.cluster.vanish(&left[0].name);
+    backend.housekeeping().await.ok();
+    assert_eq!(
+        held.load(Ordering::SeqCst),
+        1,
+        "no answer shows nothing gone"
+    );
+    f.cluster.set_faults(Faults::default());
+    backend.housekeeping().await.expect("housekeeping");
+    assert_eq!(
+        held.load(Ordering::SeqCst),
+        0,
+        "the room of a pod that is gone"
+    );
+}
+
+/// C37: a build's room is not kept for what the build left once its
+/// pods are shown gone: a tree that cannot be removed yet holds no room
+/// on the backend, and is removed by the housekeeping later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_that_cannot_be_removed_yet_keeps_no_room() {
+    let f = fixture!();
+    let (backend, gate) = ranged(&f, |_| {});
+    backend
+        .work()
+        .set_waits(|w| w.claim_settle = Duration::ZERO);
+    let room = Room {
+        most: 1,
+        ..Room::default()
+    };
+    let held = room.held.clone();
+    backend.work().rooms().set(Arc::new(room));
+    std::fs::write(gate.path().join("fail"), b"").unwrap();
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let inside = gate.path().join("inside");
+    let spec = planned(&backend, &bundle(&f), "pylock.toml");
+    let tree = f.layout.environment(&spec.key);
+    let build = backend.prepare(spec.clone(), LogSink::discard());
+    tokio::pin!(build);
+    tokio::select! {
+        ended = &mut build => panic!("the build ended: {ended:?}"),
+        () = until("the build's command", || inside.exists()) => {}
+    }
+    assert_eq!(held.load(Ordering::SeqCst), 1);
+    // The Hub may not remove the tree, and no maintenance pod is made.
+    backend.work().deny_removal_until_empty(&tree);
+    f.cluster.set_faults(Faults {
+        refuse_creates: Some("refused by the test".to_owned()),
+        ..Faults::default()
+    });
+    std::fs::remove_file(gate.path().join("hold")).unwrap();
+    let error = build.await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::RestorePackageBuildFailed, "{error}");
+    assert!(tree.exists() && note_of(&f, &spec.key).exists());
+    assert!(f.cluster.pods().is_empty());
+    assert_eq!(held.load(Ordering::SeqCst), 0, "no pod is there");
+    f.cluster.set_faults(Faults::default());
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(!tree.exists());
+    assert_eq!(held.load(Ordering::SeqCst), 0);
+    assert_nothing_is_left(&f);
+}
+
+/// C18: a tree is not removed while the maintenance pod that emptied it
+/// is not shown gone. `remove_space` answers the error, with the
+/// directory still there, and removes it once the pod is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_stays_while_the_maintenance_pod_that_emptied_it_is_not_shown_gone() {
+    let f = fixture!();
+    let backend = kind(&f);
+    backend
+        .work()
+        .set_waits(|w| w.gone = Duration::from_millis(300));
+    let space = SpaceId::new();
+    let data = backend.prepare_space(space).await.unwrap();
+    std::fs::write(data.join("f"), b"x").unwrap();
+    backend.work().deny_removal_until_empty(&data);
+    f.cluster.set_faults(Faults {
+        linger_deleted: Some(Duration::from_secs(600)),
+        ..Faults::default()
+    });
+    let error = backend.remove_space(space).await.unwrap_err();
+    assert!(
+        error.message.contains("not shown gone") || error.message.contains("still has it"),
+        "{error}"
+    );
+    let left = f.cluster.pods();
+    assert_eq!(left.len(), 1, "the cluster still has the pod");
+    assert!(data.exists(), "the directory went under a pod that has it");
+    f.cluster.vanish(&left[0].name);
+    f.cluster.set_faults(Faults::default());
+    backend.remove_space(space).await.expect("remove_space");
+    assert!(!data.parent().unwrap().exists());
+}
