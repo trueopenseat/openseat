@@ -27,10 +27,16 @@ See the status and the known limitations in the [README](./README.md).
 - **What it prints beside the protections**, a section each: the
   cluster with the preview line and the cells owed; the rights of the
   Hub's account, each asked for by a review of the account's own access
-  (`SelfSubjectAccessReview`), for every verb the chart gives and every
-  one it must not give (a right the chart does not give, such as reading
-  secrets or `exec`, is a problem, and so is a review that could not be
-  made);
+  (`SelfSubjectAccessReview`), for every verb the chart gives and for a
+  list of those it must not give (a right the chart does not give, such
+  as reading secrets or `exec`, is a problem, and so is a review that
+  could not be made). The list is of named rights, each asked by itself,
+  and the line of what was refused says that it is no proof that the
+  account has nothing else. It names, beside the first ones: `get`
+  without a name on pods of the Hub's own namespace, `get`, `watch` and
+  `create` on events, a pod's status and eviction, writing secrets,
+  `get` on any namespace, the nodes' proxy, and every verb on pods of
+  `kube-system` and of every namespace;
   the admission rules, with a rule that is not in force named as "the
   content namespace is not constrained"; whether admission changes a
   pod; the namespace's labels for a mesh's injection (a label that turns

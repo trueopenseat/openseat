@@ -137,8 +137,11 @@ pub struct RightAsked {
 impl RightAsked {
     /// The right in words: `get secrets in the content namespace`.
     pub fn what(&self) -> String {
-        if self.verb == "*" {
+        if self.verb == "*" && self.resource == "*" {
             return format!("do everything on every resource {}", self.place);
+        }
+        if self.verb == "*" {
+            return format!("do everything on {} {}", self.resource, self.place);
         }
         let named = if self.name.is_empty() {
             String::new()
@@ -172,6 +175,11 @@ impl RightAsked {
 /// object, no network rule to change, nothing outside the two
 /// namespaces. `own` is the Hub's own namespace and the name of its pod,
 /// where they are known.
+///
+/// The second part is a list of named rights, each asked by itself. It
+/// is not a proof of C42's "nothing else": a review answers for one
+/// verb on one resource, and no request lists what an account may do
+/// in every namespace. A right that is not in the list is not asked.
 pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked> {
     const CORE: &str = "";
     const NET: &str = "networking.k8s.io";
@@ -228,6 +236,16 @@ pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked>
         false,
         &["update", "patch", "deletecollection"],
     );
+    // Events are listed, to say why a pod did not start, and no more.
+    ask(
+        content,
+        here,
+        CORE,
+        "events",
+        "",
+        false,
+        &["get", "watch", "create"],
+    );
     ask(
         content,
         here,
@@ -235,8 +253,21 @@ pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked>
         "secrets",
         "",
         false,
-        &["get", "list", "watch", "create"],
+        &[
+            "get", "list", "watch", "create", "update", "patch", "delete",
+        ],
     );
+    // A subresource is a right of its own: the role's `pods` gives none.
+    ask(
+        content,
+        here,
+        CORE,
+        "pods/status",
+        "",
+        false,
+        &["get", "update", "patch"],
+    );
+    ask(content, here, CORE, "pods/eviction", "", false, &["create"]);
     ask(content, here, CORE, "pods/log", "", false, &["get"]);
     for sub in ["pods/exec", "pods/attach", "pods/portforward"] {
         // A web socket asks with `get`, the older protocol with `create`.
@@ -315,7 +346,7 @@ pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked>
         "pods",
         "",
         false,
-        &["list", "create"],
+        &["list", "create", "*"],
     );
     ask(
         "",
@@ -327,6 +358,18 @@ pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked>
         &["list"],
     );
     ask("", cluster, CORE, "nodes", "", false, &["get", "list"]);
+    // The kubelet's API, through the API server.
+    ask(
+        "",
+        cluster,
+        CORE,
+        "nodes/proxy",
+        "",
+        false,
+        &["get", "create"],
+    );
+    // `get` without a name: any namespace's object, not the one the
+    // chart's role names.
     ask(
         "",
         cluster,
@@ -334,7 +377,7 @@ pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked>
         "namespaces",
         "",
         false,
-        &["list", "create"],
+        &["get", "list", "create"],
     );
     ask("", cluster, "*", "*", "", false, &["*"]);
     ask(
@@ -344,7 +387,7 @@ pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked>
         "pods",
         "",
         false,
-        &["create"],
+        &["create", "*"],
     );
     ask(
         "kube-system",
@@ -366,7 +409,9 @@ pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked>
                 "pods",
                 "",
                 false,
-                &["create", "list", "delete"],
+                // `get` without a name: the chart's role names the
+                // replicas (C42), so any other pod is refused.
+                &["get", "create", "list", "delete"],
             );
         }
         if !pod.is_empty() {

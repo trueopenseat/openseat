@@ -171,7 +171,9 @@ async fn rights(examiner: &Examiner, entry: &Entry<'_>) -> ReportSection {
     let refused = said(false, &RightAnswer::Refused);
     if !refused.is_empty() {
         s.shown(format!(
-            "refused, as they must be ({}): {}",
+            "refused, as they must be ({}; these are named rights, each asked by itself, \
+             and a right that is not named here was not asked: the list is no proof that \
+             the account has nothing else): {}",
             refused.len(),
             refused.join("; ")
         ));

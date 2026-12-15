@@ -34,7 +34,8 @@ use openseat_exec::kubernetes::probes::{MARKER, ProbeFault, ProbePod, Work};
 use openseat_exec::kubernetes::protect::{
     ADMISSION_UNKNOWN_MOST, Admission, Control, DryRun, Examiner, Facts, KubeFacts, MAX_RANGES,
     NamespaceSeen, Protect, RightAnswer, RightSeen, admission_cases, class_not_found, net_verdict,
-    not_askable, probe_admission, range_holds, recorded_label, settled, speak_verdict,
+    not_askable, probe_admission, range_holds, recorded_label, rights_asked, settled,
+    speak_verdict,
 };
 use openseat_exec::kubernetes::uids::UidClaims;
 use openseat_exec::remote::cluster::{APPARMOR_STACKED, Expected};
@@ -2059,7 +2060,11 @@ async fn check_says_what_it_saw_and_what_it_did_not_probe() {
 
     let shown = lines(&report, ReportLevel::Shown).join("\n");
     assert!(shown.contains("allowed, as they must be (2): list pods in the content namespace"));
-    assert!(shown.contains("refused, as they must be (2): get secrets in the content namespace"));
+    assert!(shown.contains("refused, as they must be (2; "), "{shown}");
+    assert!(
+        shown.contains("): get secrets in the content namespace"),
+        "{shown}"
+    );
     assert!(shown.contains("a start of content is not refused by this kind"));
     // Every rule of the admission probes is named as in force.
     let cases = examiner.protect.admission_attempts();
@@ -2661,6 +2666,9 @@ async fn no_probe_pod_is_made_as_an_id_whose_claim_was_lost() {
 /// alone, is seen as what it is; a review that cannot be made leaves
 /// every right unknown, and says so once. The namespace's own object is
 /// read where the account may, and a `403` there is said as no right.
+/// Each right of the list that C42 forbids, when the cluster allows it
+/// to the account, is one problem of `check` that names it; with the
+/// chart's two roles alone there is none.
 #[tokio::test]
 async fn the_rights_are_asked_through_the_api_by_reviews_that_change_nothing() {
     use kube_api::{Api, Reply};
@@ -2856,6 +2864,249 @@ async fn the_rights_are_asked_through_the_api_by_reviews_that_change_nothing() {
         assert_eq!(excess, [what]);
     }
 
+    // Row by row: a right C42 forbids, given to the account beside the
+    // chart's two roles, is one problem of `check`, which names it. By
+    // namespace, verb, resource and subresource, each without a name.
+    const OWN: &str = "openseat";
+    const POD: &str = "openseat-0";
+    /// The chart's role in the Hub's own namespace: its replicas' pods,
+    /// each by its name.
+    fn own_gives(a: &Value) -> bool {
+        a["namespace"] == OWN
+            && a["verb"] == "get"
+            && a["group"] == ""
+            && a["resource"] == "pods"
+            && a["subresource"] == ""
+            && a["name"] == POD
+    }
+    type Row = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+    let rows: &[Row] = &[
+        (
+            OWN,
+            "get",
+            "pods",
+            "",
+            "get pods in the Hub's own namespace",
+        ),
+        (
+            OWN,
+            "list",
+            "pods",
+            "",
+            "list pods in the Hub's own namespace",
+        ),
+        (
+            NS,
+            "get",
+            "events",
+            "",
+            "get events in the content namespace",
+        ),
+        (
+            NS,
+            "watch",
+            "events",
+            "",
+            "watch events in the content namespace",
+        ),
+        (
+            NS,
+            "create",
+            "events",
+            "",
+            "create events in the content namespace",
+        ),
+        (
+            NS,
+            "get",
+            "pods",
+            "status",
+            "get pods/status in the content namespace",
+        ),
+        (
+            NS,
+            "update",
+            "pods",
+            "status",
+            "update pods/status in the content namespace",
+        ),
+        (
+            NS,
+            "patch",
+            "pods",
+            "status",
+            "patch pods/status in the content namespace",
+        ),
+        (
+            NS,
+            "create",
+            "pods",
+            "eviction",
+            "create pods/eviction in the content namespace",
+        ),
+        (
+            "",
+            "get",
+            "namespaces",
+            "",
+            "get namespaces in the whole cluster",
+        ),
+        (
+            "",
+            "list",
+            "namespaces",
+            "",
+            "list namespaces in the whole cluster",
+        ),
+        ("", "get", "nodes", "", "get nodes in the whole cluster"),
+        ("", "list", "nodes", "", "list nodes in the whole cluster"),
+        (
+            "",
+            "get",
+            "nodes",
+            "proxy",
+            "get nodes/proxy in the whole cluster",
+        ),
+        (
+            "",
+            "create",
+            "nodes",
+            "proxy",
+            "create nodes/proxy in the whole cluster",
+        ),
+        (
+            NS,
+            "update",
+            "secrets",
+            "",
+            "update secrets in the content namespace",
+        ),
+        (
+            NS,
+            "patch",
+            "secrets",
+            "",
+            "patch secrets in the content namespace",
+        ),
+        (
+            NS,
+            "delete",
+            "secrets",
+            "",
+            "delete secrets in the content namespace",
+        ),
+        (
+            NS,
+            "create",
+            "secrets",
+            "",
+            "create secrets in the content namespace",
+        ),
+        (
+            "kube-system",
+            "*",
+            "pods",
+            "",
+            "do everything on pods in `kube-system`",
+        ),
+        (
+            "",
+            "*",
+            "pods",
+            "",
+            "do everything on pods of every namespace",
+        ),
+    ];
+    let asked = rights_asked(NS, Some((OWN, POD)));
+    let answered = |extra: Option<&Row>| -> Vec<RightSeen> {
+        asked
+            .iter()
+            .map(|right| {
+                let a = right.review()["spec"]["resourceAttributes"].clone();
+                let extra = extra.is_some_and(|(namespace, verb, resource, sub, _)| {
+                    a["namespace"] == *namespace
+                        && a["verb"] == *verb
+                        && a["resource"] == *resource
+                        && a["subresource"] == *sub
+                        && a["name"] == ""
+                });
+                RightSeen {
+                    what: right.what(),
+                    given: right.given,
+                    newer: right.newer,
+                    answer: if chart_gives(&a) || own_gives(&a) || extra {
+                        RightAnswer::Allowed
+                    } else {
+                        RightAnswer::Refused
+                    },
+                }
+            })
+            .collect()
+    };
+    let scripted = Scripted::new(World::sound());
+    let settings = kube::settings();
+    let has = Arc::new(Mutex::new(answered(None)));
+    let examiner = Examiner::new(
+        Arc::new(RightsAre(scripted.clone(), has.clone())),
+        Arc::new(scripted.clone()),
+        &settings,
+        SPACE_UIDS,
+        scripted.claims(),
+        Vec::new(),
+    );
+    examiner.protect.establish(NO_IDS).await;
+    let entry = check::Entry {
+        settings: Some(&settings),
+        space_uids: SPACE_UIDS,
+        build_uids: BUILD_UIDS,
+    };
+    // The chart's roles alone: every right they give is allowed, the
+    // named pod of the Hub's own namespace among them, and no right is
+    // one too many.
+    let report = check::report(&examiner, &entry).await;
+    assert_eq!(own_problems(&report), Vec::<String>::new());
+    let shown = lines(&report, ReportLevel::Shown).join("\n");
+    assert!(
+        shown.contains("get pods `openseat-0` in the Hub's own namespace"),
+        "{shown}"
+    );
+    // The list of what was refused says what it is: rights asked by
+    // name, and no proof that there is no other.
+    let refused = shown
+        .lines()
+        .find(|l| l.contains("refused, as they must be ("))
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert!(
+        refused.contains("each asked by itself")
+            && refused.contains("no proof that the account has nothing else"),
+        "{refused}"
+    );
+    for row in rows {
+        let what = row.4;
+        let seen = answered(Some(row));
+        let excess: Vec<&str> = seen
+            .iter()
+            .filter(|r| !r.given && r.answer == RightAnswer::Allowed)
+            .map(|r| r.what.as_str())
+            .collect();
+        assert_eq!(excess, [what], "the right is asked, by itself");
+        *has.lock().unwrap() = seen.clone();
+        let report = check::report(&examiner, &entry).await;
+        one_problem(
+            &report,
+            &[
+                "has a right the chart does not give",
+                &format!(": {what}. "),
+            ],
+        );
+    }
+
     // The review cannot be made: one answer, which is no verdict.
     *more.lock().unwrap() = More::NoReview;
     let before = api.asked().len();
@@ -2882,49 +3133,20 @@ async fn the_rights_are_asked_through_the_api_by_reviews_that_change_nothing() {
 /// problem.
 #[tokio::test]
 async fn rights_that_were_not_asked_are_a_problem() {
-    struct NoReview(Scripted);
-    impl Facts for NoReview {
-        fn version(&self) -> BoxFuture<'_, Result<String, String>> {
-            self.0.version()
-        }
-        fn good_pod(&self, uid: u32) -> Result<Value, String> {
-            self.0.good_pod(uid)
-        }
-        fn dry_run<'a>(&'a self, pod: &'a Value) -> BoxFuture<'a, DryRun> {
-            self.0.dry_run(pod)
-        }
-        fn network_policies(&self) -> BoxFuture<'_, Result<Vec<Value>, String>> {
-            self.0.network_policies()
-        }
-        fn name_service(&self) -> Option<SocketAddr> {
-            self.0.name_service()
-        }
-        fn api_server(&self) -> Option<SocketAddr> {
-            self.0.api_server()
-        }
-        fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
-            self.0.reaches(target)
-        }
-        fn namespace(&self) -> BoxFuture<'_, NamespaceSeen> {
-            self.0.namespace()
-        }
-        fn rights(&self) -> BoxFuture<'_, Vec<RightSeen>> {
-            Box::pin(async {
-                vec![RightSeen {
-                    what: "create pods in the content namespace (and the 53 rights that \
-                           would have been asked after it)"
-                        .to_owned(),
-                    given: true,
-                    newer: false,
-                    answer: RightAnswer::Unknown("the review could not be made".to_owned()),
-                }]
-            })
-        }
-    }
     let scripted = Scripted::new(World::sound());
     let settings = kube::settings();
     let examiner = Examiner::new(
-        Arc::new(NoReview(scripted.clone())),
+        Arc::new(RightsAre(
+            scripted.clone(),
+            Arc::new(Mutex::new(vec![RightSeen {
+                what: "create pods in the content namespace (and the 53 rights that would \
+                       have been asked after it)"
+                    .to_owned(),
+                given: true,
+                newer: false,
+                answer: RightAnswer::Unknown("the review could not be made".to_owned()),
+            }])),
+        )),
         Arc::new(scripted.clone()),
         &settings,
         SPACE_UIDS,
@@ -2956,4 +3178,36 @@ async fn rights_that_were_not_asked_are_a_problem() {
         shown.contains("allowed, as they must be (1): list pods"),
         "{shown}"
     );
+}
+
+/// A scripted cluster whose account has the rights given here.
+struct RightsAre(Scripted, Arc<Mutex<Vec<RightSeen>>>);
+impl Facts for RightsAre {
+    fn version(&self) -> BoxFuture<'_, Result<String, String>> {
+        self.0.version()
+    }
+    fn good_pod(&self, uid: u32) -> Result<Value, String> {
+        self.0.good_pod(uid)
+    }
+    fn dry_run<'a>(&'a self, pod: &'a Value) -> BoxFuture<'a, DryRun> {
+        self.0.dry_run(pod)
+    }
+    fn network_policies(&self) -> BoxFuture<'_, Result<Vec<Value>, String>> {
+        self.0.network_policies()
+    }
+    fn name_service(&self) -> Option<SocketAddr> {
+        self.0.name_service()
+    }
+    fn api_server(&self) -> Option<SocketAddr> {
+        self.0.api_server()
+    }
+    fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
+        self.0.reaches(target)
+    }
+    fn namespace(&self) -> BoxFuture<'_, NamespaceSeen> {
+        self.0.namespace()
+    }
+    fn rights(&self) -> BoxFuture<'_, Vec<RightSeen>> {
+        Box::pin(async { self.1.lock().unwrap().clone() })
+    }
 }
