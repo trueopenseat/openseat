@@ -545,8 +545,12 @@ fi
 
 # --- restart: the Hub's pod is replaced, the instance stays ---------------------
 if has_stage restart && [ "$deployed" = yes ]; then
-    before=$(content_pods)
+    # An instance nobody asked for since the stage `content` may have been
+    # stopped as idle while protections-tests.sh ran: it is asked for
+    # first, so that a pod runs before the Hub's is replaced.
+    wait_for 120 served
     instance_before=$(instance_of "$(ask)")
+    before=$(content_pods)
     kc -n "$ns_hub" delete pod "$hub_pod" --wait=true --timeout=120s >/dev/null 2>&1
     if wait_for 600 hub_ready && forward; then
         ok "the Hub's pod is replaced and is ready again"
@@ -621,7 +625,7 @@ if has_stage check && [ "$installed" = yes ]; then
         ok "openseat-hub check in the Hub's pod succeeds and says ready"
     else
         bad "openseat-hub check in the Hub's pod succeeds and says ready" \
-            "exit $code: $(first_line "$(printf '%s\n' "$out" | grep -E 'MISSING|PENDING|REFUSED|FAIL|not |result:' | head -n 8)")"
+            "exit $code: $(first_line "$(printf '%s\n' "$out" | grep -E '^ *PROBLEM|^result:|MISSING|PENDING' | sed 's/^ *//' | cut -c1-140 | head -n 6)")"
     fi
     printf '%s\n' "$out" | cut -c1-240 | sed 's/^/INFO check: /'
     if command -v jq >/dev/null 2>&1; then
