@@ -12,17 +12,17 @@ use std::time::Duration;
 #[path = "support/host_pod.rs"]
 mod fixture;
 
-/// Every case of `lifecycle::run_all` but `never_connects_through_a_link`:
-/// a host pod shares the host's file system, so the agent, which connects
-/// to the application's socket for a relay, follows a link to another
-/// socket of the host as a process of the host does. In a pod the decoy is
-/// not there (6.1-D3 proves the case on a real cluster).
+/// Every case of `lifecycle::run_all`. `never_connects_through_a_link`
+/// is among them: the agent opens the application's socket without
+/// following a link, and answers the opening of a relay stream with its
+/// refusal, so `connect` fails (6.1-D3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_host_pod_kind_passes_the_lifecycle_cases() {
     let f = fixture!();
     let backend = f.backend();
     let h = &f.harness;
     lifecycle::starts_and_serves(&backend, h).await;
+    lifecycle::never_connects_through_a_link(&backend, h).await;
     lifecycle::gives_only_the_specs_environment(&backend, h).await;
     lifecycle::writes_output_to_its_log(&backend, h).await;
     lifecycle::stops_within_the_grace_period(&backend, h).await;

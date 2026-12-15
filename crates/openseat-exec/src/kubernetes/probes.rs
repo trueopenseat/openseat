@@ -27,6 +27,7 @@
 
 use super::kind::{DIR_MODE, made_by_the_hub};
 use super::pod::{Content, LABEL_KIND, Mount, PodKind, RUNTIME_DEFAULT, Settings};
+use super::uids::{CheckUid, UidClaims};
 use crate::backend::BoxFuture;
 use crate::remote::authority::HubCredentials;
 use crate::remote::cluster::{
@@ -253,9 +254,12 @@ pub trait PodProbes: Send + Sync + 'static {
     /// Deletes the check pods that are past their time, and what is left
     /// of their directories. The number of pods deleted.
     fn sweep(&self) -> BoxFuture<'_, Result<usize, String>>;
-    /// The user ids of the check pods the cluster has now, from a
-    /// complete list: an id that is not among them is free (C18).
-    fn check_pod_uids(&self) -> BoxFuture<'_, Result<BTreeSet<u32>, String>>;
+    /// The user ids every pod of this backend the cluster has now runs
+    /// as, check pods and all others, one that is being deleted
+    /// included, from a complete list: an id that is not among them is
+    /// one no pod runs as (C18). A list that is not complete is an
+    /// error: it shows nothing.
+    fn pod_uids(&self) -> BoxFuture<'_, Result<BTreeSet<u32>, String>>;
 }
 
 /// How the runner's pods are made.
@@ -290,6 +294,16 @@ pub struct PodRunner {
     shape: Shape,
     /// The ids of the pods that are being probed with now.
     live: Arc<Mutex<BTreeSet<String>>>,
+    /// The pods this runner deleted that were not shown gone: the sweep
+    /// removes their directories once a look shows them gone (C18).
+    deleted: Mutex<Vec<Deleted>>,
+}
+
+/// A pod that was deleted and not shown gone, and what it has mounted.
+struct Deleted {
+    name: String,
+    uid: Option<String>,
+    dirs: Vec<PathBuf>,
 }
 
 /// A pod that is being probed with: its id is in the runner's set, which
@@ -383,6 +397,7 @@ impl PodRunner {
             life: CHECK_POD_LIFE,
             shape,
             live: Arc::new(Mutex::new(BTreeSet::new())),
+            deleted: Mutex::default(),
         }
     }
 
@@ -610,10 +625,11 @@ impl PodRunner {
             }
             #[cfg(feature = "host-pod")]
             Shape::Host { .. } => {
-                // A process of this host runs as the tests do.
+                // A process of this host runs as the tests do; the id
+                // of `build_uids` is a name only, which the list shows
+                // as a cluster shows a pod's.
                 let own = rustix::process::getuid().as_raw();
                 plan.uid = own;
-                plan.shape.uid = own;
                 plan.expected.uid = Some(own);
             }
         }
@@ -654,9 +670,39 @@ impl PodRunner {
         }
     }
 
+    /// Deletes a pod that gives no answer. Its directories are removed
+    /// once a look shows it gone (C18): a pod in its grace still has
+    /// them mounted. Otherwise they stay for the sweep.
     async fn abandon(&self, name: &str, uid: Option<&str>, dirs: &[PathBuf]) {
-        self.delete(name, uid).await;
-        self.remove_dirs(dirs);
+        let gone = self.delete(name, uid).await;
+        self.remove_when_gone(gone, name, uid, dirs);
+    }
+
+    /// Removes the directories of a deleted pod that was shown gone, or
+    /// keeps them for the sweep.
+    fn remove_when_gone(&self, gone: bool, name: &str, uid: Option<&str>, dirs: &[PathBuf]) {
+        if gone {
+            self.remove_dirs(dirs);
+        } else {
+            self.deleted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Deleted {
+                    name: name.to_owned(),
+                    uid: uid.map(str::to_owned),
+                    dirs: dirs.to_vec(),
+                });
+        }
+    }
+
+    /// Whether a look shows the pod `name` gone: none of that name, or
+    /// another of it.
+    async fn shown_gone(&self, name: &str, uid: Option<&str>) -> bool {
+        match self.cluster.get(name).await {
+            Ok(None) => true,
+            Ok(Some(now)) => uid.is_some_and(|uid| uid != now.uid),
+            Err(_) => false,
+        }
     }
 
     async fn open_pod(&self, pod: &ProbePod) -> Result<Opened, ProbeFault> {
@@ -999,6 +1045,12 @@ impl PodRunner {
     }
 
     async fn sweep_now(&self) -> Result<usize, String> {
+        // What deleted pods left, once they are shown gone.
+        let waiting = std::mem::take(&mut *self.deleted.lock().unwrap_or_else(|e| e.into_inner()));
+        for pod in waiting {
+            let gone = self.shown_gone(&pod.name, pod.uid.as_deref()).await;
+            self.remove_when_gone(gone, &pod.name, pod.uid.as_deref(), &pod.dirs);
+        }
         let listed = self
             .cluster
             .list(&self.installation, &self.backend)
@@ -1007,17 +1059,23 @@ impl PodRunner {
         let live = self.live().clone();
         let old = now_ms() - self.life.as_millis() as i64;
         let mut deleted = 0;
+        // The directories of every check pod the list has stay: also
+        // those of one that is being deleted.
         let mut kept: BTreeSet<String> = live.clone();
         for pod in listed.pods.iter().filter(|p| is_check_pod(p)) {
             let id = pod.labels.get(LABEL_INSTANCE).cloned().unwrap_or_default();
+            kept.insert(id.clone());
             if live.contains(&id) || pod.created_ms > old {
-                kept.insert(id);
                 continue;
             }
             if self.cluster.delete(&pod.name, Some(&pod.uid)).await.is_ok() {
                 deleted += 1;
+                // C18: its directories go once a look shows it gone;
+                // until then a later sweep finds them.
+                let gone = self.shown_gone(&pod.name, Some(&pod.uid)).await;
                 if let Ok(id) = id.parse::<InstanceId>() {
-                    self.remove_dirs(&[self.log_dir(&id), self.place(&id)]);
+                    let dirs = [self.log_dir(&id), self.place(&id)];
+                    self.remove_when_gone(gone, &pod.name, Some(&pod.uid), &dirs);
                 }
             }
         }
@@ -1102,7 +1160,9 @@ impl PodProbes for PodRunner {
             }
             live.link.close();
             run.gone = self.delete(&live.pod_name, Some(&live.pod_uid)).await;
-            self.remove_dirs(&live.dirs);
+            // C18: what a pod mounts stays until the pod is shown gone;
+            // the sweep removes it then.
+            self.remove_when_gone(run.gone, &live.pod_name, Some(&live.pod_uid), &live.dirs);
             run
         })
     }
@@ -1143,7 +1203,7 @@ impl PodProbes for PodRunner {
         Box::pin(self.sweep_now())
     }
 
-    fn check_pod_uids(&self) -> BoxFuture<'_, Result<BTreeSet<u32>, String>> {
+    fn pod_uids(&self) -> BoxFuture<'_, Result<BTreeSet<u32>, String>> {
         Box::pin(async move {
             let listed = self
                 .cluster
@@ -1153,13 +1213,60 @@ impl PodProbes for PodRunner {
             if !listed.complete {
                 return Err("the list of pods is not complete".to_owned());
             }
-            Ok(listed
-                .pods
-                .iter()
-                .filter(|p| is_check_pod(p))
-                .map(|p| p.shape.uid)
-                .collect())
+            Ok(listed.pods.iter().map(|p| p.shape.uid).collect())
         })
+    }
+}
+
+/// The user ids no check may be given beside those that are claimed:
+/// `held` (the open rows of builds) and those the pods of the cluster
+/// run as now (C18). A list that could not be had adds nothing; the
+/// claims hold what builds and checks hold.
+pub(super) async fn held_with_pods(probes: &dyn PodProbes, held: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let mut all = held.clone();
+    match probes.pod_uids().await {
+        Ok(of_pods) => all.extend(of_pods),
+        Err(e) => tracing::warn!("the pods could not be listed for their user ids: {e}"),
+    }
+    all
+}
+
+/// Takes an id of `build_uids` for a check (`what`), none of `held` and
+/// none a pod runs as. `None` when every id is held, or the claims
+/// cannot be written.
+pub(super) async fn take_uid<'a>(
+    claims: &'a UidClaims,
+    probes: &dyn PodProbes,
+    what: &str,
+    held: &BTreeSet<u32>,
+) -> Option<CheckUid<'a>> {
+    let elsewhere = held_with_pods(probes, held).await;
+    match claims.take_for_check(what, &elsewhere).await {
+        Ok(taken) => taken,
+        Err(e) => {
+            tracing::warn!("a user id of `build_uids` could not be claimed for a check: {e}");
+            None
+        }
+    }
+}
+
+/// The checks that held `uids` are over and their pods deleted: each id
+/// is given back when a fresh, complete list shows no pod running as it
+/// (C18). The others stay claimed, for the housekeeping.
+pub(super) async fn give_uids(claims: &UidClaims, probes: &dyn PodProbes, uids: Vec<CheckUid<'_>>) {
+    if uids.is_empty() {
+        return;
+    }
+    let in_use = probes.pod_uids().await;
+    for uid in uids {
+        let unused = in_use.as_ref().is_ok_and(|ids| !ids.contains(&uid.uid()));
+        if !unused {
+            tracing::info!(
+                uid = uid.uid(),
+                "a check's user id stays held: its pod is not shown gone yet"
+            );
+        }
+        claims.give_check(uid, unused).await;
     }
 }
 

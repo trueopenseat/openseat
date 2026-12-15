@@ -49,6 +49,9 @@ pub enum RemoteKind {
     Instance,
     Build,
     Run,
+    /// A maintenance pod (stage 6, §5): it removes what the Hub cannot,
+    /// or does a finishing's checks when the agent did not answer.
+    Maintenance,
 }
 
 impl RemoteKind {
@@ -57,13 +60,19 @@ impl RemoteKind {
             RemoteKind::Instance => "instance",
             RemoteKind::Build => "build",
             RemoteKind::Run => "run",
+            RemoteKind::Maintenance => "maintenance",
         }
     }
 
     pub fn parse(text: &str) -> Option<RemoteKind> {
-        [RemoteKind::Instance, RemoteKind::Build, RemoteKind::Run]
-            .into_iter()
-            .find(|k| k.as_str() == text)
+        [
+            RemoteKind::Instance,
+            RemoteKind::Build,
+            RemoteKind::Run,
+            RemoteKind::Maintenance,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == text)
     }
 }
 
@@ -149,6 +158,10 @@ pub enum RemoteChange {
     /// The application's end as the cluster reports it; the first one
     /// stored stays.
     Exit { code: i64, reason: String },
+    /// The result of the finishing of a build or a run (§5, C30): written
+    /// before the pod or any directory is deleted; the first one stored
+    /// stays.
+    Finished { result: String },
     /// A stop was asked, or the instance is to be ended for `reason`:
     /// `creating`, `starting` or `ready` becomes `stopping`. A reason
     /// stored here is the one the row is closed with.
@@ -177,6 +190,7 @@ impl RemoteChange {
             RemoteChange::Ready => "ready",
             RemoteChange::Trusted { .. } => "trusted",
             RemoteChange::Exit { .. } => "exit",
+            RemoteChange::Finished { .. } => "finished",
             RemoteChange::Stopping { .. } => "stopping",
             RemoteChange::Closed { .. } => "closed",
         }
@@ -242,6 +256,12 @@ impl RemoteChange {
                 }
                 row.exit_code = Some(*code);
                 row.exit_reason = Some(reason.clone());
+            }
+            RemoteChange::Finished { result } => {
+                if row.finish.is_some() {
+                    return false;
+                }
+                row.finish = Some(result.clone());
             }
             RemoteChange::Stopping { reason, detail } => {
                 if row.state == Stopping {

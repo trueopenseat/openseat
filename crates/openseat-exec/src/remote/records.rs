@@ -88,6 +88,7 @@ mod mem {
         rows: BTreeMap<String, RemoteInstance>,
         pods: BTreeMap<String, MemberPod>,
         unreadable: bool,
+        unlistable: bool,
     }
 
     impl MemRecords {
@@ -127,6 +128,12 @@ mod mem {
         /// answer; the list of rows still answers.
         pub fn fail_reads(&self, on: bool) {
             self.lock().unreadable = on;
+        }
+
+        /// Makes every list of the rows fail, as a database that does not
+        /// answer.
+        pub fn fail_lists(&self, on: bool) {
+            self.lock().unlistable = on;
         }
 
         /// A copy of every row.
@@ -171,6 +178,12 @@ mod mem {
             open_only: bool,
         ) -> BoxFuture<'a, Result<Vec<RemoteInstance>>> {
             Box::pin(async move {
+                if self.lock().unlistable {
+                    return Err(openseat_types::error::Error::new(
+                        openseat_types::error::ErrorCode::StorageDatabaseUnavailable,
+                        "the database does not answer",
+                    ));
+                }
                 Ok(self
                     .rows()
                     .into_iter()

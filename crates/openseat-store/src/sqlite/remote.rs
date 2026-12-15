@@ -206,6 +206,12 @@ impl RemoteRepo for SqliteStore {
             )
             .bind(*code)
             .bind(reason),
+            RemoteChange::Finished { result } => sqlx::query(
+                "UPDATE remote_instances SET finish = ?
+                 WHERE finish IS NULL AND
+                   id = ? AND member_id = ? AND owner_epoch = ? AND state <> 'closed'",
+            )
+            .bind(result),
             RemoteChange::Stopping { reason, detail } => sqlx::query(
                 "UPDATE remote_instances SET state = 'stopping', reason = COALESCE(?1, reason),
                     reason_detail = CASE WHEN ?1 IS NULL THEN reason_detail ELSE ?2 END

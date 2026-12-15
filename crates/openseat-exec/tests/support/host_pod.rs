@@ -104,6 +104,15 @@ impl Fixture {
         &self,
         tune: impl FnOnce(&mut RemoteConfig),
     ) -> openseat_exec::kubernetes::KubernetesBackend {
+        self.kind_built(BuildSettings::default(), tune)
+    }
+
+    /// [`Fixture::kind_with`], with these settings of builds.
+    pub fn kind_built(
+        &self,
+        builds: BuildSettings,
+        tune: impl FnOnce(&mut RemoteConfig),
+    ) -> openseat_exec::kubernetes::KubernetesBackend {
         let mut cfg = self.config();
         tune(&mut cfg);
         let creds = HubCredentials::new(
@@ -114,13 +123,34 @@ impl Fixture {
         );
         openseat_exec::kubernetes::KubernetesBackend::over_host_pods(
             self.layout.clone(),
-            BuildSettings::default(),
+            builds,
             self.cluster.clone(),
             Arc::new(self.records.clone()),
             Arc::new(OnlyMember),
             creds,
             cfg,
         )
+    }
+}
+
+impl Fixture {
+    /// [`Fixture::kind_built`] whose builds take their user ids from
+    /// `build_uids` by claims, as on a cluster. The processes of a host
+    /// pod run as the Hub's user all the same: the id is claimed,
+    /// recorded and shown in the pod, and nothing runs as it.
+    pub fn kind_ranged(
+        &self,
+        builds: BuildSettings,
+        build_uids: (u32, u32),
+        tune: impl FnOnce(&mut RemoteConfig),
+    ) -> openseat_exec::kubernetes::KubernetesBackend {
+        let work = openseat_exec::kubernetes::tasks::Work::new(
+            builds.clone(),
+            openseat_exec::env::BuildSlots::new(builds.max_concurrent.max(1)),
+            build_uids,
+        )
+        .with_host_agent(self.cluster.agent_program().to_path_buf());
+        self.kind_built(builds, tune).with_builds(work)
     }
 }
 

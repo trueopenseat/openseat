@@ -230,7 +230,8 @@ pub async fn serve(
     // The control stream's reader: a task, since a read is not cancel-safe.
     // Messages are taken in order, one at a time: the fast ones (trust,
     // unknown types) are handled where they are read; `env` and `stop`,
-    // which wait for the launcher, run apart (at most `SLOW` at once,
+    // which wait for the launcher, and `finish`, which walks a tree, run
+    // apart (at most `SLOW` at once,
     // and the read waits beyond that) and answer by `re`.
     let (msg_tx, mut msg_rx) = mpsc::channel::<Result<(Msg, usize), proto::ProtoError>>(8);
     let slow = Arc::new(Semaphore::new(SLOW));
@@ -267,14 +268,14 @@ pub async fn serve(
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         break;
                     }
-                    if ty == "env" || ty == "stop" {
+                    if ty == "env" || ty == "stop" || ty == "finish" {
                         // No slot free: answered at once, so that the loop
                         // never waits (expiry, streams and notices go on).
                         let Ok(permit) = slow.clone().try_acquire_owned() else {
                             let re = u64_of(&m, "id");
                             ctx.send(proto::error_msg(
                                 ERR_NOT_READY,
-                                "too many `env` and `stop` requests are waiting",
+                                "too many `env`, `stop` and `finish` requests are waiting",
                                 re,
                             ));
                             continue;
@@ -435,6 +436,8 @@ async fn build_report(core: &Arc<Core>) -> Value {
     v["type"] = json!("report");
     v["version"] = json!(proto::VERSION);
     v["agent_version"] = json!(env!("CARGO_PKG_VERSION"));
+    // This agent answers a `relay` stream opened with `ack` before data.
+    v["relay_ack"] = json!(true);
     v["instance"] = json!(core.cfg.instance);
     v["highest_epoch"] = json!(core.highest_epoch());
     v["authorities"] = json!(core.trust.fingerprints());
@@ -532,23 +535,128 @@ async fn handle(ctx: Arc<Ctx>, mut m: Msg) {
             },
             None => ctx.err(ERR_BAD_MESSAGE, "`grace_ms` is an unsigned integer", id),
         },
-        // From later pieces: a run's deadline (6.3-B) and the finishing
-        // checks of C30.
+        // From a later piece: a run's deadline (6.3-B).
         "confirm_run" => ctx.err(
             ERR_NOT_READY,
             "`confirm_run` is not supported by this agent",
             id,
         ),
-        "finish" => ctx.err(
-            ERR_FINISH_FAILED,
-            "`finish` is not supported by this agent",
-            id,
-        ),
+        // The finishing checks of C30, for an environment (§5).
+        "finish" => handle_finish(&ctx, id, &m).await,
         other => ctx.err(
             ERR_BAD_MESSAGE,
             &format!("unknown message type `{other}`"),
             id,
         ),
+    }
+}
+
+/// Connects to the application's socket without following a link at its
+/// name (S5 C74). The application shares the socket's directory and may
+/// put a link there; the name is opened as it is, it must be a socket,
+/// and the connection is made to that very file.
+async fn connect_app(path: &std::path::Path) -> std::io::Result<UnixStream> {
+    use rustix::fs::{FileType, Mode, OFlags};
+    use std::os::fd::AsRawFd;
+    let held = rustix::fs::open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let stat = rustix::fs::fstat(&held)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the application's socket is not a socket",
+        ));
+    }
+    UnixStream::connect(format!("/proc/self/fd/{}", held.as_raw_fd())).await
+}
+
+/// `finish`: the finishing checks of a tree this pod has mounted (§5
+/// "Finishing a build or a run", C30). The Hub asks only after the
+/// cluster reported the application's container as terminated (C31). Of
+/// `what`, an `environment` is built here; a `run`'s output is a later
+/// piece's.
+///
+/// ```text
+/// finish   { what: "environment", path, remove: [name...], max_bytes, max_entries, max_depth }
+/// finished { re, entries, directories, files, links, bytes, depth }
+/// error    { re, code: "agent.finish_failed", message, refusal: "content" | "limit" | "io" | "no_space" }
+/// ```
+async fn handle_finish(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
+    use openseat_shim::finish;
+    let bad = |why: &str| ctx.err(ERR_BAD_MESSAGE, why, id);
+    match str_of(m, "what").and_then(finish::What::parse) {
+        Some(finish::What::Environment) => {}
+        Some(finish::What::Run) => {
+            ctx.err(
+                ERR_FINISH_FAILED,
+                "`finish` of a run's output is not supported by this agent",
+                id,
+            );
+            return;
+        }
+        None => return bad("`what` is `environment` or `run`"),
+    }
+    let Some(path) = str_of(m, "path").filter(|p| p.starts_with('/')) else {
+        return bad("`path` is an absolute path");
+    };
+    let (Some(max_bytes), Some(max_entries), Some(max_depth)) = (
+        u64_of(m, "max_bytes"),
+        u64_of(m, "max_entries"),
+        u64_of(m, "max_depth").and_then(|d| u32::try_from(d).ok()),
+    ) else {
+        return bad("`max_bytes`, `max_entries` and `max_depth` are unsigned integers");
+    };
+    let mut remove: Vec<std::ffi::OsString> = Vec::new();
+    for name in m
+        .get("remove")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        match name.as_str() {
+            Some(name) if crate::maintain::is_entry_name(std::ffi::OsStr::new(name)) => {
+                remove.push(name.into());
+            }
+            _ => return bad("`remove` is a list of single names"),
+        }
+    }
+    let limits = openseat_shim::Limits {
+        max_bytes,
+        max_entries,
+        max_depth,
+    };
+    let path = std::path::PathBuf::from(path);
+    // The walk blocks: off the runtime's threads.
+    let done = tokio::task::spawn_blocking(move || {
+        use std::os::fd::AsFd;
+        let top = finish::open_tree(&path).map_err(|e| {
+            (
+                format!("the tree cannot be opened: {e}"),
+                finish::code(openseat_shim::RefusalKind::Io),
+            )
+        })?;
+        let names: Vec<&std::ffi::OsStr> =
+            remove.iter().map(std::ffi::OsString::as_os_str).collect();
+        finish::finish_shared(top.as_fd(), &names, limits)
+            .map_err(|refusal| (refusal.to_string(), finish::code(refusal.kind)))
+    })
+    .await;
+    match done {
+        Ok(Ok(done)) => {
+            let mut v = crate::maintain::done_json(&done);
+            v["type"] = json!("finished");
+            v["re"] = json!(id);
+            ctx.send(v);
+        }
+        Ok(Err((message, refusal))) => {
+            let mut v = proto::error_msg(ERR_FINISH_FAILED, &message, Some(id));
+            v["refusal"] = json!(refusal);
+            ctx.send(v);
+        }
+        Err(_) => ctx.err(ERR_FINISH_FAILED, "the finishing did not end", id),
     }
 }
 
@@ -620,13 +728,33 @@ async fn stream(ctx: Arc<Ctx>, mut s: MuxStream) {
         let _ = s.shutdown().await;
         return;
     }
-    let app = match UnixStream::connect(&ctx.core.cfg.app_socket).await {
+    // A Hub that asks for it (`ack`) is told whether the application's
+    // socket was opened before any byte flows: a stream that only ends
+    // does not say that nothing was connected to.
+    let ack = header.get("ack").and_then(Value::as_bool) == Some(true);
+    let app = match connect_app(&ctx.core.cfg.app_socket).await {
         Ok(a) => a,
-        Err(_) => {
+        Err(e) => {
+            if ack {
+                let refusal = json!({
+                    "type": "relay_result",
+                    "ok": false,
+                    "code": proto::ERR_APP_UNREACHABLE,
+                    "message": format!("the application's socket was not opened: {e}"),
+                });
+                let _ = proto::write_msg(&mut s, &refusal).await;
+            }
             let _ = s.shutdown().await;
             return;
         }
     };
+    if ack
+        && proto::write_msg(&mut s, &json!({"type": "relay_result", "ok": true}))
+            .await
+            .is_err()
+    {
+        return;
+    }
     copy(&ctx.token, s, app).await;
 }
 

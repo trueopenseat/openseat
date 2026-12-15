@@ -383,3 +383,78 @@ async fn a_peer_that_opens_streams_to_the_limit_keeps_its_connection() {
         .unwrap();
     assert_eq!(r["code"], "agent.bad_message", "{r:?}");
 }
+
+/// A Hub that asks (`ack`) is told whether the application's socket was
+/// opened, before any byte flows: with no application the agent refuses
+/// in words, and with one the stream carries data after the answer. The
+/// agent's report says that it answers.
+#[tokio::test]
+async fn a_relay_that_asks_is_told_whether_the_application_was_reached() {
+    let rig = Rig::new().await;
+    let (mut hub, report) = rig.hub(MEMBER, 1).await;
+    assert_eq!(report["relay_ack"], true, "{report:?}");
+    // Nothing listens at the application's socket.
+    let refusal = hub
+        .open_relay_acked()
+        .await
+        .unwrap()
+        .err()
+        .expect("refused");
+    assert_eq!(refusal["type"], "relay_result", "{refusal:?}");
+    assert_eq!(refusal["ok"], false);
+    assert_eq!(refusal["code"], proto::ERR_APP_UNREACHABLE);
+    // With an application, the answer comes first and the bytes after.
+    echo_app(rig.app_sock());
+    let mut s = hub.open_relay_acked().await.unwrap().expect("opened");
+    s.write_all(b"after the answer").await.unwrap();
+    let mut got = [0u8; 16];
+    tokio::time::timeout(Duration::from_secs(10), s.read_exact(&mut got))
+        .await
+        .expect("in time")
+        .unwrap();
+    assert_eq!(&got, b"after the answer");
+    // A Hub that does not ask gets raw bytes from the first, as before.
+    let mut plain = hub.open_relay().await.unwrap();
+    plain.write_all(b"plain").await.unwrap();
+    let mut got = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(10), plain.read_exact(&mut got))
+        .await
+        .expect("in time")
+        .unwrap();
+    assert_eq!(&got, b"plain");
+}
+
+/// `finish` takes single names of entries to remove and nothing else:
+/// `.`, `..`, a name with `/` and an empty one are refused as a bad
+/// message, before the tree is looked at.
+#[tokio::test]
+async fn finish_refuses_a_name_to_remove_that_is_not_one_entry() {
+    let rig = Rig::new().await;
+    let (mut hub, _) = rig.hub(MEMBER, 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("keep")).unwrap();
+    std::fs::write(dir.path().join("beside"), b"x").unwrap();
+    for name in [".", "..", "a/b", "", "../beside"] {
+        let answer = hub
+            .request(json!({
+                "type": "finish",
+                "what": "environment",
+                "path": tree,
+                "remove": [name],
+                "max_bytes": 1 << 20,
+                "max_entries": 100,
+                "max_depth": 8,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(answer["type"], "error", "{name:?}: {answer:?}");
+        assert_eq!(
+            answer["code"],
+            proto::ERR_BAD_MESSAGE,
+            "{name:?}: {answer:?}"
+        );
+    }
+    assert!(tree.join("keep").is_dir());
+    assert!(dir.path().join("beside").is_file());
+}

@@ -20,6 +20,9 @@
 //! *   [`logs`]: the bounded, rotated log (C30).
 //! *   [`copy`]: `--copy-launcher`, what the pod's first container runs:
 //!     the launcher into the pod's shared directory (C68 (8)).
+//! *   [`maintain`]: `--maintain`, what a maintenance pod runs: a
+//!     directory emptied as its writer, or an environment's finishing
+//!     checks when the build's agent did not answer (§5, C29, C30).
 //! *   [`testkit`]: the Hub's side for tests: an authority, Hub
 //!     certificates, and a client that asserts what the agent sends.
 //!
@@ -34,6 +37,7 @@ mod core;
 pub mod launcher;
 pub mod listeners;
 pub mod logs;
+pub mod maintain;
 pub mod mux;
 pub mod pki;
 pub mod proto;

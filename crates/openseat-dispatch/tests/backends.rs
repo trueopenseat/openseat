@@ -663,3 +663,55 @@ async fn a_hold_taken_before_the_space_is_known_keeps_it_from_starting() {
     );
     assert_eq!(starts(&two.a.fake), 1);
 }
+
+/// [6.1-D3] C37: a pod of a backend that is not an instance (a build's
+/// pod, a maintenance pod of the `kubernetes` kind) takes room as an
+/// instance does, in `max_instances` and in `max_memory`: with it, an
+/// instance that would pass a limit is not started; its end gives the
+/// room back. A pod that is already there is counted whatever the limits
+/// say.
+#[tokio::test]
+async fn a_pod_that_is_no_instance_counts_in_its_backends_limits() {
+    use openseat_exec::kubernetes::tasks::PodRoom;
+    const POD: u64 = 256 * 1024 * 1024;
+    let two = Two::new();
+    two.b
+        .fake
+        .update_capabilities(|caps| caps.capacity = Capacity::Own);
+    let (app, spec) = app_on("b");
+    let own = spec(&app, "1").settings.memory.as_bytes();
+    let mut options = DispatchOptions {
+        host_instances: 10,
+        ..DispatchOptions::default()
+    };
+    // Memory for the pod and one instance; two places.
+    options.budgets = BTreeMap::from([("b".to_owned(), (2, Some(POD + own)))]);
+    let h = two.hub(FakeClock::new(), options);
+    let room: &dyn PodRoom = &h.d;
+    // By memory: one pod fits, a second does not.
+    let pod = room.take("b", POD).expect("the pod fits");
+    assert!(room.take("b", own + 1).is_none(), "past `max_memory`");
+    // By number: the pod and one more are the backend's two.
+    let small = room.take("b", 1).expect("a second place");
+    assert!(room.take("b", 0).is_none(), "past `max_instances`");
+    // With both places taken no instance starts.
+    let change = h.d.set_spec(app.space, spec(&app, "1"), Gate::ReadyFirst);
+    h.settle().await;
+    change.wait().await.unwrap();
+    let refused = h.d.acquire(app.space, Request::page()).await;
+    assert_eq!(refused.refused(), Some(ErrorCode::NodeAtCapacity));
+    assert_eq!(starts(&two.b.fake), 0);
+    // A pod found after a restart is counted without being asked for.
+    let found = room.count("b", POD);
+    drop(small);
+    assert!(room.take("b", 0).is_none(), "the counted pod has the place");
+    drop(found);
+    // The place is back: the instance starts beside the build's pod.
+    let d = h.d.clone();
+    let space = app.space;
+    let held = tokio::spawn(async move { d.acquire(space, Request::held()).await });
+    h.settle().await;
+    assert!(held.await.unwrap().lease().is_some());
+    assert_eq!(starts(&two.b.fake), 1);
+    drop(pod);
+}

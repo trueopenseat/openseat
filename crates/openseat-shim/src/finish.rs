@@ -129,6 +129,185 @@ pub fn finish_in(
     result
 }
 
+/// The mode of a directory of an environment on a shared volume: its
+/// writer's and the volume group's, with no set-group-id bit.
+pub const SHARED_DIR_MODE: u32 = 0o770;
+
+/// The deepest an environment on a shared volume is prepared for its
+/// check: the deepest any walk goes.
+const SHARED_DEPTH: u32 = crate::DEPTH_CEILING;
+
+fn refused(what: &str, name: &OsStr, e: rustix::io::Errno) -> Refusal {
+    Refusal::new(
+        crate::names::show(crate::names::os(name)),
+        format!("{what}: {e}"),
+    )
+    .of(RefusalKind::of_errno(e))
+}
+
+/// Gives the entry `name` of `dir` the mode `mode` through a descriptor
+/// of the entry itself: it is opened with `O_PATH | O_NOFOLLOW`, checked
+/// to be the file `seen` (what `statat` saw of the name), and changed by
+/// that descriptor. A name that was swapped for a link, or for anything
+/// else, between the look and the change is refused, and nothing a link
+/// points to is ever changed. `EXDEV` says that it was swapped.
+pub fn chmod_entry(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    seen: &rustix::fs::Stat,
+    mode: u32,
+) -> Result<(), rustix::io::Errno> {
+    use std::os::fd::AsRawFd;
+    let entry = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let now = rustix::fs::fstat(&entry)?;
+    let kind = |stat: &rustix::fs::Stat| rustix::fs::FileType::from_raw_mode(stat.st_mode);
+    if now.st_dev != seen.st_dev
+        || now.st_ino != seen.st_ino
+        || kind(&now) != kind(seen)
+        || kind(&now) == rustix::fs::FileType::Symlink
+    {
+        return Err(rustix::io::Errno::XDEV);
+    }
+    // A descriptor opened with `O_PATH` is changed through its name
+    // under `/proc`, which is the open file and never a path looked up
+    // again.
+    rustix::fs::chmod(
+        format!("/proc/self/fd/{}", entry.as_raw_fd()),
+        Mode::from_bits_truncate(mode),
+    )
+}
+
+/// Calls `each` for every entry beneath `dir` with the directory that
+/// holds it, its name and what `statat` saw of it, a directory before
+/// what it holds when `each` answers `true` for it. No link is followed.
+fn beneath(
+    dir: BorrowedFd<'_>,
+    depth: u32,
+    each: &mut dyn FnMut(BorrowedFd<'_>, &OsStr, &rustix::fs::Stat) -> Result<bool, Refusal>,
+) -> Result<(), Refusal> {
+    use std::os::unix::ffi::OsStrExt;
+    if depth > SHARED_DEPTH {
+        return Err(Refusal::new("", "the tree is deeper than any walk goes"));
+    }
+    let list = rustix::fs::Dir::read_from(dir).map_err(|e| {
+        Refusal::new("", format!("a directory cannot be read: {e}")).of(RefusalKind::of_errno(e))
+    })?;
+    for entry in list {
+        let entry = entry.map_err(|e| {
+            Refusal::new("", format!("a directory cannot be read: {e}"))
+                .of(RefusalKind::of_errno(e))
+        })?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let name = OsStr::from_bytes(name);
+        let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => return Err(refused("cannot be looked at", name, e)),
+        };
+        if !each(dir, name, &stat)? {
+            continue;
+        }
+        let child = rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC
+                | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .map_err(|e| refused("cannot be opened", name, e))?;
+        beneath(child.as_fd(), depth + 1, each)?;
+    }
+    Ok(())
+}
+
+fn is_dir(stat: &rustix::fs::Stat) -> bool {
+    rustix::fs::FileType::from_raw_mode(stat.st_mode).is_dir()
+}
+
+/// Finishes an environment that a build wrote on a shared volume (stage
+/// 6, §5): the tree whose top is open as `tree`, a directory of the
+/// volume that the Hub made and that this process, the build's user, has
+/// mounted.
+///
+/// On such a volume nothing depends on who owns a file: the Hub and
+/// every pod share one group, the Hub removes directories itself, and an
+/// environment is read-only where it is mounted read-only. So the tree
+/// is not made the caller's own, as [`What::Environment`] makes it; the
+/// top stays the Hub's. In this order:
+///
+/// 1.  The names of `remove` directly in the tree (the build's scratch)
+///     are removed.
+/// 2.  Every directory beneath the top is given [`SHARED_DIR_MODE`]: its
+///     writer's and the group's, so that the check can enter it and the
+///     Hub can remove it. A volume whose top has the set-group-id bit
+///     gives it to every directory made beneath; it is cleared here, and
+///     only on directories, since the tree rules refuse the bit.
+/// 3.  Stage 1's checks: the tree rules and the limits ([`walk::check`]).
+/// 4.  Every regular file loses its write bits and gains the group's
+///     read bit (and its execute bit where the writer had one).
+///
+/// Nothing but this process may write to the tree meanwhile: the Hub asks
+/// only after the cluster reported the build's container as terminated
+/// (C31). A tree that is refused is left as it is; the Hub removes it.
+pub fn finish_shared(
+    tree: BorrowedFd<'_>,
+    remove: &[&OsStr],
+    limits: Limits,
+) -> Result<Done, Refusal> {
+    for name in remove {
+        walk::remove(tree, name).map_err(|e| {
+            Refusal::new(
+                crate::names::show(crate::names::os(name)),
+                format!("the build's scratch cannot be removed: {e}"),
+            )
+            .of(RefusalKind::Io)
+        })?;
+    }
+    beneath(tree, 1, &mut |dir, name, stat| {
+        if !is_dir(stat) {
+            return Ok(false);
+        }
+        if stat.st_mode & 0o7777 != SHARED_DIR_MODE {
+            chmod_entry(dir, name, stat, SHARED_DIR_MODE)
+                .map_err(|e| refused("cannot be given the directory's mode", name, e))?;
+        }
+        Ok(true)
+    })?;
+    let summary = walk::check(tree, limits)?;
+    beneath(tree, 1, &mut |dir, name, stat| {
+        if is_dir(stat) {
+            return Ok(true);
+        }
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() {
+            let mode = if stat.st_mode & 0o100 == 0 {
+                0o440
+            } else {
+                0o550
+            };
+            if stat.st_mode & 0o7777 != mode {
+                chmod_entry(dir, name, stat, mode)
+                    .map_err(|e| refused("cannot be made read-only", name, e))?;
+            }
+        }
+        Ok(false)
+    })?;
+    Ok(Done {
+        summary,
+        files: Vec::new(),
+    })
+}
+
 /// The word that tells what a refusal is, for the answer of `finish`
 /// (`code`): `content`, `limit`, `io` or `no_space`.
 pub fn code(kind: RefusalKind) -> &'static str {
@@ -183,6 +362,51 @@ mod tests {
     fn run(dir: &Path, limits: Limits) -> Result<Done, Refusal> {
         let parent = open_tree(dir).unwrap();
         finish_in(parent.as_fd(), OsStr::new("out"), What::Run, limits)
+    }
+
+    #[test]
+    fn an_environment_on_a_shared_volume_is_checked_and_left_removable() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join("env");
+        std::fs::create_dir_all(env.join("lib/deep")).unwrap();
+        std::fs::create_dir_all(env.join(".scratch/cache")).unwrap();
+        std::fs::write(env.join(".scratch/cache/x"), b"scratch").unwrap();
+        std::fs::write(env.join("lib/a.py"), b"hello").unwrap();
+        std::fs::write(env.join("lib/run"), b"#!").unwrap();
+        // What a volume with a set-group-id top gives every directory,
+        // and a writer that took the group's rights away.
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set(&env.join("lib/run"), 0o700);
+        set(&env.join("lib/a.py"), 0o600);
+        set(&env.join("lib/deep"), 0o2700);
+        set(&env.join("lib"), 0o2770);
+        let top = open_tree(&env).unwrap();
+        let done = finish_shared(top.as_fd(), &[OsStr::new(".scratch")], LIMITS).unwrap();
+        assert_eq!(done.summary.files, 2);
+        assert_eq!(done.summary.bytes, 7);
+        assert!(!env.join(".scratch").exists());
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&env.join("lib")), 0o770);
+        assert_eq!(mode(&env.join("lib/deep")), 0o770);
+        assert_eq!(mode(&env.join("lib/a.py")), 0o440);
+        assert_eq!(mode(&env.join("lib/run")), 0o550);
+        // A set-user-id file is refused by stage 1's rules, and the tree
+        // is left for the Hub to remove.
+        std::fs::write(env.join("lib/su"), b"x").unwrap();
+        set(&env.join("lib/su"), 0o4755);
+        let refused = finish_shared(top.as_fd(), &[], LIMITS).unwrap_err();
+        assert!(refused.reason.contains("set-user-id"), "{refused}");
+        assert!(env.join("lib/su").exists());
+        // A limit is a limit.
+        std::fs::remove_file(env.join("lib/su")).unwrap();
+        let small = Limits {
+            max_bytes: 3,
+            ..LIMITS
+        };
+        let refused = finish_shared(top.as_fd(), &[], small).unwrap_err();
+        assert_eq!(refused.kind, RefusalKind::Limit);
     }
 
     #[test]
@@ -368,5 +592,56 @@ mod tests {
         assert_eq!(code(RefusalKind::Limit), "limit");
         assert_eq!(code(RefusalKind::Io), "io");
         assert_eq!(code(RefusalKind::NoSpace), "no_space");
+    }
+
+    /// L4: a mode is given to the entry that was looked at and to
+    /// nothing else. A name swapped for a link after the look is refused
+    /// and what the link points to keeps its mode; so is a name swapped
+    /// for another file.
+    #[test]
+    fn a_mode_is_given_to_the_entry_seen_and_never_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        std::fs::create_dir(&top).unwrap();
+        let aside = dir.path().join("aside");
+        std::fs::write(&aside, b"x").unwrap();
+        std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(top.join("file"), b"x").unwrap();
+        std::fs::create_dir(top.join("sub")).unwrap();
+        let fd = open_tree(&top).unwrap();
+        let mode = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+        let look = |name: &str| {
+            rustix::fs::statat(&fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).unwrap()
+        };
+        // The entry that was seen: a file and a directory.
+        let seen = look("file");
+        chmod_entry(fd.as_fd(), OsStr::new("file"), &seen, 0o640).unwrap();
+        assert_eq!(mode(&top.join("file")), 0o640);
+        let seen_dir = look("sub");
+        chmod_entry(fd.as_fd(), OsStr::new("sub"), &seen_dir, 0o2770).unwrap();
+        assert_eq!(mode(&top.join("sub")), 0o2770);
+        // Swapped for a link to a file outside after the look.
+        std::fs::remove_file(top.join("file")).unwrap();
+        symlink(&aside, top.join("file")).unwrap();
+        assert_eq!(
+            chmod_entry(fd.as_fd(), OsStr::new("file"), &seen, 0o666),
+            Err(rustix::io::Errno::XDEV)
+        );
+        assert_eq!(mode(&aside), 0o600);
+        // A link that was seen as one is not changed either.
+        let seen_link = look("file");
+        assert!(chmod_entry(fd.as_fd(), OsStr::new("file"), &seen_link, 0o666).is_err());
+        assert_eq!(mode(&aside), 0o600);
+        // Swapped for another file.
+        std::fs::remove_file(top.join("file")).unwrap();
+        std::fs::write(top.join("file"), b"other").unwrap();
+        std::fs::set_permissions(top.join("file"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        let swapped = chmod_entry(fd.as_fd(), OsStr::new("file"), &seen, 0o666);
+        // The same inode number can be given again to the new file; then
+        // it is the file of that name and is changed.
+        if look("file").st_ino != seen.st_ino {
+            assert_eq!(swapped, Err(rustix::io::Errno::XDEV));
+            assert_eq!(mode(&top.join("file")), 0o600);
+        }
     }
 }
