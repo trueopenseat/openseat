@@ -1507,9 +1507,20 @@ impl Shared {
             Ok(Some(pod)) => {
                 match differs_from(self.cluster.as_ref(), &pod, row.pod_uid.as_deref(), &sent) {
                     Some(d) => Compared::Differs(why(reason::POD_MUTATED, d)),
-                    // C58: the image the node runs is the one examined.
+                    // C58: the image the node runs is the one examined. A
+                    // status that names no image yet says nothing of it:
+                    // the connection is not used, and it is asked again,
+                    // as a start waits for it.
                     None => match sent.expected.image_changed(pod.image_id.as_deref()) {
                         Some(d) => Compared::Differs(why(reason::IMAGE_CHANGED, d)),
+                        None if sent.expected.image_id.is_some()
+                            && pod.image_id.is_none()
+                            && pod.terminated.is_none() =>
+                        {
+                            Compared::Unknown(
+                                "the node does not say which image the application runs".to_owned(),
+                            )
+                        }
                         None => Compared::Same,
                     },
                 }

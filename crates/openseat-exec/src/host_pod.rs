@@ -80,6 +80,9 @@ pub struct Faults {
     /// The status of a pod does not show the end of its application: the
     /// cluster has not seen it yet.
     pub hide_exits: bool,
+    /// The image id every pod's status names for its application (C58):
+    /// a host pod has no image, and names none unless told to.
+    pub image_id: Option<String>,
 }
 
 struct Entry {
@@ -519,7 +522,11 @@ impl Cluster for HostPodCluster {
             if s.faults.hide_pods {
                 return Ok(None);
             }
-            Ok(s.pods.get(name).map(|e| e.pod.clone()))
+            Ok(s.pods.get(name).map(|e| {
+                let mut pod = e.pod.clone();
+                pod.image_id = s.faults.image_id.clone();
+                pod
+            }))
         })
     }
 

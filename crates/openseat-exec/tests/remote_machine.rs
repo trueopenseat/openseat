@@ -2283,3 +2283,121 @@ async fn an_agent_that_is_always_ahead_is_asked_again_only_after_the_wait() {
     assert!(raised >= 2 && raised <= n, "{raised} raises, {n} refusals");
     f.cluster.vanish(&pod_name(id.as_str()));
 }
+
+const IMAGE_A: &str = "sha256:b116e1f5a0c9d4e2a7b3c8d6e5f40112233445566778899aabbccddeeff00112";
+const IMAGE_B: &str = "sha256:c227e1f5a0c9d4e2a7b3c8d6e5f40112233445566778899aabbccddeeff00112";
+
+fn name_image(f: &Fixture, id: Option<&str>) {
+    let mut faults = f.cluster.faults();
+    faults.image_id = id.map(str::to_owned);
+    f.cluster.set_faults(faults);
+}
+
+/// [C58] A start whose plan expects an image id waits until the node
+/// names the image its application runs, and sends the environment only
+/// then; a node that names another image is `backend.image_changed`, and
+/// one that never names any is no start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_for_the_image_id_and_refuses_another_image() {
+    let f = fixture!();
+    let a = f.backend_with(|c| c.startup_timeout = Duration::from_secs(20));
+    let planned = |spec: &openseat_types::spec::InstanceSpec| {
+        let mut plan = a.pod_plan(spec);
+        plan.expected.image_id = Some(IMAGE_A.to_owned());
+        plan
+    };
+
+    // The node names the image a while after the pod runs.
+    let wait = Duration::from_millis(600);
+    let cluster = f.cluster.clone();
+    let named = tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        let mut faults = cluster.faults();
+        faults.image_id = Some(IMAGE_A.to_owned());
+        cluster.set_faults(faults);
+    });
+    let spec = f.harness.spec(&[]);
+    let began = Instant::now();
+    a.remote()
+        .start(&spec, planned(&spec))
+        .await
+        .expect("it starts once the image is named");
+    assert!(began.elapsed() >= wait, "it waited for the image's id");
+    named.await.unwrap();
+    let first = InstanceRef::new(spec.instance_id.clone());
+    wait_ready(&a, &first, READY).await;
+
+    // Another image under the same reference: stopped before the
+    // environment, and no crash of the application.
+    name_image(&f, Some(IMAGE_B));
+    let spec = f.harness.spec(&[]);
+    let error = a.remote().start(&spec, planned(&spec)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendImageChanged, "{error}");
+    assert!(error.message.contains("sha256:c227"), "{error}");
+    assert!(!reason::counts_as_crash(reason::IMAGE_CHANGED));
+    let row = row_of(&f, &spec.instance_id);
+    assert_eq!(row.reason.as_deref(), Some(reason::IMAGE_CHANGED));
+    assert_eq!(
+        f.cluster.pods().len(),
+        1,
+        "the pod of the other image is deleted"
+    );
+
+    // A node that never names the image: not started, and not trusted.
+    name_image(&f, None);
+    let hurried = f.backend_with(|c| c.startup_timeout = Duration::from_secs(2));
+    let spec = f.harness.spec(&[]);
+    let error = hurried
+        .remote()
+        .start(&spec, planned(&spec))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendRuntimeUnavailable, "{error}");
+    assert!(error.message.contains("did not say which image"), "{error}");
+    name_image(&f, Some(IMAGE_A));
+    a.stop(&first, Duration::from_secs(5)).await.unwrap();
+}
+
+/// [C58] On a reconnection the pod is compared again, its image too: a
+/// status that names no image is no answer, so the connection is not
+/// used and the pod is asked again; when the node then names another
+/// image, the instance is ended as `backend.image_changed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reconnection_waits_for_the_image_id_too() {
+    let f = fixture!();
+    let a = f.backend();
+    name_image(&f, Some(IMAGE_A));
+    let spec = f.harness.spec(&[]);
+    let mut plan = a.pod_plan(&spec);
+    plan.expected.image_id = Some(IMAGE_A.to_owned());
+    a.remote().start(&spec, plan).await.expect("start");
+    let id = spec.instance_id.clone();
+    wait_ready(&a, &InstanceRef::new(id.clone()), READY).await;
+    drop(a);
+
+    // The Hub starts again while the node names no image for the pod.
+    name_image(&f, None);
+    let b = f.backend();
+    b.remote().settle().await.expect("settle");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let row = row_of(&f, &id);
+    assert_ne!(
+        row.state,
+        RemoteState::Closed,
+        "nothing was decided: {row:?}"
+    );
+    assert_eq!(f.cluster.pods().len(), 1);
+    // The node names another image: the pod is not the one examined.
+    name_image(&f, Some(IMAGE_B));
+    until(READY, "the row is closed", || async {
+        row_of(&f, &id).state == RemoteState::Closed
+    })
+    .await;
+    let row = row_of(&f, &id);
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(reason::IMAGE_CHANGED),
+        "{row:?}"
+    );
+    assert!(f.cluster.pods().is_empty());
+}
