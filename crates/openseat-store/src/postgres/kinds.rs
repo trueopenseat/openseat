@@ -593,6 +593,7 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("take_remote_instance", Kind::R, Guard::None),
     ("delete_ended_remote_instances", Kind::R, Guard::None),
     ("set_member_pod", Kind::R, Guard::None),
+    ("set_remote_sweep", Kind::R, Guard::None),
     // placement.rs: every decision about a space's entries is made under
     // the lock of the space's placement row, made if absent (C84, C99).
     (

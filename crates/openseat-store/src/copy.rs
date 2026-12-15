@@ -100,8 +100,10 @@ impl TableSpec {
 /// rows, the pods that still run are pods with no row for the Hub that
 /// starts on the target: it does not find them again, and none is deleted
 /// until the operator decides (C35: the sweep of such pods is off after a
-/// move).
-pub const NOT_COPIED: [&str; 11] = [
+/// move). For the same reason what a backend records of that sweep stays
+/// behind (6.1-D1): the mark of a clean stop and the operator's word are
+/// about the source's rows.
+pub const NOT_COPIED: [&str; 12] = [
     "bound_instances",
     "cache_claims",
     "environment_builds",
@@ -111,6 +113,7 @@ pub const NOT_COPIED: [&str; 11] = [
     "nodes",
     "placement_entries",
     "remote_instances",
+    "remote_sweeps",
     "schema_migrations",
     "space_placement",
 ];

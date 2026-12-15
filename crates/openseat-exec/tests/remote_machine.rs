@@ -1623,7 +1623,7 @@ async fn a_stop_beside_a_start_leaves_a_closed_row_and_no_pod() {
 /// start follows from the code: a wrong architecture at first contact is
 /// an unusable image, with what was seen kept beside the code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_wrong_architecture_at_first_contact_is_an_unusable_image() {
+async fn a_wrong_architecture_at_first_contact_is_the_wrong_platform() {
     let f = fixture!();
     let b = f.backend();
     let spec = f.harness.spec(&[]);
@@ -1631,7 +1631,7 @@ async fn a_wrong_architecture_at_first_contact_is_an_unusable_image() {
     let mut plan = b.pod_plan(&spec);
     plan.expected.architecture = Some("an-architecture-no-node-has".to_owned());
     let err = b.remote().start(&spec, plan).await.expect_err("refused");
-    assert_eq!(err.code, ErrorCode::BackendImageUnusable, "{err}");
+    assert_eq!(err.code, ErrorCode::BackendImageWrongPlatform, "{err}");
     assert!(
         err.to_string().contains(reason::IMAGE_WRONG_PLATFORM),
         "{err}"

@@ -83,10 +83,26 @@ pub struct Sent {
     pub expected: Expected,
 }
 
+/// The most text a row keeps of what was sent: the largest pod the Hub
+/// asks for (§2 "Sizes") and, beside it, what its agent must report.
+pub const SENT_MAX_BYTES: usize = crate::kubernetes::pod::POD_MAX_BYTES + 64 * 1024;
+
 impl Sent {
     /// The text a row holds: JSON, with every object's names in order.
-    pub fn to_text(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+    /// `Err` when it cannot be written or is larger than
+    /// [`SENT_MAX_BYTES`]: such a pod is not made, since its row could
+    /// not say what was sent.
+    pub fn to_text(&self) -> Result<String, String> {
+        let text = serde_json::to_string(self)
+            .map_err(|e| format!("the pod that would be sent cannot be recorded: {e}"))?;
+        if text.len() > SENT_MAX_BYTES {
+            return Err(format!(
+                "the pod that would be sent is {} bytes with what its agent must report; a \
+                 row keeps at most {SENT_MAX_BYTES}",
+                text.len()
+            ));
+        }
+        Ok(text)
     }
 
     /// The record of a row. `Err` says why there is none to compare

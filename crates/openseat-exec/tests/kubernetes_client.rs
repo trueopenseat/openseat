@@ -490,7 +490,8 @@ async fn settings_that_changed_since_a_pod_was_made_do_not_make_it_differ() {
         pod: before.planned(&plan).unwrap(),
         expected: plan.expected.clone(),
     }
-    .to_text();
+    .to_text()
+    .unwrap();
     let sent = Sent::of_row(Some(&record)).unwrap();
     before.create(&plan, &sent.pod).await.unwrap();
     // What was sent is what the row holds, to the byte.
@@ -537,7 +538,8 @@ async fn a_changed_authority_argument_is_a_difference_also_for_a_pod_found_again
         pod: first.planned(&plan).unwrap(),
         expected: plan.expected.clone(),
     }
-    .to_text();
+    .to_text()
+    .unwrap();
     // The first Hub sent the pod and stopped before it compared the
     // answer. The next one has the row, and whatever authorities the Hub
     // has by then: they are not what the pod was sent with.
@@ -827,6 +829,56 @@ async fn an_answer_is_read_up_to_its_bound_and_a_page_too_large_is_asked_for_in_
     let cfg = config(&api);
     assert_eq!(cfg.max_object, 4 * 1024 * 1024);
     assert_eq!(cfg.max_page, 32 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn a_list_whose_pages_were_halved_may_have_as_many_more_pages() {
+    // A pod's events are read in at most two pages of the configured
+    // size. Seven events of about 3 kB each, in pages of at most 8 kB:
+    // the page of 8 is halved twice, and the four pages of 2 that follow
+    // are no more than two pages of 8 would have held.
+    let big = |number: usize| {
+        let mut item = member(number);
+        item["metadata"]["annotations"]["example.com/padding"] = json!("x".repeat(1024));
+        item
+    };
+    let one = big(1).to_string().len();
+    let api = Api::plain(move |asked, _| {
+        let limit: usize = asked.query("limit").unwrap().parse().unwrap();
+        let from: usize = asked.query("continue").map_or(1, |c| c.parse().unwrap());
+        let until = (from + limit).min(8);
+        let items: Vec<Value> = (from..until).map(big).collect();
+        let next = (until < 8).then(|| until.to_string());
+        Reply::Json(
+            200,
+            pod_page(&items, "9000", next.as_deref(), None).to_string(),
+        )
+    })
+    .await;
+    let client = ApiClient::new(ApiConfig {
+        page: 8,
+        max_page: one * 2 + one / 2,
+        ..config(&api)
+    });
+    let listed = client.pod_events("openseat-pod-i-0001", "uid-1").await.unwrap();
+    assert!(listed.complete, "{:?}", listed.why);
+    assert_eq!((listed.items.len(), listed.pages), (7, 4));
+    // The cap still holds for what is read: with pages of one item, two
+    // pages of 8 are 16 pages, and a list that never ends is cut there.
+    let endless = Api::plain(move |asked, _| {
+        let limit: usize = asked.query("limit").unwrap().parse().unwrap();
+        let items: Vec<Value> = (0..limit).map(big).collect();
+        Reply::Json(200, pod_page(&items, "9000", Some("more"), None).to_string())
+    })
+    .await;
+    let client = ApiClient::new(ApiConfig {
+        page: 8,
+        max_page: one + one / 2,
+        ..config(&endless)
+    });
+    let listed = client.pod_events("openseat-pod-i-0001", "uid-1").await.unwrap();
+    assert!(!listed.complete);
+    assert_eq!(listed.pages, 16);
 }
 
 #[tokio::test]
@@ -1139,6 +1191,39 @@ async fn after_an_api_restart_the_watch_restarts_from_a_list_and_closes_nothing_
     );
     let last = asked.iter().rfind(|a| is_watch(a)).unwrap();
     assert_eq!(last.query("resourceVersion").as_deref(), Some("9050"));
+}
+
+#[tokio::test]
+async fn a_watch_that_ends_at_its_time_limit_starts_the_count_of_failures_over() {
+    let error = || {
+        Reply::Lines(vec![
+            json!({"type": "ERROR", "object": {"kind": "Status", "status": "Failure", "reason": "InternalError", "message": "etcdserver: request timed out", "code": 500}}).to_string(),
+        ])
+    };
+    let watches = Arc::new(AtomicUsize::new(0));
+    let counted = watches.clone();
+    let api = Api::plain(move |asked, _| {
+        if !is_watch(asked) {
+            return Reply::Json(200, pod_page(&[member(1)], "100", None, None).to_string());
+        }
+        match counted.fetch_add(1, Ordering::SeqCst) {
+            // Two failures, a watch that ends as the API ends one at its
+            // time limit with nothing in it, and two failures more: never
+            // three in a row.
+            0 | 1 | 3 | 4 => error(),
+            2 => Reply::Lines(Vec::new()),
+            _ => Reply::LinesThenSilence(vec![event("MODIFIED", &versioned(member(1), "101"))]),
+        }
+    })
+    .await;
+    let cluster = cluster(&api);
+    let mut watch = cluster.watch("inst-1", "k8s");
+    assert!(matches!(watch.next().await, WatchStep::Listed(_)));
+    for _ in 0..4 {
+        assert!(matches!(watch.next().await, WatchStep::Unknown(_)));
+    }
+    assert!(matches!(watch.next().await, WatchStep::Changed(_)));
+    assert_eq!(watch.lists(), 1, "a clean end between failures is no third failure");
 }
 
 #[tokio::test]

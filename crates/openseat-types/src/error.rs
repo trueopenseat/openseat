@@ -241,6 +241,21 @@ codes! {
     BackendRuntimeUnavailable => "backend.runtime_unavailable", Some(503), Operator;
     BackendRuntimeRefused => "backend.runtime_refused", None, Operator;
     BackendUidsExhausted => "backend.uids_exhausted", Some(409), Operator;
+    // Stage 6, the `kubernetes` kind: why a pod did not start or was ended
+    // (design §6). `backend.image_missing` and `backend.runtime_unavailable`
+    // are the kind's too.
+    BackendNoCapacity => "backend.no_capacity", Some(503), Operator;
+    BackendForbidden => "backend.forbidden", Some(503), Operator;
+    BackendPodMutated => "backend.pod_mutated", Some(503), Operator;
+    BackendImageWrongPlatform => "backend.image_wrong_platform", Some(409), Operator;
+    BackendImageChanged => "backend.image_changed", Some(409), Operator;
+    BackendVolumeMismatch => "backend.volume_mismatch", Some(503), Operator;
+    BackendListenerExposed => "backend.listener_exposed", Some(409), Bundle;
+    BackendPodEvicted => "backend.pod_evicted", Some(503), Operator;
+    BackendPodGone => "backend.pod_gone", Some(503), Operator;
+    BackendStartInterrupted => "backend.start_interrupted", Some(503), Operator;
+    BackendAuthorityRotated => "backend.authority_rotated", Some(503), Operator;
+    BackendEpochAhead => "backend.epoch_ahead", Some(503), Operator;
     // A route of this API that a later piece builds (C125(8)).
     RequestNotBuilt => "request.not_built", Some(501), Hub;
     // Stage 5, milestone 5.2: the nodes of a cluster. The first three are
@@ -496,6 +511,26 @@ mod tests {
             assert_eq!(code.http_status(), status, "{code}");
             assert_eq!(code.fault(), Fault::Operator, "{code}");
         }
+        // Stage 6, §6: every reason is the operator's to act on, but a
+        // listener the application opened.
+        for (code, status) in [
+            (BackendNoCapacity, Some(503)),
+            (BackendForbidden, Some(503)),
+            (BackendPodMutated, Some(503)),
+            (BackendImageWrongPlatform, Some(409)),
+            (BackendImageChanged, Some(409)),
+            (BackendVolumeMismatch, Some(503)),
+            (BackendPodEvicted, Some(503)),
+            (BackendPodGone, Some(503)),
+            (BackendStartInterrupted, Some(503)),
+            (BackendAuthorityRotated, Some(503)),
+            (BackendEpochAhead, Some(503)),
+        ] {
+            assert_eq!(code.http_status(), status, "{code}");
+            assert_eq!(code.fault(), Fault::Operator, "{code}");
+        }
+        assert_eq!(BackendListenerExposed.http_status(), Some(409));
+        assert_eq!(BackendListenerExposed.fault(), Fault::Bundle);
         assert_eq!(RequestNotBuilt.http_status(), Some(501));
         assert_eq!(RequestNotBuilt.fault(), Fault::Hub);
     }

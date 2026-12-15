@@ -16,7 +16,10 @@ pub trait RemoteRecords: Send + Sync + 'static {
     fn insert<'a>(&'a self, row: &'a RemoteInstance) -> BoxFuture<'a, Result<bool>>;
     fn get<'a>(&'a self, id: &'a InstanceId) -> BoxFuture<'a, Result<Option<RemoteInstance>>>;
     /// Every row of the backend (of every backend with `None`), the open
-    /// ones only with `open_only`, whichever member holds it.
+    /// ones only with `open_only`, whichever member holds it. A listed
+    /// row is without `sent_pod`, which is large and which no listing
+    /// needs: whoever compares a pod with what was sent reads its row
+    /// with [`RemoteRecords::get`].
     fn list<'a>(
         &'a self,
         backend: Option<&'a str>,
@@ -157,6 +160,10 @@ mod mem {
                     .into_iter()
                     .filter(|r| backend.is_none_or(|b| r.backend == b))
                     .filter(|r| !open_only || r.state != RemoteState::Closed)
+                    .map(|mut r| {
+                        r.sent_pod = None;
+                        r
+                    })
                     .collect())
             })
         }

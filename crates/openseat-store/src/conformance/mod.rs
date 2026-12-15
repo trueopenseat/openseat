@@ -565,6 +565,7 @@ where
     )
     .await;
     boxed(remote::a_member_s_pod_is_one_row, &open().await).await;
+    boxed(remote::a_backend_s_sweep_is_one_row, &open().await).await;
     boxed(
         remote::each_change_has_its_condition_and_a_closed_row_is_final,
         &open().await,

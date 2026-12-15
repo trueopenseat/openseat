@@ -484,7 +484,7 @@ fn schema_version(db: &TestDatabase) -> i64 {
 fn back_to_the_release_before(db: &TestDatabase) {
     as_administrator(
         db,
-        "DROP TABLE member_pods;
+        "DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
          DROP INDEX remote_instances_ended;
          DROP INDEX remote_instances_holder;
          DROP TABLE remote_instances;

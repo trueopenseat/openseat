@@ -1,7 +1,9 @@
 //! The rows of a remote kind (stage 6, piece 6.1-B; §6, C32, C33).
 
 use super::T0;
-use crate::model::{MemberPod, RemoteChange, RemoteInstance, RemoteKind, RemoteState};
+use crate::model::{
+    MemberPod, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep,
+};
 use crate::repo::Store;
 use openseat_types::id::{InstanceId, SpaceId, VersionId};
 
@@ -425,6 +427,15 @@ pub async fn rows_are_listed_and_ended_rows_go_by_age<S: Store>(store: &S) {
         ids(store.remote_instances(None, true).await.unwrap()),
         [a.id.clone(), b.id.clone(), c.id.clone()]
     );
+    // A listed row is the stored one without `sent_pod`, which only the
+    // read of one row gives.
+    assert!(a.sent_pod.is_some(), "the case's rows say what was sent");
+    for listed in store.remote_instances(None, true).await.unwrap() {
+        let mut one = store.remote_instance(&listed.id).await.unwrap().unwrap();
+        assert!(one.sent_pod.is_some() && listed.sent_pod.is_none());
+        one.sent_pod = None;
+        assert_eq!(listed, one);
+    }
     assert_eq!(
         ids(store.remote_instances(Some("k1"), true).await.unwrap()),
         [a.id.clone(), c.id.clone()]
@@ -491,4 +502,25 @@ pub async fn two_takes_at_once_have_one_winner<S: Store + Clone + 'static>(store
         won += usize::from(task.await.unwrap());
     }
     assert_eq!(won, 1, "one epoch is taken once");
+}
+
+/// What a backend records of the sweep of pods without a row (C35): one
+/// row for each backend, replaced as it changes.
+pub async fn a_backend_s_sweep_is_one_row<S: Store>(store: &S) {
+    assert_eq!(store.remote_sweep("k1").await.unwrap(), None);
+    let mut row = RemoteSweep {
+        backend: "k1".to_owned(),
+        clean_stop: Some("mark-1".to_owned()),
+        allowed: false,
+        left: Vec::new(),
+    };
+    store.set_remote_sweep(&row).await.unwrap();
+    assert_eq!(store.remote_sweep("k1").await.unwrap(), Some(row.clone()));
+    row.clean_stop = None;
+    row.allowed = true;
+    row.left = vec!["uid-a".to_owned(), "uid-b".to_owned()];
+    store.set_remote_sweep(&row).await.unwrap();
+    assert_eq!(store.remote_sweep("k1").await.unwrap(), Some(row));
+    // Another backend's row is its own.
+    assert_eq!(store.remote_sweep("k2").await.unwrap(), None);
 }

@@ -141,20 +141,25 @@ impl Dir {
     ///
     /// * a bundle and a space's data: service and run pods;
     /// * a finished environment: every kind; under its build name, the
-    ///   build pod that makes it and no other;
+    ///   build pod that makes it, and a maintenance pod;
     /// * a run's working copy and output: run pods;
     /// * a log: any kind's agent, a build's log in a build pod and a
     ///   run's in a run pod.
     ///
     /// A maintenance pod is §5's one exception: it is made to remove what
-    /// the Hub cannot, or to finish a run whose agent died (C40, C30), and
-    /// has a space's data or a run's two directories.
+    /// the Hub cannot, or to do the finishing checks when the agent of a
+    /// build or a run does not answer (C40, C30). So it has a space's
+    /// data, a run's two directories, or an environment's build tree
+    /// `envs/<key>.<claim>`, read-write: a file there that the Hub cannot
+    /// remove is removed by it, and a build whose agent died is checked
+    /// by it.
     pub fn mounted_by(self, kind: PodKind) -> bool {
         use PodKind::{Build, Maintenance, Run, Service};
         match self {
             Dir::Bundle => matches!(kind, Service | Run),
             Dir::Environment | Dir::InstanceLog => true,
-            Dir::EnvironmentBuild | Dir::BuildLog => kind == Build,
+            Dir::EnvironmentBuild => matches!(kind, Build | Maintenance),
+            Dir::BuildLog => kind == Build,
             Dir::SpaceData => matches!(kind, Service | Run | Maintenance),
             Dir::RunLog => kind == Run,
             Dir::RunWork | Dir::RunOutput => matches!(kind, Run | Maintenance),
@@ -210,7 +215,8 @@ impl Mount {
     }
 
     /// `envs/<key>.<claim>`: an environment under its build name,
-    /// read-write. Only a build pod may have it.
+    /// read-write. Only a build pod may have it, and a maintenance pod
+    /// that removes or checks what the build left (§5).
     pub fn environment_build(key: &str, claim: &str, path: &Path) -> Mount {
         let sub = format!("envs/{key}.{claim}");
         Mount::new(Dir::EnvironmentBuild, sub, &[key, claim], path, true, false)

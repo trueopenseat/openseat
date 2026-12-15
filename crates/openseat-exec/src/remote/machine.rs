@@ -168,16 +168,75 @@ pub struct RemoteConfig {
     pub started_wait: Duration,
     /// How long a message to an agent that changes its trust waits.
     pub request_timeout: Duration,
-    /// Whether pods with the Hub's labels and no row are deleted. Off:
-    /// C35 allows that deletion only behind a gate this piece does not
-    /// build (the database's record of its last clean stop matches, and
-    /// the first complete list after the start finds a row for every pod
-    /// that names this Hub as holder), and after a restore, a move or a
-    /// hand-copied database file the rows of running pods are missing.
-    /// Piece 6.1-D1 builds the gate and the operator's command
-    /// (`backend sweep --stop-unknown` or `--leave-unknown`) and is the
-    /// caller that turns this on; until then only tests do.
+    /// Whether this kind deletes pods with the Hub's labels and no row at
+    /// all. With it on, the deletion is still behind the gate of C35
+    /// ([`SweepGate`]), which is shut after every start until
+    /// [`RemoteConfig::sweep_start`] and the first complete list open it.
     pub sweep_orphans: bool,
+    /// What the database and the operator say of the sweep at this start
+    /// (C35). The default opens nothing.
+    pub sweep_start: SweepStart,
+}
+
+/// What a start knows of the sweep of pods without a row before it has
+/// listed any pod (C35). After a restore, a move or a hand-copied database
+/// file the rows of running pods are missing, and a hand copy leaves no
+/// mark; so nothing here is taken for granted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepStart {
+    /// The database's record of its last clean stop matches the one the
+    /// Hub that stopped left outside the database: this database is the
+    /// one that Hub wrote last.
+    pub clean_stop: bool,
+    /// The operator turned the sweep on for this start with `openseat-hub
+    /// backend sweep`, having stopped or left the pods that were unknown.
+    pub allowed: bool,
+    /// The UIDs of the pods the operator chose to leave: never deleted
+    /// for having no row.
+    pub left: Vec<String>,
+}
+
+/// A pod with the Hub's labels and no row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownPod {
+    pub name: String,
+    pub uid: String,
+}
+
+/// The gate before the one deletion that depends on a list (C35).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SweepGate {
+    /// No complete list was read since the start: nothing is known.
+    Waiting,
+    /// A pod with no row, by two complete lists, is deleted.
+    Open,
+    /// No pod is deleted for having no row, until the operator's command.
+    /// `unknown` are the pods the first complete list held without a row.
+    Shut {
+        why: String,
+        unknown: Vec<UnknownPod>,
+    },
+}
+
+/// The pods of a complete list that no row names, by pod name: what the
+/// gate judges and the operator's command lists. `rows` are the rows of
+/// the backend, the closed ones too; a pod the operator left is not
+/// unknown.
+pub fn unknown_pods(pods: &[Pod], rows: &[RemoteInstance], left: &[String]) -> Vec<UnknownPod> {
+    let named: std::collections::HashSet<String> = rows
+        .iter()
+        .map(|r| super::cluster::pod_name(r.id.as_str()))
+        .collect();
+    let mut unknown: Vec<UnknownPod> = pods
+        .iter()
+        .filter(|p| !named.contains(&p.name) && !left.contains(&p.uid))
+        .map(|p| UnknownPod {
+            name: p.name.clone(),
+            uid: p.uid.clone(),
+        })
+        .collect();
+    unknown.sort_by(|a, b| a.name.cmp(&b.name));
+    unknown
 }
 
 impl RemoteConfig {
@@ -202,6 +261,7 @@ impl RemoteConfig {
             started_wait: Duration::from_secs(10),
             request_timeout: Duration::from_secs(10),
             sweep_orphans: false,
+            sweep_start: SweepStart::default(),
         }
     }
 }
@@ -271,6 +331,12 @@ struct ConnState {
     superseded: bool,
     retiring: Vec<Arc<AgentLink>>,
     signal_refused: Option<String>,
+    /// When the connection in use was accepted; `None` once its end was
+    /// seen.
+    accepted_at: Option<Instant>,
+    /// Connections in a row that the agent accepted and that ended again
+    /// before they had lasted the first wait of C52.
+    short_lived: u32,
 }
 
 struct Conn {
@@ -302,15 +368,32 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The error a failed start or a lost instance is given: the code of the
-/// reason's nearest, and the reason first in the message.
+/// The error a failed start or a lost instance is given: the reason's
+/// own code (§6), and the reason first in the message. A stop that was
+/// asked for is the instance's own end.
 fn reason_error(why: &str, detail: &str) -> Error {
-    let code = match why {
+    Error::new(reason_code(why), format!("{why}: {detail}"))
+}
+
+/// The error code of a reason of §6. A reason is stored as its text; a
+/// text that is none of the reasons is the runtime's.
+pub fn reason_code(why: &str) -> ErrorCode {
+    match why {
+        reason::NO_CAPACITY => ErrorCode::BackendNoCapacity,
         reason::IMAGE_MISSING => ErrorCode::BackendImageMissing,
-        reason::IMAGE_WRONG_PLATFORM | reason::IMAGE_CHANGED => ErrorCode::BackendImageUnusable,
+        reason::FORBIDDEN => ErrorCode::BackendForbidden,
+        reason::POD_MUTATED => ErrorCode::BackendPodMutated,
+        reason::IMAGE_WRONG_PLATFORM => ErrorCode::BackendImageWrongPlatform,
+        reason::IMAGE_CHANGED => ErrorCode::BackendImageChanged,
+        reason::VOLUME_MISMATCH => ErrorCode::BackendVolumeMismatch,
+        reason::LISTENER_EXPOSED => ErrorCode::BackendListenerExposed,
+        reason::POD_EVICTED => ErrorCode::BackendPodEvicted,
+        reason::POD_GONE => ErrorCode::BackendPodGone,
+        reason::START_INTERRUPTED => ErrorCode::BackendStartInterrupted,
+        reason::AUTHORITY_ROTATED => ErrorCode::BackendAuthorityRotated,
+        reason::EPOCH_AHEAD => ErrorCode::BackendEpochAhead,
         _ => ErrorCode::BackendRuntimeUnavailable,
-    };
-    Error::new(code, format!("{why}: {detail}"))
+    }
 }
 
 struct Shared {
@@ -331,6 +414,7 @@ struct Shared {
     root: CancellationToken,
     nudge: Notify,
     orphans: Mutex<HashMap<String, (String, Instant)>>,
+    gate: Mutex<SweepGate>,
     /// Instances whose start is in this process's hands: only for these
     /// may the environment still be on its way.
     starting: Mutex<std::collections::HashSet<String>>,
@@ -382,6 +466,7 @@ impl Remote {
                 root: root.clone(),
                 nudge: Notify::new(),
                 orphans: Mutex::new(HashMap::new()),
+                gate: Mutex::new(SweepGate::Waiting),
                 starting: Mutex::new(std::collections::HashSet::new()),
                 crash: Mutex::new(None),
                 log_file: Box::new(log_file),
@@ -404,6 +489,11 @@ impl Remote {
 
     pub fn cluster(&self) -> &Arc<dyn Cluster> {
         &self.sh.cluster
+    }
+
+    /// The gate of the sweep of pods without a row, as it is now (C35).
+    pub fn sweep_gate(&self) -> SweepGate {
+        lock(&self.sh.gate).clone()
     }
 
     /// Makes the Hub stop at `point` of the next operation that reaches
@@ -650,8 +740,11 @@ impl Shared {
         }
         let conn = Arc::new(Conn {
             token: self.root.child_token(),
+            state: Mutex::new(ConnState {
+                accepted_at: first.as_ref().map(|_| Instant::now()),
+                ..ConnState::default()
+            }),
             link: watch::channel(first).0,
-            state: Mutex::new(ConnState::default()),
         });
         conns.insert(row.id.to_string(), conn.clone());
         drop(conns);
@@ -743,6 +836,14 @@ impl Shared {
                 break;
             }
             let cur = conn.link.borrow().clone().filter(|l| !l.is_closed());
+            if cur.is_none()
+                && let Some(wait) = self.wait_after_close(&conn)
+            {
+                // An agent that accepts a connection and ends it again is
+                // not connected to as fast as it does so (C52).
+                self.sleep(&conn, wait).await;
+                continue;
+            }
             let signing = self
                 .creds
                 .authorities()
@@ -835,6 +936,34 @@ impl Shared {
         }
     }
 
+    /// The end of the connection that was in use, seen once. One that
+    /// lasted at least the first wait of C52 was a connection, and is made
+    /// again at once. One that ended sooner was accepted and closed: the
+    /// first such is made again at once too, and each one after it in a
+    /// row waits as a refusal does, 5 s doubled up to 5 minutes, so that
+    /// an agent that accepts and closes is not asked without pause.
+    fn wait_after_close(&self, conn: &Conn) -> Option<Duration> {
+        let mut st = lock(&conn.state);
+        let accepted = st.accepted_at.take()?;
+        if accepted.elapsed() >= self.cfg.backoff_base {
+            st.short_lived = 0;
+            return None;
+        }
+        st.short_lived += 1;
+        if st.short_lived < 2 {
+            return None;
+        }
+        let wait = backoff(
+            self.cfg.backoff_base,
+            self.cfg.backoff_max,
+            st.short_lived - 1,
+        );
+        st.last_error =
+            Some("the agent closed the connection soon after it had accepted it".to_owned());
+        st.retry_at = Some(Instant::now() + wait);
+        Some(wait)
+    }
+
     fn wait_after_failure(&self, conn: &Conn) -> Duration {
         let mut st = lock(&conn.state);
         let wait = backoff(
@@ -916,9 +1045,32 @@ impl Shared {
                 // pod that is not the one that was sent is named as that,
                 // also when its start was interrupted before it was ever
                 // compared.
-                let accepted = if let Some(reason) = self.check_trust(row, link.report()) {
-                    Err(AcceptFailure::Reason(reason))
-                } else if let Some(reason) = self.compare_again(row, &link).await {
+                let compared = match self.check_trust(row, link.report()) {
+                    Some(reason) => Err(reason),
+                    None => match self.compare_again(row, &link).await {
+                        Compared::Same => Ok(()),
+                        Compared::Differs(reason) => Err(reason),
+                        // The cluster did not say what the pod is now:
+                        // the agent's word alone accepts nothing (C28).
+                        // Asked again after the wait.
+                        Compared::Unknown(e) => {
+                            link.close();
+                            let said = format!(
+                                "the pod could not be read to compare it, so the \
+                                 connection is not used: {e}"
+                            );
+                            return Err(self.refused(conn, &said));
+                        }
+                        // The agent answers and the cluster has no pod
+                        // of its name: the pod is going, or gone.
+                        Compared::Gone => {
+                            link.close();
+                            self.note(conn, &"the cluster has no pod of the instance's name");
+                            return Err(self.pod_gone(row).await);
+                        }
+                    },
+                };
+                let accepted = if let Err(reason) = compared {
                     Err(AcceptFailure::Reason(reason))
                 } else if interrupted {
                     Err(AcceptFailure::Reason(why(
@@ -934,6 +1086,7 @@ impl Shared {
                         st.generation += 1;
                         st.refusals = 0;
                         st.last_error = None;
+                        st.accepted_at = Some(Instant::now());
                         Ok(link)
                     }
                     Err(AcceptFailure::Reason(reason)) => {
@@ -985,22 +1138,30 @@ impl Shared {
                             .await,
                         Ok(None)
                     ) {
-                        let fresh = self.records.get(&row.id).await.ok().flatten();
-                        if let Some(r) = fresh
-                            && r.state != RemoteState::Closed
-                            && r.asked_at.is_some()
-                            && now_ms() - r.asked_at.unwrap_or(0)
-                                > self.cfg.no_pod_grace.as_millis() as i64
-                        {
-                            self.close_row(&r, &why(reason::POD_GONE, ""), None, None)
-                                .await;
-                            return Err(Stop::Fatal);
-                        }
+                        return Err(self.pod_gone(row).await);
                     }
                     Err(Stop::Retry)
                 }
             },
         }
+    }
+
+    /// A `get` by the pod's name answered that there is none (C35). A row
+    /// that asked for its pod longer ago than the grace is closed; a
+    /// younger one is looked at again after the wait, since a pod that was
+    /// just asked for may not be answered for yet.
+    async fn pod_gone(&self, row: &RemoteInstance) -> Stop {
+        let fresh = self.records.get(&row.id).await.ok().flatten();
+        if let Some(r) = fresh
+            && r.state != RemoteState::Closed
+            && r.asked_at.is_some()
+            && now_ms() - r.asked_at.unwrap_or(0) > self.cfg.no_pod_grace.as_millis() as i64
+        {
+            self.close_row(&r, &why(reason::POD_GONE, ""), None, None)
+                .await;
+            return Stop::Fatal;
+        }
+        Stop::Retry
     }
 
     /// A refusal, counted and given its wait in one step: whoever sees
@@ -1226,27 +1387,31 @@ impl Shared {
     /// planned again for it: the settings may have changed since. A row
     /// that holds no such record cannot be compared, and its pod is not
     /// accepted. Without an answer of the cluster nothing is concluded
-    /// of the pod's object.
-    async fn compare_again(&self, row: &RemoteInstance, link: &AgentLink) -> Option<Why> {
+    /// of the pod's object, and the connection is not accepted either:
+    /// the agent's report alone does not say that no container was added.
+    async fn compare_again(&self, row: &RemoteInstance, link: &AgentLink) -> Compared {
         let sent = match Sent::of_row(row.sent_pod.as_deref()) {
             Ok(s) => s,
             Err(e) => {
-                return Some(why(
+                return Compared::Differs(why(
                     reason::POD_MUTATED,
                     format!("the pod cannot be compared: {e}"),
                 ));
             }
         };
         if let Some(reason) = self.compare_report(link.report(), &sent.expected) {
-            return Some(reason);
+            return Compared::Differs(reason);
         }
         let name = super::cluster::pod_name(row.id.as_str());
         match self.cluster.get(&name).await {
             Ok(Some(pod)) => {
-                differs_from(self.cluster.as_ref(), &pod, row.pod_uid.as_deref(), &sent)
-                    .map(|d| why(reason::POD_MUTATED, d))
+                match differs_from(self.cluster.as_ref(), &pod, row.pod_uid.as_deref(), &sent) {
+                    Some(d) => Compared::Differs(why(reason::POD_MUTATED, d)),
+                    None => Compared::Same,
+                }
             }
-            _ => None,
+            Ok(None) => Compared::Gone,
+            Err(e) => Compared::Unknown(e.to_string()),
         }
     }
 
@@ -1762,6 +1927,18 @@ fn same_set(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.iter().all(|f| b.contains(f))
 }
 
+/// What comparing a pod again at a later connection found (C28).
+enum Compared {
+    /// The pod and its agent's report are as they were sent.
+    Same,
+    /// They are not: the instance is ended for this reason.
+    Differs(Why),
+    /// The cluster did not answer for the pod: nothing is known of it.
+    Unknown(String),
+    /// The cluster answered that there is no pod of that name.
+    Gone,
+}
+
 enum TrustError {
     /// The agent did not answer, or answered with an error.
     Link(LinkError),
@@ -1929,6 +2106,17 @@ impl Remote {
             pod,
             expected: plan.expected.clone(),
         });
+        // What the row keeps of it. A record that cannot be written, or
+        // is larger than a row holds, ends the start here: nothing is
+        // recorded and nothing is asked of the cluster, since a pod whose
+        // row cannot say what was sent could never be compared.
+        let sent_text = match &planned {
+            Ok(sent) => Some(
+                sent.to_text()
+                    .map_err(|e| reason_error(reason::FORBIDDEN, &e))?,
+            ),
+            Err(_) => None,
+        };
 
         // The row as this start knows it: what it writes, it writes by one
         // change at a time, each with its condition, so that a stop that
@@ -1968,7 +2156,7 @@ impl Remote {
             finish: None,
             reason: None,
             reason_detail: None,
-            sent_pod: planned.as_ref().ok().map(Sent::to_text),
+            sent_pod: sent_text,
         };
         if !sh.records.insert(&row).await? {
             return Err(Error::new(
@@ -2575,6 +2763,14 @@ impl Shared {
                             .await;
                         continue;
                     }
+                    // A row without `pod_uid` is of a start that stopped
+                    // between the create call and its record (§6 step 2):
+                    // the row never knew which pod it got, so there is no
+                    // UID to hold the pod to, and the pod of the row's
+                    // name is taken as its own on its labels alone. What
+                    // tells it from a pod that took the name is the
+                    // comparison with what the row says was sent, at the
+                    // connection that follows (C28): by its spec only.
                     let mut r = row.clone();
                     if r.pod_uid.is_none() || (r.address.is_none() && pod.address.is_some()) {
                         let found = RemoteChange::Pod {
@@ -2627,12 +2823,62 @@ impl Shared {
         Ok(())
     }
 
+    /// The gate, judged once at the first complete list after the start
+    /// (C35). It opens when the operator said so, or when the database
+    /// records the clean stop of the Hub that ran before and every pod of
+    /// the list has a row. Otherwise it is shut for as long as this
+    /// process lives, and says which pods it found without a row.
+    fn judge_gate(&self, all: &[RemoteInstance], pods: &HashMap<String, Pod>) -> bool {
+        let mut gate = lock(&self.gate);
+        if *gate != SweepGate::Waiting {
+            return *gate == SweepGate::Open;
+        }
+        let start = &self.cfg.sweep_start;
+        let listed: Vec<Pod> = pods.values().cloned().collect();
+        let unknown = unknown_pods(&listed, all, &start.left);
+        let why = if start.allowed {
+            None
+        } else if !start.clean_stop {
+            Some(
+                "the database does not record the clean stop of the Hub that ran before this \
+                 one: it may be a restored or copied database, which lacks the rows of pods \
+                 that run"
+                    .to_owned(),
+            )
+        } else if !unknown.is_empty() {
+            Some(
+                "the first complete list after the start held pods with this Hub's labels \
+                 and no row"
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        *gate = match why {
+            None => SweepGate::Open,
+            Some(why) => {
+                let names: Vec<&str> = unknown.iter().map(|p| p.name.as_str()).collect();
+                tracing::warn!(
+                    backend = %self.cfg.backend,
+                    unknown = %names.join(", "),
+                    "pods without a row are not deleted: {why}. Run `openseat-hub backend \
+                     sweep {} --stop-unknown` or `--leave-unknown` while the Hub is stopped \
+                     to turn the sweep on",
+                    self.cfg.backend
+                );
+                SweepGate::Shut { why, unknown }
+            }
+        };
+        *gate == SweepGate::Open
+    }
+
     /// Pods with the Hub's labels and no row, by two complete lists some
-    /// time apart (C35). Off unless the configuration says otherwise: see
-    /// [`RemoteConfig::sweep_orphans`] for the gate C35 puts before this
-    /// deletion, which piece 6.1-D1 builds.
+    /// time apart (C35): the one deletion that depends on a list. It is
+    /// behind [`RemoteConfig::sweep_orphans`] and the gate
+    /// ([`Shared::judge_gate`]); a pod the operator chose to leave is
+    /// never deleted here.
     async fn sweep(&self, all: &[RemoteInstance], pods: &HashMap<String, Pod>) {
-        if !self.cfg.sweep_orphans {
+        if !self.cfg.sweep_orphans || !self.judge_gate(all, pods) {
             return;
         }
         let mut seen: HashMap<String, (String, Instant)> = HashMap::new();
@@ -2642,7 +2888,7 @@ impl Shared {
             .map(|r| super::cluster::pod_name(r.id.as_str()))
             .collect();
         for pod in pods.values() {
-            if known.contains(&pod.name) {
+            if known.contains(&pod.name) || self.cfg.sweep_start.left.contains(&pod.uid) {
                 continue;
             }
             // A row of another state of ours is not an orphan's.
@@ -2656,6 +2902,12 @@ impl Shared {
                 .map(|(_, t)| *t);
             match first {
                 Some(t) if t.elapsed() >= self.cfg.orphan_gap => {
+                    tracing::warn!(
+                        backend = %self.cfg.backend,
+                        pod = %pod.name,
+                        uid = %pod.uid,
+                        "a pod with this Hub's labels and no row is deleted"
+                    );
                     let _ = self.cluster.delete(&pod.name, Some(&pod.uid)).await;
                 }
                 Some(t) => {
@@ -2765,6 +3017,34 @@ mod tests {
         let long = why(reason::RUNTIME_UNAVAILABLE, "x\n".repeat(4000));
         assert!(long.detail.len() <= BRIEF);
         assert!(!long.detail.contains('\n'));
+    }
+
+    /// §6's table: each reason has an error code of its own, whose text
+    /// is the reason.
+    #[test]
+    fn every_reason_of_section_6_has_its_own_error_code() {
+        for why in [
+            reason::NO_CAPACITY,
+            reason::IMAGE_MISSING,
+            reason::FORBIDDEN,
+            reason::POD_MUTATED,
+            reason::IMAGE_WRONG_PLATFORM,
+            reason::IMAGE_CHANGED,
+            reason::VOLUME_MISMATCH,
+            reason::RUNTIME_UNAVAILABLE,
+            reason::LISTENER_EXPOSED,
+            reason::POD_EVICTED,
+            reason::POD_GONE,
+            reason::START_INTERRUPTED,
+            reason::AUTHORITY_ROTATED,
+            reason::EPOCH_AHEAD,
+        ] {
+            assert_eq!(reason_code(why).as_str(), why);
+        }
+        assert_eq!(
+            reason_code(reason::STOPPED),
+            ErrorCode::BackendRuntimeUnavailable
+        );
     }
 
     #[test]
