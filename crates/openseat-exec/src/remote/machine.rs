@@ -557,6 +557,28 @@ pub fn stream_types_of(kind: RemoteKind) -> Vec<String> {
     }
 }
 
+/// What a connection to the agent of `row`'s pod is made with, shown
+/// `identity`: the pod's address, the fingerprint it is pinned to or the
+/// one-time value of its first connection, the holder's epoch, and the
+/// types of streams its agent may open ([`stream_types_of`]).
+pub fn link_params(
+    row: &RemoteInstance,
+    identity: Arc<super::authority::HubIdentity>,
+) -> std::result::Result<LinkParams, LinkError> {
+    let addr = row
+        .address
+        .as_deref()
+        .and_then(parse_addr)
+        .ok_or_else(|| LinkError::Unreachable("the pod has no address yet".into()))?;
+    let mut p = LinkParams::new(addr, identity, row.id.as_str(), row.owner_epoch as u64);
+    match &row.cert_fingerprint {
+        Some(fp) => p.pin = Some(fp.clone()),
+        None => p.nonce = Some(row.nonce.clone()),
+    }
+    p.stream_types = stream_types_of(row.kind);
+    Ok(p)
+}
+
 /// The streams the agents of a machine's pods open by themselves
 /// ([`Remote::streams`]).
 pub struct Streams {
@@ -1126,22 +1148,11 @@ impl Shared {
     }
 
     fn params(&self, row: &RemoteInstance) -> std::result::Result<LinkParams, LinkError> {
-        let addr = row
-            .address
-            .as_deref()
-            .and_then(parse_addr)
-            .ok_or_else(|| LinkError::Unreachable("the pod has no address yet".into()))?;
         let identity = self
             .creds
             .issue()
             .map_err(|e| LinkError::Protocol(e.to_string()))?;
-        let mut p = LinkParams::new(addr, identity, row.id.as_str(), row.owner_epoch as u64);
-        match &row.cert_fingerprint {
-            Some(fp) => p.pin = Some(fp.clone()),
-            None => p.nonce = Some(row.nonce.clone()),
-        }
-        p.stream_types = stream_types_of(row.kind);
-        Ok(p)
+        link_params(row, identity)
     }
 
     /// One attempt to connect, with what follows an accepted connection.
