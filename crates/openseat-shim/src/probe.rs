@@ -632,7 +632,10 @@ fn procs() -> u8 {
     let entries = match std::fs::read_dir("/proc") {
         Ok(entries) => entries,
         Err(e) => {
-            return print("procs", &format!(",\"error\":{}", json::string(&e.to_string())));
+            return print(
+                "procs",
+                &format!(",\"error\":{}", json::string(&e.to_string())),
+            );
         }
     };
     let mut ids: Vec<u32> = entries
@@ -680,7 +683,10 @@ fn signal() -> u8 {
     let mut child = match started {
         Ok(child) => child,
         Err(e) => {
-            return print("signal", &format!(",\"error\":{}", json::string(&e.to_string())));
+            return print(
+                "signal",
+                &format!(",\"error\":{}", json::string(&e.to_string())),
+            );
         }
     };
     let pid = Pid::from_raw(child.id() as i32);

@@ -875,13 +875,12 @@ async fn an_index_digest_and_a_platform_digest_record_the_same_id() {
     assert_eq!(images.ids(), [IMAGE_ID]);
     // The check pods: the image as the application's, the launcher's
     // self-test as the workload, an id of `build_uids`.
-    let world = scripted.world();
-    assert_eq!(world.opened.len(), 2);
-    for pod in &world.opened {
+    let opened = scripted.world().opened.clone();
+    assert_eq!(opened.len(), 2);
+    for pod in &opened {
         assert!(matches!(&pod.work, Work::Launcher(args) if args[0] == "selftest"));
         assert!(pod.image.is_some() && (BUILD_UIDS.0..=BUILD_UIDS.1).contains(&pod.uid));
     }
-    drop(world);
     // A spec names its image by the recorded id, a name or a reference.
     let (reference, id) = images.reference_of(IMAGE_ID).unwrap();
     assert_eq!((reference.as_str(), id.as_deref()), (INDEX, Some(IMAGE_ID)));

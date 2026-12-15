@@ -2294,7 +2294,10 @@ fn a_sequence_of_probes_answers_each_and_stay_is_ended_only_by_kill() {
     let text = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 3, "{text}");
-    assert!(lines[0].starts_with(r#"{"probe":"procs","count":"#), "{text}");
+    assert!(
+        lines[0].starts_with(r#"{"probe":"procs","count":"#),
+        "{text}"
+    );
     assert!(lines[0].contains(r#""name":"#), "{text}");
     assert!(
         lines[1].starts_with(r#"{"probe":"signal","term":{"target":"TERM","ok":true}"#),
@@ -2320,7 +2323,12 @@ fn a_sequence_of_probes_answers_each_and_stay_is_ended_only_by_kill() {
         .spawn()
         .unwrap();
     let mut first = [0u8; 16];
-    child.stdout.as_mut().unwrap().read_exact(&mut first).unwrap();
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut first)
+        .unwrap();
     term(child.id());
     std::thread::sleep(Duration::from_millis(300));
     assert!(child.try_wait().unwrap().is_none(), "TERM ended it");

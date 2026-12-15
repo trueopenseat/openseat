@@ -8,6 +8,60 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: images and protections (stage 6, piece 6.1-D2; C18, C19, C28, C41, C46, C49, C57, C58)
+
+- **The protections are established, and the refusal of content is
+  lifted.** A `kubernetes` backend no longer refuses every start: it
+  establishes its protections at its start, and starts content once every
+  protection of the instances' column is established. It does so with
+  dry runs of pods that each break one admission rule, and with five
+  probe pods of the kind `check`, whose workload is the launcher's
+  `probe` mode: see "The protections, and how they are established" in
+  [docs/kubernetes.md](./docs/kubernetes.md). `resource_limits` is
+  partial on this kind (memory is enforced; the number of processes is
+  the node's). `network_policy` is missing where the network plug-in
+  enforces no policy.
+- **A rule that is removed shows within five minutes.** The dry runs are
+  repeated by the housekeeping. When the cluster would make a pod that
+  breaks a rule, `fs_isolation` and `distinct_identity` are missing at
+  once, with the reason "the content namespace is not constrained:
+  whoever can create pods there can read every space's files".
+- **The record** of what was established carries its inputs in the
+  kind's version text (the cluster's version, a digest of the Hub's
+  version, the backend's entry and the network policies, and the AppArmor
+  label). It is taken at the next start only when every input is
+  unchanged and no answer in it was missing or pending.
+- **AppArmor.** A profile under which a workload cannot signal its own
+  child, or under which the launcher is refused the signal that ends a
+  workload, makes the backend start no content, with
+  `backend.runtime_unavailable` and the reason. The label every pod's
+  agent reports is compared with the expected one: the profile's name in
+  `enforce` mode, or for `runtime-default` the label the probe pods
+  recorded. A pod that reports another is `backend.pod_mutated`, before
+  its environment is sent.
+- **Images** are examined by a check pod that runs the launcher's
+  self-test in the image. The id is the `image` field of the container's
+  status, the same for an index digest and for a platform's digest;
+  `imageID` is not read. An image whose programs the node cannot execute
+  is `backend.image_wrong_platform`. An instance's pod whose status names
+  another id than the examined one is stopped as `backend.image_changed`.
+- **User ids of builds.** `build_uids` is now handed out one id at a
+  time, never to two pods at once; the probe pods and the images' check
+  pods take theirs from it, and an id is free again only when its pod is
+  shown gone.
+- **The launcher's `probe` mode** has `seq` (several probes in one
+  process, an answer each), `procs` (the processes the caller can see),
+  `signal` (whether it can signal its own child) and `stay` (a workload
+  that does not act on `TERM`).
+- **Fixed, from the review of piece 6.1-D1:** a database error during a
+  start on a `kubernetes` backend counted as a crash of the application.
+  Only an exit at start and a reason that is the application's count.
+- Check pods have no row; the sweep of pods without a row leaves them
+  alone, and the kind's housekeeping deletes one that is older than 15
+  minutes.
+- Not run on a cluster yet. `tests/cluster/kubernetes/protections-tests.sh`
+  says what to run on one.
+
 ### The images for a cluster (stage 6, piece 6.1-H; C26, C41, C58, C68)
 
 - **`openseat-agent --copy-launcher <destination>`**: what the first
