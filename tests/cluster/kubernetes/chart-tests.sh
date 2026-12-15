@@ -41,6 +41,14 @@
 #               left loaded; one the test loaded is unloaded again.
 #   OPENSEAT_TEST_KEEP=1
 #               leave the namespaces and the release in place for a look.
+#   OPENSEAT_TEST_RECORD_DIR
+#               an existing directory. The case of the Hub's own pod (the
+#               pod builder's `pod-planned.json`) writes there what it sent
+#               and what the cluster answered: `pod-planned-recorded.json`,
+#               `pod-admitted-recorded.json` and `pod-pending-recorded.json`.
+#               Copied into crates/openseat-exec/tests/fixtures/kubernetes/recorded/
+#               they are what the test
+#               `the_pod_a_cluster_admitted_is_the_pod_that_was_sent` compares.
 #
 # Names: the release `openseat-ct-<random>`, the namespaces
 # `<release>-hub`, `<release>-content` and `<release>-other`; everything
@@ -53,6 +61,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 chart="$repo/packaging/kubernetes/openseat-hub"
+planned_fixture="$repo/crates/openseat-exec/tests/fixtures/kubernetes/pod-planned.json"
 loader="$repo/packaging/kubernetes/load-apparmor-profile.sh"
 profile_file="$repo/packaging/kubernetes/openseat-content-1.apparmor"
 
@@ -98,6 +107,8 @@ prefix="registry.example.com/openseat-allowed/"
 digest64=$(printf 'b%.0s' $(seq 64))
 uid=100001
 group=99000
+claim=openseat-data # the chart's default `content.volumeClaim`; the values below do not set it
+record_dir=${OPENSEAT_TEST_RECORD_DIR:-}
 aa_name=openseat-content-1
 aa_label="apparmor.openseat.io/$aa_name"
 node=
@@ -634,6 +645,108 @@ if ( eval "$never"; emit_pod ) | kc create -f - >/dev/null 2>"$work/eph.err"; th
     kc delete pod target -n "$ns_content" --wait=false >/dev/null 2>&1
 else
     bad "an ephemeral container with the agent's image is refused, as an administrator" "the pod to add it to was refused: $(first_line "$(cat "$work/eph.err")")"
+fi
+
+# --- The Hub's own pod: what the pod builder sends (C28) ------------------------------
+# `pod-planned.json` is the pod of piece 6.1-C's builder for a service, exactly
+# as the Hub sends it. Here it is sent to a real API server as the Hub's
+# account, with the names of this installation in the place of the fixture's:
+#
+#   the namespace            openseat-content            -> $ns_content
+#   the claim                openseat-data               -> $claim
+#   the volume's group       99000 (runAsGroup and the
+#                            one supplementary group)    -> $group
+#   the user id              100007                      -> $uid
+#   the AppArmor profile     openseat-content-1 (the
+#                            pod's profile and the key
+#                            of its node selector)       -> $aa_name
+#   the agent's image        (first container, agent)    -> $image
+#   the application's image  its repository              -> $prefix..., the
+#                            name and the digest kept (the rule admits an image
+#                            only as the agent's or under an allowed prefix)
+#
+# Nothing else is changed. The answer of the dry run is the admitted pod: the
+# Hub compares it with what it sent, field by field.
+hub_pod_case="the Hub's own pod (the builder's pod-planned.json) is admitted as the Hub's account"
+hub_pod_real="the Hub's own pod is created for real, read back and deleted"
+hub_pod_rec="the planned pod and the cluster's answers are written to OPENSEAT_TEST_RECORD_DIR"
+if [ ! -r "$planned_fixture" ]; then
+    skipped "$hub_pod_case" "the fixture is not there: $planned_fixture"
+    skipped "$hub_pod_real" "no planned pod"
+else
+    f_agent=$(sed -n 's/^ *"image": "\(.*\/agent@sha256:[0-9a-f]\{64\}\)",\{0,1\}$/\1/p' "$planned_fixture" | head -n 1)
+    f_app=$(sed -n 's/^ *"image": "\(.*@sha256:[0-9a-f]\{64\}\)",\{0,1\}$/\1/p' "$planned_fixture" | grep -v -x -F "$f_agent" | head -n 1)
+    app_image="$prefix${f_app##*/}"
+    sed \
+        -e "s|^\( *\"namespace\": \)\"openseat-content\"|\1\"$ns_content\"|" \
+        -e "s|^\( *\"claimName\": \)\"openseat-data\"|\1\"$claim\"|" \
+        -e "s|^\( *\"runAsGroup\": \)99000\(,\{0,1\}\)\$|\1$group\2|" \
+        -e "s|^\( *\)99000\$|\1$group|" \
+        -e "s|^\( *\"runAsUser\": \)100007\(,\{0,1\}\)\$|\1$uid\2|" \
+        -e "s|^\( *\"localhostProfile\": \)\"openseat-content-1\"|\1\"$aa_name\"|" \
+        -e "s|^\( *\)\"apparmor.openseat.io/openseat-content-1\":|\1\"$aa_label\":|" \
+        -e "s|^\( *\"image\": \)\"$f_agent\"|\1\"$image\"|" \
+        -e "s|^\( *\"image\": \)\"$f_app\"|\1\"$app_image\"|" \
+        "$planned_fixture" >"$work/pod-planned.json"
+    hub_pod=$(sed -n 's/^ *"name": "\(openseat-pod-[^"]*\)",\{0,1\}$/\1/p' "$work/pod-planned.json" | head -n 1)
+    # Every value that was to be replaced is gone, and each new one is there.
+    left=
+    for old in "\"$f_agent\"" "\"$f_app\""; do
+        grep -q -F -- "$old" "$work/pod-planned.json" && left="$left $old"
+    done
+    for new in "\"namespace\": \"$ns_content\"" "\"claimName\": \"$claim\"" "\"runAsGroup\": $group" "\"runAsUser\": $uid" "\"localhostProfile\": \"$aa_name\"" "\"$aa_label\": \"loaded\"" "\"image\": \"$image\"" "\"image\": \"$app_image\""; do
+        grep -q -F -- "$new" "$work/pod-planned.json" || left="$left missing:$new"
+    done
+    if [ -z "$f_agent" ] || [ -z "$f_app" ] || [ -z "$hub_pod" ] || [ -n "$left" ]; then
+        bad "$hub_pod_case" "the fixture is not in the form this case reads (pretty-printed, one field a line):$left"
+        skipped "$hub_pod_real" "no planned pod"
+    else
+        recorded=yes
+        if as_hub create --dry-run=server -o json -f "$work/pod-planned.json" >"$work/pod-admitted.json" 2>"$work/pod-admitted.err"; then
+            if grep -q '"uid": "' "$work/pod-admitted.json"; then
+                ok "$hub_pod_case"
+            else
+                bad "$hub_pod_case" "admitted, but the answer is not the pod: $(first_line "$(cat "$work/pod-admitted.json")")"
+                recorded=no
+            fi
+        else
+            bad "$hub_pod_case" "refused: $(first_line "$(cat "$work/pod-admitted.err")")"
+            recorded=no
+        fi
+
+        # For real, once. The application's image does not exist and the
+        # agent's image here is not the agent, so the pod does not run; it is
+        # read back as the cluster holds it a moment after its creation.
+        if out=$(as_hub create -f "$work/pod-planned.json" 2>&1); then
+            sleep 5
+            if as_hub get pod "$hub_pod" -n "$ns_content" -o json >"$work/pod-pending.json" 2>"$work/pod-pending.err" && grep -q '"uid": "' "$work/pod-pending.json"; then
+                phase=$(kc get pod "$hub_pod" -n "$ns_content" -o jsonpath='{.status.phase}' 2>/dev/null)
+                ok "$hub_pod_real (phase ${phase:-unknown})"
+            else
+                bad "$hub_pod_real" "created, but not read back: $(first_line "$(cat "$work/pod-pending.err")")"
+                recorded=no
+            fi
+            as_hub delete pod "$hub_pod" -n "$ns_content" --wait=false >/dev/null 2>&1 ||
+                kc delete pod "$hub_pod" -n "$ns_content" --wait=false >/dev/null 2>&1
+        else
+            bad "$hub_pod_real" "refused: $(first_line "$out")"
+            recorded=no
+        fi
+
+        if [ -n "$record_dir" ]; then
+            if [ "$recorded" = no ]; then
+                bad "$hub_pod_rec" "nothing is written: the cases above did not pass"
+            elif [ -d "$record_dir" ] &&
+                cp "$work/pod-planned.json" "$record_dir/pod-planned-recorded.json" &&
+                cp "$work/pod-admitted.json" "$record_dir/pod-admitted-recorded.json" &&
+                cp "$work/pod-pending.json" "$record_dir/pod-pending-recorded.json"; then
+                ok "$hub_pod_rec"
+                echo "INFO recorded: $record_dir/pod-planned-recorded.json pod-admitted-recorded.json pod-pending-recorded.json (server $(kc version 2>/dev/null | sed -n 's/^Server Version: //p'))"
+            else
+                bad "$hub_pod_rec" "cannot write into $record_dir (it must be an existing directory)"
+            fi
+        fi
+    fi
 fi
 
 # --- The cluster-wide rules against NFS (C54): an allow-list ---------------------------

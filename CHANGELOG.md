@@ -8,6 +8,139 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The client of the cluster and the content pod (stage 6, piece 6.1-C; C28, C35, C42, C49, C50, C55, C56, C57, C60)
+
+- `openseat-exec::kubernetes`: the client of the cluster's API, the pod a
+  plan becomes, the comparison of the admitted pod with the planned one,
+  and what the cluster's answers mean. The Hub has no kind that uses it
+  yet; the `kubernetes` kind is built on it in a later piece.
+- **The client** is the Hub's own, on its HTTP stack, with no new
+  dependency. Inside a cluster it takes the API's address from the
+  environment and the cluster's authority from the service account's
+  directory, and reads the account's token from its file again at every
+  request, so a token the kubelet replaced is used at once. It creates
+  (also as a dry run), gets and deletes pods, lists them and a pod's
+  events, and reads the cluster's version. A delete carries the UID it
+  expects: a pod of another UID stays. A create is sent once, on a
+  connection of its own, and never again.
+- **Lists** are read in pages of 250 until the continuation ends. A list
+  whose page failed, was cut, or whose continuation the API refused as
+  expired is answered as not complete, never as the pods read so far, and
+  so is one with a member that is no pod.
+- **Watches** start from a list's version, ask for bookmarks and go on
+  from the last version seen when the API ends them. "Too old" restarts
+  the list in both of its forms, an HTTP `410` and an `ERROR` event with
+  `410 Expired` inside an HTTP `200`; after a restart of the API server
+  the watch is opened again from the last version, and where that is
+  answered as too old nothing is said of any pod until a list was read to
+  its end.
+- **The pod** of the design's §2 is a function of the backend's settings
+  and a plan: a first container that copies the launcher, the agent and
+  the application under the launcher; the plan's user id with the
+  volume's group; the restricted profile and a read-only root file
+  system; the AppArmor profile at pod level, with the node label of its
+  loading step as a node selector for a `Localhost` profile; the
+  `architecture` selector; a shared directory in memory and `/tmp` on the
+  node's disk, both bounded; no service account token, no
+  `shareProcessNamespace`, no `fsGroup`, no `hostUsers`. Each directory of
+  the volume is a mount of its own by the sub-paths the chart's rule
+  admits, every directory of the application is also the agent's, and a
+  plan whose mounts would lie one beneath another is refused. The agent
+  has 64 MiB of memory and 100 millicores of CPU as a request, and a CPU
+  limit only with `agent_cpu_limit`.
+- **A base pod definition** gives labels and annotations of the
+  operator's own, a priority class, a runtime class, a scheduler, node
+  selection, affinity and tolerations. Everything else in it is ignored,
+  `shareProcessNamespace` among it, and nothing in it replaces what the
+  Hub sets.
+- **The comparison.** The admitted pod may differ from the planned one
+  only in the fields the API server sets by defaulting, as Step 0 listed
+  them on Kubernetes 1.37, in annotations and labels others add, and in the node
+  the scheduler chose. Any other field is a difference that names it: an
+  added container, init container, ephemeral container or volume, a
+  changed AppArmor profile, `shareProcessNamespace`, `fsGroup`,
+  `hostUsers`, and a CPU limit a limit range gave the agent, which is
+  reported with the limit range's annotation. Quantities are compared by
+  their worth. `backend.pod_mutated` now names the fields.
+- **Reasons.** Each refusal of the API has its reason: an admission rule,
+  the Pod Security level, the Hub's rights and the API's own validation
+  are `backend.forbidden`; a quota with no room is `backend.no_capacity`;
+  anything that settles nothing is `backend.runtime_unavailable`. A pod
+  that cannot be placed, whose image cannot be pulled, whose sub-path the
+  kubelet cannot prepare, or that the cluster evicted is read from its
+  status and its events. A pod the kubelet or the runtime refuses for its
+  AppArmor profile fails with `backend.runtime_unavailable`, naming the
+  node and the profile.
+- After review:
+  - **A pod is compared with what was sent for it, not with a pod planned
+    again.** The pod as it is sent, and what its agent must report, are
+    written in the instance's row (`remote_instances.sent_pod`, JSON, in
+    migration 35, which is not released) with the row itself, so before
+    the create call; the create call sends that object. Every later
+    answer of the cluster and every report of the agent is compared with
+    it, by the Hub that made the pod and by one that finds it again:
+    at the create call, after the wait, before the environment and at
+    every connection. A change of the settings (the agent's image,
+    `agent_cpu_limit`, the AppArmor profile, the base definition) applies
+    to pods made from then on, and no pod that runs reads as changed
+    after an upgrade. Nothing is left out of the comparison any more:
+    the agent's `--authority` arguments are compared like every other
+    argument, also for a pod a Hub left behind between the create call
+    and its comparison. The stored arguments are those of the pod's
+    creation; what the agent trusts after a rotation is in its report and
+    is compared with the Hub's set as before. A pod whose row holds no
+    such record is not accepted: `backend.pod_mutated`, saying so. A pod
+    that is not as it was sent is named as that before it is named as an
+    interrupted start. The machine keeps no plans in memory and
+    `Remote::set_plan` is gone; `Cluster` gains `planned`, and `create`
+    and `differences` take what it gave.
+  - A pod the cluster ended before its agent answered fails the start by
+    its cause: an eviction is `backend.pod_evicted`, a node that cannot
+    run it `backend.runtime_unavailable`, and a pod that exceeded its own
+    memory or ephemeral storage is the instance's own end (it exited at
+    its start, which counts as a crash), no fault of a node.
+  - The same words as the agent's authority argument among another
+    container's arguments are a
+    difference. A label or an annotation under `openseat.io/` that the
+    plan does not have is a difference; other keys stay another's to add.
+    A difference at `spec.overhead` says that the pod's RuntimeClass is
+    the cause: a class with `overhead` or `scheduling` is not supported
+    (`docs/kubernetes.md`).
+  - A pod of each kind has only the directories of §5's table: a bundle
+    and a space's data in service and run pods, a run's directories in run
+    pods, an environment under its build name in its build pod (a
+    maintenance pod, §5's exception, has a space's data or a run's
+    directories). No mount covers or lies inside the directory of the
+    agent's programs, the shared directory or `/tmp`.
+  - An image that cannot be pulled is `backend.image_missing` whatever its
+    name holds: a pull is looked for before an AppArmor refusal, which is
+    known by the kubelet's and the runtime's phrases, not by the word. An
+    eviction "The node was low on resource" is the node's
+    (`backend.pod_evicted`) also when its text says what a container used
+    beyond its request.
+  - The client reads an answer up to a bound: 4 MiB for one object and
+    32 MiB for a page of a list, and a page beyond it is asked for again
+    with half as many items. A token is sent only over TLS checked against
+    the authority: the configuration has no form with a token and no
+    authority. A watch that fails otherwise than as "too old" is opened
+    again from the last version seen, and after three such failures in a
+    row the pods are listed again. The events of a pending pod are asked
+    at most once in ten seconds, for at most five seconds and two pages,
+    and an answer that is not complete says nothing.
+  - The agent is told to listen on `0.0.0.0`, which it reads as every
+    address of both families; nothing changed, and the builder's text now
+    says so. The mount options `nosuid,nodev` are the PersistentVolume's
+    and are seen in the agent's report; the documentation says where.
+  - Tests: the fixtures are named as what they are (the builder's pod and
+    a model of the API's answers, written in this repository), with
+    addresses of the documentation ranges. `chart-tests.sh` sends the
+    builder's pod to a real cluster as the Hub's account and, with
+    `OPENSEAT_TEST_RECORD_DIR`, writes the cluster's answers down;
+    `the_pod_a_cluster_admitted_is_the_pod_that_was_sent` compares them
+    once they are beside the fixtures, and says that it did not run until
+    then. A certificate of the right authority for another name is
+    refused.
+
 ### The Helm chart (stage 6, piece 6.1-E; C3, C14, C15, C42, C47, C49, C50, C54, C56, C57, C61, C62, C65)
 
 - New chart `packaging/kubernetes/openseat-hub`: the Hub as a StatefulSet

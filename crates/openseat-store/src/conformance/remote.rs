@@ -35,6 +35,7 @@ pub fn instance(member: &str, epoch: i64) -> RemoteInstance {
         finish: None,
         reason: None,
         reason_detail: None,
+        sent_pod: Some("{\"pod\":{\"kind\":\"Pod\"}}".to_owned()),
     }
 }
 
@@ -73,6 +74,32 @@ pub async fn a_row_is_recorded_first_and_changes_under_its_holder<S: Store>(stor
         store.remote_instance(&InstanceId::new()).await.unwrap(),
         None
     );
+    // The pod that was sent is kept as it was written, whatever its size
+    // up to a pod object's (1 MiB) and whatever it holds; a row without
+    // one reads as without one.
+    let mut large = instance("m1", 5);
+    let words = "\"é ' \\ ?1 $1 %\",".repeat(60_000);
+    large.sent_pod = Some(format!("{{\"pod\":[{words}0]}}"));
+    assert!(large.sent_pod.as_ref().is_some_and(|s| s.len() > 900_000));
+    let mut none = instance("m1", 5);
+    none.sent_pod = None;
+    for other in [&large, &none] {
+        assert!(store.insert_remote_instance(other).await.unwrap());
+        assert_eq!(
+            store.remote_instance(&other.id).await.unwrap().as_ref(),
+            Some(other)
+        );
+        assert!(change(store, other, closed("x", T0 + 2)).await);
+        assert_eq!(
+            store
+                .remote_instance(&other.id)
+                .await
+                .unwrap()
+                .map(|r| r.sent_pod),
+            Some(other.sent_pod.clone()),
+            "no change writes the pod that was sent"
+        );
+    }
 
     // Each change writes its own columns.
     assert!(change(store, &row, RemoteChange::Asked { at: T0 + 1 }).await);

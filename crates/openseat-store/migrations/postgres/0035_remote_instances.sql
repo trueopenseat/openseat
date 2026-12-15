@@ -19,6 +19,11 @@
 -- accepted: what `rotate-keys` reads before it drops an authority (C27,
 -- C51). `reason` is a code of §6 and nothing else, so that it can be
 -- compared; `reason_detail` is what an operator reads beside it.
+-- `sent_pod` is the pod as it was sent to the cluster and what its agent
+-- must report, as JSON, written with the row and so before the pod is
+-- made: every later answer of the cluster for the pod is compared with
+-- it and not with a pod planned again from settings that may have
+-- changed since (C28). Nothing in it is secret.
 CREATE TABLE remote_instances (
     id text COLLATE "C" NOT NULL,
     backend text COLLATE "C" NOT NULL,
@@ -48,6 +53,7 @@ CREATE TABLE remote_instances (
     finish text COLLATE "C",
     reason text COLLATE "C",
     reason_detail text COLLATE "C",
+    sent_pod text COLLATE "C",
     PRIMARY KEY (id)
 );
 CREATE INDEX remote_instances_holder ON remote_instances (backend, member_id);

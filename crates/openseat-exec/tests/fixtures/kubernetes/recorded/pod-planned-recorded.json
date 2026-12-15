@@ -1,0 +1,254 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "annotations": {
+      "openseat.io/instance": "i-0001",
+      "openseat.io/spec-hash": "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00"
+    },
+    "labels": {
+      "openseat.io/backend": "k8s",
+      "openseat.io/installation": "inst-1",
+      "openseat.io/instance": "i-0001",
+      "openseat.io/kind": "service",
+      "openseat.io/network": "open",
+      "openseat.io/owner": "openseat-hub-0",
+      "openseat.io/space": "7",
+      "openseat.io/version": "31"
+    },
+    "name": "openseat-pod-i-0001",
+    "namespace": "openseat-ct-9ad4aa57-content"
+  },
+  "spec": {
+    "automountServiceAccountToken": false,
+    "containers": [
+      {
+        "args": [
+          "--instance",
+          "i-0001",
+          "--nonce",
+          "0123456789abcdef0123456789abcdef",
+          "--installation",
+          "inst-1",
+          "--authority",
+          "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUexampleexampleexampleexample\n-----END CERTIFICATE-----\n",
+          "--listen",
+          "0.0.0.0:7443",
+          "--app-socket",
+          "/run/openseat/app.sock",
+          "--launcher-socket",
+          "/run/openseat/agent.sock",
+          "--launcher-timeout",
+          "60",
+          "--log-dir",
+          "/var/lib/openseat/logs/instances/i-0001.log"
+        ],
+        "command": [
+          "/usr/local/bin/openseat-agent"
+        ],
+        "image": "registry.k8s.io/e2e-test-images/busybox@sha256:a9155b13325b2abef48e71de77bb8ac015412a566829f621d06bfae5c699b1b9",
+        "imagePullPolicy": "IfNotPresent",
+        "name": "agent",
+        "ports": [
+          {
+            "containerPort": 7443,
+            "name": "agent",
+            "protocol": "TCP"
+          }
+        ],
+        "resources": {
+          "limits": {
+            "ephemeral-storage": "64Mi",
+            "memory": "64Mi"
+          },
+          "requests": {
+            "cpu": "100m",
+            "ephemeral-storage": "64Mi",
+            "memory": "64Mi"
+          }
+        },
+        "securityContext": {
+          "allowPrivilegeEscalation": false,
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "readOnlyRootFilesystem": true
+        },
+        "volumeMounts": [
+          {
+            "mountPath": "/run/openseat",
+            "name": "shared"
+          },
+          {
+            "mountPath": "/var/lib/openseat/bundles/7/b-12",
+            "name": "data",
+            "readOnly": true,
+            "subPath": "bundles/7/b-12"
+          },
+          {
+            "mountPath": "/var/lib/openseat/envs/py-3f9a",
+            "name": "data",
+            "readOnly": true,
+            "subPath": "envs/py-3f9a"
+          },
+          {
+            "mountPath": "/var/lib/openseat/spaces/7/data",
+            "name": "data",
+            "subPath": "spaces/7/data"
+          },
+          {
+            "mountPath": "/var/lib/openseat/logs/instances/i-0001.log",
+            "name": "data",
+            "subPath": "logs/instances/i-0001.log"
+          }
+        ]
+      },
+      {
+        "command": [
+          "/run/openseat/openseat-launcher",
+          "exec",
+          "--socket",
+          "/run/openseat/agent.sock",
+          "--agent-wait",
+          "60",
+          "--",
+          "/app/start"
+        ],
+        "image": "registry.example.com/openseat-allowed/python@sha256:9f2e4d6c8b0a1f3e5d7c9b1a3f5e7d9c0b2a4f6e8d0c2b4a6f8e0d2c4b6a8f0e",
+        "imagePullPolicy": "IfNotPresent",
+        "name": "app",
+        "resources": {
+          "limits": {
+            "cpu": "500m",
+            "ephemeral-storage": "1Gi",
+            "memory": "536870912"
+          },
+          "requests": {
+            "cpu": "500m",
+            "ephemeral-storage": "1Gi",
+            "memory": "536870912"
+          }
+        },
+        "securityContext": {
+          "allowPrivilegeEscalation": false,
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "readOnlyRootFilesystem": true
+        },
+        "volumeMounts": [
+          {
+            "mountPath": "/run/openseat",
+            "name": "shared"
+          },
+          {
+            "mountPath": "/tmp",
+            "name": "tmp"
+          },
+          {
+            "mountPath": "/var/lib/openseat/bundles/7/b-12",
+            "name": "data",
+            "readOnly": true,
+            "subPath": "bundles/7/b-12"
+          },
+          {
+            "mountPath": "/var/lib/openseat/envs/py-3f9a",
+            "name": "data",
+            "readOnly": true,
+            "subPath": "envs/py-3f9a"
+          },
+          {
+            "mountPath": "/var/lib/openseat/spaces/7/data",
+            "name": "data",
+            "subPath": "spaces/7/data"
+          }
+        ],
+        "workingDir": "/var/lib/openseat/bundles/7/b-12"
+      }
+    ],
+    "enableServiceLinks": false,
+    "initContainers": [
+      {
+        "command": [
+          "/usr/local/bin/openseat-agent",
+          "--copy-launcher",
+          "/run/openseat/openseat-launcher"
+        ],
+        "image": "registry.k8s.io/e2e-test-images/busybox@sha256:a9155b13325b2abef48e71de77bb8ac015412a566829f621d06bfae5c699b1b9",
+        "imagePullPolicy": "IfNotPresent",
+        "name": "launcher",
+        "resources": {
+          "limits": {
+            "ephemeral-storage": "64Mi",
+            "memory": "64Mi"
+          },
+          "requests": {
+            "cpu": "100m",
+            "ephemeral-storage": "64Mi",
+            "memory": "64Mi"
+          }
+        },
+        "securityContext": {
+          "allowPrivilegeEscalation": false,
+          "capabilities": {
+            "drop": [
+              "ALL"
+            ]
+          },
+          "readOnlyRootFilesystem": true
+        },
+        "volumeMounts": [
+          {
+            "mountPath": "/run/openseat",
+            "name": "shared"
+          }
+        ]
+      }
+    ],
+    "nodeSelector": {
+      "apparmor.openseat.io/openseat-content-1": "loaded",
+      "kubernetes.io/arch": "amd64"
+    },
+    "restartPolicy": "Never",
+    "securityContext": {
+      "appArmorProfile": {
+        "localhostProfile": "openseat-content-1",
+        "type": "Localhost"
+      },
+      "runAsGroup": 99000,
+      "runAsNonRoot": true,
+      "runAsUser": 100001,
+      "seccompProfile": {
+        "type": "RuntimeDefault"
+      },
+      "supplementalGroups": [
+        99000
+      ]
+    },
+    "volumes": [
+      {
+        "emptyDir": {
+          "medium": "Memory",
+          "sizeLimit": "16Mi"
+        },
+        "name": "shared"
+      },
+      {
+        "emptyDir": {
+          "sizeLimit": "1Gi"
+        },
+        "name": "tmp"
+      },
+      {
+        "name": "data",
+        "persistentVolumeClaim": {
+          "claimName": "openseat-data"
+        }
+      }
+    ]
+  }
+}

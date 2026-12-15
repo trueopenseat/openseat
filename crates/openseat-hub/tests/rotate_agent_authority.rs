@@ -58,6 +58,7 @@ fn row(id: &InstanceId) -> RemoteInstance {
         finish: None,
         reason: None,
         reason_detail: None,
+        sent_pod: None,
     }
 }
 

@@ -1,0 +1,32 @@
+//! The cluster of the `kubernetes` kind (stage 6, piece 6.1-C): the client
+//! of the cluster's API, the pod a plan becomes, the comparison of the pod
+//! that was admitted with the pod that was meant, and what the cluster's
+//! answers mean in the words of the design's §6.
+//!
+//! * [`client`]: the API client on the Hub's own HTTP stack (C42). It reads
+//!   the service account's token again at each request, lists in pages
+//!   (an unfinished list is unknown, never empty, C35) and watches with
+//!   resumption, bookmarks and both forms of "too old" (C60).
+//! * [`pod`]: the pod of §2 as a pure function of a plan, with the
+//!   operator's base definition merged in (C16).
+//! * [`compare`]: C28. The fields the API server sets by defaulting may
+//!   differ, as Step 0 listed them; anything else is a difference that
+//!   names its field.
+//! * [`mapping`]: refusals of the API, pod statuses and events as §6's
+//!   reasons.
+//! * [`cluster`]: all of it as the [`Cluster`](crate::remote::cluster::Cluster)
+//!   of the remote kind's machine.
+//!
+//! No kind uses it yet: piece 6.1-D1 builds the kind on it.
+
+pub mod client;
+pub mod cluster;
+pub mod compare;
+pub mod mapping;
+pub mod pod;
+pub mod quantity;
+
+pub use client::{Access, ApiClient, ApiConfig, ApiError, PodWatch, Refusal, WatchStep};
+pub use cluster::KubeCluster;
+pub use compare::{Difference, differences};
+pub use pod::{Content, Dir, ImageLayout, Mount, PlanError, PodKind, Settings, build};

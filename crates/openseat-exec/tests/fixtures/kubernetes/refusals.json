@@ -1,0 +1,121 @@
+[
+  {
+    "name": "an admission rule of the chart refuses the pod",
+    "http": 403,
+    "refusal": "Forbidden",
+    "code": "backend.forbidden",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "pods \"openseat-pod-i-0001\" is forbidden: ValidatingAdmissionPolicy 'openseat-hub-content' with binding 'openseat-hub-content' denied request: shareProcessNamespace must not be set (C49)", "reason": "Forbidden", "details": {"name": "openseat-pod-i-0001", "kind": "pods"}, "code": 403}
+  },
+  {
+    "name": "the Pod Security level refuses the pod",
+    "http": 403,
+    "refusal": "Forbidden",
+    "code": "backend.forbidden",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "pods \"openseat-pod-i-0001\" is forbidden: violates PodSecurity \"restricted:latest\": allowPrivilegeEscalation != false (container \"app\" must set securityContext.allowPrivilegeEscalation=false)", "reason": "Forbidden", "details": {"name": "openseat-pod-i-0001", "kind": "pods"}, "code": 403}
+  },
+  {
+    "name": "the Hub's account has no right to create pods there",
+    "http": 403,
+    "refusal": "Forbidden",
+    "code": "backend.forbidden",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "pods is forbidden: User \"system:serviceaccount:openseat:openseat-hub\" cannot create resource \"pods\" in API group \"\" in the namespace \"other\"", "reason": "Forbidden", "details": {"kind": "pods"}, "code": 403}
+  },
+  {
+    "name": "a quota that demands a limit the pod does not set",
+    "http": 403,
+    "refusal": "Forbidden",
+    "code": "backend.forbidden",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "pods \"openseat-pod-i-0001\" is forbidden: failed quota: content: must specify limits.cpu for: agent,launcher", "reason": "Forbidden", "details": {"name": "openseat-pod-i-0001", "kind": "pods"}, "code": 403}
+  },
+  {
+    "name": "the namespace's quota has no room",
+    "http": 403,
+    "refusal": "Quota",
+    "code": "backend.no_capacity",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "pods \"openseat-pod-i-0001\" is forbidden: exceeded quota: content, requested: limits.memory=576Mi, used: limits.memory=511Gi, limited: limits.memory=512Gi", "reason": "Forbidden", "details": {"name": "openseat-pod-i-0001", "kind": "pods"}, "code": 403}
+  },
+  {
+    "name": "the API's own validation refuses a sub-path",
+    "http": 422,
+    "refusal": "Invalid",
+    "code": "backend.forbidden",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "Pod \"openseat-pod-i-0001\" is invalid: spec.containers[1].volumeMounts[2].subPath: Invalid value: \"../spaces\": must not contain '..'", "reason": "Invalid", "details": {"name": "openseat-pod-i-0001", "kind": "Pod", "causes": [{"reason": "FieldValueInvalid", "message": "Invalid value: \"../spaces\": must not contain '..'", "field": "spec.containers[1].volumeMounts[2].subPath"}]}, "code": 422}
+  },
+  {
+    "name": "the object is larger than the API takes",
+    "http": 413,
+    "refusal": "TooLarge",
+    "code": "backend.forbidden",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "Request entity too large: limit is 3145728", "reason": "RequestEntityTooLarge", "code": 413}
+  },
+  {
+    "name": "the request itself cannot be read",
+    "http": 400,
+    "refusal": "BadRequest",
+    "code": "backend.forbidden",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "Pod in version \"v1\" cannot be handled as a Pod: json: cannot unmarshal string into Go struct field PodSpec.spec.containers of type []v1.Container", "reason": "BadRequest", "code": 400}
+  },
+  {
+    "name": "a pod of that name exists",
+    "http": 409,
+    "refusal": "Exists",
+    "code": "backend.pod_mutated",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "pods \"openseat-pod-i-0001\" already exists", "reason": "AlreadyExists", "details": {"name": "openseat-pod-i-0001", "kind": "pods"}, "code": 409}
+  },
+  {
+    "name": "a delete whose UID is not the pod's",
+    "http": 409,
+    "refusal": "Conflict",
+    "code": "backend.pod_mutated",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "Operation cannot be fulfilled on pods \"openseat-pod-i-0001\": the UID in the precondition (11111111-2222-4333-8444-555555555555) does not match the UID in record (6f1b2a54-6c0d-4b53-9b53-0a3c1f1f8e21). The object might have been deleted and then recreated", "reason": "Conflict", "details": {"name": "openseat-pod-i-0001", "kind": "pods"}, "code": 409}
+  },
+  {
+    "name": "no such pod, or no such namespace",
+    "http": 404,
+    "refusal": "NotFound",
+    "code": "backend.runtime_unavailable",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "pods \"openseat-pod-i-0001\" not found", "reason": "NotFound", "details": {"name": "openseat-pod-i-0001", "kind": "pods"}, "code": 404}
+  },
+  {
+    "name": "a list's continuation is too old",
+    "http": 410,
+    "refusal": "Expired",
+    "code": "backend.runtime_unavailable",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {"continue": ""}, "status": "Failure", "message": "The provided continue parameter is too old to display a consistent list result. You can start a new list without the continue parameter.", "reason": "Expired", "code": 410}
+  },
+  {
+    "name": "the token is not accepted",
+    "http": 401,
+    "refusal": "Unauthorized",
+    "code": "backend.runtime_unavailable",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "Unauthorized", "reason": "Unauthorized", "code": 401}
+  },
+  {
+    "name": "the API asks the client to slow down",
+    "http": 429,
+    "refusal": "Throttled",
+    "code": "backend.runtime_unavailable",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "Too many requests, please try again later.", "reason": "TooManyRequests", "details": {"retryAfterSeconds": 1}, "code": 429}
+  },
+  {
+    "name": "the API fails inside",
+    "http": 500,
+    "refusal": "Server",
+    "code": "backend.runtime_unavailable",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "Internal error occurred: failed calling webhook \"pods.example.com\": context deadline exceeded", "reason": "InternalError", "details": {"causes": [{"message": "failed calling webhook \"pods.example.com\": context deadline exceeded"}]}, "code": 500}
+  },
+  {
+    "name": "the API is not ready",
+    "http": 503,
+    "refusal": "Server",
+    "code": "backend.runtime_unavailable",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "the server is currently unable to handle the request", "reason": "ServiceUnavailable", "code": 503}
+  },
+  {
+    "name": "an answer of no known kind",
+    "http": 418,
+    "refusal": "Other",
+    "code": "backend.runtime_unavailable",
+    "body": {"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "an answer nobody expects", "reason": "", "code": 418}
+  }
+]

@@ -19,6 +19,9 @@
 //!   without following a link (C74).
 //! * [`podman`]: the client of the container runtime's API and the body
 //!   that makes a container (C72, C93), used by no kind yet.
+//! * [`kubernetes`]: the client of a cluster's API, the pod a plan becomes
+//!   and its comparison with the pod that was admitted (stage 6, 6.1-C),
+//!   used by no kind yet.
 //! * [`conformance`]: the tests every backend must pass.
 
 pub mod backend;
@@ -33,6 +36,7 @@ pub mod fake_remote;
 pub mod host_pod;
 pub mod hub_dir;
 pub mod kinds;
+pub mod kubernetes;
 pub mod logs;
 pub mod podman;
 pub mod probe;
