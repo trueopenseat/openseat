@@ -281,6 +281,10 @@ struct Shared {
     /// Instances whose start is in this process's hands: only for these
     /// may the environment still be on its way.
     starting: Mutex<std::collections::HashSet<String>>,
+    /// The plan of each instance this process knows the plan of: the pod
+    /// and the agent's report are compared with it at every connection
+    /// (C28).
+    plans: Mutex<HashMap<String, Arc<PodPlan>>>,
     #[cfg_attr(not(feature = "host-pod"), allow(dead_code))]
     crash: Mutex<Option<CrashPoint>>,
     log_file: Box<dyn Fn(&InstanceId) -> PathBuf + Send + Sync>,
@@ -324,6 +328,7 @@ impl Remote {
                 nudge: Notify::new(),
                 orphans: Mutex::new(HashMap::new()),
                 starting: Mutex::new(std::collections::HashSet::new()),
+                plans: Mutex::new(HashMap::new()),
                 crash: Mutex::new(None),
                 log_file: Box::new(log_file),
             }),
@@ -410,6 +415,14 @@ impl Remote {
                 .sum::<usize>();
         }
         n
+    }
+
+    /// Gives the plan of an instance this Hub did not start itself (one it
+    /// found again, §6): the kind makes it from the stored specification.
+    /// Every later connection compares the pod and the agent's report with
+    /// it (C28). An instance this Hub started has its plan already.
+    pub fn set_plan(&self, id: &InstanceId, plan: PodPlan) {
+        lock(&self.sh.plans).insert(id.to_string(), Arc::new(plan));
     }
 
     /// Opens the connection of an instance this Hub holds at once, whether
@@ -550,6 +563,7 @@ impl Shared {
         if let Some(c) = lock(&self.conns).remove(id.as_str()) {
             c.token.cancel();
         }
+        lock(&self.plans).remove(id.as_str());
     }
 
     /// The connection of an instance, waiting for the manager to make one.
@@ -753,6 +767,8 @@ impl Shared {
                         "{}: the Hub that began the start did not live to hand over the environment",
                         reason::START_INTERRUPTED
                     )))
+                } else if let Some(why) = self.compare_again(row, &link).await {
+                    Err(AcceptFailure::Reason(why))
                 } else {
                     self.accept(row, &link).await
                 };
@@ -791,9 +807,15 @@ impl Shared {
                     Err(Stop::Fatal)
                 }
                 LinkError::Refused(_) | LinkError::Agent { .. } | LinkError::Identity(_) => {
+                    // Counted and given its wait in one step: whoever
+                    // sees the refusal sees when it is retried.
                     let mut st = lock(&conn.state);
                     st.refusals += 1;
                     st.last_error = Some(e.to_string());
+                    st.retry_at = Some(
+                        Instant::now()
+                            + backoff(self.cfg.backoff_base, self.cfg.backoff_max, st.refusals),
+                    );
                     Err(Stop::Retry)
                 }
                 _ => {
@@ -915,6 +937,24 @@ impl Shared {
         let _ = self.sync_trust(link, &fresh).await;
         self.watch_events(&fresh, link);
         Ok(())
+    }
+
+    /// C28 at a later connection: the pod as the cluster has it now, and
+    /// what the agent reports now, against the plan. Without a plan (an
+    /// instance found again whose kind has not given one) and without an
+    /// answer of the cluster nothing is concluded.
+    async fn compare_again(&self, row: &RemoteInstance, link: &AgentLink) -> Option<String> {
+        let plan = lock(&self.plans).get(row.id.as_str()).cloned()?;
+        if let Some(why) = self.compare_report(link.report(), &plan) {
+            return Some(why);
+        }
+        match self.cluster.get(&plan.name).await {
+            Ok(Some(pod)) if pod.shape != plan.shape => Some(format!(
+                "{}: the pod differs from the plan",
+                reason::POD_MUTATED
+            )),
+            _ => None,
+        }
     }
 
     fn check_report(&self, report: &Msg) -> Option<String> {
@@ -1522,6 +1562,7 @@ impl Remote {
             link.close();
             return Err(sh.abort(&row, &why, "the agent's report").await);
         }
+        lock(&sh.plans).insert(id.to_string(), Arc::new(plan.clone()));
         let mut events = link.events();
         let fresh = sh.records.get(&id).await?.unwrap_or(row);
         sh.spawn_conn(&fresh, Some(link.clone()));

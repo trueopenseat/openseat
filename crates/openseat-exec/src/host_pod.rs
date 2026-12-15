@@ -191,6 +191,14 @@ impl HostPodCluster {
         }
     }
 
+    /// Adds a container to a pod that runs, as an ephemeral container
+    /// would be: the pod then differs from its plan (C28).
+    pub fn inject_container(&self, name: &str, container: &str) {
+        if let Some(e) = lock(&self.state).pods.get_mut(name) {
+            e.pod.shape.containers.push(container.to_owned());
+        }
+    }
+
     /// Removes a pod as the cluster does when its node is lost: nothing is
     /// asked of it.
     pub fn vanish(&self, name: &str) {

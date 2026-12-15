@@ -1052,6 +1052,42 @@ secrets and connections' tokens. Older keys stay in `keys_dir`, so that a
 backup made before can still be opened. A connection whose tokens do not
 decrypt is left as it is and counted; its user connects again.
 
+```bash
+openseat-hub rotate-keys --config /etc/openseat/hub.toml --agent-authority 1
+openseat-hub rotate-keys --config /etc/openseat/hub.toml --agent-authority 2 [--replace]
+openseat-hub rotate-keys --config /etc/openseat/hub.toml --agent-authority 3 [--replace] [--now]
+openseat-hub rotate-keys --config /etc/openseat/hub.toml --compromised
+```
+
+With `--agent-authority STEP` the command rotates the authority of the
+agents instead: the certificate authority among the Hub's keys
+(`agent-authorities.json` in `keys_dir`, mode 0600) that issues the
+certificate the Hub shows to the agent of a content pod. No secret key is
+added. The rotation has three steps, and the pods keep running through
+them. Run each with the Hub stopped, and start the Hub between them: a
+step changes the keys, and the Hub that starts brings every agent to
+them.
+
+| Step | What it does | Refused |
+| --- | --- | --- |
+| 1 | Makes the new authority and keeps it beside the old one. The Hub that starts sends its certificate to every agent that answers. Repeating it changes nothing. | When the new authority already signs. |
+| 2 | The Hub signs with the new authority and keeps the old one trusted. The Hub that starts opens a connection under the new one to every instance. | While an open instance has not confirmed the new authority; they are named. |
+| 3 | Drops the old authority from the keys. The Hub that starts drops it from every agent, over a connection under the new one, and the agent closes the connections the old one issued. | While an open instance has no connection under the new authority; they are named. |
+
+"Open instance" is every row of `remote_instances` that is not closed,
+whichever member holds it. `--replace` restarts the instances that have
+not confirmed, as a redeployment does, which ends their sessions; `--now`
+ends the exchanges that connections of the dropped authority still carry.
+`--compromised` is for an authority whose key was stolen: it runs the
+three steps at once with `--replace` and `--now`, and a rotation that
+was under way goes on from step 3. Until it has run, the stolen key can
+open connections to agents.
+
+In this release the Hub has no kind that makes content pods, so no
+instance is open and `--replace` has nothing to restart: with an open
+instance that has not confirmed, the command names it and says that it
+cannot restart it.
+
 ### `openseat-hub backup`
 
 ```bash

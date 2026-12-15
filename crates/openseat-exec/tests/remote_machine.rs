@@ -323,6 +323,33 @@ async fn a_connection_is_replaced_at_two_thirds_of_its_certificates_life_and_new
     b.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
 
+/// C28 holds at every later connection, not only the first: a container
+/// added to a pod that runs is seen when the connection is renewed, and
+/// the pod is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_that_was_changed_while_it_ran_is_deleted_at_the_next_connection() {
+    let mut f = fixture!();
+    f.life = Duration::from_secs(3);
+    let b = f.backend_with(|c| c.reconcile_every = Duration::from_millis(100));
+    let i = started(&f, &b).await;
+    let id = i.instance_id.clone();
+    f.cluster
+        .inject_container(&pod_name(id.as_str()), "debugger");
+    until(Duration::from_secs(10), "the row is closed", || async {
+        row_of(&f, &id).state == RemoteState::Closed
+    })
+    .await;
+    let row = row_of(&f, &id);
+    assert!(
+        row.reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(reason::POD_MUTATED)),
+        "{:?}",
+        row.reason
+    );
+    assert!(f.cluster.pods().is_empty());
+}
+
 // ----- stop ---------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

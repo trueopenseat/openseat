@@ -166,3 +166,21 @@ async fn a_certificate_of_an_authority_the_agent_does_not_hold_is_refused_by_the
     drop(high);
     r.agent.stop().await;
 }
+
+/// The authority is kept among the Hub's keys as its certificate and its
+/// key. One taken back from them issues certificates that an agent started
+/// with the first one's certificate accepts: a Hub that restarts, or
+/// another replica, is the same authority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_authority_taken_back_from_its_parts_is_accepted_by_running_agents() {
+    let r = rig().await;
+    let (name, pem, key) = r.authority.parts();
+    let restored = AuthorityKey::restore(name, pem, key).unwrap();
+    assert_eq!(restored.fingerprint(), r.authority.fingerprint());
+    assert_eq!(restored.pem(), r.authority.pem());
+    let link = AgentLink::connect(params(&r, &restored)).await.unwrap();
+    assert_eq!(link.authority(), r.authority.fingerprint());
+    assert_eq!(link.report()["instance"], INSTANCE);
+    drop(link);
+    r.agent.stop().await;
+}

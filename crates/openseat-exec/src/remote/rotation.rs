@@ -358,12 +358,18 @@ impl Rotation<'_> {
             now: true,
             compromised: true,
         };
-        let one = self.step1().await?;
-        let two = self.step2(opts).await?;
+        let set = self.remote.authorities().get();
+        let mut done = Vec::new();
+        // A rotation that was under way goes on from where it stood, so
+        // that the authority that is dropped is the old one.
+        if set.entries().len() < 2 || set.signing_index() == 0 {
+            done.push(self.step1().await?);
+            done.push(self.step2(opts).await?);
+        }
         // Connections are renewed under the new authority; those that are
         // not within the wait are replaced by step 3.
-        let three = self.step3(opts).await?;
-        Ok(vec![one, two, three])
+        done.push(self.step3(opts).await?);
+        Ok(done)
     }
 }
 

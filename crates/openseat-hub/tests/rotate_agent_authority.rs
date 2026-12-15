@@ -60,6 +60,12 @@ fn row(id: &InstanceId) -> RemoteInstance {
     }
 }
 
+/// Whether the command said that the step is refused.
+fn refused(out: &str, step: u8) -> bool {
+    out.to_lowercase()
+        .contains(&format!("step {step} is refused"))
+}
+
 fn set_of(hub: &Hub) -> openseat_exec::remote::authority::AuthoritySet {
     agent_authority::load(&keys_dir(hub))
         .unwrap()
@@ -74,11 +80,11 @@ async fn the_three_steps_follow_what_the_database_records() {
     let out = hub
         .operator(&["rotate-keys", "--agent-authority", "3"])
         .all();
-    assert!(out.contains("step 3 is refused"), "{out}");
+    assert!(refused(&out, 3), "{out}");
     let out = hub
         .operator(&["rotate-keys", "--agent-authority", "2"])
         .all();
-    assert!(out.contains("step 2 is refused"), "{out}");
+    assert!(refused(&out, 2), "{out}");
 
     let one = hub
         .operator(&["rotate-keys", "--agent-authority", "1"])
@@ -111,10 +117,7 @@ async fn the_three_steps_follow_what_the_database_records() {
     let out = hub
         .operator(&["rotate-keys", "--agent-authority", "2"])
         .all();
-    assert!(
-        out.contains("step 2 is refused") && out.contains(id.as_str()),
-        "{out}"
-    );
+    assert!(refused(&out, 2) && out.contains(id.as_str()), "{out}");
     let out = hub
         .operator(&["rotate-keys", "--agent-authority", "2", "--replace"])
         .all();
@@ -140,10 +143,7 @@ async fn the_three_steps_follow_what_the_database_records() {
     let out = hub
         .operator(&["rotate-keys", "--agent-authority", "3"])
         .all();
-    assert!(
-        out.contains("step 3 is refused") && out.contains(id.as_str()),
-        "{out}"
-    );
+    assert!(refused(&out, 3) && out.contains(id.as_str()), "{out}");
     assert_eq!(set_of(&hub).entries().len(), 2);
     let store = store_of(&hub.config_path()).await;
     r.authority = Some(new.clone());
@@ -193,8 +193,52 @@ async fn compromised_with_open_instances_needs_the_cluster_to_restart_them() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compromised_after_step_2_drops_the_old_authority_and_keeps_the_new_one() {
+    let hub = offline();
+    hub.operator(&["rotate-keys", "--agent-authority", "1"])
+        .ok();
+    hub.operator(&["rotate-keys", "--agent-authority", "2"])
+        .ok();
+    let new = set_of(&hub).signing().fingerprint().to_owned();
+    let out = hub.operator(&["rotate-keys", "--compromised"]).ok();
+    assert!(!out.stdout.contains("Step 1"), "{}", out.all());
+    let set = set_of(&hub);
+    assert_eq!(set.entries().len(), 1);
+    assert_eq!(set.signing().fingerprint(), new);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rotate_keys_without_the_flags_still_adds_a_secret_key() {
-    let hub = Hub::new();
+    let hub = offline();
     let out = hub.operator(&["rotate-keys"]).ok();
     assert!(out.stdout.contains("Added key"), "{}", out.all());
+    // And beside the authorities' file, which is not a secret key's.
+    hub.operator(&["rotate-keys", "--agent-authority", "1"])
+        .ok();
+    let out = hub.operator(&["rotate-keys"]).ok();
+    assert!(out.stdout.contains("Added key"), "{}", out.all());
+    assert_eq!(set_of(&hub).entries().len(), 2);
+}
+
+/// The file is read back as it was written: the same authorities, the
+/// same one signing, and certificates the earlier ones' agents accept.
+#[test]
+fn the_authorities_are_read_back_as_they_were_written() {
+    use openseat_exec::remote::authority::{AuthorityKey, AuthoritySet};
+    let dir = tempfile::tempdir().unwrap();
+    assert!(agent_authority::load(dir.path()).unwrap().is_none());
+    let first = agent_authority::load_or_create(dir.path()).unwrap();
+    let again = agent_authority::load_or_create(dir.path()).unwrap();
+    assert_eq!(first.fingerprints(), again.fingerprints());
+    let set = first.with(AuthorityKey::generate("a second authority").unwrap());
+    let second = set.entries()[1].fingerprint().to_owned();
+    let set: AuthoritySet = set.signing_with(&second).unwrap();
+    agent_authority::save(dir.path(), &set).unwrap();
+    let read = agent_authority::load(dir.path()).unwrap().unwrap();
+    assert_eq!(read.fingerprints(), set.fingerprints());
+    assert_eq!(read.signing().fingerprint(), second);
+    assert_eq!(read.pems(), set.pems());
+    // A file that is not understood is an error, not a new authority.
+    std::fs::write(dir.path().join(agent_authority::FILE), b"{").unwrap();
+    assert!(agent_authority::load_or_create(dir.path()).is_err());
 }

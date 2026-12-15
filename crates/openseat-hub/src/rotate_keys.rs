@@ -8,9 +8,10 @@
 //! piece 6.1-B): the step is allowed by what the database records of each
 //! open remote instance, and the set of authorities in the keys directory
 //! is changed. A Hub that starts afterwards sends each agent what its set
-//! needs and drops what it no longer has. The running Hub's own form, with
-//! the pods deleted by `--replace`, is
-//! `openseat_exec::remote::rotation::Rotation`.
+//! needs and drops what it no longer has. The same steps on a running
+//! machine, with the pods deleted by `--replace` and the open exchanges
+//! counted for `--now`, are `openseat_exec::remote::rotation::Rotation`;
+//! the kind that makes pods gives the command its cluster.
 
 use crate::agent_authority;
 use crate::config;
@@ -167,9 +168,8 @@ pub struct AuthorityArgs {
 /// What a step needs the cluster for, when this build has none to give.
 fn no_cluster(what: &str) -> String {
     format!(
-        "{what} The Hub of this build has no cluster client (the kubernetes kind comes with \
-         piece 6.1-D1), so `--replace` cannot restart them; stop them first, or run the step \
-         again when they have confirmed."
+        "{what} The Hub of this release has no cluster client, so `--replace` cannot restart \
+         them; stop them first, or run the step again when they have confirmed."
     )
 }
 
@@ -205,12 +205,17 @@ async fn authority_steps(
             .join(", ")
     };
     let mut out = String::new();
-    let steps: Vec<u8> = if args.compromised {
-        vec![1, 2, 3]
-    } else {
-        vec![args.step.unwrap_or(1)]
-    };
     let mut set = set;
+    // After a compromise the three steps run at once; a rotation that was
+    // under way goes on from where it stood, so that the authority that is
+    // dropped is the old one.
+    let steps: Vec<u8> = if !args.compromised {
+        vec![args.step.unwrap_or(1)]
+    } else if set.entries().len() > 1 && set.signing_index() != 0 {
+        vec![3]
+    } else {
+        vec![1, 2, 3]
+    };
     for step in steps {
         match step {
             1 => {
