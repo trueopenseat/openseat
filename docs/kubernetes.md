@@ -631,7 +631,7 @@ pods are processes of one host.
     itself stop a start, so the kind refuses content itself: while its
     protections are not established, a start on a `kubernetes` backend
     is refused with `isolation.protection_missing` and the words "starts
-    no content yet". `openseat-hub check` does not look at a
+    no content yet", and so is the build of an environment. `openseat-hub check` does not look at a
     `kubernetes` backend yet: it reports the entry as "not examined
     yet", which is no fault of the configuration and does not make
     `check` fail.

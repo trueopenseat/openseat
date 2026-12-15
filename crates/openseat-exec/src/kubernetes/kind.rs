@@ -758,6 +758,11 @@ impl Backend for KubernetesBackend {
         self.declared()
     }
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
+        // A build runs what a lockfile names: content, as an instance
+        // is, and refused while the protections are not established.
+        if let Some(refused) = self.not_established() {
+            return Err(refused);
+        }
         self.tasks().prepare_env(spec, log).await
     }
     async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
