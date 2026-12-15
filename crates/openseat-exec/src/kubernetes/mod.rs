@@ -19,13 +19,21 @@
 //! * [`kind`]: the backend (piece 6.1-D1): an instance's pod, the answer
 //!   of every method of the trait, and the directories it refuses to
 //!   mount (C55).
+//! * [`probes`], [`protect`], [`images`], [`identity`] (piece 6.1-D2):
+//!   the probe pods, the protections they establish with the dry-run
+//!   probes of the admission rules and their record (C46), the images'
+//!   check pods (C58), and the user ids of builds (C18).
 
 pub mod client;
 pub mod cluster;
 pub mod compare;
+pub mod identity;
+pub mod images;
 pub mod kind;
 pub mod mapping;
 pub mod pod;
+pub mod probes;
+pub mod protect;
 pub mod quantity;
 
 pub use client::{Access, ApiClient, ApiConfig, ApiError, PodWatch, Refusal, WatchStep};
