@@ -7,7 +7,7 @@
 //! authority that vouched for its certificate and that certificate's
 //! expiry (C51), and ends the connection when any of them says so.
 
-use crate::core::{AdmitError, ConnEntry, Core, PreauthGuard};
+use crate::core::{AdmitError, ConnEntry, Core, PreauthGuard, TrustError};
 use crate::launcher::{EnvError, StopError, stop_result_json};
 use crate::mux::{self, MuxStream};
 use crate::pki::{CertInfo, DropOutcome, URI_MEMBER, cert_info, until};
@@ -53,10 +53,11 @@ impl Ctx {
     fn ok(&self, re: u64) {
         self.send(proto::ok_msg(re));
     }
-    /// `ok` to a change of the authorities, with the ones held after it.
-    fn ok_trust(&self, re: u64) {
+    /// `ok` to a change of the authorities, with the ones held after it,
+    /// read under the lock the change was made under.
+    fn ok_trust(&self, re: u64, held: &[String]) {
         let mut v = proto::ok_msg(re);
-        v["authorities"] = json!(self.core.trust.fingerprints());
+        v["authorities"] = json!(held);
         self.send(v);
     }
     fn err(&self, code: &str, message: &str, re: u64) {
@@ -472,25 +473,37 @@ async fn handle(ctx: Arc<Ctx>, mut m: Msg) {
             clear_payload(&mut m);
         }
         "trust_add" => match str_of(&m, "certificate") {
-            Some(pem) => match ctx.core.trust.add_pem(pem) {
-                Ok(_) => ctx.ok_trust(id),
-                Err(e) => ctx.err(ERR_BAD_MESSAGE, &e, id),
-            },
+            Some(pem) => {
+                match ctx
+                    .core
+                    .add_authority(pem, &ctx.authority, ctx.epoch, &ctx.token)
+                {
+                    Ok(held) => ctx.ok_trust(id, &held),
+                    Err(TrustError::Bad(e)) => ctx.err(ERR_BAD_MESSAGE, &e, id),
+                    // Its own authority was dropped, or it was replaced:
+                    // nothing is changed and the connection ends.
+                    Err(_) => ctx.token.cancel(),
+                }
+            }
             None => ctx.err(ERR_BAD_MESSAGE, "`certificate` is a PEM string", id),
         },
         "trust_drop" => match str_of(&m, "fingerprint") {
             Some(fp) => {
                 let fp = fp.to_ascii_lowercase();
-                match ctx.core.drop_authority(&fp, &ctx.authority) {
-                    Err(()) => ctx.err(
+                match ctx
+                    .core
+                    .drop_authority(&fp, &ctx.authority, ctx.epoch, &ctx.token)
+                {
+                    Err(TrustError::Gone) => ctx.token.cancel(),
+                    Err(_) => ctx.err(
                         ERR_BAD_MESSAGE,
                         "a connection cannot drop the authority that vouches for it",
                         id,
                     ),
-                    Ok(DropOutcome::Last) => {
+                    Ok((DropOutcome::Last, _)) => {
                         ctx.err(ERR_BAD_MESSAGE, "the last authority is not dropped", id)
                     }
-                    Ok(_) => ctx.ok_trust(id),
+                    Ok((_, held)) => ctx.ok_trust(id, &held),
                 }
             }
             None => ctx.err(ERR_BAD_MESSAGE, "`fingerprint` is a string", id),
