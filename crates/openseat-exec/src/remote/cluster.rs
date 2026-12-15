@@ -401,9 +401,11 @@ pub fn named_otherwise(field: &str) -> Option<String> {
         format!(
             "the node names the image by a tag, `{shown}`, and not by its id: it holds the \
              image under that tag as well as by the digest the pod named, and a pod's status \
-             then carries the tag. Remove the tag from the node (`ctr --namespace k8s.io images \
-             rm {shown}` on a node with containerd; `build-images.sh --import-k3s` leaves \
-             none), and let no pod of the cluster name this image by a tag"
+             then carries the tag. An image is examined only as it is listed and run, by its \
+             digest (C58): list it in `[[images]]` by its digest, have no pod of the cluster \
+             pull it by a tag, and import it into a node untagged (`build-images.sh \
+             --import-k3s` and `tests/cluster/kubernetes/import-image.sh` do), or remove the \
+             tag from the node (`ctr --namespace k8s.io images rm {shown}` with containerd)"
         )
     })
 }

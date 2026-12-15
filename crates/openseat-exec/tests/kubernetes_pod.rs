@@ -1937,6 +1937,12 @@ fn what_a_node_reports_for_an_image_by_how_it_came_to_hold_it() {
                 let why = named_otherwise(&field).unwrap();
                 assert!(why.contains("names the image by a tag"), "{name}: {why}");
                 assert!(why.contains(&format!("images rm {field}")), "{name}: {why}");
+                // What to do: list it by its digest, or import it untagged.
+                assert!(
+                    why.contains("list it in `[[images]]` by its digest")
+                        && why.contains("import it into a node untagged"),
+                    "{name}: {why}"
+                );
                 assert!(!why.contains("not supported"), "{name}: {why}");
                 // A pod of an examined image on a node that came to hold
                 // a tag of it since: stopped, and the reason is the tag.
