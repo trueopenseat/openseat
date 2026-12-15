@@ -239,6 +239,41 @@ fn the_default_launcher_is_the_one_of_the_image() {
     assert!(place.names().is_empty());
 }
 
+/// A file of the repository, as text.
+fn repository_file(path: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+#[test]
+fn the_image_and_the_pod_builder_agree_with_the_copy_mode() {
+    use openseat_agent::copy::{COPY_ARGUMENT, LAUNCHER_SOURCE};
+    // The image puts the agent and the launcher where the mode and the
+    // pod builder expect them.
+    let image = repository_file("packaging/kubernetes/agent/Containerfile");
+    for line in [
+        "/out/usr/local/bin/openseat-agent; \\".to_owned(),
+        format!("/out{LAUNCHER_SOURCE}; \\"),
+        "COPY --from=build /out/ /".to_owned(),
+    ] {
+        assert!(image.contains(&line), "the Containerfile lacks `{line}`");
+    }
+    // The pod builder's defaults: the agent's program, the first
+    // container's command, and the launcher's name in the shared
+    // directory, which is its name in the image.
+    let builder = repository_file("crates/openseat-exec/src/kubernetes/pod.rs");
+    let name = Path::new(LAUNCHER_SOURCE).file_name().unwrap();
+    for text in [
+        "agent: \"/usr/local/bin/openseat-agent\".to_owned(),".to_owned(),
+        format!("\"{COPY_ARGUMENT}\".to_owned(),"),
+        format!("launcher_name: \"{}\".to_owned(),", name.to_str().unwrap()),
+    ] {
+        assert!(builder.contains(&text), "the pod builder lacks `{text}`");
+    }
+}
+
 #[test]
 fn a_command_line_not_understood_is_status_two_and_copies_nothing() {
     let place = Place::new();

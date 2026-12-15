@@ -155,6 +155,16 @@ image a node reports for the version's first pod and stops any later pod
 that reports another (`backend.image_changed`). A cluster with nodes of
 both architectures needs a backend entry, and so an agent image, for each.
 
+**What has been tried.** Both images were built with docker for `amd64`.
+The agent's image was run as the pod's first container runs it (a user
+with no account, no capability, a read-only root file system, a shared
+directory writable by the group), and the launcher it copied was started
+in an Alpine image, an Ubuntu image and an image with nothing in it. The
+Hub's image served its health addresses as user 10001 with a read-only
+root file system and no capability. The import was tried against a
+containerd without a cluster. Not yet tried: a build with podman, a build
+for `arm64`, and the images in a cluster, which is piece 6.1-H's harness.
+
 ### Building them
 
 `packaging/kubernetes/build-images.sh` builds both images with podman, or

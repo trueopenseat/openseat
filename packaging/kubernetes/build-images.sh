@@ -76,7 +76,7 @@ while [ $# -gt 0 ]; do
         ;;
     --import-k3s) import_k3s=1 ;;
     -h | --help)
-        sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *) die "unknown argument '$1'; see --help" ;;
