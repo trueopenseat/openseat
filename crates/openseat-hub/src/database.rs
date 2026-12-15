@@ -364,6 +364,7 @@ async fn open_postgres(
                 refuse_left_for(
                     store.left().await.map_err(|e| store_refusal(&e))?,
                     data_dir,
+                    &layout.database(),
                     &config.database,
                 )?;
             }
@@ -374,7 +375,13 @@ async fn open_postgres(
             // marker naming it yet: a Hub then waits for the copy's lease,
             // and looks again under its own (C30, C51).
             let compared = compare_installation(kept.as_deref(), &peek, data_dir).and_then(|_| {
-                refuse_on_postgres(data_dir, &config.database, peek.id.as_deref(), settles)
+                refuse_on_postgres(
+                    data_dir,
+                    &layout.database(),
+                    &config.database,
+                    peek.id.as_deref(),
+                    settles,
+                )
             });
             if let Err(why) = compared {
                 let holder = match store.hub_holder().await.ok().flatten() {
@@ -393,7 +400,7 @@ async fn open_postgres(
                         && matches!(moved(data_dir), Ok(Moved::Pending(to))
                             if to.way == Way::ToSqlite && to.names_table(&config.database))
                     {
-                        return Err(pending_under_a_hub(data_dir, &holder));
+                        return Err(pending_under_a_hub(data_dir, &layout.database(), &holder));
                     }
                     return Err(why);
                 }
@@ -401,7 +408,13 @@ async fn open_postgres(
         } else {
             // A new schema is migrated before the lease, which lives in it.
             compare_installation(kept.as_deref(), &peek, data_dir)?;
-            refuse_on_postgres(data_dir, &config.database, None, settles)?;
+            refuse_on_postgres(
+                data_dir,
+                &layout.database(),
+                &config.database,
+                None,
+                settles,
+            )?;
             store
                 .migrate(now, None)
                 .await
@@ -471,9 +484,16 @@ async fn open_postgres(
         refuse_left_for(
             work.left().await.map_err(|e| store_refusal(&e))?,
             data_dir,
+            &layout.database(),
             &config.database,
         )?;
-        refuse_on_postgres(data_dir, &config.database, peek.id.as_deref(), left_pending)?;
+        refuse_on_postgres(
+            data_dir,
+            &layout.database(),
+            &config.database,
+            peek.id.as_deref(),
+            left_pending,
+        )?;
         let adopt = compare_installation(kept.as_deref(), &peek, data_dir)?;
         work.migrate(now, adopt.as_deref())
             .await
@@ -1041,6 +1061,7 @@ pub fn refuse_left(mark: Option<openseat_store::postgres::LeftMark>) -> Result<(
 pub fn refuse_left_for(
     mark: Option<openseat_store::postgres::LeftMark>,
     data_dir: &Path,
+    sqlite: &Path,
     database: &config::DatabaseConfig,
 ) -> Result<(), String> {
     let Some(mark) = mark else {
@@ -1063,11 +1084,7 @@ pub fn refuse_left_for(
                     ErrorCode::StorageDatabaseMoved,
                 ))
             } else {
-                Err(left_by_another_copy(
-                    data_dir,
-                    &beside_place(&data_dir.join("hub.db")),
-                    &mark,
-                ))
+                Err(left_by_another_copy(data_dir, &beside_place(sqlite), &mark))
             }
         }
         _ => refuse_left(Some(mark)),
@@ -1405,8 +1422,8 @@ async fn serving_member(store: &openseat_store::postgres::PgStore) -> Option<Str
 /// of what is beside the place. It settles the marker only at a start, so
 /// removing the file is not enough: the Hub must be restarted.
 #[cfg(feature = "postgres")]
-fn pending_under_a_hub(data_dir: &Path, holder: &str) -> String {
-    let beside = beside_place(&data_dir.join("hub.db"));
+fn pending_under_a_hub(data_dir: &Path, sqlite: &Path, holder: &str) -> String {
+    let beside = beside_place(sqlite);
     with_code(
         format!(
             "{} says that a `db copy` back from this database to SQLite was under way, and a \
@@ -1499,15 +1516,17 @@ pub(crate) fn no_safe_rename(
 /// pending marker that names another database, or this one when the
 /// caller does not settle it (`pending_passes`); a marker that cannot be
 /// read (C59(7)); the SQLite database of the data directory without a
-/// marker. The database's own mark is read by [`refuse_left`].
+/// marker. The database's own mark is read by [`refuse_left`]. `sqlite`
+/// is the place of the SQLite database (`Layout::database`), which is not
+/// in the data directory when `server.state_dir` is set.
 pub fn refuse_on_postgres(
     data_dir: &Path,
+    sqlite: &Path,
     database: &config::DatabaseConfig,
     installation: Option<&str>,
     pending_passes: bool,
 ) -> Result<(), String> {
     let marker = data_dir.join(MOVED_MARKER);
-    let sqlite = data_dir.join("hub.db");
     let refusal = |why: String| Err(with_code(why, ErrorCode::StorageDatabaseMoved));
     let this = || {
         format!(
@@ -1536,7 +1555,7 @@ pub fn refuse_on_postgres(
         Ok(Moved::Pending(_)) if pending_passes => Ok(()),
         Ok(Moved::Pending(to)) if to.way == Way::ToSqlite => {
             // What a Hub that started left with the marker (C65(1)).
-            let beside = beside_place(&sqlite);
+            let beside = beside_place(sqlite);
             let left = std::iter::once(beside.clone())
                 .chain(["-journal", "-wal", "-shm"].iter().map(|suffix| {
                     let mut name = beside.as_os_str().to_owned();
@@ -1576,7 +1595,7 @@ pub fn refuse_on_postgres(
             this()
         )),
         Ok(Moved::Final(_)) => Ok(()),
-        Ok(Moved::No) if std::fs::symlink_metadata(&sqlite).is_ok() => refusal(format!(
+        Ok(Moved::No) if std::fs::symlink_metadata(sqlite).is_ok() => refusal(format!(
             "the data directory {} holds the SQLite database {} and no {MOVED_MARKER} that \
              says the installation moved to PostgreSQL: the installation is on SQLite, or was \
              copied back to it. Use the configuration with [database] kind = \"sqlite\", or \
@@ -1596,6 +1615,7 @@ pub fn refuse_on_postgres(
 pub async fn refuse_postgres_database(
     store: &openseat_store::postgres::PgStore,
     data_dir: &Path,
+    sqlite: &Path,
     database: &config::DatabaseConfig,
     pending_passes: bool,
 ) -> Result<InstallationPeek, String> {
@@ -1607,10 +1627,17 @@ pub async fn refuse_postgres_database(
         refuse_left_for(
             store.left().await.map_err(|e| store_refusal(&e))?,
             data_dir,
+            sqlite,
             database,
         )?;
     }
-    refuse_on_postgres(data_dir, database, peek.id.as_deref(), pending_passes)?;
+    refuse_on_postgres(
+        data_dir,
+        sqlite,
+        database,
+        peek.id.as_deref(),
+        pending_passes,
+    )?;
     Ok(peek)
 }
 
@@ -2046,6 +2073,30 @@ mod tests {
     }
 
     use std::path::PathBuf;
+
+    /// With `server.state_dir` the SQLite database is not in the data
+    /// directory: a PostgreSQL configuration is refused for the file in
+    /// its own place, wherever that is.
+    #[test]
+    fn a_sqlite_database_in_the_state_directory_refuses_postgres() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let layout = Layout::new(&data, dir.path().join("run")).with_state_dir(&state);
+        let database = config(dir.path()).database;
+        assert!(refuse_on_postgres(&data, &layout.database(), &database, None, false).is_ok());
+        std::fs::write(layout.database(), b"").unwrap();
+        let why =
+            refuse_on_postgres(&data, &layout.database(), &database, None, false).unwrap_err();
+        assert!(
+            why.contains(&layout.database().display().to_string()),
+            "{why}"
+        );
+        // The file of the data directory itself is not what is looked at.
+        assert!(!data.join("hub.db").exists());
+    }
 
     #[test]
     fn two_ids_differ_and_a_new_database_beside_an_id_are_refused() {

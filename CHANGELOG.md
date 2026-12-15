@@ -55,6 +55,26 @@ See the status and the known limitations in the [README](./README.md).
   rule admits one exact sub-path form for each directory of the layout.
   More rules: `runAsGroup`, the seccomp profile, host namespaces and
   privileges, `supplementalGroupsPolicy`, no runtime class.
+- `nfsGuard.sharedVolumes`: the operator's own persistent volumes on the
+  shared volume's export (`storage.mode: existing`) are admitted only with a
+  `claimRef` that names the content namespace's claim or the Hub's, when
+  made and at every update, as the chart's own two are.
+  `nfsGuard.allowedVolumes` still admits by name alone and is for volumes
+  on other servers only; a name in both lists is refused.
+- `hub.requireRestrictedNamespace` (on by default): the chart refuses to
+  install or upgrade the Hub into an existing namespace without the label
+  `pod-security.kubernetes.io/enforce=restricted`, which only the operator
+  can set. In `content.subPathPattern` one path component is now written
+  `{name}`, not `N`.
+- `chart-tests.sh` also shows the shared volumes' `claimRef` cases (none,
+  another namespace's, re-pointed by an update, the right ones), the shape
+  of the Hub's own network policy and the namespace check;
+  `docs/kubernetes.md` says what `hub.networkPolicy.ingressNamespace` must
+  be with another ingress controller, that other NFS-capable CSI drivers
+  must be added to `nfsGuard.csiDrivers`, and two more lines of the layout
+  contract (`envs/<key>`, a run's `work` and `output`).
+- The Hub's checks of a data directory against a PostgreSQL database look
+  for the SQLite file where `state_dir` puts it, not only in `data_dir`.
 - `openseat-types`: `[server] state_dir` (where `hub.db` is; default
   `data_dir`), and the `kubernetes` entry's `apparmor_profile` (default
   `openseat-content-1`) and `agent_cpu_limit` (a Kubernetes quantity of at

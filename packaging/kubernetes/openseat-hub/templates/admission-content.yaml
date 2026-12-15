@@ -91,7 +91,7 @@ spec:
         variables.containers.all(c, !has(c.volumeMounts) ||
           c.volumeMounts.all(m, !has(m.subPathExpr) &&
             (!(m.name in variables.claimVolumes) ||
-              (has(m.subPath) && m.subPath.matches(r'{{ $c.subPathPattern | replace "N" "[A-Za-z0-9][A-Za-z0-9._-]*" }}')))))
+              (has(m.subPath) && m.subPath.matches(r'{{ $c.subPathPattern | replace "{name}" "[A-Za-z0-9][A-Za-z0-9._-]*" }}')))))
       message: "the shared volume is mounted only by sub-directory (subPath, never subPathExpr), under the prefixes of the design's section 5"
       reason: Forbidden
     # No secret in the environment.

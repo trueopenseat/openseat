@@ -7,8 +7,14 @@ persistent volume of type NFS, or of an NFS CSI driver, that names the
 server. The server is not matched by its name: an address has many spellings
 (decimal, hexadecimal, a trailing dot, an IPv6 form) and a name can point
 anywhere, so every NFS volume is refused except the chart's own two, the
+operator's volumes for the shared volume (`nfsGuard.sharedVolumes`), the
 exact servers of `nfsGuard.allowedOtherServers` and the persistent volumes
-of `nfsGuard.allowedVolumes`. The Hub cannot read this rule (it has no
+of `nfsGuard.allowedVolumes`. A volume on the shared volume's export (the
+chart's two and those of `sharedVolumes`) is admitted only bound beforehand
+(`claimRef`) to the content namespace's claim or the Hub's: without it a
+claim in any namespace that names the volume would bind to it, and an update
+could point it at one. `allowedVolumes` admits by name alone and is for
+volumes on other servers only. The Hub cannot read this rule (it has no
 cluster-scoped right), so `check` shows it as a precondition, not verified.
 */ -}}
 {{- if .Values.nfsGuard.enabled }}
@@ -66,13 +72,13 @@ spec:
         object.metadata.name in {{ toJson $g.allowedVolumes }} ||
         (has(object.spec.nfs) && object.spec.nfs.server in {{ toJson $g.allowedOtherServers }}) ||
         (has(object.spec.claimRef) && has(object.spec.claimRef.namespace) && has(object.spec.claimRef.name) &&
-          ((object.metadata.name == '{{ include "openseat.pvContent" . }}' &&
+          ((object.metadata.name in {{ toJson (concat $g.sharedVolumes (list (include "openseat.pvContent" .))) }} &&
               object.spec.claimRef.namespace == '{{ .Values.content.namespace }}' &&
               object.spec.claimRef.name == '{{ .Values.content.volumeClaim }}') ||
-           (object.metadata.name == '{{ include "openseat.pvHub" . }}' &&
+           (object.metadata.name in {{ toJson (concat $g.sharedVolumes (list (include "openseat.pvHub" .))) }} &&
               object.spec.claimRef.namespace == '{{ .Release.Namespace }}' &&
               object.spec.claimRef.name == '{{ include "openseat.hubClaim" . }}')))
-      message: "a persistent volume of NFS or of an NFS CSI driver is refused unless it is one of the chart's two, or listed in nfsGuard.allowedVolumes or by an exact server in nfsGuard.allowedOtherServers (C54)"
+      message: "a persistent volume of NFS or of an NFS CSI driver is refused unless it is one of the chart's two or listed in nfsGuard.sharedVolumes, with a claimRef that names the content namespace's claim or the Hub's, or listed in nfsGuard.allowedVolumes or by an exact server in nfsGuard.allowedOtherServers (C54)"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

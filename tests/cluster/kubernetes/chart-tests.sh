@@ -13,7 +13,9 @@
 # What it needs
 #   KUBECONFIG  the cluster, with administrator rights (the test creates
 #               namespaces, cluster-scoped admission rules and volumes, and
-#               impersonates the Hub's service account).
+#               impersonates the Hub's service account). One of the volumes,
+#               `<release>-shared-pv`, exists for a moment: it names a server
+#               that does not exist and no claim binds it.
 #   helm 3.14 or later, and kubectl, in PATH. Kubernetes 1.30 or later
 #               (ValidatingAdmissionPolicy); 1.37 is the minor tried.
 #
@@ -125,6 +127,7 @@ cleanup() {
         kubectl delete namespace "$ns_hub" "$ns_content" "$ns_other" --wait=true --timeout=120s >/dev/null 2>&1
         # PVs and policies belong to the release; remove any left over.
         kubectl delete pv -l "app.kubernetes.io/instance=$rel" --wait=false >/dev/null 2>&1
+        kubectl delete pv "$rel-shared-pv" --wait=false >/dev/null 2>&1
         kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy -l "app.kubernetes.io/instance=$rel" >/dev/null 2>&1
         rm -rf "$work"
     fi
@@ -155,6 +158,7 @@ storage:
 nfsGuard:
   allowedOtherServers: ["198.51.100.77"]
   allowedVolumes: ["$rel-allowed-pv"]
+  sharedVolumes: ["$rel-shared-pv"]
 EOF
 cat >"$work/hub-values.yaml" <<EOF
 hub:
@@ -451,6 +455,39 @@ else
     bad "the Hub's StatefulSet, services and configuration are accepted by the API server" "$(first_line "$out")"
 fi
 
+# The Hub's namespace must carry the Pod Security label, which only the
+# operator can set: the chart reads it from the cluster and refuses without.
+kc label namespace "$ns_hub" pod-security.kubernetes.io/enforce- >/dev/null 2>&1
+out=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" --dry-run=server 2>&1)
+if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'does not carry the label pod-security.kubernetes.io/enforce=restricted'; then
+    ok "the Hub is refused in a namespace without the Pod Security label restricted"
+else
+    bad "the Hub is refused in a namespace without the Pod Security label restricted" "$(first_line "$out")"
+fi
+if out=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" --set hub.requireRestrictedNamespace=false --dry-run=server 2>&1); then
+    ok "hub.requireRestrictedNamespace false turns that check off (control)"
+else
+    bad "hub.requireRestrictedNamespace false turns that check off (control)" "$(first_line "$out")"
+fi
+kc label namespace "$ns_hub" pod-security.kubernetes.io/enforce=restricted --overwrite >/dev/null 2>&1
+
+# The Hub's own network policy, as the API server would store it (the test
+# installs no Hub, so it is rendered and sent as a dry run): the Hub's pods;
+# in from the Hub's replicas, and from the ingress controller's namespace on
+# the Hub's port; nothing else.
+hub_sel="{\"matchLabels\":{\"app.kubernetes.io/component\":\"hub\",\"app.kubernetes.io/instance\":\"$rel\",\"app.kubernetes.io/name\":\"openseat-hub\"}}"
+hub_want="$full-hub|$ns_hub|$hub_sel|[\"Ingress\"]|[{\"from\":[{\"podSelector\":$hub_sel}]},{\"from\":[{\"namespaceSelector\":{\"matchLabels\":{\"kubernetes.io/metadata.name\":\"$ns_other\"}}}],\"ports\":[{\"port\":8080,\"protocol\":\"TCP\"}]}]|"
+hub_got=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
+    --set "hub.networkPolicy.ingressNamespace=$ns_other" --show-only templates/networkpolicy.yaml 2>&1 |
+    kc apply --dry-run=server -f - \
+        -o jsonpath='{range .items[*]}{.metadata.name}|{.metadata.namespace}|{.spec.podSelector}|{.spec.policyTypes}|{.spec.ingress}|{.spec.egress}{"\n"}{end}' 2>&1 |
+    grep "^$full-hub|")
+if [ "$hub_got" = "$hub_want" ]; then
+    ok "the Hub's network policy: the Hub's pods, in from its replicas and from the ingress namespace on the Hub's port, nothing else"
+else
+    bad "the Hub's network policy: the Hub's pods, in from its replicas and from the ingress namespace on the Hub's port, nothing else" "$(first_line "$hub_got")"
+fi
+
 # --- The Hub's rights (C42) ------------------------------------------------------
 wrong=
 can() { # WANT VERB RESOURCE[/SUBRESOURCE] NAMESPACE
@@ -716,6 +753,55 @@ if [ $? -eq 0 ]; then
     ok "a persistent volume listed in nfsGuard.allowedVolumes is admitted (control)"
 else
     bad "a persistent volume listed in nfsGuard.allowedVolumes is admitted (control)" "$(first_line "$out")"
+fi
+
+# The operator's own volumes on the shared volume's export
+# (nfsGuard.sharedVolumes): admitted only bound beforehand to one of the two
+# claims, when made and at every update. Without the claimRef a claim in any
+# namespace that names the volume would bind to it.
+pv_refused "a volume of nfsGuard.sharedVolumes with no claimRef" < <(pv_manifest "$rel-shared-pv" "nfs-alias.example.com")
+pv_refused "a volume of nfsGuard.sharedVolumes bound to a claim of another namespace" < <(pv_manifest "$rel-shared-pv" "nfs-alias.example.com" "$ns_other" "openseat-data")
+pv_refused "a volume of nfsGuard.sharedVolumes bound to another claim of the content namespace" < <(pv_manifest "$rel-shared-pv" "nfs-alias.example.com" "$ns_content" "some-other-claim")
+pv_refused "a volume that is not listed, bound to the content namespace's claim" < <(pv_manifest "$rel-unlisted-pv" "nfs-alias.example.com" "$ns_content" "openseat-data")
+out=$(pv_manifest "$rel-shared-pv" "nfs-alias.example.com" "$ns_hub" "$full-shared" | kc create --dry-run=server -f - 2>&1)
+if [ $? -eq 0 ]; then
+    ok "a volume of nfsGuard.sharedVolumes bound to the Hub's claim is admitted"
+else
+    bad "a volume of nfsGuard.sharedVolumes bound to the Hub's claim is admitted" "$(first_line "$out")"
+fi
+# Made for real (it names a server that does not exist and nothing mounts
+# it), so that the updates below have something to update.
+out=$(pv_manifest "$rel-shared-pv" "nfs-alias.example.com" "$ns_content" "openseat-data" | kc create -f - 2>&1)
+if [ $? -eq 0 ]; then
+    ok "a volume of nfsGuard.sharedVolumes bound to the content namespace's claim is admitted"
+    out=$(pv_manifest "$rel-shared-pv" "nfs-alias.example.com" "$ns_other" "openseat-data" | kc replace --dry-run=server -f - 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'persistent volume of NFS or of an NFS CSI driver is refused'; then
+        ok "pointing that volume's claimRef at another namespace's claim (an UPDATE) is refused"
+    else
+        bad "pointing that volume's claimRef at another namespace's claim (an UPDATE) is refused" "$(first_line "$out")"
+    fi
+    out=$(kc patch pv "$rel-shared-pv" --type=json -p '[{"op":"remove","path":"/spec/claimRef"}]' --dry-run=server 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'persistent volume of NFS or of an NFS CSI driver is refused'; then
+        ok "taking that volume's claimRef away (an UPDATE) is refused"
+    else
+        bad "taking that volume's claimRef away (an UPDATE) is refused" "$(first_line "$out")"
+    fi
+    out=$(kc label pv "$rel-shared-pv" openseat.io/chart-test=x --dry-run=server 2>&1)
+    if [ $? -eq 0 ]; then
+        ok "an update that leaves that volume's claimRef alone is admitted (control)"
+    else
+        bad "an update that leaves that volume's claimRef alone is admitted (control)" "$(first_line "$out")"
+    fi
+    kc delete pv "$rel-shared-pv" --wait=false >/dev/null 2>&1
+else
+    bad "a volume of nfsGuard.sharedVolumes bound to the content namespace's claim is admitted" "$(first_line "$out")"
+fi
+# The two lists must not overlap: a name in allowedVolumes passes by name alone.
+out=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" --set "nfsGuard.allowedVolumes={$rel-shared-pv}" 2>&1)
+if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'is in nfsGuard.allowedVolumes too'; then
+    ok "the chart refuses a volume listed in both nfsGuard.sharedVolumes and nfsGuard.allowedVolumes"
+else
+    bad "the chart refuses a volume listed in both nfsGuard.sharedVolumes and nfsGuard.allowedVolumes" "$(first_line "$out")"
 fi
 
 # --- AppArmor: the profile loaded and the node labelled (C49, Q110) --------------------

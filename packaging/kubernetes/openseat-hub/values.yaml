@@ -2,7 +2,9 @@
 #
 # Install into the Hub's own namespace, which is the release's namespace:
 #
-#   helm install openseat ./openseat-hub --namespace openseat --create-namespace -f my-values.yaml
+#   kubectl create namespace openseat
+#   kubectl label namespace openseat pod-security.kubernetes.io/enforce=restricted
+#   helm install openseat ./openseat-hub --namespace openseat -f my-values.yaml
 #
 # The chart creates the content namespace (`content.namespace`) itself.
 # Every value without a default below is required where it says so; the
@@ -71,6 +73,17 @@ hub:
   keys:
     existingSecret: ""
 
+  # The chart refuses to install or upgrade the Hub into a namespace that
+  # exists and does not carry the label
+  # `pod-security.kubernetes.io/enforce=restricted`. A chart cannot set
+  # that label on its own release's namespace: it is your step
+  # (docs/kubernetes.md, "Installing"). The check reads the namespace from
+  # the cluster, so it is passed over where there is none to read: `helm
+  # template`, a client-side dry run, and a first install with
+  # `--create-namespace`. false turns it off, for a cluster that enforces
+  # the level by other means.
+  requireRestrictedNamespace: true
+
   resources:
     requests:
       cpu: 250m
@@ -80,7 +93,10 @@ hub:
 
   # A NetworkPolicy for the Hub's pods: in only from the Hub's own replicas
   # and from the ingress controller's namespace, on the Hub's port. The
-  # default namespace is where k3s runs its Traefik.
+  # default namespace is where k3s runs its Traefik, and fits k3s only:
+  # name your ingress controller's namespace (`ingress-nginx` for
+  # ingress-nginx's own manifests). A wrong name fails closed: nothing
+  # reaches the Hub.
   networkPolicy:
     enabled: true
     ingressNamespace: kube-system
@@ -159,8 +175,9 @@ content:
   # expression, matched against the whole `subPath`): one exact form for
   # each directory the Hub makes for a pod (docs/kubernetes.md, "The layout
   # of the shared volume"), never a parent that content can write beneath.
-  # `N` stands for one path component.
-  subPathPattern: '^(bundles/N/N|envs/N|spaces/N/data|logs/(instances|builds|runs)/N|runs/N/(work|output))$'
+  # `{name}` stands for one path component (letters, digits, `.`, `_`, `-`,
+  # not starting with `.` or `-`); nothing else in the pattern is replaced.
+  subPathPattern: '^(bundles/{name}/{name}|envs/{name}|spaces/{name}/data|logs/(instances|builds|runs)/{name}|runs/{name}/(work|output))$'
 
 # --- Network rules (C14, C15, C47, C62) ---------------------------------
 network:
@@ -211,9 +228,9 @@ storage:
   # (`nfs.server`, `nfs.path`) and the two claims (content namespace and
   # Hub's namespace). `existing`: you make both claims (the content
   # namespace's has the name `content.volumeClaim`, the Hub's the name
-  # `storage.hubClaim`), and list their persistent volumes in
-  # `nfsGuard.allowedVolumes` if they are NFS; the chart makes none. The
-  # volume types tried are
+  # `storage.hubClaim`), and, if they are NFS, list their persistent
+  # volumes in `nfsGuard.sharedVolumes` and give each volume a `claimRef`
+  # that names its claim; the chart makes none. The volume types tried are
   # in docs/kubernetes.md.
   mode: nfs
   # Name of the claim in the Hub's namespace. Empty: <fullname>-shared.
@@ -243,14 +260,26 @@ nfsGuard:
   # and a name can point anywhere), so nothing about NFS is admitted by the
   # server it names, except the exact strings of `allowedOtherServers`.
   enabled: true
+  # The CSI drivers that can mount an NFS server a volume names. Only the
+  # one below is known to the chart: add every other driver of your cluster
+  # that can mount an arbitrary NFS server, or its volumes pass the rule.
   csiDrivers:
     - nfs.csi.k8s.io
   # Other NFS servers (not the shared volume's) that pods and volumes may
   # name, exactly as written in the volume.
   allowedOtherServers: []
-  # Names of persistent volumes that are admitted whatever they name: the
-  # operator's own volumes for the shared volume with `storage.mode:
-  # existing`, and the volumes of other NFS or NFS-CSI storage you use.
+  # Names of YOUR persistent volumes on the shared volume's export, with
+  # `storage.mode: existing`. Each is admitted only with a `claimRef` that
+  # names the content namespace's claim (`content.volumeClaim`) or the
+  # Hub's (`storage.hubClaim`, in the release's namespace), when it is made
+  # and at every update: a volume that is not bound beforehand could be
+  # taken by a claim in any namespace that names it. Never list such a
+  # volume in `allowedVolumes`; the chart refuses a name in both lists.
+  sharedVolumes: []
+  # Names of persistent volumes that are admitted by name alone, whatever
+  # they name and whatever claim binds them: for volumes of NFS or NFS-CSI
+  # storage on OTHER servers only, never for a volume on the shared
+  # volume's export.
   allowedVolumes: []
 
 # --- The Hub's service and ingress ----------------------------------------

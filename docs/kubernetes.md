@@ -70,20 +70,35 @@ storage:
 ```
 
 ```bash
+kubectl create namespace openseat
+kubectl label namespace openseat pod-security.kubernetes.io/enforce=restricted
 helm install openseat ./packaging/kubernetes/openseat-hub \
-    --namespace openseat --create-namespace -f values.yaml
+    --namespace openseat -f values.yaml
 ```
 
 The release's namespace is the Hub's; the chart makes the content
-namespace. A chart cannot label the namespace it is installed into, so
-label the Hub's namespace with the cluster's `restricted` Pod Security level
-yourself (the Hub's pod meets it):
+namespace, with its labels.
+
+**Labelling the Hub's namespace is your step.** A chart cannot label the
+namespace it is installed into, so nothing but the two `kubectl` lines above
+puts the cluster's `restricted` Pod Security level on the Hub's namespace
+(the Hub's pod meets it). To check it, this must print `restricted`:
 
 ```bash
-kubectl label namespace openseat pod-security.kubernetes.io/enforce=restricted
+kubectl get namespace openseat \
+    -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}'
 ```
 
- `helm install` stops, and says which value, when one of these
+The chart checks it too (`hub.requireRestrictedNamespace`, on by default):
+`helm install` and `helm upgrade` stop when the Hub's namespace exists
+without the label. The check reads the namespace from the cluster, so it is
+passed over where there is nothing to read: `helm template`, a client-side
+dry run, and a first install with `--create-namespace` (the namespace does
+not exist yet when the chart is rendered; the first upgrade then stops
+until you label it). Set the value to `false` only where the cluster
+enforces the level by other means.
+
+`helm install` stops, and says which value, when one of these
 is missing or cannot be right: the agent's image by digest, the capacity
 (`content.maxInstances`, `content.maxMemory`), `hub.hubHost` and the Hub's
 image, the NFS server and path (or `storage.mode: existing`), more than
@@ -140,11 +155,19 @@ directory, or a directory inside an environment's tree:
 | `logs/instances/<instance>.log`, `logs/builds/<name>`, `logs/runs/<name>` | A log file or the log directory of one instance, build or run (the agent's container) | Every kind |
 | `runs/<run>/work` and `runs/<run>/output` | A run's working copy and the output of one attempt | Run pods |
 
+`envs/<key>` is shared by every space that uses that environment, and it is
+mounted read-only everywhere but in the build pod that makes it: the Hub's
+comparison of each pod with what it planned enforces that, not admission
+(the mount rule does not look at `readOnly`). A run's attempts and marks
+live under `runs/<run>/work` and `runs/<run>/output`; no other path under a
+run is admitted.
+
 Not admitted: `spaces/<space>`, `runs/<run>`, `logs/instances`, `logs/<kind>`
 alone, `envs/<key>/<anything>`, `held/`, `outputs/`, `moving/`, `members/`,
 `builds/` and the database. The pattern is `content.subPathPattern`, where
-`N` stands for one `<name>`; an operator changes it only together with the
-Hub.
+`{name}` stands for one `<name>` (nothing else in the pattern is replaced,
+and the chart refuses a pattern without it); an operator changes it only
+together with the Hub.
 
 What these rules cannot stop: a pod mounting another space's
 sub-directory, because a prefix cannot tell spaces apart. That takes the
@@ -207,6 +230,15 @@ whatever a policy says. What protects a pod is therefore not the rule alone:
 A second plug-in has not been tried. A blocked connection is refused at
 once, not timed out, on kube-router; another plug-in may time out.
 
+**The Hub's own policy.** The Hub's pods accept connections only from one
+another and, on the Hub's port, from the namespace
+`hub.networkPolicy.ingressNamespace` (and the peers of
+`hub.networkPolicy.extraFrom`). The default, `kube-system`, is where k3s
+runs its Traefik and fits k3s only. With ingress-nginx, or any controller
+in a namespace of its own, the value must be changed (`ingress-nginx` for
+ingress-nginx's own manifests): otherwise the Hub is unreachable through
+the ingress. It fails closed, never open.
+
 ## Storage: NFS without root squashing, and its preconditions
 
 The shared volume is one NFS 4.2 export, mounted by the Hub whole and by
@@ -259,19 +291,50 @@ The Hub cannot read the first two and says so each time it checks:
     hexadecimal, a trailing dot, IPv6 forms) and a name can point anywhere.
     So a pod in any namespace with an inline `nfs` volume, a persistent
     volume of type `nfs`, and an inline or persistent CSI volume of a driver
-    in `nfsGuard.csiDrivers` (`nfs.csi.k8s.io`) are all refused, except: the
-    chart's two volumes (matched by name and claim), the exact servers in
-    `nfsGuard.allowedOtherServers`, and the persistent volumes whose names
-    are in `nfsGuard.allowedVolumes`. A dynamic provisioner that makes
-    volumes (their names are not known beforehand) is refused: give such
-    storage another way of being admitted, or do not run it in this cluster.
-    With `storage.mode: existing`, where you make the claims, list the
-    names of the persistent volumes behind them in `allowedVolumes`.
+    in `nfsGuard.csiDrivers` are all refused, except: the chart's two
+    volumes and yours of `nfsGuard.sharedVolumes` (matched by name and
+    claim), the exact servers in `nfsGuard.allowedOtherServers`, and the
+    persistent volumes whose names are in `nfsGuard.allowedVolumes`. A
+    dynamic provisioner that makes volumes (their names are not known
+    beforehand) is refused: give such storage another way of being
+    admitted, or do not run it in this cluster.
+
+    `nfsGuard.csiDrivers` lists only `nfs.csi.k8s.io`. Any other CSI driver
+    of the cluster that can mount an arbitrary NFS server must be added to
+    it by you: the rule knows a driver only by its name, and a volume of a
+    driver that is not listed passes.
+
+    A volume on the shared volume's export is admitted only **bound
+    beforehand**: its `claimRef` must name the content namespace's claim
+    (`content.volumeClaim`) or the Hub's (`storage.hubClaim`, in the
+    release's namespace), when it is made and at every update. Without
+    that, a claim in any namespace with `volumeName` set to the volume
+    would bind to it and mount the export, and an update could point the
+    volume at such a claim. With `storage.mode: existing`, list the names
+    of your persistent volumes behind the two claims in
+    `nfsGuard.sharedVolumes` and give each its `claimRef`:
+
+    ```yaml
+    apiVersion: v1
+    kind: PersistentVolume
+    metadata:
+      name: openseat-content-volume    # listed in nfsGuard.sharedVolumes
+    spec:
+      claimRef:
+        namespace: openseat-content    # content.namespace
+        name: openseat-data            # content.volumeClaim
+      # capacity, accessModes, mountOptions, nfs ...
+    ```
+
+    `nfsGuard.allowedVolumes` admits a volume by its name alone, whatever
+    it names and whatever claim binds it. It is for volumes of NFS storage
+    on **other** servers only; never list a volume on the shared volume's
+    export there (the chart refuses a name that is in both lists).
 3.  **The mount options** `nosuid,nodev` beside `vers=4.2,hard`, which the
     chart's volumes carry.
 
 NFS with root squashing is not supported, and a type of volume that has not
-been tried is not promised. With `storage.mode: existing` the chart makes no volume or claim; you make the claim `content.volumeClaim` in the content namespace and `storage.hubClaim` (default `<release>-shared`) in the Hub's, and name their persistent volumes in `nfsGuard.allowedVolumes` if they are NFS. On a cluster of one node, k3s's `local-path`
+been tried is not promised. With `storage.mode: existing` the chart makes no volume or claim; you make the claim `content.volumeClaim` in the content namespace and `storage.hubClaim` (default `<release>-shared`) in the Hub's, and, if they are NFS, name their persistent volumes in `nfsGuard.sharedVolumes` and give each a `claimRef` to its claim (precondition 2 above). On a cluster of one node, k3s's `local-path`
 volume was tried, with one claim shared by pods of that node; the chart
 makes no such claim (with `storage.mode: existing` you make both claims
 yourself), and two `local-path` claims are two separate volumes, so that
@@ -374,5 +437,7 @@ ConfigMap with `load-apparmor-profile.sh` and removes it again if it loaded
 it. `OPENSEAT_TEST_NFS_SERVER` and `OPENSEAT_TEST_NFS_PATH` name an export
 that does not squash root for the node (for the case that mounts it);
 `OPENSEAT_TEST_IMAGE` an image by digest that the node can pull;
-`OPENSEAT_TEST_NODE` the node to use on a cluster of several. The test restores the node's AppArmor label as it found it. See the head
+`OPENSEAT_TEST_NODE` the node to use on a cluster of several. The Hub's own
+network policy is checked as the API server stores it, not by sending
+traffic. The test restores the node's AppArmor label as it found it. See the head
 of the script.

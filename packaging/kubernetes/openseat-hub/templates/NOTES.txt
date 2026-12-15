@@ -13,9 +13,19 @@ The profile's text is in the ConfigMap {{ include "openseat.fullname" . }}-appar
 packaging/kubernetes/load-apparmor-profile.sh does both for the node it runs on
 (`sudo -E`, or --kubeconfig FILE, so that kubectl finds the cluster).
 
-Label the Hub's namespace too (a chart cannot label the namespace it is installed into):
+Label the Hub's namespace too (a chart cannot label the namespace it is installed
+into; this is your step, and with hub.requireRestrictedNamespace the next upgrade
+is refused without it):
 
   kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=restricted
+  kubectl get namespace {{ .Release.Namespace }} -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}'
+{{- if and .Values.hub.enabled .Values.hub.networkPolicy.enabled }}
+
+The Hub's pods accept connections only from the namespace {{ .Values.hub.networkPolicy.ingressNamespace }}
+(hub.networkPolicy.ingressNamespace) and from one another. If your ingress controller
+runs elsewhere (ingress-nginx: ingress-nginx), change the value, or the Hub is unreachable.
+{{- end }}
+
 See docs/kubernetes.md for NFS without root squashing, its preconditions
 (a firewall rule on the nodes that drops forwarded traffic to the server),
 the agent's CPU and what the network rules do not cover.
@@ -23,7 +33,10 @@ the agent's CPU and what the network rules do not cover.
 
 storage.mode is existing: make the claim {{ .Values.content.volumeClaim }} in {{ .Values.content.namespace }} and the claim
 {{ include "openseat.hubClaim" . }} in {{ .Release.Namespace }}. If they are NFS volumes, the cluster-wide NFS rule
-refuses their persistent volumes unless you list the volumes' names in nfsGuard.allowedVolumes.
+refuses their persistent volumes unless you list the volumes' names in nfsGuard.sharedVolumes
+AND each volume has a claimRef that names its claim (namespace and name). Do not list
+them in nfsGuard.allowedVolumes, which admits by name alone and is for volumes on
+other servers only.
 {{- end }}
 {{- if not .Values.nfsGuard.enabled }}
 

@@ -80,9 +80,14 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $v.content.backendName) -}}
 {{- fail "content.backendName is not a DNS-1123 label" -}}
 {{- end -}}
-{{- range $n := concat $v.content.imagePullSecrets $v.content.allowedRuntimeClasses $v.nfsGuard.allowedVolumes -}}
+{{- range $n := concat $v.content.imagePullSecrets $v.content.allowedRuntimeClasses $v.nfsGuard.allowedVolumes $v.nfsGuard.sharedVolumes -}}
 {{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" $n) -}}
 {{- fail (printf "%q is not a name the cluster accepts (DNS-1123)" $n) -}}
+{{- end -}}
+{{- end -}}
+{{- range $n := $v.nfsGuard.sharedVolumes -}}
+{{- if has $n $v.nfsGuard.allowedVolumes -}}
+{{- fail (printf "nfsGuard.sharedVolumes: %q is in nfsGuard.allowedVolumes too, which would admit it by its name alone, whatever claim it is bound to. A volume of the shared volume goes in sharedVolumes only" $n) -}}
 {{- end -}}
 {{- end -}}
 {{- range $n := $v.nfsGuard.allowedOtherServers -}}
@@ -134,6 +139,9 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{- if contains "'" $v.content.subPathPattern -}}
 {{- fail "content.subPathPattern must hold no single quote" -}}
 {{- end -}}
+{{- if not (contains "{name}" $v.content.subPathPattern) -}}
+{{- fail "content.subPathPattern must hold {name}, which stands for one path component (it was N in an earlier chart)" -}}
+{{- end -}}
 {{- if not $v.network.excludedRanges -}}
 {{- fail "network.excludedRanges must list the ranges open pods must not reach: the cluster's pod, service and node ranges, 169.254.0.0/16, the storage and the database (C14)" -}}
 {{- end -}}
@@ -162,6 +170,23 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{- end -}}
 {{- if not (or $v.hub.image.digest $v.hub.image.tag) -}}
 {{- fail "hub.image.digest or hub.image.tag is required" -}}
+{{- end -}}
+{{- /* The Hub's namespace must carry the Pod Security level `restricted`,
+which a chart cannot set on the namespace it is installed into. `lookup`
+returns nothing without a cluster (`helm template`, a client-side dry run)
+and for a namespace that does not exist yet (`--create-namespace`): the
+check is then passed over. */ -}}
+{{- if $v.hub.requireRestrictedNamespace -}}
+{{- $ns := lookup "v1" "Namespace" "" .Release.Namespace -}}
+{{- if $ns -}}
+{{- $level := "" -}}
+{{- if $ns.metadata.labels -}}
+{{- $level = index $ns.metadata.labels "pod-security.kubernetes.io/enforce" | default "" -}}
+{{- end -}}
+{{- if ne $level "restricted" -}}
+{{- fail (printf "the Hub's namespace %s does not carry the label pod-security.kubernetes.io/enforce=restricted. A chart cannot label the namespace it is installed into: run `kubectl label namespace %s pod-security.kubernetes.io/enforce=restricted`, or set hub.requireRestrictedNamespace to false if the cluster enforces the level by other means" .Release.Namespace .Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
