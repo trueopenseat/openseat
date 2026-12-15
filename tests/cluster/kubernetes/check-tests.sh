@@ -31,6 +31,12 @@
 # * each object is saved, without the fields the server sets, before it
 #   is removed, and the script goes on only when the saved copy can be
 #   read back;
+# * the saved copies are in one directory, the same at every run for one
+#   release and content namespace: OPENSEAT_TEST_SAVED_DIR, by default
+#   `${TMPDIR:-/tmp}/openseat-check-tests-<release>-<content namespace>`.
+#   Beside them the file `owed` lists what is not put back yet: it is
+#   written before each change is made. The script prints the directory
+#   in a line `SAVED:` before it changes anything;
 # * whatever ends the script (its last line, a failed case that stops it,
 #   an unset variable, INT, TERM, HUP) runs the same last step, which puts
 #   back everything that is still owed; a signal that comes while it puts
@@ -44,6 +50,21 @@
 # * where that fails the script stops at once, runs no other case, and
 #   prints `RESTORE FAILED` with what to do by hand and where the saved
 #   copies are. Its exit status is then 1.
+#
+# AFTER A KILL that no script survives (KILL, the machine lost), nothing
+# was put back and the directory is still there. Then either
+#
+#   kubectl create -f <the directory of the line `SAVED:`>
+#
+# which makes again each object that was removed (one that is still
+# there is refused as existing, which is harmless), and look at `owed`
+# in it for a label or a right that is not an object; or run this script
+# again with the same release and content namespace: it finds `owed`,
+# puts back from the saved copies first, each read back as above, and
+# only then looks at the cluster. A label of the namespace is put back to
+# the state that was saved before the first run changed it, not to what
+# the second run finds. Run one at a time for a release: two runs share
+# the directory.
 #
 # Faults of two sorts:
 #
@@ -77,8 +98,8 @@
 #
 # What it needs
 #   KUBECONFIG  the cluster, with administrator rights.
-#   kubectl and jq in PATH (and grep, sed, tr, cut, head, sort, mktemp,
-#   sleep).
+#   kubectl and jq in PATH (and grep, sed, tr, cut, head, sort, cat, mv,
+#   rm, mkdir, rmdir, sleep).
 #   OPENSEAT_TEST_HUB_POD="<namespace>/<pod>"
 #               the Hub's pod. Its image must have `sh`, `find`, `sort`
 #               and `cksum`, as the chart's Hub image has.
@@ -90,6 +111,10 @@
 #               the content namespace.
 #
 # What it can use (each is optional)
+#   OPENSEAT_TEST_SAVED_DIR   the directory of the saved copies, the
+#                             script's own (default: see above). It is
+#                             made for its user only, and an existing one
+#                             must be that user's.
 #   OPENSEAT_TEST_BACKEND     the backend's name in the configuration
 #                             (default `kubernetes`).
 #   OPENSEAT_TEST_CHECK       the command in the Hub's pod (default
@@ -127,9 +152,18 @@ first_line() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
 # --- What is changed, and how it is put back ------------------------------------
 #
 # `owed` holds, newest last, one line for each change that is not put back
-# yet: the call that puts it back. `finish` runs what is left of it.
+# yet, its parts separated by `|`:
+#
+#   object|<kind>|<name>|<file in the directory>|<namespace or nothing>
+#   label|<namespace>|<key>|<state before: `absent` or `value=<value>`>
+#   right|<namespace>|<name of the role and its binding>
+#
+# `finish` puts back what is left of it. The same lines are in the file
+# `owed` of the directory of saved copies, with those that could not be
+# put back, for a run after a kill.
 work=
 owed=
+unsettled=
 restore_failed=
 finished=
 completed=
@@ -250,13 +284,73 @@ remove_right() { # namespace, name
     return 1
 }
 
-owe() { # the call that puts a change back
-    owed="${owed}$1
-"
+# Writes what is owed, and what could not be put back, to the file `owed`
+# of the directory of saved copies, and reads it back. Without the
+# directory (the parts tried alone) there is no file.
+write_owed() {
+    [ -n "$work" ] || return 0
+    if [ -z "$unsettled$owed" ]; then
+        rm -f "$work/owed" "$work/owed.new"
+        [ ! -e "$work/owed" ]
+        return
+    fi
+    printf '%s' "$unsettled$owed" >"$work/owed.new" 2>/dev/null &&
+        mv -f "$work/owed.new" "$work/owed" 2>/dev/null &&
+        [ "$(cat "$work/owed" 2>/dev/null)" = "$(printf '%s' "$unsettled$owed")" ]
 }
 
-# Runs the newest call that is owed and takes it off the list. Fails when
-# what it puts back is not as it was.
+# Notes a change that is about to be made: one line, as above. Fails,
+# and the change must then not be made, when the line could not be
+# written to the file.
+owe() {
+    local before=$owed
+    owed="${owed}$1
+"
+    if write_owed; then
+        return 0
+    fi
+    owed=$before
+    return 1
+}
+
+# As `owe`; where the line cannot be written the script stops, and what
+# is owed already is put back.
+owe_or_stop() { # case, the line
+    if owe "$2"; then
+        return 0
+    fi
+    bad "$1" "what is owed could not be written to $work/owed, so nothing more was changed"
+    exit 1
+}
+
+# Puts back what one line says.
+settle_one() {
+    local what a b c d
+    IFS='|' read -r what a b c d <<EOF_LINE
+$1
+EOF_LINE
+    case "$what" in
+        object)
+            case "$c" in
+                '' | */* | .*)
+                    by_hand "a line of what is owed names no file of the saved copies: $1"
+                    return 1
+                    ;;
+            esac
+            restore_object "$a" "$b" "$work/$c" "$d"
+            ;;
+        label) restore_label "$a" "$b" "$c" ;;
+        right) remove_right "$a" "$b" ;;
+        *)
+            by_hand "a line of what is owed is not understood: $1"
+            return 1
+            ;;
+    esac
+}
+
+# Puts back the newest change that is owed and takes it off the list.
+# Fails when what it puts back is not as it was; the line then stays in
+# the file, for a later run.
 settle_newest() {
     local call rest
     call=$(printf '%s' "$owed" | sed -n '$p')
@@ -264,7 +358,14 @@ settle_newest() {
     owed=${rest:+$rest
 }
     [ -n "$call" ] || return 0
-    eval "$call"
+    if settle_one "$call"; then
+        write_owed || true
+        return 0
+    fi
+    unsettled="${unsettled}$call
+"
+    write_owed || true
+    return 1
 }
 
 # Puts back the newest change. Where that fails the script stops: no
@@ -299,8 +400,11 @@ finish() {
         echo "be without a rule that constrains it. Put back by hand, now:"
         printf '%s' "$restore_failed"
         echo "The saved copies are kept in $work"
+        echo "A next run of this script, with the same release and content namespace, tries first to put back what $work/owed lists."
     elif [ -n "$work" ]; then
-        rm -rf "$work"
+        # The script's own files, and the directory if nothing else is in it.
+        rm -f "$work"/*.json "$work/owed" "$work/owed.new"
+        rmdir "$work" 2>/dev/null
     fi
     echo "SUMMARY: $pass passed, $fail failed, $skip skipped"
     if [ "$fail" -eq 0 ]; then
@@ -321,7 +425,7 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 # --- Setup: everything that is needed, before anything is changed ----------------
-for tool in kubectl jq grep sed tr cut head sort mktemp sleep; do
+for tool in kubectl jq grep sed tr cut head sort cat mv rm mkdir rmdir sleep; do
     command -v "$tool" >/dev/null 2>&1 || {
         bad setup "$tool is not in PATH (nothing was changed)"
         exit 1
@@ -352,10 +456,43 @@ data=${OPENSEAT_TEST_DATA_DIR:-/var/lib/openseat}
 faults=" ${OPENSEAT_TEST_FAULTS:-} "
 has_fault() { case "$faults" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 sa="system:serviceaccount:$hub_ns:$full"
-work=$(mktemp -d) || {
-    bad setup "no directory for the saved objects could be made"
+# The directory of the saved copies: one place for a release and its
+# content namespace, so that a run after a kill finds what the killed
+# run saved. It is this user's own, and no link.
+saved_dir=${OPENSEAT_TEST_SAVED_DIR:-${TMPDIR:-/tmp}/openseat-check-tests-$full-$ns}
+if [ -e "$saved_dir" ] || [ -L "$saved_dir" ]; then
+    if [ -L "$saved_dir" ] || [ ! -d "$saved_dir" ] || [ ! -O "$saved_dir" ]; then
+        bad setup "$saved_dir, for the saved objects, is there and is not a directory of this user (nothing was changed)"
+        exit 1
+    fi
+elif ! (umask 077 && mkdir -p "$saved_dir") 2>/dev/null; then
+    bad setup "the directory $saved_dir for the saved objects could not be made (nothing was changed)"
     exit 1
-}
+fi
+work=$saved_dir
+echo "SAVED: copies of what this script removes are kept in $work while it runs. After a kill, put back by hand: kubectl create -f '$work' (a label or a right that is still owed is listed in $work/owed), or run this script again: it puts back first."
+
+# What an earlier run of this script left, when it was killed or could
+# not put something back: put back first, from its saved copies, before
+# the cluster is looked at. Otherwise this run would take the state the
+# earlier run left for the state to put back.
+if [ -s "$work/owed" ]; then
+    echo "LEFT OVER: an earlier run did not put back everything; it is put back first, from $work:"
+    sed 's/^/  /' "$work/owed"
+    owed="$(cat "$work/owed")
+"
+    while [ -n "$owed" ]; do
+        settle_newest || true
+    done
+    if [ -n "$restore_failed" ]; then
+        bad "what an earlier run left is put back" "it could not be; no case was run"
+        exit 1
+    fi
+    ok "what an earlier run left is put back"
+    sleep "$settle"
+fi
+# Copies of a run that owed nothing are of no use to this one.
+rm -f "$work"/*.json "$work/owed.new"
 
 in_hub() { kubectl -n "$hub_ns" exec "$hub_pod" -c hub -- "$@"; }
 
@@ -558,7 +695,7 @@ not_said "a second check takes no record" "the protections the Hub recorded for 
 binding="$full-content"
 saved="$work/binding.json"
 if save_object validatingadmissionpolicybinding "$binding" "$saved"; then
-    owe "restore_object validatingadmissionpolicybinding '$binding' '$saved'"
+    owe_or_stop "a rule removed is named" "object|validatingadmissionpolicybinding|$binding|binding.json|"
     kubectl delete validatingadmissionpolicybinding "$binding" >/dev/null 2>&1
     # Admission takes a moment to stop.
     sleep "$settle"
@@ -613,7 +750,7 @@ else
             "a network policy could not be saved, so none was removed"
     else
         for policy in $policies; do
-            owe "restore_object networkpolicy '$policy' '$work/policy-$policy.json' '$ns'"
+            owe_or_stop "the control run of the network probe" "object|networkpolicy|$policy|policy-$policy.json|$ns"
             kubectl -n "$ns" delete networkpolicy "$policy" >/dev/null 2>&1
         done
         sleep "$settle"
@@ -645,7 +782,7 @@ elif [ "$reads_ns" != yes ]; then
     skipped "a namespace labelled for injection is named with its label" \
         "the chart that is installed does not give the Hub's account the right to read the namespace"
 else
-    owe "restore_label '$ns' istio-injection '$was'"
+    owe_or_stop "a namespace labelled for injection is named with its label" "label|$ns|istio-injection|$was"
     kubectl label namespace "$ns" istio-injection=enabled --overwrite >/dev/null 2>&1
     run_check
     # shellcheck disable=SC2016
@@ -661,7 +798,7 @@ fi
 #    `get` is not taken for one to `list`, nor `pods/exec` for `pods`.
 give_right() { # case, name, verb, resource, the words of the right
     local role="openseat-check-tests-$2"
-    owe "remove_right '$ns' '$role'"
+    owe_or_stop "$1 is named" "right|$ns|$role"
     kubectl -n "$ns" create role "$role" --verb="$3" --resource="$4" >/dev/null 2>&1
     kubectl -n "$ns" create rolebinding "$role" --role="$role" --serviceaccount="$hub_ns:$full" >/dev/null 2>&1
     sleep 2

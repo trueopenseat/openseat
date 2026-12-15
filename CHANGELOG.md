@@ -67,7 +67,14 @@ See the status and the known limitations in the [README](./README.md).
   cluster. It has not been run on one. It needs `jq`, puts back what it
   changes however it ends, checks each restore and stops with
   `RESTORE FAILED` and what to do by hand where one fails;
-  `check-tests-selftest.sh` tries that without a cluster.
+  `check-tests-selftest.sh` tries that without a cluster. A signal that
+  comes while it puts back is ignored. It puts an object back with
+  `kubectl create` (`apply` only where one is there and differs) and
+  compares labels and annotations as well as the `spec`. Its saved
+  copies are in one directory for a release and content namespace
+  (`OPENSEAT_TEST_SAVED_DIR`), printed with the command to put back by
+  hand before anything is changed; a run after a kill puts back from
+  them first.
 
 ### The `kubernetes` kind: builds and checks as one (stage 6, pieces 6.1-D2 and 6.1-D3; C18, C37, C49, C58)
 

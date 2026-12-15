@@ -112,8 +112,20 @@ case "${words[0]:-}" in
         fi
         # While the object named in `kill-when` is away, the script is
         # sent the signal of `kill-signal`, once.
+        # `label:<key>=<value>` in `kill-when` stands for: while the
+        # content namespace carries that label.
         if [ -r "$state/kill-when" ] && [ ! -e "$state/killed" ]; then
-            if ! ls "$state/obj/$(cat "$state/kill-when")".* >/dev/null 2>&1; then
+            when=$(cat "$state/kill-when")
+            now=
+            case "$when" in
+                label:*)
+                    when=${when#label:}
+                    [ "$("$jq" -r --arg k "${when%%=*}" '.metadata.labels[$k] // ""' \
+                        "$(path_of namespace _ content)")" = "${when#*=}" ] && now=1
+                    ;;
+                *) ls "$state/obj/$when".* >/dev/null 2>&1 || now=1 ;;
+            esac
+            if [ -n "$now" ]; then
                 : >"$state/killed"
                 kill -s "$(cat "$state/kill-signal")" "$(cat "$state/script-pid")"
             fi
@@ -209,7 +221,7 @@ chmod +x "$top/bin/kubectl"
 # two network policies, the namespace without a label for injection.
 new_cluster() { # directory
     rm -rf "$1"
-    mkdir -p "$1/obj"
+    mkdir -p "$1/obj" "$1/tmp"
     : >"$1/calls"
     cat >"$1/obj/validatingadmissionpolicybinding._.rel-content.json" <<'EOF'
 {"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicyBinding",
@@ -319,7 +331,6 @@ if [ -z "$whole_only" ]; then
     [ "$out" = "by hand: []" ]
     expect "an object that is there is applied only when its spec, a label or an annotation differs" $? "$out"
 
-
     new_cluster "$c"
     # shellcheck disable=SC2016
     out=$(with_fake "$c" bash -c '
@@ -375,13 +386,17 @@ unreadable: []'
         work=$(mktemp -d)
         trap finish EXIT
         save_object validatingadmissionpolicybinding rel-content "$work/b.json"
-        owe "restore_object validatingadmissionpolicybinding rel-content $work/b.json"
+        owe "object|validatingadmissionpolicybinding|rel-content|b.json|" || echo "NOT NOTED"
+        [ "$(cat "$work/owed")" = "object|validatingadmissionpolicybinding|rel-content|b.json|" ] || echo "NOT WRITTEN"
+        echo "work: $work"
         kubectl delete validatingadmissionpolicybinding rel-content
         echo "$this_variable_is_not_set"
         echo "WENT ON"
     ' _ "$script" 2>&1)
     status=$?
-    [ "$(digest "$c")" = "$sound" ] && [ "$status" -ne 0 ] && case "$out" in *"WENT ON"*) false ;; *"SUMMARY: "*) true ;; *) false ;; esac
+    left=$(printf '%s\n' "$out" | sed -n 's/^work: //p')
+    [ "$(digest "$c")" = "$sound" ] && [ "$status" -ne 0 ] && [ -n "$left" ] && [ ! -e "$left" ] &&
+        case "$out" in *"WENT ON"* | *"NOT NOTED"* | *"NOT WRITTEN"*) false ;; *"SUMMARY: "*) true ;; *) false ;; esac
     expect "an unset variable ends the script through its last step, which puts back" $? "status $status: $out"
     grep -qx 'trap finish EXIT' "$script"
     expect "the script's last step is its EXIT trap" $? "no line \`trap finish EXIT\`"
@@ -392,12 +407,14 @@ run_script() { # directory, then variables as `env` takes them
     local dir=$1
     shift
     OPENSEAT_FAKE_STATE=$dir OPENSEAT_FAKE_JQ=$jq_path OPENSEAT_FAKE_SLEEP=$sleep_path \
-        PATH="$top/bin:$PATH" \
+        PATH="$top/bin:$PATH" TMPDIR="$dir/tmp" \
         OPENSEAT_TEST_HUB_POD=hub/rel-0 OPENSEAT_TEST_RELEASE=rel OPENSEAT_TEST_CONTENT_NS=content \
         OPENSEAT_TEST_SETTLE=0 env "$@" bash "$script" >"$dir/out" 2>&1 &
     echo $! >"$dir/script-pid"
-    wait $!
+    wait $! 2>/dev/null
 }
+# Where a run of `run_script` keeps its saved copies.
+saved_of() { printf '%s/tmp/openseat-check-tests-rel-content' "$1"; }
 # A sleep that does not wait, for the script's own pauses.
 cat >"$top/bin/sleep" <<'EOF'
 #!/bin/bash
@@ -420,8 +437,11 @@ grep -q '^delete validatingadmissionpolicybinding rel-content$' "$c/calls" &&
     grep -q '^create role openseat-check-tests-exec$' "$c/calls"
 expect "the whole run did remove the binding and the policies, label the namespace and give a right" $? \
     "$(tr '\n' ';' <"$c/calls")"
-grep -q '^create -f .*/binding.json$' "$c/calls" && ! grep -q '^apply ' "$c/calls"
+grep -q "^create -f $(saved_of "$c")/binding.json\$" "$c/calls" && ! grep -q '^apply ' "$c/calls"
 expect "the whole run put every object back with create, and none with apply" $? "$(tr '\n' ';' <"$c/calls")"
+grep -q "^SAVED: .*put back by hand: kubectl create -f '$(saved_of "$c")' " "$c/out" && [ ! -e "$(saved_of "$c")" ]
+expect "the whole run says where the saved copies are and how to put back by hand, and leaves no copy" $? \
+    "$(grep '^SAVED' "$c/out"); $(ls "$c/tmp")"
 
 for signal in TERM HUP INT; do
     for away in validatingadmissionpolicybinding networkpolicy; do
@@ -455,6 +475,96 @@ for signal in TERM HUP INT; do
 done
 c=$top/whole
 
+# A kill that no script survives, while the binding is away: nothing is
+# put back, the line `SAVED:` was printed before, and its command puts
+# the binding back.
+new_cluster "$c"
+echo validatingadmissionpolicybinding >"$c/kill-when"
+echo KILL >"$c/kill-signal"
+run_script "$c"
+by_hand=$(sed -n "s/^SAVED: .*put back by hand: \\(kubectl create -f '[^']*'\\) .*/\\1/p" "$c/out")
+[ -e "$c/killed" ] && [ "$(digest "$c")" != "$sound" ] && ! grep -q '^SUMMARY: ' "$c/out" &&
+    [ "$by_hand" = "kubectl create -f '$(saved_of "$c")'" ] && [ -s "$(saved_of "$c")/binding.json" ] &&
+    [ "$(cat "$(saved_of "$c")/owed" 2>/dev/null)" = "object|validatingadmissionpolicybinding|rel-content|binding.json|" ]
+expect "after KILL the saved copy and what is owed are where the line SAVED said, before anything was removed" $? \
+    "by hand: $by_hand; $(find "$c/tmp" 2>&1 | tr '\n' ' '); $(tr '\n' ' ' <"$c/out")"
+if [ -n "$by_hand" ]; then
+    with_fake "$c" bash -c "$by_hand" >/dev/null 2>&1
+fi
+[ "$(digest "$c")" = "$sound" ]
+expect "after KILL the command of the line SAVED puts the binding back as it was" $? \
+    "$(diff <(printf '%s\n' "$sound") <(digest "$c") | tr '\n' ' ')"
+
+# A second run after such a kill puts back first, from the saved copies
+# of the first, and does not take what the first left for what was there.
+second_run() { # directory, then variables: a run with no signal, its calls apart
+    local dir=$1
+    shift
+    rm -f "$dir/kill-when" "$dir/killed"
+    : >"$dir/calls"
+    run_script "$dir" "$@"
+}
+new_cluster "$c"
+echo networkpolicy >"$c/kill-when"
+echo KILL >"$c/kill-signal"
+run_script "$c"
+[ -e "$c/killed" ] && [ "$(digest "$c")" != "$sound" ]
+expect "after KILL with the network policies away they are away" $? "$(digest "$c")"
+second_run "$c"
+status=$?
+[ "$(sed -n 1p "$c/calls")" = "create -f $(saved_of "$c")/policy-deny-all.json" ] &&
+    [ "$(sed -n 2p "$c/calls")" = "create -f $(saved_of "$c")/policy-agent.json" ] &&
+    grep -q '^LEFT OVER: ' "$c/out" && grep -q '^PASS what an earlier run left is put back$' "$c/out"
+expect "a run after KILL puts back from the saved copies before it does anything else" $? \
+    "$(head -n 3 "$c/calls" | tr '\n' ';') $(head -n 6 "$c/out" | tr '\n' ' ')"
+[ "$(digest "$c")" = "$sound" ] && grep -q '^SUMMARY: ' "$c/out" && ! grep -q 'RESTORE FAILED' "$c/out" &&
+    grep -q '^delete networkpolicy deny-all$' "$c/calls" && [ ! -e "$(saved_of "$c")" ]
+expect "after the run that followed KILL the cluster is as before the first, and the control run was made" $? \
+    "status $status; $(diff <(printf '%s\n' "$sound") <(digest "$c") | tr '\n' ' '); $(tail -n 3 "$c/out" | tr '\n' ' ')"
+
+# The label for injection: put back to what the first run saved, not to
+# `enabled`, which the second run finds.
+for before in absent disabled; do
+    new_cluster "$c"
+    if [ "$before" != absent ]; then
+        jq --arg v "$before" '.metadata.labels["istio-injection"] = $v' "$c/obj/namespace._.content.json" \
+            >"$c/ns.new" && mv "$c/ns.new" "$c/obj/namespace._.content.json"
+    fi
+    was=$(digest "$c")
+    echo 'label:istio-injection=enabled' >"$c/kill-when"
+    echo KILL >"$c/kill-signal"
+    run_script "$c"
+    [ -e "$c/killed" ] && [ "$(digest "$c")" != "$was" ]
+    expect "after KILL with the namespace labelled for injection (before: $before) the label is there" $? \
+        "$(digest "$c" | grep Namespace)"
+    second_run "$c"
+    case "$before" in
+        absent) want='label content istio-injection-' ;;
+        *) want="label content istio-injection=$before" ;;
+    esac
+    [ "$(sed -n 1p "$c/calls")" = "$want" ] && [ "$(digest "$c")" = "$was" ] &&
+        grep -q "^PASS the namespace's label is put back to what it was (${before/disabled/value=disabled})\$" "$c/out"
+    expect "a run after KILL puts the label back to what the first run saved (before: $before)" $? \
+        "$(sed -n 1p "$c/calls"); $(digest "$c" | grep Namespace); $(grep 'label is put back' "$c/out")"
+done
+
+# What an earlier run left and cannot be put back: the run stops, changes
+# nothing, and keeps the copies and the list for the next.
+new_cluster "$c"
+echo networkpolicy >"$c/kill-when"
+echo KILL >"$c/kill-signal"
+run_script "$c"
+second_run "$c" OPENSEAT_FAKE_APPLY_FAILS=1
+status=$?
+[ "$status" -eq 1 ] && grep -q '^RESTORE FAILED' "$c/out" && ! grep -q -e '^delete ' -e '^label ' "$c/calls" &&
+    [ "$(sort "$(saved_of "$c")/owed" 2>/dev/null | tr '\n' ';')" = "object|networkpolicy|agent|policy-agent.json|content;object|networkpolicy|deny-all|policy-deny-all.json|content;" ] &&
+    [ -s "$(saved_of "$c")/policy-agent.json" ] && [ -s "$(saved_of "$c")/policy-deny-all.json" ]
+expect "what an earlier run left and cannot be put back stops the run, with the copies and the list kept" $? \
+    "status $status: $(tail -n 7 "$c/out" | tr '\n' ' '); $(tr '\n' ';' <"$c/calls")"
+second_run "$c"
+[ "$(digest "$c")" = "$sound" ] && [ ! -e "$(saved_of "$c")" ]
+expect "the run after that puts it back" $? "$(diff <(printf '%s\n' "$sound") <(digest "$c") | tr '\n' ' ')"
+
 # An object that comes back without its labels is not as it was.
 new_cluster "$c"
 run_script "$c" OPENSEAT_FAKE_DROPS_LABELS=1
@@ -472,7 +582,7 @@ kept=$(sed -n 's/^The saved copies are kept in //p' "$c/out")
 # shellcheck disable=SC2016
 [ "$status" -eq 1 ] && grep -q '^RESTORE FAILED: the cluster is NOT as this script found it' "$c/out" &&
     grep -q 'the validatingadmissionpolicybinding `rel-content` is not there as it was: kubectl create -f ' "$c/out" &&
-    [ -n "$kept" ] && [ -s "$kept/binding.json" ]
+    [ "$kept" = "$(saved_of "$c")" ] && [ -s "$kept/binding.json" ]
 expect "a binding that cannot be put back stops the script loudly, with the saved copy kept" $? \
     "status $status: $(tail -n 6 "$c/out" | tr '\n' ' ')"
 ! grep -q -e '^delete networkpolicy' -e '^label ' -e '^create role' "$c/calls"
@@ -482,7 +592,7 @@ expect "after a failed restore no other case changes the cluster" $? "$(tr '\n' 
 # Without jq nothing is changed: every tool is looked for first.
 new_cluster "$c"
 mkdir -p "$top/nojq"
-for tool in bash env grep sed tr cut head sort mktemp cat rm ls kill dirname; do
+for tool in bash env grep sed tr cut head sort mktemp cat rm mv mkdir rmdir ls kill dirname; do
     ln -sf "$(command -v "$tool")" "$top/nojq/$tool"
 done
 ln -sf "$top/bin/kubectl" "$top/nojq/kubectl"

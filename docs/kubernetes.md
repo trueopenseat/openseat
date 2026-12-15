@@ -1219,11 +1219,23 @@ directory of a check to be left, and the data and keys directories to
 stay as they were. It needs `kubectl` and `jq`, and looks for every
 tool before it changes anything. What it removes or changes it first
 saves without the server's fields, puts back when it ends however it
-ends (an `EXIT` trap, also after a signal), and reads again to see that
-it is as it was; a label goes back to exactly its state before, absent
-where it was absent. Where something cannot be put back it stops with
-`RESTORE FAILED`, the object, the saved copy and the command to run by
-hand, and changes nothing more. `check-tests-selftest.sh` beside it
+ends (an `EXIT` trap, also after a signal; a signal that comes while it
+puts back is ignored), and reads again to see that it is as it was, by
+its `spec`, labels and annotations; a label goes back to exactly its
+state before, absent where it was absent. An object is put back with
+`kubectl create`, and with `kubectl apply` only where one of that name
+is there already and differs, so that what Helm made does not get the
+annotation `apply` leaves. The saved copies are in one directory for a
+release and its content namespace (`OPENSEAT_TEST_SAVED_DIR`, by
+default `${TMPDIR:-/tmp}/openseat-check-tests-<release>-<content
+namespace>`), with a file `owed` that lists what is not put back yet.
+The script prints the directory, and the command that puts back by
+hand after a kill (`kubectl create -f <the directory>`), in a line
+`SAVED:` before it changes anything. A run that finds `owed` from a run
+that was killed puts back from those copies first, a label to the state
+that run saved, and only then looks at the cluster. Where something
+cannot be put back it stops with `RESTORE FAILED`, the object, the
+saved copy and the command to run by hand, and changes nothing more. `check-tests-selftest.sh` beside it
 tries that part with a stand-in for `kubectl` and needs no cluster.
 `check-tests.sh` has not been run on a cluster yet. See the head of the
 script.
