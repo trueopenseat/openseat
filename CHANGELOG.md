@@ -1842,6 +1842,22 @@ schedule. `openseat-hub backup` does not include outputs.
 
 ### Fixed
 
+- On the `podman` backend a run that was stopped at its moving deadline
+  was recorded as a failure with exit code 143 (`run.failed`), not as
+  stopped at its deadline (`lost` with `"detail": "deadline"`): the
+  content was blamed for what the node's silence did. The kind took the end at the
+  deadline only from the shim's exit record, which the Hub cannot read on
+  a real host (the record is the space's file, mode 0640); the tests with
+  the fake runtime, where the record is readable, never showed it, and the
+  conformance case on a real Podman (`RUN-DEADLINE`) first reached the
+  kind with the fix below. The kind now decides it from what is its own:
+  the deadline it wrote into the file beside the run's socket, which the
+  run cannot change, had come when Podman says the container ended, and
+  the container ended by `TERM` or `KILL`. A record that is read and
+  claims the deadline counts as before. Not verified on a real Podman in
+  this change: the case is held with the fake runtime
+  (`a_run_ended_at_its_moving_deadline_reads_so_without_the_shims_record`)
+  and awaits a run of `scripts/podman-tests.sh`.
 - The conformance suite on a real Podman failed its two cases of the moving
   deadline (`ends_a_run_at_its_moving_deadline`, `RUN-DEADLINE`, and
   `ends_an_instance_at_its_moving_deadline`) since the run's case was added
