@@ -964,9 +964,11 @@ network rules, each under ``backend `<name>`: <section>``. In them a line
 `PROBLEM:` counts as a problem like any other; a line `not probed:` names
 what this command cannot examine (the rule on ephemeral containers, the
 NFS preconditions, traffic from nodes and host-network pods, the control
-run with the network rules removed) and counts nothing. It stores nothing;
-`--again` makes every probe pod also where the Hub's record could be
-taken. Outside a cluster, or before the Hub's first
+run with the network rules removed) and counts nothing. It stores nothing,
+and for this kind it probes every time, with or without `--again`: no
+record of the Hub is taken, so it makes probe pods beside a running Hub.
+What the cluster did not answer is a problem, and so is whatever the kind
+would refuse a start of content with. Outside a cluster, or before the Hub's first
 start, the backend is `NOT EXAMINED`, which is a problem: the exit status
 is 1. See [kubernetes.md](./kubernetes.md#what-check-examines).
 
