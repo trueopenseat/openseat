@@ -1,0 +1,2 @@
+{{- /* Renders nothing: it makes the chart refuse a configuration it cannot use. */ -}}
+{{- include "openseat.validate" . -}}

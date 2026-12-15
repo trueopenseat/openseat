@@ -336,6 +336,11 @@ pub struct ServerConfig {
     /// own `X-Forwarded-Host` on, such as AWS Elastic Load Balancing.
     pub forwarded_host: bool,
     pub data_dir: PathBuf,
+    /// Where the SQLite file `hub.db` is kept. Default: `data_dir`. On
+    /// Kubernetes it is the Hub's own block volume, since the database is
+    /// never on the shared volume (stage 6, C29).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<PathBuf>,
     pub keys_dir: PathBuf,
     /// Development only: set cookies over plain HTTP.
     pub allow_insecure_cookies: bool,
@@ -355,6 +360,7 @@ impl Default for ServerConfig {
             trusted_proxies: Vec::new(),
             forwarded_host: true,
             data_dir: PathBuf::from("/var/lib/openseat"),
+            state_dir: None,
             keys_dir: PathBuf::from("/etc/openseat/keys"),
             allow_insecure_cookies: false,
             outbound_proxy: None,
@@ -1053,7 +1059,20 @@ pub struct BackendConfig {
     /// Default [`KUBERNETES_START_TIMEOUT_FLOOR`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_timeout_floor: Option<Duration>,
+    /// The AppArmor profile of content pods (C49): the name of a
+    /// `Localhost` profile, or `runtime-default`. Default
+    /// [`KUBERNETES_APPARMOR_PROFILE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apparmor_profile: Option<String>,
+    /// A CPU limit for the agent's container (C50), as a Kubernetes
+    /// quantity of at least one CPU (`"1"`, `"2"`, `"1500m"`). Default:
+    /// none, a request of 100 m only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_cpu_limit: Option<String>,
 }
+
+/// The default `apparmor_profile` of a `kubernetes` entry (C49).
+pub const KUBERNETES_APPARMOR_PROFILE: &str = "openseat-content-1";
 
 /// The default `space_uids` of a `kubernetes` entry.
 pub const KUBERNETES_SPACE_UIDS: (u32, u32) = (100_000, 165_535);
@@ -1091,7 +1110,17 @@ impl BackendConfig {
             image_pull_secrets: Vec::new(),
             pod_template_file: None,
             start_timeout_floor: None,
+            apparmor_profile: None,
+            agent_cpu_limit: None,
         }
+    }
+
+    /// The AppArmor profile of a `kubernetes` entry, its own or the
+    /// default.
+    pub fn kubernetes_apparmor_profile(&self) -> &str {
+        self.apparmor_profile
+            .as_deref()
+            .unwrap_or(KUBERNETES_APPARMOR_PROFILE)
     }
 
     /// The space ids of a `kubernetes` entry, its own or the default.
@@ -1120,6 +1149,8 @@ impl BackendConfig {
             ("image_pull_secrets", !self.image_pull_secrets.is_empty()),
             ("pod_template_file", self.pod_template_file.is_some()),
             ("start_timeout_floor", self.start_timeout_floor.is_some()),
+            ("apparmor_profile", self.apparmor_profile.is_some()),
+            ("agent_cpu_limit", self.agent_cpu_limit.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, given)| given.then_some(key))
@@ -2689,6 +2720,31 @@ fn is_path_segment(text: &str) -> bool {
 /// `-` and `_`, starting with a letter, at most 32 characters.
 /// A DNS label as the cluster takes it: lower-case letters, digits and
 /// `-`, at most 63 characters, not starting or ending with `-`.
+/// A CPU quantity (`1`, `2`, `0.5`, `1500m`) in millicores; `None` when
+/// it is not one the cluster reads as a CPU count.
+fn cpu_quantity_millis(text: &str) -> Option<u64> {
+    if let Some(milli) = text.strip_suffix('m') {
+        return (!milli.is_empty() && milli.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| milli.parse().ok())
+            .flatten();
+    }
+    let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+    if whole.is_empty() && frac.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+        || frac.len() > 3
+    {
+        return None;
+    }
+    let whole: u64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let frac_milli: u64 = format!("{frac:0<3}").parse().ok()?;
+    whole.checked_mul(1000)?.checked_add(frac_milli)
+}
+
 fn is_dns_label(name: &str) -> bool {
     let bytes = name.as_bytes();
     let edge = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
@@ -3037,6 +3093,9 @@ impl HubConfig {
             )?;
         }
         absolute("server.data_dir", &s.data_dir)?;
+        if let Some(dir) = &s.state_dir {
+            absolute("server.state_dir", dir)?;
+        }
         absolute("server.keys_dir", &s.keys_dir)
     }
 
@@ -4213,6 +4272,25 @@ impl HubConfig {
                 &format!("{key}.start_timeout_floor"),
                 "must be more than 0",
             )?;
+            if let Some(profile) = &backend.apparmor_profile {
+                ensure(
+                    profile == "runtime-default"
+                        || (profile.len() <= 253
+                            && profile.starts_with(|c: char| c.is_ascii_alphanumeric())
+                            && profile.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+                            })),
+                    &format!("{key}.apparmor_profile"),
+                    "must be `runtime-default` or the name of a `Localhost` profile: letters, digits, `.`, `_` and `-`, starting with a letter or digit",
+                )?;
+            }
+            if let Some(limit) = &backend.agent_cpu_limit {
+                ensure(
+                    cpu_quantity_millis(limit).is_some_and(|m| m >= 1000),
+                    &format!("{key}.agent_cpu_limit"),
+                    "must be a Kubernetes quantity of at least one CPU, such as `\"1\"`, `\"2\"` or `\"1500m\"` (C50)",
+                )?;
+            }
         }
         Ok(())
     }
@@ -4730,6 +4808,8 @@ static FALLBACK_BACKEND: BackendConfig = BackendConfig {
     image_pull_secrets: Vec::new(),
     pod_template_file: None,
     start_timeout_floor: None,
+    apparmor_profile: None,
+    agent_cpu_limit: None,
 };
 
 impl From<&HubConfig> for OperatorLimits {
@@ -5389,8 +5469,8 @@ path = "/usr/bin/python3.12"
             enabled += 1;
         }
         assert_eq!(
-            enabled, 9,
-            "host_memory, TZ, r, otlp_endpoint, outbound_proxy, ca_file twice, port and from"
+            enabled, 10,
+            "host_memory, TZ, r, otlp_endpoint, state_dir, outbound_proxy, ca_file twice, port and from"
         );
 
         let both = EXAMPLE
@@ -6944,7 +7024,7 @@ path = "/usr/bin/python3.12"
             "client_secret_file",
             "tls_client_key",
         ];
-        const NOT_CREDENTIALS: [&str; 13] = [
+        const NOT_CREDENTIALS: [&str; 14] = [
             "tls_cert",
             "cert",
             "ca_file",
@@ -6954,6 +7034,8 @@ path = "/usr/bin/python3.12"
             // The database's secrets are sealed with the keys of
             // `keys_dir`, which every Hub has; C50 counts them in the store.
             "data_dir",
+            // Where `hub.db` is, on the Hub's own volume.
+            "state_dir",
             "keys_dir",
             "path",
             "uv",
@@ -7156,6 +7238,68 @@ path = "/usr/bin/python3.12"
             .filter(|line| !line.starts_with(key))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn the_apparmor_profile_and_the_agents_cpu_limit_are_read_and_checked() {
+        let config = HubConfig::parse(&kubernetes("")).unwrap();
+        let entry = config.backend("k8s").unwrap();
+        assert_eq!(entry.kubernetes_apparmor_profile(), "openseat-content-1");
+        assert_eq!(entry.agent_cpu_limit, None);
+        for good in ["runtime-default", "openseat-content-2", "my.profile_1"] {
+            let config =
+                HubConfig::parse(&kubernetes(&format!("apparmor_profile = \"{good}\""))).unwrap();
+            assert_eq!(
+                config.backend("k8s").unwrap().kubernetes_apparmor_profile(),
+                good
+            );
+        }
+        for bad in ["", "-x", "a b", "a/b", "../x"] {
+            assert!(
+                HubConfig::parse(&kubernetes(&format!("apparmor_profile = \"{bad}\""))).is_err(),
+                "{bad:?}"
+            );
+        }
+        for good in ["1", "2", "1.5", "1000m", "1500m"] {
+            let config =
+                HubConfig::parse(&kubernetes(&format!("agent_cpu_limit = \"{good}\""))).unwrap();
+            assert_eq!(
+                config.backend("k8s").unwrap().agent_cpu_limit.as_deref(),
+                Some(good)
+            );
+        }
+        for bad in [
+            "", "0", "0.5", "250m", "999m", "abc", "1x", "-1", "1.5555", "m",
+        ] {
+            assert!(
+                HubConfig::parse(&kubernetes(&format!("agent_cpu_limit = \"{bad}\""))).is_err(),
+                "{bad:?}"
+            );
+        }
+        // Only a kubernetes entry takes either key.
+        let other = kubernetes("").replace(
+            "kind = \"systemd\"\ndefault = true",
+            "kind = \"systemd\"\ndefault = true\napparmor_profile = \"x\"",
+        );
+        assert!(HubConfig::parse(&other).is_err());
+    }
+
+    #[test]
+    fn the_state_directory_is_optional_and_absolute() {
+        let config =
+            HubConfig::parse(&with("server", "state_dir = \"/var/lib/openseat-state\"")).unwrap();
+        assert_eq!(
+            config.server.state_dir.as_deref(),
+            Some(Path::new("/var/lib/openseat-state"))
+        );
+        assert!(HubConfig::parse(&with("server", "state_dir = \"state\"")).is_err());
+        assert_eq!(
+            HubConfig::parse(&with("server", ""))
+                .unwrap()
+                .server
+                .state_dir,
+            None
+        );
     }
 
     #[test]

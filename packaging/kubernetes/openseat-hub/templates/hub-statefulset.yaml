@@ -1,0 +1,243 @@
+{{- if .Values.hub.enabled }}
+{{- $h := .Values.hub }}
+{{- $full := include "openseat.fullname" . }}
+# The Hub (design §1, "The Hub's own deployment"): a StatefulSet with a
+# lasting name per replica (one replica until release 3). It runs as a
+# non-root user with no added rights and a read-only root file system. The
+# shared volume is mounted whole at `server.data_dir`; the Hub's own small
+# block volume (`state`) holds what is not shared; the runtime directory is
+# an emptyDir, so a container restart keeps its lock (C33). The pod's UID
+# reaches the Hub through the downward API.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $full }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  replicas: {{ int $h.replicas }}
+  serviceName: {{ $full }}-pods
+  selector:
+    matchLabels:
+      {{- include "openseat.selectorLabels" . | nindent 6 }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  template:
+    metadata:
+      labels:
+        {{- include "openseat.selectorLabels" . | nindent 8 }}
+        {{- with $h.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/hub-config.yaml") . | sha256sum }}
+        {{- with $h.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ $full }}
+      automountServiceAccountToken: true
+      {{- with $h.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $h.runAsUser }}
+        runAsGroup: {{ $h.runAsGroup }}
+        # The volume's group, which is also the group of the Hub's own
+        # volume. The same group on the shared volume changes nothing (C56).
+        fsGroup: {{ .Values.content.volumeGroup }}
+        fsGroupChangePolicy: OnRootMismatch
+        supplementalGroups: [{{ .Values.content.volumeGroup }}]
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hub
+          image: {{ include "openseat.hubImage" . | quote }}
+          imagePullPolicy: {{ $h.image.pullPolicy }}
+          args: ["serve", "--config", "/etc/openseat/hub.toml"]
+          ports:
+            - name: http
+              containerPort: {{ $h.listenPort }}
+          env:
+            - name: OPENSEAT_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OPENSEAT_POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: OPENSEAT_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          # The readiness probe reads `/serving` (C38): the replica stays in
+          # the service's endpoints while it holds sessions. It answers on
+          # any host name.
+          readinessProbe:
+            httpGet:
+              path: /.openseat-hub/serving
+              port: http
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /.openseat-hub/live
+              port: http
+            periodSeconds: 10
+            failureThreshold: 6
+          startupProbe:
+            httpGet:
+              path: /.openseat-hub/live
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          resources:
+            {{- toYaml $h.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/openseat/hub.toml
+              subPath: hub.toml
+              readOnly: true
+            {{- if .Values.content.podTemplate }}
+            - name: config
+              mountPath: /etc/openseat/pod-template.yaml
+              subPath: pod-template.yaml
+              readOnly: true
+            {{- end }}
+            {{- if $h.keys.existingSecret }}
+            - name: keys
+              mountPath: /etc/openseat/keys
+              readOnly: true
+            {{- end }}
+            - name: shared
+              mountPath: {{ $h.dataDir }}
+            - name: state
+              mountPath: {{ $h.stateDir }}
+            - name: runtime
+              mountPath: {{ $h.runtimeDir }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $full }}-config
+        {{- if $h.keys.existingSecret }}
+        - name: keys
+          secret:
+            secretName: {{ $h.keys.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
+        - name: shared
+          persistentVolumeClaim:
+            claimName: {{ include "openseat.hubClaim" . }}
+        - name: runtime
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+      {{- with $h.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $h.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $h.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+        labels:
+          {{- include "openseat.selectorLabels" . | nindent 10 }}
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.storage.state.storageClassName }}
+        storageClassName: {{ .Values.storage.state.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.state.size }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-pods
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "openseat.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $h.listenPort }}
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "openseat.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+{{- if .Values.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $full }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    {{- range (default (list $h.hubHost) .Values.ingress.hosts) }}
+    - host: {{ . | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $full }}
+                port:
+                  name: http
+    {{- end }}
+{{- end }}
+{{- end }}

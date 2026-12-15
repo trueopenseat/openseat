@@ -1474,3 +1474,49 @@ mod cluster_test_checks {
         assert_eq!(check_cluster_tests(), Ok(()));
     }
 }
+
+#[cfg(test)]
+mod kubernetes_chart_checks {
+    use std::path::Path;
+
+    /// The chart can only read files inside itself, so it carries a copy
+    /// of each AppArmor profile of `packaging/kubernetes` (piece 6.1-E,
+    /// C49): the two must be the same text, name for name.
+    #[test]
+    fn the_chart_carries_each_apparmor_profile_unchanged() {
+        let packaging = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the repository")
+            .join("packaging")
+            .join("kubernetes");
+        let in_chart = packaging
+            .join("openseat-hub")
+            .join("files")
+            .join("apparmor");
+        let names = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.ends_with(".apparmor"))
+                .collect();
+            names.sort();
+            names
+        };
+        let sources = names(&packaging);
+        assert!(!sources.is_empty(), "no profile in packaging/kubernetes");
+        assert_eq!(
+            sources,
+            names(&in_chart),
+            "the chart's profiles are not those of packaging/kubernetes"
+        );
+        for name in sources {
+            let source = std::fs::read(packaging.join(&name)).expect("the profile");
+            let copy = std::fs::read(in_chart.join(&name)).expect("the chart's copy");
+            assert!(
+                source == copy,
+                "{name}: the chart's copy differs from packaging/kubernetes/{name}"
+            );
+        }
+    }
+}

@@ -1,0 +1,223 @@
+{{- /*
+The admission rules of the content namespace (design §1, C3, C28, C48, C49,
+C56, C57, C61): built-in ValidatingAdmissionPolicy (CEL), beside the Pod
+Security level `restricted` that the namespace carries, which already gives
+the first row of the design's table (not root, no added capabilities, no
+gain of privilege, the default system-call filter, no host namespaces or
+paths). Each rule is a validation of its own, so a refusal names it.
+*/ -}}
+{{- define "openseat.uidIn" -}}
+(({{ .x }} >= {{ index .c.spaceUids 0 }} && {{ .x }} <= {{ index .c.spaceUids 1 }}) || ({{ .x }} >= {{ index .c.buildUids 0 }} && {{ .x }} <= {{ index .c.buildUids 1 }}))
+{{- end -}}
+{{- define "openseat.appArmorIs" -}}
+{{- if eq .c.apparmorProfile "runtime-default" -}}
+{{ .x }}.type == 'RuntimeDefault'
+{{- else -}}
+({{ .x }}.type == 'Localhost' && has({{ .x }}.localhostProfile) && {{ .x }}.localhostProfile == r'{{ .c.apparmorProfile }}')
+{{- end -}}
+{{- end -}}
+{{- $c := .Values.content -}}
+{{- $full := include "openseat.fullname" . -}}
+{{- $imageExpr := printf "c.image == r'%s'" $c.agentImage -}}
+{{- if $c.exactImages -}}
+{{- $imageExpr = printf "%s || c.image in %s" $imageExpr (toJson $c.exactImages) -}}
+{{- else if $c.allowedImagePrefixes -}}
+{{- $alts := list -}}
+{{- range $c.allowedImagePrefixes -}}{{- $alts = append $alts (regexQuoteMeta .) -}}{{- end -}}
+{{- $imageExpr = printf "%s || c.image.matches(r'^(?:%s)[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$')" $imageExpr (join "|" $alts) -}}
+{{- end -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $full }}-content
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    # Containers and init containers. Ephemeral containers are refused as a
+    # whole by the second policy below (C61).
+    - name: containers
+      expression: |-
+        object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+    # The names of the volumes that are claims.
+    - name: claimVolumes
+      expression: |-
+        has(object.spec.volumes) ? object.spec.volumes.filter(v, has(v.persistentVolumeClaim)).map(v, v.name) : []
+  validations:
+    # Every user id is in the space range or the build range (C18).
+    - expression: |-
+        (!has(object.spec.securityContext) || !has(object.spec.securityContext.runAsUser) ||
+          {{ include "openseat.uidIn" (dict "x" "object.spec.securityContext.runAsUser" "c" $c) }}) &&
+        variables.containers.all(c,
+          (has(c.securityContext) && has(c.securityContext.runAsUser)) ?
+            {{ include "openseat.uidIn" (dict "x" "c.securityContext.runAsUser" "c" $c) }} :
+            (has(object.spec.securityContext) && has(object.spec.securityContext.runAsUser)))
+      message: "every user id must be set, and lie in the space ids {{ index $c.spaceUids 0 }}-{{ index $c.spaceUids 1 }} or the build ids {{ index $c.buildUids 0 }}-{{ index $c.buildUids 1 }}"
+      reason: Forbidden
+    # The one supplementary group is the volume's (design §5).
+    - expression: |-
+        !has(object.spec.securityContext) || !has(object.spec.securityContext.supplementalGroups) ||
+        object.spec.securityContext.supplementalGroups.all(g, g == {{ $c.volumeGroup }})
+      message: "the only supplementary group a content pod may have is the volume's group {{ $c.volumeGroup }}"
+      reason: Forbidden
+    # Every image is the agent's, or has the form of C48.
+    - expression: |-
+        variables.containers.all(c, {{ $imageExpr }})
+      message: "every image must be the agent image{{ if $c.exactImages }} or one of the exact images{{ else if $c.allowedImagePrefixes }} or an image by digest of an allowed repository{{ end }} (C48)"
+      reason: Forbidden
+    # No service account token (first, so that a pod that has the one the
+    # cluster injects is refused for that, and not for its volume).
+    - expression: |-
+        has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false
+      message: "a content pod sets automountServiceAccountToken: false: it has no service account token"
+      reason: Forbidden
+    # The shared claim is the only claim, and every mount of it is of one
+    # sub-directory under the prefixes of §5. No other volume but emptyDir:
+    # no secret, no host path, no projected token, no config map.
+    - expression: |-
+        !has(object.spec.volumes) ||
+        object.spec.volumes.all(v, has(v.emptyDir) ||
+          (has(v.persistentVolumeClaim) && v.persistentVolumeClaim.claimName == r'{{ $c.volumeClaim }}'))
+      message: "a content pod may have only emptyDir volumes and the claim {{ $c.volumeClaim }}: no secret, no host path, no service account token"
+      reason: Forbidden
+    - expression: |-
+        variables.containers.all(c, !has(c.volumeMounts) ||
+          c.volumeMounts.all(m, !has(m.subPathExpr) &&
+            (!(m.name in variables.claimVolumes) ||
+              (has(m.subPath) && m.subPath.matches(r'{{ $c.subPathPattern | replace "{name}" "[A-Za-z0-9][A-Za-z0-9._-]*" }}')))))
+      message: "the shared volume is mounted only by sub-directory (subPath, never subPathExpr), under the prefixes of the design's section 5"
+      reason: Forbidden
+    # No secret in the environment.
+    - expression: |-
+        variables.containers.all(c,
+          (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) &&
+          (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef))))
+      message: "a content pod takes no secret into its environment"
+      reason: Forbidden
+    # The one group a process runs as is the volume's, or none is set.
+    - expression: |-
+        (!has(object.spec.securityContext) || !has(object.spec.securityContext.runAsGroup) ||
+          object.spec.securityContext.runAsGroup == {{ $c.volumeGroup }}) &&
+        variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.runAsGroup) ||
+          c.securityContext.runAsGroup == {{ $c.volumeGroup }})
+      message: "runAsGroup, where set, is the volume's group {{ $c.volumeGroup }}"
+      reason: Forbidden
+    {{- if semverCompare ">=1.33.0-0" .Capabilities.KubeVersion.Version }}
+    # Supplementary groups are the pod's own, not those the image adds.
+    - expression: |-
+        !has(object.spec.securityContext) || !has(object.spec.securityContext.supplementalGroupsPolicy) ||
+        object.spec.securityContext.supplementalGroupsPolicy == 'Strict'
+      message: "supplementalGroupsPolicy, where set, is Strict"
+      reason: Forbidden
+    {{- end }}
+    # The runtime's default system-call filter, at pod level, and the same
+    # or none in a container.
+    - expression: |-
+        has(object.spec.securityContext) && has(object.spec.securityContext.seccompProfile) &&
+        object.spec.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+        variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.seccompProfile) ||
+          c.securityContext.seccompProfile.type == 'RuntimeDefault')
+      message: "the seccomp profile of every container is RuntimeDefault, set at pod level"
+      reason: Forbidden
+    # The cluster's Pod Security level says these too; they are repeated here
+    # so that the rules hold if the namespace's labels are changed.
+    - expression: |-
+        (!has(object.spec.hostNetwork) || !object.spec.hostNetwork) &&
+        (!has(object.spec.hostPID) || !object.spec.hostPID) &&
+        (!has(object.spec.hostIPC) || !object.spec.hostIPC)
+      message: "a content pod uses no host namespace"
+      reason: Forbidden
+    - expression: |-
+        variables.containers.all(c, has(c.securityContext) &&
+          has(c.securityContext.allowPrivilegeEscalation) && c.securityContext.allowPrivilegeEscalation == false &&
+          (!has(c.securityContext.privileged) || !c.securityContext.privileged) &&
+          (!has(c.securityContext.capabilities) || !has(c.securityContext.capabilities.add)) &&
+          (!has(c.securityContext.procMount) || c.securityContext.procMount == 'Default'))
+      message: "every container sets allowPrivilegeEscalation: false, is not privileged, adds no capability and keeps the default procMount"
+      reason: Forbidden
+    - expression: |-
+        !has(object.spec.runtimeClassName) || object.spec.runtimeClassName in {{ toJson $c.allowedRuntimeClasses }}
+      message: "a content pod names no runtime class{{ if $c.allowedRuntimeClasses }} but those of content.allowedRuntimeClasses{{ end }}"
+      reason: Forbidden
+    # The configured AppArmor profile only, at pod and container level (C49).
+    - expression: |-
+        has(object.spec.securityContext) && has(object.spec.securityContext.appArmorProfile) &&
+        {{ include "openseat.appArmorIs" (dict "x" "object.spec.securityContext.appArmorProfile" "c" $c) }} &&
+        variables.containers.all(c, !has(c.securityContext) || !has(c.securityContext.appArmorProfile) ||
+          {{ include "openseat.appArmorIs" (dict "x" "c.securityContext.appArmorProfile" "c" $c) }}) &&
+        (!has(object.metadata.annotations) ||
+          !object.metadata.annotations.exists(k, k.startsWith('container.apparmor.security.beta.kubernetes.io/')))
+      message: "the AppArmor profile of every container is {{ if eq $c.apparmorProfile "runtime-default" }}RuntimeDefault{{ else }}Localhost {{ $c.apparmorProfile }}{{ end }}, set at pod level (C49)"
+      reason: Forbidden
+    # The application must not see the agent's processes (C49).
+    - expression: |-
+        !has(object.spec.shareProcessNamespace)
+      message: "shareProcessNamespace must not be set (C49)"
+      reason: Forbidden
+    # The kubelet must not re-group the volume's files (C56).
+    - expression: |-
+        !has(object.spec.securityContext) ||
+        (!has(object.spec.securityContext.fsGroup) && !has(object.spec.securityContext.fsGroupChangePolicy))
+      message: "fsGroup and fsGroupChangePolicy must not be set (C56)"
+      reason: Forbidden
+    # The ids of the ranges cannot be used in a pod user namespace (C57).
+    - expression: |-
+        !has(object.spec.hostUsers) || object.spec.hostUsers
+      message: "hostUsers must not be false (C57)"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $full }}-content
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $full }}-content
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $c.namespace }}
+---
+{{- /* C61: no ephemeral container at all, as an administrator too. */}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $full }}-no-ephemeral
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods/ephemeralcontainers"]
+  validations:
+    - expression: |-
+        !has(object.spec.ephemeralContainers) || size(object.spec.ephemeralContainers) == 0
+      message: "no ephemeral container may be added to a content pod (C61); look into a pod from its node"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $full }}-no-ephemeral
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $full }}-no-ephemeral
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $c.namespace }}

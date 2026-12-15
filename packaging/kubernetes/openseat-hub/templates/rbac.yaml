@@ -1,0 +1,78 @@
+# The Hub's account and its rights (design §1, C42). Pods, events and
+# network policies in the content namespace; one `get` on its own pod
+# (named replicas only) in the Hub's namespace for C33. No secrets, no
+# logs, no exec, no nodes, no cluster-scoped object.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "openseat.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "openseat.fullname" . }}-content
+  namespace: {{ .Values.content.namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["list"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "openseat.fullname" . }}-content
+  namespace: {{ .Values.content.namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "openseat.fullname" . }}-content
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "openseat.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "openseat.fullname" . }}-own-pod
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+    resourceNames:
+      {{- range $i := until (int .Values.hub.replicas) }}
+      - {{ include "openseat.fullname" $ }}-{{ $i }}
+      {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "openseat.fullname" . }}-own-pod
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "openseat.fullname" . }}-own-pod
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "openseat.fullname" . }}
+    namespace: {{ .Release.Namespace }}

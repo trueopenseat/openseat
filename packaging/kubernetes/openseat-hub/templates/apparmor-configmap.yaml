@@ -1,0 +1,17 @@
+# The AppArmor profiles of content pods (design C49, Q110), versioned by
+# name: `openseat-content-<n>`. The operator loads each on every node with
+# `apparmor_parser -r` and labels the node (docs/kubernetes.md); the chart
+# loads nothing itself and runs no privileged pod. The text is the file
+# packaging/kubernetes/openseat-content-1.apparmor of the source tree.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "openseat.fullname" . }}-apparmor
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+data:
+  {{- range $path, $_ := .Files.Glob "files/apparmor/*.apparmor" }}
+  {{ base $path }}: |
+    {{- $.Files.Get $path | nindent 4 }}
+  {{- end }}
