@@ -2648,6 +2648,15 @@ async fn call(store: &PgStore, method: &str) {
             })
             .await
             .unwrap(),
+        "set_remote_sweep" => store
+            .set_remote_sweep(&openseat_store::model::RemoteSweep {
+                backend: "b".to_owned(),
+                clean_stop: Some("mark".to_owned()),
+                allowed: true,
+                left: vec!["u".to_owned()],
+            })
+            .await
+            .unwrap(),
         other => {
             if !calls::call(store, &owner, other).await
                 && !members::call(store, other).await
