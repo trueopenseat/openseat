@@ -38,6 +38,7 @@ pub mod mapping;
 pub mod pod;
 pub mod quantity;
 pub mod tasks;
+pub mod uids;
 
 pub use client::{Access, ApiClient, ApiConfig, ApiError, PodWatch, Refusal, WatchStep};
 pub use cluster::KubeCluster;
