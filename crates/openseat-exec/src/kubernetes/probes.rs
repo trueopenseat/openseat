@@ -1065,7 +1065,8 @@ impl PodRunner {
         // The pod's own status: the application's end and its image.
         // A workload that ended before every probe answered was ended by
         // someone: the status, which says by whom, is waited for longer.
-        let wait = if run.answers.len() < expected {
+        let cut_short = run.answers.len() < expected;
+        let wait = if cut_short {
             STATUS_WAIT_CUT_SHORT
         } else {
             Duration::from_secs(5)
@@ -1092,9 +1093,19 @@ impl PodRunner {
                     run.terminated = p.terminated;
                 }
             }
+            // Cut short, the end is waited for whether or not the
+            // launcher said a word: a container the cluster ended for its
+            // memory ends with its launcher, so no word comes, and the
+            // kubelet can write that end some seconds after the wait for
+            // the workload gave up (what left `resource_limits` pending
+            // on a busy node, "the probe gave no answer").
             let ended = run.ended.is_some() || run.exec_failed.is_some();
-            let shown = run.terminated.is_some() || !self.real_pods();
-            if (answered && (!ended || shown)) || tokio::time::Instant::now() >= settle {
+            let done = if cut_short {
+                run.terminated.is_some()
+            } else {
+                !ended || run.terminated.is_some() || !self.real_pods()
+            };
+            if (answered && done) || tokio::time::Instant::now() >= settle {
                 break;
             }
             tokio::time::sleep(self.poll).await;

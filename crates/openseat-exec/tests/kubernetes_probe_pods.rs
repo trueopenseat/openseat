@@ -193,6 +193,50 @@ async fn a_container_the_cluster_ended_is_not_waited_for_to_the_time_limit() {
     assert!(f.cluster.pods().is_empty());
 }
 
+/// [6.1-H] The flake of the memory probe ("the probe gave no answer" at
+/// three establishments of fifteen, on a busy node): a container the
+/// cluster ended for its memory ends with its launcher, so no word of
+/// the end comes, and the kubelet may write that end into the pod's
+/// status only after the wait for the workload gave up. The status is
+/// then still waited for, as it is after a launcher's word, and the end
+/// it shows is kept: before, the first look after the wait was taken as
+/// the last whenever the launcher had said nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_the_kubelet_writes_after_the_wait_is_still_seen() {
+    let f = fixture!();
+    let runner = runner(&f);
+    let mut pod = ProbePod::new(
+        "instances-a",
+        170_004,
+        // The second probe never answers: the first stays.
+        Work::Probes(vec![text(&["stay", "60"]), text(&["procs"])]),
+    );
+    pod.time_limit = Duration::from_secs(2);
+    let opened = runner.open(&pod).await.expect("the pod opens");
+    let name = f.cluster.pods()[0].name.clone();
+    let cluster = f.cluster.clone();
+    tokio::spawn(async move {
+        // Past the workload's time limit (2 s) and the three seconds
+        // its output is waited for after it.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        cluster.set_terminated(&name, 137, "OOMKilled");
+    });
+    let began = std::time::Instant::now();
+    let run = runner.finish(&pod, opened).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(run.ended, None, "the launcher said nothing");
+    assert_eq!(run.answers.len(), 1, "cut short: {:?}", run.answers);
+    assert_eq!(
+        run.terminated.as_ref().map(|t| t.reason.as_str()),
+        Some("OOMKilled"),
+        "the end the kubelet wrote late is kept"
+    );
+}
+
 /// [Proof, C28] A probe pod that the cluster changed gives no answer:
 /// it is deleted before its workload is started, whether the change
 /// shows at admission or only afterwards.
