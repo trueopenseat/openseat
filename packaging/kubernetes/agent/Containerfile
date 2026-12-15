@@ -25,6 +25,14 @@ FROM docker.io/library/rust:1.97.0-alpine3.22@sha256:3ab54ebc56cb9b6544edfbbb9f1
 # How many compilations run at once. Empty: one for each processor.
 ARG CARGO_BUILD_JOBS=""
 
+# The architecture the image is for. The builder sets TARGETARCH from its
+# `--platform` where it knows that word; build-images.sh also says it as
+# OPENSEAT_ARCH. The base image above is the one the builder found for the
+# platform, and a builder that holds one of another architecture under the
+# same name uses that one: so the build checks what it compiled.
+ARG TARGETARCH
+ARG OPENSEAT_ARCH=""
+
 WORKDIR /src
 COPY build-ca.pem /etc/openseat-build-ca.pem
 COPY Cargo.toml Cargo.lock ./
@@ -34,13 +42,24 @@ COPY crates crates
 # The agent with the release profile; the launcher with the profile `shim`
 # (panic = "abort": it is the first process of a container). The target is
 # named, though it is the compiler's own, so that the flag reaches the two
-# programs and not the build's own helpers. Then the
-# build fails if either has a program interpreter or needs a shared
-# library, or if the launcher does not run: a launcher that is not static
-# would not start in an application's image of another C library.
+# programs and not the build's own helpers. Then the build fails if either
+# is not a program of the architecture the image is for, has a program
+# interpreter or needs a shared library, or if the launcher does not run: a
+# launcher that is not static would not start in an application's image of
+# another C library. What `readelf` says is kept and looked at, so that a
+# `readelf` that fails or says nothing fails the build too.
 RUN set -eu; \
     if [ -s /etc/openseat-build-ca.pem ]; then export CARGO_HTTP_CAINFO=/etc/openseat-build-ca.pem; fi; \
     if [ -z "${CARGO_BUILD_JOBS}" ]; then unset CARGO_BUILD_JOBS; fi; \
+    want="${TARGETARCH:-$OPENSEAT_ARCH}"; \
+    if [ -n "$OPENSEAT_ARCH" ] && [ "$OPENSEAT_ARCH" != "$want" ]; then \
+        echo "the builder builds for $want and the script asked for $OPENSEAT_ARCH" >&2; exit 1; \
+    fi; \
+    case "$want" in \
+        amd64) machine="Advanced Micro Devices X86-64" ;; \
+        arm64) machine="AArch64" ;; \
+        *) echo "no architecture is named (TARGETARCH or OPENSEAT_ARCH: amd64 or arm64): '$want'" >&2; exit 1 ;; \
+    esac; \
     target="$(rustc -vV | sed -n 's/^host: //p')"; \
     export RUSTFLAGS="-C target-feature=+crt-static"; \
     cargo build --locked --release --target "$target" -p openseat-agent --bin openseat-agent; \
@@ -50,20 +69,35 @@ RUN set -eu; \
     install -m 0755 "target/$target/shim/shim" /out/usr/local/bin/openseat-launcher; \
     strip /out/usr/local/bin/openseat-agent /out/usr/local/bin/openseat-launcher; \
     for program in /out/usr/local/bin/openseat-agent /out/usr/local/bin/openseat-launcher; do \
-        if readelf -lW "$program" | grep -q 'program interpreter'; then \
-            echo "$program has a program interpreter: it is not static" >&2; exit 1; \
+        header="$(readelf -hW "$program")"; \
+        segments="$(readelf -lW "$program")"; \
+        dynamic="$(readelf -dW "$program")"; \
+        if [ -z "$header" ] || [ -z "$segments" ] || [ -z "$dynamic" ]; then \
+            echo "readelf says nothing of $program" >&2; exit 1; \
         fi; \
-        if readelf -dW "$program" | grep -q '(NEEDED)'; then \
-            echo "$program needs a shared library: it is not static" >&2; exit 1; \
+        found="$(printf '%s\n' "$header" | sed -n 's/^ *Machine: *//p')"; \
+        if [ "$found" != "$machine" ]; then \
+            echo "$program is for '$found', and the image is for $want ($machine)" >&2; exit 1; \
         fi; \
+        case "$segments" in \
+            *"Program Headers:"*) ;; \
+            *) echo "readelf shows no program headers of $program" >&2; exit 1 ;; \
+        esac; \
+        case "$segments" in \
+            *INTERP* | *"program interpreter"*) \
+                echo "$program has a program interpreter: it is not static" >&2; exit 1 ;; \
+        esac; \
+        case "$dynamic" in \
+            *"(NEEDED)"*) echo "$program needs a shared library: it is not static" >&2; exit 1 ;; \
+        esac; \
     done; \
     /out/usr/local/bin/openseat-launcher selftest >/dev/null; \
     /out/usr/local/bin/openseat-agent --version; \
     # The copy mode itself, as the pod's first container runs it. \
     mkdir /tmp/shared; \
     /out/usr/local/bin/openseat-agent \
-        --launcher-source /out/usr/local/bin/openseat-launcher \
-        --copy-launcher /tmp/shared/openseat-launcher; \
+        --copy-launcher /tmp/shared/openseat-launcher \
+        --launcher-source /out/usr/local/bin/openseat-launcher; \
     cmp /out/usr/local/bin/openseat-launcher /tmp/shared/openseat-launcher
 
 # Nothing but the two programs: no shell, no C library, no account file.

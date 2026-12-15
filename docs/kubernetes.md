@@ -164,6 +164,9 @@ Hub's image served its health addresses as user 10001 with a read-only
 root file system and no capability. The import was tried against a
 containerd without a cluster. Not yet tried: a build with podman, a build
 for `arm64`, and the images in a cluster, which is piece 6.1-H's harness.
+The checks of the architecture, the Hub's start in its finished image and
+the build context from git came after those builds and have not yet been
+through one.
 
 ### Building them
 
@@ -179,12 +182,23 @@ packaging/kubernetes/build-images.sh
 
 It builds `localhost/openseat-agent:<version>` and
 `localhost/openseat-hub:<version>` for this machine's architecture and
-prints each image's name and local digest. The options:
+prints each image's name and its id on this machine. An image id is not a
+digest: it is the digest of the image's configuration, and an image is
+pulled by the digest of its manifest. Never write an id after `@`: a pod
+that names an image so never finds it. The digest for the chart is the one
+your registry answers at a push, or the one `--import-k3s` prints.
+
+What is compiled is what git tracks of `Cargo.toml`, `Cargo.lock`, `crates`
+and `xtask`, as those files are in the working tree: a change not yet
+committed is built, and a file git does not track is in no layer of the
+build. Where git does not answer (an unpacked archive), the two directories
+are taken as they are on disk, and the script says so. The options:
 
 *   `--tag <tag>`: another tag than the version of `Cargo.toml`.
 *   `--arch amd64` or `--arch arm64`: the other architecture is compiled
     under emulation, which the machine must have set up, and takes long;
-    building on a machine of that architecture is the plain way.
+    building on a machine of that architecture is the plain way. Not with
+    `--import-k3s`, which is for this machine's own k3s.
 *   `--prefix registry.example.com/openseat/`: the images' names for a
     registry. The script pushes nothing: push with your tool, and give the
     chart the digest the registry answers.
@@ -195,8 +209,13 @@ prints each image's name and local digest. The options:
 *   `--import-k3s`: below.
 
 The build checks what it made: it fails if the agent or the launcher is not
-static, if the launcher does not run, or if the copy the first container
-makes differs from the launcher.
+static, if the launcher does not run, if the copy the first container
+makes differs from the launcher, or if the Hub does not start in its
+finished image. It also fails if a program it compiled is not of the
+architecture asked for, and the script fails if the finished image is not:
+a builder that holds a base image of another architecture under the same
+name would otherwise make an image that says one architecture and holds
+programs of the other.
 
 ### A one-node k3s without a registry
 
@@ -212,11 +231,13 @@ packaging/kubernetes/build-images.sh --import-k3s
 Its last lines hold the references for the chart, for instance:
 
 ```text
-agent: localhost/openseat-agent:0.1.0 sha256:...
+agent: localhost/openseat-agent:0.1.0 (image id sha256:..., not a digest)
 agent, in k3s: localhost/openseat-agent@sha256:<digest>
-hub: localhost/openseat-hub:0.1.0 sha256:...
+hub: localhost/openseat-hub:0.1.0 (image id sha256:..., not a digest)
 hub, in k3s: localhost/openseat-hub@sha256:<digest>
 ```
+
+The lines `in k3s` are the ones to use:
 
 ```yaml
 hub:
@@ -229,7 +250,8 @@ content:
 
 Both use the pull policy `IfNotPresent`, so the node asks no registry for
 an image it has. The digests are the ones the node's containerd holds the
-images under; they need not be the ones the building tool printed. An
+images under, read back from it after the import, and have nothing to do
+with the image ids. An
 application's image for such a cluster is imported the same way, or pulled
 from a registry the node reaches.
 

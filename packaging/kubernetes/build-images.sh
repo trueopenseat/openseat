@@ -11,14 +11,20 @@
 # and neither Rust nor a C compiler. The build downloads the two base
 # images and the crates of Cargo.lock, and the Hub's image the packages
 # `tini` and `ca-certificates`; nothing else is fetched and nothing is
-# pushed. The last lines name each image and its digest.
+# pushed. What is compiled is what git tracks of the workspace, as the
+# files are in the working tree now.
+#
+# The last lines name each image and its id on this machine. An id is not
+# a digest: an image is pulled by the digest of its manifest, which a
+# registry answers at a push and --import-k3s prints, and never by its id.
 #
 # Usage: packaging/kubernetes/build-images.sh [options]
 #
 #   --tag <tag>        The images' tag. Default: the version of Cargo.toml.
 #   --arch <arch>      amd64 or arm64. Default: this machine's. The other
 #                      one is compiled under emulation, which the machine
-#                      must have set up (binfmt) and which takes long.
+#                      must have set up (binfmt) and which takes long. The
+#                      build fails if what it made is of another one.
 #   --prefix <prefix>  What comes before the images' names, with its last
 #                      `/`. Default: `localhost/`. For a registry:
 #                      `registry.example.com/openseat/`.
@@ -33,7 +39,8 @@
 #   --import-k3s       Import the images into the k3s of this machine
 #                      (`k3s ctr images import`), so that a one-node
 #                      cluster uses them without a registry. Needs root,
-#                      or sudo. Prints the references to give the chart.
+#                      or sudo, and images of this machine's architecture.
+#                      Prints the references to give the chart.
 #
 # Environment:
 #   OPENSEAT_CONTAINER_TOOL  `podman` or `docker`. Default: podman if it is
@@ -76,7 +83,7 @@ while [ $# -gt 0 ]; do
         ;;
     --import-k3s) import_k3s=1 ;;
     -h | --help)
-        sed -n '2,44p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'
         exit 0
         ;;
     *) die "unknown argument '$1'; see --help" ;;
@@ -98,17 +105,23 @@ esac
 case "$prefix" in
 *[!a-z0-9._/:-]*) die "--prefix may hold lower-case letters, digits and . _ / : - only: '$prefix'" ;;
 esac
+case "$(uname -m)" in
+x86_64) machine_arch=amd64 ;;
+aarch64 | arm64) machine_arch=arm64 ;;
+*) machine_arch="" ;;
+esac
 if [ -z "$arch" ]; then
-    case "$(uname -m)" in
-    x86_64) arch=amd64 ;;
-    aarch64 | arm64) arch=arm64 ;;
-    *) die "this machine is $(uname -m): name --arch amd64 or --arch arm64" ;;
-    esac
+    [ -n "$machine_arch" ] || die "this machine is $(uname -m): name --arch amd64 or --arch arm64"
+    arch="$machine_arch"
 fi
 case "$arch" in
 amd64 | arm64) ;;
 *) die "--arch is amd64 or arm64, not '$arch'" ;;
 esac
+# The k3s of this machine runs images of this machine's architecture only.
+if [ "$import_k3s" -eq 1 ] && [ "$arch" != "$machine_arch" ]; then
+    die "--import-k3s is for the k3s of this machine, which is $(uname -m): it cannot run images of --arch $arch"
+fi
 case "$only" in
 "") images="agent hub" ;;
 agent | hub) images="$only" ;;
@@ -162,18 +175,36 @@ done
 
 # The build context: what the workspace needs to compile, and no more. A
 # checkout may hold a build directory of many gigabytes, which a build
-# would otherwise copy.
+# would otherwise copy, and files git does not track (an editor's, a
+# key's), which have no place in a layer of a build. So the context holds
+# the files git tracks, as they are in the working tree now: a change not
+# yet committed is built, a file not yet added is not.
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/context"
-tar -c --exclude='./target' Cargo.toml Cargo.lock crates xtask | tar -x -C "$work/context"
+sources=(Cargo.toml Cargo.lock crates xtask)
+if command -v git >/dev/null && git ls-files --error-unmatch Cargo.toml >/dev/null 2>&1; then
+    git ls-files -z -- "${sources[@]}" >"$work/files"
+    [ -s "$work/files" ] || die "git names no file of the workspace"
+    tar -c --null --no-recursion --files-from "$work/files" | tar -x -C "$work/context" ||
+        die "cannot copy the workspace: a file git tracks may be missing from the working tree"
+else
+    echo "build-images: git does not answer for this checkout: the build context is ${sources[*]} as they are on disk, with every file in them" >&2
+    tar -c "${sources[@]}" | tar -x -C "$work/context" || die "cannot copy the workspace"
+fi
+for needed in Cargo.toml Cargo.lock crates xtask; do
+    [ -e "$work/context/$needed" ] || die "the build context lacks $needed"
+done
 if [ -n "$ca_file" ]; then
     cp "$ca_file" "$work/context/build-ca.pem"
 else
     : >"$work/context/build-ca.pem"
 fi
 
-build_args=(--platform "linux/$arch" --build-arg "VERSION=$version" --build-arg "CARGO_BUILD_JOBS=$jobs")
+# OPENSEAT_ARCH: each Containerfile fails unless what it compiled is of
+# this architecture, whatever base image the builder found.
+build_args=(--platform "linux/$arch" --build-arg "VERSION=$version"
+    --build-arg "CARGO_BUILD_JOBS=$jobs" --build-arg "OPENSEAT_ARCH=$arch")
 if [ -n "$network" ]; then
     build_args+=(--network "$network")
 fi
@@ -188,13 +219,25 @@ if [ "$tool" = docker ] && docker buildx version >/dev/null 2>&1; then
     build_args+=(--provenance=false)
 fi
 
-# The local digest of an image: what the tool names it by.
-digest_of() {
-    if [ "$tool" = podman ]; then
-        podman image inspect --format '{{.Digest}}' "$1"
-    else
-        docker image inspect --format '{{.Id}}' "$1"
-    fi
+# The id of an image on this machine: the digest of its configuration,
+# which is not the digest of its manifest. No registry and no node knows
+# an image by it.
+id_of() {
+    local id
+    id="$("$tool" image inspect --format '{{.Id}}' "$1")" || return 1
+    echo "sha256:${id#sha256:}"
+}
+
+# The architecture the tool holds an image as.
+architecture_of() {
+    "$tool" image inspect --format '{{.Architecture}}' "$1"
+}
+
+# The digest containerd shows for a name: the first word of its line
+# that is one.
+k3s_digest_of() {
+    "${k3s_ctr[@]}" --namespace k8s.io images ls "name==$1" |
+        awk 'NR > 1 { for (i = 1; i <= NF; i++) if ($i ~ /^sha256:[0-9a-f]+$/) { print $i; exit } }'
 }
 
 # Imports one image into the cluster's containerd, names it there by its
@@ -203,7 +246,7 @@ digest_of() {
 # is the one containerd holds the image under, which need not be the one
 # the building tool printed.
 import_image() {
-    local reference="$1" repository="${1%:*}" archive="$work/image.tar" digest
+    local reference="$1" repository="${1%:*}" archive="$work/image.tar" digest named
     rm -f "$archive"
     if [ "$tool" = podman ]; then
         podman save --format docker-archive --output "$archive" "$reference" >/dev/null
@@ -212,14 +255,18 @@ import_image() {
     fi
     "${k3s_ctr[@]}" --namespace k8s.io images import "$archive" >&2 ||
         die "cannot import $reference"
-    digest="$("${k3s_ctr[@]}" --namespace k8s.io images ls "name==$reference" |
-        awk 'NR > 1 { for (i = 1; i <= NF; i++) if ($i ~ /^sha256:[0-9a-f]+$/) { print $i; exit } }')"
+    digest="$(k3s_digest_of "$reference")"
     [ -n "$digest" ] || die "$reference is not in the cluster's containerd after the import"
     "${k3s_ctr[@]}" --namespace k8s.io images tag --force "$reference" "$repository@$digest" >&2 ||
         die "cannot name $reference by its digest"
     "${k3s_ctr[@]}" --namespace k8s.io images ls --quiet "name==$repository@$digest" |
         grep -qxF "$repository@$digest" ||
         die "$repository@$digest is not in the cluster's containerd after the import"
+    # The name by digest must lead to that digest: a pod that names the
+    # image so is given what the name holds, and nothing checks it again.
+    named="$(k3s_digest_of "$repository@$digest")"
+    [ "$named" = "$digest" ] ||
+        die "the cluster's containerd holds $repository@$digest as '$named', not as that digest"
     echo "$repository@$digest"
 }
 
@@ -229,9 +276,14 @@ for image in $images; do
     echo "build-images: building $reference for linux/$arch with $tool" >&2
     "$tool" build "${build_args[@]}" --file "$here/$image/Containerfile" \
         --tag "$reference" "$work/context" >&2 || die "the build of $reference failed"
-    digest="$(digest_of "$reference")"
-    [ -n "$digest" ] || die "cannot read the digest of $reference"
-    summary+=("$image: $reference $digest")
+    built="$(architecture_of "$reference")" || die "cannot read the architecture of $reference"
+    [ "$built" = "$arch" ] ||
+        die "$reference was built as '$built', not as $arch: the tool may hold a base image of another architecture under the same name; remove it and build again"
+    id="$(id_of "$reference")" || die "cannot read the id of $reference"
+    case "$id" in
+    sha256:*[!0-9a-f]* | sha256:) die "cannot read the id of $reference: '$id'" ;;
+    esac
+    summary+=("$image: $reference (image id $id, not a digest)")
     if [ "$import_k3s" -eq 1 ]; then
         imported="$(import_image "$reference")"
         summary+=("$image, in k3s: $imported")
@@ -239,3 +291,8 @@ for image in $images; do
 done
 
 printf '%s\n' "${summary[@]}"
+if [ "$import_k3s" -eq 1 ]; then
+    echo "build-images: give the chart the references of the lines 'in k3s'. An image id is not a digest: never write it after '@'." >&2
+else
+    echo "build-images: an image id is not a digest: never write it after '@'. Push the images, and give the chart the digests the registry answers." >&2
+fi

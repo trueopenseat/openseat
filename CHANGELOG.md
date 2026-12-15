@@ -15,12 +15,15 @@ See the status and the known limitations in the [README](./README.md).
   copies the launcher of the agent's image,
   `/usr/local/bin/openseat-launcher`, into the pod's shared directory:
   under a temporary name beside the destination, mode 0555, synchronised,
-  then renamed, so the copy is whole or absent. A destination that is
-  anything but a regular file of the same user is refused, and no symbolic
-  link there is followed. It writes nowhere else, so it works as any user,
+  then renamed, so the copy is never partial: whole, or reported as
+  failed. The word asks for the mode only as the first argument. A
+  destination that is anything but a regular file of the same user is
+  refused, and no symbolic link there is followed; that rule is hygiene
+  and no boundary, since every container of the pod runs as that user. It
+  writes nowhere else, so it works as any user,
   with a read-only root file system and no capability, where the shared
-  directory is writable by the pod's group. It exits 0 only when the copy
-  is whole. This settles what C68 (8) left invented: the agent's path, the
+  directory is writable by the pod's group. It exits 0 only when the whole
+  copy is at the destination. This settles what C68 (8) left invented: the agent's path, the
   copy mode and the launcher's name stay as the pod builder had them.
 - **The agent's image**, `packaging/kubernetes/agent/Containerfile`: the
   agent and the launcher, both static for musl, on no base image. The
@@ -33,10 +36,14 @@ See the status and the known limitations in the [README](./README.md).
   expects. The image of `packaging/container` stays what it was: the one
   to try the Hub on one machine.
 - **`packaging/kubernetes/build-images.sh`** builds both with podman or
-  docker for `amd64` or `arm64`, compiling inside the build, and prints
-  their digests. With `--import-k3s` it imports them into the k3s of the
+  docker for `amd64` or `arm64`, compiling inside the build what git
+  tracks of the workspace, and prints their image ids, which are not
+  digests. With `--import-k3s` it imports them into the k3s of the
   machine and names them there by digest, so a one-node cluster uses them
-  without a registry. See "The images" in `docs/kubernetes.md`.
+  without a registry; the references it prints then are the ones for the
+  chart. A build fails if a program it compiled, or the finished image, is
+  not of the architecture asked for, and if the Hub does not start in its
+  finished image. See "The images" in `docs/kubernetes.md`.
 
 ### The client of the cluster and the content pod (stage 6, piece 6.1-C; C28, C35, C42, C49, C50, C55, C56, C57, C60)
 

@@ -20,7 +20,10 @@ are for another use, so the cluster has an image of its own.
 | Configuration | None. The chart mounts `/etc/openseat/hub.toml` from its ConfigMap |
 
 No file in the image has a set-user-id or set-group-id bit; the build fails
-if one is left.
+if one is left. It also fails if the Hub it compiled, or the base image, is
+not of the architecture the image is built for, and if the Hub does not
+start in the finished image as user 10001 (`openseat-hub --version`): a
+shared library the image lacks is found at the build, not in the cluster.
 
 ## What the chart expects of it
 

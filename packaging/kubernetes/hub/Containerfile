@@ -22,19 +22,43 @@ FROM docker.io/library/rust:1.97.0-slim-bookworm@sha256:6d220bf85c74e842a79da639
 # How many compilations run at once. Empty: one for each processor.
 ARG CARGO_BUILD_JOBS=""
 
+# The architecture the image is for. The builder sets TARGETARCH from its
+# `--platform` where it knows that word; build-images.sh also says it as
+# OPENSEAT_ARCH. The base image above is the one the builder found for the
+# platform, and a builder that holds one of another architecture under the
+# same name uses that one: so the build checks what it compiled.
+ARG TARGETARCH
+ARG OPENSEAT_ARCH=""
+
 WORKDIR /src
 COPY build-ca.pem /etc/openseat-build-ca.pem
 COPY Cargo.toml Cargo.lock ./
 COPY xtask xtask
 COPY crates crates
 
+# The build fails if the Hub it compiled is not a program of the
+# architecture the image is for, or does not run.
 RUN set -eu; \
     if [ -s /etc/openseat-build-ca.pem ]; then export CARGO_HTTP_CAINFO=/etc/openseat-build-ca.pem; fi; \
     if [ -z "${CARGO_BUILD_JOBS}" ]; then unset CARGO_BUILD_JOBS; fi; \
+    want="${TARGETARCH:-$OPENSEAT_ARCH}"; \
+    if [ -n "$OPENSEAT_ARCH" ] && [ "$OPENSEAT_ARCH" != "$want" ]; then \
+        echo "the builder builds for $want and the script asked for $OPENSEAT_ARCH" >&2; exit 1; \
+    fi; \
+    case "$want" in \
+        amd64) machine="Advanced Micro Devices X86-64" ;; \
+        arm64) machine="AArch64" ;; \
+        *) echo "no architecture is named (TARGETARCH or OPENSEAT_ARCH: amd64 or arm64): '$want'" >&2; exit 1 ;; \
+    esac; \
     cargo build --locked --release -p openseat-hub --bin openseat-hub; \
     install -d -m 0755 /out/usr/bin; \
     install -m 0755 target/release/openseat-hub /out/usr/bin/openseat-hub; \
     strip /out/usr/bin/openseat-hub; \
+    header="$(readelf -hW /out/usr/bin/openseat-hub)"; \
+    found="$(printf '%s\n' "$header" | sed -n 's/^ *Machine: *//p')"; \
+    if [ "$found" != "$machine" ]; then \
+        echo "the Hub is for '$found', and the image is for $want ($machine)" >&2; exit 1; \
+    fi; \
     /out/usr/bin/openseat-hub --version
 
 # Ubuntu 24.04, the distribution of the package, pinned by digest (the
@@ -42,6 +66,9 @@ RUN set -eu; \
 FROM docker.io/library/ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 
 ARG VERSION=unknown
+# As in the first stage: the architecture the image is for.
+ARG TARGETARCH
+ARG OPENSEAT_ARCH=""
 
 LABEL org.opencontainers.image.title="True Open Seat Hub, for a cluster" \
       org.opencontainers.image.description="The Hub for the Helm chart of the Kubernetes kind: it runs as user 10001 with a read-only root file system and no capability, and holds no interpreter. Content runs in pods of the agent's image and of the operator's images." \
@@ -58,8 +85,13 @@ LABEL org.opencontainers.image.title="True Open Seat Hub, for a cluster" \
 # of its own and no shell. The directories are the chart's default mount
 # points: the shared volume, the Hub's own volume and its runtime
 # directory. The bits set-user-id and set-group-id are removed from every
-# file and directory, and the build fails if one is left.
-RUN apt-get update \
+# file and directory, and the build fails if one is left. It fails first
+# if this base image is not of the architecture the image is for.
+RUN want="${TARGETARCH:-$OPENSEAT_ARCH}" \
+    && if [ "$(dpkg --print-architecture)" != "$want" ]; then \
+        echo "the base image is for $(dpkg --print-architecture), and the image is for '$want'" >&2; exit 1; \
+    fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends tini ca-certificates \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/log/apt /var/log/dpkg.log \
     && groupadd --system --gid 10001 openseat \
@@ -76,6 +108,10 @@ COPY --from=build /out/ /
 USER 10001:10001
 WORKDIR /var/lib/openseat-state
 EXPOSE 8080
+
+# The Hub starts in the image it runs in, as the user it runs as: a shared
+# library this image lacks, or one too old for the Hub, fails the build.
+RUN ["/usr/bin/openseat-hub", "--version"]
 
 # The chart gives the arguments: `serve --config /etc/openseat/hub.toml`.
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/bin/openseat-hub"]
