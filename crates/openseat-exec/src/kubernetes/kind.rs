@@ -1532,15 +1532,36 @@ mod tests {
                 lasting,
                 "{report:?}"
             );
-            // L2: nothing is derived for the builds and runs of later
-            // pieces.
+            // A build's pods are the cluster's as an instance's are
+            // (what the first cluster showed: with this column pending
+            // for builds, the default `require` refused every
+            // deployment). Nothing is derived for the runs of a later
+            // piece.
+            assert_eq!(
+                matches!(report.builds, Established::Derived { .. }),
+                lasting,
+                "{report:?}"
+            );
             assert!(
-                matches!(report.builds, Established::Pending { .. })
-                    && matches!(report.runs, Established::Pending { .. }),
+                matches!(report.runs, Established::Pending { .. }),
                 "{report:?}"
             );
         }
         let error = backend.start(spec.clone()).await.unwrap_err();
+        // The default `require` of the kind refuses a build for nothing
+        // that the kind derives: only what a probe has yet to answer.
+        let default_require = [
+            Protection::FsIsolation,
+            Protection::PeerIsolation,
+            Protection::NetworkPolicy,
+            Protection::SurvivesHubRestart,
+        ];
+        assert!(
+            !caps
+                .missing_for(&default_require, crate::backend::Work::Builds)
+                .contains(&Protection::SurvivesHubRestart),
+            "a build is refused for `survives_hub_restart`"
+        );
         assert_eq!(error.code, ErrorCode::IsolationProtectionMissing, "{error}");
         assert!(
             error.message.contains("starts no content")

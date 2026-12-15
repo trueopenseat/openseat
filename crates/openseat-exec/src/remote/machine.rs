@@ -1556,7 +1556,10 @@ impl Shared {
                     // the connection is not used, and it is asked again,
                     // as a start waits for it, and no longer than a start
                     // does.
-                    None => match sent.expected.image_changed(pod.image_id.as_deref()) {
+                    None => match sent
+                        .expected
+                        .image_changed(pod.image_id.as_deref().or(pod.image_tag.as_deref()))
+                    {
                         Some(d) => Compared::Differs(why(reason::IMAGE_CHANGED, d)),
                         None if sent.expected.image_id.is_some()
                             && pod.image_id.is_none()
@@ -2600,6 +2603,7 @@ impl Remote {
                 Ok(Some(p))
                     if sent.expected.image_id.is_some()
                         && p.image_id.is_none()
+                        && p.image_tag.is_none()
                         && p.terminated.is_none()
                         && tokio::time::Instant::now() < deadline =>
                 {
@@ -2610,7 +2614,7 @@ impl Remote {
                     .map(|d| (reason::POD_MUTATED, d))
                     .or_else(|| {
                         sent.expected
-                            .image_changed(p.image_id.as_deref())
+                            .image_changed(p.image_id.as_deref().or(p.image_tag.as_deref()))
                             .map(|d| (reason::IMAGE_CHANGED, d))
                     })
                     .or_else(|| {

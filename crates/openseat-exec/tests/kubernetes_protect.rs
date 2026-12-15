@@ -100,6 +100,9 @@ struct World {
     range_listens: bool,
     /// The rules let a pod with the network into [`EMPTY_RANGE`].
     range_open: bool,
+    /// A pod with the network reaches the API: its own address is in no
+    /// excluded range, and the plug-in judges after the translation.
+    api_open: bool,
     /// An agent answers a peer that has no certificate.
     agent_answers_anyone: bool,
     /// The application sees the agent's processes (a negative case of
@@ -158,6 +161,7 @@ impl World {
             agent_unreachable: false,
             range_listens: false,
             range_open: false,
+            api_open: false,
             agent_answers_anyone: false,
             agent_visible: false,
             no_processes: false,
@@ -194,7 +198,8 @@ impl World {
         let address: SocketAddr = target.parse().unwrap();
         let let_through = !self.network
             || (pod.network_open && target == NAME_SERVICE && !self.name_service_down)
-            || (pod.network_open && !address.ip().is_loopback() && self.range_open);
+            || (pod.network_open && !address.ip().is_loopback() && self.range_open)
+            || (pod.network_open && target == API && self.api_open);
         if !let_through {
             // A rule drops the packets; a pod without a route never
             // sends one.
@@ -548,7 +553,23 @@ async fn with_every_rule_in_force_the_protections_are_present_and_limits_partial
     }
     let lasting = report(&reports, Protection::SurvivesHubRestart);
     assert!(matches!(lasting.instances, Established::Derived { .. }));
-    assert!(matches!(lasting.builds, Established::Pending { .. }));
+    // A build's pods are not the Hub's children either: derived, and it
+    // says that the build itself is not continued.
+    let Established::Derived { from } = &lasting.builds else {
+        panic!("{lasting:?}");
+    };
+    assert!(from.contains("can be repeated"), "{from}");
+    assert!(matches!(lasting.runs, Established::Pending { .. }));
+    // With every probe answered, nothing the kind requires by default is
+    // absent for a build (the first cluster: no deployment by default).
+    for required in openseat_types::config::KUBERNETES_REQUIRE {
+        let column = &reports
+            .iter()
+            .find(|r| r.protection.as_str() == required.as_str())
+            .unwrap()
+            .builds;
+        assert!(column.is_present(), "{required:?}: {column:?}");
+    }
     assert!(settled(&reports));
     assert!(protect.refusal().is_none(), "{:?}", protect.refusal());
 
@@ -1343,8 +1364,9 @@ async fn only_an_examined_and_usable_image_is_one_a_build_runs_in() {
     assert!(why.contains("none of the configured images"), "{why}");
 }
 
-/// C58 (a): a node whose `image` field is not the config digest is not
-/// supported: nothing is decided of the image, and it has no id.
+/// C58 (a): a node whose `image` field is not the config digest decides
+/// nothing of the image, and it has no id. What the first cluster showed
+/// is the usual cause, and it is named: the node holds a tag of the image.
 #[tokio::test]
 async fn a_status_without_an_image_id_decides_nothing() {
     let mut world = World::sound();
@@ -1369,7 +1391,7 @@ async fn a_status_without_an_image_id_decides_nothing() {
             .reason
             .as_deref()
             .unwrap()
-            .contains("not an image id")
+            .contains("names the image by a tag, `registry.example.com/apps/python:3`")
     );
     // Tried again at the next examination.
     images.examine(NO_IDS).await;
@@ -2046,6 +2068,29 @@ async fn without_its_control_a_connection_that_failed_leaves_the_network_pending
 /// it shows the rule missing; a range where the Hub connects to nothing
 /// decides nothing unless a pod connects there; and the ranges beyond
 /// the most a pod tries are named, not passed over.
+/// What the first cluster showed: the API server's own address was a
+/// public one, in no excluded range, and the plug-in judged a pod's
+/// connection after the service's address was translated. A pod with the
+/// network reached the API: `network_policy` is missing, rightly, and the
+/// reason names what closes it.
+#[tokio::test]
+async fn an_api_server_outside_the_excluded_ranges_is_missing_and_names_the_fix() {
+    let mut world = World::sound();
+    world.api_open = true;
+    let (_, protect) = established(world).await;
+    let network = report(&protect.protections(), Protection::NetworkPolicy).clone();
+    let Established::Missing { reason } = &network.instances else {
+        panic!("{network:?}");
+    };
+    assert!(reason.contains("api-server"), "{reason}");
+    assert!(reason.contains("network.extraExcludedRanges"), "{reason}");
+    assert!(reason.contains("endpointslices"), "{reason}");
+    // A pod without the network was still refused, and is told nothing.
+    let closed = attempt(&protect, "instances-a-api-server");
+    assert_eq!(closed.outcome, ProbeOutcome::Refused, "{closed:?}");
+    assert!(!closed.detail.contains("extraExcludedRanges"), "{closed:?}");
+}
+
 #[tokio::test]
 async fn each_excluded_range_is_tried_and_what_was_not_shown_is_said() {
     // Something listens in the range and answers the Hub: the attempt

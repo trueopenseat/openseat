@@ -307,6 +307,22 @@ pub fn pod_of(object: &Value, agent_port: u16) -> Option<Pod> {
                 .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         })
         .map(str::to_owned);
+    // A container that has not started carries the reference the pod
+    // named; one that has, what the runtime calls the image.
+    let started = app.is_some_and(|s| {
+        s.pointer("/state/running").is_some_and(Value::is_object)
+            || s.pointer("/state/terminated").is_some_and(Value::is_object)
+    });
+    let image_tag = app
+        .and_then(|s| text(s, "/image"))
+        .filter(|field| started && image_id.is_none() && !field.is_empty() && !field.contains('@'))
+        .map(|field| {
+            field
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect()
+        });
     let mut containers = names(object, "/spec/initContainers");
     containers.extend(names(object, "/spec/containers"));
     containers.extend(names(object, "/spec/ephemeralContainers"));
@@ -337,6 +353,7 @@ pub fn pod_of(object: &Value, agent_port: u16) -> Option<Pod> {
         waiting: waiting_of(object),
         node: text(object, "/spec/nodeName").map(str::to_owned),
         image_id,
+        image_tag,
         failure: failure_of(object),
         deleting: object
             .pointer("/metadata/deletionTimestamp")

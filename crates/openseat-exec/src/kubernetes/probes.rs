@@ -1122,13 +1122,7 @@ pub fn image_field(object: &Value, container: &str) -> Option<String> {
         .map(|s| brief(s, 200))
 }
 
-/// Whether a status's `image` field is an image's id (C58): `sha256:`
-/// and 64 hexadecimal digits.
-pub fn is_image_id(field: &str) -> bool {
-    field
-        .strip_prefix("sha256:")
-        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-}
+pub use crate::remote::cluster::is_image_id;
 
 impl PodProbes for PodRunner {
     fn place(&self, id: &InstanceId) -> PathBuf {

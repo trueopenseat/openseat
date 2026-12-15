@@ -187,6 +187,10 @@ pub struct Pod {
     /// The application image's id as the node reports it (C58): the
     /// `image` field of the container's status, never `imageID`.
     pub image_id: Option<String>,
+    /// The same field when a started container's status carries a tag
+    /// and no id: the node holds the image under that tag as well. No id
+    /// follows from it ([`named_otherwise`]); it is kept to say why.
+    pub image_tag: Option<String>,
     /// Why the cluster ended the pod as a whole, or will never run it.
     pub failure: Option<PodFailure>,
     /// Whether the cluster is deleting it.
@@ -350,13 +354,58 @@ impl Expected {
     /// that was examined. A status that names none yet says nothing.
     pub fn image_changed(&self, reported: Option<&str>) -> Option<String> {
         match (&self.image_id, reported) {
-            (Some(want), Some(got)) if want != got => Some(format!(
-                "the node reports the image `{}`, and the image that was examined is `{want}`",
-                brief_label(got)
-            )),
+            (Some(want), Some(got)) if want != got => Some(match named_otherwise(got) {
+                // Not another image for all the status says: the node
+                // does not name it by its id.
+                Some(why) => format!("{why}; the image that was examined is `{want}`"),
+                None => format!(
+                    "the node reports the image `{}`, and the image that was examined is \
+                     `{want}`",
+                    brief_label(got)
+                ),
+            }),
             _ => None,
         }
     }
+}
+
+/// Whether a status's `image` field is an image's id (C58): `sha256:`
+/// and 64 hexadecimal digits.
+pub fn is_image_id(field: &str) -> bool {
+    field
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Why a status's `image` field is not an image's id, with what to do
+/// about it; `None` for an id.
+///
+/// What a cluster showed (k3s 1.37, containerd 2.3; the recorded
+/// `container-status-image-cases-recorded.json`): the field is the
+/// image's config digest whenever the node holds no tag of the image,
+/// whatever digest the pod named, and a tag whenever the node holds one,
+/// also one that another pod pulled. `imageID` beside it is a manifest's
+/// or an index's digest and depends on what the node pulled first, so no
+/// id is derived from it: the image is refused, and the cause is named.
+pub fn named_otherwise(field: &str) -> Option<String> {
+    if is_image_id(field) {
+        return None;
+    }
+    let shown = brief_label(field);
+    Some(if field.contains('@') || !field.contains([':', '/']) {
+        format!(
+            "the node reports the image as `{shown}`, which is not an image id (`sha256:` and \
+             64 hexadecimal digits): this container runtime is not supported"
+        )
+    } else {
+        format!(
+            "the node names the image by a tag, `{shown}`, and not by its id: it holds the \
+             image under that tag as well as by the digest the pod named, and a pod's status \
+             then carries the tag. Remove the tag from the node (`ctr --namespace k8s.io images \
+             rm {shown}` on a node with containerd; `build-images.sh --import-k3s` leaves \
+             none), and let no pod of the cluster name this image by a tag"
+        )
+    })
 }
 
 /// What AppArmor appends to a label that is stacked with `unconfined`.

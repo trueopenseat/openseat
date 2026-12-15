@@ -1890,3 +1890,101 @@ fn a_status_names_an_image_by_its_id_only_while_the_node_holds_no_tag_of_it() {
         assert!(!named.ends_with(alone.trim_start_matches("sha256:")));
     }
 }
+
+/// What a cluster answered, by how the node came to hold the image
+/// (`recorded/container-status-image-cases-recorded.json`, C58): `image`
+/// is the image's config digest whenever the node holds no tag of it, and
+/// the tag whenever it holds one. No id is derived for a tag; the refusal
+/// names the tag and what removes it, not a runtime that is not supported.
+#[test]
+fn what_a_node_reports_for_an_image_by_how_it_came_to_hold_it() {
+    use openseat_exec::kubernetes::probes::image_field;
+    use openseat_exec::remote::cluster::{Expected, named_otherwise};
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/kubernetes/recorded/container-status-image-cases-recorded.json"),
+    )
+    .unwrap();
+    let recorded: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let cases = recorded["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 7);
+    let (mut ids, mut tags) = (0, 0);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let field = image_field(case, "c").unwrap();
+        let config = case["config_digest"].as_str().unwrap();
+        // `imageID` is never the config digest: nothing is derived from it.
+        let image_id = case["status"]["containerStatuses"][0]["imageID"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !image_id.ends_with(config.trim_start_matches("sha256:")),
+            "{name}"
+        );
+        let examined = Expected {
+            image_id: Some(config.to_owned()),
+            ..Expected::default()
+        };
+        match case["image_is"].as_str().unwrap() {
+            "id" => {
+                ids += 1;
+                assert_eq!(field, config, "{name}");
+                assert_eq!(named_otherwise(&field), None, "{name}");
+                assert_eq!(examined.image_changed(Some(&field)), None, "{name}");
+            }
+            "tag" => {
+                tags += 1;
+                let why = named_otherwise(&field).unwrap();
+                assert!(why.contains("names the image by a tag"), "{name}: {why}");
+                assert!(why.contains(&format!("images rm {field}")), "{name}: {why}");
+                assert!(!why.contains("not supported"), "{name}: {why}");
+                // A pod of an examined image on a node that came to hold
+                // a tag of it since: stopped, and the reason is the tag.
+                let changed = examined.image_changed(Some(&field)).unwrap();
+                assert!(
+                    changed.contains("names the image by a tag"),
+                    "{name}: {changed}"
+                );
+            }
+            other => panic!("{name}: {other}"),
+        }
+    }
+    assert_eq!((ids, tags), (4, 3));
+    // The pod as the kind reads it: a started application whose status
+    // carries a tag has no id, and the tag is kept to say why; one that
+    // has not started carries the reference the pod named, which is
+    // neither.
+    let mut running = fixture("pod-running.json");
+    let app = running["status"]["containerStatuses"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["name"] == "app")
+        .unwrap();
+    app["image"] = json!("docker.io/library/busybox:1.35.0");
+    let pod = pod_of(&running, 7443).unwrap();
+    assert_eq!(pod.image_id, None);
+    assert_eq!(
+        pod.image_tag.as_deref(),
+        Some("docker.io/library/busybox:1.35.0")
+    );
+    let mut waiting = running.clone();
+    let app = waiting["status"]["containerStatuses"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["name"] == "app")
+        .unwrap();
+    app["state"] = json!({"waiting": {"reason": "ContainerCreating"}});
+    let pod = pod_of(&waiting, 7443).unwrap();
+    assert_eq!((pod.image_id, pod.image_tag), (None, None));
+    assert_eq!(
+        pod_of(&fixture("pod-running.json"), 7443)
+            .unwrap()
+            .image_tag,
+        None
+    );
+    // What is neither an id nor a tag is still a runtime's own form.
+    let odd = named_otherwise("registry.example.com/a@sha256:00").unwrap();
+    assert!(odd.contains("not supported"), "{odd}");
+}

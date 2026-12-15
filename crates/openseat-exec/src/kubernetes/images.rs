@@ -399,13 +399,15 @@ impl Images {
             return self.wrong_platform(run.image_id.clone());
         }
         let Some(id) = run.image_id.clone() else {
-            // C58 (a): a runtime whose `image` field is not the config
-            // digest is not supported.
+            // C58 (a): only the config digest is an id. What else the
+            // node reports is named with its cause: a tag the node holds
+            // beside the digest, or a runtime that is not supported.
             return undecided(match &run.image_field {
                 Some(field) => format!(
-                    "the node reports the image as `{field}`, which is not an image id \
-                     (`sha256:` and 64 hexadecimal digits): this container runtime is not \
-                     supported, and the image is not examined"
+                    "{}; the image is not examined",
+                    crate::remote::cluster::named_otherwise(field).unwrap_or_else(|| format!(
+                        "the node reports the image as `{field}`, which the kind did not take"
+                    ))
                 ),
                 None => "the node did not say which image its check pod ran".to_owned(),
             });

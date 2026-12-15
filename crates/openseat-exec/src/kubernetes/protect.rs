@@ -1114,6 +1114,20 @@ fn judge_net(
     out.push(check(name, protection, p.scope, outcome, detail));
 }
 
+/// What a pod with the network that reached the cluster's API is most
+/// often about, and what closes it. What the first cluster showed (k3s,
+/// whose plug-in judges a connection after the service's address is
+/// translated): the API server's own address was a public one, outside
+/// every excluded range, so the service's address led an open pod to it.
+/// The finding is right, and `network_policy` is missing until the
+/// address is excluded.
+pub const API_REACHED: &str = ". If the API server's own address is outside the ranges the \
+     policy excludes, a network plug-in that applies its rules after a service's address is \
+     translated lets a pod with the network through: add the addresses of the `kubernetes` \
+     service's endpoints (`kubectl get endpointslices -n default -l \
+     kubernetes.io/service-name=kubernetes`) and the nodes' own addresses, each as a range of \
+     one address, to the chart's `network.extraExcludedRanges`";
+
 /// A failed case of C49 (6): the profile stops content, and the columns
 /// say so. The case is an attempt of its own in every column, never
 /// `Refused`, so that no record with it is settled ([`settled`]) and a
@@ -1590,6 +1604,11 @@ pub async fn probe_pods(
                     "api-server",
                     api_what,
                 );
+                if let Some(last) = out.last_mut()
+                    && last.outcome == ProbeOutcome::Allowed
+                {
+                    last.detail.push_str(API_REACHED);
+                }
             }
         }
         if ran(ib) {
@@ -1942,9 +1961,14 @@ pub fn process_limit(found: &PodFindings) -> String {
 /// The reason a column is derived for: pods outlive the Hub.
 pub const LASTING: &str = "pods are the cluster's, and their rows are in the database";
 
-/// Why `survives_hub_restart` is not established for builds.
-pub const BUILDS_DO_NOT_LAST: &str = "a build is one call of the Hub: a Hub that starts anew \
-     ends the pods a build left, discards its tree, and builds again when it is asked";
+/// What `survives_hub_restart` is derived from for builds, as the other
+/// kinds derive it: the workload is not the Hub's child. It says in the
+/// same sentence what a Hub that starts anew does with a build, which is
+/// not to continue it: the deployment fails cleanly and can be repeated.
+pub const BUILDS_ARE_THE_CLUSTERS: &str = "a build's pods are the cluster's, not children of \
+     the Hub; the build itself is one call of the Hub and is not continued: a Hub that starts \
+     anew ends the pods a build left and discards its tree, the deployment fails, and it can \
+     be repeated";
 
 /// The protections that follow from what the probes found (§3), before
 /// the admission rules are looked at ([`with_admission`]).
@@ -1956,18 +1980,22 @@ pub fn protections(found: &PodFindings) -> Vec<ProtectionReport> {
             let column = |scope| fold(&found.attempts, probed(protection), scope);
             match protection {
                 Declared::SurvivesHubRestart => {
-                    // What follows from the rows follows for what has
-                    // rows that outlive the Hub: instances. A build
-                    // (piece 6.1-D3) does not: it is one call of the Hub,
-                    // and a Hub that starts anew ends the pods a build
-                    // left and discards its tree; the build is made
-                    // again. Runs are pods of a later piece (6.2-A).
+                    // What the column means on every kind is that the
+                    // workload is not the Hub's child (the `podman` and
+                    // `systemd` kinds derive it so for builds too), not
+                    // that a build goes on over a restart: on no kind
+                    // does it. Here a Hub that starts anew ends the pods
+                    // a build left and discards its tree (C71(3)); the
+                    // deployment failed and is made again. Runs are pods
+                    // of a later piece (6.2-A).
                     ProtectionReport {
                         protection,
                         instances: Established::Derived {
                             from: LASTING.to_owned(),
                         },
-                        builds: Established::pending(BUILDS_DO_NOT_LAST),
+                        builds: Established::Derived {
+                            from: BUILDS_ARE_THE_CLUSTERS.to_owned(),
+                        },
                         runs: Established::pending("the pods of runs are not made by this version"),
                     }
                 }

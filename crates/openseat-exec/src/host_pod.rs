@@ -321,6 +321,7 @@ impl HostPodCluster {
             waiting: None,
             node: None,
             image_id: None,
+            image_tag: None,
             failure: None,
             deleting: false,
             object: None,
