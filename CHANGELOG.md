@@ -31,8 +31,9 @@ See the status and the known limitations in the [README](./README.md).
   from the last version seen when the API ends them. "Too old" restarts
   the list in both of its forms, an HTTP `410` and an `ERROR` event with
   `410 Expired` inside an HTTP `200`; after a restart of the API server
-  the watch from the last version is answered that way, and nothing is
-  said of any pod until a list was read to its end.
+  the watch is opened again from the last version, and where that is
+  answered as too old nothing is said of any pod until a list was read to
+  its end.
 - **The pod** of the design's §2 is a function of the backend's settings
   and a plan: a first container that copies the launcher, the agent and
   the application under the launcher; the plan's user id with the
@@ -53,8 +54,8 @@ See the status and the known limitations in the [README](./README.md).
   `shareProcessNamespace` among it, and nothing in it replaces what the
   Hub sets.
 - **The comparison.** The admitted pod may differ from the planned one
-  only in the fields the API server sets by defaulting, as recorded on
-  Kubernetes 1.37, in annotations and labels others add, and in the node
+  only in the fields the API server sets by defaulting, as Step 0 listed
+  them on Kubernetes 1.37, in annotations and labels others add, and in the node
   the scheduler chose. Any other field is a difference that names it: an
   added container, init container, ephemeral container or volume, a
   changed AppArmor profile, `shareProcessNamespace`, `fsGroup`,
@@ -70,6 +71,48 @@ See the status and the known limitations in the [README](./README.md).
   status and its events. A pod the kubelet or the runtime refuses for its
   AppArmor profile fails with `backend.runtime_unavailable`, naming the
   node and the profile.
+- After review:
+  - The comparison leaves the authority arguments out only in the agent's
+    container; the same words among another container's arguments are a
+    difference. A label or an annotation under `openseat.io/` that the
+    plan does not have is a difference; other keys stay another's to add.
+    A difference at `spec.overhead` says that the pod's RuntimeClass is
+    the cause: a class with `overhead` or `scheduling` is not supported
+    (`docs/kubernetes.md`).
+  - A pod of each kind has only the directories of §5's table: a bundle
+    and a space's data in service and run pods, a run's directories in run
+    pods, an environment under its build name in its build pod (a
+    maintenance pod, §5's exception, has a space's data or a run's
+    directories). No mount covers or lies inside the directory of the
+    agent's programs, the shared directory or `/tmp`.
+  - An image that cannot be pulled is `backend.image_missing` whatever its
+    name holds: a pull is looked for before an AppArmor refusal, which is
+    known by the kubelet's and the runtime's phrases, not by the word. An
+    eviction "The node was low on resource" is the node's
+    (`backend.pod_evicted`) also when its text says what a container used
+    beyond its request.
+  - The client reads an answer up to a bound: 4 MiB for one object and
+    32 MiB for a page of a list, and a page beyond it is asked for again
+    with half as many items. A token is sent only over TLS checked against
+    the authority: the configuration has no form with a token and no
+    authority. A watch that fails otherwise than as "too old" is opened
+    again from the last version seen, and after three such failures in a
+    row the pods are listed again. The events of a pending pod are asked
+    at most once in ten seconds, for at most five seconds and two pages,
+    and an answer that is not complete says nothing.
+  - The agent is told to listen on `0.0.0.0`, which it reads as every
+    address of both families; nothing changed, and the builder's text now
+    says so. The mount options `nosuid,nodev` are the PersistentVolume's
+    and are seen in the agent's report; the documentation says where.
+  - Tests: the fixtures are named as what they are (the builder's pod and
+    a model of the API's answers, written in this repository), with
+    addresses of the documentation ranges. `chart-tests.sh` sends the
+    builder's pod to a real cluster as the Hub's account and, with
+    `OPENSEAT_TEST_RECORD_DIR`, writes the cluster's answers down;
+    `the_pod_a_cluster_admitted_is_the_pod_that_was_sent` compares them
+    once they are beside the fixtures, and says that it did not run until
+    then. A certificate of the right authority for another name is
+    refused.
 
 ### The Hub's side of the agent (stage 6, piece 6.1-B; C21, C27, C28, C31, C32, C51, C52, C53, C58, C65)
 
