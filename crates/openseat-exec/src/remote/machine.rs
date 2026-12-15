@@ -526,6 +526,21 @@ struct Shared {
     log_file: Box<dyn Fn(&InstanceId) -> PathBuf + Send + Sync>,
 }
 
+/// The types of streams the agent of a pod of `kind` may open by itself
+/// (§4 "Messages"): a build's connections to the package proxy, and
+/// nothing for any other pod.
+///
+/// What the first cluster showed: no type was named for any pod, so the
+/// Hub refused every `proxy` stream of a build's agent, and the first
+/// build in a real pod downloaded nothing ("tunnel error: unexpected end
+/// of file").
+pub fn stream_types_of(kind: RemoteKind) -> Vec<String> {
+    match kind {
+        RemoteKind::Build => vec!["proxy".to_owned()],
+        RemoteKind::Instance | RemoteKind::Run | RemoteKind::Maintenance => Vec::new(),
+    }
+}
+
 /// The streams the agents of a machine's pods open by themselves
 /// ([`Remote::streams`]).
 pub struct Streams {
@@ -1108,6 +1123,7 @@ impl Shared {
             Some(fp) => p.pin = Some(fp.clone()),
             None => p.nonce = Some(row.nonce.clone()),
         }
+        p.stream_types = stream_types_of(row.kind);
         Ok(p)
     }
 

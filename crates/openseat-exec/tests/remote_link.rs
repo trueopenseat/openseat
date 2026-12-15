@@ -136,6 +136,40 @@ async fn a_stream_of_a_type_the_kind_uses_is_handed_over_with_its_bytes() {
     r.agent.stop().await;
 }
 
+/// What the first cluster showed: the machine named no type of stream for
+/// any pod, so the Hub refused every connection a build's agent carried
+/// to the package proxy, and a build in a real pod downloaded nothing.
+/// The types the machine gives a build's connection hand the stream over;
+/// those of any other pod refuse it, and the build's connection ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_machine_names_the_proxy_stream_for_a_build_and_for_no_other_pod() {
+    use openseat_exec::remote::machine::stream_types_of;
+    use openseat_types::remote::RemoteKind;
+    let r = rig().await;
+    let mut p = params(&r, &r.authority);
+    p.stream_types = stream_types_of(RemoteKind::Build);
+    let link = AgentLink::connect(p).await.unwrap();
+    let mut incoming = link.take_incoming().unwrap();
+    let mut build = TcpStream::connect(("127.0.0.1", r.proxy_port))
+        .await
+        .unwrap();
+    build.write_all(b"ping").await.unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
+        .await
+        .expect("a stream arrives")
+        .expect("the connection is open");
+    assert_eq!(got.kind, "proxy");
+    assert_eq!(link.refused_streams(), 0);
+    r.agent.stop().await;
+    for kind in [
+        RemoteKind::Instance,
+        RemoteKind::Run,
+        RemoteKind::Maintenance,
+    ] {
+        assert!(stream_types_of(kind).is_empty(), "{kind:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_certificate_of_an_authority_the_agent_does_not_hold_is_refused_by_the_agent() {
     let r = rig().await;

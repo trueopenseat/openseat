@@ -559,7 +559,15 @@ async fn with_every_rule_in_force_the_protections_are_present_and_limits_partial
         panic!("{lasting:?}");
     };
     assert!(from.contains("can be repeated"), "{from}");
-    assert!(matches!(lasting.runs, Established::Pending { .. }));
+    // No column of it is pending: the Hub probes again, with every pod
+    // of an establishment, for as long as a required protection has a
+    // pending column (the first cluster: for ever).
+    assert!(matches!(lasting.runs, Established::Derived { .. }));
+    for r in &reports {
+        for column in [&r.instances, &r.builds, &r.runs] {
+            assert!(!matches!(column, Established::Pending { .. }), "{r:?}");
+        }
+    }
     // With every probe answered, nothing the kind requires by default is
     // absent for a build (the first cluster: no deployment by default).
     for required in openseat_types::config::KUBERNETES_REQUIRE {

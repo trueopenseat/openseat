@@ -1535,17 +1535,15 @@ mod tests {
             // A build's pods are the cluster's as an instance's are
             // (what the first cluster showed: with this column pending
             // for builds, the default `require` refused every
-            // deployment). Nothing is derived for the runs of a later
-            // piece.
-            assert_eq!(
-                matches!(report.builds, Established::Derived { .. }),
-                lasting,
-                "{report:?}"
-            );
-            assert!(
-                matches!(report.runs, Established::Pending { .. }),
-                "{report:?}"
-            );
+            // deployment), and a run's would be: with that column
+            // pending the Hub probed again for ever.
+            for column in [&report.builds, &report.runs] {
+                assert_eq!(
+                    matches!(column, Established::Derived { .. }),
+                    lasting,
+                    "{report:?}"
+                );
+            }
         }
         let error = backend.start(spec.clone()).await.unwrap_err();
         // The default `require` of the kind refuses a build for nothing

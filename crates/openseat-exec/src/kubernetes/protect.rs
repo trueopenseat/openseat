@@ -1970,6 +1970,10 @@ pub const BUILDS_ARE_THE_CLUSTERS: &str = "a build's pods are the cluster's, not
      anew ends the pods a build left and discards its tree, the deployment fails, and it can \
      be repeated";
 
+/// What `survives_hub_restart` is derived from for runs.
+pub const RUNS_WOULD_BE: &str = "a run's pod is the cluster's, not a child of the Hub; this \
+     version makes no pod for a run, and the kind refuses one itself";
+
 /// The protections that follow from what the probes found (§3), before
 /// the admission rules are looked at ([`with_admission`]).
 pub fn protections(found: &PodFindings) -> Vec<ProtectionReport> {
@@ -1987,7 +1991,13 @@ pub fn protections(found: &PodFindings) -> Vec<ProtectionReport> {
                     // does it. Here a Hub that starts anew ends the pods
                     // a build left and discards its tree (C71(3)); the
                     // deployment failed and is made again. Runs are pods
-                    // of a later piece (6.2-A).
+                    // of a later piece (6.2-A): the kind refuses one by
+                    // itself, and the column says what holds of a pod.
+                    // What the first cluster showed with the column
+                    // pending for runs: the Hub, which probes again
+                    // while a required protection has a pending column,
+                    // established anew for ever, six pods each time, and
+                    // announced that it refused every deployment.
                     ProtectionReport {
                         protection,
                         instances: Established::Derived {
@@ -1996,7 +2006,9 @@ pub fn protections(found: &PodFindings) -> Vec<ProtectionReport> {
                         builds: Established::Derived {
                             from: BUILDS_ARE_THE_CLUSTERS.to_owned(),
                         },
-                        runs: Established::pending("the pods of runs are not made by this version"),
+                        runs: Established::Derived {
+                            from: RUNS_WOULD_BE.to_owned(),
+                        },
                     }
                 }
                 Declared::ResourceLimits => {

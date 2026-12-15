@@ -261,14 +261,31 @@ node reaches.
 
 **The node holds an imported image by its digest alone.** The import
 names the image by a tag first and removes that tag again. The Hub reads
-an image's id from the `image` field of a pod's status, and for an image
-that the node also holds under a tag, k3s 1.37 (containerd 2.3) writes
-that tag there, whatever the pod named: the Hub then shows the image as
-unusable ("the node reports the image as `...`, which is not an image id")
-and runs nothing in it. The same happens on any node that pulled the image
-by a tag before: remove the tag from the node (`k3s ctr -n k8s.io images
-rm <name>:<tag>`; the name by digest stays), or do not pull content images
-by tag on the nodes of this kind.
+an image's id from the `image` field of a pod's status (the image's
+config digest), and a node that holds a tag of the image writes the tag
+there instead, whatever the pod named. What a k3s 1.37 (containerd 2.3)
+answered, by how the node came to hold the image:
+
+| The node holds the image | `image` in the status | `imageID` |
+| --- | --- | --- |
+| imported, tag removed | the config digest | name and the manifest digest |
+| imported with a tag, pod names the digest | **the tag** | name and the manifest digest |
+| pulled by a platform digest | the config digest | name and that digest |
+| pulled by an index digest | the config digest | name and the index digest |
+| pulled by a platform digest after its index | the config digest | name and the **index** digest |
+| pulled by a tag (by any pod) | **the tag** | name and the index digest |
+| pulled by a tag, then named by a digest | **the tag** | name and the digest the pod named |
+
+`imageID` is a manifest's or an index's digest and depends on what the
+node pulled first, so no id is derived from it. An image the node names
+by a tag is therefore not examined, and an instance's pod on such a node
+is ended as `backend.image_changed`; both say why and what to do: "the
+node names the image by a tag, `<name>:<tag>`, and not by its id ...
+Remove the tag from the node (`ctr --namespace k8s.io images rm
+<name>:<tag>` ...)". On k3s that is `k3s ctr -n k8s.io images rm
+<name>:<tag>`; the name by digest stays. Do not let pods of the cluster
+name a content image, or the agent's, by a tag: every node that pulled
+the tag names the image by it from then on.
 
 **A node that is short of disk loses imported images.** Above 85% of the
 disk used, the kubelet removes images no pod uses, and an imported image
@@ -771,7 +788,7 @@ What each protection rests on:
 | `peer_isolation` | The certificate. The Hub, offered another pod's agent as an instance's, refuses it; and each pod speaks to another pod's agent in plain text, without the Hub's certificate, and must be answered nothing (a TLS alert, or a closed connection). A pod that cannot even connect to the agent, while the Hub is connected to it, was refused before the certificate. |
 | `network_policy` | A pod with the network connects to the cluster's name service (the control); a pod without it cannot. No pod connects to a listener of the Hub's own, to another pod's agent, to the cluster's API, or into a range the policy excludes. |
 | `resource_limits` | A workload that takes twice its memory is ended (tried). The container's control group has a CPU quota (read from `cpu.max`, not tried; none is **missing**, one that cannot be read is said). Always **partial**: the number of processes is bounded only by the node's own setting, which the Hub cannot read and a pod cannot set; the reason says how many processes a probe held. |
-| `survives_hub_restart` | Follows from the rows for instances. Pending for builds: a build is one call of the Hub, and a Hub that starts anew ends the pods a build left, removes its tree, and builds again when asked. Pending for runs, which this release does not make as pods. |
+| `survives_hub_restart` | Not tried: it follows for instances from their rows, and for builds from what their pods are, the cluster's and not children of the Hub, as on the `podman` and `systemd` kinds. A build itself is one call of the Hub and is **not continued** over a restart: the Hub that starts anew ends the pods a build left and removes its tree, the deployment has failed, and it can be repeated. Pending for runs, which this release does not make as pods. |
 
 A protection is **present** when every attempt on it was refused,
 **missing** when one succeeded, and **pending** when one could not be
@@ -1062,43 +1079,44 @@ stopped. A running Hub reads the authority once, at its start.
 
 ## The first administrator, and other commands of `openseat-hub`
 
-`openseat-hub init-admin`, like `backend sweep` and `rotate-keys`, needs
-the database to itself: while the Hub's pod runs it answers "another
-process has the database". In a cluster the Hub is the pod's own process,
-so the command runs in a pod of its own while the StatefulSet is scaled to
-none: the same image, configuration, volumes, labels and user, with other
-arguments. With `kubectl` and `jq`, for a release `openseat` in the
-namespace `openseat`:
+`openseat-hub init-admin` needs the database to itself: beside a running
+Hub (`kubectl exec` into its pod) it answers "another process has the
+database" and changes nothing. The chart has a value for it. With
+`hub.initAdmin.enabled` set, the StatefulSet is held at no replica and a
+Job, `<release name>-init-admin`, runs the command once in a pod like the
+Hub's own: the same image, user, configuration and volumes. For a release
+`openseat` in the namespace `openseat`:
 
 ```bash
-kubectl -n openseat scale statefulset/openseat --replicas=0
-kubectl -n openseat wait --for=delete pod/openseat-0 --timeout=120s
-kubectl -n openseat get statefulset openseat -o json | jq '{
-    apiVersion: "v1", kind: "Pod",
-    metadata: {name: "init-admin", namespace: .metadata.namespace,
-               labels: .spec.template.metadata.labels},
-    spec: (.spec.template.spec
-        | .restartPolicy = "Never"
-        | .containers[0].args = ["init-admin", "--config", "/etc/openseat/hub.toml"]
-        | del(.containers[0].readinessProbe, .containers[0].livenessProbe,
-              .containers[0].startupProbe)
-        | .volumes += [{name: "state",
-                        persistentVolumeClaim: {claimName: "state-openseat-0"}}])
-}' | kubectl apply -f -
-kubectl -n openseat wait --for=jsonpath='{.status.phase}'=Succeeded pod/init-admin --timeout=10m
-kubectl -n openseat logs init-admin     # two lines: the explanation, and the one-time password
-kubectl -n openseat delete pod init-admin
-kubectl -n openseat scale statefulset/openseat --replicas=1
+helm install openseat packaging/kubernetes/openseat-hub -n openseat -f values.yaml \
+    --set hub.initAdmin.enabled=true
+kubectl -n openseat wait --for=condition=complete job/openseat-init-admin --timeout=3m
+kubectl -n openseat logs job/openseat-init-admin   # the explanation, then the one-time password
+helm upgrade openseat packaging/kubernetes/openseat-hub -n openseat -f values.yaml
 ```
 
-The pod's log holds both of the command's streams; the one-time password
-is the line without a space. The command builds the backend as a start of
-the Hub does, so it examines the images and establishes the protections
-with their pods, and takes as long as a first start (two to three minutes
-on the cluster that was tried). The pod must carry the labels of the
-Hub's pods: without them the network rules keep it from the agents, and
-it waits for them in vain. This is what worked on a cluster; the chart
-has nothing for it yet.
+The one-time password is the last line of the Job's log (the line
+without a space) and is nowhere else; the upgrade without the value
+removes the Job with its log and starts the Hub. Sign in with `openseat
+login --admin`, which asks for a new password. `hub.initAdmin.username`
+(default `admin`) and `hub.initAdmin.email` are the command's own
+options.
+
+The same two commands work on an installation that runs (`helm upgrade
+... --set hub.initAdmin.enabled=true`, then the upgrade without it): the
+Hub's pod is ended first, and while it ends the command is refused and
+the Job tries again. On a first installation the chart renders the claim
+of the Hub's own volume itself, under the name the StatefulSet's first
+replica uses (`state-<name>-0`), and keeps it when it is no longer
+rendered.
+
+The command makes no pod: a command of `openseat-hub` neither establishes
+the protections of a `kubernetes` backend nor examines its images, which
+are a Hub's to do at its start. It takes seconds. `backend sweep` and
+`rotate-keys` also need the database to themselves and have no value of
+the chart yet: scale the StatefulSet to none and run them in a pod made
+from the Job's (`kubectl create job --from` does not apply to a Job;
+copy its pod template and change the arguments).
 
 **A changed configuration and a pod that does not start.** `helm upgrade`
 with a changed configuration replaces the Hub's pod. A pod that never
