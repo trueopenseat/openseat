@@ -36,10 +36,7 @@ impl KubeCluster {
     pub fn watch(&self, installation: &str, backend: &str) -> PodWatch {
         PodWatch::new(
             self.client.clone(),
-            &selector(&[
-                (LABEL_INSTALLATION, installation),
-                (LABEL_BACKEND, backend),
-            ]),
+            &selector(&[(LABEL_INSTALLATION, installation), (LABEL_BACKEND, backend)]),
             self.settings.agent_port,
         )
     }
@@ -69,9 +66,7 @@ impl KubeCluster {
 }
 
 fn unreadable() -> ClusterError {
-    ClusterError::Unavailable(
-        ApiError::Transport("the answer is not a pod".into()).to_string(),
-    )
+    ClusterError::Unavailable(ApiError::Transport("the answer is not a pod".into()).to_string())
 }
 
 impl Cluster for KubeCluster {
@@ -106,10 +101,7 @@ impl Cluster for KubeCluster {
         backend: &'a str,
     ) -> BoxFuture<'a, Result<PodList, ClusterError>> {
         Box::pin(async move {
-            let labels = selector(&[
-                (LABEL_INSTALLATION, installation),
-                (LABEL_BACKEND, backend),
-            ]);
+            let labels = selector(&[(LABEL_INSTALLATION, installation), (LABEL_BACKEND, backend)]);
             let listed = self.client.list_pods(&labels).await.map_err(call_error)?;
             let mut complete = listed.complete;
             let mut pods = Vec::with_capacity(listed.items.len());

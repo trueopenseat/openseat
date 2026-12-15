@@ -76,8 +76,14 @@ enum Keyed {
 fn list_kind(path: &str) -> Keyed {
     let last = path.rsplit('.').next().unwrap_or(path);
     match last {
-        "containers" | "initContainers" | "ephemeralContainers" | "volumes" | "env"
-        | "imagePullSecrets" | "volumeDevices" | "resourceClaims" => Keyed::By("name"),
+        "containers"
+        | "initContainers"
+        | "ephemeralContainers"
+        | "volumes"
+        | "env"
+        | "imagePullSecrets"
+        | "volumeDevices"
+        | "resourceClaims" => Keyed::By("name"),
         "volumeMounts" => Keyed::By("mountPath"),
         "ports" => Keyed::By("containerPort"),
         "tolerations" if path == "spec.tolerations" => Keyed::Tolerations,
@@ -112,17 +118,14 @@ fn show(value: &Value) -> String {
 /// Whether a field the plan does not set may be there all the same.
 fn may_be_added(path: &str, found: &Value) -> bool {
     // A container's two fields, in any of the three lists.
-    if path.ends_with("].terminationMessagePath") || path.ends_with("].terminationMessagePolicy")
-    {
+    if path.ends_with("].terminationMessagePath") || path.ends_with("].terminationMessagePolicy") {
         let container = path.rsplit_once('.').map_or("", |(c, _)| c);
-        return container
-            .rsplit_once('[')
-            .is_some_and(|(list, _)| {
-                matches!(
-                    list,
-                    "spec.containers" | "spec.initContainers" | "spec.ephemeralContainers"
-                )
-            });
+        return container.rsplit_once('[').is_some_and(|(list, _)| {
+            matches!(
+                list,
+                "spec.containers" | "spec.initContainers" | "spec.ephemeralContainers"
+            )
+        });
     }
     if let Some(key) = path.strip_prefix("metadata.annotations.") {
         // An annotation of the earlier way to name an AppArmor profile is
@@ -196,6 +199,13 @@ impl Walk {
         match (nothing(planned), nothing(found)) {
             (true, true) => return,
             (true, false) => {
+                // The server's two tolerations, where the plan has none.
+                if path == "spec.tolerations"
+                    && let Some(Value::Array(found)) = found
+                {
+                    self.list(path, &[], found);
+                    return;
+                }
                 if let Some(found) = found
                     && !may_be_added(path, found)
                 {
@@ -262,8 +272,10 @@ impl Walk {
             }
             Keyed::By(key) => {
                 let keys = |list: &[Value]| -> Option<Vec<String>> {
-                    let keys: Vec<String> =
-                        list.iter().map(|m| member_key(m, key)).collect::<Option<_>>()?;
+                    let keys: Vec<String> = list
+                        .iter()
+                        .map(|m| member_key(m, key))
+                        .collect::<Option<_>>()?;
                     let mut sorted = keys.clone();
                     sorted.sort();
                     sorted.dedup();
@@ -369,7 +381,10 @@ pub fn differences(planned: &Value, admitted: &Value) -> Vec<Difference> {
     }
     if let Some(object) = admitted.as_object() {
         for (key, value) in object {
-            if !matches!(key.as_str(), "apiVersion" | "kind" | "metadata" | "spec" | "status") {
+            if !matches!(
+                key.as_str(),
+                "apiVersion" | "kind" | "metadata" | "spec" | "status"
+            ) {
                 walk.value(key, None, Some(value));
             }
         }

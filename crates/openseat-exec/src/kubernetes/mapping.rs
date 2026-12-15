@@ -7,9 +7,7 @@
 //! answer of the API gives which.
 
 use super::client::{ApiError, Refusal};
-use crate::remote::cluster::{
-    ClusterError, Pod, PodFailure, PodShape, Terminated, Waiting,
-};
+use crate::remote::cluster::{ClusterError, Pod, PodFailure, PodShape, Terminated, Waiting};
 use crate::remote::machine::reason;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -81,11 +79,12 @@ fn mentions_apparmor(message: &str) -> bool {
 /// profile.
 fn apparmor_refusal(object: &Value, message: &str) -> String {
     let node = text(object, "/spec/nodeName").unwrap_or("unknown");
-    let profile = text(object, "/spec/securityContext/appArmorProfile/localhostProfile")
-        .unwrap_or("the runtime's default");
-    format!(
-        "node {node} cannot run the pod under the AppArmor profile {profile}: {message}"
+    let profile = text(
+        object,
+        "/spec/securityContext/appArmorProfile/localhostProfile",
     )
+    .unwrap_or("the runtime's default");
+    format!("node {node} cannot run the pod under the AppArmor profile {profile}: {message}")
 }
 
 /// Image pulls that failed, as a container's waiting reason names them
@@ -161,7 +160,9 @@ pub fn failure_of(object: &Value) -> Option<PodFailure> {
             format!("{why}: {message}")
         }
     };
-    if why == "AppArmor" || (text(object, "/status/phase") == Some("Failed") && mentions_apparmor(message)) {
+    if why == "AppArmor"
+        || (text(object, "/status/phase") == Some("Failed") && mentions_apparmor(message))
+    {
         return Some(PodFailure::Runtime(apparmor_refusal(object, message)));
     }
     if why == "Evicted" {
@@ -174,8 +175,10 @@ pub fn failure_of(object: &Value) -> Option<PodFailure> {
             PodFailure::Evicted(say())
         });
     }
-    if matches!(why, "Preempting" | "Shutdown" | "Terminated" | "NodeLost" | "NodeAffinity")
-        || why.starts_with("OutOf")
+    if matches!(
+        why,
+        "Preempting" | "Shutdown" | "Terminated" | "NodeLost" | "NodeAffinity"
+    ) || why.starts_with("OutOf")
     {
         return Some(PodFailure::Evicted(say()));
     }
@@ -240,8 +243,7 @@ pub fn pod_of(object: &Value, agent_port: u16) -> Option<Pod> {
         })
         .unwrap_or_default();
     let status_of = |container: &str| {
-        members(object, "/status/containerStatuses")
-            .find(|s| text(s, "/name") == Some(container))
+        members(object, "/status/containerStatuses").find(|s| text(s, "/name") == Some(container))
     };
     let app = status_of(CONTAINER_APP);
     let terminated = app
@@ -255,9 +257,8 @@ pub fn pod_of(object: &Value, agent_port: u16) -> Option<Pod> {
     let image_id = app
         .and_then(|s| text(s, "/image"))
         .filter(|id| {
-            id.strip_prefix("sha256:").is_some_and(|hex| {
-                hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
-            })
+            id.strip_prefix("sha256:")
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
         })
         .map(str::to_owned);
     let mut containers = names(object, "/spec/initContainers");
@@ -291,7 +292,9 @@ pub fn pod_of(object: &Value, agent_port: u16) -> Option<Pod> {
         node: text(object, "/spec/nodeName").map(str::to_owned),
         image_id,
         failure: failure_of(object),
-        deleting: object.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null()),
+        deleting: object
+            .pointer("/metadata/deletionTimestamp")
+            .is_some_and(|v| !v.is_null()),
         object: Some(Arc::new(object.clone())),
     })
 }
@@ -417,7 +420,9 @@ pub fn api_reason(error: &ApiError) -> &'static str {
 /// A failed create, as the machine reads it.
 pub fn create_error(error: ApiError) -> ClusterError {
     match &error {
-        ApiError::Refused { refusal, message, .. } => match refusal {
+        ApiError::Refused {
+            refusal, message, ..
+        } => match refusal {
             Refusal::Forbidden | Refusal::Invalid | Refusal::TooLarge | Refusal::BadRequest => {
                 ClusterError::Refused(message.clone())
             }

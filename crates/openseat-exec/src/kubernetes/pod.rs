@@ -105,6 +105,9 @@ impl PodKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mount {
     sub_path: String,
+    /// The names the sub-path was made of: each must be one path
+    /// component as the admission rule reads `{name}`.
+    names: Vec<String>,
     /// Where the directory is in the pod: the same path as in the Hub.
     path: PathBuf,
     writable: bool,
@@ -114,9 +117,16 @@ pub struct Mount {
 }
 
 impl Mount {
-    fn new(sub_path: String, path: &Path, writable: bool, agent_only: bool) -> Mount {
+    fn new(
+        sub_path: String,
+        names: &[&str],
+        path: &Path,
+        writable: bool,
+        agent_only: bool,
+    ) -> Mount {
         Mount {
             sub_path,
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
             path: path.to_path_buf(),
             writable,
             agent_only,
@@ -126,55 +136,58 @@ impl Mount {
 
     /// `bundles/<space>/<bundle>`: an unpacked bundle, read-only.
     pub fn bundle(space: &str, bundle: &str, path: &Path) -> Mount {
-        Mount::new(format!("bundles/{space}/{bundle}"), path, false, false)
+        let sub = format!("bundles/{space}/{bundle}");
+        Mount::new(sub, &[space, bundle], path, false, false)
     }
 
     /// `envs/<key>`: a finished environment, read-only.
     pub fn environment(key: &str, path: &Path) -> Mount {
         Mount {
             environment: true,
-            ..Mount::new(format!("envs/{key}"), path, false, false)
+            ..Mount::new(format!("envs/{key}"), &[key], path, false, false)
         }
     }
 
     /// `envs/<key>.<claim>`: an environment under its build name,
     /// read-write. Only a build pod may have it.
     pub fn environment_build(key: &str, claim: &str, path: &Path) -> Mount {
+        let sub = format!("envs/{key}.{claim}");
         Mount {
             environment: true,
-            ..Mount::new(format!("envs/{key}.{claim}"), path, true, false)
+            ..Mount::new(sub, &[key, claim], path, true, false)
         }
     }
 
     /// `spaces/<space>/data`: the space's data, read-write.
     pub fn space_data(space: &str, path: &Path) -> Mount {
-        Mount::new(format!("spaces/{space}/data"), path, true, false)
+        Mount::new(format!("spaces/{space}/data"), &[space], path, true, false)
     }
 
     /// `logs/instances/<instance>.log`: an instance's log, in the agent's
     /// container only.
     pub fn instance_log(instance: &str, path: &Path) -> Mount {
-        Mount::new(format!("logs/instances/{instance}.log"), path, true, true)
+        let sub = format!("logs/instances/{instance}.log");
+        Mount::new(sub, &[instance], path, true, true)
     }
 
     /// `logs/builds/<name>`: a build's log, in the agent's container only.
     pub fn build_log(name: &str, path: &Path) -> Mount {
-        Mount::new(format!("logs/builds/{name}"), path, true, true)
+        Mount::new(format!("logs/builds/{name}"), &[name], path, true, true)
     }
 
     /// `logs/runs/<name>`: a run's log, in the agent's container only.
     pub fn run_log(name: &str, path: &Path) -> Mount {
-        Mount::new(format!("logs/runs/{name}"), path, true, true)
+        Mount::new(format!("logs/runs/{name}"), &[name], path, true, true)
     }
 
     /// `runs/<run>/work`: a run's working copy, read-write.
     pub fn run_work(run: &str, path: &Path) -> Mount {
-        Mount::new(format!("runs/{run}/work"), path, true, false)
+        Mount::new(format!("runs/{run}/work"), &[run], path, true, false)
     }
 
     /// `runs/<run>/output`: a run's output, read-write.
     pub fn run_output(run: &str, path: &Path) -> Mount {
-        Mount::new(format!("runs/{run}/output"), path, true, false)
+        Mount::new(format!("runs/{run}/output"), &[run], path, true, false)
     }
 
     /// The same directory in the agent's container only: a run's marks,
@@ -388,10 +401,12 @@ fn clean_absolute(path: &Path) -> Option<String> {
 /// another mount, writable or not (C29: the kubelet follows a link
 /// there).
 fn checked_mounts(content: &Content, shared: &str) -> Result<(), PlanError> {
-    let mut places: Vec<(String, &str)> =
-        vec![(shared.to_owned(), "the shared directory"), ("/tmp".to_owned(), "/tmp")];
+    let mut places: Vec<(String, &str)> = vec![
+        (shared.to_owned(), "the shared directory"),
+        ("/tmp".to_owned(), "/tmp"),
+    ];
     for (index, mount) in content.mounts.iter().enumerate() {
-        if !mount.sub_path.split('/').all(is_name) {
+        if !mount.names.iter().all(|n| is_name(n)) {
             return refuse(format!(
                 "`{}` is not a sub-path the volume's rule admits",
                 mount.sub_path
@@ -432,8 +447,12 @@ fn checked_mounts(content: &Content, shared: &str) -> Result<(), PlanError> {
 }
 
 fn text(path: &Path, what: &str) -> Result<String, PlanError> {
-    clean_absolute(path)
-        .ok_or_else(|| PlanError(format!("{what} `{}` is not a plain absolute path", path.display())))
+    clean_absolute(path).ok_or_else(|| {
+        PlanError(format!(
+            "{what} `{}` is not a plain absolute path",
+            path.display()
+        ))
+    })
 }
 
 /// The pod's security context: the plan's user, the volume's group, the
@@ -563,7 +582,11 @@ pub fn build(settings: &Settings, plan: &PodPlan) -> Result<Value, PlanError> {
     }
     let workdir = text(&plan.workdir, "the working directory")?;
     checked_mounts(content, &shared)?;
-    let log_dir = if content.mounts.iter().any(|m| m.sub_path.starts_with("logs/")) {
+    let log_dir = if content
+        .mounts
+        .iter()
+        .any(|m| m.sub_path.starts_with("logs/"))
+    {
         let dir = text(&plan.log_dir, "the log directory")?;
         if !content
             .mounts
@@ -590,7 +613,9 @@ pub fn build(settings: &Settings, plan: &PodPlan) -> Result<Value, PlanError> {
     let network = if content.network_open { "open" } else { "deny" };
     labels.insert(LABEL_NETWORK.to_owned(), network.to_owned());
     if let Some((key, value)) = labels.iter().find(|(_, v)| !is_label_value(v)) {
-        return refuse(format!("`{value}` cannot be the value of the label `{key}`"));
+        return refuse(format!(
+            "`{value}` cannot be the value of the label `{key}`"
+        ));
     }
     let mut annotations = base_strings(settings.base.as_ref(), "/metadata/annotations");
     annotations.insert(ANNOTATION_SPEC_HASH.to_owned(), content.spec_hash.clone());

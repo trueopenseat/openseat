@@ -648,9 +648,8 @@ impl ApiClient {
     /// The events of one pod: why it did not start.
     pub async fn pod_events(&self, name: &str, uid: &str) -> Result<Listed, ApiError> {
         let path = format!("/api/v1/namespaces/{}/events", encode(&self.cfg.namespace));
-        let fields = format!(
-            "involvedObject.kind=Pod,involvedObject.name={name},involvedObject.uid={uid}"
-        );
+        let fields =
+            format!("involvedObject.kind=Pod,involvedObject.name={name},involvedObject.uid={uid}");
         self.list(&path, &format!("fieldSelector={}", encode(&fields)))
             .await
     }
