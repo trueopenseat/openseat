@@ -97,7 +97,9 @@ async fn sqlite_store(dir: &std::path::Path) -> HubStore {
 }
 
 /// A store on a schema of its own, with the guard of its role.
-async fn pg_store(test: &str) -> Option<(HubStore, openseat_store::testing_postgres::TestDatabase)> {
+async fn pg_store(
+    test: &str,
+) -> Option<(HubStore, openseat_store::testing_postgres::TestDatabase)> {
     let server = openseat_store::testing_postgres::server_or_skip(test)?;
     let db = server.fresh().await;
     let store = openseat_store::postgres::PgStore::open(&db.settings(), 0)
@@ -128,7 +130,10 @@ async fn lifecycle_cases(f: &Fixture, store: &HubStore) {
     let rows = store.remote_instances(None, false).await.unwrap();
     assert!(rows.len() >= 10, "{} rows", rows.len());
     assert!(rows.iter().all(|r| r.state == RemoteState::Closed));
-    assert!(rows.iter().all(|r| r.ended_at.is_some() && r.reason.is_some()));
+    assert!(
+        rows.iter()
+            .all(|r| r.ended_at.is_some() && r.reason.is_some())
+    );
 }
 
 async fn adoption(f: &Fixture, store: &HubStore) {
@@ -175,7 +180,11 @@ async fn restored(f: &Fixture, live: &HubStore, older: &HubStore) {
     let b = f.backend(older);
     assert!(b.list().await.unwrap().iter().any(|l| l.instance == i));
     wait_ready(&b, &i, Duration::from_secs(20)).await;
-    let now = older.remote_instance(&i.instance_id).await.unwrap().unwrap();
+    let now = older
+        .remote_instance(&i.instance_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(now.owner_epoch > 1);
     b.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
@@ -191,7 +200,9 @@ async fn the_lifecycle_cases_pass_on_host_pods_recorded_in_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_lifecycle_cases_pass_on_host_pods_recorded_in_postgres() {
     let f = fixture!();
-    let Some((store, _db)) = pg_store("the_lifecycle_cases_pass_on_host_pods_recorded_in_postgres").await else {
+    let Some((store, _db)) =
+        pg_store("the_lifecycle_cases_pass_on_host_pods_recorded_in_postgres").await
+    else {
         return;
     };
     lifecycle_cases(&f, &store).await;
@@ -217,7 +228,12 @@ async fn a_new_object_adopts_with_a_higher_epoch_and_the_earlier_client_is_refus
 async fn an_older_database_restored_over_a_newer_one_is_accepted_by_surviving_agents_on_sqlite() {
     let f = fixture!();
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    restored(&f, &sqlite_store(d1.path()).await, &sqlite_store(d2.path()).await).await;
+    restored(
+        &f,
+        &sqlite_store(d1.path()).await,
+        &sqlite_store(d2.path()).await,
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

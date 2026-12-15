@@ -526,6 +526,38 @@ async fn a_crash_between_each_step_of_a_start_ends_in_one_pod_and_one_row() {
     }
 }
 
+/// The environment is in the memory of the Hub that starts an instance
+/// and nowhere else. A Hub that finds the pod with its agent accepted and
+/// no environment handed over cannot give it one: the pod is deleted and
+/// the row says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_whose_hub_died_before_the_environment_is_ended_as_interrupted() {
+    let f = fixture!();
+    let a = f.backend();
+    a.remote().crash_at(Some(CrashPoint::AfterConnect));
+    let spec = f.harness.spec(&[]);
+    let id = spec.instance_id.clone();
+    a.start(spec).await.expect_err("the Hub stopped");
+    drop(a);
+    assert_eq!(f.cluster.pods().len(), 1);
+    assert_eq!(row_of(&f, &id).state, RemoteState::Starting);
+    let b = f.backend();
+    b.remote().settle().await.unwrap();
+    until(READY, "the row is closed", || async {
+        row_of(&f, &id).state == RemoteState::Closed
+    })
+    .await;
+    let row = row_of(&f, &id);
+    assert!(
+        row.reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(reason::START_INTERRUPTED)),
+        "{:?}",
+        row.reason
+    );
+    assert!(f.cluster.pods().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_between_each_step_of_a_stop_ends_in_no_pod_and_a_closed_row() {
     for point in [

@@ -26,7 +26,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, WriteHalf};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use yamux::Mode;
@@ -50,6 +50,10 @@ pub struct LinkParams {
     pub connect_timeout: Duration,
     /// The wait for the agent's answer to `hello`.
     pub hello_timeout: Duration,
+    /// The types of stream the agent may open on this connection (`proxy`
+    /// for a build, `hub_socket` from 6.2): what the instance's kind uses.
+    /// A stream of any other type is refused (§4 "Messages").
+    pub stream_types: Vec<String>,
 }
 
 impl LinkParams {
@@ -68,6 +72,7 @@ impl LinkParams {
             epoch,
             connect_timeout: Duration::from_secs(5),
             hello_timeout: Duration::from_secs(15),
+            stream_types: Vec::new(),
         }
     }
 }
@@ -199,7 +204,9 @@ impl ServerCertVerifier for AgentVerifier {
 /// (C51).
 pub struct Relay {
     inner: MuxStream,
-    open: Arc<AtomicUsize>,
+    /// The count of exchanges this one is part of; `None` for a stream the
+    /// agent opened, which the multiplexer counts itself.
+    open: Option<Arc<AtomicUsize>>,
 }
 
 impl std::fmt::Debug for Relay {
@@ -210,7 +217,9 @@ impl std::fmt::Debug for Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        self.open.fetch_sub(1, Ordering::Relaxed);
+        if let Some(open) = &self.open {
+            open.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -248,7 +257,29 @@ struct Shared {
     events: broadcast::Sender<Msg>,
     token: CancellationToken,
     open: Arc<AtomicUsize>,
+    refused_streams: AtomicU64,
+    incoming: Mutex<Option<mpsc::Receiver<Incoming>>>,
 }
+
+/// A stream the agent opened, of a type the connection takes: the type of
+/// its header and the raw bytes after it.
+pub struct Incoming {
+    pub kind: String,
+    pub stream: BoxStream,
+}
+
+impl std::fmt::Debug for Incoming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Incoming")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How long the agent has to send a stream's header.
+const HEADER_WAIT: Duration = Duration::from_secs(5);
+/// Streams of the agent that wait to be taken; more are refused.
+const INCOMING_QUEUE: usize = 64;
 
 /// One accepted connection to an agent.
 pub struct AgentLink {
@@ -351,13 +382,9 @@ impl AgentLink {
         let token = CancellationToken::new();
         let mux::Mux {
             control,
-            inbound,
+            mut inbound,
             task: _,
         } = mux::spawn(tls, Mode::Client, token.clone());
-        // Streams the agent opens are not taken before `report`; none is
-        // taken in this piece (the proxy and the Hub socket come with
-        // theirs). They are dropped, which resets them.
-        drop(inbound);
         let guard = token.clone().drop_guard();
         let ctl = control
             .open_stream()
@@ -421,6 +448,13 @@ impl AgentLink {
             .clone()
             .ok_or_else(|| LinkError::Protocol("no certificate was seen".into()))?;
 
+        // A stream the agent opened before its answer was read is refused:
+        // dropped, which resets it (§4 "Messages").
+        let mut early = 0u64;
+        while inbound.try_recv().is_ok() {
+            early += 1;
+        }
+        let (in_tx, in_rx) = mpsc::channel(INCOMING_QUEUE);
         let (events, _) = broadcast::channel(64);
         let shared = Arc::new(Shared {
             control,
@@ -430,7 +464,48 @@ impl AgentLink {
             events,
             token: token.clone(),
             open: Arc::new(AtomicUsize::new(0)),
+            refused_streams: AtomicU64::new(early),
+            incoming: Mutex::new(Some(in_rx)),
         });
+        // The agent's own streams: one header frame names the type. A type
+        // the instance's kind does not use is refused, and so is a stream
+        // nobody takes; neither ends the connection.
+        {
+            let shared = shared.clone();
+            let types = p.stream_types.clone();
+            tokio::spawn(async move {
+                loop {
+                    let s = tokio::select! {
+                        _ = shared.token.cancelled() => break,
+                        s = inbound.recv() => s,
+                    };
+                    let Some(mut s) = s else { break };
+                    let (shared, types, tx) = (shared.clone(), types.clone(), in_tx.clone());
+                    tokio::spawn(async move {
+                        let header = tokio::time::timeout(HEADER_WAIT, proto::read_msg(&mut s));
+                        let kind = match header.await {
+                            Ok(Ok(h)) => h.get("type").and_then(Value::as_str).map(str::to_owned),
+                            _ => None,
+                        };
+                        let taken = match kind {
+                            Some(kind) if types.contains(&kind) => tx
+                                .try_send(Incoming {
+                                    kind,
+                                    stream: boxed(Relay {
+                                        inner: s,
+                                        open: None,
+                                    }),
+                                })
+                                .is_ok(),
+                            _ => false,
+                        };
+                        if !taken {
+                            shared.refused_streams.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            });
+        }
         // The reader: a task, since a read is not cancel-safe.
         {
             let shared = shared.clone();
@@ -534,6 +609,23 @@ impl AgentLink {
         self.shared.open.load(Ordering::Relaxed)
     }
 
+    /// Streams of the agent that were refused: opened before its answer to
+    /// `hello`, of a type this connection does not take, or not taken.
+    pub fn refused_streams(&self) -> u64 {
+        self.shared.refused_streams.load(Ordering::Relaxed)
+    }
+
+    /// The streams the agent opens, of the types the connection was made
+    /// for. Given once; until it is taken, and when it is full, such a
+    /// stream is refused.
+    pub fn take_incoming(&self) -> Option<mpsc::Receiver<Incoming>> {
+        self.shared
+            .incoming
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
     /// Closes the connection and every stream on it.
     pub fn close(&self) {
         self.shared.token.cancel();
@@ -610,17 +702,16 @@ impl AgentLink {
         self.shared.open.fetch_add(1, Ordering::Relaxed);
         Ok(boxed(Relay {
             inner: s,
-            open: self.shared.open.clone(),
+            open: Some(self.shared.open.clone()),
         }))
     }
 }
 
 impl Drop for AgentLink {
     fn drop(&mut self) {
-        // The last holder of the link ends the connection.
-        if Arc::strong_count(&self.shared) <= 2 {
-            self.shared.token.cancel();
-        }
+        // The link is held once (behind an `Arc`): when it goes, the
+        // connection ends, and its tasks with it.
+        self.shared.token.cancel();
     }
 }
 

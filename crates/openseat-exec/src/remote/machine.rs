@@ -60,6 +60,46 @@ pub mod reason {
     }
 }
 
+/// What the Hub does with an error code of the agent (§4 "Messages"; this
+/// piece owns the list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentFault {
+    /// `agent.epoch_lower`: another Hub holds the instance with a higher
+    /// epoch. This one stands down and never asks again (C32); callers
+    /// get `instance.lost`.
+    Superseded,
+    /// The agent refuses for now, or refuses something this Hub may get
+    /// right later: counted as a refusal, retried with the back-off of
+    /// C52, and the instance is unreachable meanwhile.
+    Refusal,
+    /// The pod cannot do what it was made for: at a start, the pod is
+    /// deleted and the row closed with this reason of §6.
+    Ends(&'static str),
+}
+
+/// The list: each error code of the agent, and what follows from it.
+///
+/// | Code | When | The Hub |
+/// | --- | --- | --- |
+/// | `agent.epoch_lower` | `hello` | stands down for good |
+/// | `agent.wrong_instance` | `hello` | a refusal; the address is another pod's, the cluster is asked again |
+/// | `agent.version` | `hello` | a refusal; at a start `backend.runtime_unavailable` (the agent's image is of another release) |
+/// | `agent.bad_message` | any | a refusal; for `env` at a start `backend.runtime_unavailable` |
+/// | `agent.launcher_missing` | `env` | `backend.runtime_unavailable`: the launcher did not connect in the start timeout |
+/// | `agent.not_ready` | `env`, `stop` | a refusal: asked again |
+/// | `agent.finish_failed` | `finish` | the finishing's own failure, when it is built (§5) |
+///
+/// A code that is not in the list is a refusal.
+pub fn agent_fault(code: &str) -> AgentFault {
+    match code {
+        proto::ERR_EPOCH_LOWER => AgentFault::Superseded,
+        proto::ERR_LAUNCHER_MISSING | proto::ERR_VERSION => {
+            AgentFault::Ends(reason::RUNTIME_UNAVAILABLE)
+        }
+        _ => AgentFault::Refusal,
+    }
+}
+
 /// What the machine is configured with. The defaults are those of a real
 /// cluster; tests shorten the waits.
 #[derive(Clone, Debug)]
@@ -170,6 +210,9 @@ pub struct LinkStatus {
     /// How many connections have been accepted since the instance was
     /// taken: a renewal makes one.
     pub generation: u32,
+    /// The last signal the launcher could not send, as the agent passed it
+    /// on (C49): the workload may outlive a stop.
+    pub signal_refused: Option<String>,
 }
 
 #[derive(Default)]
@@ -181,6 +224,7 @@ struct ConnState {
     retry_at: Option<Instant>,
     superseded: bool,
     retiring: Vec<Arc<AgentLink>>,
+    signal_refused: Option<String>,
 }
 
 struct Conn {
@@ -234,6 +278,9 @@ struct Shared {
     root: CancellationToken,
     nudge: Notify,
     orphans: Mutex<HashMap<String, (String, Instant)>>,
+    /// Instances whose start is in this process's hands: only for these
+    /// may the environment still be on its way.
+    starting: Mutex<std::collections::HashSet<String>>,
     #[cfg_attr(not(feature = "host-pod"), allow(dead_code))]
     crash: Mutex<Option<CrashPoint>>,
     log_file: Box<dyn Fn(&InstanceId) -> PathBuf + Send + Sync>,
@@ -276,6 +323,7 @@ impl Remote {
                 root: root.clone(),
                 nudge: Notify::new(),
                 orphans: Mutex::new(HashMap::new()),
+                starting: Mutex::new(std::collections::HashSet::new()),
                 crash: Mutex::new(None),
                 log_file: Box::new(log_file),
             }),
@@ -338,6 +386,7 @@ impl Remote {
             open_connections: usize::from(alive.is_some())
                 + st.retiring.iter().filter(|l| !l.is_closed()).count(),
             generation: st.generation,
+            signal_refused: st.signal_refused.clone(),
         })
     }
 
@@ -692,7 +741,22 @@ impl Shared {
         match AgentLink::connect(params).await {
             Ok(link) => {
                 let link = Arc::new(link);
-                match self.accept(row, &link).await {
+                // An agent that was never handed the environment, found by
+                // a Hub that is not starting it: the Hub that was is gone
+                // and the environment with it, so the pod can never run
+                // its workload (C65 (5): `report.env_handed`).
+                let interrupted = link.report().get("env_handed").and_then(Value::as_bool)
+                    == Some(false)
+                    && !lock(&self.starting).contains(row.id.as_str());
+                let accepted = if interrupted {
+                    Err(AcceptFailure::Reason(format!(
+                        "{}: the Hub that began the start did not live to hand over the environment",
+                        reason::START_INTERRUPTED
+                    )))
+                } else {
+                    self.accept(row, &link).await
+                };
+                match accepted {
                     Ok(()) => {
                         let mut st = lock(&conn.state);
                         st.generation += 1;
@@ -720,8 +784,10 @@ impl Shared {
                         .await;
                     Err(Stop::Fatal)
                 }
-                LinkError::Agent { code, .. } if code == proto::ERR_EPOCH_LOWER => {
-                    lock(&conn.state).superseded = true;
+                LinkError::Agent { code, .. } if agent_fault(code) == AgentFault::Superseded => {
+                    let mut st = lock(&conn.state);
+                    st.superseded = true;
+                    st.last_error = Some(e.to_string());
                     Err(Stop::Fatal)
                 }
                 LinkError::Refused(_) | LinkError::Agent { .. } | LinkError::Identity(_) => {
@@ -937,35 +1003,77 @@ impl Shared {
         None
     }
 
+    /// What the agent says by itself on a connection (§4 "Messages"):
+    /// `ended` is a hint to look at the pod now (C31), `listener` ends the
+    /// instance (C62), `signal_refused` is kept for the operator (C49).
     fn watch_events(self: &Arc<Self>, row: &RemoteInstance, link: &Arc<AgentLink>) {
-        if !self.cfg.check_listeners {
-            return;
-        }
         let mut rx = link.events();
         let sh = self.clone();
         let id = row.id.clone();
         let link = link.clone();
         tokio::spawn(async move {
             loop {
-                tokio::select! {
+                let m = tokio::select! {
                     _ = link.closed() => break,
                     m = rx.recv() => match m {
-                        Ok(m) => {
-                            if m.get("type").and_then(Value::as_str) == Some("listener")
-                                && let Ok(Some(row)) = sh.records.get(&id).await
-                                && row.state != RemoteState::Closed
-                            {
-                                let why = format!("{}: {}", reason::LISTENER_EXPOSED, Value::Object(m));
-                                sh.fail(&row, &why).await;
-                                break;
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Ok(m) => m,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(_) => break,
                     },
+                };
+                match m.get("type").and_then(Value::as_str) {
+                    Some("listener") if sh.cfg.check_listeners => {
+                        if let Ok(Some(row)) = sh.records.get(&id).await
+                            && row.state != RemoteState::Closed
+                        {
+                            let why = format!("{}: {}", reason::LISTENER_EXPOSED, Value::Object(m));
+                            sh.fail(&row, &why).await;
+                            break;
+                        }
+                    }
+                    Some("ended") => sh.note_end(&id).await,
+                    Some("signal_refused") => {
+                        let text = Value::Object(m).to_string();
+                        tracing::warn!(
+                            instance = %id,
+                            refused = %text,
+                            "the launcher could not send a signal to its workload"
+                        );
+                        if let Some(c) = sh.conn(&id) {
+                            lock(&c.state).signal_refused = Some(text);
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
+    }
+
+    /// The agent's `ended` is a claim (C31): the pod's status is read, and
+    /// what the cluster says of the application's end is stored in the row
+    /// before anything deletes the pod.
+    async fn note_end(&self, id: &InstanceId) {
+        let name = super::cluster::pod_name(id.as_str());
+        for _ in 0..50 {
+            let Ok(Some(pod)) = self.cluster.get(&name).await else {
+                return;
+            };
+            if let Some(t) = pod.terminated {
+                if let Ok(Some(mut row)) = self.records.get(id).await
+                    && row.state != RemoteState::Closed
+                    && row.member_id == self.cfg.member_id
+                    && row.exit_code.is_none()
+                {
+                    row.exit_code = Some(t.code);
+                    row.exit_reason = Some(t.reason);
+                    let _ = self.records.update(&row).await;
+                }
+                return;
+            }
+            // The cluster sees the container's end a moment after the
+            // agent says it.
+            tokio::time::sleep(self.cfg.poll).await;
+        }
     }
 
     /// Brings the agent's trusted authorities to the Hub's set (C27): adds
@@ -1136,6 +1244,42 @@ enum AcceptFailure {
     Record(Error),
 }
 
+/// Marks an instance as being started by this process, for as long as the
+/// start runs.
+struct Starting {
+    sh: Arc<Shared>,
+    id: String,
+}
+
+impl Starting {
+    fn new(sh: &Arc<Shared>, id: &InstanceId) -> Starting {
+        lock(&sh.starting).insert(id.to_string());
+        Starting {
+            sh: sh.clone(),
+            id: id.to_string(),
+        }
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        lock(&self.sh.starting).remove(&self.id);
+    }
+}
+
+/// The reason of §6 for an `exec_failed` of the launcher, by its errno
+/// (C58, C65): an exec format error is the wrong platform's image, and
+/// `ESTART` and `ESTARTTIMEOUT` are the launcher's own start faults, not
+/// the image's. Any other errno is the command's: the instance exited at
+/// its start, as on every kind.
+pub fn exec_failure(errno: &str) -> Option<&'static str> {
+    match errno {
+        "ENOEXEC" => Some(reason::IMAGE_WRONG_PLATFORM),
+        "ESTART" | "ESTARTTIMEOUT" => Some(reason::RUNTIME_UNAVAILABLE),
+        _ => None,
+    }
+}
+
 fn random_hex() -> String {
     let mut b = [0u8; 16];
     let _ = rustix::rand::getrandom(&mut b, rustix::rand::GetRandomFlags::empty());
@@ -1236,6 +1380,7 @@ impl Remote {
                 format!("instance {id} exists: an id is used once"),
             ));
         }
+        let _starting = Starting::new(sh, &id);
         sh.crash_check(CrashPoint::AfterInsert)?;
         row.asked_at = Some(now_ms());
         if !sh.records.update(&row).await? {
@@ -1342,7 +1487,15 @@ impl Remote {
                         .await);
                 }
                 Err(LinkError::Agent { code, message }) => {
-                    return Err(unavailable(format!("the agent answered {code}: {message}")));
+                    let detail = format!("the agent answered {code}: {message}");
+                    return Err(match agent_fault(&code) {
+                        // Not ours to delete: a higher epoch holds it.
+                        AgentFault::Superseded => Error::new(ErrorCode::InstanceLost, detail),
+                        AgentFault::Ends(why) => sh.abort(&row, why, &detail).await,
+                        AgentFault::Refusal => {
+                            sh.abort(&row, reason::RUNTIME_UNAVAILABLE, &detail).await
+                        }
+                    });
                 }
                 Err(e) => {
                     if tokio::time::Instant::now() >= deadline {
@@ -1385,8 +1538,15 @@ impl Remote {
         match answer {
             Ok(m) if error_code(&m).is_none() => {}
             Ok(m) => {
-                let why = format!("{} {}", error_code(&m).unwrap_or(""), error_message(&m));
-                return Err(sh.abort(&fresh, reason::RUNTIME_UNAVAILABLE, &why).await);
+                let code = error_code(&m).unwrap_or("");
+                let detail = format!("the agent answered {code}: {}", error_message(&m));
+                return Err(match agent_fault(code) {
+                    AgentFault::Superseded => Error::new(ErrorCode::InstanceLost, detail),
+                    AgentFault::Ends(why) => sh.abort(&fresh, why, &detail).await,
+                    AgentFault::Refusal => {
+                        sh.abort(&fresh, reason::RUNTIME_UNAVAILABLE, &detail).await
+                    }
+                });
             }
             Err(e) => {
                 return Err(sh
@@ -1403,9 +1563,15 @@ impl Remote {
                 Ok(Ok(m)) => match m.get("type").and_then(Value::as_str) {
                     Some("started") | Some("ended") => break,
                     Some("exec_failed") => {
-                        let detail = format!("exec failed: {}", Value::Object(m));
-                        sh.end_pod(&fresh, reason::STOPPED, None).await.ok();
-                        return Err(Error::new(ErrorCode::InstanceExitedAtStart, detail));
+                        let errno = m.get("errno").and_then(Value::as_str).unwrap_or("");
+                        let detail = format!("exec failed: {}", Value::Object(m.clone()));
+                        return Err(match exec_failure(errno) {
+                            Some(why) => sh.abort(&fresh, why, &detail).await,
+                            None => {
+                                sh.end_pod(&fresh, reason::STOPPED, None).await.ok();
+                                Error::new(ErrorCode::InstanceExitedAtStart, detail)
+                            }
+                        });
                     }
                     _ => {}
                 },
@@ -1731,5 +1897,62 @@ impl Shared {
             .delete_ended(now_ms() - self.cfg.keep_closed.as_millis() as i64)
             .await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_error_code_of_the_agent_has_its_consequence() {
+        assert_eq!(agent_fault(proto::ERR_EPOCH_LOWER), AgentFault::Superseded);
+        assert_eq!(
+            agent_fault(proto::ERR_LAUNCHER_MISSING),
+            AgentFault::Ends(reason::RUNTIME_UNAVAILABLE)
+        );
+        assert_eq!(
+            agent_fault(proto::ERR_VERSION),
+            AgentFault::Ends(reason::RUNTIME_UNAVAILABLE)
+        );
+        for code in [
+            proto::ERR_WRONG_INSTANCE,
+            proto::ERR_BAD_MESSAGE,
+            proto::ERR_NOT_READY,
+            proto::ERR_FINISH_FAILED,
+            "agent.something_new",
+        ] {
+            assert_eq!(agent_fault(code), AgentFault::Refusal, "{code}");
+        }
+    }
+
+    #[test]
+    fn an_exec_format_error_is_the_wrong_platform_and_a_start_fault_is_the_runtimes() {
+        assert_eq!(exec_failure("ENOEXEC"), Some(reason::IMAGE_WRONG_PLATFORM));
+        assert_eq!(exec_failure("ESTART"), Some(reason::RUNTIME_UNAVAILABLE));
+        assert_eq!(
+            exec_failure("ESTARTTIMEOUT"),
+            Some(reason::RUNTIME_UNAVAILABLE)
+        );
+        assert_eq!(exec_failure("ENOENT"), None);
+        assert_eq!(exec_failure("EACCES"), None);
+    }
+
+    #[test]
+    fn only_an_exposed_listener_counts_as_a_crash() {
+        assert!(reason::counts_as_crash(reason::LISTENER_EXPOSED));
+        for r in [
+            reason::NO_CAPACITY,
+            reason::IMAGE_MISSING,
+            reason::FORBIDDEN,
+            reason::POD_MUTATED,
+            reason::IMAGE_WRONG_PLATFORM,
+            reason::VOLUME_MISMATCH,
+            reason::RUNTIME_UNAVAILABLE,
+            reason::POD_EVICTED,
+            reason::START_INTERRUPTED,
+        ] {
+            assert!(!reason::counts_as_crash(r), "{r}");
+        }
     }
 }

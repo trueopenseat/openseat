@@ -97,7 +97,8 @@ async fn the_three_steps_follow_what_the_database_records() {
         .mode();
     assert_eq!(mode & 0o777, 0o600);
     // Repeating step 1 changes nothing.
-    hub.operator(&["rotate-keys", "--agent-authority", "1"]).ok();
+    hub.operator(&["rotate-keys", "--agent-authority", "1"])
+        .ok();
     assert_eq!(set_of(&hub).entries()[1].fingerprint(), new);
 
     // An open instance that has not confirmed: step 2 refuses, naming it;
@@ -110,11 +111,17 @@ async fn the_three_steps_follow_what_the_database_records() {
     let out = hub
         .operator(&["rotate-keys", "--agent-authority", "2"])
         .all();
-    assert!(out.contains("step 2 is refused") && out.contains(id.as_str()), "{out}");
+    assert!(
+        out.contains("step 2 is refused") && out.contains(id.as_str()),
+        "{out}"
+    );
     let out = hub
         .operator(&["rotate-keys", "--agent-authority", "2", "--replace"])
         .all();
-    assert!(out.contains(id.as_str()) && out.contains("no cluster client"), "{out}");
+    assert!(
+        out.contains(id.as_str()) && out.contains("no cluster client"),
+        "{out}"
+    );
     assert_eq!(set_of(&hub).signing_index(), 0, "nothing changed");
 
     // It confirmed: step 2 signs with the new authority.
@@ -123,7 +130,8 @@ async fn the_three_steps_follow_what_the_database_records() {
     r.owner_epoch = 5;
     assert!(store.update_remote_instance(&r).await.unwrap());
     drop(store);
-    hub.operator(&["rotate-keys", "--agent-authority", "2"]).ok();
+    hub.operator(&["rotate-keys", "--agent-authority", "2"])
+        .ok();
     let set = set_of(&hub);
     assert_eq!(set.signing().fingerprint(), new);
     assert_eq!(set.entries().len(), 2);
@@ -132,13 +140,17 @@ async fn the_three_steps_follow_what_the_database_records() {
     let out = hub
         .operator(&["rotate-keys", "--agent-authority", "3"])
         .all();
-    assert!(out.contains("step 3 is refused") && out.contains(id.as_str()), "{out}");
+    assert!(
+        out.contains("step 3 is refused") && out.contains(id.as_str()),
+        "{out}"
+    );
     assert_eq!(set_of(&hub).entries().len(), 2);
     let store = store_of(&hub.config_path()).await;
     r.authority = Some(new.clone());
     assert!(store.update_remote_instance(&r).await.unwrap());
     drop(store);
-    hub.operator(&["rotate-keys", "--agent-authority", "3"]).ok();
+    hub.operator(&["rotate-keys", "--agent-authority", "3"])
+        .ok();
     let set = set_of(&hub);
     assert_eq!(set.entries().len(), 1);
     assert_eq!(set.signing().fingerprint(), new);
@@ -147,7 +159,8 @@ async fn the_three_steps_follow_what_the_database_records() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compromised_makes_a_new_authority_and_drops_the_old_when_nothing_is_open() {
     let hub = offline();
-    hub.operator(&["rotate-keys", "--agent-authority", "1"]).ok();
+    hub.operator(&["rotate-keys", "--agent-authority", "1"])
+        .ok();
     let before = set_of(&hub).entries()[0].fingerprint().to_owned();
     let out = hub.operator(&["rotate-keys", "--compromised"]).ok();
     assert!(out.stdout.contains("Step 3"), "{}", out.all());
@@ -162,14 +175,18 @@ async fn compromised_makes_a_new_authority_and_drops_the_old_when_nothing_is_ope
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compromised_with_open_instances_needs_the_cluster_to_restart_them() {
     let hub = offline();
-    hub.operator(&["rotate-keys", "--agent-authority", "1"]).ok();
+    hub.operator(&["rotate-keys", "--agent-authority", "1"])
+        .ok();
     let id = InstanceId::new();
     let store = store_of(&hub.config_path()).await;
     assert!(store.insert_remote_instance(&row(&id)).await.unwrap());
     drop(store);
     let before = set_of(&hub);
     let out = hub.operator(&["rotate-keys", "--compromised"]).all();
-    assert!(out.contains(id.as_str()) && out.contains("no cluster client"), "{out}");
+    assert!(
+        out.contains(id.as_str()) && out.contains("no cluster client"),
+        "{out}"
+    );
     // The steps that were allowed are kept, as a step run again would
     // find them.
     assert!(set_of(&hub).entries().len() >= before.entries().len());
