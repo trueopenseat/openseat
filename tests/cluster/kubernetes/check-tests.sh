@@ -761,19 +761,22 @@ else
             "this run is the control run of the network probe"
         fails "check fails with the network policies removed"
         control=$(printf '%s\n' "$out" | grep -m1 'control run of the network probe')
-        # What does not open with no policy at all is an address nothing
-        # listens on (an excluded range of the chart that this cluster
-        # does not use): check says that it cannot judge that one with the
-        # rules in force either. What a control run must show is that the
-        # rest opened and that every connection was judged.
+        tried=$(printf '%s\n' "$out" | grep -m1 'the probe pods tried ')
+        total=$(printf '%s\n' "$tried" | sed -n 's/.*tried \([0-9][0-9]*\) connection.*/\1/p')
+        opened=$(printf '%s\n' "$tried" | sed -n 's/.* \([0-9][0-9]*\) opened,.*/\1/p')
+        # A control run shows every connection the probe tried opening,
+        # and none that did not open or could not be judged: one that
+        # does not open with no policy at all is one the probe cannot
+        # judge with the rules in force either, and is a fault here.
         case "$control" in
-            *" 0 did not open and 0 could not be judged"*) ok "in the control run every connection opened" ;;
-            *" 0 opened,"*) bad "in the control run the connections opened" "$(first_line "$control")" ;;
-            *" opened, "*" did not open and 0 could not be judged"*"cannot judge"*)
-                ok "in the control run the connections opened, but for those check says it cannot judge"
-                echo "INFO $(first_line "$control")"
+            *" 0 did not open and 0 could not be judged"*)
+                if [ -n "$total" ] && [ "$total" -gt 0 ] && [ "$opened" = "$total" ]; then
+                    ok "in the control run every connection the probe tried opened ($opened of $total)"
+                else
+                    bad "in the control run every connection the probe tried opened" "$(first_line "$tried")"
+                fi
                 ;;
-            *) bad "in the control run every connection opened" "$(first_line "$control")" ;;
+            *) bad "in the control run every connection the probe tried opened" "$(first_line "$control")" ;;
         esac
         for policy in $policies; do
             put_back "the network policies are put back"
