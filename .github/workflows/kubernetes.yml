@@ -11,10 +11,16 @@ name: kubernetes
 # Never on a push: it builds two images and takes about an hour. It is
 # started by hand, and once a week.
 #
-# NOT RUN YET: this workflow was written without a repository to run it
-# in, and run-all.sh itself has not run to its end on a cluster (see its
-# head). Read its first run with care. What it leaves open: arm64, a
-# second node, a second network plug-in.
+# run-all.sh has run to its end on a one-node k3s cluster of the same
+# version (x86_64) with these steps done by hand; this workflow itself has
+# not run in a repository yet. What it leaves open: arm64, a second node,
+# a second network plug-in.
+#
+# Everything it fetches is pinned: the actions by commit (the tag in a
+# comment), helm by a release archive checked against its published
+# sha256, and k3s by INSTALL_K3S_VERSION with the install script of that
+# same tag, checked against its sha256. To move one, change the version
+# and its checksum together.
 
 on:
   workflow_dispatch:
@@ -40,16 +46,25 @@ jobs:
     timeout-minutes: 150
     env:
       CARGO_INCREMENTAL: "0"
+      HELM_VERSION: v3.19.0
+      # sha256 of helm-${HELM_VERSION}-linux-amd64.tar.gz, as published
+      # beside it (<archive URL>.sha256sum).
+      HELM_SHA256: a7f81ce08007091b86d8bd696eb4d86b8d0f2e1b9f6c714be62f82f96a594496
+      INSTALL_K3S_VERSION: v1.37.3+k3s1
+      # sha256 of install.sh at the tag of INSTALL_K3S_VERSION.
+      K3S_INSTALL_SHA256: ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b
+      # The exported directory of the shared volume, on this machine.
+      EXPORT_DIR: /export/openseat
       KUBECONFIG: /etc/rancher/k3s/k3s.yaml
       # A scheduled run has no inputs.
       OPENSEAT_TEST_STAGES: ${{ inputs.stages }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # A kubelet that is short of disk removes the imported images and
       # evicts pods: the harness needs more than 15% of the disk free.
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
           save-if: false
@@ -57,21 +72,29 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nfs-kernel-server apparmor-utils podman jq
-          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | sudo bash
+          archive="helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" "https://get.helm.sh/$archive"
+          echo "$HELM_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" linux-amd64/helm
+          sudo install -m 0755 "$RUNNER_TEMP/linux-amd64/helm" /usr/local/bin/helm
+          helm version --short
       # The export of the shared volume: this machine, to itself, without
       # root squashing (docs/kubernetes.md, "Storage").
       - name: Export a directory
         run: |
           address=$(hostname -I | awk '{ print $1 }')
-          sudo install -d -m 0755 /srv/openseat-nfs
-          echo "/srv/openseat-nfs $address(rw,sync,no_subtree_check,no_root_squash)" | sudo tee /etc/exports.d/openseat.exports
+          sudo install -d -m 0755 "$EXPORT_DIR"
+          echo "$EXPORT_DIR $address(rw,sync,no_subtree_check,no_root_squash)" | sudo tee /etc/exports.d/openseat.exports
           sudo exportfs -ra
           echo "OPENSEAT_TEST_NFS_SERVER=$address" >> "$GITHUB_ENV"
-          echo "OPENSEAT_TEST_NFS_EXPORT=/srv/openseat-nfs" >> "$GITHUB_ENV"
+          echo "OPENSEAT_TEST_NFS_EXPORT=$EXPORT_DIR" >> "$GITHUB_ENV"
       # One node; its own network-policy controller enforces the rules.
       - name: Install k3s
         run: |
-          curl -sfL https://get.k3s.io | sudo sh -s - --write-kubeconfig-mode 644
+          tag=$(printf '%s' "$INSTALL_K3S_VERSION" | sed 's/+/%2B/')
+          curl -fsSL -o "$RUNNER_TEMP/k3s-install.sh" "https://raw.githubusercontent.com/k3s-io/k3s/$tag/install.sh"
+          echo "$K3S_INSTALL_SHA256  $RUNNER_TEMP/k3s-install.sh" | sha256sum --check --strict
+          sudo INSTALL_K3S_VERSION="$INSTALL_K3S_VERSION" sh "$RUNNER_TEMP/k3s-install.sh" --write-kubeconfig-mode 644
           for _ in $(seq 1 60); do
             sudo k3s kubectl get nodes 2>/dev/null | grep -q ' Ready ' && break
             sleep 5
@@ -104,7 +127,7 @@ jobs:
           sudo k3s kubectl get pods -A -o wide > pods.txt || true
           sudo k3s kubectl get events -A --sort-by=.lastTimestamp | tail -n 300 > events.txt || true
           sudo journalctl --no-pager --unit=k3s | tail -n 3000 > k3s.txt || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: kubernetes-harness

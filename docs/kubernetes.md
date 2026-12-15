@@ -1497,7 +1497,7 @@ export OPENSEAT_TEST_HUB_IMAGE=$(awk '/^hub, in k3s:/ { print $NF }' images.txt)
 export OPENSEAT_TEST_CONTENT_IMAGE=$(tests/cluster/kubernetes/import-image.sh \
     tests/images/podman-test.Containerfile tests/images localhost/openseat-content/python | tail -n 1)
 export OPENSEAT_TEST_NFS_SERVER=192.0.2.10        # the address the node mounts from
-export OPENSEAT_TEST_NFS_EXPORT=/srv/openseat-nfs # the exported directory, on this machine
+export OPENSEAT_TEST_NFS_EXPORT=/export/openseat # the exported directory, on this machine
 cargo build -p openseat-cli
 OPENSEAT_TEST_CLI=$PWD/target/debug/openseat tests/cluster/kubernetes/run-all.sh
 ```
