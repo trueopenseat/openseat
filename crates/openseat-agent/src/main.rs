@@ -1,4 +1,13 @@
 //! `openseat-agent`: the agent of a content pod (stage 6, piece 6.1-A1).
+//!
+//! ```text
+//! openseat-agent --instance <id> --nonce <value> --installation <id> --authority <pem>... ...
+//! openseat-agent [--launcher-source <path>] --copy-launcher <destination>
+//! ```
+//!
+//! The second form is what the pod's first container runs: it copies the
+//! launcher from the agent's image into the pod's shared directory and
+//! ends (`openseat_agent::copy`).
 
 use clap::Parser;
 use openseat_agent::{AgentConfig, make_not_dumpable, start};
@@ -52,6 +61,12 @@ async fn main() -> ExitCode {
     if let Err(e) = make_not_dumpable() {
         eprintln!("openseat-agent: cannot make itself not dumpable: {e}");
         return ExitCode::from(70);
+    }
+    // The pod's first container: copy the launcher, and end. Only the
+    // first argument chooses that mode.
+    let words: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if openseat_agent::copy::is_copy_request(&words) {
+        return ExitCode::from(openseat_agent::copy::run(&words));
     }
     let a = Args::parse();
     let mut cfg = AgentConfig::new(&a.instance, &a.nonce, &a.installation, a.authorities);

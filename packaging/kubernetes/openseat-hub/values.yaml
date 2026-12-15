@@ -25,8 +25,9 @@ hub:
   replicas: 1
 
   image:
-    # The Hub's image. By digest where you can: set `digest` (sha256:...)
-    # and it wins over `tag`.
+    # The Hub's image, built from packaging/kubernetes/hub/Containerfile
+    # (packaging/kubernetes/build-images.sh). By digest where you can: set
+    # `digest` (sha256:...) and it wins over `tag`.
     repository: ""
     tag: ""
     digest: ""
@@ -127,7 +128,9 @@ content:
   # The claim of the shared volume in the content namespace
   # (`volume_claim`).
   volumeClaim: openseat-data
-  # The image of the agent and the launcher, by digest (required).
+  # The image of the agent and the launcher, by digest (required). It is
+  # built from packaging/kubernetes/agent/Containerfile
+  # (packaging/kubernetes/build-images.sh).
   agentImage: ""
   architecture: amd64
   # The most instances, builds and runs, and the most memory (the sum of
