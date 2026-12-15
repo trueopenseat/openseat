@@ -70,8 +70,43 @@ fn names(value: &Value, pointer: &str) -> Vec<String> {
         .collect()
 }
 
+/// The phrases with which a kubelet or a runtime refuses an AppArmor
+/// profile, in lower case:
+///
+/// * the kubelet's admission: `Cannot enforce AppArmor: profile "x" is not
+///   loaded`;
+/// * containerd: `failed to generate apparmor spec opts: apparmor profile
+///   not found x`;
+/// * CRI-O and the OCI runtimes: `apparmor profile x ...`, `apparmor
+///   failed to apply profile`, `AppArmor is not enabled on this host`.
+///
+/// The bare word is not enough: an image may be named `apparmor-tools`,
+/// and the text of its failed pull then holds the word. Every phrase here
+/// has a space in it, which an image's reference cannot have.
+const APPARMOR_PHRASES: [&str; 5] = [
+    "cannot enforce apparmor",
+    "apparmor profile",
+    "apparmor spec",
+    "apparmor failed",
+    "apparmor is not",
+];
+
 fn mentions_apparmor(message: &str) -> bool {
-    message.to_ascii_lowercase().contains("apparmor")
+    let lower = message.to_ascii_lowercase();
+    APPARMOR_PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// Whether an event's message is about an image that was not pulled, in
+/// the kubelet's words (U-E8): `Failed to pull image "x": ...`, `Error:
+/// ErrImagePull`, `Error: ImagePullBackOff`, `Back-off pulling image "x"`.
+fn mentions_pull(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("failed to pull image")
+        || lower.contains("pulling image")
+        || lower.contains("errimagepull")
+        || lower.contains("imagepullbackoff")
+        || lower.contains("errimageneverpull")
+        || lower.contains("invalidimagename")
 }
 
 /// The kubelet's or the runtime's refusal of the pod's AppArmor profile,
@@ -167,13 +202,22 @@ pub fn failure_of(object: &Value) -> Option<PodFailure> {
     }
     if why == "Evicted" {
         // The kubelet evicts for the node's sake ("The node was low on
-        // resource") and for the pod's own excess ("... exceeds the
-        // limit", "exceeded its local ephemeral storage limit").
-        return Some(if message.contains("exceed") {
-            PodFailure::OverOwnLimit(say())
-        } else {
-            PodFailure::Evicted(say())
-        });
+        // resource: ...") and for the pod's own excess ("... exceeds the
+        // limit", "exceeded its local ephemeral storage limit"). The
+        // node's case is looked for first: its text goes on to name a
+        // container and what it used, and may say that this "exceeds its
+        // request", which is no excess over a limit.
+        return Some(
+            if message.contains("The node was low on resource")
+                || message.contains("The node had condition")
+            {
+                PodFailure::Evicted(say())
+            } else if message.contains("exceed") {
+                PodFailure::OverOwnLimit(say())
+            } else {
+                PodFailure::Evicted(say())
+            },
+        );
     }
     if matches!(
         why,
@@ -339,15 +383,22 @@ pub fn waiting_of_events(object: &Value, events: &[PodEvent]) -> Option<Waiting>
             "FailedMount" | "FailedAttachVolume" | "FailedMapVolume" => {
                 return Some(Waiting::Volume(message.clone()));
             }
-            "Failed" | "BackOff" | "ErrImagePull" | "ErrImageNeverPull" | "InspectFailed" => {
+            // A pull that failed is tested first: its text holds the
+            // image's name, which may hold any word.
+            "ErrImagePull" | "ErrImageNeverPull" | "InspectFailed" => {
+                return Some(Waiting::ImagePull(message.clone()));
+            }
+            "Failed" | "BackOff" => {
+                if mentions_pull(message) {
+                    return Some(Waiting::ImagePull(message.clone()));
+                }
                 if mentions_apparmor(message) {
                     return Some(Waiting::Runtime(apparmor_refusal(object, message)));
                 }
                 if message.contains("subPath") {
                     return Some(Waiting::Volume(message.clone()));
                 }
-                let lower = message.to_ascii_lowercase();
-                if lower.contains("pull") || lower.contains("image") {
+                if message.to_ascii_lowercase().contains("image") {
                     return Some(Waiting::ImagePull(message.clone()));
                 }
             }
