@@ -8,6 +8,78 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The Helm chart (stage 6, piece 6.1-E; C3, C14, C15, C42, C47, C49, C50, C54, C56, C57, C61, C62, C65)
+
+- New chart `packaging/kubernetes/openseat-hub`: the Hub as a StatefulSet
+  (one replica; its own block volume for what is not shared; an `emptyDir`
+  runtime directory; the pod's name, namespace and UID through the downward
+  API; readiness on `/.openseat-hub/serving`), the content namespace with
+  the `restricted` Pod Security level and the labels against mesh
+  injection, the Hub's service account with the rights of C42 and no more,
+  and the claims (two persistent volumes on one NFS export, mounted
+  `vers=4.2,hard,nosuid,nodev`, or claims you make).
+- The admission rules of the content namespace are built-in
+  `ValidatingAdmissionPolicy` objects, one validation per rule so that a
+  refusal names it: user ids in the space and build ranges, the volume's
+  group only, images by digest (the agent's, an allowed repository prefix
+  ending in `/`, or an exact list), no service account token, no volume but
+  `emptyDir` and the claim, the claim only by `subPath` under the prefixes of
+  the layout, no secret in the environment, the configured AppArmor profile
+  only (pod and container level, no annotation), no `shareProcessNamespace`,
+  no `fsGroup` or `fsGroupChangePolicy`, no `hostUsers: false`, and, as a
+  policy of its own on `pods/ephemeralcontainers`, no ephemeral container
+  even for an administrator.
+- For NFS without root squashing (C54): a cluster-wide rule that refuses a
+  pod in any namespace with an inline `nfs` volume (or a CSI volume with a
+  `server` attribute) naming the shared volume's server, and a persistent
+  volume naming it other than the chart's two.
+- Network policies: only the Hub's pods in, to the agent's port, nothing out;
+  pods labelled `open` reach the name service and every address but the
+  operator's excluded ranges.
+- The AppArmor profile `openseat-content-1`, versioned, in the chart (a
+  ConfigMap of its text) and `packaging/kubernetes/load-apparmor-profile.sh`
+  to load it on a node and label the node; `cargo xtask` tests keep the
+  chart's copy equal to the packaging file.
+- `tests/cluster/kubernetes/chart-tests.sh`: installs the chart into a pair
+  of test namespaces on a real cluster and shows one `PASS`, `FAIL` or `SKIP`
+  line for each item of the proof, then a summary; it removes what it made.
+  It has run on a single-node k3s 1.37.3 cluster with AppArmor and on a
+  Kubernetes 1.37.4 API server and controller manager.
+- `docs/kubernetes.md`: installing; NFS without root squashing and its
+  preconditions, with the firewall rule that drops forwarded traffic to the
+  server; the agent's CPU; what the network rules do not cover; loading the
+  profile and labelling the nodes.
+- The NFS rule is an allow-list: every inline NFS volume, NFS persistent
+  volume and NFS-CSI volume is refused except the chart's two and what
+  `nfsGuard.allowedOtherServers` and `nfsGuard.allowedVolumes` name. The mount
+  rule admits one exact sub-path form for each directory of the layout.
+  More rules: `runAsGroup`, the seccomp profile, host namespaces and
+  privileges, `supplementalGroupsPolicy`, no runtime class.
+- `nfsGuard.sharedVolumes`: the operator's own persistent volumes on the
+  shared volume's export (`storage.mode: existing`) are admitted only with a
+  `claimRef` that names the content namespace's claim or the Hub's, when
+  made and at every update, as the chart's own two are.
+  `nfsGuard.allowedVolumes` still admits by name alone and is for volumes
+  on other servers only; a name in both lists is refused.
+- `hub.requireRestrictedNamespace` (on by default): the chart refuses to
+  install or upgrade the Hub into an existing namespace without the label
+  `pod-security.kubernetes.io/enforce=restricted`, which only the operator
+  can set. In `content.subPathPattern` one path component is now written
+  `{name}`, not `N`.
+- `chart-tests.sh` also shows the shared volumes' `claimRef` cases (none,
+  another namespace's, re-pointed by an update, the right ones), the shape
+  of the Hub's own network policy and the namespace check;
+  `docs/kubernetes.md` says what `hub.networkPolicy.ingressNamespace` must
+  be with another ingress controller, that other NFS-capable CSI drivers
+  must be added to `nfsGuard.csiDrivers`, and two more lines of the layout
+  contract (`envs/<key>`, a run's `work` and `output`).
+- The Hub's checks of a data directory against a PostgreSQL database look
+  for the SQLite file where `state_dir` puts it, not only in `data_dir`.
+- `openseat-types`: `[server] state_dir` (where `hub.db` is; default
+  `data_dir`), and the `kubernetes` entry's `apparmor_profile` (default
+  `openseat-content-1`) and `agent_cpu_limit` (a Kubernetes quantity of at
+  least one CPU), parsed and checked.
+
 ### The agent's network side (stage 6, piece 6.1-A1; C27, C28, C32, C49, C51, C52, C53, C55, C62)
 
 - New crate `openseat-agent`: the agent of a content pod, as a library and

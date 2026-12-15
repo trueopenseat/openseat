@@ -23,6 +23,9 @@ trusted_proxies = []
 # routes by the Host header alone.
 forwarded_host = true
 data_dir = "/var/lib/openseat"
+# Where the SQLite file hub.db is kept; by default data_dir. On Kubernetes it
+# is the Hub's own block volume, never the shared one.
+# state_dir = "/var/lib/openseat-state"
 keys_dir = "/etc/openseat/keys"
 # Development only: set cookies over plain HTTP.
 allow_insecure_cookies = false

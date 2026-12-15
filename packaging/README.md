@@ -308,6 +308,14 @@ and a run without one is not started again by itself.
 | `hub.toml.example` | `/usr/share/openseat/` | Copied to `/etc/openseat/hub.toml` (`root:openseat`, 0640) at first installation. Not under `/usr/share/doc`, which an installation may leave out (container images do). |
 | `deb/control`, `deb/conffiles`, `deb/postinst`, `deb/prerm`, `deb/postrm` | package metadata | `postinst` loads the AppArmor profile where AppArmor is enabled, enables both units and starts the socket, not the Hub. `prerm` stops the Hub, the helper and every unit they started. `postrm` unloads the profile on removal, reloads systemd, and removes `/run/openseat-helper` and `/run/openseat-pam` (with the lock files of `openseat-pam` and the sockets, if still there; a directory that holds anything else is left and named). When it is replaced by a version without `openseat-pam` (on the way back to a package from before stage 3c), its `postrm upgrade` stops `openseat-pam.socket` and removes `/run/openseat-pam` the same way, since that version would never remove it. Data, keys, configuration and the user are kept, on purge too. |
 
+The `kubernetes` kind has its own files in `packaging/kubernetes/`, none
+installed by the Debian package: the Helm chart `openseat-hub`, the AppArmor
+profile `openseat-content-1.apparmor` (the chart carries a copy, which a
+test keeps equal) and `load-apparmor-profile.sh`, which loads it on a node
+and labels the node. They are described in
+[kubernetes.md](../docs/kubernetes.md); the chart's test for a real cluster
+is `tests/cluster/kubernetes/chart-tests.sh`.
+
 The `podman` kind changes neither `openseat.tmpfiles` nor
 `openseat.sysusers`: the package makes no user, group or directory for it
 (C88). Its user, group, directories and drop-ins are made by the set-up
