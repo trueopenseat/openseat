@@ -457,7 +457,8 @@ impl PodRunner {
             authorities: self.creds.authorities().get().pems(),
             uid: pod.uid,
             command: self.command(pod),
-            workdir: PathBuf::from("/"),
+            // The pod's own writable directory.
+            workdir: PathBuf::from("/tmp"),
             app_socket: self.layout.instance_socket(id),
             run_dir: self.layout.instance_run_dir(id),
             log_dir: log.clone(),
@@ -538,7 +539,13 @@ impl PodRunner {
                 }));
             }
             #[cfg(feature = "host-pod")]
-            Shape::Host { .. } => {}
+            Shape::Host { .. } => {
+                // A process of this host runs as the tests do.
+                let own = rustix::process::getuid().as_raw();
+                plan.uid = own;
+                plan.shape.uid = own;
+                plan.expected.uid = Some(own);
+            }
         }
         Ok((plan, dirs))
     }
@@ -674,6 +681,17 @@ impl PodRunner {
         if let Some(fault) = fault {
             self.abandon(&name, Some(&uid), &dirs, id).await;
             return Err(fault);
+        }
+        // The pod as it is now, not as the create call answered: a
+        // change made right after admission shows only in a later look.
+        match self.cluster.get(&name).await {
+            Ok(Some(p)) => last = p,
+            Ok(None) => {
+                self.abandon(&name, Some(&uid), &dirs, id).await;
+                return Err(ProbeFault::new(reason::POD_GONE, "the pod disappeared"));
+            }
+            // It is read again before the workload is started.
+            Err(_) => {}
         }
         if let Some(differs) = self.differs(&sent, &last, &uid) {
             self.abandon(&name, Some(&uid), &dirs, id).await;

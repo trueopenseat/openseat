@@ -78,6 +78,36 @@ pub fn selftest_args(image: &ImageConfig) -> Vec<String> {
     args
 }
 
+/// How the kernel's refusal of a program of another architecture reads.
+const EXEC_FORMAT: &str = "exec format error";
+
+/// Whether a text names an exec format error.
+fn names_exec_format(text: &str) -> bool {
+    text.to_ascii_lowercase().contains(EXEC_FORMAT)
+}
+
+/// Whether a self-test's answer shows a program of the image that the
+/// kernel would not execute for its format (C58): the image is built for
+/// another architecture than the node's.
+pub fn exec_format_refused(answers: &[serde_json::Value]) -> bool {
+    answers.iter().any(|answer| {
+        ["interpreters", "tools"].iter().any(|key| {
+            answer
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|result| {
+                    result.get("ran").and_then(serde_json::Value::as_bool) == Some(false)
+                        && result
+                            .get("error")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(names_exec_format)
+                })
+        })
+    })
+}
+
 impl Images {
     pub fn new(
         configured: Vec<ImageConfig>,
@@ -185,6 +215,20 @@ impl Images {
             .collect()
     }
 
+    /// C58: an image whose programs the node cannot execute.
+    fn wrong_platform(&self, id: Option<String>) -> Examined {
+        Examined {
+            id,
+            verdict: Err(format!(
+                "{}: the image is not built for `{}`: a command of it could not be executed \
+                 there (exec format error)",
+                reason::IMAGE_WRONG_PLATFORM,
+                self.architecture
+            )),
+            undecided: false,
+        }
+    }
+
     /// Runs the check pod of one image.
     async fn examine_one(&self, image: &ImageConfig) -> Examined {
         let undecided = |why: String| Examined {
@@ -207,6 +251,10 @@ impl Images {
                         verdict: Err(fault.to_string()),
                         undecided: false,
                     },
+                    // The launcher itself is a program of the node's
+                    // architecture, and an image of another may not let
+                    // even it start: the runtime says so.
+                    _ if names_exec_format(&fault.detail) => self.wrong_platform(None),
                     _ => undecided(format!("its check pod did not run: {fault}")),
                 };
             }
@@ -220,18 +268,13 @@ impl Images {
         }
         if let Some(fault) = &run.fault {
             return match fault.reason {
-                reason::IMAGE_WRONG_PLATFORM => Examined {
-                    id: run.image_id.clone(),
-                    verdict: Err(format!(
-                        "{}: the image is not built for `{}`: the launcher could not execute \
-                         a command in it (exec format error)",
-                        reason::IMAGE_WRONG_PLATFORM,
-                        self.architecture
-                    )),
-                    undecided: false,
-                },
+                reason::IMAGE_WRONG_PLATFORM => self.wrong_platform(run.image_id.clone()),
+                _ if names_exec_format(&fault.detail) => self.wrong_platform(run.image_id.clone()),
                 _ => undecided(format!("its check pod gave no answer: {fault}")),
             };
+        }
+        if exec_format_refused(&run.answers) {
+            return self.wrong_platform(run.image_id.clone());
         }
         let Some(id) = run.image_id.clone() else {
             // C58 (a): a runtime whose `image` field is not the config

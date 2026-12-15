@@ -3074,6 +3074,11 @@ impl Shared {
             if known.contains(&pod.name) || self.cfg.sweep_start.left.contains(&pod.uid) {
                 continue;
             }
+            // A check pod has no row by design (C46): the kind's own
+            // housekeeping deletes one that is past its time.
+            if crate::kubernetes::probes::is_check_pod(pod) {
+                continue;
+            }
             // A row of another state of ours is not an orphan's.
             let old = now_ms() - pod.created_ms > self.cfg.orphan_age.as_millis() as i64;
             if !old {

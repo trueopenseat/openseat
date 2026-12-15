@@ -2084,7 +2084,7 @@ impl Facts for KubeFacts {
             authorities: Vec::new(),
             uid,
             command: vec!["probe".to_owned()],
-            workdir: "/".into(),
+            workdir: "/tmp".into(),
             app_socket: self.layout.instance_socket(&id),
             run_dir: self.layout.instance_run_dir(&id),
             log_dir: log.clone(),

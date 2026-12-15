@@ -155,6 +155,11 @@ impl HostPodCluster {
         }
     }
 
+    /// The launcher's program: what a pod's workload is started by.
+    pub fn shim(&self) -> &Path {
+        &self.shim
+    }
+
     /// The cluster with the binaries found as [`find_binary`] does.
     pub fn from_env() -> Option<HostPodCluster> {
         Some(HostPodCluster::new(
