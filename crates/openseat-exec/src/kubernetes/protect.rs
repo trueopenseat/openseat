@@ -2417,9 +2417,19 @@ pub const BUILDS_ARE_THE_CLUSTERS: &str = "a build's pods are the cluster's, not
      anew ends the pods a build left and discards its tree, the deployment fails, and it can \
      be repeated";
 
-/// What `survives_hub_restart` is derived from for runs.
-pub const RUNS_WOULD_BE: &str = "a run's pod is the cluster's, not a child of the Hub; this \
-     version makes no pod for a run, and the kind refuses one itself";
+/// What `survives_hub_restart` is derived from for runs (C36, C34): a
+/// run's pod is the cluster's, so a Hub that stops does not end it.
+/// Before piece 6.3-B a run has no moving deadline: one whose holder is
+/// lost is `may_still_run`, is not retried by itself, and is taken over
+/// when its agent answers a new holder. That is the column's meaning on
+/// every kind (the workload outlives the Hub), so it is derived as for
+/// instances. Pending would also keep the Hub probing again for ever
+/// (what the first cluster showed).
+pub const RUNS_WOULD_BE: &str = "a run's pod is the cluster's, not a child of the Hub, and a \
+     Hub that stops does not end it: with no moving deadline before piece 6.3-B, a run whose \
+     holder is lost is `may_still_run`, is not retried by itself, and is taken over when its \
+     agent answers a new holder (C36). This version makes no pod for a run yet, and the kind \
+     refuses one itself";
 
 /// The protections that follow from what the probes found (§3), before
 /// the admission rules are looked at ([`with_admission`]).

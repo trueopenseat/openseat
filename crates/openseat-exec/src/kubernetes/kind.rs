@@ -1591,6 +1591,15 @@ mod tests {
                     "{report:?}"
                 );
             }
+            // A run survives a restart in C36's sense, and the column
+            // says how: its holder lost, it may still run, and a new
+            // holder takes it over.
+            if let (true, Established::Derived { from }) = (lasting, &report.runs) {
+                assert!(
+                    from.contains("`may_still_run`") && from.contains("new holder"),
+                    "{from}"
+                );
+            }
         }
         let error = backend.start(spec.clone()).await.unwrap_err();
         // The default `require` of the kind refuses a build for nothing
