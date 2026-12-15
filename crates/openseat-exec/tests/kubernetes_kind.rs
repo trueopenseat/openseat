@@ -369,7 +369,22 @@ async fn after_a_start_on_a_database_that_lacks_rows_running_pods_are_not_delete
 
     // The operator's command stopped what was unknown (`--stop-unknown`
     // deletes the pods itself): with its word, and no pod without a row,
-    // the gate opens although no clean stop is recorded.
+    // the gate opens although no clean stop is recorded. The command
+    // returns while the pods it stopped still end, so a Hub started right
+    // after it lists them: a pod the cluster is deleting is not judged.
+    f.cluster.ending(&lost_pod);
+    {
+        let b = f.kind_with(|c| {
+            c.orphan_age = Duration::ZERO;
+            c.orphan_gap = Duration::from_millis(20);
+            c.sweep_start.allowed = true;
+        });
+        for _ in 0..2 {
+            b.housekeeping().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(b.remote().sweep_gate(), SweepGate::Open);
+    }
     f.cluster.vanish(&lost_pod);
     let b = f.kind_with(|c| {
         c.orphan_age = Duration::ZERO;

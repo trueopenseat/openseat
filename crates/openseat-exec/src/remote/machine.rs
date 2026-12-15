@@ -2968,7 +2968,11 @@ impl Shared {
             return *gate == SweepGate::Open;
         }
         let start = &self.cfg.sweep_start;
-        let listed: Vec<Pod> = pods.values().cloned().collect();
+        // A pod the cluster is already deleting is not judged: the
+        // operator's command stops pods and returns while they still end,
+        // and a Hub started right after it would shut the gate over them.
+        // Such a pod is going whatever the gate says.
+        let listed: Vec<Pod> = pods.values().filter(|p| !p.deleting).cloned().collect();
         let unknown = unknown_pods(&listed, all, &start.left);
         let why = if !start.clean_stop && !start.allowed {
             Some(
