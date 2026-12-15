@@ -165,14 +165,25 @@ async fn read_rows_postgres(
     Err("this build of the Hub was made without PostgreSQL".to_owned())
 }
 
+/// How `check` reaches the cluster of a backend of pods.
+pub enum Reach {
+    /// As a pod of the cluster reaches it, where `check` runs in one:
+    /// what the command does.
+    AsAPod,
+    /// As this says, examined by the cluster itself or by a stand-in:
+    /// for a test.
+    At(ApiConfig, Option<kinds::Examine>),
+    /// Not at all: `check` does not run in a cluster, for this reason.
+    /// For a test, wherever the test runs.
+    Outside(String),
+}
+
 /// What the kinds whose instances run elsewhere need of `check`: `None`
 /// when the configuration has no such backend, `Err` with the reason when
-/// such a backend cannot be examined from here. `api` is how the
-/// cluster's API is reached, for a test; `None` is as a pod of the
-/// cluster reaches it.
+/// such a backend cannot be examined from here.
 pub async fn parts(
     config: &HubConfig,
-    api: Option<ApiConfig>,
+    reach: Reach,
 ) -> std::result::Result<Option<kinds::RemoteParts>, String> {
     if !kinds::entries(config)
         .into_iter()
@@ -180,14 +191,20 @@ pub async fn parts(
     {
         return Ok(None);
     }
-    if api.is_none() {
-        ApiConfig::in_cluster("").map_err(|e| {
-            format!(
-                "`openseat-hub check` examines a backend of pods from inside its cluster, as \
-                 the Hub reaches it: run it in the Hub's pod ({e})"
-            )
-        })?;
-    }
+    let outside = |why: &str| {
+        format!(
+            "`openseat-hub check` examines a backend of pods from inside its cluster, as the \
+             Hub reaches it: run it in the Hub's pod ({why})"
+        )
+    };
+    let (api, examine) = match reach {
+        Reach::At(api, examine) => (Some(api), examine),
+        Reach::AsAPod => {
+            ApiConfig::in_cluster("").map_err(|e| outside(&e.to_string()))?;
+            (None, None)
+        }
+        Reach::Outside(why) => return Err(outside(&why)),
+    };
     let (installation, rows) = read_rows(config).await?;
     let set = match crate::agent_authority::load(&config.server.keys_dir)? {
         Some(set) => set,
@@ -207,6 +224,7 @@ pub async fn parts(
         gates: openseat_exec::remote::machine::SweepGates::default(),
         api,
         rooms: openseat_exec::kubernetes::tasks::PodRooms::default(),
+        examine,
     }))
 }
 

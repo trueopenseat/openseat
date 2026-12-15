@@ -587,6 +587,35 @@ impl KubernetesBackend {
         }
     }
 
+    /// The same backend of a cluster, examined through `facts` and
+    /// `probes` in the place of the cluster's own: for a test of `check`
+    /// (`RemoteParts::examine`). The claims of `build_uids` are kept
+    /// where the cluster's examiner keeps them.
+    #[must_use]
+    pub fn examined_with(
+        mut self,
+        facts: Arc<dyn super::protect::Facts>,
+        probes: Arc<dyn super::probes::PodProbes>,
+    ) -> Self {
+        let Mode::Cluster(on) = &self.mode else {
+            return self;
+        };
+        let examiner = super::protect::Examiner::new(
+            facts,
+            probes,
+            on.cluster.settings(),
+            on.space_uids,
+            Arc::new(super::uids::UidClaims::new(
+                self.layout.data_dir().join(super::build::RECORDS_DIR),
+                on.build_uids,
+            )),
+            on.images.clone(),
+        );
+        self.work.adopt_claims(examiner.claims().clone());
+        self.examiner = Some(examiner);
+        self
+    }
+
     /// The same kind with protections and images that are established as
     /// on a cluster, by the examiner a test gives.
     #[cfg(feature = "host-pod")]
@@ -953,7 +982,8 @@ impl Backend for KubernetesBackend {
         match &self.examiner {
             Some(examiner) => {
                 if last.is_none() && self.observe {
-                    // `check --again` examines the images again too.
+                    // `check`, which takes no record for this kind, examines
+                    // the images again too.
                     examiner.images.forget();
                 }
                 let held = examiner.held_build_uids(&self.remote).await;

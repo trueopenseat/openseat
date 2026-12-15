@@ -940,13 +940,23 @@ pub async fn report(config: &HubConfig) -> (String, bool) {
     report_with_backends(config, Vec::new()).await
 }
 
+/// [`report`] as outside every cluster, wherever it runs: an entry
+/// whose instances are pods of a cluster is then not examined.
+#[cfg(test)]
+async fn report_outside_a_cluster(config: &HubConfig) -> (String, bool) {
+    let outside = crate::check_cluster::Reach::Outside(
+        "KUBERNETES_SERVICE_HOST is not set: the Hub does not run in a cluster".to_owned(),
+    );
+    report_on(config, Vec::new(), outside).await
+}
+
 /// [`report`] with the backends of the `test` kind given, as
 /// [`startup::build_with_backends`] takes them.
 pub async fn report_with_backends(
     config: &HubConfig,
     given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
 ) -> (String, bool) {
-    report_on(config, given, None).await
+    report_on(config, given, crate::check_cluster::Reach::AsAPod).await
 }
 
 /// [`report`] with the cluster's API reached as `api` says, for an entry
@@ -956,16 +966,38 @@ pub async fn report_with_cluster(
     config: &HubConfig,
     api: openseat_exec::kubernetes::ApiConfig,
 ) -> (String, bool) {
-    report_on(config, Vec::new(), Some(api)).await
+    report_on(
+        config,
+        Vec::new(),
+        crate::check_cluster::Reach::At(api, None),
+    )
+    .await
+}
+
+/// [`report_with_cluster`] with a stand-in for what examines the
+/// backend: the cluster's facts beside its pods, and the probe pods. A
+/// test gives one that answers as a cluster was seen to answer, so that
+/// what `check` says where probe pods ran is shown without a cluster.
+pub async fn report_with_cluster_examined(
+    config: &HubConfig,
+    api: openseat_exec::kubernetes::ApiConfig,
+    examine: openseat_exec::kinds::Examine,
+) -> (String, bool) {
+    report_on(
+        config,
+        Vec::new(),
+        crate::check_cluster::Reach::At(api, Some(examine)),
+    )
+    .await
 }
 
 async fn report_on(
     config: &HubConfig,
     given: Vec<(String, std::sync::Arc<dyn openseat_exec::set::KindBackend>)>,
-    api: Option<openseat_exec::kubernetes::ApiConfig>,
+    reach: crate::check_cluster::Reach,
 ) -> (String, bool) {
     let (records, ids, ids_ok) = records_for_check(config).await;
-    let (remote, unexamined) = remote_for_check(config, api).await;
+    let (remote, unexamined) = remote_for_check(config, reach).await;
     match startup::make_backends(
         config,
         &config::layout(config),
@@ -989,9 +1021,9 @@ async fn report_on(
 /// report says the reason and counts it.
 async fn remote_for_check(
     config: &HubConfig,
-    api: Option<openseat_exec::kubernetes::ApiConfig>,
+    reach: crate::check_cluster::Reach,
 ) -> (Option<openseat_exec::kinds::RemoteParts>, Option<String>) {
-    match crate::check_cluster::parts(config, api).await {
+    match crate::check_cluster::parts(config, reach).await {
         Ok(parts) => (parts, None),
         Err(why) => (None, Some(why)),
     }
@@ -1886,8 +1918,15 @@ async fn report_and_identity(
         .unwrap_or_default()
     };
     for (entry, backend) in made {
+        // A backend of pods is always probed, with or without `--again`:
+        // the key of its record leaves out what the network plug-in
+        // does, the export, the mount options and the profile on the
+        // nodes, so a record could hide a protection that has gone
+        // since. No record is looked for.
+        let always = openseat_exec::kinds::runs_elsewhere(entry);
         let last = records
             .iter()
+            .filter(|_| !always)
             .find(|check| check.backend == entry.name && check.kind == entry.kind.as_str())
             .and_then(|check| {
                 let (capabilities, _) = crate::safeguards::read_record(check).ok()?;
@@ -1897,7 +1936,16 @@ async fn report_and_identity(
                     capabilities,
                 })
             });
-        if !backend.establish_needed(last).await {
+        let needed = backend.establish_needed(last).await;
+        if always {
+            let _ = writeln!(
+                out,
+                "backend `{}`: probed now, with dry runs and probe pods: `check` takes no \
+                 record of the Hub for a backend of this kind, with or without `--again`; it \
+                 stores nothing, and the Hub keeps its own record",
+                entry.name
+            );
+        } else if !needed {
             let _ = writeln!(
                 out,
                 "backend `{}`: the protections the Hub recorded for this Hub and runtime are \
@@ -2196,6 +2244,18 @@ async fn report_and_identity(
     (out, ok, identity_missing)
 }
 
+/// An image's id as `check` prints it: enough of it to tell two images
+/// apart. The first twelve characters of the digest itself, after the
+/// name of its algorithm where the id has one (`sha256:`), which every
+/// id of a cluster shares.
+pub fn short_id(id: &str) -> String {
+    let cut = |text: &str| text.chars().take(12).collect::<String>();
+    match id.split_once(':') {
+        Some((algorithm, digest)) => format!("{algorithm}:{}", cut(digest)),
+        None => cut(id),
+    }
+}
+
 /// The images of a backend whose kind has them (C138(6)): each entry's id,
 /// platform and verdict, what its configuration now says otherwise than the
 /// record of its id, and as a problem each one a deployment cannot use.
@@ -2216,10 +2276,10 @@ fn images_of(
         }
     };
     for image in found {
-        let id = image.id.as_deref().map_or_else(
-            || "no id".to_owned(),
-            |id| format!("id {}", &id[..id.len().min(12)]),
-        );
+        let id = image
+            .id
+            .as_deref()
+            .map_or_else(|| "no id".to_owned(), |id| format!("id {}", short_id(id)));
         match (&image.state, &image.platform) {
             (ImageState::Usable, Some(p)) => {
                 let _ = writeln!(
@@ -2643,7 +2703,8 @@ pub async fn run_again(config_path: &Path, again: bool) -> (String, bool) {
         Ok(config) => {
             listener::install_crypto_provider();
             let (records, ids, ids_ok) = records_for_check(&config).await;
-            let (remote, unexamined) = remote_for_check(&config, None).await;
+            let (remote, unexamined) =
+                remote_for_check(&config, crate::check_cluster::Reach::AsAPod).await;
             let made = match startup::make_backends(
                 &config,
                 &config::layout(&config),
@@ -3181,6 +3242,20 @@ mod tests {
         .unwrap()
     }
 
+    /// [6.1-F] Two images whose ids are the same in their first five
+    /// characters are told apart as `check` prints them: twelve
+    /// characters of the digest, after the algorithm's name.
+    #[test]
+    fn an_image_id_is_printed_with_twelve_characters_of_its_digest() {
+        let one = "sha256:b116e1f5a0c9d4e2a7b3c8d6e5f40112233445566778899aabbccddeeff00112";
+        let other = "sha256:b116e2f5a0c9d4e2a7b3c8d6e5f40112233445566778899aabbccddeeff00112";
+        assert_eq!(one[..12], other[..12]);
+        assert_eq!(short_id(one), "sha256:b116e1f5a0c9");
+        assert_ne!(short_id(one), short_id(other));
+        // An id without an algorithm's name is cut the same way.
+        assert_eq!(short_id("0123456789abcdef"), "0123456789ab");
+    }
+
     /// A `kubernetes` entry is examined from inside its cluster, with the
     /// Hub's database to read (6.1-F). Outside a cluster nothing of it
     /// can be probed: the report says so as a problem of its own, which
@@ -3190,10 +3265,9 @@ mod tests {
     /// are examined as without it, and nothing is written.
     #[tokio::test]
     async fn a_kubernetes_entry_outside_a_cluster_is_not_examined_and_counts() {
-        if std::env::var_os("KUBERNETES_SERVICE_HOST").is_some() {
-            // In a pod of a cluster the entry would be examined.
-            return;
-        }
+        // Outside a cluster by what the test says, not by where it runs:
+        // in a pod of a cluster the same is shown.
+        let report = report_outside_a_cluster;
         let dir = tempfile::tempdir().unwrap();
         let k8s = format!(
             "[[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\n\

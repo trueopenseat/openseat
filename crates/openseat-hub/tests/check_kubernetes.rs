@@ -5,27 +5,45 @@
 //!
 //! * The kind itself is made as `check` makes it, against a stand-in for
 //!   the cluster's API that answers from a script. The stand-in admits no
-//!   pod but on a dry run, so the cases here are the ones that end before
-//!   a probe pod runs: a rule that is not in force, an account without
-//!   the right to make a pod, no database, no cluster. What the probe
-//!   pods show is proven with the kind's own tests
-//!   (`kubernetes_protect`, `kubernetes_probe_pods` of `openseat-exec`),
-//!   and on a real cluster by `tests/cluster/kubernetes/check-tests.sh`.
+//!   pod but on a dry run, so the cases over it are the ones that end
+//!   before a probe pod runs: a rule that is not in force, an account
+//!   without the right to make a pod, no database, no cluster.
+//! * Where probe pods run, the kind is examined through a scripted world
+//!   in the place of the cluster's facts and its probe pods
+//!   (`support/scripted.rs` of `openseat-exec`, which answers each probe
+//!   as a pod's launcher was seen to answer it): a sound cluster, on
+//!   which `check` says "ready" and succeeds; one fault at a time; the
+//!   API lost part way; a record of the Hub that `check` does not take.
+//!   The pods of that world are no pods: what a real probe pod leaves on
+//!   the volume and in the cluster is shown by `kubernetes_probe_pods` of
+//!   `openseat-exec` and, on a real cluster, by
+//!   `tests/cluster/kubernetes/check-tests.sh`.
 //! * How a kind's report is printed and counted is proven with a backend
 //!   of the `test` kind that is given a report.
 
+#[path = "../../openseat-exec/tests/support/kube.rs"]
+mod kube;
 #[path = "../../openseat-exec/tests/support/kube_api.rs"]
 mod kube_api;
+#[path = "../../openseat-exec/tests/support/scripted.rs"]
+mod scripted;
 
 use kube_api::{Api, Asked, Reply};
-use openseat_exec::backend::{KindReport, ReportSection};
+use openseat_exec::backend::{
+    BoxFuture, Capabilities, Established, KindReport, LastEstablished, ReportSection,
+};
 use openseat_exec::fake::FakeBackend;
+use openseat_exec::kinds::Examine;
 use openseat_exec::kubernetes::ApiConfig;
+use openseat_exec::kubernetes::protect::{DryRun, Examiner, Facts, NamespaceSeen, RightSeen};
+use openseat_exec::kubernetes::uids::UidClaims;
 use openseat_exec::set::KindBackend;
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope};
+use scripted::{Scripted, Shown, World};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -85,8 +103,8 @@ fn is_dry_run(asked: &Asked) -> bool {
 /// no pod: a create that is no dry run is refused, and no pod is there to
 /// get or to delete. The Hub's account has the rights of the chart and no
 /// other. `namespace_labels` are the labels of the namespace of the pods
-/// where an administrator let the account read them; the chart does not
-/// (`None`).
+/// where the account may read them, as the chart lets it; `None` is the
+/// chart of an earlier release, which did not.
 async fn cluster(
     open: impl Fn(&Value) -> bool + Send + Sync + 'static,
     namespace_labels: Option<Value>,
@@ -111,6 +129,33 @@ async fn cluster(
                     "ValidatingAdmissionPolicy 'openseat-pods' denied request",
                 )
             };
+        }
+        if path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+            && asked.method == "POST"
+        {
+            // The chart's role, as `rbac.yaml` has it; the right to read
+            // the namespace where the test says the account has it.
+            let mut review = asked.json();
+            let a = review["spec"]["resourceAttributes"].clone();
+            let of = |key: &str| a[key].as_str().unwrap_or("").to_owned();
+            let verb = of("verb");
+            let allowed = of("namespace") == NAMESPACE
+                && of("subresource").is_empty()
+                && match (of("group").as_str(), of("resource").as_str()) {
+                    ("", "pods") => {
+                        ["create", "get", "list", "watch", "delete"].contains(&verb.as_str())
+                    }
+                    ("", "events") => verb == "list",
+                    ("networking.k8s.io", "networkpolicies") => {
+                        ["get", "list"].contains(&verb.as_str())
+                    }
+                    ("", "namespaces") => {
+                        verb == "get" && of("name") == NAMESPACE && namespace_labels.is_some()
+                    }
+                    _ => false,
+                };
+            review["status"] = json!({"allowed": allowed});
+            return Reply::Json(201, review.to_string());
         }
         if path == format!("/api/v1/namespaces/{NAMESPACE}")
             && let Some(namespace_labels) = &namespace_labels
@@ -265,14 +310,49 @@ async fn a_removed_rule_is_named_and_the_check_fails_and_stores_nothing() {
         "{text}"
     );
     // The NFS preconditions are not verified, each time (C54).
-    assert!(text.contains("not verified"), "{text}");
-    // The rights: the three the chart gives are there, and none it does
-    // not give.
+    for precondition in [
+        "not probed: NFS precondition, not verified: a firewall on each node",
+        "not probed: NFS precondition, not verified: the chart's cluster-wide admission rule",
+    ] {
+        assert!(text.contains(precondition), "{text}");
+    }
+    // The rights: those the chart gives are there, and none it does not
+    // give; each was asked by a review of the account's own access.
     assert!(text.contains("backend `k8s`: the Hub's account"), "{text}");
+    let allowed = text
+        .lines()
+        .find(|l| l.contains("allowed, as they must be (9): "))
+        .unwrap_or_else(|| panic!("{text}"));
     assert!(
-        !text
-            .lines()
-            .any(|l| l.contains("PROBLEM") && l.contains("secrets")),
+        allowed.contains("get namespaces `openseat-content`"),
+        "{allowed}"
+    );
+    let refused = text
+        .lines()
+        .find(|l| l.contains("refused, as they must be ("))
+        .unwrap_or_else(|| panic!("{text}"));
+    for what in [
+        "get secrets in the content namespace",
+        "create pods/exec in the content namespace",
+        "get nodes in the whole cluster",
+    ] {
+        assert!(refused.contains(what), "{what}: {refused}");
+    }
+    assert!(
+        !text.lines().any(|l| l.contains("PROBLEM")
+            && (l.contains("a right the chart does not give")
+                || l.contains("refused a right it needs")
+                || l.contains("nothing is known of it"))),
+        "{text}"
+    );
+    // `check` probes this kind each time, and says so.
+    assert!(text.contains("backend `k8s`: probed now"), "{text}");
+    // A start of content would be refused, and that is a problem in the
+    // words of the refusal.
+    assert!(
+        text.lines().any(|l| l.contains("PROBLEM")
+            && l.contains("every start of content on this backend is refused now")
+            && l.contains("the content namespace is not constrained")),
         "{text}"
     );
     // The namespace carries no label that makes an injector act.
@@ -291,6 +371,10 @@ async fn a_removed_rule_is_named_and_the_check_fails_and_stores_nothing() {
     // was a dry run, or the delete of a pod of its own.
     for asked in api.asked() {
         if asked.method == "GET" || asked.query("dryRun").as_deref() == Some("All") {
+            continue;
+        }
+        // A review of the account's own access makes nothing.
+        if asked.path() == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" {
             continue;
         }
         let image_pod = asked.method == "POST"
@@ -329,14 +413,28 @@ async fn where_no_probe_pod_can_be_made_the_check_says_so_and_fails() {
 
     assert!(!ok, "{text}");
     assert!(!text.contains("NOT EXAMINED"), "{text}");
-    // With the chart's rights the namespace's labels cannot be read: that
-    // is said as not probed, and is no problem.
+    // With the rights of an earlier chart the namespace's labels cannot
+    // be read: that is said as not probed, with the command that gives
+    // the right, and is no problem.
     let unread = text
         .lines()
         .find(|l| l.contains("has no right to read its namespace"))
         .unwrap_or_else(|| panic!("{text}"));
     assert!(unread.contains("not probed: "), "{unread}");
     assert!(!unread.contains("PROBLEM"), "{unread}");
+    assert!(
+        unread.contains(&format!(
+            "kubectl -n {NAMESPACE} create role openseat-read-namespace --verb=get \
+             --resource=namespaces --resource-name={NAMESPACE}"
+        )),
+        "{unread}"
+    );
+    // That no probe pod answered is a problem, not "not probed".
+    assert!(
+        text.lines().any(|l| l.contains("PROBLEM")
+            && l.contains("no probe pod answered, so no protection was probed")),
+        "{text}"
+    );
     // Every rule was refused on its dry run, and that is counted.
     assert!(
         text.contains("the Hub, with dry runs and probe pods, attempted"),
@@ -365,25 +463,466 @@ async fn where_no_probe_pod_can_be_made_the_check_says_so_and_fails() {
     );
 }
 
+/// A directory with stand-ins for the programs `check` runs on the
+/// Hub's own machine, kept for as long as the process: a Python that
+/// names its version and a `uv`. They are no part of what is examined
+/// here, and a machine without them must not decide these tests.
+fn programs() -> &'static Path {
+    use std::os::unix::fs::PermissionsExt;
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, says) in [("python3", "3.13.1"), ("uv", "uv 0.9.0")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    })
+    .path()
+}
+
+/// A configuration with nothing to find beside its `kubernetes` entry.
+fn sound_config(dir: &Path, more: &str) -> HubConfig {
+    // `survives_hub_restart` is pending for builds on this kind in this
+    // release, and the default `require` names it: `check` then counts
+    // it, whatever the cluster is like. A sound entry leaves it out.
+    let more = if more.contains("require") {
+        more.to_owned()
+    } else {
+        format!("require = [\"fs_isolation\", \"peer_isolation\", \"network_policy\"]\n{more}")
+    };
+    HubConfig::parse(&format!(
+        "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+         data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+         [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+         [tools]\nuv = \"{2}/uv\"\n\
+         [[interpreters.python]]\nversion = \"3.13\"\npath = \"{2}/python3\"\n\
+         [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\n\
+         namespace = \"{NAMESPACE}\"\nvolume_claim = \"data\"\n\
+         agent_image = \"registry.example.com/openseat/agent@sha256:{1}\"\n\
+         architecture = \"amd64\"\napparmor_profile = \"openseat-content-1\"\n\
+         max_instances = 5\nmax_memory = \"4GiB\"\n{more}\
+         [[images]]\nname = \"py\"\nreference = \"{IMAGE}\"\n\
+         python = [{{ version = \"3.12\", path = \"/usr/bin/python3\" }}]\n",
+        dir.display(),
+        "0".repeat(64),
+        programs().display(),
+    ))
+    .unwrap()
+}
+
+const IMAGE: &str = "registry.example.com/py@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+/// Two ids that are the same in their first five characters and differ
+/// after them.
+const IMAGE_ID: &str = "sha256:b116e1f5a0c9d4e2a7b3c8d6e5f40112233445566778899aabbccddeeff00112";
+
+/// A cluster as the chart installs it, with the one image of the
+/// configuration in it. Its pods mount the volume as the Hub of `config`
+/// mounts its data directory, whatever file system the test runs on.
+fn sound_world(config: &HubConfig) -> World {
+    let mut world = World::sound();
+    let data = openseat_hub::config::layout(config).data_dir().to_owned();
+    if let Some(own) = openseat_hub::mounts::of(&data)
+        && let Some(mount) = world.mount.as_mut()
+        && own.fs_type != "nfs4"
+    {
+        mount.0 = own.fs_type;
+        mount.2 = "rw".to_owned();
+    }
+    world.images.insert(
+        IMAGE.to_owned(),
+        Shown {
+            id: Some(IMAGE_ID.to_owned()),
+            answer: Some(json!({"os_release": {"ID": "debian", "VERSION_ID": "13"},
+                "tools": [], "interpreters": [{"path": "/usr/bin/python3", "ran": true,
+                    "status": 0, "output": "Python 3.12.3"}]})),
+            ..Shown::default()
+        },
+    );
+    world
+}
+
+fn examined_by(scripted: &Scripted) -> Examine {
+    Examine {
+        facts: Arc::new(scripted.clone()),
+        probes: Arc::new(scripted.clone()),
+    }
+}
+
+/// `check` on `config`, with the backend examined through `scripted`:
+/// the text, whether it succeeded, and the stand-in for the API.
+async fn checked(config: &HubConfig, scripted: &Scripted) -> (String, bool, Api) {
+    let api = cluster(|_| false, None).await;
+    let (text, ok) = openseat_hub::check::report_with_cluster_examined(
+        config,
+        reached(&api),
+        examined_by(scripted),
+    )
+    .await;
+    (text, ok, api)
+}
+
+fn problems(text: &str) -> Vec<&str> {
+    text.lines().filter(|l| l.contains("PROBLEM")).collect()
+}
+
+/// The probe pods of the protections that the scripted world was asked
+/// for.
+fn probe_pods(scripted: &Scripted) -> usize {
+    scripted
+        .world()
+        .opened
+        .iter()
+        .filter(|p| {
+            ["instances-", "builds-", "runs-"]
+                .iter()
+                .any(|column| p.name.starts_with(column))
+        })
+        .count()
+}
+
+/// [6.1-F] On a cluster that is wholly sound, `check` on its
+/// `kubernetes` entry has no problem, says "ready" and succeeds. The
+/// probe pods ran, each as an id of `build_uids` that was claimed for it
+/// and given back, and nothing is stored: the tree of the data and keys
+/// directories is as before, byte for byte, with no claim left in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sound_kubernetes_entry_is_ready_and_check_succeeds_and_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = sound_config(dir.path(), "");
+    database(&config).await;
+    let before = tree(dir.path());
+
+    let scripted = Scripted::new(sound_world(&config));
+    let (text, ok, api) = checked(&config, &scripted).await;
+
+    assert_eq!(problems(&text), Vec::<&str>::new(), "{text}");
+    assert!(ok, "{text}");
+    assert!(text.trim_end().ends_with("result: ready"), "{text}");
+    assert!(!text.contains("NOT EXAMINED"), "{text}");
+    assert!(!text.contains("NOT ATTEMPTED"), "{text}");
+    assert!(text.contains("backend `k8s`: probed now"), "{text}");
+    assert!(
+        text.contains("a start of content is not refused by this kind"),
+        "{text}"
+    );
+    for protection in [
+        "fs_isolation",
+        "distinct_identity",
+        "peer_isolation",
+        "network_policy",
+    ] {
+        assert!(
+            text.contains(&format!("{protection}: instances present")),
+            "{protection}: {text}"
+        );
+    }
+    // The image is usable, and its id is shown with enough of it to
+    // tell it from another (the first twelve characters of the digest).
+    assert!(text.contains("usable, id sha256:b116e1f5a0c9,"), "{text}");
+    // The probe pods ran: the five of the protections, and the check
+    // pod of the image.
+    assert_eq!(probe_pods(&scripted), 5, "{text}");
+    assert!(scripted.world().opened.len() > 5);
+    let uids: BTreeSet<u32> = scripted.world().opened.iter().map(|p| p.uid).collect();
+    assert!(
+        uids.iter().all(|uid| (170_000..=170_999).contains(uid)),
+        "{uids:?}"
+    );
+    // Through the API, `check` changed nothing: it only read.
+    for asked in api.asked() {
+        assert_eq!(asked.method, "GET", "{} {}", asked.method, asked.target);
+    }
+    // Nothing stored, and no claim of a user id left.
+    assert_eq!(
+        tree_after(dir.path(), &config),
+        before,
+        "check wrote under its directories"
+    );
+    assert!(
+        !tree(dir.path())
+            .iter()
+            .any(|(path, _, _)| path.to_string_lossy().contains("uid-")),
+        "a claim was left"
+    );
+    assert!(
+        !config
+            .server
+            .keys_dir
+            .join("agent-authorities.json")
+            .exists()
+    );
+}
+
 /// A namespace labelled for a sidecar injector is a problem that names
-/// the label (C45).
+/// the label (C45), and the only one: everything else of the cluster is
+/// sound, so the label alone makes the check fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_namespace_labelled_for_injection_is_named() {
     let dir = tempfile::tempdir().unwrap();
-    let config = config(dir.path());
+    let config = sound_config(dir.path(), "");
     database(&config).await;
-    let mut labels = chart_labels();
-    labels["istio-injection"] = json!("enabled");
-    let api = cluster(
-        |pod| pod["spec"]["shareProcessNamespace"] == json!(true),
-        Some(labels),
-    )
-    .await;
-    let (text, ok) = openseat_hub::check::report_with_cluster(&config, reached(&api)).await;
+    let mut world = sound_world(&config);
+    world.namespace = Some(json!({"metadata": {"name": NAMESPACE, "labels": {
+        "pod-security.kubernetes.io/enforce": "restricted",
+        "istio-injection": "enabled",
+    }}}));
+    let (text, ok, _api) = checked(&config, &Scripted::new(world)).await;
+    assert!(!ok, "{text}");
+    let problems = problems(&text);
+    assert_eq!(problems.len(), 1, "{text}");
+    assert!(
+        problems[0].contains("labelled for injection: the label `istio-injection: enabled`"),
+        "{text}"
+    );
+    assert!(text.contains("result: 1 problem(s) to fix"), "{text}");
+}
+
+/// [C70 (4)] `check` fails wherever a start of content would be
+/// refused, in the words of that refusal, whatever `isolation.require`
+/// names. A protection the default `require` leaves out
+/// (`resource_limits`) whose probe gave no verdict is pending, which
+/// stops every start: the check does not say "ready". And with `require
+/// = []` and no probe pod that could run, six pending columns do not
+/// read as "ready" either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_fails_where_a_start_would_be_refused_whatever_require_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = sound_config(dir.path(), "");
+    database(&config).await;
+    let mut world = sound_world(&config);
+    world.memory_uncounted = true;
+    let (text, ok, _api) = checked(&config, &Scripted::new(world)).await;
+    let limits = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("resource_limits: instances"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(limits.contains("PENDING"), "{limits}");
+    assert!(limits.contains("(not required)"), "{limits}");
+    assert!(!ok, "{text}");
+    let problems_ = problems(&text);
+    assert_eq!(problems_.len(), 1, "{text}");
+    assert!(
+        problems_[0].contains("every start of content on this backend is refused now")
+            && problems_[0].contains("`isolation.protection_missing`")
+            && problems_[0].contains(
+                "the `kubernetes` kind starts no content: its protections are not \
+                 established: resource_limits (instances-a-memory:"
+            ),
+        "{text}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = sound_config(dir.path(), "require = []\n");
+    database(&config).await;
+    let mut world = sound_world(&config);
+    world.fault = Some(openseat_exec::kubernetes::probes::ProbeFault::new(
+        openseat_exec::remote::machine::reason::NO_CAPACITY,
+        "0/1 nodes are available",
+    ));
+    let (text, ok, _api) = checked(&config, &Scripted::new(world)).await;
     assert!(!ok, "{text}");
     assert!(
-        text.lines()
-            .any(|l| l.contains("PROBLEM") && l.contains("istio-injection")),
+        text.lines().any(|l| l.contains("PROBLEM")
+            && l.contains("no probe pod answered, so no protection was probed")
+            && l.contains("0/1 nodes are available")),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|l| l.contains("PROBLEM")
+            && l.contains("every start of content on this backend is refused now")),
+        "{text}"
+    );
+}
+
+/// What a cluster answers until its API is lost: the dry runs after the
+/// first `after`, and the namespace's own object, are not answered.
+struct Lost {
+    inner: Scripted,
+    after: usize,
+}
+
+impl Facts for Lost {
+    fn version(&self) -> BoxFuture<'_, Result<String, String>> {
+        self.inner.version()
+    }
+    fn good_pod(&self, uid: u32) -> Result<Value, String> {
+        self.inner.good_pod(uid)
+    }
+    fn dry_run<'a>(&'a self, pod: &'a Value) -> BoxFuture<'a, DryRun> {
+        Box::pin(async move {
+            if self.inner.world().dry_runs >= self.after {
+                self.inner.world().dry_runs += 1;
+                return DryRun::Unknown("the request timed out".to_owned());
+            }
+            self.inner.dry_run(pod).await
+        })
+    }
+    fn network_policies(&self) -> BoxFuture<'_, Result<Vec<Value>, String>> {
+        self.inner.network_policies()
+    }
+    fn name_service(&self) -> Option<SocketAddr> {
+        self.inner.name_service()
+    }
+    fn api_server(&self) -> Option<SocketAddr> {
+        self.inner.api_server()
+    }
+    fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
+        self.inner.reaches(target)
+    }
+    fn rights(&self) -> BoxFuture<'_, Vec<RightSeen>> {
+        self.inner.rights()
+    }
+    fn namespace(&self) -> BoxFuture<'_, NamespaceSeen> {
+        Box::pin(async { NamespaceSeen::Unknown("the request timed out".to_owned()) })
+    }
+}
+
+/// [C45] The API is lost part way: the protections were probed and are
+/// all present, and then the cluster answers neither the dry run of the
+/// pod that breaks no rule nor the read of the namespace. Each is a
+/// problem, and the check fails: a time-out is not "nothing found".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn where_the_api_is_lost_part_way_the_check_fails() {
+    // How many dry runs a whole check makes on this cluster.
+    let dir = tempfile::tempdir().unwrap();
+    let config = sound_config(dir.path(), "");
+    database(&config).await;
+    let whole = Scripted::new(sound_world(&config));
+    let (text, ok, _api) = checked(&config, &whole).await;
+    assert!(ok, "{text}");
+    let dry_runs = whole.world().dry_runs;
+    assert!(dry_runs > 20, "{dry_runs}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = sound_config(dir.path(), "");
+    database(&config).await;
+    let before = tree(dir.path());
+    let scripted = Scripted::new(sound_world(&config));
+    let api = cluster(|_| false, None).await;
+    // Lost before the last dry run: the one `check` makes of its own.
+    let examine = Examine {
+        facts: Arc::new(Lost {
+            inner: scripted.clone(),
+            after: dry_runs - 1,
+        }),
+        probes: Arc::new(scripted.clone()),
+    };
+    let (text, ok) =
+        openseat_hub::check::report_with_cluster_examined(&config, reached(&api), examine).await;
+    assert!(!ok, "{text}");
+    // The protections were probed before the loss.
+    assert_eq!(probe_pods(&scripted), 5, "{text}");
+    assert!(text.contains("fs_isolation: instances present"), "{text}");
+    let problems = problems(&text);
+    assert_eq!(problems.len(), 2, "{text}");
+    assert!(
+        problems.iter().any(
+            |l| l.contains("whether admission changes a pod was not probed")
+                && l.contains("the request timed out")
+        ),
+        "{text}"
+    );
+    assert!(
+        problems.iter().any(
+            |l| l.contains("the content namespace's labels were not probed")
+                && l.contains("the request timed out")
+        ),
+        "{text}"
+    );
+    assert!(text.contains("result: 2 problem(s) to fix"), "{text}");
+    assert_eq!(
+        tree_after(dir.path(), &config),
+        before,
+        "check wrote under its directories"
+    );
+}
+
+/// [C46; decided for 6.1-F] `check` always probes a `kubernetes` entry.
+/// The Hub's database holds a record of this backend that the kind
+/// itself would take in the place of its probe pods (it is settled, and
+/// of the same Hub, cluster, entry, images and policies); `check` does
+/// not look at it, probes with pods, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_probes_a_kubernetes_entry_whatever_the_hub_recorded() {
+    use openseat_store::repo::BackendRepo as _;
+    let dir = tempfile::tempdir().unwrap();
+    let config = sound_config(dir.path(), "");
+    let path = database(&config).await;
+    let scripted = Scripted::new(sound_world(&config));
+
+    // The record, as a Hub on this cluster writes it.
+    let layout = openseat_hub::config::layout(&config);
+    let entry = &config.backends[0];
+    let settings = openseat_exec::kubernetes::kind::settings_of(entry, &layout).unwrap();
+    let claims = tempfile::tempdir().unwrap();
+    let examiner_of = || {
+        Examiner::new(
+            Arc::new(scripted.clone()),
+            Arc::new(scripted.clone()),
+            &settings,
+            entry.kubernetes_space_uids(),
+            Arc::new(UidClaims::new(
+                claims.path().join("claims"),
+                entry.kubernetes_build_uids(),
+            )),
+            config.images.clone(),
+        )
+    };
+    let none = BTreeSet::new();
+    let hub = examiner_of();
+    hub.images.examine(&none).await;
+    hub.protect.establish(&none).await;
+    let mut capabilities = Capabilities::uniform("kubernetes", &Established::Tested);
+    capabilities.protections = hub.protect.protections();
+    let last = LastEstablished {
+        hub_version: openseat_types::VERSION.to_owned(),
+        kind_version: hub.protect.kind_version(),
+        capabilities: capabilities.clone(),
+    };
+    // The kind takes this record in the place of its probe pods.
+    let again = examiner_of();
+    assert!(
+        !again
+            .protect
+            .establish_needed(Some(last.clone()), &none)
+            .await,
+        "the record of the test is not one the kind takes"
+    );
+    let store = openseat_store::sqlite::SqliteStore::open(&path, 2)
+        .await
+        .unwrap();
+    store
+        .record_protections(&openseat_store::model::ProtectionCheck {
+            backend: "k8s".to_owned(),
+            kind: "kubernetes".to_owned(),
+            checked_at: 2,
+            hub_version: last.hub_version.clone(),
+            kind_version: last.kind_version.clone(),
+            result: serde_json::to_string(&capabilities).unwrap(),
+        })
+        .await
+        .unwrap();
+    store.close().await;
+
+    let pods_before = probe_pods(&scripted);
+    let (text, ok, _api) = checked(&config, &scripted).await;
+    assert!(ok, "{text}");
+    assert_eq!(
+        probe_pods(&scripted),
+        pods_before + 5,
+        "check did not probe with pods: {text}"
+    );
+    assert!(text.contains("backend `k8s`: probed now"), "{text}");
+    assert!(
+        !text.contains("the protections the Hub recorded for this Hub and runtime are taken"),
+        "{text}"
+    );
+    assert!(!text.contains("taken from a record"), "{text}");
+    // The Hub's own record is shown, and stays the Hub's.
+    assert!(
+        text.contains("protections last established by the Hub at"),
         "{text}"
     );
 }
