@@ -661,12 +661,30 @@ async fn without_an_enforcing_plug_in_network_policy_is_missing() {
         .unwrap();
     assert_eq!(spoken.outcome, ProbeOutcome::Refused);
     assert!(spoken.detail.contains("TLS alert"), "{spoken:?}");
-    // `network_policy` is what stops content, by the entry's `require`
-    // and by the kind's own refusal.
     assert!(!settled(&reports));
-    let refusal = protect.refusal().unwrap();
-    assert_eq!(refusal.code, ErrorCode::IsolationProtectionMissing);
-    assert!(refusal.message.contains("network_policy"), "{refusal}");
+    // What stops content is the entry's `require`, in the set of
+    // backends (U-5): with the kind's default, which names
+    // `network_policy`, nothing starts; the kind itself refuses nothing
+    // for a protection that was examined and is not its to insist on.
+    assert!(protect.refusal().is_none(), "{:?}", protect.refusal());
+    let mut capabilities = Capabilities::uniform("kubernetes", &Established::Tested);
+    capabilities.protections = reports.clone();
+    let required = [
+        Protection::FsIsolation,
+        Protection::PeerIsolation,
+        Protection::NetworkPolicy,
+        Protection::SurvivesHubRestart,
+    ];
+    assert_eq!(
+        capabilities.refuses_instance(&required),
+        Some(vec![Protection::NetworkPolicy])
+    );
+    assert_eq!(
+        capabilities.refuses_instance(&[Protection::FsIsolation, Protection::PeerIsolation]),
+        None,
+        "an entry that does not require it starts content"
+    );
+    assert!(!capabilities.unprotected());
 }
 
 /// [Proof] A rule removed makes `fs_isolation` and `distinct_identity`

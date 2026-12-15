@@ -44,6 +44,21 @@
 #               the cluster's network plug-in enforces no policy (k3s
 #               started with `--disable-network-policy`): `network_policy`
 #               is then expected missing, and present otherwise.
+#               `peer_isolation` is expected present either way: it rests
+#               on the agent's certificate, not on the network.
+#   OPENSEAT_TEST_BARE_IMAGE="<name of an entry>"
+#               an entry of `[[images]]` with no interpreter and no tool
+#               configured: it must be shown as unusable, "its platform
+#               was not verified", since no program of it was executed.
+#   OPENSEAT_TEST_HUB_POD="<namespace>/<pod>"
+#               the Hub's pod, for the cases that look at the volume from
+#               the Hub: the probes' marker at the volume's root.
+#   OPENSEAT_TEST_DATA_DIR
+#               the Hub's data directory in its pod (default
+#               /var/lib/openseat).
+#   OPENSEAT_TEST_AGENT_PORT
+#               the agents' port (default 7443; the chart's
+#               `network.agentPort`).
 #   OPENSEAT_TEST_SAME_IMAGE="<name of the entry by index digest> <name of
 #               the entry by platform digest>"
 #               two entries of `[[images]]` that name one image, by its
@@ -66,11 +81,15 @@
 #     spaces' directories on this kind, which are a later piece's (6.1-D3);
 #     its command is at the end of this file.
 #   * two concurrent builds with different ids, a mutated pod refused
-#     before a secret, the record not reused when an input changes, a
-#     profile that refuses signals, a negative case that passes, a pod
-#     with another AppArmor label: `cargo test -p openseat-exec
-#     --features host-pod --test kubernetes_protect --test
-#     kubernetes_probe_pods` shows each without a cluster.
+#     before a secret, the record not reused when an input or an image's
+#     id changes, a profile that refuses signals (and that its record is
+#     never taken), a negative case that passes, a pod with another
+#     AppArmor label, a connection that fails without its control:
+#     `cargo test -p openseat-exec --features host-pod --test
+#     kubernetes_protect --test kubernetes_probe_pods` shows each without
+#     a cluster.
+#   * the control of each network attempt as `openseat-hub check` lists
+#     it: `check` does not look at this kind yet (piece 6.1-F).
 set -u
 
 pass=0
@@ -122,6 +141,8 @@ printf '%s\n' "$status" | grep -q '(kubernetes)' \
     || { bad setup "the default backend is not of kind kubernetes"; finish; }
 
 # 1. What the probe pods established (design, section 3).
+#    `peer_isolation` is present also without an enforcing plug-in: an
+#    agent answers nothing to a peer without the Hub's certificate.
 for protection in fs_isolation distinct_identity peer_isolation survives_hub_restart; do
     expect_state "$protection is present" "$protection" present
 done
@@ -143,6 +164,57 @@ if [ -z "$left" ]; then
     ok "no check pod is left"
 else
     bad "no check pod is left" "$(first_line "$left")"
+fi
+
+# 2a. The probes' marker is at the volume's root, where the Hub wrote it
+#     before its first probe pod, and no pod of the content namespace has
+#     it: a pod that could open it would have more of the volume than its
+#     own directories. (A directory of that path exists in every pod, made
+#     by the runtime; the file must not.)
+data=${OPENSEAT_TEST_DATA_DIR:-/var/lib/openseat}
+if [ -n "${OPENSEAT_TEST_HUB_POD:-}" ]; then
+    hub_ns=${OPENSEAT_TEST_HUB_POD%%/*}
+    hub_pod=${OPENSEAT_TEST_HUB_POD#*/}
+    if kubectl -n "$hub_ns" exec "$hub_pod" -- test -f "$data/.openseat-check" >/dev/null 2>&1; then
+        ok "the probes' marker is at the volume's root"
+    else
+        bad "the probes' marker is at the volume's root" "no file $data/.openseat-check in the Hub's pod"
+    fi
+else
+    skipped "the probes' marker is at the volume's root" "OPENSEAT_TEST_HUB_POD is not set"
+fi
+content_pod=$(kubectl -n "$ns" get pods -l 'openseat.io/kind!=check' \
+    --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+if [ -n "$content_pod" ]; then
+    if kubectl -n "$ns" exec "$content_pod" -c app -- test -e "$data/.openseat-check" >/dev/null 2>&1; then
+        bad "no content pod has the marker at the volume's root" "$content_pod opens $data/.openseat-check"
+    else
+        ok "no content pod has the marker at the volume's root"
+    fi
+    # 2b. section 3 P2: a pod of the content namespace gets no answer from
+    #     another pod's agent. With an enforcing plug-in the connection is
+    #     not made; without one it is made and the agent, which speaks only
+    #     to the Hub's certificate, answers no message. Needs `nc` or
+    #     `bash` in the application's image; skipped without.
+    other=$(kubectl -n "$ns" get pods --field-selector=status.phase=Running \
+        -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP}{"\n"}{end}' 2>/dev/null \
+        | awk -v me="$content_pod" '$1 != me && $2 != "" { print $2; exit }')
+    port=${OPENSEAT_TEST_AGENT_PORT:-7443}
+    if [ -z "$other" ]; then
+        skipped "a pod gets no answer from another pod's agent" "one running pod only"
+    elif kubectl -n "$ns" exec "$content_pod" -c app -- sh -c 'command -v nc' >/dev/null 2>&1; then
+        answer=$(kubectl -n "$ns" exec "$content_pod" -c app -- \
+            sh -c "printf '{\"type\":\"hello\"}\n' | nc -w 3 $other $port" 2>/dev/null | head -c 64)
+        case "$answer" in
+            *'{'*) bad "a pod gets no answer from another pod's agent" "$(first_line "$answer")" ;;
+            *) ok "a pod gets no answer from another pod's agent" ;;
+        esac
+    else
+        skipped "a pod gets no answer from another pod's agent" "no \`nc\` in the application's image"
+    fi
+else
+    skipped "no content pod has the marker at the volume's root" "no content pod is running"
+    skipped "a pod gets no answer from another pod's agent" "no content pod is running"
 fi
 
 # 3. A rule removed makes both protections missing within the
@@ -212,6 +284,19 @@ if [ -n "${OPENSEAT_TEST_OTHER_ARCH:-}" ]; then
 else
     skipped "a manifest of another architecture is the wrong platform" \
         "OPENSEAT_TEST_OTHER_ARCH is not set"
+fi
+# An image of which no program was executed says nothing of its platform.
+if [ -n "${OPENSEAT_TEST_BARE_IMAGE:-}" ]; then
+    if printf '%s\n' "$images" | grep -F -- "$OPENSEAT_TEST_BARE_IMAGE" \
+        | grep -q 'platform was not verified'; then
+        ok "an image of which no program ran is not usable"
+    else
+        bad "an image of which no program ran is not usable" \
+            "$(first_line "$(printf '%s\n' "$images" | grep -F -- "$OPENSEAT_TEST_BARE_IMAGE")")"
+    fi
+else
+    skipped "an image of which no program ran is not usable" \
+        "OPENSEAT_TEST_BARE_IMAGE is not set"
 fi
 
 # What is left for the piece that makes spaces' directories and

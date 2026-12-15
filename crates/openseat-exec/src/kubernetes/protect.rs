@@ -16,12 +16,23 @@
 //!   attempting what content must not be able to do, shaped as an
 //!   instance, a build and a run ([`super::probes`]).
 //!
+//! What a probe pod is not. All five run under ids of `build_uids`, with
+//! the agent's image and a read-only directory of their own. A pod
+//! "shaped as an instance" or "as a run" is so in its network label and
+//! in its attempts, not in its user id (no id of `space_uids` is taken
+//! for a probe) nor in its mounts (no writable data directory). The
+//! attempt on the user id says so for those columns, and so does
+//! `docs/kubernetes.md`.
+//!
 //! The record (C46). What was established is kept by the Hub with the
 //! kind's version text, which here ends in a digest of every input of the
-//! probes ([`record_key`]) and the AppArmor label the probe pods
-//! reported. [`Protect::establish_needed`] takes the record only when the
-//! Hub's version and that text are what they would be now, and when no
-//! answer in it was missing, refused or unknown. The admission rules are
+//! probes ([`record_key`]: the Hub's version, the entry, the network
+//! policies, and the ids of the agent's and of the configured images)
+//! and the AppArmor label the probe pods reported.
+//! [`Protect::establish_needed`] takes the record only when the Hub's
+//! version and that text are what they would be now, and when no answer
+//! in it was missing, refused or unknown. A failed case of the AppArmor
+//! probe is such an answer ([`profile_fails`]). The admission rules are
 //! probed again even then.
 
 use super::client::{ApiClient, ApiError, Refusal};
@@ -2212,11 +2223,23 @@ impl Protect {
     }
 
     /// Why this backend starts no content now, if it does not (C13, C19,
-    /// C49 (6)). A protection that is pending does not stop a start in
-    /// the set of backends; here it does, since content would then run on
-    /// a cluster nobody examined. A profile that fails one of its cases,
-    /// or a probe pod the cluster could not run, answers
-    /// `backend.runtime_unavailable` with the reason.
+    /// C49 (6)).
+    ///
+    /// * A profile that fails one of its cases, or a probe pod the
+    ///   cluster could not run, answers `backend.runtime_unavailable`
+    ///   with the reason.
+    /// * A protection of the instances' column that is **pending** stops
+    ///   a start here, though it does not in the set of backends: content
+    ///   would run on a cluster nobody examined.
+    /// * `fs_isolation` or `distinct_identity` **missing** stops a start
+    ///   here: they are present or the backend is unprotected (C13, C19),
+    ///   and a negative case of C49 that passes is one of them.
+    /// * `peer_isolation`, `network_policy` or `resource_limits`
+    ///   **missing** is not this kind's to refuse: the entry's `require`
+    ///   decides, in the set of backends (U-5: "with the default
+    ///   `require` nothing starts"). A cluster whose network enforces no
+    ///   policy has `network_policy` missing and, by the certificate,
+    ///   `peer_isolation` present.
     pub fn refusal(&self) -> Option<Error> {
         let (apparmor, fault) = {
             let state = self.state();
@@ -2237,15 +2260,15 @@ impl Protect {
         let reports = self.protections();
         let open: Vec<String> = reports
             .iter()
-            .filter(|r| {
-                !matches!(
-                    r.instances,
-                    Established::Tested | Established::Derived { .. }
-                )
-            })
-            .filter(|r| {
-                r.protection != Declared::ResourceLimits
-                    || !matches!(r.instances, Established::Partial { .. })
+            .filter(|r| match &r.instances {
+                Established::Tested | Established::Derived { .. } => false,
+                Established::Pending { .. } => true,
+                Established::Partial { .. } => r.protection != Declared::ResourceLimits,
+                // `Missing`, and whatever else is not a protection.
+                _ => matches!(
+                    r.protection,
+                    Declared::FsIsolation | Declared::DistinctIdentity
+                ),
             })
             .map(|r| {
                 let why = match &r.instances {
