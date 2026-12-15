@@ -185,6 +185,84 @@ async fn a_backend_of_its_own_capacity_is_counted_against_its_own_limits() {
     assert!(bare.d.reserve_run("b", 0).is_none());
 }
 
+/// Stage 6, C50 and §2 "Sizes": what a backend adds to every instance
+/// (the agent's container of a pod, 64 MiB) is counted in its
+/// `max_memory` with the spec's own limit, wherever memory is reserved
+/// and released. With room for two instances by their limits alone, the
+/// second does not fit once the addition is counted; a backend that adds
+/// nothing counts as before.
+#[tokio::test]
+async fn what_a_backend_adds_to_each_instance_is_counted_in_its_max_memory() {
+    const ADDED: u64 = 64 * 1024 * 1024;
+    let two = Two::new();
+    two.b.fake.update_capabilities(|caps| {
+        caps.capacity = Capacity::Own;
+        caps.instance_memory = ADDED;
+    });
+    let (mut first, spec_first) = app_on("b");
+    first.settings.capacity.min_instances = Some(1);
+    let (second, spec_second) = app_on("b");
+    let own = spec_first(&first, "1").settings.memory.as_bytes();
+    assert_eq!(own, spec_second(&second, "2").settings.memory.as_bytes());
+    assert!(own > 0);
+    // Two instances by their limits, and the agent's memory of one: not
+    // of two.
+    let max_memory = 2 * own + ADDED;
+    let mut options = DispatchOptions {
+        host_instances: 10,
+        ..DispatchOptions::default()
+    };
+    options.budgets = BTreeMap::from([("b".to_owned(), (10, Some(max_memory)))]);
+    let h = two.hub(FakeClock::new(), options);
+    let change =
+        h.d.set_spec(first.space, spec_first(&first, "1"), Gate::ReadyFirst);
+    h.settle().await;
+    change.wait().await.unwrap();
+    let change =
+        h.d.set_spec(second.space, spec_second(&second, "2"), Gate::ReadyFirst);
+    h.settle().await;
+    change.wait().await.unwrap();
+    let refused = h.d.acquire(second.space, Request::page()).await;
+    assert_eq!(refused.refused(), Some(ErrorCode::NodeAtCapacity));
+    assert_eq!(starts(&two.b.fake), 1, "the second would pass `max_memory`");
+    // Runs are pods with an agent too: what is left is `own`, which a run
+    // of that limit does not fit into, and one smaller by the addition
+    // does. Its release gives back what its reservation took.
+    assert!(h.d.reserve_run("b", own).is_none());
+    let run = h.d.reserve_run("b", own - ADDED).expect("it fits exactly");
+    assert!(h.d.reserve_run("b", 0).is_none(), "nothing is left");
+    drop(run);
+    let again = h.d.reserve_run("b", own - ADDED).expect("the room is back");
+    drop(again);
+    // The first instance's end gives back its limit and the addition:
+    // then the second starts.
+    h.d.remove_space(first.space).await;
+    h.settle().await;
+    let d = h.d.clone();
+    let space = second.space;
+    let held = tokio::spawn(async move { d.acquire(space, Request::held()).await });
+    h.settle().await;
+    assert!(held.await.unwrap().lease().is_some());
+    assert_eq!(starts(&two.b.fake), 2);
+    // A backend that adds nothing counts the limits alone: the same two
+    // instances fit the same memory.
+    let plain = Two::new();
+    plain
+        .b
+        .fake
+        .update_capabilities(|caps| caps.capacity = Capacity::Own);
+    let mut options = DispatchOptions {
+        host_instances: 10,
+        ..DispatchOptions::default()
+    };
+    options.budgets = BTreeMap::from([("b".to_owned(), (10, Some(max_memory)))]);
+    let h = plain.hub(FakeClock::new(), options);
+    let run = h.d.reserve_run("b", own).expect("one");
+    let other = h.d.reserve_run("b", own).expect("two");
+    assert!(h.d.reserve_run("b", ADDED + 1).is_none());
+    drop((run, other));
+}
+
 /// [4.1-B] An instance of a space on `a` that `b` lists after a restart is
 /// drained and stopped; one that `a` lists with the right spec hash is
 /// adopted; with `b` stopped, an instance `b` lists is stopped (C40, C59).

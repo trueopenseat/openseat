@@ -45,6 +45,123 @@ See the status and the known limitations in the [README](./README.md).
   not of the architecture asked for, and if the Hub does not start in its
   finished image. See "The images" in `docs/kubernetes.md`.
 
+### The `kubernetes` kind, for services: from its review (stage 6, piece 6.1-D1; C20, C25, C35, C50, C55)
+
+- **The operator's word does not open the sweep by itself, and is not
+  carried by a backup** (C35). `backend sweep`'s permission stood in for
+  both conditions of the gate and was kept in the database alone, so a
+  database backed up after the command and restored later deleted every
+  pod started since. Now the word replaces the mark of a clean stop only:
+  a pod without a row at the first complete list keeps the sweep shut.
+  And the word is one value in the database and in the file
+  `sweep_allowed.<backend>` of the data directory, which a start
+  compares and removes, as it does the mark. In migration 36 (not
+  released) `remote_sweeps.allowed` is a text that may be null.
+- **`backend sweep --list`** prints the pods without a row, each with
+  its UID, its age and its labels, and changes nothing; it is the first
+  step the Hub's messages and the documentation name. `--stop-unknown`
+  and `--leave-unknown` name each pod the same way. The mark of a stop
+  and the word are written to a temporary name, synchronized and
+  renamed.
+- **`openseat admin status` and `openseat admin backends` show the
+  sweep** of a `kubernetes` backend: open, not judged yet, or shut with
+  the reason, the number and names of the pods found without a row and
+  what to run; a sweep that is shut is also among the warnings. The API's
+  backend has a new optional member `sweep`. `openseat-hub check`
+  reports a `kubernetes` entry as "not examined yet" and no longer as
+  `backend: INVALID`: the entry does not make `check` fail.
+- **What is no crash of the application is decided by the reason**, not
+  by whether the pod was already deleted (§6). A cluster whose API cannot
+  be reached at the create call, a pod that did not start in its time, a
+  node that refuses the pod for its AppArmor profile, a pod that is gone
+  and a start that was interrupted no longer count as a crash at start
+  and no longer make the space back off. Where a pod may be left the
+  start answers so (`openseat_exec::error::mark_start_no_crash`), and
+  the dispatcher stops the instance and counts no crash.
+- **The agent's 64 MiB is counted in `max_memory`** (C50). A kind
+  declares what each instance takes beside its spec's limit
+  (`Capabilities::instance_memory`, nothing on the other kinds), and the
+  dispatcher adds it wherever it reserves and releases memory, for
+  instances and runs.
+- **Content is refused by name until the protections are established.**
+  A pending protection does not stop a start in the set of backends, so
+  the kind refuses a start itself while a protection of its instances is
+  pending: `isolation.protection_missing`, "starts no content yet". The
+  refusal ends when the probes of piece 6.1-D2 establish the
+  protections. `survives_hub_restart` is derived for instances only; for
+  builds and runs it is pending.
+- **Mounts.** A bundle or a data directory of another space than the
+  instance's is refused; a directory is looked at from the data
+  directory down without following a link; the checks come before the
+  space's user id is taken and the log's directory is made; and the
+  refusal, the row's detail and the `instance.start_failed` event name
+  no path of the Hub and no numeric owner, which are in the Hub's log.
+  An image reference that `[[images]]` does not hold is refused, also
+  one by digest.
+- **`list`** fails when a row cannot be read, and no longer leaves the
+  row out; a row written before its pod is `starting` for as long as
+  finding pods again gives it, and no longer `lost`.
+
+### The `kubernetes` kind, for services (stage 6, piece 6.1-D1; C24, C28, C31, C35, C39, C52, C55)
+
+- **A Hub with a `kubernetes` entry starts**, inside a cluster. The
+  kinds' factory makes the kind from its entry, with the three
+  declarations only this kind may make (`location = remote`, `listen =
+  tcp`, `storage = volume`). This piece is the kind for services, tried
+  on the tests' cluster of host processes and not yet on a real one.
+  Environments, a space's directories, runs, the probes of the
+  protections and the images' check pods are later pieces: until then no
+  space can be deployed to such a backend, every protection but
+  `survives_hub_restart` is pending, and `openseat-hub check` says that
+  it does not look at the backend yet.
+- **Instances**: `start`, `stop`, `list`, `status`, `probe`, `connect`
+  and `logs` through the remote kind's machine. An instance's pod mounts
+  its bundle, its environment, its space's data and its log's directory,
+  each by sub-path; the space's user id is the store's, from
+  `space_uids`. `status` is the pod's status (the exit code, `OOMKilled`)
+  and never the agent's word. Every method of the backend trait has its
+  answer: moves answer `Unsupported`, `move_refusal` takes the volume's
+  paths out of an error, the Hub socket is relayed, and the start record
+  lasts.
+- **Without `require`, a `kubernetes` entry requires** `fs_isolation`,
+  `peer_isolation`, `network_policy` and `survives_hub_restart`.
+- **`pod_template_file`** is read as one JSON object of at most 64 KiB.
+- **A directory the Hub did not make is never mounted** (C55). Before a
+  pod is asked for, each directory it would mount must be there, on the
+  Hub's own mount, with the Hub's user and the volume's group; the agent
+  then reports the owner, group and mode of what it mounted, and a pod
+  whose report differs is deleted before the environment is sent. Both
+  are `backend.volume_mismatch`. Removing the stray directory, and the
+  refusals by mount options, are not built yet.
+- **Each reason an instance did not start has its own error code**:
+  `backend.no_capacity`, `backend.forbidden`, `backend.pod_mutated`,
+  `backend.image_wrong_platform`, `backend.image_changed`,
+  `backend.volume_mismatch`, `backend.listener_exposed`,
+  `backend.pod_evicted`, `backend.pod_gone`, `backend.start_interrupted`,
+  `backend.authority_rotated` and `backend.epoch_ahead`, beside the
+  existing `backend.image_missing`. A start refused for one of them is no
+  crash of the application.
+- **The sweep of pods without a row has its gate** (C35). It is off after
+  every start until the mark of the last orderly stop is the same in the
+  database and in the data directory (`clean_stop.<backend>`), and the
+  first complete list finds a row for every pod. Otherwise nothing is
+  deleted, the log names the pods, and the new command `openseat-hub
+  backend sweep <name> --stop-unknown` or `--leave-unknown`, run with the
+  Hub stopped, says what they are and turns the sweep on for one start.
+  Migration 36 adds `remote_sweeps`.
+- **From the reviews of the earlier pieces.** A new connection to an
+  agent is accepted only when the cluster answered what the pod is now: a
+  failed look is retried with the wait of a refusal, and "no such pod"
+  ends the instance as `backend.pod_gone` after the grace. An agent that
+  accepts connections and closes them is connected to again with the
+  same doubling wait. A pod whose record of what was sent cannot be
+  written, or is larger than a row holds, is not made. Listings of rows
+  no longer read the stored pod. A list whose pages were halved may have
+  as many more pages, and a watch that ended cleanly starts its count of
+  failures over. A maintenance pod may mount an environment's build tree.
+- Online rotation of the agent authority is not wired to a running Hub:
+  `rotate-keys --agent-authority` still needs the Hub stopped.
+
 ### The client of the cluster and the content pod (stage 6, piece 6.1-C; C28, C35, C42, C49, C50, C55, C56, C57, C60)
 
 - `openseat-exec::kubernetes`: the client of the cluster's API, the pod a

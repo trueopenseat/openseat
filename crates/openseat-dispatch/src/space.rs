@@ -126,16 +126,27 @@ impl Ctx {
         self.budgets.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What one instance of `memory` takes of the backend's memory: its
+    /// own limit and what the backend adds to every instance (stage 6,
+    /// C50: the agent's container of a pod), which is nothing on most
+    /// kinds. Every reservation and every release counts it, here and
+    /// nowhere else, so that the two always agree.
+    fn counted(&self, backend: &str, memory: u64) -> u64 {
+        memory.saturating_add(self.backend.instance_memory(backend))
+    }
+
     /// Whether one more instance of `memory` fits the budget of the
     /// backend: the host's, or the backend's own.
     pub fn has_room(&self, backend: &str, memory: u64) -> bool {
         let budget = self.backend.budget_of(backend);
+        let memory = self.counted(backend, memory);
         self.budgets().has_room(backend, &budget, memory)
     }
 
     /// Takes room for one instance on the backend, if there is any.
     pub fn try_reserve(&self, backend: &str, memory: u64) -> bool {
         let budget = self.backend.budget_of(backend);
+        let memory = self.counted(backend, memory);
         self.budgets().try_reserve(backend, &budget, memory)
     }
 
@@ -143,6 +154,7 @@ impl Ctx {
     /// room for it.
     pub fn reserve(&self, backend: &str, memory: u64) {
         let budget = self.backend.budget_of(backend);
+        let memory = self.counted(backend, memory);
         self.budgets().reserve(&budget, memory);
     }
 
@@ -154,6 +166,7 @@ impl Ctx {
 
     pub fn release(&self, backend: &str, memory: u64) {
         let budget = self.backend.budget_of(backend);
+        let memory = self.counted(backend, memory);
         self.budgets().release(&budget, memory);
     }
 

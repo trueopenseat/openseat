@@ -592,6 +592,7 @@ cases! {
     remote_rows_are_listed_and_ended_rows_go_by_age =>
         conformance::remote::rows_are_listed_and_ended_rows_go_by_age,
     remote_a_member_s_pod_is_one_row => conformance::remote::a_member_s_pod_is_one_row,
+    remote_a_backend_s_sweep_is_one_row => conformance::remote::a_backend_s_sweep_is_one_row,
 }
 
 // Placement (5.2c1).
@@ -1022,6 +1023,20 @@ fn migration_35_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
+/// Migration 36: one table, the SQLite statement translated.
+#[test]
+fn migration_36_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!("../migrations/sqlite/0036_remote_sweeps.sql"));
+    let postgres = statements(include_str!(
+        "../migrations/postgres/0036_remote_sweeps.sql"
+    ));
+    assert_eq!(sqlite.len(), 1, "{sqlite:#?}");
+    assert!(sqlite[0].ends_with(") STRICT"));
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
 #[test]
 fn migration_34_is_sqlite_s_translated() {
     let sqlite = statements(include_str!("../migrations/sqlite/0034_release.sql"));
@@ -1166,7 +1181,7 @@ fn migration_18_is_sqlite_s_translated() {
 /// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DROP TABLE member_pods;
+const UNDO_20: &str = "DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
     DROP INDEX remote_instances_ended;
     DROP INDEX remote_instances_holder;
     DROP TABLE remote_instances;
@@ -1217,7 +1232,7 @@ const UNDO_20: &str = "DROP TABLE member_pods;
 /// Undoes migrations 30 to 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE member_pods;
+const UNDO_18: &str = "DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
     DROP INDEX remote_instances_ended;
     DROP INDEX remote_instances_holder;
     DROP TABLE remote_instances;
@@ -1312,7 +1327,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
     assert_eq!(
         applied,
         [
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
         ]
     );
     assert_eq!(
@@ -1652,7 +1667,7 @@ async fn a_migration_that_cannot_get_its_lock_is_tried_again() {
     case.open().await.close().await;
     let mut admin = case.admin().await;
     sqlx::raw_sql(
-        "DROP TABLE member_pods;
+        "DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
          DROP INDEX remote_instances_ended;
          DROP INDEX remote_instances_holder;
          DROP TABLE remote_instances;
@@ -2206,6 +2221,7 @@ const WRITE_METHODS: &[&str] = &[
     "take_remote_instance",
     "delete_ended_remote_instances",
     "set_member_pod",
+    "set_remote_sweep",
     "note_remain_try",
     "delete_remain",
     "update_rebuild_space_remains",
@@ -2629,6 +2645,15 @@ async fn call(store: &PgStore, method: &str) {
                 namespace: "n".to_owned(),
                 pod_name: "p".to_owned(),
                 pod_uid: "u".to_owned(),
+            })
+            .await
+            .unwrap(),
+        "set_remote_sweep" => store
+            .set_remote_sweep(&openseat_store::model::RemoteSweep {
+                backend: "b".to_owned(),
+                clean_stop: Some("mark".to_owned()),
+                allowed: Some("word".to_owned()),
+                left: vec!["u".to_owned()],
             })
             .await
             .unwrap(),

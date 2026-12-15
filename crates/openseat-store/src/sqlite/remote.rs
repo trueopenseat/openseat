@@ -2,7 +2,9 @@
 //! C33).
 
 use super::{SqliteStore, execute, fetch_list, fetch_opt, get, parsed, parsed_opt, word};
-use crate::model::{MemberPod, Millis, RemoteChange, RemoteInstance, RemoteKind, RemoteState};
+use crate::model::{
+    MemberPod, Millis, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep,
+};
 use crate::repo::{RemoteRepo, StoreResult};
 use openseat_types::id::InstanceId;
 use sqlx::sqlite::SqliteRow;
@@ -43,6 +45,20 @@ fn remote_from(row: &SqliteRow) -> StoreResult<RemoteInstance> {
         reason: get(row, "reason")?,
         reason_detail: get(row, "reason_detail")?,
         sent_pod: get(row, "sent_pod")?,
+    })
+}
+
+fn sweep_from(row: &SqliteRow) -> StoreResult<RemoteSweep> {
+    let left: String = get(row, "left_pods")?;
+    Ok(RemoteSweep {
+        backend: get(row, "backend")?,
+        clean_stop: get(row, "clean_stop")?,
+        allowed: get(row, "allowed")?,
+        left: left
+            .split(',')
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect(),
     })
 }
 
@@ -119,7 +135,13 @@ impl RemoteRepo for SqliteStore {
     ) -> StoreResult<Vec<RemoteInstance>> {
         fetch_list(
             sqlx::query(
-                "SELECT * FROM remote_instances
+                // Every column but `sent_pod`, which no listing needs.
+                "SELECT id, backend, member_id, owner_name, owner_epoch, kind, space_id,
+                    version_id, spec_hash, run_id, bound_user_id, uid, nonce, state, started_at,
+                    asked_at, pod_uid, address, cert_fingerprint, image_id, trusted, authority,
+                    exit_code, exit_reason, ended_at, finish, reason, reason_detail,
+                    NULL AS sent_pod
+                 FROM remote_instances
                  WHERE (?1 IS NULL OR backend = ?1) AND (?2 = 0 OR state <> 'closed')
                  ORDER BY started_at, id",
             )
@@ -301,5 +323,32 @@ impl RemoteRepo for SqliteStore {
             member_pod_from,
         )
         .await
+    }
+
+    async fn remote_sweep(&self, backend: &str) -> StoreResult<Option<RemoteSweep>> {
+        fetch_opt(
+            sqlx::query("SELECT * FROM remote_sweeps WHERE backend = ?").bind(backend),
+            &self.readers,
+            sweep_from,
+        )
+        .await
+    }
+
+    async fn set_remote_sweep(&self, row: &RemoteSweep) -> StoreResult<()> {
+        execute(
+            sqlx::query(
+                "INSERT INTO remote_sweeps (backend, clean_stop, allowed, left_pods)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT (backend) DO UPDATE SET clean_stop = excluded.clean_stop,
+                    allowed = excluded.allowed, left_pods = excluded.left_pods",
+            )
+            .bind(&row.backend)
+            .bind(&row.clean_stop)
+            .bind(&row.allowed)
+            .bind(row.left.join(",")),
+            &self.writer,
+        )
+        .await?;
+        Ok(())
     }
 }

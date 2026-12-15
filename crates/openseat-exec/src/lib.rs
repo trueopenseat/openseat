@@ -21,7 +21,7 @@
 //!   that makes a container (C72, C93), used by no kind yet.
 //! * [`kubernetes`]: the client of a cluster's API, the pod a plan becomes
 //!   and its comparison with the pod that was admitted (stage 6, 6.1-C),
-//!   used by no kind yet.
+//!   and the `kubernetes` kind for services on them (6.1-D1).
 //! * [`conformance`]: the tests every backend must pass.
 
 pub mod backend;

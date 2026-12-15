@@ -3,7 +3,9 @@
 
 use super::tx::End;
 use super::{PgStore, get, parsed, parsed_opt, sql, word};
-use crate::model::{MemberPod, Millis, RemoteChange, RemoteInstance, RemoteKind, RemoteState};
+use crate::model::{
+    MemberPod, Millis, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep,
+};
 use crate::repo::{RemoteRepo, StoreResult};
 use openseat_types::id::InstanceId;
 use sqlx::postgres::PgRow;
@@ -44,6 +46,20 @@ fn remote_from(row: &PgRow) -> StoreResult<RemoteInstance> {
         reason: get(row, "reason")?,
         reason_detail: get(row, "reason_detail")?,
         sent_pod: get(row, "sent_pod")?,
+    })
+}
+
+fn sweep_from(row: &PgRow) -> StoreResult<RemoteSweep> {
+    let left: String = get(row, "left_pods")?;
+    Ok(RemoteSweep {
+        backend: get(row, "backend")?,
+        clean_stop: get(row, "clean_stop")?,
+        allowed: get(row, "allowed")?,
+        left: left
+            .split(',')
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect(),
     })
 }
 
@@ -127,9 +143,17 @@ impl RemoteRepo for PgStore {
         open_only: bool,
     ) -> StoreResult<Vec<RemoteInstance>> {
         self.fetch_list(
-            sql("SELECT * FROM remote_instances
+            // Every column but `sent_pod`, which no listing needs.
+            sql(
+                "SELECT id, backend, member_id, owner_name, owner_epoch, kind, space_id,
+                    version_id, spec_hash, run_id, bound_user_id, uid, nonce, state, started_at,
+                    asked_at, pod_uid, address, cert_fingerprint, image_id, trusted, authority,
+                    exit_code, exit_reason, ended_at, finish, reason, reason_detail,
+                    NULL::text AS sent_pod
+                 FROM remote_instances
                  WHERE ($1::text IS NULL OR backend = $1) AND ($2::bigint = 0 OR state <> 'closed')
-                 ORDER BY started_at, id")
+                 ORDER BY started_at, id",
+            )
             .bind(backend.map(str::to_owned))
             .bind(i64::from(open_only)),
             remote_from,
@@ -299,5 +323,32 @@ impl RemoteRepo for PgStore {
             member_pod_from,
         )
         .await
+    }
+
+    async fn remote_sweep(&self, backend: &str) -> StoreResult<Option<RemoteSweep>> {
+        self.fetch_opt(
+            sql("SELECT * FROM remote_sweeps WHERE backend = $1").bind(backend),
+            sweep_from,
+        )
+        .await
+    }
+
+    async fn set_remote_sweep(&self, row: &RemoteSweep) -> StoreResult<()> {
+        with_retry!(self, "set_remote_sweep", |tx| {
+            tx.execute(
+                sql(
+                    "INSERT INTO remote_sweeps (backend, clean_stop, allowed, left_pods)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (backend) DO UPDATE SET clean_stop = EXCLUDED.clean_stop,
+                        allowed = EXCLUDED.allowed, left_pods = EXCLUDED.left_pods",
+                )
+                .bind(&row.backend)
+                .bind(&row.clean_stop)
+                .bind(&row.allowed)
+                .bind(row.left.join(",")),
+            )
+            .await?;
+            Ok(End::Commit(()))
+        })
     }
 }

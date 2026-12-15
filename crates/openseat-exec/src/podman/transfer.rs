@@ -221,6 +221,47 @@ pub(crate) fn open_dir_no_links(path: &Path) -> io::Result<OwnedFd> {
     .map_err(failed)
 }
 
+/// Opens the directory `relative` beneath `root` for looking at it only
+/// (`O_PATH`), every name in the directory before it and no link followed
+/// in any of them: `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`,
+/// or, on a kernel without it, one component at a time with `O_NOFOLLOW`.
+/// `relative` holds plain names only. A link anywhere is `ELOOP` or
+/// `ENOTDIR`.
+pub(crate) fn open_dir_beneath_no_links(
+    root: BorrowedFd<'_>,
+    relative: &Path,
+) -> Result<OwnedFd, Errno> {
+    let look = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(Errno::INVAL);
+    }
+    match rustix::fs::openat2(
+        root,
+        relative,
+        look,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    ) {
+        Err(Errno::NOSYS) => {}
+        opened => return opened,
+    }
+    let mut dir: Option<OwnedFd> = None;
+    for part in relative.components() {
+        let at = dir.as_ref().map_or(root, |d| d.as_fd());
+        dir = Some(rustix::fs::openat(
+            at,
+            part.as_os_str(),
+            look,
+            Mode::empty(),
+        )?);
+    }
+    dir.ok_or(Errno::INVAL)
+}
+
 /// Opens the single name `name` in `dir` with `flags`, never following a
 /// link and never leaving `dir`: `openat2` with `RESOLVE_BENEATH |
 /// RESOLVE_NO_SYMLINKS`, or `O_NOFOLLOW` on a kernel without it.

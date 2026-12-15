@@ -3919,6 +3919,7 @@ fn backend_info(
         } else {
             vec!["team".into()]
         },
+        sweep: None,
     }
 }
 
@@ -3935,6 +3936,20 @@ fn admin_backends_lists_and_changes_their_state() {
                     backend_info("main", S::Open, true),
                     backend_info("gpu", S::Closed, false),
                     backend_info("old", S::Missing, false),
+                    openseat_types::api::backends::BackendInfo {
+                        kind: "kubernetes".into(),
+                        sweep: Some(openseat_types::api::backends::SweepInfo {
+                            state: openseat_types::api::backends::SweepState::Shut,
+                            why: Some("the database records no clean stop".into()),
+                            unknown_pods: vec!["openseat-pod-a".into(), "openseat-pod-b".into()],
+                            to_open: Some(
+                                "stop the Hub, look at the pods with `openseat-hub backend \
+                                 sweep k8s --list`"
+                                    .into(),
+                            ),
+                        }),
+                        ..backend_info("k8s", S::Open, false)
+                    },
                 ],
             );
         }
@@ -3955,6 +3970,19 @@ fn admin_backends_lists_and_changes_their_state() {
     for expected in ["main (default)", "closed", "missing", "team", "everyone"] {
         assert!(ran.stdout.contains(expected), "{expected}: {ran:#?}");
     }
+    // Stage 6, C35: a sweep that is shut says so, why, which pods were
+    // found without a row, and what to run; a backend without pods says
+    // nothing of a sweep.
+    for expected in [
+        "k8s: sweep of pods without a row in the database: SHUT (none is deleted): the \
+         database records no clean stop",
+        "k8s: pods found without a row: 2: openseat-pod-a, openseat-pod-b",
+        "k8s: to turn it on: stop the Hub, look at the pods with `openseat-hub backend sweep \
+         k8s --list`",
+    ] {
+        assert!(ran.stdout.contains(expected), "{expected}: {ran:#?}");
+    }
+    assert!(!ran.stdout.contains("main: sweep"), "{ran:#?}");
     let ran = run(
         home.signed_in(&mock)
             .args(["admin", "backends", "stop", "gpu"]),

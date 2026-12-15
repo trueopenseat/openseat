@@ -80,6 +80,9 @@ pub struct App {
     /// by the backend's name.
     pub hub_sockets: Arc<crate::hub_socket::HubSockets>,
     pub socket_backends: Vec<(String, Arc<crate::hub_socket::SocketBackend>)>,
+    /// The gate of the sweep of pods without a row of each backend whose
+    /// instances are pods (stage 6, C35), as its kind has it now.
+    pub sweep_gates: openseat_exec::remote::machine::SweepGates,
     /// Integrations with external services, and users' connections.
     pub integrations: Arc<openseat_integrations::Integrations<HubStore>>,
     /// The mail server, when `[email]` sets one that can be used.

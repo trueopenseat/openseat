@@ -40,7 +40,7 @@ use crate::model::{
     NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked,
     SpaceHook, SpaceNotify,
 };
-use crate::model::{MemberPod, RemoteChange, RemoteInstance};
+use crate::model::{MemberPod, RemoteChange, RemoteInstance, RemoteSweep};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -1167,6 +1167,8 @@ forward! {
         fn delete_ended_remote_instances(ended_before: Millis) -> StoreResult<u64>;
         fn set_member_pod(row: &MemberPod) -> StoreResult<()>;
         fn member_pod(member_id: &str) -> StoreResult<Option<MemberPod>>;
+        fn remote_sweep(backend: &str) -> StoreResult<Option<RemoteSweep>>;
+        fn set_remote_sweep(row: &RemoteSweep) -> StoreResult<()>;
     }
     DashboardRepo {
         fn insert_dashboard_code(code: &DashboardCode) -> StoreResult<()>;

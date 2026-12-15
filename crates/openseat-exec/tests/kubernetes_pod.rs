@@ -599,7 +599,7 @@ fn a_pod_of_each_kind_has_only_the_directories_of_section_5() {
     let table: [(Dir, &[PodKind]); 9] = [
         (Dir::Bundle, &[Service, Run]),
         (Dir::Environment, &[Service, Run, Build, Check, Maintenance]),
-        (Dir::EnvironmentBuild, &[Build]),
+        (Dir::EnvironmentBuild, &[Build, Maintenance]),
         (Dir::SpaceData, &[Service, Run, Maintenance]),
         (Dir::InstanceLog, &[Service, Run, Build, Check, Maintenance]),
         (Dir::BuildLog, &[Build]),

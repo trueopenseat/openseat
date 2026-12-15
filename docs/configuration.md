@@ -814,7 +814,7 @@ of kind `systemd`.
 | `name` | text | none, required | Lower-case letters, digits and single `-`, starting with a letter and ending with a letter or a digit, at most 63 characters, unique. |
 | `kind` | `"systemd"`, `"podman"`, `"kubernetes"` or `"process"` | none, required | See below. At most one entry may be of kind `systemd`, and at most one of kind `podman`. |
 | `default` | true or false | `false` | The backend of a space that names none. Exactly one entry must have `default = true`, also when there is only one entry. |
-| `require` | list of protections | `[isolation] require` for `systemd`, none otherwise | The protections this backend must report, in place of `[isolation] require`. A `systemd` entry may not have it when `[isolation] require` is written too: keep one of the two. In effect from this release. |
+| `require` | list of protections | `[isolation] require` for `systemd`; `fs_isolation`, `peer_isolation`, `network_policy` and `survives_hub_restart` for `kubernetes`; none otherwise | The protections this backend must report, in place of `[isolation] require`. A `systemd` entry may not have it when `[isolation] require` is written too: keep one of the two. In effect from this release. |
 | `publishers` | list of group names | empty: everyone who may deploy | The Hub groups whose members may deploy to it. The default backend takes none. A deployment by anyone else, also a later deployment, a rollback or a followed deployment, fails with `403` `backend.not_allowed`. For a deployment by a rebuild, the space's owner is checked. |
 | `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd`, `podman` and `process`, which count in `[limits]`; required for `kubernetes`, whose quota is the operator's. `max_instances` is at least 1 and `max_memory` more than 0. |
 | `podman` | table | the defaults below | Only on an entry of kind `podman`. See [`[backends.podman]`](#backendspodman). |
@@ -846,10 +846,12 @@ Kinds:
     `podman` entry does not start yet, as the kind itself comes in a later
     release of stage 4.3.
 *   `kubernetes`: each instance runs in a pod of a Kubernetes cluster
-    (stage 6). This release reads and checks the entry's keys; a Hub with
-    a `kubernetes` entry does not start yet, as the kind itself comes in a
-    later piece of stage 6. The Helm chart that installs the Hub and the cluster's rules is
-    described in [kubernetes.md](./kubernetes.md).
+    (stage 6). This release has the kind for services only: a Hub with a
+    `kubernetes` entry starts inside the cluster, and nothing can be
+    deployed to the backend until the later pieces of stage 6 build its
+    environments and its probes. The Helm chart that installs the Hub and
+    the cluster's rules, and what the kind does so far, are described in
+    [kubernetes.md](./kubernetes.md).
 
 ### The keys of a `kubernetes` entry
 
@@ -866,7 +868,7 @@ is refused.
 | `space_uids` | two numbers, first and last | `[100000, 165535]` | The user ids of spaces. The same on every `kubernetes` entry of the Hub. |
 | `build_uids` | two numbers, first and last | `[170000, 170999]` | The user ids of builds, one for each running build: `[builds] concurrent` may not exceed their number, and they may not overlap `space_uids`. |
 | `image_pull_secrets` | list of text | none | Names of pull secrets in the content namespace. |
-| `pod_template_file` | absolute path | none | A base pod definition. |
+| `pod_template_file` | absolute path | none | A base pod definition, written as JSON (which a YAML reader also reads), at most 64 KiB: one object. Its labels, annotations, priority class, runtime class, node selection and tolerations are taken; everything the Hub sets itself wins. A file that cannot be read, is larger or is not one JSON object stops the start. |
 | `start_timeout_floor` | duration | `"3m"` | The least `startup_timeout` of a space on this backend. |
 | `apparmor_profile` | text | `"openseat-content-1"` | The AppArmor profile of content pods: the name of a `Localhost` profile, or `runtime-default` (stage 6, C49). |
 | `agent_cpu_limit` | Kubernetes quantity | none | A CPU limit for the agent's container, at least one CPU: `"1"`, `"2"`, `"1500m"` (C50). |

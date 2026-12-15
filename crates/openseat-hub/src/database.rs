@@ -2187,6 +2187,8 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "DROP TABLE remote_sweeps",
+            "DELETE FROM schema_migrations WHERE number = 36",
             "DROP TABLE member_pods",
             "DROP INDEX remote_instances_ended",
             "DROP INDEX remote_instances_holder",

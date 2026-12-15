@@ -279,6 +279,10 @@ pub enum Capacity {
     Own,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// What a backend declares about itself. The rest of the Hub reads this and
 /// never asks which kind a backend is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +318,12 @@ pub struct Capabilities {
     /// What content runs on: empty for the host itself, or the images.
     #[serde(default)]
     pub platforms: Vec<String>,
+    /// The memory, in bytes, that each instance, build and run of the
+    /// backend takes beside the limit of its spec, and that is counted
+    /// with it against the backend's memory (stage 6, C50: the agent's
+    /// container in every pod). Zero for a kind that adds nothing.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub instance_memory: u64,
     /// The backend exists for tests and says so wherever it is shown. No
     /// default: a record that does not say is not read as production.
     pub testing_only: bool,
@@ -343,6 +353,7 @@ impl Capabilities {
             capacity: Capacity::Host,
             moving_deadline: false,
             platforms: Vec::new(),
+            instance_memory: 0,
             testing_only: false,
         }
     }
