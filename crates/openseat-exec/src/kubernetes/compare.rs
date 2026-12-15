@@ -10,7 +10,9 @@
 //!   server's own book-keeping beside them (`resourceVersion`,
 //!   `managedFields`, `selfLink`, and the two deletion fields of a pod
 //!   that is being deleted);
-//! * annotations and labels others add;
+//! * annotations and labels others add, but none under `openseat.io/`:
+//!   those are the Hub's own, and one the plan does not have is a
+//!   difference;
 //! * `spec.dnsPolicy`, `preemptionPolicy`, `priority`, `schedulerName`,
 //!   `terminationGracePeriodSeconds`; `serviceAccount` and
 //!   `serviceAccountName` when they are `default`; the `not-ready` and
@@ -23,14 +25,23 @@
 //! An added container, init container, ephemeral container or volume is
 //! always one. Quantities are compared by their worth, since the server
 //! answers `1000m` as `1`.
+//!
+//! A RuntimeClass that has an `overhead` or a `scheduling` part makes the
+//! API server add `spec.overhead`, node selectors and tolerations to every
+//! pod that names it. None of them is in the list above, so each is a
+//! difference: such a class is not supported with this kind, and the
+//! difference at `spec.overhead` says so.
 
-use super::pod::AUTHORITY_ARGUMENT;
+use super::pod::{AUTHORITY_ARGUMENT, CONTAINER_AGENT};
 use super::quantity;
 use serde_json::Value;
 
 /// The annotation the API server adds when a limit range changed a pod
 /// (C50, U-E6).
 pub const ANNOTATION_LIMIT_RANGER: &str = "kubernetes.io/limit-ranger";
+
+/// The field the API server sets from a RuntimeClass's `overhead`.
+pub const FIELD_OVERHEAD: &str = "spec.overhead";
 
 /// One field in which the admitted pod is not the planned one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +68,13 @@ impl std::fmt::Display for Difference {
         }
         if let Some(by) = &self.by {
             write!(f, " (a limit range: {by})")?;
+        }
+        if self.field == FIELD_OVERHEAD || self.field.starts_with("spec.overhead.") {
+            write!(
+                f,
+                " (the pod's RuntimeClass has an overhead; a class with `overhead` or \
+                 `scheduling` is not supported)"
+            )?;
         }
         Ok(())
     }
@@ -129,8 +147,12 @@ fn may_be_added(path: &str, found: &Value) -> bool {
     }
     if let Some(key) = path.strip_prefix("metadata.annotations.") {
         // An annotation of the earlier way to name an AppArmor profile is
-        // never another's to add (C49).
-        return !key.starts_with("container.apparmor.security.beta.kubernetes.io/");
+        // never another's to add (C49), and none of the Hub's own is.
+        return !key.starts_with("container.apparmor.security.beta.kubernetes.io/")
+            && !hub_key(key);
+    }
+    if let Some(key) = path.strip_prefix("metadata.labels.") {
+        return !hub_key(key);
     }
     match path {
         "status"
@@ -149,8 +171,16 @@ fn may_be_added(path: &str, found: &Value) -> bool {
         | "spec.terminationGracePeriodSeconds"
         | "spec.nodeName" => true,
         "spec.serviceAccount" | "spec.serviceAccountName" => found == "default",
-        _ => path.starts_with("metadata.labels."),
+        _ => false,
     }
+}
+
+/// Whether a label's or an annotation's key is the Hub's own: under
+/// `openseat.io/` or a name beneath it (`apparmor.openseat.io/`). The
+/// pod's rows, the sweeps and the network rules read these, so one that
+/// the plan does not have is never another's to add.
+fn hub_key(key: &str) -> bool {
+    key.starts_with("openseat.io/") || key.contains(".openseat.io/")
 }
 
 /// Whether a field is a quantity, compared by its worth.
@@ -325,14 +355,30 @@ impl Walk {
     }
 }
 
+/// The arguments of the agent's container, and of no other: the
+/// application's arguments are its own, whatever they look like.
+fn agent_args(pod: &Value) -> Option<&Vec<Value>> {
+    pod.pointer("/spec/containers")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|c| c.get("name").and_then(Value::as_str) == Some(CONTAINER_AGENT))?
+        .get("args")
+        .and_then(Value::as_array)
+}
+
 /// A copy of the pod without the agent's authority arguments, when the
-/// plan has none to compare (see [`AUTHORITY_ARGUMENT`]).
+/// plan has none to compare (see [`AUTHORITY_ARGUMENT`]). Only the agent's
+/// container is touched: the same words among another container's
+/// arguments stay, and are a difference.
 fn without_authorities(pod: &Value) -> Value {
     let mut pod = pod.clone();
     let containers = pod
         .pointer_mut("/spec/containers")
         .and_then(Value::as_array_mut);
     for container in containers.into_iter().flatten() {
+        if container.get("name").and_then(Value::as_str) != Some(CONTAINER_AGENT) {
+            continue;
+        }
         let Some(args) = container.get_mut("args").and_then(Value::as_array_mut) else {
             continue;
         };
@@ -353,13 +399,7 @@ fn without_authorities(pod: &Value) -> Value {
 }
 
 fn has_authorities(pod: &Value) -> bool {
-    pod.pointer("/spec/containers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c.get("args").and_then(Value::as_array))
-        .flatten()
-        .any(|a| a == AUTHORITY_ARGUMENT)
+    agent_args(pod).is_some_and(|args| args.iter().any(|a| a == AUTHORITY_ARGUMENT))
 }
 
 /// Every field in which `admitted` is not `planned`; none when the pod is
