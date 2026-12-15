@@ -374,7 +374,7 @@ mod tests {
 
         let open = shown_gate("k8s", SweepGate::Open);
         assert_eq!(
-            (open.state.clone(), open.why.clone(), open.to_open.clone()),
+            (open.state, open.why.clone(), open.to_open.clone()),
             (SweepState::Open, None, None)
         );
         let waiting = shown_gate("k8s", SweepGate::Waiting);
