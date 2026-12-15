@@ -41,6 +41,12 @@ const HOUSEKEEPING: Duration = openseat_deploy::retention::CLEANUP_PERIOD;
 /// they could not be put right; each is tried again only once its own
 /// pause, which grows to a bound, has passed (C129(1)).
 const HELD_PASS: Duration = Duration::from_secs(15);
+/// How often the Hub runs the own clean-up of the backends whose
+/// instances are pods, beside the hourly one: that kind probes its
+/// admission rules every five minutes and removes its check pods after a
+/// quarter of an hour, and each of its parts keeps its own time, so a
+/// pass that finds nothing due does little.
+const PODS_PASS: Duration = Duration::from_secs(60);
 /// How long to wait before adoption is tried again after it failed.
 const ADOPT_RETRY: Duration = Duration::from_secs(10);
 /// How often the instances are looked at for log files to export.
@@ -997,11 +1003,33 @@ enum Opening {
 fn left_apart(config: &HubConfig, opening: Opening) -> HashSet<String> {
     match opening {
         Opening::Hub => HashSet::new(),
-        Opening::Command => kinds::entries(config)
-            .into_iter()
-            .filter(|entry| kinds::runs_elsewhere(entry))
-            .map(|entry| entry.name.clone())
-            .collect(),
+        Opening::Command => of_pods(config),
+    }
+}
+
+/// The backends whose instances are pods of a cluster: the ones a command
+/// leaves apart, and the ones whose own clean-up the Hub runs every
+/// [`PODS_PASS`].
+fn of_pods(config: &HubConfig) -> HashSet<String> {
+    kinds::entries(config)
+        .into_iter()
+        .filter(|entry| kinds::runs_elsewhere(entry))
+        .map(|entry| entry.name.clone())
+        .collect()
+}
+
+/// The own clean-up of the backends whose instances are pods, between two
+/// of the Hub's hourly ones (which run it too). Without it a rule that is
+/// removed from the cluster would show after an hour, not after five
+/// minutes, and a check pod would stay as long.
+async fn pods_pass(app: &App, names: &HashSet<String>) {
+    if names.is_empty() || !app.holding.can_work() {
+        return;
+    }
+    for (name, done) in app.backends.housekeeping_of(names).await {
+        if let Err(e) = done {
+            tracing::warn!(backend = %name, "the backend's own clean-up failed: {}", e.message);
+        }
     }
 }
 
@@ -2338,10 +2366,19 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut held = tokio::time::interval(HELD_PASS);
             held.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first pass a period after the start: the hourly clean-up
+            // runs at once and does the same.
+            let of_pods = of_pods(&app.config);
+            let mut pods = tokio::time::interval_at(
+                tokio::time::Instant::now() + PODS_PASS,
+                PODS_PASS,
+            );
+            pods.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = tick.tick() => housekeeping(&app).await,
                     _ = held.tick() => heal_held(&app).await,
+                    _ = pods.tick() => pods_pass(&app, &of_pods).await,
                 }
             }
         })
@@ -2503,6 +2540,16 @@ mod tests {
         let apart = left_apart(&config, Opening::Command);
         assert_eq!(apart, HashSet::from(["k8s".to_owned()]));
         assert!(left_apart(&config, Opening::Hub).is_empty());
+        // The same backends are the ones whose own clean-up the Hub runs
+        // every minute: the admission rules are due every five minutes,
+        // which an hourly clean-up alone would not keep.
+        assert_eq!(of_pods(&config), HashSet::from(["k8s".to_owned()]));
+        const {
+            assert!(
+                PODS_PASS.as_secs() * 5
+                    <= openseat_exec::kubernetes::protect::ADMISSION_EVERY.as_secs()
+            );
+        }
     }
     use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope};
     use std::sync::Mutex;

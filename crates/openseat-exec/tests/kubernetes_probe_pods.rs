@@ -156,6 +156,43 @@ async fn a_workload_that_ignores_term_is_ended_by_the_launcher() {
     assert!(f.cluster.pods().is_empty());
 }
 
+/// What a cluster showed: a container that goes over its memory is ended
+/// as a whole, its launcher too, so no word of the end comes from the
+/// agent. The pod's status shows the end, and the probe is not waited for
+/// until its time limit (which made an establishment take two minutes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_container_the_cluster_ended_is_not_waited_for_to_the_time_limit() {
+    let f = fixture!();
+    let runner = runner(&f);
+    let mut pod = ProbePod::new(
+        "instances-a",
+        170_002,
+        Work::Probes(vec![text(&["stay", "60"])]),
+    );
+    pod.time_limit = Duration::from_secs(60);
+    let opened = runner.open(&pod).await.expect("the pod opens");
+    let name = f.cluster.pods()[0].name.clone();
+    let cluster = f.cluster.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cluster.set_terminated(&name, 137, "OOMKilled");
+    });
+    let began = std::time::Instant::now();
+    let run = runner.finish(&pod, opened).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "waited {:?}, as long as the time limit",
+        began.elapsed()
+    );
+    assert!(run.fault.is_none(), "{:?}", run.fault);
+    assert_eq!(run.ended, None, "the launcher said nothing");
+    assert_eq!(
+        run.terminated.as_ref().map(|t| t.reason.as_str()),
+        Some("OOMKilled")
+    );
+    assert!(f.cluster.pods().is_empty());
+}
+
 /// [Proof, C28] A probe pod that the cluster changed gives no answer:
 /// it is deleted before its workload is started, whether the change
 /// shows at admission or only afterwards.

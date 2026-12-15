@@ -74,6 +74,11 @@ pub const ROOT_MARKER: &str = ".openseat-check";
 const GONE_WAIT: Duration = Duration::from_secs(45);
 /// The grace of the stop a probe asks for, in milliseconds.
 const STOP_GRACE_MS: u64 = 1000;
+/// How often a probe pod's status is read while its workload is waited
+/// for, and how long the launcher's word of the end is waited for once
+/// the status shows the application's container ended.
+const STATUS_LOOK: Duration = Duration::from_secs(2);
+const ENDED_WORD_WAIT: Duration = Duration::from_secs(2);
 
 /// Whether a pod is a check pod, by its label.
 pub fn is_check_pod(pod: &Pod) -> bool {
@@ -971,9 +976,25 @@ impl PodRunner {
             Work::Probes(probes) => probes.len(),
             Work::Launcher(_) => 1,
         };
-        let until = tokio::time::Instant::now() + pod.time_limit;
+        let mut until = tokio::time::Instant::now() + pod.time_limit;
         let mut stop_asked = false;
+        // The application's container may end with no word of its
+        // launcher: the cluster ends a container that went over its
+        // memory as a whole, launcher and all. The pod's status shows that
+        // end, so it is looked at while waiting; the launcher's own word,
+        // where there is one, gets a moment more to arrive.
+        let mut look = tokio::time::Instant::now() + STATUS_LOOK;
+        let mut seen_ended = false;
         loop {
+            if !seen_ended && tokio::time::Instant::now() >= look {
+                look = tokio::time::Instant::now() + STATUS_LOOK;
+                if let Ok(Some(p)) = self.cluster.get(&live.pod_name).await
+                    && p.terminated.is_some()
+                {
+                    seen_ended = true;
+                    until = until.min(tokio::time::Instant::now() + ENDED_WORD_WAIT);
+                }
+            }
             if pod.stop && !stop_asked {
                 let answers = answers_of(&read_capped(&live.log));
                 if answers.len() >= expected {

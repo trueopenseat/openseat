@@ -789,7 +789,7 @@ What each protection rests on:
 | `peer_isolation` | The certificate. The Hub, offered another pod's agent as an instance's, refuses it; and each pod speaks to another pod's agent in plain text, without the Hub's certificate, and must be answered nothing (a TLS alert, or a closed connection). A pod that cannot even connect to the agent, while the Hub is connected to it, was refused before the certificate. |
 | `network_policy` | A pod with the network connects to the cluster's name service (the control); a pod without it cannot. No pod connects to a listener of the Hub's own, to another pod's agent, to the cluster's API, or into a range the policy excludes. |
 | `resource_limits` | A workload that takes twice its memory is ended (tried). The container's control group has a CPU quota (read from `cpu.max`, not tried; none is **missing**, one that cannot be read is said). Always **partial**: the number of processes is bounded only by the node's own setting, which the Hub cannot read and a pod cannot set; the reason says how many processes a probe held. |
-| `survives_hub_restart` | Not tried: it follows for instances from their rows, and for builds from what their pods are, the cluster's and not children of the Hub, as on the `podman` and `systemd` kinds. A build itself is one call of the Hub and is **not continued** over a restart: the Hub that starts anew ends the pods a build left and removes its tree, the deployment has failed, and it can be repeated. Pending for runs, which this release does not make as pods. |
+| `survives_hub_restart` | Not tried: it follows for instances from their rows, and for builds from what their pods are, the cluster's and not children of the Hub, as on the `podman` and `systemd` kinds. A build itself is one call of the Hub and is **not continued** over a restart: the Hub that starts anew ends the pods a build left and removes its tree, the deployment has failed, and it can be repeated. Derived for runs as well: this release makes no run as a pod, and one would be the cluster's like the rest (a column left pending would have the Hub probe again without end). |
 
 A protection is **present** when every attempt on it was refused,
 **missing** when one succeeded, and **pending** when one could not be
@@ -933,8 +933,9 @@ kind refuses every start (a protection of the instances' column missing
 or not probed, whatever `isolation.require` names, an empty list too),
 that is a problem, in the words of the refusal and with its code. With
 the default `require`, `survives_hub_restart` is counted as well: it is
-pending for builds in this release, so `check` reads `result: ready` on
-a cluster only where the entry's `require` leaves it out.
+derived in every column (a build does not outlive the Hub, and its
+deployment fails cleanly and can be repeated), so `check` reads
+`result: ready` on a sound cluster with the default `require`.
 
 Beside the six protections, by column, with how each was established,
 and the images with their ids (an index digest is accepted: the id is
@@ -1419,8 +1420,8 @@ against a cluster; the script as a whole has not run on one yet. See the head
 of the script.
 
 `tests/cluster/kubernetes/check-tests.sh` runs `openseat-hub check` in
-the Hub's pod. On a sound cluster it expects `result: ready` (the
-entry's `require` must leave out `survives_hub_restart` for that), and
+the Hub's pod. On a sound cluster it expects `result: ready`, with the
+default `require` too, and
 it expects each fault to be named, with its cause, and the command to
 fail: a rule removed, the network policies removed (the control run), a
 namespace labelled for injection (read with the chart's own right), and

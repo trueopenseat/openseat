@@ -1999,8 +1999,22 @@ impl Backends {
 
     /// Runs every backend's own clean-up.
     pub async fn housekeeping_all(&self) -> Vec<(String, Result<()>)> {
+        self.housekeeping_where(|_| true).await
+    }
+
+    /// Runs the own clean-up of the backends named in `names` alone: of
+    /// the kinds whose clean-up has parts that are due more often than
+    /// the Hub's hourly one.
+    pub async fn housekeeping_of(&self, names: &HashSet<String>) -> Vec<(String, Result<()>)> {
+        self.housekeeping_where(|name| names.contains(name)).await
+    }
+
+    async fn housekeeping_where(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<(String, Result<()>)> {
         let mut all = Vec::new();
-        for named in &self.named {
+        for named in self.named.iter().filter(|named| wanted(&named.name)) {
             let done = match self.may_begin("the backend's own clean-up", &named.name) {
                 Ok(()) => named.backend.housekeeping().await,
                 Err(e) => Err(e),

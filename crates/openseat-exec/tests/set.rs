@@ -625,6 +625,17 @@ async fn establish_and_housekeeping_reach_every_backend() {
     for fake in [&two.a, &two.b] {
         assert_eq!(fake.calls(), [Call::Establish, Call::Housekeeping]);
     }
+    // The clean-up of the named backends alone, which the Hub runs more
+    // often for the kinds that have parts due within minutes.
+    let named = std::collections::HashSet::from(["b".to_owned()]);
+    let done = set.housekeeping_of(&named).await;
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].0, "b");
+    assert_eq!(two.a.calls(), [Call::Establish, Call::Housekeeping]);
+    assert_eq!(
+        two.b.calls(),
+        [Call::Establish, Call::Housekeeping, Call::Housekeeping]
+    );
 }
 
 /// The methods of a trait of `src/backend.rs`, from its source.
