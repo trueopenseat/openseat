@@ -184,12 +184,19 @@ async fn the_mark(store: &HubStore, dir: &std::path::Path) {
             },
         )])
     };
-    // A first start, and a start after a crash: no mark, the gate is
-    // shut. Only the backend whose instances are pods has one.
-    assert_eq!(
-        at_start(store, &layout, &config).await.unwrap(),
-        start(false)
-    );
+    // A first start, and a start after a crash: no mark. The database is
+    // new to the backend (no mark ever, no row), which the kind's gate
+    // opens on only while no pod of the installation is there. Only the
+    // backend whose instances are pods has one.
+    let new = BTreeMap::from([(
+        BACKEND.to_owned(),
+        SweepStart {
+            fresh: true,
+            ..SweepStart::default()
+        },
+    )]);
+    assert_eq!(at_start(store, &layout, &config).await.unwrap(), new);
+    assert_eq!(at_start(store, &layout, &config).await.unwrap(), new);
     assert_eq!(store.remote_sweep("here").await.unwrap(), None);
 
     // An orderly stop leaves the same mark in both places, and the start
@@ -252,6 +259,50 @@ async fn the_mark(store: &HubStore, dir: &std::path::Path) {
         None,
         "a mark that did not match is cleared all the same"
     );
+}
+
+/// A database is new to a backend only while it has never recorded a
+/// mark or a word for it and holds no row of it: an older backup that
+/// holds rows (a closed one too) is not new, and neither is a database
+/// that once recorded a stop.
+async fn the_new_database(store: &HubStore, dir: &std::path::Path) {
+    let config = config();
+    let layout = Layout::new(dir.join("data3"), dir.join("run3"));
+    std::fs::create_dir_all(layout.data_dir()).unwrap();
+    assert!(at_start(store, &layout, &config).await.unwrap()[BACKEND].fresh);
+    // A closed row of the backend: a backup taken while it ran.
+    let mut closed = row(&InstanceId::new());
+    closed.state = RemoteState::Closed;
+    closed.ended_at = Some(2);
+    assert!(store.insert_remote_instance(&closed).await.unwrap());
+    let restored = &at_start(store, &layout, &config).await.unwrap()[BACKEND];
+    assert!(!restored.fresh, "{restored:?}");
+    assert!(!restored.clean_stop && !restored.allowed);
+}
+
+#[tokio::test]
+async fn a_database_with_a_row_of_the_backend_is_not_new_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    the_new_database(&sqlite_store(dir.path()).await, dir.path()).await;
+    // Nor one that recorded a stop and holds no row.
+    let dir = tempfile::tempdir().unwrap();
+    let store = sqlite_store(dir.path()).await;
+    let config = config();
+    let layout = Layout::new(dir.path().join("data"), dir.path().join("run"));
+    std::fs::create_dir_all(layout.data_dir()).unwrap();
+    at_stop(&store, &layout, &config).await;
+    std::fs::remove_file(mark_file(&layout, BACKEND)).unwrap();
+    let start = &at_start(&store, &layout, &config).await.unwrap()[BACKEND];
+    assert!(!start.fresh && !start.clean_stop, "{start:?}");
+}
+
+#[tokio::test]
+async fn a_database_with_a_row_of_the_backend_is_not_new_on_postgres() {
+    let Some((store, _db)) = pg_store("remote_sweep::the_new_database").await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    the_new_database(&store, dir.path()).await;
 }
 
 /// The operator's command: what it shows, what it stops, what it leaves,
@@ -380,6 +431,7 @@ async fn the_command(store: &HubStore, dir: &std::path::Path) {
             clean_stop: false,
             allowed: true,
             left: left.clone(),
+            fresh: false,
         }
     );
     // The operator's word is for one start, and is used up in both
@@ -395,6 +447,7 @@ async fn the_command(store: &HubStore, dir: &std::path::Path) {
             clean_stop: false,
             allowed: false,
             left: left.clone(),
+            fresh: false,
         }
     );
 
@@ -436,6 +489,7 @@ async fn the_command(store: &HubStore, dir: &std::path::Path) {
             clean_stop: false,
             allowed: true,
             left: vec!["uid-a".to_owned()],
+            fresh: false,
         }
     );
     store.set_remote_sweep(&backup).await.unwrap();
@@ -445,6 +499,7 @@ async fn the_command(store: &HubStore, dir: &std::path::Path) {
             clean_stop: false,
             allowed: false,
             left: vec!["uid-a".to_owned()],
+            fresh: false,
         },
         "a restored database does not carry the operator's word"
     );

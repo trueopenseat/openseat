@@ -402,6 +402,57 @@ async fn after_a_start_on_a_database_that_lacks_rows_running_pods_are_not_delete
     b.stop(&kept, Duration::from_secs(5)).await.unwrap();
 }
 
+/// [6.1-H] A database new to the backend (no mark ever, no row) has no
+/// clean stop to record: the first Hub on it opened the sweep only after
+/// it had been stopped once. Its gate opens when the first complete list
+/// holds no pod of the installation, and any such pod keeps it shut, as
+/// without a mark; a database that is not new stays shut without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_database_opens_the_sweep_only_while_no_pod_of_the_installation_runs() {
+    let f = fixture!();
+    let b = f.kind_with(|c| c.sweep_start.fresh = true);
+    b.housekeeping().await.unwrap();
+    assert_eq!(b.remote().sweep_gate(), SweepGate::Open);
+    // A pod this Hub made since its start has its row: still open.
+    let mine = started(&f, &b).await;
+    b.housekeeping().await.unwrap();
+    assert_eq!(b.remote().sweep_gate(), SweepGate::Open);
+    b.stop(&mine, Duration::from_secs(5)).await.unwrap();
+    drop(b);
+    // Not new, no mark: shut, as before.
+    let b = f.kind_with(|_| {});
+    b.housekeeping().await.unwrap();
+    assert!(
+        matches!(b.remote().sweep_gate(), SweepGate::Shut { .. }),
+        "{:?}",
+        b.remote().sweep_gate()
+    );
+    drop(b);
+    // A pod of the installation that the new database does not know.
+    let first = f.kind_with(|_| {});
+    let lost = started(&f, &first).await;
+    drop(first);
+    f.records.forget(&lost.instance_id);
+    let b = f.kind_with(|c| {
+        c.orphan_age = Duration::ZERO;
+        c.orphan_gap = Duration::from_millis(20);
+        c.sweep_start.fresh = true;
+    });
+    for _ in 0..3 {
+        b.housekeeping().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    match b.remote().sweep_gate() {
+        SweepGate::Shut { why, unknown } => {
+            assert!(why.contains("new to this backend"), "{why}");
+            assert_eq!(unknown.len(), 1, "{unknown:?}");
+            assert_eq!(unknown[0].name, pod_name(lost.instance_id.as_str()));
+        }
+        other => panic!("the gate is {other:?}"),
+    }
+    assert_eq!(f.cluster.pods().len(), 1, "the pod runs on");
+}
+
 /// After a clean stop, with every pod's row there, the first complete
 /// list opens the gate by itself, and a pod made later with the Hub's
 /// labels and no row is deleted.

@@ -225,6 +225,16 @@ pub struct SweepStart {
     /// The UIDs of the pods the operator chose to leave: never deleted
     /// for having no row.
     pub left: Vec<String>,
+    /// The database is new to this backend: it has never recorded a mark
+    /// of a stop or a word of the operator for it, and holds no row of it
+    /// (instances, builds, maintenance and runs are all rows), closed ones
+    /// included. No Hub before this one ran the backend on it, so there
+    /// is no clean stop to record; the gate opens when the first complete
+    /// list holds no pod of the installation at all (a check pod aside,
+    /// which has no row by design). Any such pod keeps it shut as without
+    /// a mark: a restored backup that holds rows is not new, and one that
+    /// holds none is still shut by the pods started since it was taken.
+    pub fresh: bool,
 }
 
 /// A pod with the Hub's labels and no row.
@@ -3193,8 +3203,23 @@ impl Shared {
         // and a Hub started right after it would shut the gate over them.
         // Such a pod is going whatever the gate says.
         let listed: Vec<Pod> = pods.values().filter(|p| !p.deleting).cloned().collect();
-        let unknown = unknown_pods(&listed, all, &start.left);
-        let why = if !start.clean_stop && !start.allowed {
+        let mut unknown = unknown_pods(&listed, all, &start.left);
+        // A new database held no row at the start, so a row now is one
+        // this process made, and every other pod of the installation was
+        // there before it: such a pod counts, also one the cluster is
+        // deleting.
+        let all_pods: Vec<Pod> = pods.values().cloned().collect();
+        let before = unknown_pods(&all_pods, all, &[]);
+        let new_and_empty = start.fresh && before.is_empty();
+        let why = if !start.clean_stop && !start.allowed && start.fresh && !new_and_empty {
+            unknown = before;
+            Some(
+                "the database is new to this backend and the first complete list after the \
+                 start held pods with this Hub's labels: a database put in place of another \
+                 lacks the rows of pods that run"
+                    .to_owned(),
+            )
+        } else if !start.clean_stop && !start.allowed && !new_and_empty {
             Some(
                 "the database does not record the clean stop of the Hub that ran before this \
                  one: it may be a restored or copied database, which lacks the rows of pods \
