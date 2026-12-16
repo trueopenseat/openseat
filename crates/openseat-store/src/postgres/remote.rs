@@ -256,11 +256,13 @@ impl RemoteRepo for PgStore {
     async fn take_remote_instance(
         &self,
         id: &InstanceId,
+        from: (&str, i64),
         member_id: &str,
         owner_name: &str,
         epoch: i64,
     ) -> StoreResult<Option<RemoteInstance>> {
-        // Kind R: one statement; the stored epoch decides.
+        // Kind R: one statement; the holder read and the stored epoch
+        // decide.
         with_retry!(self, "take_remote_instance", |tx| {
             let taken = tx
                 .optional(
@@ -268,12 +270,15 @@ impl RemoteRepo for PgStore {
                         "UPDATE remote_instances SET member_id = $1, owner_name = $2,
                             owner_epoch = $3
                          WHERE id = $4 AND owner_epoch < $3 AND state <> 'closed'
+                           AND member_id = $5 AND owner_epoch = $6
                          RETURNING *",
                     )
                     .bind(member_id)
                     .bind(owner_name)
                     .bind(epoch)
-                    .bind(id.to_string()),
+                    .bind(id.to_string())
+                    .bind(from.0)
+                    .bind(from.1),
                     remote_from,
                 )
                 .await?;

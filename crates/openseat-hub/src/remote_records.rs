@@ -48,6 +48,7 @@ impl RemoteRecords for StoreRecords {
     fn take<'a>(
         &'a self,
         id: &'a InstanceId,
+        from: (&'a str, i64),
         member_id: &'a str,
         owner_name: &'a str,
         epoch: i64,
@@ -55,7 +56,7 @@ impl RemoteRecords for StoreRecords {
         Box::pin(async move {
             Ok(self
                 .0
-                .take_remote_instance(id, member_id, owner_name, epoch)
+                .take_remote_instance(id, from, member_id, owner_name, epoch)
                 .await?)
         })
     }

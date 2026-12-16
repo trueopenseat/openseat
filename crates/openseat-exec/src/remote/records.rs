@@ -36,10 +36,14 @@ pub trait RemoteRecords: Send + Sync + 'static {
         epoch: i64,
         change: &'a RemoteChange,
     ) -> BoxFuture<'a, Result<bool>>;
-    /// Gives a row to a new holder with a higher epoch in one step.
+    /// Gives a row to a new holder with a higher epoch in one step, only
+    /// while it is still held by `from` (the member and the epoch the
+    /// taker read): a row another holder took meanwhile is never taken
+    /// from it (C67 (7)).
     fn take<'a>(
         &'a self,
         id: &'a InstanceId,
+        from: (&'a str, i64),
         member_id: &'a str,
         owner_name: &'a str,
         epoch: i64,
@@ -232,6 +236,7 @@ mod mem {
         fn take<'a>(
             &'a self,
             id: &'a InstanceId,
+            from: (&'a str, i64),
             member_id: &'a str,
             owner_name: &'a str,
             epoch: i64,
@@ -239,7 +244,12 @@ mod mem {
             Box::pin(async move {
                 let mut g = self.lock();
                 match g.rows.get_mut(&id.to_string()) {
-                    Some(r) if r.owner_epoch < epoch && r.state != RemoteState::Closed => {
+                    Some(r)
+                        if r.owner_epoch < epoch
+                            && r.state != RemoteState::Closed
+                            && r.member_id == from.0
+                            && r.owner_epoch == from.1 =>
+                    {
                         r.member_id = member_id.to_owned();
                         r.owner_name = owner_name.to_owned();
                         r.owner_epoch = epoch;

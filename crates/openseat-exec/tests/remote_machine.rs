@@ -12,7 +12,7 @@ use openseat_exec::remote::authority::{AuthorityKey, AuthoritySet, HubCertSpec};
 use openseat_exec::remote::cluster::{PodFailure, Sent, pod_name};
 use openseat_exec::remote::link::{AgentLink, LinkError, LinkParams, backoff, error_code};
 use openseat_exec::remote::machine::{CrashPoint, SweepGate, reason};
-use openseat_exec::remote::records::{MemRecords, OnlyMember, RemoteRecords};
+use openseat_exec::remote::records::{Holders, MemRecords, OnlyMember, RemoteRecords};
 use openseat_exec::remote::rotation::{
     AuthorityStore, Options, Rotation, RotationError, not_only, unconfirmed_connection,
     unconfirmed_trust,
@@ -72,6 +72,18 @@ fn open_rows(f: &Fixture) -> Vec<RemoteInstance> {
         .collect()
 }
 
+/// The holders as a former Hub sees them while its successor lives: no
+/// other member is gone, so it takes nothing back (6.3-A: a take goes
+/// above the row's epoch, so a former Hub that took a live successor's
+/// rows would win them back).
+struct NoneGone;
+
+impl Holders for NoneGone {
+    fn is_gone<'a>(&'a self, _member_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+}
+
 // ----- the schedule of C52 ------------------------------------------------
 
 #[test]
@@ -88,7 +100,7 @@ fn the_wait_after_a_refusal_is_5_seconds_doubled_up_to_5_minutes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_higher_epoch_takes_the_instance_and_the_earlier_client_is_refused() {
     let f = fixture!();
-    let a = f.backend();
+    let a = f.backend_over(Arc::new(f.records.clone()), Arc::new(NoneGone), |_| {});
     let i = started(&f, &a).await;
     let first = row_of(&f, &i.instance_id);
     let a_epoch = a.remote().epoch().await.unwrap();
@@ -133,6 +145,40 @@ async fn a_higher_epoch_takes_the_instance_and_the_earlier_client_is_refused() {
     b.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
 
+/// [6.3-A, C67 (6)] A member whose process started before the holder that
+/// is now gone has a lower epoch than the holder's rows: it still takes
+/// them, above their epoch, and the agent accepts it. (Before, its take was
+/// refused for good, and the instance was nobody's.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_started_before_the_gone_holder_takes_its_rows_above_their_epoch() {
+    let f = fixture!();
+    let early = f.backend();
+    let early_epoch = early.remote().epoch().await.unwrap();
+    let later = f.backend();
+    let i = started(&f, &later).await;
+    let was = row_of(&f, &i.instance_id);
+    assert!(was.owner_epoch > early_epoch, "the later process's epoch");
+    drop(later);
+
+    let listed = early.list().await.unwrap();
+    assert!(
+        listed.iter().any(|l| l.instance == i),
+        "the instance is the early member's now"
+    );
+    let taken = row_of(&f, &i.instance_id);
+    assert_eq!(taken.member_id, early.remote().config().member_id);
+    assert!(
+        taken.owner_epoch > was.owner_epoch,
+        "taken above the row's epoch: {} after {}",
+        taken.owner_epoch,
+        was.owner_epoch
+    );
+    assert!(early.remote().holds(&i.instance_id).await.unwrap());
+    wait_ready(&early, &i, READY).await;
+    early.stop(&i, Duration::from_secs(5)).await.unwrap();
+    assert!(open_rows(&f).is_empty());
+}
+
 /// [6.1-G, C32] A successor (a new member with a higher epoch, its holder
 /// gone) takes every instance at its first list and reaches every agent at
 /// once; after that first contact every agent refuses the former Hub's
@@ -142,7 +188,7 @@ async fn a_higher_epoch_takes_the_instance_and_the_earlier_client_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_successor_reaches_every_agent_at_once_and_the_former_relays_are_cut() {
     let f = fixture!();
-    let a = f.backend();
+    let a = f.backend_over(Arc::new(f.records.clone()), Arc::new(NoneGone), |_| {});
     let first = started(&f, &a).await;
     let second = started(&f, &a).await;
     let a_epoch = a.remote().epoch().await.unwrap();
@@ -2107,11 +2153,12 @@ impl RemoteRecords for Hooked {
     fn take<'a>(
         &'a self,
         id: &'a InstanceId,
+        from: (&'a str, i64),
         member_id: &'a str,
         owner_name: &'a str,
         epoch: i64,
     ) -> BoxFuture<'a, Stored<Option<RemoteInstance>>> {
-        self.inner.take(id, member_id, owner_name, epoch)
+        self.inner.take(id, from, member_id, owner_name, epoch)
     }
     fn highest_epoch(&self) -> BoxFuture<'_, Stored<i64>> {
         self.inner.highest_epoch()
@@ -2258,10 +2305,16 @@ async fn a_pod_whose_row_another_holder_took_meanwhile_is_not_deleted() {
                     let row = rows.get(&id).await.unwrap().unwrap();
                     if row.member_id != "member-elsewhere" {
                         let next = row.owner_epoch + 1;
-                        rows.take(&id, "member-elsewhere", "elsewhere", next)
-                            .await
-                            .unwrap()
-                            .expect("taken");
+                        rows.take(
+                            &id,
+                            (&row.member_id, row.owner_epoch),
+                            "member-elsewhere",
+                            "elsewhere",
+                            next,
+                        )
+                        .await
+                        .unwrap()
+                        .expect("taken");
                     }
                 }
             })

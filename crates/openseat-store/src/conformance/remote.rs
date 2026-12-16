@@ -368,14 +368,14 @@ pub async fn a_new_holder_takes_a_row_with_a_higher_epoch<S: Store>(store: &S) {
     for epoch in [5, 4] {
         assert_eq!(
             store
-                .take_remote_instance(&row.id, "m2", "m2-name", epoch)
+                .take_remote_instance(&row.id, ("m1", 5), "m2", "m2-name", epoch)
                 .await
                 .unwrap(),
             None
         );
     }
     let taken = store
-        .take_remote_instance(&row.id, "m2", "m2-name", 9)
+        .take_remote_instance(&row.id, ("m1", 5), "m2", "m2-name", 9)
         .await
         .unwrap()
         .expect("a higher epoch takes the row");
@@ -399,7 +399,7 @@ pub async fn a_new_holder_takes_a_row_with_a_higher_epoch<S: Store>(store: &S) {
     // A row that is gone, or closed, is not taken.
     assert_eq!(
         store
-            .take_remote_instance(&InstanceId::new(), "m3", "n", 99)
+            .take_remote_instance(&InstanceId::new(), ("m1", 5), "m3", "n", 99)
             .await
             .unwrap(),
         None
@@ -407,12 +407,47 @@ pub async fn a_new_holder_takes_a_row_with_a_higher_epoch<S: Store>(store: &S) {
     assert!(change(store, &taken, closed("stopped", T0 + 5)).await);
     assert_eq!(
         store
-            .take_remote_instance(&row.id, "m3", "n", 99)
+            .take_remote_instance(&row.id, ("m2", 9), "m3", "n", 99)
             .await
             .unwrap(),
         None
     );
     assert!(store.highest_remote_epoch().await.unwrap() >= 9);
+}
+
+/// A take names the holder and the epoch it read (C32, C67 (7)): a row
+/// that another holder took since, even with a lower epoch than the
+/// taker's, is not taken from it.
+pub async fn a_take_names_the_holder_it_takes_from<S: Store>(store: &S) {
+    let row = instance("m1", 5);
+    store.insert_remote_instance(&row).await.unwrap();
+    // Another live member took it meanwhile, with epoch 7.
+    let other = store
+        .take_remote_instance(&row.id, ("m1", 5), "m2", "m2-name", 7)
+        .await
+        .unwrap()
+        .expect("the holder read is the stored one");
+    assert_eq!((other.member_id.as_str(), other.owner_epoch), ("m2", 7));
+    // A take that read the row as `m1`'s takes nothing, whatever its epoch.
+    for (from, epoch) in [(("m1", 5), 100), (("m2", 5), 100), (("m1", 7), 100)] {
+        assert_eq!(
+            store
+                .take_remote_instance(&row.id, from, "m3", "m3-name", epoch)
+                .await
+                .unwrap(),
+            None,
+            "taken from {from:?}"
+        );
+    }
+    let stored = store.remote_instance(&row.id).await.unwrap().unwrap();
+    assert_eq!((stored.member_id.as_str(), stored.owner_epoch), ("m2", 7));
+    // Named as it is, it is taken.
+    let taken = store
+        .take_remote_instance(&row.id, ("m2", 7), "m3", "m3-name", 8)
+        .await
+        .unwrap()
+        .expect("named as stored");
+    assert_eq!((taken.member_id.as_str(), taken.owner_epoch), ("m3", 8));
 }
 
 /// Listing, the highest epoch, and the removal of ended rows by age.
@@ -499,7 +534,7 @@ pub async fn two_takes_at_once_have_one_winner<S: Store + Clone + 'static>(store
         let id = row.id.clone();
         tasks.push(tokio::spawn(async move {
             store
-                .take_remote_instance(&id, &format!("m{n}"), "n", 10)
+                .take_remote_instance(&id, ("m0", 1), &format!("m{n}"), "n", 10)
                 .await
                 .unwrap()
                 .is_some()

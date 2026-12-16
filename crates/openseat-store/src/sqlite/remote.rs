@@ -250,6 +250,7 @@ impl RemoteRepo for SqliteStore {
     async fn take_remote_instance(
         &self,
         id: &InstanceId,
+        from: (&str, i64),
         member_id: &str,
         owner_name: &str,
         epoch: i64,
@@ -259,13 +260,16 @@ impl RemoteRepo for SqliteStore {
         let changed = execute(
             sqlx::query(
                 "UPDATE remote_instances SET member_id = ?, owner_name = ?, owner_epoch = ?
-                 WHERE id = ? AND owner_epoch < ? AND state <> 'closed'",
+                 WHERE id = ? AND owner_epoch < ? AND state <> 'closed'
+                   AND member_id = ? AND owner_epoch = ?",
             )
             .bind(member_id)
             .bind(owner_name)
             .bind(epoch)
             .bind(id.to_string())
-            .bind(epoch),
+            .bind(epoch)
+            .bind(from.0)
+            .bind(from.1),
             &mut *tx,
         )
         .await?;

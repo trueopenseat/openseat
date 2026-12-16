@@ -883,12 +883,10 @@ impl Shared {
         Ok(())
     }
 
-    // A limit that matters from piece 6.3: the epoch is fixed for the life
-    // of the process. C32 raises it "wherever the holder changes"; here a
-    // holder changes only by a new process (or by `raised`, for one row),
-    // so a member that loses a row to another replica and takes it back
-    // without a restart would present the epoch it had. 6.3 raises it for
-    // each take.
+    // The epoch of the process: the one its rows are written with. A take
+    // of a row whose epoch is not below it goes above the row's instead,
+    // for that row alone (`raised`; piece 6.3-A, C67 (6)), so a member
+    // that started before the row's holder still takes it.
     async fn epoch(&self) -> Result<i64> {
         self.epoch
             .get_or_try_init(|| async {
@@ -936,11 +934,32 @@ impl Shared {
             return Ok(row);
         }
         if row.member_id == self.cfg.member_id || self.holders.is_gone(&row.member_id).await {
-            return match self
+            // Above the row's epoch, whatever this process's is: a process
+            // that started before the row's holder has a lower one, and an
+            // agent never accepts a lower epoch than it has seen (C32,
+            // C67 (6)). Said before it is written, so that no other task
+            // of this process sees the row as another holder's in between.
+            let take_at = epoch.max(row.owner_epoch.saturating_add(1));
+            if take_at != epoch {
+                lock(&self.raised).insert(id.to_string(), take_at);
+            }
+            let taken = self
                 .records
-                .take(id, &self.cfg.member_id, &self.cfg.owner_name, epoch)
-                .await?
-            {
+                .take(
+                    id,
+                    (&row.member_id, row.owner_epoch),
+                    &self.cfg.member_id,
+                    &self.cfg.owner_name,
+                    take_at,
+                )
+                .await;
+            if take_at != epoch && !matches!(taken, Ok(Some(_))) {
+                let mut raised = lock(&self.raised);
+                if raised.get(id.as_str()) == Some(&take_at) {
+                    raised.remove(id.as_str());
+                }
+            }
+            return match taken? {
                 Some(taken) => {
                     self.ensure_conn(&taken);
                     for hook in lock(&self.on_taken).iter() {
@@ -1544,7 +1563,13 @@ impl Shared {
         lock(&self.raised).insert(fresh.id.to_string(), next);
         match self
             .records
-            .take(&fresh.id, &self.cfg.member_id, &self.cfg.owner_name, next)
+            .take(
+                &fresh.id,
+                (&fresh.member_id, fresh.owner_epoch),
+                &self.cfg.member_id,
+                &self.cfg.owner_name,
+                next,
+            )
             .await
         {
             Ok(Some(_)) => {

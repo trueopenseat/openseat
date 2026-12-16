@@ -3417,11 +3417,15 @@ pub trait RemoteRepo: Send + Sync {
         change: &RemoteChange,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Gives an instance to a new holder with a higher epoch, in one step
-    /// (C32): `Some` with the stored row when the stored epoch was lower,
-    /// `None` when it was not, or the row is gone or closed.
+    /// (C32): `Some` with the stored row when the row was still held by
+    /// `from` (its member and its epoch, as the taker read them) and the
+    /// stored epoch was lower; `None` when it was not, or the row is gone
+    /// or closed. A row another holder took since it was read is never
+    /// taken from that holder (C67 (7)), whatever the epochs.
     fn take_remote_instance(
         &self,
         id: &InstanceId,
+        from: (&str, i64),
         member_id: &str,
         owner_name: &str,
         epoch: i64,

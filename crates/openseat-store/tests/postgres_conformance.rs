@@ -589,6 +589,8 @@ cases! {
         conformance::remote::each_change_has_its_condition_and_a_closed_row_is_final,
     remote_a_new_holder_takes_a_row_with_a_higher_epoch =>
         conformance::remote::a_new_holder_takes_a_row_with_a_higher_epoch,
+    remote_a_take_names_the_holder_it_takes_from =>
+        conformance::remote::a_take_names_the_holder_it_takes_from,
     remote_rows_are_listed_and_ended_rows_go_by_age =>
         conformance::remote::rows_are_listed_and_ended_rows_go_by_age,
     remote_a_member_s_pod_is_one_row => conformance::remote::a_member_s_pod_is_one_row,
@@ -2632,7 +2634,13 @@ async fn call(store: &PgStore, method: &str) {
         ),
         "take_remote_instance" => ignore(
             store
-                .take_remote_instance(&openseat_types::id::InstanceId::new(), "m", "m", 2)
+                .take_remote_instance(
+                    &openseat_types::id::InstanceId::new(),
+                    ("m", 1),
+                    "m",
+                    "m",
+                    2,
+                )
                 .await
                 .unwrap(),
         ),
