@@ -1630,6 +1630,16 @@ pub trait Backend: Send + Sync + 'static {
     fn deadline_before_start(&self, instance: &InstanceId, deadline: Duration, grace: Duration) {
         let _ = (instance, deadline, grace);
     }
+
+    /// Whether an instance started now can be given a moving deadline, for
+    /// a kind that has one (`Capabilities::moving_deadline`): a kind whose
+    /// newly made workloads cannot hold one (the `kubernetes` kind with an
+    /// agent image older than the Hub) says no, so that a space on one
+    /// node is refused, while the deadlines it holds already are still
+    /// moved on (piece 6.3-B).
+    fn arms_new_instances(&self) -> bool {
+        true
+    }
 }
 
 /// A boxed future, as the object-safe interface returns.
@@ -1712,6 +1722,7 @@ pub trait DynBackend: Send + Sync + 'static {
         grace: Duration,
     ) -> BoxFuture<'a, Result<DeadlineSet>>;
     fn deadline_before_start(&self, instance: &InstanceId, deadline: Duration, grace: Duration);
+    fn arms_new_instances(&self) -> bool;
 }
 
 impl<T: Backend> DynBackend for T {
@@ -1873,6 +1884,9 @@ impl<T: Backend> DynBackend for T {
     }
     fn deadline_before_start(&self, instance: &InstanceId, deadline: Duration, grace: Duration) {
         Backend::deadline_before_start(self, instance, deadline, grace)
+    }
+    fn arms_new_instances(&self) -> bool {
+        Backend::arms_new_instances(self)
     }
 }
 

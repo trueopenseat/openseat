@@ -771,7 +771,8 @@ mod tests {
         assert_eq!(caps.capacity, Capacity::Own);
         assert_eq!(caps.file_work, FileWork::Workload);
         assert_eq!(caps.output, Output::File);
-        assert!(!caps.moving_deadline && !caps.testing_only);
+        // The agent of each pod holds the moving deadline (6.3-B).
+        assert!(caps.moving_deadline && !caps.testing_only);
         check_declarations(BackendKind::Kubernetes, &caps).unwrap();
         // Nothing is probed yet: only what follows from the rows holds.
         for report in &caps.protections {
