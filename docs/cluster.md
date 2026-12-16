@@ -934,6 +934,21 @@ instances there are. On SQLite the Hub is alone and decides by itself.
 *   A node that cannot reach the database starts no instance, counts
     no crash, and serves the sessions it has.
 
+### Instances in pods: what a gone member leaves
+
+With a backend that runs its instances elsewhere (the `kubernetes`
+kind), a gone member's instances keep running in their pods. They are
+not stopped by a timer. The janitor's cleaning gives their rows to the
+member that cleans, which adopts exactly those (again every 30 seconds
+while it cannot); its placement keeps those that have places and stops
+the newest of the rest (`space.over_limit`). A running run there is
+taken over by the same member, and its end is recorded there; the
+janitor records it lost only when it cannot be moved. A new member of the gone member's own node name takes
+its rows at once, without waiting for the cleaning. The backend's
+`max_instances` and `max_memory` are counted from the pods' rows of every
+member, in the transaction that writes a new pod's row: see [the
+Kubernetes guide](./kubernetes.md#several-hub-replicas).
+
 ## The moving deadline of a run
 
 Each run on a backend that can arm one has a deadline. The node that

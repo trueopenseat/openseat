@@ -33,7 +33,14 @@
 //!   `openseat.io/kind=check`), it exists;
 //! * a check of another process that has no pod now may be between two
 //!   of its pods: it exists until its claim is as old as a check pod may
-//!   become ([`super::probes::CHECK_POD_LIFE`]).
+//!   become ([`super::probes::CHECK_POD_LIFE`]). A live check keeps its
+//!   claim's time fresh by itself, so that never happens while it runs.
+//!
+//! An emptying (a maintenance pod that empties a tree as a build's id the
+//! caller does not hold) holds its id the same way, as
+//! `emptying:<process>:<what>` ([`UidClaims::take_for_emptying`]).
+//! Giving back and refreshing take a lock of the claims' directory that
+//! every Hub process takes ([`UidClaims::give`]; 6.3-A, C71 (2)).
 //!
 //! [`UidClaims::give_check`] gives an id back when its check is over and
 //! a complete list of the cluster showed no pod running as it; a check
@@ -56,6 +63,21 @@ const TEMP_PREFIX: &str = "claiming-";
 pub const CHECK_HOLDER: &str = "check:";
 /// How old a file a claim was written under is before it is swept.
 const TEMP_AGE: Duration = Duration::from_secs(600);
+/// How the holder's name of an emptying (a maintenance pod that empties
+/// a tree as a build's id) begins: `emptying:<process>:<what>`.
+pub const EMPTYING_HOLDER: &str = "emptying:";
+/// The file every Hub process locks while it gives a claim back or
+/// refreshes one (6.3-A, C71 (2)).
+const LOCK_NAME: &str = "claims.lock";
+/// How often a live check or emptying sets its claim's time to now: far
+/// below the 15 minutes another process leaves such a claim alone.
+const KEEP_EVERY: Duration = Duration::from_secs(60);
+/// How long a give or a refresh tries for the claims' lock while another
+/// process holds it.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+/// What a give or a refresh answers when the lock stayed another's.
+pub const LOCK_BUSY: &str = "the lock of the claims of user ids stayed another Hub process's: \
+                             nothing was changed, and it is tried again later";
 
 /// The claims of one backend's `build_uids`.
 pub struct UidClaims {
@@ -71,6 +93,13 @@ pub struct UidClaims {
     /// once by the kind. No claim is taken, given back, refreshed or
     /// collected while it answers `false`.
     fence: std::sync::OnceLock<std::sync::Arc<dyn crate::remote::records::Holders>>,
+    /// How often a live claim of this process is kept fresh.
+    every: Mutex<Duration>,
+    /// How long a give or a refresh tries for the lock.
+    lock_wait: Mutex<Duration>,
+    /// Whether this handle is a Hub's, which makes the lock's file
+    /// ([`UidClaims::keeps_lock`]).
+    makes_lock: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for UidClaims {
@@ -95,12 +124,236 @@ pub fn is_check(holder: &str) -> bool {
     holder.starts_with(CHECK_HOLDER)
 }
 
+/// Whether a holder's name is one a Hub process holds for itself, a
+/// check's or an emptying's: such a claim of another process stands
+/// until it is as old as a check pod may become, as its process keeps it
+/// fresh while it lives (6.3-A, C71 (2)).
+pub fn is_process_claim(holder: &str) -> bool {
+    is_check(holder) || holder.starts_with(EMPTYING_HOLDER)
+}
+
+/// The word of the process in a holder's name of a check or an emptying.
+fn process_of(holder: &str) -> Option<&str> {
+    holder
+        .strip_prefix(CHECK_HOLDER)
+        .or_else(|| holder.strip_prefix(EMPTYING_HOLDER))
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(process, _)| process)
+}
+
+/// What one try under the claims' lock came to.
+enum Locked<T> {
+    Done(T),
+    /// Another process holds the lock now.
+    Busy,
+}
+
+/// Runs `f` under the lock of the claims of `dir`, which every Hub
+/// process takes to give a claim back or to refresh one (6.3-A, C71 (2)):
+/// a claim's name then cannot become another file between a give's last
+/// look and its unlink, and a refresh and a give of the same claim are
+/// one after the other. A lock of the file system: on NFS it is the
+/// server's (C71 of stage 5 refuses `nolock` and local locks).
+///
+/// One try, never waiting for the lock: a holder that froze, or that a
+/// partition cut off while the server keeps its lock, would otherwise
+/// hold a guarded thread for as long, and a few such calls would leave
+/// the pool without threads. [`with_lock`] tries again outside the pool.
+///
+/// `makes`: a Hub's handle ([`UidClaims::keeps_lock`]) makes the lock's
+/// file where it is missing, a deleted one too, and never goes without
+/// it. `openseat-hub check`, which writes nothing that stays, takes the
+/// lock only where a Hub made it, and goes without it where none did.
+fn try_under_lock<T>(
+    dir: &Path,
+    makes: bool,
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<Locked<T>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    if makes {
+        std::fs::create_dir_all(dir)?;
+        options.create(true).truncate(false);
+    }
+    let lock = match options.open(dir.join(LOCK_NAME)) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !makes => return f().map(Locked::Done),
+        Err(e) => return Err(e),
+    };
+    match rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => return Ok(Locked::Busy),
+        Err(e) => return Err(e.into()),
+    }
+    let out = f();
+    // Closing the file lets the lock go.
+    drop(lock);
+    out.map(Locked::Done)
+}
+
+/// Runs `f` under the claims' lock, each try one small call of the
+/// guarded pool ([`try_under_lock`]); while another process holds the
+/// lock, tries again after a pause that doubles up to a second, and
+/// gives up after `wait` with an error of the kind `WouldBlock`. `busy`,
+/// when given, is set while a try is in the pool and cleared by the try
+/// itself: a try the pool gave up on keeps it set until its thread is
+/// back.
+async fn with_lock<T, F>(
+    dir: PathBuf,
+    makes: bool,
+    wait: Duration,
+    busy: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    f: F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: Fn() -> io::Result<T> + Clone + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    let started = tokio::time::Instant::now();
+    let mut pause = Duration::from_millis(20);
+    loop {
+        let (at, work, flag) = (dir.clone(), f.clone(), busy.clone());
+        if let Some(flag) = &flag {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let tried = files::call(move || {
+            let tried = try_under_lock(&at, makes, work);
+            if let Some(flag) = &flag {
+                flag.store(false, Ordering::SeqCst);
+            }
+            tried
+        })
+        .await?;
+        if let Locked::Done(out) = tried {
+            return Ok(out);
+        }
+        let waited = started.elapsed();
+        if waited >= wait {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, LOCK_BUSY));
+        }
+        tokio::time::sleep(pause.min(wait - waited)).await;
+        pause = (pause * 2).min(Duration::from_secs(1));
+    }
+}
+
+/// Sets the time of the claim at `path` to now when it is still held by
+/// `process` (a check's or an emptying's of it); called under the lock.
+/// `false` when the claim is gone or another holder's.
+fn refresh_own(path: &Path, process: &str) -> io::Result<bool> {
+    use std::io::Read;
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    match file.read_to_string(&mut text) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    if process_of(&text) != Some(process) {
+        return Ok(false);
+    }
+    // The file that was read, by its handle: never another claim that
+    // took the name meanwhile.
+    file.set_modified(std::time::SystemTime::now())?;
+    Ok(true)
+}
+
+/// Removes the claim at `path` when it is `holder`'s and at least `age`
+/// old; called under the lock. `true` when no claim is there after.
+fn give_file(path: &Path, holder: &str, age: Duration) -> io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    let mut text = String::new();
+    match file.read_to_string(&mut text) {
+        Ok(_) => {}
+        // A claim that cannot be read names nobody.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    if text != holder {
+        return Ok(false);
+    }
+    let read = file.metadata()?;
+    let old = read
+        .modified()
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .unwrap_or_default();
+    if old < age {
+        return Ok(false);
+    }
+    // The last look: the name is still the file that was read.
+    match std::fs::symlink_metadata(path) {
+        Ok(now) if now.dev() == read.dev() && now.ino() == read.ino() => {}
+        // Another claim under the name now: its holder's.
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Keeps a live claim of this process fresh while it lives: its time is
+/// set to now every [`KEEP_EVERY`], so another process never finds it as
+/// old as a check pod may become (6.3-A, C71 (2)). Dropped, it stops.
+#[derive(Debug)]
+struct Kept(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 /// An id a probe or an image's check holds. While it lives the id is
-/// being taken; [`UidClaims::give_check`] ends it.
+/// being taken and its claim is kept fresh; [`UidClaims::give_check`]
+/// ends it.
 #[derive(Debug)]
 pub struct CheckUid<'a> {
     taken: Taken<'a>,
     holder: String,
+    _kept: Kept,
+}
+
+/// An id a maintenance pod empties a tree as (a build's id the caller
+/// did not hold). While it lives the id is being taken and its claim is
+/// kept fresh, between two tries and before the pod is made as well
+/// (6.3-A, C71 (2)).
+#[derive(Debug)]
+pub struct EmptyingUid<'a> {
+    taken: Taken<'a>,
+    holder: String,
+    _kept: Kept,
+}
+
+impl EmptyingUid<'_> {
+    pub fn uid(&self) -> u32 {
+        self.taken.uid()
+    }
+
+    /// The holder's name in the claim.
+    pub fn holder(&self) -> &str {
+        &self.holder
+    }
 }
 
 impl CheckUid<'_> {
@@ -199,7 +452,91 @@ impl UidClaims {
                 format!("{:016x}", u64::from_ne_bytes(random))
             },
             fence: std::sync::OnceLock::new(),
+            every: Mutex::new(KEEP_EVERY),
+            lock_wait: Mutex::new(LOCK_WAIT),
+            makes_lock: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Marks this handle as a Hub's: it makes the claims' lock's file
+    /// where it is missing, before any give or refresh, and never goes
+    /// without the lock (6.3-A, C71 (2)). `check` never calls it.
+    pub fn keeps_lock(&self) {
+        self.makes_lock
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn makes(&self) -> bool {
+        self.makes_lock.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How long a give or a refresh tries for the lock (tests shorten
+    /// it).
+    pub fn lock_wait(&self, wait: Duration) {
+        *lock(&self.lock_wait) = wait;
+    }
+
+    /// Makes the file of the claims' lock when it is not there: a Hub's
+    /// housekeeping does, before it gives anything back (6.3-A, C71 (2)).
+    pub async fn make_lock(&self) -> io::Result<()> {
+        let dir = self.dir.clone();
+        files::call(move || {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join(LOCK_NAME))
+                .map(drop)
+        })
+        .await
+    }
+
+    /// How often a live claim of this process is kept fresh (tests
+    /// shorten it).
+    pub fn keep_every(&self, every: Duration) {
+        *lock(&self.every) = every;
+    }
+
+    /// Keeps the claim of `uid` fresh while the answer lives.
+    fn keep(&self, uid: u32) -> Kept {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Kept(None);
+        };
+        let every = *lock(&self.every);
+        let wait = *lock(&self.lock_wait);
+        let makes = self.makes();
+        let (dir, path, process) = (self.dir.clone(), self.path(uid), self.process.clone());
+        let fence = self.fence.get().cloned();
+        // Set while a refresh is in the guarded pool: none is sent while
+        // the one before has not come back (a directory that stands
+        // still holds its thread), so refreshes never pile up there.
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Kept(Some(runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                // A fenced process changes no claim (piece 6.1-G).
+                if fence.as_ref().is_some_and(|holders| !holders.holds()) {
+                    continue;
+                }
+                if busy.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let (path, process) = (path.clone(), process.clone());
+                let refreshed =
+                    with_lock(dir.clone(), makes, wait, Some(busy.clone()), move || {
+                        refresh_own(&path, &process)
+                    })
+                    .await;
+                match refreshed {
+                    Ok(true) => {}
+                    // Gone or another holder's: nothing is kept any more.
+                    Ok(false) => return,
+                    Err(e) => tracing::warn!("a claim of a user id was not kept fresh: {e}"),
+                }
+            }
+        })))
     }
 
     /// Changes of claims follow `holders`' word that this process's
@@ -226,10 +563,32 @@ impl UidClaims {
 
     /// Whether a holder's name is a check's of this process.
     pub fn is_own_check(&self, holder: &str) -> bool {
-        holder
-            .strip_prefix(CHECK_HOLDER)
-            .and_then(|rest| rest.split_once(':'))
-            .is_some_and(|(process, _)| process == self.process)
+        is_check(holder) && self.is_own(holder)
+    }
+
+    /// Whether a holder's name is a check's or an emptying's of this
+    /// process.
+    pub fn is_own(&self, holder: &str) -> bool {
+        process_of(holder) == Some(self.process.as_str())
+    }
+
+    /// Takes the id `uid` for a maintenance pod that empties `what` as
+    /// it: the id is being taken, and its claim kept fresh, for as long
+    /// as the answer lives. `None` when another holder has it.
+    pub async fn take_for_emptying(
+        &self,
+        uid: u32,
+        what: &str,
+    ) -> io::Result<Option<EmptyingUid<'_>>> {
+        let holder = format!("{EMPTYING_HOLDER}{}:{what}", self.process);
+        Ok(self
+            .take_exactly(uid, &holder)
+            .await?
+            .map(|taken| EmptyingUid {
+                _kept: self.keep(taken.uid()),
+                taken,
+                holder,
+            }))
     }
 
     /// [`UidClaims::take`] for a check (`what`: `probes`, `image`): the
@@ -240,10 +599,11 @@ impl UidClaims {
         elsewhere: &BTreeSet<u32>,
     ) -> io::Result<Option<CheckUid<'_>>> {
         let holder = self.check_holder(what);
-        Ok(self
-            .take(&holder, elsewhere)
-            .await?
-            .map(|taken| CheckUid { taken, holder }))
+        Ok(self.take(&holder, elsewhere).await?.map(|taken| CheckUid {
+            _kept: self.keep(taken.uid()),
+            taken,
+            holder,
+        }))
     }
 
     /// A check is over. `unused`: a complete list of the cluster, made
@@ -322,122 +682,71 @@ impl UidClaims {
     ///
     /// **Between two Hub processes.** A former Hub that still runs beside
     /// its successor (a pod deleted by force, piece 6.1-G) changes no
-    /// claim once its member no longer holds ([`UidClaims::fence_by`]):
-    /// that is closed for a succession, but for one window: the former
-    /// Hub learns that its member is gone at its next heartbeat (every
-    /// 5 s), and one whose heartbeat cannot reach the database holds by
-    /// its own clock until the fence's deadline (20 s after its last
-    /// heartbeat was sent). A successor that took over at once by the
-    /// pod proof can meet it in that window. Several
-    /// live replicas (release 3; `openseat-hub check` beside a running
-    /// Hub is a second process on the same claims too) are not closed by
-    /// that. What is done, and what stays open for piece 6.3:
+    /// claim once its member no longer holds ([`UidClaims::fence_by`]),
+    /// but for one window: it learns that its member is gone at its next
+    /// heartbeat (every 5 s), and one whose heartbeat cannot reach the
+    /// database holds by its own clock until the fence's deadline (20 s
+    /// after its last heartbeat was sent). Several live replicas, and
+    /// `openseat-hub check` beside a running Hub, share the claims as
+    /// equals (6.3-A, C71 (2)):
     ///
-    /// 1. The claim is opened, read, and looked at once more by its
-    ///    name immediately before it is unlinked: the name must still be
-    ///    the file that was read (the same device and inode), so a claim
-    ///    that was given back and taken again in between is another
-    ///    file, and stays. **The window that remains** is between that
-    ///    last look and the unlink, two system calls of one process:
-    ///    another process that removes this claim and takes the id again
-    ///    exactly there loses its new claim. Nothing a single process
-    ///    can do closes it; a lock that both processes take would.
-    /// 2. An `emptying` claim (a maintenance pod that empties a tree as
-    ///    a build's id) is known as being taken only in the process
-    ///    that made it. Another process's housekeeping gives it back
-    ///    once it is older than the claims' settling time (120 s) and no
-    ///    pod is listed as the id, which is so before the pod is made
-    ///    and between two tries.
-    /// 3. A check of another process is taken to exist until its claim
-    ///    is as old as a check pod may become (15 minutes), counted from
-    ///    the claim's time, which the check refreshes before each pod it
-    ///    makes as the id ([`UidClaims::refresh_check`]); a check that
-    ///    finds its claim gone, or another holder's, makes no pod as the
-    ///    id. What stays open: a check that makes no pod for 15 minutes
-    ///    and whose claim is given back and taken again between its
-    ///    refresh and the creation of its pod.
+    /// 1. A give takes the claims' lock, a lock of the file system that
+    ///    every process takes to give back or to refresh, and reads the
+    ///    claim, looks at its name once more and unlinks it under it.
+    ///    Every removal of a claim is a give, so the name cannot become
+    ///    another file between the last look and the unlink.
+    /// 2. An emptying holds its id as a check does
+    ///    ([`UidClaims::take_for_emptying`]): its holder names its
+    ///    process, and another process leaves it alone until it is as old
+    ///    as a check pod may become.
+    /// 3. A live check or emptying keeps its claim's time fresh by itself
+    ///    (every minute, under the lock), also while it makes no pod, and
+    ///    a give of another process's claim holds only while the claim is
+    ///    still as old as it was found ([`UidClaims::give_older`]). A
+    ///    check refreshes its claim before each pod as well, and makes no
+    ///    pod on a claim that is gone or another holder's.
+    ///
+    /// What stays open: the age is the claim file's time as each node's
+    /// clock reads it, so two nodes whose clocks differ by more than the
+    /// 14 minutes between a refresh and the bound could misjudge it; and
+    /// a process that stops being scheduled for 15 minutes keeps nothing
+    /// fresh (its member is fenced long before).
     pub async fn give(&self, uid: u32, holder: &str) -> io::Result<bool> {
-        use std::io::Read;
-        use std::os::unix::fs::MetadataExt;
+        self.give_older(uid, holder, Duration::ZERO).await
+    }
+
+    /// [`UidClaims::give`], when the claim is also at least `age` old as
+    /// its time says, read under the lock: a claim its process refreshed
+    /// since it was listed stays (6.3-A, C71 (2)).
+    pub async fn give_older(&self, uid: u32, holder: &str, age: Duration) -> io::Result<bool> {
         // A former Hub beside its successor gives nothing back: the id
         // may be the successor's again by now (piece 6.1-G).
         if !self.is_current() {
             return Ok(false);
         }
         let (path, holder) = (self.path(uid), holder.to_owned());
-        files::call(move || {
-            let mut file = match std::fs::File::open(&path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-                Err(e) => return Err(e),
-            };
-            let mut text = String::new();
-            match file.read_to_string(&mut text) {
-                Ok(_) => {}
-                // A claim that cannot be read names nobody.
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(false),
-                Err(e) => return Err(e),
-            }
-            if text != holder {
-                return Ok(false);
-            }
-            let read = file.metadata()?;
-            // The last look: the name is still the file that was read.
-            match std::fs::symlink_metadata(&path) {
-                Ok(now) if now.dev() == read.dev() && now.ino() == read.ino() => {}
-                // Another claim under the name now: its holder's.
-                Ok(_) => return Ok(false),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-                Err(e) => return Err(e),
-            }
-            match std::fs::remove_file(&path) {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-                Err(e) => Err(e),
-            }
+        let wait = *lock(&self.lock_wait);
+        with_lock(self.dir.clone(), self.makes(), wait, None, move || {
+            give_file(&path, &holder, age)
         })
         .await
     }
 
     /// Sets the time of the claim of `uid` to now, when the claim is a
-    /// check's of this process: the 15 minutes another process's
-    /// housekeeping leaves a check's claim alone are counted from this
-    /// time ([`Claim::age`]). A check calls it before each pod it makes
-    /// as the id. `false` when the claim is gone or another holder's:
-    /// the id is no longer this check's, and no pod may be made as it.
+    /// check's or an emptying's of this process: the 15 minutes another
+    /// process's housekeeping leaves such a claim alone are counted from
+    /// this time ([`Claim::age`]). A check calls it before each pod it
+    /// makes as the id; a live one is also kept fresh by itself. `false`
+    /// when the claim is gone or another holder's: the id is no longer
+    /// this process's, and no pod may be made as it.
     pub async fn refresh_check(&self, uid: u32) -> io::Result<bool> {
-        use std::io::Read;
         if !self.is_current() {
             return Ok(false);
         }
         let (path, process) = (self.path(uid), self.process.clone());
-        files::call(move || {
-            let mut file = match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-            {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(e) => return Err(e),
-            };
-            let mut text = String::new();
-            match file.read_to_string(&mut text) {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(false),
-                Err(e) => return Err(e),
-            }
-            let own = text
-                .strip_prefix(CHECK_HOLDER)
-                .and_then(|rest| rest.split_once(':'))
-                .is_some_and(|(of, _)| of == process);
-            if !own {
-                return Ok(false);
-            }
-            // The file that was read, by its handle: never another claim
-            // that took the name meanwhile.
-            file.set_modified(std::time::SystemTime::now())?;
-            Ok(true)
+        let wait = *lock(&self.lock_wait);
+        with_lock(self.dir.clone(), self.makes(), wait, None, move || {
+            refresh_own(&path, &process)
         })
         .await
     }
@@ -552,6 +861,239 @@ mod tests {
         assert_eq!(claims[0].holder, "key-build");
         // A claim that is not there is not refreshed either.
         assert!(!check.refresh_check(170_001).await.unwrap());
+    }
+
+    /// [6.3-A, C71 (2)] A process gives back another's claim only while
+    /// the claim is still as old as it found it: a check that refreshed
+    /// its claim after the other process listed it keeps it, and no
+    /// build is given its id. Without the age held under the lock, the
+    /// refresh would be lost and the id given twice.
+    #[tokio::test]
+    async fn a_claim_refreshed_after_it_was_listed_is_not_given_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = UidClaims::new(dir.path(), (170_000, 170_001));
+        let hub = UidClaims::new(dir.path(), (170_000, 170_001));
+        let held = check
+            .take_for_check("probes", &none())
+            .await
+            .unwrap()
+            .unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(20 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("uid-170000"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let life = Duration::from_secs(15 * 60);
+        // The other process lists it: older than a check may live.
+        let listed = hub.claims().await.unwrap();
+        assert!(listed[0].age >= life);
+        // The check refreshes it before its next pod.
+        assert!(check.refresh_check(170_000).await.unwrap());
+        // The other process's give, by what it listed, takes nothing.
+        assert!(
+            !hub.give_older(170_000, held.holder(), life).await.unwrap(),
+            "a refreshed claim was given back"
+        );
+        assert!(
+            hub.take_exactly(170_000, "key-build")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Old again, it is given back.
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("uid-170000"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(hub.give_older(170_000, held.holder(), life).await.unwrap());
+    }
+
+    /// [6.3-A, C71 (2)] A live check, or a live emptying, keeps its claim
+    /// fresh by itself, also while it makes no pod: another process never
+    /// finds it as old as a check pod may become. Once it is over, its
+    /// claim ages again.
+    #[tokio::test]
+    async fn a_live_claim_of_a_process_is_kept_fresh_without_a_pod() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = UidClaims::new(dir.path(), (170_000, 170_001));
+        one.keep_every(Duration::from_millis(20));
+        let hub = UidClaims::new(dir.path(), (170_000, 170_001));
+        let check = one
+            .take_for_check("probes", &none())
+            .await
+            .unwrap()
+            .unwrap();
+        let emptying = one
+            .take_for_emptying(170_001, "data/space/x")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(one.is_own(emptying.holder()) && !hub.is_own(emptying.holder()));
+        assert!(is_process_claim(emptying.holder()) && is_process_claim(check.holder()));
+        assert!(!is_process_claim("emptying data/space/x"));
+        let old = std::time::SystemTime::now() - Duration::from_secs(20 * 60);
+        let age_old = |uid: u32| {
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(format!("uid-{uid}")))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        age_old(170_000);
+        age_old(170_001);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for claim in hub.claims().await.unwrap() {
+            assert!(
+                claim.age < Duration::from_secs(60),
+                "{claim:?} was not kept fresh"
+            );
+        }
+        drop(check);
+        drop(emptying);
+        age_old(170_000);
+        age_old(170_001);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for claim in hub.claims().await.unwrap() {
+            assert!(
+                claim.age >= Duration::from_secs(60),
+                "{claim:?} is kept after its end"
+            );
+        }
+    }
+
+    /// [6.3-A, C71 (2)] Giving back takes the lock every process takes:
+    /// while another holds it, a give waits, so no claim is taken again
+    /// between a give's last look and its unlink.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_give_waits_for_the_claims_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = std::sync::Arc::new(UidClaims::new(dir.path(), (170_000, 170_001)));
+        // Where no Hub made the lock's file, a give makes none (`check`
+        // leaves nothing behind) and goes without it.
+        drop(one.take("key-b", &none()).await.unwrap().unwrap());
+        assert!(one.give(170_000, "key-b").await.unwrap());
+        assert!(!dir.path().join(LOCK_NAME).exists());
+        one.make_lock().await.unwrap();
+        drop(one.take("key-a", &none()).await.unwrap().unwrap());
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(LOCK_NAME))
+            .unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let giving = {
+            let one = one.clone();
+            tokio::spawn(async move { one.give(170_000, "key-a").await.unwrap() })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!giving.is_finished(), "the give did not wait for the lock");
+        assert!(dir.path().join("uid-170000").exists());
+        drop(lock);
+        assert!(giving.await.unwrap());
+        assert!(!dir.path().join("uid-170000").exists());
+    }
+
+    /// [6.3-A, C71 (2), M1] A holder of the claims' lock that does not let
+    /// it go (a frozen process, or one a partition cut off while the NFS
+    /// server keeps its lock) holds no guarded thread of this process:
+    /// gives and refreshes try without waiting in the pool and give up
+    /// after their bound, the pool keeps answering other calls past
+    /// `CALL_LIMIT`, and the keeper of a live claim sends no refresh while
+    /// one is out. Once the lock is free, all goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lock_held_for_long_pins_no_thread_of_the_pool() {
+        use openseat_types::shared::{CALL_LIMIT, pool};
+        let dir = tempfile::tempdir().unwrap();
+        let one = std::sync::Arc::new(UidClaims::new(dir.path(), (170_000, 170_019)));
+        one.keeps_lock();
+        one.lock_wait(Duration::from_millis(500));
+        one.keep_every(Duration::from_millis(20));
+        one.make_lock().await.unwrap();
+        let check = one
+            .take_for_check("probes", &none())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut held = Vec::new();
+        for n in 0..18 {
+            let taken = one
+                .take(&format!("key-{n}"), &none())
+                .await
+                .unwrap()
+                .unwrap();
+            held.push(taken.uid());
+        }
+        // Another process holds the lock and does not let it go.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.path().join(LOCK_NAME))
+            .unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let stuck_before = pool().stuck_threads();
+        let mut gives = Vec::new();
+        for (n, uid) in held.iter().copied().enumerate() {
+            let one = one.clone();
+            gives.push(tokio::spawn(async move {
+                one.give(uid, &format!("key-{n}")).await
+            }));
+        }
+        for give in gives {
+            // Answered within its bound, not held in the pool.
+            let refused = tokio::time::timeout(Duration::from_secs(3), give)
+                .await
+                .expect("a give waited in the pool for the lock")
+                .unwrap()
+                .expect_err("a give without the lock");
+            assert_eq!(refused.kind(), io::ErrorKind::WouldBlock, "{refused}");
+        }
+        assert!(
+            !one.refresh_check(check.uid()).await.unwrap_or(false),
+            "a refresh without the lock"
+        );
+        // Past the pool's limit, with the keeper still ticking.
+        tokio::time::sleep(CALL_LIMIT + Duration::from_secs(1)).await;
+        assert_eq!(
+            pool().stuck_threads(),
+            stuck_before,
+            "a guarded thread waits on the lock"
+        );
+        assert_eq!(files::call(|| Ok(7)).await.unwrap(), 7);
+        drop(lock);
+        // Free again: the claims are given back.
+        for (n, uid) in held.iter().copied().enumerate() {
+            assert!(one.give(uid, &format!("key-{n}")).await.unwrap());
+        }
+        assert!(one.refresh_check(check.uid()).await.unwrap());
+    }
+
+    /// [6.3-A, C71 (2), L1] A Hub's handle never gives back without the
+    /// lock: its first give makes the lock's file, before any
+    /// housekeeping, and a file that was deleted is made again. `check`'s
+    /// handle makes none.
+    #[tokio::test]
+    async fn a_hubs_give_makes_the_lock_and_checks_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let check = UidClaims::new(dir.path(), (170_000, 170_001));
+        drop(check.take("key-a", &none()).await.unwrap().unwrap());
+        assert!(check.give(170_000, "key-a").await.unwrap());
+        assert!(!dir.path().join(LOCK_NAME).exists());
+        let hub = UidClaims::new(dir.path(), (170_000, 170_001));
+        hub.keeps_lock();
+        for _ in 0..2 {
+            drop(hub.take("key-b", &none()).await.unwrap().unwrap());
+            assert!(hub.give(170_000, "key-b").await.unwrap());
+            assert!(
+                dir.path().join(LOCK_NAME).exists(),
+                "given without the lock"
+            );
+            std::fs::remove_file(dir.path().join(LOCK_NAME)).unwrap();
+        }
     }
 
     /// Two handles on one directory are two Hub processes: an id one of

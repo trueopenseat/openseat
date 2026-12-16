@@ -7,7 +7,8 @@
 
 use super::{
     accounts, backends, dashboard, environments, events, hub_socket, images, integrations, leases,
-    members, providers, rebuilds, remains, reviews, runs, saml, schedules, sessions, spaces,
+    members, providers, rebuilds, remains, remote, reviews, runs, saml, schedules, sessions,
+    spaces,
 };
 
 /// How a transaction keeps its decision at READ COMMITTED (§1, P8).
@@ -589,6 +590,13 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
     ("update_rebuild_space_remains", Kind::R, Guard::None),
     // remote.rs
     ("insert_remote_instance", Kind::R, Guard::None),
+    // The count of a backend's open rows decides: the locks of C37 in
+    // their order, the space's row first.
+    (
+        "insert_counted_remote_instance",
+        Kind::O,
+        Guard::First(remote::SHARE_SPACE),
+    ),
     ("change_remote_instance", Kind::R, Guard::None),
     ("take_remote_instance", Kind::R, Guard::None),
     ("delete_ended_remote_instances", Kind::R, Guard::None),

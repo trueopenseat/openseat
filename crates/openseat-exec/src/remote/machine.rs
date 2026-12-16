@@ -23,10 +23,12 @@ use openseat_agent::proto;
 use openseat_types::api::hub_socket::HUB_SOCKET_ENV;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::InstanceId;
-use openseat_types::remote::{RemoteChange, RemoteInstance, RemoteKind, RemoteState};
+use openseat_types::remote::{
+    Inserted, RemoteChange, RemoteInstance, RemoteKind, RemoteState, Room,
+};
 use openseat_types::spec::{InstanceMetadata, InstanceSpec};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -155,11 +157,22 @@ pub fn without_volume_paths(message: &str, data_dir: &std::path::Path) -> String
     out
 }
 
+/// A backend's limits, as [`RemoteConfig::room`] counts them (C37).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomLimits {
+    pub max_instances: u32,
+    pub max_memory: Option<u64>,
+}
+
 /// What the machine is configured with. The defaults are those of a real
 /// cluster; tests shorten the waits.
 #[derive(Clone, Debug)]
 pub struct RemoteConfig {
     pub backend: String,
+    /// The backend's `max_instances` and `max_memory`, counted from the
+    /// rows of every Hub process when a row is inserted (stage 6, C37).
+    /// `None` counts nothing here (the host-pod kind of the tests).
+    pub room: Option<RoomLimits>,
     pub installation: String,
     pub member_id: String,
     pub owner_name: String,
@@ -328,6 +341,7 @@ impl RemoteConfig {
     pub fn new(backend: &str, installation: &str, member_id: &str, owner_name: &str) -> Self {
         RemoteConfig {
             backend: backend.to_owned(),
+            room: None,
             installation: installation.to_owned(),
             member_id: member_id.to_owned(),
             owner_name: owner_name.to_owned(),
@@ -523,6 +537,12 @@ struct Shared {
     /// Rows this process took again with an epoch above its own, because
     /// their agent had seen a higher one (C32): the epoch it gave each.
     raised: Mutex<HashMap<String, i64>>,
+    /// Rows this process wrote with its own epoch: those it inserted and
+    /// those it took. A row of this member at this process's epoch that is
+    /// not among them was given by a cleaning from a member whose epoch
+    /// happened to be the same (piece 6.3-A): it is taken, not held as it
+    /// is, since its agent may know that epoch from the former holder.
+    written: Mutex<HashSet<String>>,
     /// Told the id of each row this process takes from another holder or
     /// an earlier epoch, once it holds it (see [`Streams::on_taken`]).
     on_taken: Mutex<Vec<TakenHook>>,
@@ -692,6 +712,7 @@ impl Remote {
                 creds,
                 epoch: OnceCell::new(),
                 raised: Mutex::new(HashMap::new()),
+                written: Mutex::new(HashSet::new()),
                 on_taken: Mutex::new(Vec::new()),
                 attested: Mutex::new(HashMap::new()),
                 trust_locks: Mutex::new(HashMap::new()),
@@ -883,12 +904,10 @@ impl Shared {
         Ok(())
     }
 
-    // A limit that matters from piece 6.3: the epoch is fixed for the life
-    // of the process. C32 raises it "wherever the holder changes"; here a
-    // holder changes only by a new process (or by `raised`, for one row),
-    // so a member that loses a row to another replica and takes it back
-    // without a restart would present the epoch it had. 6.3 raises it for
-    // each take.
+    // The epoch of the process: the one its rows are written with. A take
+    // of a row whose epoch is not below it goes above the row's instead,
+    // for that row alone (`raised`; piece 6.3-A, C67 (6)), so a member
+    // that started before the row's holder still takes it.
     async fn epoch(&self) -> Result<i64> {
         self.epoch
             .get_or_try_init(|| async {
@@ -921,8 +940,12 @@ impl Shared {
         .collect()
     }
 
-    /// The row of an instance this Hub holds. A row of a holder that is
-    /// gone is taken (C32); one another live member holds is not mine.
+    /// The row of an instance this Hub holds. A row of its own member
+    /// with an earlier epoch, or of an earlier member of its node that is
+    /// gone, is taken (C32, S5 C83, C100); a row of any other member is
+    /// not mine, gone or not: a gone member's pods are given to another by
+    /// the cleaning, which names the new holder in the row, and kept or
+    /// stopped by its placement (piece 6.3-A, C34).
     async fn held(self: &Arc<Self>, id: &InstanceId) -> Result<RemoteInstance> {
         let Some(row) = self.records.get(id).await? else {
             return Err(lost(id));
@@ -935,12 +958,43 @@ impl Shared {
             self.ensure_conn(&row);
             return Ok(row);
         }
-        if row.member_id == self.cfg.member_id || self.holders.is_gone(&row.member_id).await {
-            return match self
+        if self.may_take(&row).await {
+            // Above the row's epoch, whatever this process's is: a process
+            // that started before the row's holder has a lower one, and an
+            // agent never accepts a lower epoch than it has seen (C32,
+            // C67 (6)). Said before it is written, so that no other task
+            // of this process sees the row as another holder's in between.
+            let take_at = epoch.max(row.owner_epoch.saturating_add(1));
+            // Whether this task said it: of two tasks that race to take
+            // the row at this process's epoch, the one whose take fails
+            // leaves the other's word.
+            let said = if take_at != epoch {
+                lock(&self.raised).insert(id.to_string(), take_at);
+                false
+            } else {
+                lock(&self.written).insert(id.to_string())
+            };
+            let taken = self
                 .records
-                .take(id, &self.cfg.member_id, &self.cfg.owner_name, epoch)
-                .await?
-            {
+                .take(
+                    id,
+                    (&row.member_id, row.owner_epoch),
+                    &self.cfg.member_id,
+                    &self.cfg.owner_name,
+                    take_at,
+                )
+                .await;
+            if !matches!(taken, Ok(Some(_))) {
+                if take_at != epoch {
+                    let mut raised = lock(&self.raised);
+                    if raised.get(id.as_str()) == Some(&take_at) {
+                        raised.remove(id.as_str());
+                    }
+                } else if said {
+                    lock(&self.written).remove(id.as_str());
+                }
+            }
+            return match taken? {
                 Some(taken) => {
                     self.ensure_conn(&taken);
                     for hook in lock(&self.on_taken).iter() {
@@ -966,11 +1020,20 @@ impl Shared {
         Err(lost(id))
     }
 
+    /// Whether a row that is not this process's now may be taken by it:
+    /// its own member's (of an earlier epoch), or that of an earlier
+    /// member of this node (its lasting name) that is gone. Never another
+    /// node's: its rows come to this member only through the store.
+    async fn may_take(&self, row: &RemoteInstance) -> bool {
+        row.member_id == self.cfg.member_id
+            || (row.owner_name == self.cfg.owner_name && self.holders.is_gone(&row.member_id).await)
+    }
+
     /// Whether this process holds the row: its member, with its epoch or
     /// with the one it raised the row to itself.
     fn is_mine(&self, row: &RemoteInstance, epoch: i64) -> bool {
         row.member_id == self.cfg.member_id
-            && (row.owner_epoch == epoch
+            && ((row.owner_epoch == epoch && lock(&self.written).contains(row.id.as_str()))
                 || lock(&self.raised).get(row.id.as_str()) == Some(&row.owner_epoch))
     }
 
@@ -981,11 +1044,7 @@ impl Shared {
     async fn is_or_becomes_mine(&self, row: &RemoteInstance, epoch: i64) -> bool {
         match row.kind {
             RemoteKind::Instance => self.is_mine(row, epoch),
-            RemoteKind::Run => {
-                self.is_mine(row, epoch)
-                    || row.member_id == self.cfg.member_id
-                    || self.holders.is_gone(&row.member_id).await
-            }
+            RemoteKind::Run => self.is_mine(row, epoch) || self.may_take(row).await,
             _ => false,
         }
     }
@@ -1037,6 +1096,7 @@ impl Shared {
             c.token.cancel();
         }
         lock(&self.raised).remove(id.as_str());
+        lock(&self.written).remove(id.as_str());
         lock(&self.attested).remove(id.as_str());
         lock(&self.trust_locks).remove(id.as_str());
     }
@@ -1544,7 +1604,13 @@ impl Shared {
         lock(&self.raised).insert(fresh.id.to_string(), next);
         match self
             .records
-            .take(&fresh.id, &self.cfg.member_id, &self.cfg.owner_name, next)
+            .take(
+                &fresh.id,
+                (&fresh.member_id, fresh.owner_epoch),
+                &self.cfg.member_id,
+                &self.cfg.owner_name,
+                next,
+            )
             .await
         {
             Ok(Some(_)) => {
@@ -2550,11 +2616,56 @@ impl Remote {
             reason_detail: None,
             sent_pod: sent_text,
         };
-        if !sh.records.insert(&row).await? {
-            return Err(Error::new(
-                ErrorCode::InstanceExitedAtStart,
-                format!("instance {id} exists: an id is used once"),
-            ));
+        // Said before it is written, as a take is (see `written`).
+        lock(&sh.written).insert(id.to_string());
+        let inserted = match sh.cfg.room {
+            Some(limits) => {
+                // What the pod takes: its containers' limits, the agent's
+                // included (C25, C50).
+                let room = Room {
+                    max_instances: limits.max_instances,
+                    max_memory: limits.max_memory,
+                    memory: plan.content.as_ref().map_or(0, |c| {
+                        c.memory_bytes
+                            .saturating_add(crate::kubernetes::pod::AGENT_MEMORY_BYTES)
+                    }),
+                };
+                sh.records.insert_counted(&row, &room).await
+            }
+            None => match sh.records.insert(&row).await {
+                Ok(true) => Ok(Inserted::Stored),
+                Ok(false) => Ok(Inserted::Exists),
+                Err(e) => Err(e),
+            },
+        };
+        // Not written after all: the id is no longer said to be (C34).
+        let inserted = match inserted {
+            Ok(inserted) => inserted,
+            Err(e) => {
+                lock(&sh.written).remove(id.as_str());
+                return Err(e);
+            }
+        };
+        match inserted {
+            Inserted::Stored => {}
+            Inserted::Exists => {
+                lock(&sh.written).remove(id.as_str());
+                return Err(Error::new(
+                    ErrorCode::InstanceExitedAtStart,
+                    format!("instance {id} exists: an id is used once"),
+                ));
+            }
+            Inserted::Full => {
+                lock(&sh.written).remove(id.as_str());
+                return Err(Error::new(
+                    ErrorCode::NodeAtCapacity,
+                    format!(
+                        "the backend `{}` has no room: its open pods, counted for every Hub \
+                         process, reach its `max_instances` or `max_memory`",
+                        sh.cfg.backend
+                    ),
+                ));
+            }
         }
         *recorded = true;
         let _starting = Starting::new(sh, &id);
@@ -2946,9 +3057,9 @@ impl Remote {
     /// process's, for a relayed Hub socket after a restart of the Hub:
     /// open rows of instances and runs that it holds (its member and its
     /// epoch), and of runs that it takes at their first use (its member
-    /// with an earlier epoch, or a holder that is gone; see `held`). An
-    /// instance's row is taken again by [`Remote::list`], which the Hub's
-    /// adoption calls first; a run's is taken only by what takes the run
+    /// with an earlier epoch, or an earlier member of its node that is
+    /// gone; see `held`). An instance's row is taken again by
+    /// [`Remote::list`], which the Hub's adoption calls first; a run's is taken only by what takes the run
     /// up, after the Hub's start adopted the units, and its socket is
     /// served from then on ([`Streams::on_taken`]). Which runs are adopted
     /// is the Hub's: those its start takes up. Not a build's or a

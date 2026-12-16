@@ -5402,3 +5402,67 @@ async fn a_first_arming_answered_not_going_leaves_the_run_recorded_as_having_no_
     assert!(!row.has_deadline, "{row:?}");
     hub.fake.hold_run_finishes(false);
 }
+
+/// [6.3-A, C34, C75 (5)] A run that an ended member of another node left
+/// going on a backend whose units outlive their Hub is taken over by this
+/// member while it runs: moved to it on the condition that the row still
+/// names that member, and watched here from then on, so that its end is
+/// this member's to record. A run of a member that lives is not taken.
+#[tokio::test]
+async fn a_run_left_by_a_member_of_another_node_is_taken_over_and_ends_here() {
+    use openseat_store::model::NodeId;
+    use openseat_store::repo::MemberRepo;
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly", "").await;
+    hub.fake.set_run_behaviour(RunBehaviour::Hangs);
+    let run = request(&hub, space.id).await;
+    let going = until_running(&hub, run.id).await;
+    assert_eq!(going.node_id, "node-1");
+
+    // Another node's process: its member lives, so it takes nothing.
+    hub.deployer.set_member("node-2");
+    assert_eq!(
+        hub.deployer.take_over_run(&going).await,
+        openseat_deploy::TakeOver::Unknown,
+        "a member that lives keeps its run: asked again later"
+    );
+    assert_eq!(hub.deployer.run(run.id).await.unwrap().node_id, "node-1");
+
+    // The member is ended (declared gone, or it left with the run going).
+    assert!(
+        hub.store
+            .leave_member(&NodeId("node-1".to_owned()), true)
+            .await
+            .unwrap()
+    );
+    join_member_as(&hub.store.inner, "node-2", "other", false).await;
+    let openseat_deploy::TakeOver::Taken(moved) = hub.deployer.take_over_run(&going).await else {
+        panic!("the run is taken over");
+    };
+    assert_eq!(moved.node_id, "node-2");
+    assert_eq!(moved.state, RunState::Running);
+    // A second take (a move whose answer was lost) finds it this
+    // member's already.
+    assert!(matches!(
+        hub.deployer.take_over_run(&going).await,
+        openseat_deploy::TakeOver::Taken(row) if row.node_id == "node-2"
+    ));
+    let watching = {
+        let deployer = hub.deployer.clone();
+        tokio::spawn(async move { deployer.watch_taken(*moved).await })
+    };
+    hub.until("the run to be watched here", || async {
+        hub.clock.advance(Duration::from_millis(500));
+        watching.is_finished()
+    })
+    .await;
+    assert!(
+        hub.deployer.run_in_hand(run.id),
+        "carried by a task of this member"
+    );
+    assert_eq!(hub.fake.running_runs(), vec![run.id], "the run went on");
+    assert!(hub.fake.end_run(run.id, RunEnd::Success, Some(0)));
+    let done = ended(&hub, run.id).await;
+    assert_eq!(done.state, RunState::Succeeded, "{done:?}");
+    assert_eq!(done.node_id, "node-2");
+}

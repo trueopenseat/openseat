@@ -1055,9 +1055,10 @@ for a short time, and they count in the namespace's quota while they
 are there. They run as ids of `build_uids`, which `check` claims in
 the same directory as the Hub (`kubernetes-envs/` of the data
 directory) under a holder of its own, and gives back. `check` renews
-the time of a claim before each pod that uses it, and makes no pod as
-an id whose claim it no longer holds; the Hub's housekeeping frees a
-check's claim only 15 minutes after that time. A `check` that is
+the time of a claim before each pod that uses it, and every minute while
+it holds it, and makes no pod as an id whose claim it no longer holds;
+the Hub's housekeeping frees a check's claim only 15 minutes after that
+time, and only if the time has not changed since it looked. A `check` that is
 killed leaves claims the housekeeping frees after those 15 minutes,
 and pods it removes by their label. Where the keys directory has no agent authority
 yet, it makes one in memory for the run and writes it nowhere. On the
@@ -1518,6 +1519,71 @@ fence's 20 seconds). A former Hub learns that its member is gone at its
 next heartbeat, at most five seconds later; until then it may still
 change a claim. Several live replicas sharing the claims are not covered
 by this and remain for a later release.
+
+### Several Hub replicas
+
+On PostgreSQL several Hubs can share one database as members of a
+cluster (see [the cluster guide](./cluster.md)). Every pod's row names
+the member that holds it and the epoch the agent knows it by.
+
+*   A member takes a row only from the member and epoch it read, and
+    with an epoch above the row's, so the agent always sees a higher one
+    and refuses the former holder from then on. Two members that read
+    the same row cannot both take it.
+*   A row of a live member is never taken. When a member is gone, a new
+    member of the **same** node name takes its rows at once. A member of
+    **another** node takes them only after the janitor has cleaned the
+    gone member: the cleaning gives the rows of its pods to the member
+    that cleaned it, under that member's node name, and that member
+    adopts exactly those instances. Its placement keeps them or stops the
+    newest beyond the space's places, with the event `space.over_limit`,
+    as after a rejoin. Nothing is kept or stopped by a timer of its own.
+    What cannot be adopted at once (a backend that does not list, a
+    database that does not answer) is tried again every 30 seconds; if
+    the cleaning member stops first, the next member of its node takes
+    the rows.
+*   The former holder is refused by an agent only once the new holder
+    has taken the row and reached the agent with its higher epoch, not at
+    the cleaning itself. Until then a connection the former Hub still has
+    open (if it still runs at all) goes on.
+*   A gone member's running run moves to the member that cleaned it,
+    with its pod's row, in one transaction. Its Hub socket is bound
+    again and its new member watches its end. A run that cannot be moved
+    then is offered again by the janitor before it would be recorded
+    lost; it is recorded lost only when it can no longer be moved.
+
+*   The backend's `max_instances` and `max_memory` are counted from the
+    pods' rows of every replica, in the transaction that writes the new
+    pod's row: under the space's row, then its placement row, then a
+    record of the backend, in that order on PostgreSQL; SQLite has one
+    writer and counts in its writer's transaction. Two replicas that
+    start pods at once never pass the limits together; a start that finds
+    no room is refused with `node.at_capacity` and makes no pod. A
+    build's pods and maintenance pods have rows as well and are counted
+    the same way, so another replica's pods can make a build, or a
+    removal that needs a maintenance pod, wait with `node.at_capacity`.
+    Each replica still checks its own budget first, which can only refuse
+    earlier. The pods that ran before the upgrade count the memory their
+    rows record they were given.
+
+*   The claims of build ids in `kubernetes-envs/` are shared by every
+    replica (and by `check`) as equals. A claim is given back under a
+    lock of that directory (`claims.lock`, which a replica makes before
+    its first give, and again if it is deleted; `check` makes none) that
+    each takes, so a claim taken again meanwhile is never removed. A
+    replica waits for a lock another holds outside its guarded threads,
+    at most 30 seconds, then tries again later: a frozen holder never
+    holds those threads. A check or an emptying
+    (a maintenance pod that empties a tree as a build's id) names its
+    replica, keeps its claim's time fresh every minute while it runs, and
+    is left alone by the others until that time is 15 minutes old. The
+    lock is the file system's: on NFS it needs the server's locks, which
+    the mount checks already require. The clocks of the nodes must agree
+    within minutes.
+
+Not yet covered: none of this has been tried on a cluster of several
+nodes. Until it
+has, run one Hub replica.
 
 ### The agent's authority while the Hub runs
 

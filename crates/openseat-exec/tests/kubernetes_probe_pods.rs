@@ -770,11 +770,12 @@ impl RemoteRecords for Failing {
     fn take<'a>(
         &'a self,
         id: &'a InstanceId,
+        from: (&'a str, i64),
         member_id: &'a str,
         owner_name: &'a str,
         epoch: i64,
     ) -> BoxFuture<'a, Result<Option<RemoteInstance>>> {
-        self.inner.take(id, member_id, owner_name, epoch)
+        self.inner.take(id, from, member_id, owner_name, epoch)
     }
     fn highest_epoch(&self) -> BoxFuture<'_, Result<i64>> {
         self.inner.highest_epoch()

@@ -73,11 +73,11 @@
 
 use crate::Deployer;
 use openseat_store::model::{
-    Beat, EndedWhy, GoneReport, LeaseHeld, Leased, Member, MemberState, Millis, NodeId,
+    Beat, EndedWhy, GoneReport, LeaseHeld, Leased, Member, MemberState, Millis, NodeId, Run,
 };
 use openseat_store::repo::Store;
 use openseat_types::api::runs::{RunState, RunTrigger};
-use openseat_types::id::{DeploymentId, RunId, SpaceId};
+use openseat_types::id::{DeploymentId, InstanceId, RunId, SpaceId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -492,6 +492,9 @@ pub struct PassReport {
     /// The runs it recorded lost: those that members whose wait is over
     /// left going (C95).
     pub lost: Vec<RunId>,
+    /// The runs such members left going that this member took over in
+    /// their stead (piece 6.3-A): a run whose pod goes on elsewhere.
+    pub taken_over: Vec<RunId>,
     /// The waiting runs of deployments of ended members that it ended
     /// (C124(5)).
     pub stranded: Vec<RunId>,
@@ -521,7 +524,34 @@ pub struct Janitor<S> {
     /// found: an ended member cannot claim one again, so it is not asked
     /// about again while its row stays.
     freed: BTreeSet<NodeId>,
+    /// Told the members a pass cleaned, after the pass.
+    after_clean: Option<AfterClean>,
+    /// Asked of each run a member left going before it is lost.
+    before_lose: Option<BeforeLose>,
 }
+
+/// What a pass tells of the members it cleaned, each with the rows of its
+/// pods the cleaning gave this member: the Hub takes those up (stage 6,
+/// piece 6.3-A, C34).
+pub type AfterClean = Arc<dyn Fn(Vec<(NodeId, Vec<InstanceId>)>) + Send + Sync>;
+
+/// What becomes of a run that a member whose wait is over left going.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftRun {
+    /// It is recorded lost, as before.
+    Lose,
+    /// This member took it over: its pod goes on elsewhere (a backend
+    /// that runs its units as pods), and its end is this member's now.
+    TakenOver,
+    /// Whether it could be taken over is not known now: it is left as it
+    /// is, and a later pass asks again.
+    Later,
+}
+
+/// Asked of a run a member left going, before a pass records it lost
+/// (piece 6.3-A): the Hub takes over a run whose pod outlives its member.
+pub type BeforeLose =
+    Arc<dyn Fn(Run) -> std::pin::Pin<Box<dyn Future<Output = LeftRun> + Send>> + Send + Sync>;
 
 impl<S: Store + 'static> Janitor<S> {
     /// A janitor that counts on [`openseat_store::lease_clock`]. It keeps
@@ -546,7 +576,25 @@ impl<S: Store + 'static> Janitor<S> {
             held: None,
             ends: BTreeMap::new(),
             freed: BTreeSet::new(),
+            after_clean: None,
+            before_lose: None,
         }
+    }
+
+    /// Tells `told` the members each pass cleaned, once the pass is over,
+    /// when it cleaned any.
+    #[must_use]
+    pub fn after_clean(mut self, told: AfterClean) -> Self {
+        self.after_clean = Some(told);
+        self
+    }
+
+    /// Asks `ask` of each run a member whose wait is over left going,
+    /// before the run is recorded lost.
+    #[must_use]
+    pub fn before_lose(mut self, ask: BeforeLose) -> Self {
+        self.before_lose = Some(ask);
+        self
     }
 
     /// The counts of the second wait.
@@ -730,6 +778,19 @@ impl<S: Store + 'static> Janitor<S> {
             self.free_holders(&members, database_now, &lease, &mut report)
                 .await;
         }
+        // What the cleanings gave this member is taken up by the Hub, in
+        // a task of its own: a pass does not wait for pods (6.3-A).
+        if let Some(told) = &self.after_clean
+            && !report.cleaned.is_empty()
+        {
+            told(
+                report
+                    .cleaned
+                    .iter()
+                    .map(|(id, gone)| (id.clone(), gone.given.clone()))
+                    .collect(),
+            );
+        }
         report
     }
 
@@ -876,6 +937,20 @@ impl<S: Store + 'static> Janitor<S> {
                 report.stopped = true;
                 return;
             }
+            if lose && let Some(ask) = &self.before_lose {
+                match ask(run.clone()).await {
+                    LeftRun::Lose => {}
+                    LeftRun::TakenOver => {
+                        report.taken_over.push(run.id);
+                        continue;
+                    }
+                    LeftRun::Later => continue,
+                }
+                if !self.in_time() {
+                    report.stopped = true;
+                    return;
+                }
+            }
             let ended = openseat_store::under_lease(lease, async {
                 if lose {
                     deployer.lose_run(&run, member).await
@@ -953,9 +1028,22 @@ impl<S: Store + 'static> Janitor<S> {
 /// is the member this process is; the task keeps it weakly, and ends
 /// once nothing else holds it or the runs are let go of at a stop. The
 /// Hub calls it once, on PostgreSQL alone: on SQLite there is no janitor
-/// (C106).
-pub fn start<S: Store + 'static>(deployer: &Deployer<S>, view: Arc<dyn MemberView>, times: Times) {
+/// (C106). `after_clean` is told the members each pass cleaned, and
+/// `before_lose` is asked of each run before it is recorded lost.
+pub fn start<S: Store + 'static>(
+    deployer: &Deployer<S>,
+    view: Arc<dyn MemberView>,
+    times: Times,
+    after_clean: Option<AfterClean>,
+    before_lose: Option<BeforeLose>,
+) {
     let mut janitor = Janitor::new(deployer, &view, times);
+    if let Some(told) = after_clean {
+        janitor = janitor.after_clean(told);
+    }
+    if let Some(ask) = before_lose {
+        janitor = janitor.before_lose(ask);
+    }
     drop(view);
     let deployer = deployer.clone();
     tokio::spawn(async move {

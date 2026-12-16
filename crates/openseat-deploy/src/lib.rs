@@ -69,7 +69,7 @@ pub use records::StoreRecords;
 pub use remains::RemainsPass;
 pub use retention::Deleted;
 pub use retention::RetentionReport;
-pub use runner::{JobStatus, ResumeReport, RunRequest, SweepReport, Values};
+pub use runner::{JobStatus, ResumeReport, RunRequest, SweepReport, TakeOver, Values};
 pub use scheduler::TickReport;
 #[doc(hidden)]
 pub use util::set_end_reread_wait;

@@ -8,6 +8,61 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: Hub replicas as members (stage 6, piece 6.3-A, first part)
+
+- **A take of a pod's row names the holder it read.** A member takes a
+  row only from the member and epoch it read, and above the row's epoch
+  whatever its own: a member that started before the row's holder still
+  gives the agent an epoch it has not seen, and two members that read the
+  same row cannot both take it.
+- **A gone member's pods are another node's only once its cleaning gives
+  them.** A member of the same node takes an earlier member's rows
+  directly, as before. A member of another node takes them only after
+  the janitor's cleaning moved them to its holder (on PostgreSQL in the
+  cleaning's transaction, on SQLite in the join that cleans); a live
+  member's rows are never taken.
+- **The cleaner adopts what it was given, and its placement keeps or
+  stops it.** The cleaning gives the gone member's pod rows to the
+  cleaner under the cleaner's node name and tells which; the Hub adopts
+  exactly those and gives them their places at once, as at a rejoin: the
+  newest beyond the space's places are stopped with `space.over_limit`.
+  What cannot be adopted at once is tried again every 30 seconds, and a
+  later member of the cleaner's node takes what the cleaner left.
+  Nothing is kept or stopped by a clock of its own.
+- **A gone member's running run on pods is taken over** by the member
+  that cleaned it: the run's row and its pod's row move together, in one
+  transaction and only from the member the run names; the run's Hub
+  socket is bound again and its end is watched by its new member. A run
+  that cannot be moved then is offered again before the janitor would
+  record it lost. A run is no longer moved from a member that drains.
+- **The backend's limits are counted from every replica's rows (C37).**
+  A pod's row is written in the transaction that counts the backend's
+  open rows and their memory, under the space's row, its placement row
+  and the backend's record, in that order on PostgreSQL; SQLite has one
+  writer and counts in its writer's transaction. Two replicas starting
+  at once never pass `max_instances` or `max_memory`. Builds' pods and
+  maintenance pods have rows too and are counted the same way across
+  replicas, so a build or a removal that needs a maintenance pod can be
+  refused with `node.at_capacity` because of another replica's pods; a
+  start without room makes no pod. Migration 37 adds the backend's
+  record, each row's memory (filled in for the open rows from before it,
+  from the pod each row records), and an index of the rows by member for
+  the cleaning.
+- **Live replicas share the claims of build ids as equals (C71 (2)).**
+  A claim is given back under a lock of the claims' directory that
+  every replica takes, so one taken again meanwhile is never removed. A
+  replica makes the lock's file before its first give, and again if it
+  was deleted; a lock another process does not let go of is waited for
+  outside the guarded threads, at most 30 seconds, so it never holds
+  them. A
+  check or an emptying names its replica and keeps its claim fresh every
+  minute while it runs; another replica leaves it alone until it is 15
+  minutes old and gives it back only if it has not been refreshed since
+  it looked.
+- **Not yet:** none of this has run on a cluster of several nodes; the
+  check pods of the protections and images have no row and are not
+  counted (C71 (4)).
+
 ### The `kubernetes` kind: ingress and draining with several replicas behind Traefik (stage 6, piece 6.3-C; C38, C63)
 
 What several Hub replicas behind Traefik need from the Hub. The chart

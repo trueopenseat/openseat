@@ -11,8 +11,8 @@ use openseat_exec::conformance::{ready_check, wait_ready};
 use openseat_exec::remote::authority::{AuthorityKey, AuthoritySet, HubCertSpec};
 use openseat_exec::remote::cluster::{PodFailure, Sent, pod_name};
 use openseat_exec::remote::link::{AgentLink, LinkError, LinkParams, backoff, error_code};
-use openseat_exec::remote::machine::{CrashPoint, SweepGate, reason};
-use openseat_exec::remote::records::{MemRecords, OnlyMember, RemoteRecords};
+use openseat_exec::remote::machine::{CrashPoint, RemoteConfig, RoomLimits, SweepGate, reason};
+use openseat_exec::remote::records::{Holders, MemRecords, OnlyMember, RemoteRecords};
 use openseat_exec::remote::rotation::{
     AuthorityStore, Options, Rotation, RotationError, not_only, unconfirmed_connection,
     unconfirmed_trust,
@@ -72,6 +72,18 @@ fn open_rows(f: &Fixture) -> Vec<RemoteInstance> {
         .collect()
 }
 
+/// The holders as a former Hub sees them while its successor lives: no
+/// other member is gone, so it takes nothing back (6.3-A: a take goes
+/// above the row's epoch, so a former Hub that took a live successor's
+/// rows would win them back).
+struct NoneGone;
+
+impl Holders for NoneGone {
+    fn is_gone<'a>(&'a self, _member_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+}
+
 // ----- the schedule of C52 ------------------------------------------------
 
 #[test]
@@ -88,7 +100,7 @@ fn the_wait_after_a_refusal_is_5_seconds_doubled_up_to_5_minutes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_higher_epoch_takes_the_instance_and_the_earlier_client_is_refused() {
     let f = fixture!();
-    let a = f.backend();
+    let a = f.backend_over(Arc::new(f.records.clone()), Arc::new(NoneGone), |_| {});
     let i = started(&f, &a).await;
     let first = row_of(&f, &i.instance_id);
     let a_epoch = a.remote().epoch().await.unwrap();
@@ -133,6 +145,182 @@ async fn a_higher_epoch_takes_the_instance_and_the_earlier_client_is_refused() {
     b.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
 
+/// [6.3-A, C67 (6)] A member whose process started before the holder that
+/// is now gone has a lower epoch than the holder's rows: it still takes
+/// them, above their epoch, and the agent accepts it. (Before, its take was
+/// refused for good, and the instance was nobody's.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_started_before_the_gone_holder_takes_its_rows_above_their_epoch() {
+    let f = fixture!();
+    let early = f.backend();
+    let early_epoch = early.remote().epoch().await.unwrap();
+    let later = f.backend();
+    let i = started(&f, &later).await;
+    let was = row_of(&f, &i.instance_id);
+    assert!(was.owner_epoch > early_epoch, "the later process's epoch");
+    drop(later);
+
+    let listed = early.list().await.unwrap();
+    assert!(
+        listed.iter().any(|l| l.instance == i),
+        "the instance is the early member's now"
+    );
+    let taken = row_of(&f, &i.instance_id);
+    assert_eq!(taken.member_id, early.remote().config().member_id);
+    assert!(
+        taken.owner_epoch > was.owner_epoch,
+        "taken above the row's epoch: {} after {}",
+        taken.owner_epoch,
+        was.owner_epoch
+    );
+    assert!(early.remote().holds(&i.instance_id).await.unwrap());
+    wait_ready(&early, &i, READY).await;
+    early.stop(&i, Duration::from_secs(5)).await.unwrap();
+    assert!(open_rows(&f).is_empty());
+}
+
+/// [6.3-A, C34] A gone member's pods are the placement's to keep or stop,
+/// not whoever looks first: a live member of another node, whose
+/// housekeeping and adoption read every row, takes none of them, even
+/// though their holder is gone. Once the cleaning gave them to it, it takes
+/// them, above their epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_member_of_another_node_takes_a_gone_members_rows_only_once_they_are_given_to_it() {
+    let f = fixture!();
+    let gone = f.backend();
+    let i = started(&f, &gone).await;
+    let was = row_of(&f, &i.instance_id);
+    drop(gone);
+
+    // Every other member is gone to it (`OnlyMember`).
+    let other = f.backend_with(|c| c.owner_name = "hub-1".to_owned());
+    assert!(other.list().await.unwrap().is_empty(), "nothing is its own");
+    other.remote().settle().await.unwrap();
+    assert!(other.remote().held_instances().await.unwrap().is_empty());
+    assert!(!other.remote().holds(&i.instance_id).await.unwrap());
+    assert!(!other.probe(&i, &ready_check()).await.passed());
+    let now = row_of(&f, &i.instance_id);
+    assert_eq!(
+        (now.member_id.as_str(), now.owner_epoch),
+        (was.member_id.as_str(), was.owner_epoch),
+        "the row is as the gone member left it"
+    );
+    assert_eq!(f.cluster.pods().len(), 1, "and its pod runs on");
+
+    // The cleaning gives it to the other member.
+    let me = other.remote().config().member_id.clone();
+    assert_eq!(f.records.reown_pods(&was.member_id, &me, "hub-1"), 1);
+    let listed = other.list().await.unwrap();
+    assert!(listed.iter().any(|l| l.instance == i));
+    let taken = row_of(&f, &i.instance_id);
+    assert_eq!(taken.member_id, me);
+    assert!(taken.owner_epoch > was.owner_epoch);
+    wait_ready(&other, &i, READY).await;
+    other.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
+/// [6.3-A, C37] Two Hub processes of one backend count its `max_instances`
+/// from the rows of both: once the open rows of both reach it, a start in
+/// either is refused with `node.at_capacity` and makes no pod and no row.
+/// A row that closes gives its room back to whichever process starts next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_backends_limit_counts_the_rows_of_every_hub_process() {
+    let f = fixture!();
+    let room = |c: &mut RemoteConfig| {
+        c.room = Some(RoomLimits {
+            max_instances: 2,
+            max_memory: None,
+        });
+    };
+    let a = f.backend_over(Arc::new(f.records.clone()), Arc::new(NoneGone), room);
+    let b = f.backend_over(Arc::new(f.records.clone()), Arc::new(NoneGone), room);
+    let first = started(&f, &a).await;
+    let _second = started(&f, &b).await;
+    for (who, backend) in [("a", &a), ("b", &b)] {
+        let refused = backend
+            .start(f.harness.spec(&[]))
+            .await
+            .expect_err("a third start");
+        assert_eq!(refused.code, ErrorCode::NodeAtCapacity, "{who}: {refused}");
+    }
+    assert_eq!(open_rows(&f).len(), 2, "no row for a refused start");
+    assert_eq!(f.cluster.pods().len(), 2, "and no pod");
+    a.stop(&first, Duration::from_secs(5)).await.unwrap();
+    until(READY, "the stopped row closes", || async {
+        open_rows(&f).len() == 1
+    })
+    .await;
+    let _third = started(&f, &b).await;
+    assert_eq!(open_rows(&f).len(), 2);
+}
+
+/// [6.3-A, C32, C34] A row the cleaning gave is taken at its first use even
+/// when its epoch is the one the new holder's process has (two processes
+/// that first used their epochs in the same millisecond): the agent may
+/// have seen that epoch from the former holder. After the take the former
+/// holder, still running, can neither stop the pod nor take the row back:
+/// the row names another node now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_given_row_is_taken_even_at_the_new_holders_epoch_and_the_former_holder_is_refused() {
+    let f = fixture!();
+    let former = f.backend();
+    let i = started(&f, &former).await;
+    let other = f.backend_with(|c| c.owner_name = "hub-1".to_owned());
+    let epoch = other.remote().epoch().await.unwrap();
+    // The former holder had the same epoch.
+    let mut row = row_of(&f, &i.instance_id);
+    row.owner_epoch = epoch;
+    f.records.put(row.clone());
+    let me = other.remote().config().member_id.clone();
+    assert_eq!(f.records.reown_pods(&row.member_id, &me, "hub-1"), 1);
+    let listed = other.list().await.unwrap();
+    assert!(listed.iter().any(|l| l.instance == i));
+    let taken = row_of(&f, &i.instance_id);
+    assert_eq!(taken.member_id, me);
+    assert!(
+        taken.owner_epoch > epoch,
+        "a given row is taken above its epoch, not held as it is"
+    );
+    wait_ready(&other, &i, READY).await;
+
+    // The former holder runs on and judges every other member gone: it
+    // takes nothing back and stops nothing.
+    let _ = former.stop(&i, Duration::from_secs(2)).await;
+    let _ = former.list().await;
+    let now = row_of(&f, &i.instance_id);
+    assert_eq!(
+        (now.member_id.as_str(), now.owner_epoch),
+        (me.as_str(), taken.owner_epoch)
+    );
+    assert_eq!(f.cluster.pods().len(), 1, "the pod runs on");
+    assert!(other.probe(&i, &ready_check()).await.passed());
+    other.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
+/// [6.3-A, C34] Rows a cleaning gave to a member that ends before it takes
+/// them are not stranded: they carry its node name, so the next member of
+/// that node takes them as it takes its predecessor's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_given_to_a_member_that_ends_before_it_takes_them_go_to_the_next_member_of_its_node() {
+    let f = fixture!();
+    let gone = f.backend();
+    let i = started(&f, &gone).await;
+    let was = row_of(&f, &i.instance_id);
+    drop(gone);
+    // Given to the cleaner, which ends before its first use of the row.
+    assert_eq!(f.records.reown_pods(&was.member_id, "cleaner", "hub-1"), 1);
+    // The next member of the cleaner's node: every other member is gone
+    // to it (`OnlyMember`).
+    let next = f.backend_with(|c| c.owner_name = "hub-1".to_owned());
+    let listed = next.list().await.unwrap();
+    assert!(listed.iter().any(|l| l.instance == i), "{listed:?}");
+    let taken = row_of(&f, &i.instance_id);
+    assert_eq!(taken.member_id, next.remote().config().member_id);
+    assert!(taken.owner_epoch > was.owner_epoch);
+    wait_ready(&next, &i, READY).await;
+    next.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
 /// [6.1-G, C32] A successor (a new member with a higher epoch, its holder
 /// gone) takes every instance at its first list and reaches every agent at
 /// once; after that first contact every agent refuses the former Hub's
@@ -142,7 +330,7 @@ async fn a_higher_epoch_takes_the_instance_and_the_earlier_client_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_successor_reaches_every_agent_at_once_and_the_former_relays_are_cut() {
     let f = fixture!();
-    let a = f.backend();
+    let a = f.backend_over(Arc::new(f.records.clone()), Arc::new(NoneGone), |_| {});
     let first = started(&f, &a).await;
     let second = started(&f, &a).await;
     let a_epoch = a.remote().epoch().await.unwrap();
@@ -2107,11 +2295,12 @@ impl RemoteRecords for Hooked {
     fn take<'a>(
         &'a self,
         id: &'a InstanceId,
+        from: (&'a str, i64),
         member_id: &'a str,
         owner_name: &'a str,
         epoch: i64,
     ) -> BoxFuture<'a, Stored<Option<RemoteInstance>>> {
-        self.inner.take(id, member_id, owner_name, epoch)
+        self.inner.take(id, from, member_id, owner_name, epoch)
     }
     fn highest_epoch(&self) -> BoxFuture<'_, Stored<i64>> {
         self.inner.highest_epoch()
@@ -2258,10 +2447,16 @@ async fn a_pod_whose_row_another_holder_took_meanwhile_is_not_deleted() {
                     let row = rows.get(&id).await.unwrap().unwrap();
                     if row.member_id != "member-elsewhere" {
                         let next = row.owner_epoch + 1;
-                        rows.take(&id, "member-elsewhere", "elsewhere", next)
-                            .await
-                            .unwrap()
-                            .expect("taken");
+                        rows.take(
+                            &id,
+                            (&row.member_id, row.owner_epoch),
+                            "member-elsewhere",
+                            "elsewhere",
+                            next,
+                        )
+                        .await
+                        .unwrap()
+                        .expect("taken");
                     }
                 }
             })
