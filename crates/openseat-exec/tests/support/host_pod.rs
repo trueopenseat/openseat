@@ -113,6 +113,17 @@ impl Fixture {
         builds: BuildSettings,
         tune: impl FnOnce(&mut RemoteConfig),
     ) -> openseat_exec::kubernetes::KubernetesBackend {
+        self.kind_built_held(builds, Arc::new(OnlyMember), tune)
+    }
+
+    /// [`Fixture::kind_built`] whose holders are `holders`: their word
+    /// that this process's member still holds fences its claims.
+    pub fn kind_built_held(
+        &self,
+        builds: BuildSettings,
+        holders: Arc<dyn openseat_exec::remote::records::Holders>,
+        tune: impl FnOnce(&mut RemoteConfig),
+    ) -> openseat_exec::kubernetes::KubernetesBackend {
         let mut cfg = self.config();
         tune(&mut cfg);
         let creds = HubCredentials::new(
@@ -126,7 +137,7 @@ impl Fixture {
             builds,
             self.cluster.clone(),
             Arc::new(self.records.clone()),
-            Arc::new(OnlyMember),
+            holders,
             creds,
             cfg,
         )
@@ -144,13 +155,24 @@ impl Fixture {
         build_uids: (u32, u32),
         tune: impl FnOnce(&mut RemoteConfig),
     ) -> openseat_exec::kubernetes::KubernetesBackend {
+        self.kind_ranged_held(builds, build_uids, Arc::new(OnlyMember), tune)
+    }
+
+    /// [`Fixture::kind_ranged`] whose holders are `holders`.
+    pub fn kind_ranged_held(
+        &self,
+        builds: BuildSettings,
+        build_uids: (u32, u32),
+        holders: Arc<dyn openseat_exec::remote::records::Holders>,
+        tune: impl FnOnce(&mut RemoteConfig),
+    ) -> openseat_exec::kubernetes::KubernetesBackend {
         let work = openseat_exec::kubernetes::tasks::Work::new(
             builds.clone(),
             openseat_exec::env::BuildSlots::new(builds.max_concurrent.max(1)),
             build_uids,
         )
         .with_host_agent(self.cluster.agent_program().to_path_buf());
-        self.kind_built(builds, tune).with_builds(work)
+        self.kind_built_held(builds, holders, tune).with_builds(work)
     }
 }
 
