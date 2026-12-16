@@ -1040,11 +1040,15 @@ line, and none of it is claimed:
 *   **The control run of the network probe with the rules removed.**
     `check` names the control of each connection (the table above). The
     run with the rules removed is the administrator's: remove the
-    namespace's network policies, run `check` (it says that this run is
-    the control run, counts the connections that opened and those that
-    did not, and fails, since `network_policy` is then missing), and
-    install the policies again before any content runs. A connection
-    that does not open even then is one the probe cannot judge.
+    content namespace's network policies and the chart's policy on the
+    Hub's pods (`<release>-hub` in the Hub's namespace, which keeps
+    content pods from the Hub's listener), run `check` (it says that
+    this run is the control run, counts the connections that opened and
+    those that did not, and fails, since `network_policy` is then
+    missing), and install the policies again before any content runs.
+    A connection that does not open even then is one the probe cannot
+    judge. `tests/cluster/kubernetes/check-tests.sh` makes this run and
+    requires every connection to open.
 *   **The ingress keeping a browser on its replica** (the cookie the Hub
     computes for Traefik): from the release that runs several replicas.
 
