@@ -695,9 +695,10 @@ impl ApiClient {
             .send(Method::GET, &target, None, self.cfg.max_object)
             .await?;
         if (200..300).contains(&status) {
-            return Ok(Some(serde_json::from_slice(&bytes).map_err(|e| {
-                transport("the answer is not an object", e)
-            })?));
+            return Ok(Some(
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| transport("the answer is not an object", e))?,
+            ));
         }
         let error = ApiError::of_status(status, &bytes);
         if status == 404 && pod_not_found(&bytes, name) {

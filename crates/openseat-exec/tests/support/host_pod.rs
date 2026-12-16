@@ -172,7 +172,8 @@ impl Fixture {
             build_uids,
         )
         .with_host_agent(self.cluster.agent_program().to_path_buf());
-        self.kind_built_held(builds, holders, tune).with_builds(work)
+        self.kind_built_held(builds, holders, tune)
+            .with_builds(work)
     }
 }
 

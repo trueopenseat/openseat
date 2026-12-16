@@ -1018,13 +1018,20 @@ async fn a_fenced_hub_changes_no_claim_of_its_successor() {
 
     holds.store(false, Ordering::SeqCst);
     backend.housekeeping().await.expect("housekeeping");
-    assert!(claim.exists(), "a fenced Hub gave back its successor's claim");
+    assert!(
+        claim.exists(),
+        "a fenced Hub gave back its successor's claim"
+    );
     let spec = planned(&backend, &bundle(&f), "uv.lock");
     let refused = backend
         .prepare(spec.clone(), LogSink::discard())
         .await
         .unwrap_err();
-    assert_eq!(refused.code, ErrorCode::StorageDatabaseUnavailable, "{refused}");
+    assert_eq!(
+        refused.code,
+        ErrorCode::StorageDatabaseUnavailable,
+        "{refused}"
+    );
     assert!(refused.message.contains(FENCED), "{refused}");
     assert!(f.cluster.pods().is_empty());
     assert_eq!(

@@ -673,7 +673,10 @@ impl Ctx<'_> {
         // may be of the successor's build, and healing gives its id back
         // (piece 6.1-G).
         if self.claims_ids() && !self.claims().is_current() {
-            tracing::debug!("the notes of builds are not healed: {}", super::uids::FENCED);
+            tracing::debug!(
+                "the notes of builds are not healed: {}",
+                super::uids::FENCED
+            );
             return;
         }
         let dir = self.records_dir();
