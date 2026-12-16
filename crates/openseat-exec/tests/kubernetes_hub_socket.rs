@@ -443,3 +443,73 @@ async fn a_runs_pod_has_its_hub_socket_and_is_served_as_its_own_run() {
         assert!(!b.hub_socket_relays().contains(&run.instance_id));
     }
 }
+
+/// [6.2-B, second review M-1] A run that goes on across a restart of the
+/// Hub keeps its Hub socket. The new Hub, in the order its start takes,
+/// lists the units with a Hub socket before it takes up the runs (which
+/// is when a run's row is taken back): the run is among them, and what it
+/// asks after the restart is served as its own run, not parked with no
+/// taker until it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_goes_on_across_a_restart_keeps_its_hub_socket() {
+    let f = fixture!();
+    let (entry, recorder) = (HubSocketEntry::default(), Recorder::default());
+    entry.set(Arc::new(recorder.clone()));
+    let b = kind(&f, &entry);
+    // The run waits past the restart, then asks once; an answer that
+    // never comes ends it with a timeout instead of hanging the test.
+    let mut spec = f
+        .harness
+        .run_spec("sleep 4; exec /usr/bin/python3 -c \"$ASK\"");
+    let ask = r#"import os, socket
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(15)
+s.connect(os.environ["OPENSEAT_HUB_SOCKET"])
+s.sendall(b"GET /v1/space HTTP/1.1\r\nHost: hub\r\n\r\n")
+got = b""
+try:
+    while True:
+        b = s.recv(4096)
+        if not b:
+            break
+        got += b
+except socket.timeout:
+    print("no answer")
+print("answer:", got.decode())
+"#;
+    spec.env.insert("ASK".to_owned(), ask.to_owned());
+    let (id, space) = (spec.instance_id.clone(), spec.space_id);
+    b.hub_socket_dir(space, &id).await.unwrap();
+    let run = b.start_run(spec).await.expect("the run starts");
+    drop(b);
+
+    let again = kind(&f, &entry);
+    // The adoption first: the units listed are given their place again.
+    let listed = again.hub_socket_dirs().await.unwrap();
+    assert!(
+        listed.contains(&id),
+        "the running run is listed before its row is taken back: {listed:?}"
+    );
+    for unit in &listed {
+        again.hub_socket_dir(space, unit).await.unwrap();
+    }
+    // Then the runs are taken up.
+    let status = wait_ended(&again, &run, Duration::from_secs(60)).await;
+    let log = std::fs::read_to_string(openseat_exec::runs::run_log(&f.layout, run.run_id))
+        .unwrap_or_default();
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        },
+        "log: {log}"
+    );
+    assert!(
+        log.contains(&format!("pinned={id}")),
+        "the run is answered as itself after the restart: {log}"
+    );
+    assert_eq!(recorder.seen().len(), 1);
+    again.finish_run(&run, false).await.unwrap();
+    again.remove_run(&run).await.unwrap();
+}

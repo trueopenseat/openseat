@@ -942,6 +942,22 @@ impl Shared {
                 || lock(&self.raised).get(row.id.as_str()) == Some(&row.owner_epoch))
     }
 
+    /// Whether a unit's row with a Hub socket is this process's: held now,
+    /// or a run's that the first use takes (as `held` does): a run goes
+    /// on across a restart of the Hub, and its row is taken back only
+    /// when it is next looked at.
+    async fn is_or_becomes_mine(&self, row: &RemoteInstance, epoch: i64) -> bool {
+        match row.kind {
+            RemoteKind::Instance => self.is_mine(row, epoch),
+            RemoteKind::Run => {
+                self.is_mine(row, epoch)
+                    || row.member_id == self.cfg.member_id
+                    || self.holders.is_gone(&row.member_id).await
+            }
+            _ => false,
+        }
+    }
+
     /// One change to a row this process read as its own.
     async fn change(&self, row: &RemoteInstance, change: RemoteChange) -> Result<bool> {
         self.records
@@ -2894,43 +2910,40 @@ impl Remote {
         Ok(out)
     }
 
-    /// The units of this backend with a Hub socket that this process holds
-    /// now: open rows of instances and runs, of its member and its epoch.
-    /// Not a build's or a maintenance pod's. For a relayed Hub socket after
-    /// a restart of the Hub: the units [`Remote::list`] and the run's
-    /// takeover took again have one.
+    /// The units of this backend with a Hub socket that are this
+    /// process's, for a relayed Hub socket after a restart of the Hub:
+    /// open rows of instances and runs that it holds (its member and its
+    /// epoch), and of runs that it takes at their first use (its member
+    /// with an earlier epoch, or a holder that is gone; see `held`). An
+    /// instance's row is taken again by [`Remote::list`], which the Hub's
+    /// adoption calls first; a run's is taken only when the run is next
+    /// looked at, after the Hub's start adopted the units. Not a build's
+    /// or a maintenance pod's.
     pub async fn held_instances(&self) -> Result<Vec<InstanceId>> {
         let sh = &self.sh;
         let epoch = sh.epoch().await?;
-        Ok(sh
-            .records
-            .list(Some(&sh.cfg.backend), true)
-            .await?
-            .into_iter()
-            .filter(|r| {
-                matches!(r.kind, RemoteKind::Instance | RemoteKind::Run)
-                    && r.state != RemoteState::Closed
-                    && sh.is_mine(r, epoch)
-            })
-            .map(|r| r.id)
-            .collect())
+        let mut out = Vec::new();
+        for row in sh.records.list(Some(&sh.cfg.backend), true).await? {
+            if row.state != RemoteState::Closed && sh.is_or_becomes_mine(&row, epoch).await {
+                out.push(row.id);
+            }
+        }
+        Ok(out)
     }
 
-    /// Whether this process holds the open row of the instance or run `id`
-    /// now, read once: nothing is taken and no connection is made.
+    /// Whether the open row of the instance or run `id` is this process's
+    /// as [`Remote::held_instances`] counts it, read once: nothing is
+    /// taken and no connection is made.
     pub async fn holds(&self, id: &InstanceId) -> Result<bool> {
         let sh = &self.sh;
         let Some(row) = sh.records.get(id).await? else {
             return Ok(false);
         };
-        if row.backend != sh.cfg.backend
-            || row.state == RemoteState::Closed
-            || !matches!(row.kind, RemoteKind::Instance | RemoteKind::Run)
-        {
+        if row.backend != sh.cfg.backend || row.state == RemoteState::Closed {
             return Ok(false);
         }
         let epoch = sh.epoch().await?;
-        Ok(sh.is_mine(&row, epoch))
+        Ok(sh.is_or_becomes_mine(&row, epoch).await)
     }
 
     pub async fn probe(&self, id: &InstanceId, check: &Check) -> ProbeResult {

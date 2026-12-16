@@ -1365,7 +1365,10 @@ needs no change all the same:
     unit, 40 a space, 10 seconds for a request).
 *   **A Hub restarted.** The new Hub takes the streams of each instance
     and run it adopts and serves them in that unit's context again; the
-    application's next connection works without a restart of the pod.
+    application's next connection works without a restart of the pod. A
+    run that goes on is adopted before its row is taken back (which
+    happens when the run is next looked at): the row of a run of the same
+    node, or of a Hub that is gone, counts as the new Hub's for this.
 
 The tests prove this on the stand-in whose pods are processes of one
 host, with the real agent; on a cluster it is the stage `hubsocket` of

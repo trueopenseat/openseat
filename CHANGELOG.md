@@ -32,7 +32,8 @@ See the status and the known limitations in the [README](./README.md).
   build, maintenance, check or probe pod is refused, and those pods have
   no socket.
 - **After a Hub restart** the adopted instances and runs are served again
-  on their sockets without a restart of their pods; their places are
+  on their sockets without a restart of their pods, a run that goes on
+  included (adopted before its row is taken back); their places are
   listed once for all of them.
 - **Per-user instances** (`identity = "start"`) start on the kind as on a
   host, with `OPENSEAT_USER` and `OPENSEAT_GROUPS`, and keep their user

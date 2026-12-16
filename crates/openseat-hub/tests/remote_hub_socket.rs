@@ -150,6 +150,38 @@ async fn own_space(backend: &dyn DynBackend, id: &InstanceId, more: &str) -> Str
     body
 }
 
+/// The log of a run that ended with 0 after it was answered `200` by its
+/// Hub socket, waited for through `backend`'s status of it.
+async fn answered(
+    backend: &dyn DynBackend,
+    layout: &Layout,
+    run: &openseat_exec::backend::RunRef,
+) -> String {
+    let mut ended = backend.run_status(run).await.unwrap();
+    for _ in 0..1200 {
+        if !matches!(ended, openseat_types::spec::RunStatus::Running) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ended = backend.run_status(run).await.unwrap();
+    }
+    let log = std::fs::read_to_string(openseat_exec::runs::run_log(layout, run.run_id))
+        .unwrap_or_default();
+    assert!(
+        matches!(
+            ended,
+            openseat_types::spec::RunStatus::Ended {
+                exit_code: Some(0),
+                ..
+            }
+        ),
+        "{ended:?}: {log}"
+    );
+    assert!(log.contains("HTTP/1.1 200"), "{log}");
+    assert!(!log.contains("\"name\":\"left\""), "{log}");
+    log
+}
+
 fn is_root() -> bool {
     rustix::process::geteuid().is_root()
 }
@@ -300,11 +332,17 @@ fn a_kubernetes_instance_gets_its_own_spaces_answers_through_its_agent() {
         // Per-user instances (`identity = "start"`): the dispatcher starts
         // one for each user, with the user in its metadata and variables;
         // on this kind each is a pod of its own, served as itself.
+        // Alice's is in `left` and Bob's in `right`, so that what the Hub
+        // answers on each socket names the unit it served: a Hub that
+        // served Alice's socket as Bob's instance would answer `right`.
         let (alice, bob) = (UserId::new(), UserId::new());
         let of_alice = start(spaces[0], Some((alice, "alice"))).await;
-        let of_bob = start(spaces[0], Some((bob, "bob"))).await;
+        let of_bob = start(spaces[1], Some((bob, "bob"))).await;
         assert_ne!(of_alice, of_bob);
-        for (id, name) in [(&of_alice, "alice"), (&of_bob, "bob")] {
+        for (id, name, other, own, not) in [
+            (&of_alice, "alice", &of_bob, "left", "right"),
+            (&of_bob, "bob", &of_alice, "right", "left"),
+        ] {
             assert_eq!(
                 env_of(wrapped.as_ref(), id)
                     .await
@@ -312,63 +350,78 @@ fn a_kubernetes_instance_gets_its_own_spaces_answers_through_its_agent() {
                     .map(String::as_str),
                 Some(name)
             );
-            let body = own_space(wrapped.as_ref(), id, "").await;
-            assert!(body.contains("\"name\":\"left\""), "{name}: {body}");
+            // Asked plainly, and with a header naming the other user's
+            // instance: each is answered as its own unit.
+            let header = format!("X-Openseat-Instance: {other}");
+            for extra in [String::new(), format!("&header={}", encode(&header))] {
+                let body = own_space(wrapped.as_ref(), id, &extra).await;
+                assert!(body.starts_with("HTTP/1.1 200"), "{name}: {body}");
+                assert!(body.contains(&format!("\"name\":\"{own}\"")), "{name}: {body}");
+                assert!(!body.contains(&format!("\"name\":\"{not}\"")), "{name}: {body}");
+            }
         }
 
         // A run's pod has its Hub socket as an instance's does (stage 2b
         // §5), served by the Hub as the run's own unit: a header naming
         // another unit changes nothing.
-        let mut run = pods.harness.run_spec("exec /usr/bin/python3 -c \"$ASK\"");
-        run.space_id = spaces[1];
-        run.space_data_path = pods.layout.space_data(spaces[1]);
-        run.bundle_path = pods
-            .layout
-            .data_dir()
-            .join("bundles")
-            .join(spaces[1].to_string())
-            .join("b1");
-        std::fs::create_dir_all(&run.bundle_path).unwrap();
-        std::fs::write(run.bundle_path.join("README"), "a run's bundle\n").unwrap();
+        // A run of `right` that waits `wait` seconds, then asks its Hub
+        // socket for its space with a header naming `left`'s instance; an
+        // answer that does not come ends it with a timeout.
+        std::fs::create_dir_all(
+            pods.layout
+                .data_dir()
+                .join("bundles")
+                .join(spaces[1].to_string())
+                .join("b1"),
+        )
+        .unwrap();
         wrapped.prepare_space(spaces[1]).await.unwrap();
-        run.env.insert(
-            "ASK".to_owned(),
-            format!(
-                r#"import os, socket
+        let asking_run = |wait: u32| {
+            let mut run = pods
+                .harness
+                .run_spec(&format!("sleep {wait}; exec /usr/bin/python3 -c \"$ASK\""));
+            run.space_id = spaces[1];
+            run.space_data_path = pods.layout.space_data(spaces[1]);
+            run.bundle_path = pods
+                .layout
+                .data_dir()
+                .join("bundles")
+                .join(spaces[1].to_string())
+                .join("b1");
+            std::fs::write(run.bundle_path.join("README"), "a run's bundle\n").unwrap();
+            run.env.insert(
+                "ASK".to_owned(),
+                format!(
+                    r#"import os, socket
 s = socket.socket(socket.AF_UNIX)
+s.settimeout(15)
 s.connect(os.environ["OPENSEAT_HUB_SOCKET"])
 s.sendall(b"GET /v1/space HTTP/1.1\r\nHost: hub\r\nX-Openseat-Instance: {left}\r\nConnection: close\r\n\r\n")
 got = b""
-while True:
-    b = s.recv(4096)
-    if not b:
-        break
-    got += b
+try:
+    while True:
+        b = s.recv(4096)
+        if not b:
+            break
+        got += b
+except socket.timeout:
+    print("no answer")
 print("answer:", got.decode())
 "#
-            ),
-        );
-        let run = wrapped.start_run(run).await.expect("the run starts");
+                ),
+            );
+            run
+        };
+        let run = wrapped.start_run(asking_run(0)).await.expect("the run starts");
         assert!(app.hub_sockets.is_bound(&run.instance_id));
-        let mut ended = wrapped.run_status(&run).await.unwrap();
-        for _ in 0..1200 {
-            if !matches!(ended, openseat_types::spec::RunStatus::Running) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            ended = wrapped.run_status(&run).await.unwrap();
-        }
-        let log = std::fs::read_to_string(openseat_exec::runs::run_log(&pods.layout, run.run_id))
-            .unwrap_or_default();
-        assert!(
-            matches!(ended, openseat_types::spec::RunStatus::Ended { exit_code: Some(0), .. }),
-            "{ended:?}: {log}"
-        );
-        assert!(log.contains("HTTP/1.1 200"), "{log}");
+        let log = answered(wrapped.as_ref(), &pods.layout, &run).await;
         assert!(log.contains("\"name\":\"right\""), "the run's own space: {log}");
-        assert!(!log.contains("\"name\":\"left\""), "{log}");
         wrapped.finish_run(&run, false).await.unwrap();
         wrapped.remove_run(&run).await.unwrap();
+        // One that goes on across the restart below.
+        let going_spec = asking_run(6);
+        let going_version = going_spec.version_id;
+        let going = wrapped.start_run(going_spec).await.expect("the run starts");
 
         // A stopped unit's context is released.
         wrapped
@@ -380,12 +433,28 @@ print("answer:", got.decode())
         // A restart of the Hub: a new object of the kind, wrapped anew.
         // Its list adopts the instance and binds its relayed socket again.
         // The Hub that stops lets its units go; their pods run on.
-        for id in [&left, &of_alice, &of_bob] {
+        for id in [&left, &of_alice, &of_bob, &going.instance_id] {
             wrapped.close(id).await;
             assert!(!app.hub_sockets.is_bound(id));
         }
         drop(wrapped);
         let again = SocketBackend::new(Arc::new(pods.kind(&entry)), app.hub_sockets.clone());
+        // The Hub's start binds the sockets of the runs that go on before
+        // it takes the runs up (`bind_running_runs`, then `resume_runs`).
+        again
+            .adopt_all(&[(spaces[1], going.instance_id.clone(), going_version)])
+            .await;
+        assert!(
+            app.hub_sockets.is_bound(&going.instance_id),
+            "a run that goes on is adopted with its socket"
+        );
+        let log = answered(&again, &pods.layout, &going).await;
+        assert!(
+            log.contains("\"name\":\"right\""),
+            "the run is served as its own after the restart: {log}"
+        );
+        again.finish_run(&going, false).await.unwrap();
+        again.remove_run(&going).await.unwrap();
         let listed = again.list().await.unwrap();
         assert_eq!(listed.len(), 3, "{listed:?}");
         let user_of = |id: &InstanceId| {
@@ -398,10 +467,10 @@ print("answer:", got.decode())
         assert_eq!(user_of(&of_alice), Some(alice));
         assert_eq!(user_of(&of_bob), Some(bob));
         assert_eq!(user_of(&left), None);
-        for id in [&left, &of_alice, &of_bob] {
+        for (id, own) in [(&left, "left"), (&of_alice, "left"), (&of_bob, "right")] {
             assert!(app.hub_sockets.is_bound(id), "adopted with its socket");
             let body = own_space(&again, id, "").await;
-            assert!(body.contains("\"name\":\"left\""), "{body}");
+            assert!(body.contains(&format!("\"name\":\"{own}\"")), "{body}");
             again
                 .stop(&InstanceRef::new(id.clone()), Duration::from_secs(5))
                 .await
