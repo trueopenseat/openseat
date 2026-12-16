@@ -8,6 +8,7 @@
 //! expiry (C51), and ends the connection when any of them says so.
 
 use crate::core::{AdmitError, ConnEntry, Core, PreauthGuard, TrustError};
+use crate::deadline::{ConfirmError, ERR_DEADLINE_CAME, Target};
 use crate::launcher::{EnvError, StopError, stop_result_json};
 use crate::mux::{self, MuxStream};
 use crate::pki::{CertInfo, DropOutcome, URI_MEMBER, cert_info, until};
@@ -535,17 +536,69 @@ async fn handle(ctx: Arc<Ctx>, mut m: Msg) {
             },
             None => ctx.err(ERR_BAD_MESSAGE, "`grace_ms` is an unsigned integer", id),
         },
-        // From a later piece: a run's deadline (6.3-B).
-        "confirm_run" => ctx.err(
-            ERR_NOT_READY,
-            "`confirm_run` is not supported by this agent",
-            id,
-        ),
+        // The moving deadline of the workload (C36).
+        "confirm_run" => match str_of(&m, "run_id") {
+            Some(run) if !run.is_empty() && run.len() <= 64 => {
+                confirm(&ctx, id, &m, Target::Run(run.to_owned()));
+            }
+            _ => ctx.err(ERR_BAD_MESSAGE, "`run_id` is a run's id", id),
+        },
+        "confirm_instance" => confirm(&ctx, id, &m, Target::Instance),
         // The finishing checks of C30, for an environment (§5).
         "finish" => handle_finish(&ctx, id, &m).await,
         other => ctx.err(
             ERR_BAD_MESSAGE,
             &format!("unknown message type `{other}`"),
+            id,
+        ),
+    }
+}
+
+/// `confirm_run` and `confirm_instance` (C36): the deadline of the pod's
+/// workload is now plus `grace_ms` on the agent's clock from boot. The
+/// confirmation names the connection's own epoch; it is applied under the
+/// registry's lock, so that a connection a higher epoch replaced moves
+/// nothing.
+///
+/// ```text
+/// confirm_run      { run_id, epoch, grace_ms }
+/// confirm_instance { epoch, grace_ms }
+/// ok               { re, deadline_ms }
+/// error            { re, code: "agent.bad_message" | "agent.deadline_came", message }
+/// ```
+fn confirm(ctx: &Arc<Ctx>, id: u64, m: &Msg, target: Target) {
+    let (Some(epoch), Some(left)) = (u64_of(m, "epoch"), u64_of(m, "grace_ms")) else {
+        return ctx.err(
+            ERR_BAD_MESSAGE,
+            "`epoch` and `grace_ms` are unsigned integers",
+            id,
+        );
+    };
+    if epoch != ctx.epoch {
+        return ctx.err(
+            ERR_BAD_MESSAGE,
+            "a confirmation names the epoch of its own connection",
+            id,
+        );
+    }
+    let core = ctx.core.clone();
+    match ctx.core.if_current(ctx.epoch, &ctx.token, || {
+        core.deadline.confirm(target, left)
+    }) {
+        None => ctx.token.cancel(),
+        Some(Ok(at)) => {
+            let mut v = proto::ok_msg(id);
+            v["deadline_ms"] = json!(at);
+            ctx.send(v);
+        }
+        Some(Err(ConfirmError::Other)) => ctx.err(
+            ERR_BAD_MESSAGE,
+            "this agent holds the deadline of another workload",
+            id,
+        ),
+        Some(Err(ConfirmError::Came)) => ctx.err(
+            ERR_DEADLINE_CAME,
+            "the deadline came with no confirmation; the workload is being stopped",
             id,
         ),
     }

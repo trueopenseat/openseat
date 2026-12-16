@@ -143,6 +143,7 @@ pub async fn start(cfg: AgentConfig) -> io::Result<RunningAgent> {
         status: Mutex::new(Status::default()),
         bus,
         launcher: LauncherState::default(),
+        deadline: crate::deadline::DeadlineState::default(),
         log,
         own_inode,
         hub_gen: watch::channel(0).0,
@@ -154,6 +155,7 @@ pub async fn start(cfg: AgentConfig) -> io::Result<RunningAgent> {
         tokio::spawn(accept_loop(core.clone(), tcp, acceptor)),
         tokio::spawn(scan_loop(core.clone())),
         tokio::spawn(sync_loop(core.clone())),
+        tokio::spawn(crate::deadline::watch(core.clone())),
     ];
     if let Some(port) = cfg.proxy_port {
         let l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
