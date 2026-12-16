@@ -38,6 +38,8 @@
 //! * [`deadline`] (piece 6.3-B): the moving deadline of a run or an
 //!   instance, confirmed to the pod's agent, which holds it on its own
 //!   clock (C36).
+//! * [`traefik`] (piece 6.3-C): the value of Traefik's sticky cookie for
+//!   a Hub replica, computed from its pod address (C63).
 //! * [`uids`]: the user ids of `build_uids` (C18), claimed by builds,
 //!   probe pods and check pods alike in one store on the volume.
 
@@ -57,6 +59,7 @@ pub mod protect;
 pub mod quantity;
 pub mod runs;
 pub mod tasks;
+pub mod traefik;
 pub mod uids;
 
 pub use client::{Access, ApiClient, ApiConfig, ApiError, PodWatch, Refusal, WatchStep};

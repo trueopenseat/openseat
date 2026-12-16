@@ -1311,6 +1311,52 @@ async fn a_watch_that_fails_otherwise_is_opened_again_and_after_three_in_a_row_t
 // ---------------------------------------------------------------------
 // The proof that a former Hub pod is gone (piece 6.1-G; C33 (b), C71 (1)).
 
+/// Piece 6.3-C: the address of a Hub replica's pod, for the value of
+/// Traefik's cookie, is read by a `get` of the pod the member recorded,
+/// and only from that very pod (its UID): a replacement of the same name
+/// has no address for the recorded member, and an error is an error.
+#[tokio::test]
+async fn a_hub_pod_s_address_is_read_only_from_the_pod_recorded() {
+    use openseat_exec::remote::succession::{HubPodAddresses, KubeHubPods, MemberPod};
+    let api = Api::plain(|asked, _| match asked.path() {
+        "/api/v1/namespaces/openseat-hub/pods/openseat-0" => {
+            let mut pod = fixture("pod-running.json");
+            pod["metadata"]["uid"] = json!("uid-0");
+            Reply::Json(200, pod.to_string())
+        }
+        "/api/v1/namespaces/openseat-hub/pods/openseat-2" => {
+            refusal("the Hub's account has no right to read pods there")
+        }
+        path => no_pod(path),
+    })
+    .await;
+    let pods = KubeHubPods::new(config(&api));
+    let recorded = |name: &str, uid: &str| MemberPod {
+        member_id: "m-1".to_owned(),
+        namespace: "openseat-hub".to_owned(),
+        pod_name: name.to_owned(),
+        pod_uid: uid.to_owned(),
+    };
+    assert_eq!(
+        pods.address_of(&recorded("openseat-0", "uid-0")).await,
+        Ok(Some("198.51.100.17".parse().unwrap()))
+    );
+    // The pod of that name now is another one: no address for this member.
+    assert_eq!(
+        pods.address_of(&recorded("openseat-0", "uid-old")).await,
+        Ok(None)
+    );
+    assert_eq!(
+        pods.address_of(&recorded("openseat-1", "uid-1")).await,
+        Ok(None)
+    );
+    assert!(
+        pods.address_of(&recorded("openseat-2", "uid-2"))
+            .await
+            .is_err()
+    );
+}
+
 /// The successor asks for the pod a former member recorded, by its name in
 /// the Hub's namespace: it is gone when the API answers "not found" or a
 /// pod of that name with another UID (a StatefulSet's replacement); a pod
