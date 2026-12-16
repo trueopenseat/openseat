@@ -1705,14 +1705,19 @@ async fn check_traefik_cookie(
             return;
         }
     };
-    let Some(pods) = openseat_exec::remote::succession::KubeHubPods::addresses_in_cluster() else {
-        *problems += 1;
-        let _ = writeln!(
-            out,
-            "  PROBLEM: the cluster's API is not reachable from here, so no replica's address \
-             can be read: run `check` in a Hub pod"
-        );
-        return;
+    let pods = match openseat_exec::remote::succession::KubeHubPods::addresses(
+        config.kubernetes_outside(),
+    ) {
+        Ok(pods) => pods,
+        Err(why) => {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "  PROBLEM: {why}, so no replica's address can be read: the value is for Hub \
+                 pods, and `check` of a Hub in the cluster runs in a Hub pod"
+            );
+            return;
+        }
     };
     let replicas = std::sync::Arc::new(crate::sticky::StoreReplicas {
         store,

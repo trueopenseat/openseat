@@ -307,8 +307,9 @@ impl Joining {
                 wait: self.wait,
                 layout: self.layout,
                 // A Hub in a pod records its pod and proves a replaced
-                // one gone by the cluster (C33 (b)).
-                pods: crate::membership::PodFacts::from_environment(),
+                // one gone by the cluster (C33 (b)); a Hub outside the
+                // cluster is no pod (C82).
+                pods: crate::membership::PodFacts::for_hub(config),
             },
         )
         .await

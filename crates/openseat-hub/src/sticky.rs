@@ -592,13 +592,18 @@ pub fn start(app: &Arc<crate::state::App>) -> Option<Arc<TraefikRoute>> {
         Some(member) => member.name().to_owned(),
         None => crate::membership::node_name(config).ok()?,
     };
-    let pods = openseat_exec::remote::succession::KubeHubPods::addresses_in_cluster();
-    if pods.is_none() {
-        tracing::warn!(
-            "cluster.balancer_cookie_value is \"traefik\", and the cluster's API is not reachable \
-             from this process: no value can be computed, and the Hub sets no such cookie"
-        );
-    }
+    let pods = match openseat_exec::remote::succession::KubeHubPods::addresses(
+        config.kubernetes_outside(),
+    ) {
+        Ok(pods) => Some(pods),
+        Err(why) => {
+            tracing::warn!(
+                "cluster.balancer_cookie_value is \"traefik\", and {why}: no value can be \
+                 computed, and the Hub sets no such cookie"
+            );
+            None
+        }
+    };
     let replicas: Arc<dyn Replicas> = Arc::new(StoreReplicas {
         store: app.store.clone(),
         pods,
