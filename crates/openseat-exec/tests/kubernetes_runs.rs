@@ -7,7 +7,7 @@
 
 #![cfg(feature = "host-pod")]
 
-use openseat_exec::backend::{Backend, RunRef};
+use openseat_exec::backend::{Backend, DeadlineSet, RunRef};
 use openseat_exec::conformance::runs::{self, Hostile, HostileFound, wait_ended};
 use openseat_exec::host_pod::Faults;
 use openseat_exec::kubernetes::runs::why;
@@ -55,19 +55,20 @@ async fn no_pod_left(f: &Fixture) {
     }
 }
 
-/// `runs::run_all` but its moving deadline, which this kind does not
-/// declare (`moving_deadline` is false until 6.3-B): every case on runs
-/// as pods. No hostile entry is prevented: the workload's user may make
-/// each, and the Hub refuses the output naming it.
+/// Every case of `runs::run_all` on runs as pods, the moving deadline
+/// held by the agent among them (piece 6.3-B). No hostile entry is
+/// prevented: the workload's user may make each, and the Hub refuses the
+/// output naming it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_kind_passes_the_run_cases() {
     let f = fixture!();
     let backend = f.kind_with(|_| {});
     let h = &f.harness;
     assert!(
-        !backend.capabilities().moving_deadline,
-        "no moving deadline before 6.3-B: `ends_a_run_at_its_moving_deadline` is not run"
+        backend.capabilities().moving_deadline,
+        "the agent holds a run's moving deadline (6.3-B)"
     );
+    runs::ends_a_run_at_its_moving_deadline(&backend, h).await;
     runs::succeeds_and_hands_over_its_output(&backend, h).await;
     runs::reports_the_exit_code_of_a_failure(&backend, h).await;
     runs::ends_a_run_at_its_time_limit(&backend, h).await;
@@ -91,7 +92,7 @@ async fn the_kind_passes_the_run_cases() {
             .iter()
             .filter(|r| r.kind == RemoteKind::Run)
             .count()
-            >= 10
+            >= 13
     );
     no_pod_left(&f).await;
 }
@@ -944,5 +945,166 @@ async fn a_crash_after_the_output_was_moved_aside_is_finished_by_the_next_hub() 
         "<p>aside</p>\n"
     );
     next.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// The clock from boot, as the Hub counts a deadline on it.
+fn boot_now() -> Duration {
+    let at = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::new(at.tv_sec as u64, at.tv_nsec as u32)
+}
+
+const GRACE: Duration = Duration::from_secs(120);
+
+/// A run that goes on, started and seen running.
+async fn a_run_that_goes_on(
+    f: &Fixture,
+    backend: &openseat_exec::kubernetes::KubernetesBackend,
+) -> RunRef {
+    let run = backend
+        .start_run(f.harness.run_spec("echo started; sleep 300"))
+        .await
+        .unwrap();
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Running);
+    run
+}
+
+async fn stop_and_remove(backend: &openseat_exec::kubernetes::KubernetesBackend, run: &RunRef) {
+    backend.stop_run(run, Duration::from_secs(2)).await.unwrap();
+    wait_ended(backend, run, LIMIT).await;
+    backend.finish_run(run, false).await.unwrap();
+    backend.remove_run(run).await.unwrap();
+}
+
+/// [6.3-B, C36] `move_run_deadline` is `Armed` only once the agent has
+/// acknowledged the confirmation: a run the kind has no pod of is not
+/// going, and an agent that does not answer (its node frozen) arms
+/// nothing; once it answers again, the deadline is armed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn move_run_deadline_is_armed_only_after_the_agent_acknowledged() {
+    let f = fixture!();
+    let backend = f.kind_with(|cfg| cfg.connect_wait = Duration::from_secs(2));
+    let none = RunRef {
+        run_id: openseat_types::id::RunId::new(),
+        instance_id: InstanceId::new(),
+    };
+    assert_eq!(
+        backend
+            .move_run_deadline(&none, boot_now() + GRACE, GRACE)
+            .await
+            .unwrap(),
+        DeadlineSet::NotGoing,
+        "no pod: nothing holds a deadline"
+    );
+    let run = a_run_that_goes_on(&f, &backend).await;
+    let pod = openseat_exec::remote::cluster::pod_name(run.instance_id.as_str());
+    f.cluster.pause_agent(&pod);
+    let answer = backend
+        .move_run_deadline(&run, boot_now() + GRACE, GRACE)
+        .await;
+    assert!(
+        !matches!(answer, Ok(DeadlineSet::Armed)),
+        "an agent that did not answer armed nothing: {answer:?}"
+    );
+    f.cluster.resume_agent(&pod);
+    let mut armed = None;
+    for _ in 0..20 {
+        match backend
+            .move_run_deadline(&run, boot_now() + GRACE, GRACE)
+            .await
+        {
+            Ok(answer) => {
+                armed = Some(answer);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+    assert_eq!(armed, Some(DeadlineSet::Armed));
+    stop_and_remove(&backend, &run).await;
+    // An ended run holds no deadline any more.
+    assert_eq!(
+        backend
+            .move_run_deadline(&run, boot_now() + GRACE, GRACE)
+            .await
+            .unwrap(),
+        DeadlineSet::NotGoing
+    );
+    no_pod_left(&f).await;
+}
+
+/// [6.3-B, C36] A Hub out of contact sends no more confirmations: the
+/// agent ends the run at the deadline it holds, on its own clock, and
+/// writes the mark `deadline` in its own directory; a Hub that comes back
+/// reads the run's end as `Deadline` by that mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_out_of_contact_ends_the_run_at_the_agents_deadline_with_the_mark() {
+    let f = fixture!();
+    let run = {
+        let backend = f.kind_with(|_| {});
+        let run = a_run_that_goes_on(&f, &backend).await;
+        assert_eq!(
+            backend
+                .move_run_deadline(&run, boot_now() + Duration::from_secs(3), GRACE)
+                .await
+                .unwrap(),
+            DeadlineSet::Armed
+        );
+        run
+        // The Hub is gone: its object, and every connection of it.
+    };
+    let mark = openseat_exec::kubernetes::runs::agent_log_dir(&f.layout, &run.instance_id)
+        .join(openseat_agent::deadline::MARK_NAME);
+    let until = Instant::now() + Duration::from_secs(30);
+    while !mark.exists() {
+        assert!(Instant::now() < until, "no mark at the deadline");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let back = f.kind_with(|_| {});
+    let status = wait_ended(&back, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Deadline,
+            exit_code: None
+        }
+    );
+    // The end is stored, and read again so.
+    let again = f.kind_with(|_| {});
+    assert_eq!(again.run_status(&run).await.unwrap(), status);
+    let finished = again.finish_run(&run, false).await.unwrap();
+    assert_eq!(finished.status, status);
+    again.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// [6.3-B, C36, C34] A run on a node that cannot be reached is
+/// `may_still_run`: no deadline is armed for it (so its row never says it
+/// has one, and a holder that is lost leaves it not retried), and the run
+/// is not concluded while the node does not answer. (A confirmation the
+/// Hub gave up on may still reach the agent when the node answers again;
+/// it can only end the run sooner than the Hub counts.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_on_an_unreachable_node_is_may_still_run() {
+    let f = fixture!();
+    let backend = f.kind_with(|cfg| cfg.connect_wait = Duration::from_secs(2));
+    let run = a_run_that_goes_on(&f, &backend).await;
+    let pod = openseat_exec::remote::cluster::pod_name(run.instance_id.as_str());
+    f.cluster.pause_agent(&pod);
+    let answer = backend
+        .move_run_deadline(&run, boot_now() + Duration::from_secs(1), GRACE)
+        .await;
+    assert!(
+        !matches!(answer, Ok(DeadlineSet::Armed)),
+        "nothing is armed on a node that cannot be reached: {answer:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        backend.run_status(&run).await.unwrap(),
+        RunStatus::Running,
+        "the run may still run"
+    );
+    f.cluster.resume_agent(&pod);
+    stop_and_remove(&backend, &run).await;
     no_pod_left(&f).await;
 }

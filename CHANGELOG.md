@@ -8,6 +8,36 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: the moving deadline held by the agent (stage 6, piece 6.3-B; C36)
+
+On PostgreSQL a run on a `kubernetes` backend now has a moving deadline,
+as on `systemd` and `podman`. See "Runs" in
+[kubernetes.md](./docs/kubernetes.md#runs).
+
+- **The agent holds it on its own clock.** After each heartbeat that
+  succeeded the Hub sends the run's agent what is left of the deadline
+  (`confirm_run`: the run's id, the row's epoch, `grace_ms`), and the
+  agent sets its deadline to its clock from boot plus that. A
+  confirmation of another epoch or another run is refused.
+- **`Armed` only on the agent's acknowledgement.** The run's record says
+  it has a deadline only once an agent answered `ok`. An agent that does
+  not answer within five seconds, cannot be reached, or refuses, armed
+  nothing; the round is tried again after five seconds. A run that never
+  had one acknowledged is `may_still_run` once its Hub is lost.
+- **At the deadline** the agent writes the mark `deadline` in the run's
+  log directory, where the application cannot write, and has the
+  launcher stop the workload (`TERM`, then `KILL` after five seconds).
+  The run's end is `deadline` when the mark is there and the application
+  ended no earlier than the time it names and not for its memory; a
+  workload that ended by itself before keeps its own end. A Hub that was
+  out of contact reads the same end when it comes back.
+- **Instances** of a space kept on one node have their deadline held the
+  same way (`confirm_instance`), so the kind declares `moving_deadline`,
+  the likeness of the nodes shows it as setting a deadline, and the
+  sentence of `survives_hub_restart` for runs says so.
+- Shown with stand-ins only (the agent in tests, and pods that are
+  processes of the host); not yet run on a cluster.
+
 ### The `kubernetes` kind: a replaced Hub pod takes over at once (stage 6, piece 6.1-G)
 
 - **Each Hub records the pod it runs in** (`member_pods`: namespace, name

@@ -35,6 +35,9 @@
 //!   beside its protections and images: the rights of the Hub's account,
 //!   the namespace, the profile, the volume, the network, and what was
 //!   not probed.
+//! * [`deadline`] (piece 6.3-B): the moving deadline of a run or an
+//!   instance, confirmed to the pod's agent, which holds it on its own
+//!   clock (C36).
 //! * [`uids`]: the user ids of `build_uids` (C18), claimed by builds,
 //!   probe pods and check pods alike in one store on the volume.
 
@@ -43,6 +46,7 @@ pub mod check;
 pub mod client;
 pub mod cluster;
 pub mod compare;
+pub mod deadline;
 pub mod files;
 pub mod images;
 pub mod kind;

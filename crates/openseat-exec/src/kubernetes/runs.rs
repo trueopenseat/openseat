@@ -81,6 +81,10 @@ pub mod why {
     pub const TIMED_OUT: &str = ErrorCode::RunTimedOut.as_str();
     /// The pod did not start the run within `startup_timeout` (C59).
     pub const START_TIMED_OUT: &str = "run.start_timed_out";
+    /// Stored as the application's exit reason, in place of the
+    /// cluster's, when the agent's mark says the moving deadline ended it
+    /// (C36, piece 6.3-B).
+    pub const DEADLINE_EXIT: &str = "openseat.deadline";
     /// The cluster evicted the pod for passing its own (storage) limits.
     pub const OVER_LIMIT: &str = "run.over_limit";
     /// The cluster ended the pod as a whole for another reason.
@@ -171,6 +175,12 @@ fn not_known(run: &RunRef) -> Error {
 
 /// The end an exit code and the cluster's reason give (C31).
 pub fn end_of_exit(code: i64, reason: &str) -> RunStatus {
+    if reason == why::DEADLINE_EXIT {
+        return RunStatus::Ended {
+            end: RunEnd::Deadline,
+            exit_code: None,
+        };
+    }
     if reason == "OOMKilled" {
         return RunStatus::Ended {
             end: RunEnd::OomKilled,
@@ -853,7 +863,45 @@ impl Ctx<'_> {
             }
             return RunStatus::Running;
         }
-        end_of_closed(row)
+        let closed = end_of_closed(row);
+        // An end read from the stored exit, which the agent's mark may
+        // say was the deadline's.
+        match row.exit_code {
+            Some(code) if closed == end_of_exit(code, row.exit_reason.as_deref().unwrap_or("")) => {
+                self.stored_exit_end(row).await
+            }
+            _ => closed,
+        }
+    }
+
+    /// The end the row's stored exit gives. The exit may have been stored
+    /// with the cluster's reason before anything looked at the agent's
+    /// mark (the machine stores it when the agent says the workload
+    /// ended): an end that is not a memory kill, with the mark in place,
+    /// is the deadline's. The mark is written only when the agent had not
+    /// heard of the workload's end by the deadline.
+    async fn stored_exit_end(&self, row: &RemoteInstance) -> RunStatus {
+        let code = row.exit_code.unwrap_or(0);
+        let reason = row.exit_reason.as_deref().unwrap_or("");
+        if reason != "OOMKilled"
+            && reason != why::DEADLINE_EXIT
+            && self.deadline_mark(row).await.is_some()
+        {
+            return end_of_exit(code, why::DEADLINE_EXIT);
+        }
+        end_of_exit(code, reason)
+    }
+
+    /// The exit reason to store for the application's end `t`: the
+    /// cluster's, or [`why::DEADLINE_EXIT`] when the agent's mark says the
+    /// moving deadline ended it (C36).
+    async fn exit_reason<'t>(&self, row: &RemoteInstance, t: &'t Terminated) -> &'t str {
+        let mark = self.deadline_mark(row).await;
+        if super::deadline::ended_by_deadline(mark.as_ref(), t) {
+            why::DEADLINE_EXIT
+        } else {
+            &t.reason
+        }
     }
 
     /// `run_status`: from the row and the pod, by the Hub's clock.
@@ -897,8 +945,8 @@ impl Ctx<'_> {
                 _ => Ok(RunStatus::Running),
             };
         }
-        if let Some(code) = row.exit_code {
-            return Ok(end_of_exit(code, row.exit_reason.as_deref().unwrap_or("")));
+        if row.exit_code.is_some() {
+            return Ok(self.stored_exit_end(&row).await);
         }
         let pod = self
             .remote
@@ -937,9 +985,10 @@ impl Ctx<'_> {
             && !deadline.as_ref().is_some_and(|_| deadline_killed(t))
         {
             // C31: stored before anything else is done with the pod.
-            self.remote.record_exit(&row.id, t.code, &t.reason).await?;
+            let reason = self.exit_reason(&row, t).await;
+            self.remote.record_exit(&row.id, t.code, reason).await?;
             self.sync_run_log(run.run_id, &row.id).await;
-            return Ok(end_of_exit(t.code, &t.reason));
+            return Ok(end_of_exit(t.code, reason));
         }
         if let Some(detail) = &deadline {
             // The backstop ended it: its time limit is past.
@@ -1066,7 +1115,8 @@ impl Ctx<'_> {
         if let Ok(Some(pod)) = self.remote.cluster().get(&pod_name(row.id.as_str())).await
             && let Some(t) = &pod.terminated
         {
-            let _ = self.remote.record_exit(&row.id, t.code, &t.reason).await;
+            let reason = self.exit_reason(&row, t).await;
+            let _ = self.remote.record_exit(&row.id, t.code, reason).await;
             return Ok(());
         }
         self.remote.stop(&row.id, grace).await

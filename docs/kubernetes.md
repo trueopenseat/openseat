@@ -785,9 +785,35 @@ What differs:
     row exists but whose pod was not yet asked for is shown as not
     started and is queued again; one whose pod was asked for is the
     cluster's, and the new Hub takes it over.
-*   **Not done.** A run's deadline does not move while it runs (the
-    kind does not offer it), and the log is copied to the run's log when
-    the Hub looks at the run, not followed.
+*   **The moving deadline** (on PostgreSQL, where the Hub moves a run's
+    deadline at all). The agent in the run's pod holds the run's
+    deadline on its own clock, the one that counts from the node's boot
+    and through a suspension: the Hub's clock is not the node's. After
+    each heartbeat that succeeded, at most every minute and every sixth
+    of `cluster.run_grace`, the Hub sends the agent what is left of the
+    deadline (its last good heartbeat plus `cluster.run_grace`), and the
+    agent sets its deadline to its own clock plus that. The run's record
+    says it has a deadline only once an agent acknowledged one: an agent
+    that does not answer within five seconds, or cannot be reached,
+    armed nothing, and the Hub asks again five seconds later. When no
+    confirmation came by the deadline (the Hub is gone, cut off, or its
+    heartbeats fail), the agent writes a mark `deadline` in the run's
+    log directory, which only the agent's container mounts, and has the
+    launcher stop the workload: `TERM`, then `KILL` five seconds later.
+    The run's end is then `deadline`: the mark is there and the
+    application ended no earlier than the time the mark names (the
+    node's clock, which the cluster reports the end by), and was not
+    killed for its memory. A workload that ended by itself before its
+    deadline keeps its own end. A Hub that comes back reads the end the
+    same way. A run that never had a deadline acknowledged (its node
+    could not be reached) is `may_still_run` when its Hub is lost: it is
+    not started again by itself. An instance of a space kept on one node
+    has its deadline held the same way, without a mark. Pods made by a
+    release before this one have agents that refuse the confirmation;
+    the Hub logs each refused round and their runs keep no moving
+    deadline, only the backstop.
+*   **Not done.** The log is copied to the run's log when the Hub looks
+    at the run, not followed.
 
 ### The protections, and how they are established
 
@@ -871,7 +897,7 @@ What each protection rests on:
 | `peer_isolation` | The certificate. The Hub, offered another pod's agent as an instance's, refuses it; and each pod speaks to another pod's agent in plain text, without the Hub's certificate, and must be answered nothing (a TLS alert, or a closed connection). A pod that cannot even connect to the agent, while the Hub is connected to it, was refused before the certificate. |
 | `network_policy` | A pod with the network connects to the cluster's name service (the control); a pod without it cannot. No pod connects to a listener of the Hub's own, to another pod's agent, to the cluster's API, or into a range the policy excludes. |
 | `resource_limits` | A workload that takes twice its memory is ended (tried). The container's control group has a CPU quota (read from `cpu.max`, not tried; none is **missing**, one that cannot be read is said). Always **partial**: the number of processes is bounded only by the node's own setting, which the Hub cannot read and a pod cannot set; the reason says how many processes a probe held. |
-| `survives_hub_restart` | Not tried: it follows for instances from their rows, and for builds from what their pods are, the cluster's and not children of the Hub, as on the `podman` and `systemd` kinds. A build itself is one call of the Hub and is **not continued** over a restart: the Hub that starts anew ends the pods a build left and removes its tree, the deployment has failed, and it can be repeated. Derived for runs as well: a run's pod is the cluster's and not a child of the Hub. A Hub that starts anew takes the run over from its row and its pod and reads its end from the pod's status; until the Hub's own sweep of runs is finished (piece 6.3-B) a run that outlived the Hub is shown as `may_still_run`, and the run's backstop (`activeDeadlineSeconds`) ends its pod if no Hub comes back. |
+| `survives_hub_restart` | Not tried: it follows for instances from their rows, and for builds from what their pods are, the cluster's and not children of the Hub, as on the `podman` and `systemd` kinds. A build itself is one call of the Hub and is **not continued** over a restart: the Hub that starts anew ends the pods a build left and removes its tree, the deployment has failed, and it can be repeated. Derived for runs as well: a run's pod is the cluster's and not a child of the Hub. A Hub that starts anew takes the run over from its row and its pod and reads its end from the pod's status; the pod's agent holds the run's moving deadline on its own clock and ends the run at it, with the mark `deadline`, when no Hub confirms it any more; a run whose deadline no agent acknowledged is shown as `may_still_run` once its Hub is lost, and the run's backstop (`activeDeadlineSeconds`) ends its pod if no Hub comes back. |
 
 A protection is **present** when every attempt on it was refused,
 **missing** when one succeeded, and **pending** when one could not be

@@ -453,7 +453,9 @@ A run ends in one of these ways, and its record says which.
 *   **A cancel.** A cancelled run is recorded `cancelled`, whatever else
     happened to it at the same time, and is not started again.
 *   **Its moving deadline.** On a cluster (PostgreSQL) and on a backend
-    that can arm one (`systemd` with the current helper, and `podman`),
+    that can arm one (`systemd` with the current helper, `podman`, and
+    `kubernetes`, whose agent in the run's pod holds it on the node's own
+    boot clock; see [kubernetes.md](./kubernetes.md#runs)),
     the Hub gives each run a deadline: the time of its last good
     heartbeat plus `cluster.run_grace`, on the boot clock of the host.
     The Hub moves it on one sixth of the grace after the last move
@@ -462,8 +464,10 @@ A run ends in one of these ways, and its record says which.
     off from the database moves nothing, and the host stops the run at
     its deadline, not the Hub: on `systemd` a timer of the helper stops
     the unit, on `podman` the run's supervisor reads a file the Hub
-    writes. A run that ignores the stop signal is killed later: 10
-    seconds after on `systemd`, 5 seconds after on `podman`. The run's result says `deadline`, and its record says `lost`
+    writes, on `kubernetes` the agent stops it once no confirmation came
+    and leaves a mark `deadline`. A run that ignores the stop signal is killed later: 10
+    seconds after on `systemd`, 5 seconds after on `podman` and
+    `kubernetes`. The run's result says `deadline`, and its record says `lost`
     with the detail `deadline`; **such a run is started again by
     `retries`**, because it is known to be stopped.
 *   **No deadline.** A run that has none (the `process` backend, a

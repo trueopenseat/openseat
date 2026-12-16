@@ -24,10 +24,10 @@ use super::client::ApiClient;
 use super::cluster::KubeCluster;
 use super::pod::{Content, Mount, PodKind, Settings};
 use crate::backend::{
-    Backend, BoxFuture, BoxStream, Capabilities, Capacity, Check, EnvironmentRef, EnvironmentSpec,
-    Environments, FileWork, FoundImage, HubSocketPlace, ImageUse, InstanceRef, LastEstablished,
-    ListedInstance, ListenMode, Location, LogSink, Output, ProbeResult, ReplaceCheck, RunRef,
-    Status, Storage,
+    Backend, BoxFuture, BoxStream, Capabilities, Capacity, Check, DeadlineSet, EnvironmentRef,
+    EnvironmentSpec, Environments, FileWork, FoundImage, HubSocketPlace, ImageUse, InstanceRef,
+    LastEstablished, ListedInstance, ListenMode, Location, LogSink, Output, ProbeResult,
+    ReplaceCheck, RunRef, Status, Storage,
 };
 use crate::env::{ResolveRequest, Resolved};
 use crate::error::{mark_not_started, mark_start_no_crash, unsupported_here};
@@ -772,7 +772,9 @@ impl KubernetesBackend {
             output: Output::File,
             file_work: FileWork::Workload,
             capacity: Capacity::Own,
-            moving_deadline: false,
+            // The agent of each pod holds it on its own clock (C36,
+            // piece 6.3-B).
+            moving_deadline: true,
             platforms,
             instance_memory,
             testing_only: false,
@@ -867,6 +869,24 @@ impl Backend for KubernetesBackend {
     }
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
         self.tasks().stop_run(run, grace).await
+    }
+    async fn move_run_deadline(
+        &self,
+        run: &RunRef,
+        deadline: Duration,
+        _grace: Duration,
+    ) -> Result<DeadlineSet> {
+        self.tasks().move_run_deadline(run, deadline).await
+    }
+    async fn move_instance_deadline(
+        &self,
+        instance: &InstanceRef,
+        deadline: Duration,
+        _grace: Duration,
+    ) -> Result<DeadlineSet> {
+        self.tasks()
+            .move_instance_deadline(instance, deadline)
+            .await
     }
     async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
         self.tasks().finish_run(run, keep_output).await
@@ -1562,14 +1582,20 @@ mod tests {
         assert_eq!(backend.run_was_started(&run).await, Some(false));
         assert!(backend.start_record_lasts());
         let caps = backend.capabilities();
-        assert!(!caps.moving_deadline, "no moving deadline before 6.3-B");
+        assert!(
+            caps.moving_deadline,
+            "the agent holds the moving deadline (6.3-B)"
+        );
         let report = caps
             .report(Protection::SurvivesHubRestart)
             .expect("the column");
         match &report.runs {
             Established::Derived { from } => {
                 assert!(
-                    from.contains("takes the run over") && from.contains("may_still_run"),
+                    from.contains("takes the run over")
+                        && from.contains("may_still_run")
+                        && from.contains("moving deadline")
+                        && !from.contains("before piece 6.3-B"),
                     "the sentence says what holds of a run's pod: {from}"
                 );
                 assert!(!from.contains("makes no pod"), "{from}");
