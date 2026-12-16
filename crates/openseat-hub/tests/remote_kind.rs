@@ -85,7 +85,9 @@ impl Fixture {
     /// `records` (a member's own handle), the holders judged from `store`.
     fn backend_as(&self, records: &HubStore, store: &HubStore, member: &str) -> HostPodBackend {
         let member = member.to_owned();
-        let mut cfg = RemoteConfig::new("hostpod", INSTALLATION, &member, &member);
+        // Every member here is a Hub of one node, the successor of the
+        // ones before: their lasting name is the same (C32, C34).
+        let mut cfg = RemoteConfig::new("hostpod", INSTALLATION, &member, "hub");
         cfg.check_listeners = false;
         cfg.poll = Duration::from_millis(20);
         HostPodBackend::new(

@@ -244,6 +244,80 @@ pub async fn a_cleaning_names_the_deployments_it_failed_with<S: Store>(
     assert_eq!(owed[0].id, of_alpha.id);
 }
 
+/// [6.3-A, C34] A member that is cleaned leaves its pods to the cleaner:
+/// each open row of an instance, a build or a maintenance pod that names
+/// it is the holder of the janitor's lease's now, with the epoch it had
+/// (the new holder takes it above that epoch at its first use, C32). A
+/// run's row stays: a run passes with its own row (`runs.node_id`). A
+/// closed row, and a row of another member, is not changed.
+pub async fn a_cleaned_member_s_pods_are_its_cleaners<S: Store>(store: &S) {
+    a_cleaned_member_s_pods_are_its_cleaners_with(store, async |_| {}).await;
+}
+
+/// As [`a_cleaned_member_s_pods_are_its_cleaners`]. `revive` makes the
+/// member it is given not ended again, on a database where a join ends
+/// every other member (SQLite); elsewhere it does nothing.
+pub async fn a_cleaned_member_s_pods_are_its_cleaners_with<S: Store>(
+    store: &S,
+    revive: impl AsyncFnOnce(&NodeId),
+) {
+    use crate::model::{RemoteChange, RemoteKind};
+    let alpha = joined(store, "alpha").await;
+    store.activate_member(&alpha.id).await.unwrap();
+    let beta = joined(store, "beta").await;
+    let row = |kind: RemoteKind, member: &NodeId, epoch: i64| {
+        let mut row = super::remote::instance(member.as_str(), epoch);
+        row.kind = kind;
+        row
+    };
+    let instance = row(RemoteKind::Instance, &beta.id, 7);
+    let build = row(RemoteKind::Build, &beta.id, 7);
+    let maintenance = row(RemoteKind::Maintenance, &beta.id, 8);
+    let run = row(RemoteKind::Run, &beta.id, 7);
+    let closed = row(RemoteKind::Instance, &beta.id, 7);
+    let own = row(RemoteKind::Instance, &alpha.id, 9);
+    for r in [&instance, &build, &maintenance, &run, &closed, &own] {
+        assert!(store.insert_remote_instance(r).await.unwrap());
+    }
+    let close = RemoteChange::Closed {
+        reason: "stopped".to_owned(),
+        detail: None,
+        at: T0 + 1,
+        exit_code: None,
+        exit_reason: None,
+    };
+    assert!(
+        store
+            .change_remote_instance(&closed.id, beta.id.as_str(), 7, &close)
+            .await
+            .unwrap()
+    );
+    assert!(store.leave_member(&beta.id, true).await.unwrap());
+    revive(&alpha.id).await;
+    let janitor = lease(store, "janitor", &alpha.id).await;
+    a_moment().await;
+    store
+        .clean_member(&beta.id, &janitor)
+        .await
+        .unwrap()
+        .expect("the member is cleaned");
+    let holder = async |r: &crate::model::RemoteInstance| {
+        let stored = store.remote_instance(&r.id).await.unwrap().unwrap();
+        (stored.member_id, stored.owner_epoch)
+    };
+    for (r, epoch) in [(&instance, 7), (&build, 7), (&maintenance, 8)] {
+        assert_eq!(
+            holder(r).await,
+            (alpha.id.as_str().to_owned(), epoch),
+            "{:?} is the cleaner's",
+            r.kind
+        );
+    }
+    assert_eq!(holder(&run).await, (beta.id.as_str().to_owned(), 7));
+    assert_eq!(holder(&closed).await, (beta.id.as_str().to_owned(), 7));
+    assert_eq!(holder(&own).await, (alpha.id.as_str().to_owned(), 9));
+}
+
 /// One member, from its join to its orderly stop.
 pub async fn one_member_from_join_to_leave<S: Store>(store: &S) {
     assert!(store.members().await.unwrap().is_empty());

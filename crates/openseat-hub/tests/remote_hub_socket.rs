@@ -69,7 +69,9 @@ struct Pods {
 impl Pods {
     fn kind(&self, entry: &HubSocketEntry) -> KubernetesBackend {
         let member = format!("member-{}", self.members.fetch_add(1, Ordering::Relaxed));
-        let mut cfg = RemoteConfig::new("hostpod", INSTALLATION, &member, &member);
+        // One node's Hub processes, each the successor of the ones
+        // before: their lasting name is the same (C32, C34).
+        let mut cfg = RemoteConfig::new("hostpod", INSTALLATION, &member, "hub-0");
         cfg.check_listeners = false;
         cfg.poll = Duration::from_millis(20);
         let creds = HubCredentials::new(

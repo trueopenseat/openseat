@@ -919,8 +919,12 @@ impl Shared {
         .collect()
     }
 
-    /// The row of an instance this Hub holds. A row of a holder that is
-    /// gone is taken (C32); one another live member holds is not mine.
+    /// The row of an instance this Hub holds. A row of its own member
+    /// with an earlier epoch, or of an earlier member of its node that is
+    /// gone, is taken (C32, S5 C83, C100); a row of any other member is
+    /// not mine, gone or not: a gone member's pods are given to another by
+    /// the cleaning, which names the new holder in the row, and kept or
+    /// stopped by its placement (piece 6.3-A, C34).
     async fn held(self: &Arc<Self>, id: &InstanceId) -> Result<RemoteInstance> {
         let Some(row) = self.records.get(id).await? else {
             return Err(lost(id));
@@ -933,7 +937,7 @@ impl Shared {
             self.ensure_conn(&row);
             return Ok(row);
         }
-        if row.member_id == self.cfg.member_id || self.holders.is_gone(&row.member_id).await {
+        if self.may_take(&row).await {
             // Above the row's epoch, whatever this process's is: a process
             // that started before the row's holder has a lower one, and an
             // agent never accepts a lower epoch than it has seen (C32,
@@ -985,6 +989,15 @@ impl Shared {
         Err(lost(id))
     }
 
+    /// Whether a row that is not this process's now may be taken by it:
+    /// its own member's (of an earlier epoch), or that of an earlier
+    /// member of this node (its lasting name) that is gone. Never another
+    /// node's: its rows come to this member only through the store.
+    async fn may_take(&self, row: &RemoteInstance) -> bool {
+        row.member_id == self.cfg.member_id
+            || (row.owner_name == self.cfg.owner_name && self.holders.is_gone(&row.member_id).await)
+    }
+
     /// Whether this process holds the row: its member, with its epoch or
     /// with the one it raised the row to itself.
     fn is_mine(&self, row: &RemoteInstance, epoch: i64) -> bool {
@@ -1000,11 +1013,7 @@ impl Shared {
     async fn is_or_becomes_mine(&self, row: &RemoteInstance, epoch: i64) -> bool {
         match row.kind {
             RemoteKind::Instance => self.is_mine(row, epoch),
-            RemoteKind::Run => {
-                self.is_mine(row, epoch)
-                    || row.member_id == self.cfg.member_id
-                    || self.holders.is_gone(&row.member_id).await
-            }
+            RemoteKind::Run => self.is_mine(row, epoch) || self.may_take(row).await,
             _ => false,
         }
     }
@@ -2971,9 +2980,9 @@ impl Remote {
     /// process's, for a relayed Hub socket after a restart of the Hub:
     /// open rows of instances and runs that it holds (its member and its
     /// epoch), and of runs that it takes at their first use (its member
-    /// with an earlier epoch, or a holder that is gone; see `held`). An
-    /// instance's row is taken again by [`Remote::list`], which the Hub's
-    /// adoption calls first; a run's is taken only by what takes the run
+    /// with an earlier epoch, or an earlier member of its node that is
+    /// gone; see `held`). An instance's row is taken again by
+    /// [`Remote::list`], which the Hub's adoption calls first; a run's is taken only by what takes the run
     /// up, after the Hub's start adopted the units, and its socket is
     /// served from then on ([`Streams::on_taken`]). Which runs are adopted
     /// is the Hub's: those its start takes up. Not a build's or a

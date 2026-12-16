@@ -178,6 +178,57 @@ async fn a_cleaning_names_the_deployments_it_failed() {
     .await;
 }
 
+/// [6.3-A, C34] On SQLite too a cleaning leaves the member's pods to the
+/// cleaner, as [`a_cleaning_names_the_deployments_it_failed`] makes the
+/// cleaner not ended again by hand.
+#[tokio::test]
+async fn a_cleaned_member_s_pods_are_its_cleaners() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    conformance::members::a_cleaned_member_s_pods_are_its_cleaners_with(&store, async |id| {
+        let pool = one_connection(&path).await.unwrap();
+        sqlx::query(
+            "UPDATE nodes SET state = 'active', ended_at = NULL, ended_why = NULL, \
+                 last_beat_at = NULL, cleaned_at = NULL WHERE id = ?",
+        )
+        .bind(id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    })
+    .await;
+}
+
+/// [6.3-A, C34, C106] A Hub that joins on SQLite ends and cleans every
+/// other member: their pods are its own from then on, each with the epoch
+/// it had; a run's row stays with its run.
+#[tokio::test]
+async fn a_join_on_sqlite_takes_the_pods_of_the_members_it_cleans() {
+    use openseat_store::model::RemoteKind;
+    use openseat_store::repo::RemoteRepo;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let alpha = conformance::members::joined(&store, "alpha").await;
+    let mut instance = conformance::remote::instance(alpha.id.as_str(), 4);
+    instance.kind = RemoteKind::Instance;
+    let mut run = conformance::remote::instance(alpha.id.as_str(), 4);
+    run.kind = RemoteKind::Run;
+    for row in [&instance, &run] {
+        assert!(store.insert_remote_instance(row).await.unwrap());
+    }
+    let beta = conformance::members::joined(&store, "beta").await;
+    let stored = store.remote_instance(&instance.id).await.unwrap().unwrap();
+    assert_eq!(
+        (stored.member_id.as_str(), stored.owner_epoch),
+        (beta.id.as_str(), 4)
+    );
+    let stored = store.remote_instance(&run.id).await.unwrap().unwrap();
+    assert_eq!(stored.member_id.as_str(), alpha.id.as_str());
+}
+
 /// [C166] The spread of a minimum reads the active members and what
 /// they publish on SQLite too. A join here ends every other member, so
 /// four members are made active again by hand, through a connection of

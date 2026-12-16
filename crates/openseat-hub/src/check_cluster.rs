@@ -73,6 +73,7 @@ impl RemoteRecords for ReadRows {
     fn take<'a>(
         &'a self,
         _id: &'a InstanceId,
+        _from: (&'a str, i64),
         _member_id: &'a str,
         _owner_name: &'a str,
         _epoch: i64,

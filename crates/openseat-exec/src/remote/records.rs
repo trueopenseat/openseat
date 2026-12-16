@@ -160,6 +160,25 @@ mod mem {
             });
             rows
         }
+
+        /// What the cleaning of the member `from` does to its rows in the
+        /// Hub's store (piece 6.3-A, C34): each open row that is not a
+        /// run's is the member `to`'s, with the epoch it had. How many
+        /// rows changed.
+        pub fn reown_pods(&self, from: &str, to: &str) -> usize {
+            let mut g = self.lock();
+            let mut n = 0;
+            for r in g.rows.values_mut() {
+                if r.member_id == from
+                    && r.state != RemoteState::Closed
+                    && r.kind != openseat_types::remote::RemoteKind::Run
+                {
+                    r.member_id = to.to_owned();
+                    n += 1;
+                }
+            }
+            n
+        }
     }
 
     impl RemoteRecords for MemRecords {

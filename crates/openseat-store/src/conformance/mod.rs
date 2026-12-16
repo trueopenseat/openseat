@@ -589,6 +589,11 @@ where
         )
         .await;
         boxed(
+            members::a_cleaned_member_s_pods_are_its_cleaners,
+            &open().await,
+        )
+        .await;
+        boxed(
             members::a_member_is_seen_declared_gone_and_cleaned,
             &open().await,
         )

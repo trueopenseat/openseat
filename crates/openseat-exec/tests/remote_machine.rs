@@ -179,6 +179,46 @@ async fn a_member_that_started_before_the_gone_holder_takes_its_rows_above_their
     assert!(open_rows(&f).is_empty());
 }
 
+/// [6.3-A, C34] A gone member's pods are the placement's to keep or stop,
+/// not whoever looks first: a live member of another node, whose
+/// housekeeping and adoption read every row, takes none of them, even
+/// though their holder is gone. Once the cleaning gave them to it, it takes
+/// them, above their epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_member_of_another_node_takes_a_gone_members_rows_only_once_they_are_given_to_it() {
+    let f = fixture!();
+    let gone = f.backend();
+    let i = started(&f, &gone).await;
+    let was = row_of(&f, &i.instance_id);
+    drop(gone);
+
+    // Every other member is gone to it (`OnlyMember`).
+    let other = f.backend_with(|c| c.owner_name = "hub-1".to_owned());
+    assert!(other.list().await.unwrap().is_empty(), "nothing is its own");
+    other.remote().settle().await.unwrap();
+    assert!(other.remote().held_instances().await.unwrap().is_empty());
+    assert!(!other.remote().holds(&i.instance_id).await.unwrap());
+    assert!(!other.probe(&i, &ready_check()).await.passed());
+    let now = row_of(&f, &i.instance_id);
+    assert_eq!(
+        (now.member_id.as_str(), now.owner_epoch),
+        (was.member_id.as_str(), was.owner_epoch),
+        "the row is as the gone member left it"
+    );
+    assert_eq!(f.cluster.pods().len(), 1, "and its pod runs on");
+
+    // The cleaning gives it to the other member.
+    let me = other.remote().config().member_id.clone();
+    assert_eq!(f.records.reown_pods(&was.member_id, &me), 1);
+    let listed = other.list().await.unwrap();
+    assert!(listed.iter().any(|l| l.instance == i));
+    let taken = row_of(&f, &i.instance_id);
+    assert_eq!(taken.member_id, me);
+    assert!(taken.owner_epoch > was.owner_epoch);
+    wait_ready(&other, &i, READY).await;
+    other.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
 /// [6.1-G, C32] A successor (a new member with a higher epoch, its holder
 /// gone) takes every instance at its first list and reaches every agent at
 /// once; after that first contact every agent refuses the former Hub's

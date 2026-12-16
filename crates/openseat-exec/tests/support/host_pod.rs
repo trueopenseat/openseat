@@ -20,6 +20,8 @@ use std::time::Duration;
 pub const PYTHON: &str = "/usr/local/bin/python3";
 pub const INSTALLATION: &str = "inst-test";
 pub const BACKEND: &str = "hostpod";
+/// The lasting name of the node the backends' Hub processes run on.
+pub const NODE: &str = "hub-0";
 
 pub struct Fixture {
     pub _dir: tempfile::TempDir,
@@ -56,7 +58,9 @@ impl Fixture {
 
     pub fn config(&self) -> RemoteConfig {
         let member = format!("member-{}", self.members.fetch_add(1, Ordering::Relaxed));
-        let mut cfg = RemoteConfig::new(BACKEND, INSTALLATION, &member, &member);
+        // Each backend is a Hub process of its own member on one node, a
+        // successor of the ones before: their lasting name is the same.
+        let mut cfg = RemoteConfig::new(BACKEND, INSTALLATION, &member, NODE);
         cfg.check_listeners = false;
         cfg.poll = Duration::from_millis(20);
         cfg
