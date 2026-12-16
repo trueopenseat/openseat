@@ -483,7 +483,7 @@ impl Hub {
 
     /// A `hello` as 6.1-B sends it.
     pub fn hello(instance: &str, epoch: u64, member: &str) -> Value {
-        json!({"type": "hello", "version": proto::VERSION, "instance": instance, "epoch": epoch, "member_id": member, "hub_time_ms": 0})
+        json!({"type": "hello", "version": proto::VERSION, "instance": instance, "epoch": epoch, "member_id": member, "hub_time_ms": 0, "hub_boot_ms": crate::deadline::boot_ms()})
     }
 
     /// Opens a `relay` stream: the header, then bytes.

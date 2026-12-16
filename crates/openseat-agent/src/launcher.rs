@@ -35,6 +35,8 @@ pub enum EnvError {
     Refused(String),
     /// The connection was cut or replaced by a higher epoch.
     Cancelled,
+    /// The workload's deadline came (C36): nothing is started.
+    DeadlineCame,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,6 +134,10 @@ impl LauncherState {
         }
         let committed = core.if_current(epoch, token, || {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            // The deadline came: the workload is not started (C36).
+            if core.deadline.came() {
+                return Err(EnvError::DeadlineCame);
+            }
             if i.env_handed {
                 return Err(EnvError::Refused(
                     "the environment was handed over already".into(),
@@ -190,6 +196,51 @@ impl LauncherState {
                 _ => Err(StopError::NoAnswer),
             },
         }
+    }
+
+    /// The agent's own stop, at the workload's deadline (C36): sent
+    /// whatever connection comes or goes, tied to no epoch.
+    pub async fn stop_own(&self, grace_ms: u64) -> Result<StopResult, StopError> {
+        let (tx, rx) = oneshot::channel();
+        let w = {
+            let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(w) = i.writer.clone() else {
+                return Err(StopError::LauncherMissing);
+            };
+            i.stops.push(tx);
+            w
+        };
+        let bytes = Frame::Stop { grace_ms }
+            .encode()
+            .map_err(|_| StopError::LauncherMissing)?;
+        w.lock()
+            .await
+            .write_all(&bytes)
+            .await
+            .map_err(|_| StopError::LauncherMissing)?;
+        let wait = Duration::from_millis(grace_ms) + Duration::from_secs(8);
+        match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(r)) => Ok(r),
+            _ => Err(StopError::NoAnswer),
+        }
+    }
+
+    /// Whether the launcher connected once and has gone: there is no other
+    /// (the agent accepts one connection).
+    pub fn gone(&self) -> bool {
+        let i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        i.accepted && i.writer.is_none()
+    }
+
+    /// Waits up to `most` for a launcher to connect; with one connected,
+    /// waits `most`.
+    pub async fn wait_connected(&self, most: Duration) {
+        let mut rx = self.connected.subscribe();
+        if *rx.borrow() {
+            tokio::time::sleep(most).await;
+            return;
+        }
+        let _ = tokio::time::timeout(most, rx.wait_for(|c| *c)).await;
     }
 
     fn finish(&self) {
