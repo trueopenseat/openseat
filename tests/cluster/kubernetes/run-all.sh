@@ -918,15 +918,18 @@ print("" if v is None else v)' "$1" "$2" 2>/dev/null
             printf '%b' "$3" >>"$work/$1/openseat.toml" &&
             (cd "$work/$1" && timeout 1200 "${cli[@]}" deploy >"$work/$1.deploy" 2>&1)
     }
-    # A read token of a space's directory, as `<id> <value>`; each is
-    # revoked again at the end of the stage.
+    # Sets `token` to a new read token of a space's directory. It is
+    # called in this shell, not in `$(...)`, so that the token's id is kept
+    # in `made_tokens`, and each is revoked again at the end of the stage.
     made_tokens=()
     token_of() {
         local pair
+        token=
         pair=$( (cd "$work/$1" && "${cli[@]}" tokens create --label harness --scope read 2>/dev/null) |
             awk '$1 == "id:" { id = $2 } $1 == "token:" { value = $2 } END { if (id != "" && value != "") print id, value }')
-        [ -n "$pair" ] && made_tokens+=("${pair%% *}")
-        printf '%s' "${pair#* }"
+        [ -n "$pair" ] || return 0
+        made_tokens+=("${pair%% *}")
+        token=${pair#* }
     }
     # Which of the addresses `host:port ...` a pod connects to, one
     # `reached host:port` line each, then `done`.
@@ -946,7 +949,8 @@ print("done")'
     if publish "$hs_space" hub-socket "" &&
         "${cli[@]}" settings -s "$hs_space" --self-access on >/dev/null 2>&1; then
         ok "a bundle that speaks the Hub socket is deployed, with self-access on"
-        hs_token=$(token_of "$hs_space")
+        token_of "$hs_space"
+        hs_token=$token
         own=
         own_served() { own=$(ask_space "$hs_space" "$hs_token" /own) && [ -n "$(field_of "$own" body.name)" ]; }
         if [ -n "$hs_token" ] && wait_for 120 own_served && [ "$(field_of "$own" status)" = 200 ] &&
@@ -980,10 +984,12 @@ print("done")'
         control_ns=kube-system
         control_pod="$rel-probe"
         control=
+        control_made=
         if [ -n "$hub_ip" ] && [ -n "$api_port" ] && [ -n "${svc%:}" ] &&
             kc -n "$control_ns" run "$control_pod" --image "$content_image" --image-pull-policy=Never \
                 --restart=Never --labels "app.kubernetes.io/instance=$rel" \
                 --command -- sleep 600 >/dev/null 2>&1; then
+            control_made=yes
             control_runs() { [ "$(kc -n "$control_ns" get pod "$control_pod" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ]; }
             # shellcheck disable=SC2086 # the targets are words
             wait_for 120 control_runs &&
@@ -1004,9 +1010,17 @@ print("done")'
                 bad "the instance's pod cannot open a connection to the Hub (${targets# })" \
                     "pod \`$hs_pod\`: $(first_line "${reached:-no answer}")"
             fi
+        elif [ -n "$control_made" ]; then
+            # The control ran and did not reach what the rules let it
+            # reach: the chart's rules or the Hub's addresses are wrong.
+            bad "the control: a pod the rules allow reaches the Hub's API port and its Service" \
+                "from $control_ns: $(first_line "${control:-no probe ran}"), Hub at \`$hub_ip\` port \`$api_port\`, Service \`$svc\`"
         else
+            # Only when the control cannot be made at all: the Hub's
+            # addresses cannot be read, or no pod can be made from the
+            # content image in that namespace.
             skipped "the instance's pod cannot open a connection to the Hub" \
-                "without the control nothing is shown: from $control_ns: $(first_line "${control:-no probe ran}"), Hub at \`$hub_ip\` port \`$api_port\`, Service \`$svc\`"
+                "no control pod could be made in $control_ns from \`$content_image\`, or the Hub's addresses cannot be read: Hub at \`$hub_ip\` port \`$api_port\`, Service \`$svc\`"
         fi
     else
         bad "a bundle that speaks the Hub socket is deployed, with self-access on" \
@@ -1016,7 +1030,8 @@ print("done")'
     pu_space="u$rand"
     if publish "$pu_space" per-user '\n[session]\nidentity = "start"\n\n[capacity]\nmax_instances = 2\n'; then
         ok "a per-user bundle (identity = \"start\") is deployed"
-        pu_token=$(token_of "$pu_space")
+        token_of "$pu_space"
+        pu_token=$token
         who=
         who_served() { who=$(ask_space "$pu_space" "$pu_token" /) && [ -n "$(field_of "$who" instance)" ]; }
         if [ -n "$pu_token" ] && wait_for 180 who_served && [ "$(field_of "$who" user)" = admin ]; then
@@ -1036,9 +1051,15 @@ print("done")'
             "$(first_line "$(tail -n 6 "$work/$pu_space.deploy" 2>&1)")"
     fi
 
+    revoked=0
     for id in "${made_tokens[@]}"; do
-        "${cli[@]}" tokens revoke "$id" >/dev/null 2>&1 || echo "INFO the token $id was not revoked"
+        if "${cli[@]}" tokens revoke "$id" >/dev/null 2>&1; then
+            revoked=$((revoked + 1))
+        else
+            echo "INFO the token $id was not revoked"
+        fi
     done
+    echo "INFO ${#made_tokens[@]} tokens made by the stage, $revoked revoked"
     for s in "$hs_space" "$pu_space"; do
         [ -d "$work/$s" ] && (cd "$work/$s" && "${cli[@]}" delete --yes >/dev/null 2>&1)
     done
