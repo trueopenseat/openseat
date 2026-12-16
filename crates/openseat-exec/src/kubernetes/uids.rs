@@ -68,7 +68,7 @@ const TEMP_AGE: Duration = Duration::from_secs(600);
 pub const EMPTYING_HOLDER: &str = "emptying:";
 /// The file every Hub process locks while it gives a claim back or
 /// refreshes one (6.3-A, C71 (2)).
-const LOCK_NAME: &str = "uid-claims.lock";
+const LOCK_NAME: &str = "claims.lock";
 /// How often a live check or emptying sets its claim's time to now: far
 /// below the 15 minutes another process leaves such a claim alone.
 const KEEP_EVERY: Duration = Duration::from_secs(60);
