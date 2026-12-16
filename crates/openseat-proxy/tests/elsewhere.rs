@@ -176,3 +176,142 @@ async fn an_application_cannot_set_the_balancer_cookie() {
     let reply = get(HOST, "/balancer-cookies").send(hub.addr).await;
     assert!(reply.headers("set-cookie").len() >= 4);
 }
+
+/// A route that computes the cookie's value as Traefik's would be (stage
+/// 6, piece 6.3-C; C63): a fixed value per node, and none for a node it
+/// does not know. `moving` stands for a draining node.
+struct Computed {
+    values: Vec<(&'static str, &'static str)>,
+    moving: std::sync::Mutex<Option<openseat_proxy::elsewhere::Moving>>,
+}
+
+impl Computed {
+    fn new(moving: Option<(&str, &str)>) -> std::sync::Arc<Computed> {
+        std::sync::Arc::new(Computed {
+            values: vec![("node-b", "fe7ede2e879baccb")],
+            moving: std::sync::Mutex::new(moving.map(|(own, to)| {
+                openseat_proxy::elsewhere::Moving {
+                    own: own.to_owned(),
+                    to: to.to_owned(),
+                }
+            })),
+        })
+    }
+}
+
+impl openseat_proxy::elsewhere::BalancerRoute for Computed {
+    fn value_for<'a>(
+        &'a self,
+        holder: &'a str,
+    ) -> openseat_types::ports::PortFuture<'a, Option<String>> {
+        let found = self
+            .values
+            .iter()
+            .find(|(node, _)| *node == holder)
+            .map(|(_, value)| (*value).to_owned());
+        Box::pin(async move { found })
+    }
+
+    fn moving_new(
+        &self,
+    ) -> openseat_types::ports::PortFuture<'_, Option<openseat_proxy::elsewhere::Moving>> {
+        let moving = self.moving.lock().unwrap().clone();
+        Box::pin(async move { moving })
+    }
+}
+
+#[tokio::test]
+async fn a_page_is_sent_to_the_holder_with_the_value_the_route_computes() {
+    let hub = held_hub(named()).await;
+    hub.proxy.route_with(Computed::new(None));
+    let reply = get(HOST, "/report").browser().send(hub.addr).await;
+    assert_eq!(reply.status, 307, "{}", reply.text());
+    assert_eq!(
+        reply.header("location"),
+        Some("https://sales.apps.example.com/report")
+    );
+    assert_eq!(
+        reply.set_cookie(COOKIE),
+        Some("SERVERID=fe7ede2e879baccb; Path=/; Secure; HttpOnly; SameSite=Lax")
+    );
+}
+
+#[tokio::test]
+async fn a_holder_whose_value_is_not_known_is_refused_with_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let slots = StubSlots::new(|_| Plan::Held("node-c".to_owned()));
+    let hub = serve(slots, named(), true, dir).await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+    hub.proxy.route_with(Computed::new(None));
+    let reply = get(HOST, "/").browser().send(hub.addr).await;
+    assert_eq!(reply.status, 503, "{}", reply.text());
+    assert_eq!(reply.header("x-openseat-held-by"), Some("node-c"));
+    assert!(reply.set_cookie(COOKIE).is_none());
+}
+
+async fn served_hub(moving: Option<(&str, &str)>) -> (Hub, Upstream) {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Upstream::start(dir.path(), "a");
+    let slots = StubSlots::always(&upstream.socket);
+    let hub = serve(slots, named(), true, dir).await;
+    let space = hub.resolver.add("sales");
+    hub.access.public.lock().unwrap().insert(space);
+    hub.proxy.route_with(Computed::new(moving));
+    (hub, upstream)
+}
+
+#[tokio::test]
+async fn a_draining_node_sends_a_new_browser_to_an_active_node_and_keeps_its_own() {
+    let (hub, _upstream) = served_hub(Some(("aaaa000000000001", "bbbb000000000002"))).await;
+    // A browser without this node's value: a new one, which Traefik sent
+    // here because the node still answers its health check.
+    let reply = get(HOST, "/report?year=2026")
+        .browser()
+        .send(hub.addr)
+        .await;
+    assert_eq!(reply.status, 307, "{}", reply.text());
+    assert_eq!(
+        reply.header("location"),
+        Some("https://sales.apps.example.com/report?year=2026")
+    );
+    assert_eq!(
+        reply.set_cookie(COOKIE),
+        Some("SERVERID=bbbb000000000002; Path=/; Secure; HttpOnly; SameSite=Lax")
+    );
+    assert!(reply.set_cookie("openseat_elsewhere").is_some());
+    assert_eq!(hub.slots.requests.lock().unwrap().len(), 0);
+    // One with a stale value of another replica is new here too.
+    let stale = get(HOST, "/")
+        .browser()
+        .cookie("SERVERID=cccc000000000003")
+        .send(hub.addr)
+        .await;
+    assert_eq!(stale.status, 307, "{}", stale.text());
+
+    // A browser that carries this node's own value stays.
+    let own = get(HOST, "/")
+        .browser()
+        .cookie("SERVERID=aaaa000000000001")
+        .send(hub.addr)
+        .await;
+    assert_eq!(own.status, 200, "{}", own.text());
+    // So does what is not a page (its page came before it), and a
+    // browser that was just moved and came back: no second move.
+    let data = get(HOST, "/data").send(hub.addr).await;
+    assert_eq!(data.status, 200, "{}", data.text());
+    let back = get(HOST, "/")
+        .browser()
+        .cookie("openseat_elsewhere=1")
+        .send(hub.addr)
+        .await;
+    assert_eq!(back.status, 200, "{}", back.text());
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_drain_moves_no_browser() {
+    let (hub, _upstream) = served_hub(None).await;
+    let reply = get(HOST, "/").browser().send(hub.addr).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(reply.set_cookie(COOKIE).is_none());
+}

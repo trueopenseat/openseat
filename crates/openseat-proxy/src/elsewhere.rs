@@ -14,9 +14,17 @@
 //! catches a second arrival at a node that does not hold the space, which
 //! is a balancer that ignores the cookie: that one is a `503`, and the
 //! browser is not redirected again.
+//!
+//! The cookie's value is the holder's name (C98), unless a
+//! [`BalancerRoute`] says what it is: behind Traefik on a cluster the Hub
+//! computes Traefik's own value for the holder's replica (stage 6, piece
+//! 6.3-C; C63). The same route lets a draining replica send a browser it
+//! does not keep to an active replica (C80 mapped onto Traefik, which
+//! knows only up and down).
 
 use http::HeaderMap;
 use http::header::COOKIE;
+use openseat_types::ports::PortFuture;
 
 /// The name of the Hub's cookie that says a redirect was just made.
 pub const LOOP_COOKIE: &str = "openseat_elsewhere";
@@ -42,6 +50,9 @@ pub struct Arrival<'a> {
     pub target: &'a str,
     /// The holder's name.
     pub holder: &'a str,
+    /// The value of the balancer's cookie that brings a browser to the
+    /// holder, when it is not the holder's name (C63).
+    pub value: Option<&'a str>,
     /// The request carried the loop cookie.
     pub looped: bool,
     /// Whether the Hub's addresses are `https`: the cookies are `Secure`.
@@ -79,6 +90,7 @@ pub fn answer(arrival: &Arrival<'_>) -> Answer {
         || !arrival.page
         || arrival.looped
         || !plain(arrival.holder)
+        || !arrival.value.is_none_or(plain)
         || !arrival.target.starts_with('/')
         || arrival.target.starts_with("//")
         || arrival.host.is_empty()
@@ -95,7 +107,7 @@ pub fn answer(arrival: &Arrival<'_>) -> Answer {
         cookies: vec![
             format!(
                 "{name}={}; Path=/;{secure} HttpOnly; SameSite=Lax",
-                arrival.holder
+                arrival.value.unwrap_or(arrival.holder)
             ),
             format!(
                 "{LOOP_COOKIE}=1; Path=/;{secure} HttpOnly; SameSite=Lax; Max-Age={LOOP_SECONDS}"
@@ -117,6 +129,46 @@ pub fn is_looped(headers: &HeaderMap) -> bool {
     })
 }
 
+/// The value of the cookie `name` that the request carries, if any; the
+/// first one when it carries several.
+pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get_all(COOKIE).iter().find_map(|value| {
+        let text = value.to_str().ok()?;
+        text.split(';').find_map(|pair| {
+            let (key, value) = pair.trim().split_once('=')?;
+            (key == name).then(|| value.trim().to_owned())
+        })
+    })
+}
+
+/// Where a draining node sends a browser it does not keep (C80 behind a
+/// balancer that knows only up and down, piece 6.3-C).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Moving {
+    /// The value of the balancer's cookie that brings a browser to this
+    /// node: a browser that carries it is one of this node's, and stays.
+    pub own: String,
+    /// The value that brings a browser to an active node.
+    pub to: String,
+}
+
+/// What the balancer's cookie holds when it is not a node's name: behind
+/// Traefik on a cluster, a value the Hub computes for each replica (stage
+/// 6, piece 6.3-C; C63). The Hub gives one to the proxy with
+/// `ProxyService::route_with`; without one the value is the holder's name.
+pub trait BalancerRoute: Send + Sync + 'static {
+    /// The value that brings a browser to the node `holder`. `None` when
+    /// it is not known now: the request is then refused with `503` and
+    /// the holder's name, as without a cookie.
+    fn value_for<'a>(&'a self, holder: &'a str) -> PortFuture<'a, Option<String>>;
+
+    /// While this node drains: this node's own value and an active
+    /// node's, so that a page request without this node's own value is
+    /// sent to the active node. `None` while the node does not drain, or
+    /// no value is known.
+    fn moving_new(&self) -> PortFuture<'_, Option<Moving>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +181,7 @@ mod tests {
             host: "sales.apps.example.com",
             target: "/report?year=2026",
             holder: "node-b",
+            value: None,
             looped: false,
             secure: true,
         }
@@ -146,6 +199,39 @@ mod tests {
         );
         assert!(cookies[1].starts_with("openseat_elsewhere=1;"));
         assert!(!cookies[0].to_ascii_lowercase().contains("domain"));
+    }
+
+    #[test]
+    fn a_value_given_for_the_holder_is_the_cookie_s_value() {
+        let mut a = arrival();
+        a.value = Some("fe7ede2e879baccb");
+        let Answer::Redirect { cookies, .. } = answer(&a) else {
+            panic!("not a redirect");
+        };
+        assert_eq!(
+            cookies[0],
+            "SERVERID=fe7ede2e879baccb; Path=/; Secure; HttpOnly; SameSite=Lax"
+        );
+        // A value that could break the header line is never written.
+        a.value = Some("a; Domain=example.com");
+        assert_eq!(answer(&a), Answer::Refuse);
+        a.value = Some("");
+        assert_eq!(answer(&a), Answer::Refuse);
+    }
+
+    #[test]
+    fn the_value_of_a_cookie_is_read_by_its_exact_name() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            COOKIE,
+            "a=b; openseat_lbx=1; openseat_lb=fe7e".parse().unwrap(),
+        );
+        assert_eq!(
+            cookie_value(&headers, "openseat_lb").as_deref(),
+            Some("fe7e")
+        );
+        assert_eq!(cookie_value(&headers, "openseat"), None);
+        assert_eq!(cookie_value(&HeaderMap::new(), "openseat_lb"), None);
     }
 
     #[test]

@@ -197,6 +197,9 @@ struct Inner {
     outputs: OnceLock<Arc<dyn OutputLocator>>,
     /// The aliases with open WebSockets. Unset: none is watched.
     open: OnceLock<Arc<OpenAddresses>>,
+    /// What the balancer's cookie holds when it is not a node's name
+    /// (stage 6, piece 6.3-C). Unset: the holder's name.
+    route: OnceLock<Arc<dyn elsewhere::BalancerRoute>>,
     /// The spaces whose application was seen to set a `__Host-` cookie
     /// under a path prefix: the log says so once for each.
     host_cookies: std::sync::Mutex<std::collections::HashSet<openseat_types::id::SpaceId>>,
@@ -278,6 +281,7 @@ impl ProxyService {
                 metrics,
                 outputs: OnceLock::new(),
                 open: OnceLock::new(),
+                route: OnceLock::new(),
                 host_cookies: Default::default(),
             }),
         }
@@ -295,6 +299,33 @@ impl ProxyService {
     /// counts.
     pub fn close_with(&self, open: Arc<OpenAddresses>) {
         let _ = self.inner.open.set(open);
+    }
+
+    /// Makes the balancer's cookie hold what `route` computes for a node,
+    /// in place of the node's name, and lets a draining node send a
+    /// browser it does not keep to an active node (stage 6, piece 6.3-C;
+    /// C63). The first call counts.
+    pub fn route_with(&self, route: Arc<dyn elsewhere::BalancerRoute>) {
+        let _ = self.inner.route.set(route);
+    }
+
+    /// The host of a redirect to the space itself: its own host, never a
+    /// forwarded header, with the port the browser used when the request's
+    /// own `Host` names the same host.
+    fn space_host(&self, label: &str, at_domain: bool, host_of_request: &str) -> String {
+        let mut host = if at_domain {
+            label.to_owned()
+        } else {
+            format!("{label}.{}", self.inner.config.content_domain)
+        };
+        if let Some((_, port)) = host_of_request.rsplit_once(':')
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && resolve::normalize_host(host_of_request) == resolve::normalize_host(&host)
+        {
+            host = format!("{host}:{port}");
+        }
+        host
     }
 
     /// Whether a host is a space host: one label under the content
@@ -409,24 +440,7 @@ impl ProxyService {
         answered: elsewhere::Answer,
     ) -> Response<ProxyBody> {
         match answered {
-            elsewhere::Answer::Redirect { location, cookies } => {
-                let mut response = Response::new(pages::empty_body());
-                *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
-                let headers = response.headers_mut();
-                if let Ok(value) = HeaderValue::from_str(&location) {
-                    headers.insert(LOCATION, value);
-                }
-                headers.insert(
-                    http::header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-store"),
-                );
-                for cookie in cookies {
-                    if let Ok(value) = HeaderValue::from_str(&cookie) {
-                        headers.append(http::header::SET_COOKIE, value);
-                    }
-                }
-                response
-            }
+            elsewhere::Answer::Redirect { location, cookies } => self.redirect(&location, cookies),
             elsewhere::Answer::Refuse => {
                 let error = Error::new(refusal.code, refusal.message);
                 let mut response = self.fail(
@@ -445,6 +459,26 @@ impl ProxyService {
                 response
             }
         }
+    }
+
+    /// A `307` to `location` that sets `cookies`, never kept by a cache.
+    fn redirect(&self, location: &str, cookies: Vec<String>) -> Response<ProxyBody> {
+        let mut response = Response::new(pages::empty_body());
+        *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+        let headers = response.headers_mut();
+        if let Ok(value) = HeaderValue::from_str(location) {
+            headers.insert(LOCATION, value);
+        }
+        headers.insert(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        for cookie in cookies {
+            if let Ok(value) = HeaderValue::from_str(&cookie) {
+                headers.append(http::header::SET_COOKIE, value);
+            }
+        }
+        response
     }
 
     fn fail_code(
@@ -851,7 +885,42 @@ impl ProxyService {
             rewrite::AuthorizationRule::Hub
         };
 
-        // 9. A slot on an instance.
+        // 9. A node that drains behind a balancer that knows only up and
+        // down keeps the browsers that carry its own cookie and sends a
+        // new one, by its page request, to an active node (C80 mapped
+        // onto Traefik, piece 6.3-C). Only where the space has a host of
+        // its own, and once: the loop cookie stops a second move.
+        if page_request
+            && shared_host.is_none()
+            && let (Some(route), Some(name)) =
+                (inner.route.get(), inner.config.balancer_cookie.as_deref())
+            && let Some(moving) = route.moving_new().await
+            && elsewhere::cookie_value(request.headers(), name).as_deref()
+                != Some(moving.own.as_str())
+        {
+            let host = self.space_host(&label, at_domain, &host_of_request);
+            let target = request
+                .uri()
+                .path_and_query()
+                .map_or("/", |target| target.as_str())
+                .to_owned();
+            let answered = elsewhere::answer(&elsewhere::Arrival {
+                balancer_cookie: Some(name),
+                own_host: true,
+                page: true,
+                host: &host,
+                target: &target,
+                holder: &moving.to,
+                value: None,
+                looped: elsewhere::is_looped(request.headers()),
+                secure: !inner.config.allow_insecure_cookies,
+            });
+            if let elsewhere::Answer::Redirect { location, cookies } = answered {
+                return self.redirect(&location, cookies).into();
+            }
+        }
+
+        // 10. A slot on an instance.
         let mut wanted = openseat_dispatch::Request {
             routing: cookies.read(request.headers(), CookieKind::Route, https),
             page: page_request,
@@ -889,21 +958,14 @@ impl ProxyService {
                 {
                     // Another node holds the space (C75, C98, C110). The
                     // address is the space's own host, never a header.
-                    let mut host = if at_domain {
-                        label.clone()
-                    } else {
-                        format!("{label}.{}", inner.config.content_domain)
+                    let host = self.space_host(&label, at_domain, &host_of_request);
+                    // The cookie's value for the holder: its name, or what
+                    // the route computes for it (C63). A value that is not
+                    // known now refuses, as without a cookie.
+                    let value = match inner.route.get() {
+                        Some(route) => route.value_for(&holder).await,
+                        None => None,
                     };
-                    // The port the browser used, from the request's own
-                    // `Host`, and only when that names the same host.
-                    if let Some((_, port)) = host_of_request.rsplit_once(':')
-                        && !port.is_empty()
-                        && port.bytes().all(|b| b.is_ascii_digit())
-                        && resolve::normalize_host(&host_of_request)
-                            == resolve::normalize_host(&host)
-                    {
-                        host = format!("{host}:{port}");
-                    }
                     let target = request
                         .uri()
                         .path_and_query()
@@ -916,9 +978,18 @@ impl ProxyService {
                         host: &host,
                         target: &target,
                         holder: &holder,
+                        value: value.as_deref(),
                         looped: elsewhere::is_looped(request.headers()),
                         secure: !inner.config.allow_insecure_cookies,
                     });
+                    let answered = match answered {
+                        elsewhere::Answer::Redirect { .. }
+                            if inner.route.get().is_some() && value.is_none() =>
+                        {
+                            elsewhere::Answer::Refuse
+                        }
+                        answered => answered,
+                    };
                     return self.held_elsewhere(rq, refusal, &holder, answered).into();
                 }
                 let page = match refusal.code {
@@ -938,7 +1009,7 @@ impl ProxyService {
         };
         tracing::Span::current().record("openseat.instance", slot.instance_id().as_str());
 
-        // 10. Rewrite and forward.
+        // 11. Rewrite and forward.
         let client_upgrade = websocket.then(|| hyper::upgrade::on(&mut request));
         let (mut parts, body) = request.into_parts();
         rewrite::request_headers(
@@ -1007,7 +1078,7 @@ impl ProxyService {
             Err(error) => return self.gateway(rq, &route, slot.as_ref(), &error).into(),
         };
 
-        // 11. The answer.
+        // 12. The answer.
         let mut set_cookies = Vec::new();
         if let Some(cookie) = slot
             .routing_value()
