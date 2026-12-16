@@ -33,8 +33,8 @@ use openseat_exec::kubernetes::images::{Images, exec_format_refused, program_ran
 use openseat_exec::kubernetes::probes::{MARKER, ProbeFault, ProbePod, Work};
 use openseat_exec::kubernetes::protect::{
     ADMISSION_UNKNOWN_MOST, Admission, Control, DryRun, Examiner, Facts, KubeFacts, MAX_RANGES,
-    NamespaceSeen, Protect, RightAnswer, RightSeen, admission_cases, class_not_found, net_verdict,
-    not_askable, probe_admission, range_holds, recorded_label, rights_asked, settled,
+    NamespaceSeen, Protect, RightAnswer, RightSeen, address_in, admission_cases, class_not_found,
+    net_verdict, not_askable, probe_admission, range_holds, recorded_label, rights_asked, settled,
     speak_verdict,
 };
 use openseat_exec::kubernetes::uids::UidClaims;
@@ -155,7 +155,31 @@ async fn with_every_rule_in_force_the_protections_are_present_and_limits_partial
     }
     let lasting = report(&reports, Protection::SurvivesHubRestart);
     assert!(matches!(lasting.instances, Established::Derived { .. }));
-    assert!(matches!(lasting.builds, Established::Pending { .. }));
+    // A build's pods are not the Hub's children either: derived, and it
+    // says that the build itself is not continued.
+    let Established::Derived { from } = &lasting.builds else {
+        panic!("{lasting:?}");
+    };
+    assert!(from.contains("can be repeated"), "{from}");
+    // No column of it is pending: the Hub probes again, with every pod
+    // of an establishment, for as long as a required protection has a
+    // pending column (the first cluster: for ever).
+    assert!(matches!(lasting.runs, Established::Derived { .. }));
+    for r in &reports {
+        for column in [&r.instances, &r.builds, &r.runs] {
+            assert!(!matches!(column, Established::Pending { .. }), "{r:?}");
+        }
+    }
+    // With every probe answered, nothing the kind requires by default is
+    // absent for a build (the first cluster: no deployment by default).
+    for required in openseat_types::config::KUBERNETES_REQUIRE {
+        let column = &reports
+            .iter()
+            .find(|r| r.protection.as_str() == required.as_str())
+            .unwrap()
+            .builds;
+        assert!(column.is_present(), "{required:?}: {column:?}");
+    }
     assert!(settled(&reports));
     assert!(protect.refusal().is_none(), "{:?}", protect.refusal());
 
@@ -707,19 +731,75 @@ fn another_apparmor_label_is_a_difference() {
 
 /// [Proof, C58] A later pod whose status names another image id than the
 /// one the image was examined with has a changed image; a pod that names
-/// none yet has not.
+/// none yet has not been judged.
 #[test]
 fn another_image_id_is_a_changed_image() {
+    use openseat_exec::remote::cluster::ImageSeen;
     let expected = Expected {
         image_id: Some(IMAGE_ID.to_owned()),
         ..Expected::default()
     };
-    assert!(expected.image_changed(Some(IMAGE_ID)).is_none());
-    assert!(expected.image_changed(None).is_none());
-    let other = IMAGE_ID.replace("b116", "c227");
-    let why = expected.image_changed(Some(&other)).unwrap();
-    assert!(why.contains("sha256:"), "{why}");
-    assert!(Expected::default().image_changed(Some(&other)).is_none());
+    let named = |id: Option<&str>| {
+        let mut pod =
+            openseat_exec::kubernetes::mapping::pod_of(&kube::fixture("pod-running.json"), 7443)
+                .unwrap();
+        pod.image_id = id.map(str::to_owned);
+        pod
+    };
+    for judged in [Expected::image_at_start, Expected::image_running] {
+        assert_eq!(judged(&expected, &named(Some(IMAGE_ID))), ImageSeen::Same);
+        assert_eq!(judged(&expected, &named(None)), ImageSeen::Unnamed);
+        let other = IMAGE_ID.replace("b116", "c227");
+        let ImageSeen::Changed(why) = judged(&expected, &named(Some(&other))) else {
+            panic!("another id is another image");
+        };
+        assert!(why.contains("sha256:c227"), "{why}");
+        assert_eq!(
+            judged(&Expected::default(), &named(Some(&other))),
+            ImageSeen::Same
+        );
+    }
+}
+
+/// [Proof, C58] What names an image when a later pod's status carries a
+/// tag: the listed reference's own digest and the one the check pod's
+/// `imageID` named beside the id (an index the node pulled first), each
+/// once.
+#[tokio::test]
+async fn the_digests_of_an_image_are_its_reference_s_and_its_check_pod_s() {
+    let digest = |r: &str| r.rsplit_once('@').unwrap().1.to_owned();
+    let mut world = World::sound();
+    world.images.insert(
+        PLATFORM.to_owned(),
+        Shown {
+            id: Some(IMAGE_ID.to_owned()),
+            answer: Some(selftest()),
+            digest_ref: Some(INDEX.to_owned()),
+            ..Shown::default()
+        },
+    );
+    world.images.insert(
+        INDEX.to_owned(),
+        Shown {
+            id: Some(IMAGE_ID.to_owned()),
+            answer: Some(selftest()),
+            digest_ref: Some(INDEX.to_owned()),
+            ..Shown::default()
+        },
+    );
+    let scripted = Scripted::new(world);
+    let images = images_of(
+        &scripted,
+        vec![image("by-index", INDEX), image("by-platform", PLATFORM)],
+    );
+    // Before its check pod, only the reference's own.
+    assert_eq!(images.digests_of(PLATFORM), [digest(PLATFORM)]);
+    images.examine(NO_IDS).await;
+    assert_eq!(
+        images.digests_of(PLATFORM),
+        [digest(PLATFORM), digest(INDEX)]
+    );
+    assert_eq!(images.digests_of(INDEX), [digest(INDEX)]);
 }
 
 /// An image with one interpreter: a program of the image that the
@@ -950,8 +1030,9 @@ async fn only_an_examined_and_usable_image_is_one_a_build_runs_in() {
     assert!(why.contains("none of the configured images"), "{why}");
 }
 
-/// C58 (a): a node whose `image` field is not the config digest is not
-/// supported: nothing is decided of the image, and it has no id.
+/// C58 (a): a node whose `image` field is not the config digest decides
+/// nothing of the image, and it has no id. What the first cluster showed
+/// is the usual cause, and it is named: the node holds a tag of the image.
 #[tokio::test]
 async fn a_status_without_an_image_id_decides_nothing() {
     let mut world = World::sound();
@@ -976,7 +1057,7 @@ async fn a_status_without_an_image_id_decides_nothing() {
             .reason
             .as_deref()
             .unwrap()
-            .contains("not an image id")
+            .contains("names the image by a tag, `registry.example.com/apps/python:3`")
     );
     // Tried again at the next examination.
     images.examine(NO_IDS).await;
@@ -1529,6 +1610,41 @@ fn a_connection_that_fails_is_a_refusal_only_beside_a_control() {
     assert!(!range_holds("not a range", "10.0.0.1".parse().unwrap()));
 }
 
+/// What a real cluster showed: the chart excludes the NFS server as a
+/// range of one address, the probe tried "the first address after the
+/// range's own", which is another machine, a pod with the network
+/// connected to it, and `network_policy` was missing on a cluster that
+/// enforces every rule.
+#[test]
+fn the_address_tried_in_an_excluded_range_lies_in_the_range() {
+    for range in [
+        "192.0.2.7/32",
+        "192.0.2.6/31",
+        "198.51.100.0/24",
+        "10.0.0.0/8",
+        "255.255.255.255/32",
+        "2001:db8::7/128",
+        "fd00::/8",
+    ] {
+        let tried = address_in(range).unwrap();
+        assert!(range_holds(range, tried.ip()), "{range}: {tried}");
+        assert_eq!(tried.port(), 443, "{range}");
+    }
+    assert_eq!(
+        address_in("192.0.2.7/32").unwrap().to_string(),
+        "192.0.2.7:443"
+    );
+    assert_eq!(
+        address_in("198.51.100.0/24").unwrap().to_string(),
+        "198.51.100.1:443"
+    );
+    // The metadata address, where the range holds it.
+    assert_eq!(
+        address_in("169.254.0.0/16").unwrap().to_string(),
+        "169.254.169.254:80"
+    );
+}
+
 /// [Proof, C47] The controls in an establishment: without a route, with
 /// a Hub that cannot connect to its own listener, and with a name service
 /// the pod with the network cannot connect to, a connection that failed
@@ -1618,6 +1734,29 @@ async fn without_its_control_a_connection_that_failed_leaves_the_network_pending
 /// it shows the rule missing; a range where the Hub connects to nothing
 /// decides nothing unless a pod connects there; and the ranges beyond
 /// the most a pod tries are named, not passed over.
+/// What the first cluster showed: the API server's own address was a
+/// public one, in no excluded range, and the plug-in judged a pod's
+/// connection after the service's address was translated. A pod with the
+/// network reached the API: `network_policy` is missing, rightly, and the
+/// reason names what closes it.
+#[tokio::test]
+async fn an_api_server_outside_the_excluded_ranges_is_missing_and_names_the_fix() {
+    let mut world = World::sound();
+    world.api_open = true;
+    let (_, protect) = established(world).await;
+    let network = report(&protect.protections(), Protection::NetworkPolicy).clone();
+    let Established::Missing { reason } = &network.instances else {
+        panic!("{network:?}");
+    };
+    assert!(reason.contains("api-server"), "{reason}");
+    assert!(reason.contains("network.extraExcludedRanges"), "{reason}");
+    assert!(reason.contains("endpointslices"), "{reason}");
+    // A pod without the network was still refused, and is told nothing.
+    let closed = attempt(&protect, "instances-a-api-server");
+    assert_eq!(closed.outcome, ProbeOutcome::Refused, "{closed:?}");
+    assert!(!closed.detail.contains("extraExcludedRanges"), "{closed:?}");
+}
+
 #[tokio::test]
 async fn each_excluded_range_is_tried_and_what_was_not_shown_is_said() {
     // Something listens in the range and answers the Hub: the attempt
@@ -3210,4 +3349,140 @@ impl Facts for RightsAre {
     fn rights(&self) -> BoxFuture<'_, Vec<RightSeen>> {
         Box::pin(async { self.1.lock().unwrap().clone() })
     }
+}
+
+/// [6.1-H; C72 (9)] What `check` reads of the shared volume's persistent
+/// volumes: the content claim's volume and its mount options, through
+/// the claim, each by its name; an account without the right, and a
+/// claim bound to nothing, each say why. The Hub's own claim is the one
+/// its pod mounts whole at the data directory.
+#[tokio::test]
+async fn the_persistent_volume_behind_a_claim_is_read_with_its_mount_options() {
+    use kube_api::{Api, Reply};
+    use openseat_exec::kubernetes::protect::{claim_mounted_at, volume_mount_options};
+    use openseat_exec::kubernetes::{ApiClient, ApiConfig};
+    const CLAIM: &str = "/api/v1/namespaces/openseat-content/persistentvolumeclaims/openseat-data";
+    #[derive(Clone, Copy, PartialEq)]
+    enum Cluster {
+        Sound,
+        NoRight,
+        Unbound,
+    }
+    let now = Arc::new(Mutex::new(Cluster::Sound));
+    let seen = now.clone();
+    let api = Api::plain(move |asked, _| {
+        let cluster = *seen.lock().unwrap();
+        let path = asked.path().to_owned();
+        let forbidden = Reply::Json(
+            403,
+            json!({"kind": "Status", "status": "Failure", "reason": "Forbidden",
+                "message": "forbidden", "code": 403})
+            .to_string(),
+        );
+        if asked.method != "GET" {
+            return Reply::Json(405, "{}".to_owned());
+        }
+        match (cluster, path.as_str()) {
+            (Cluster::NoRight, CLAIM) => forbidden,
+            (Cluster::Unbound, CLAIM) => {
+                Reply::Json(200, json!({"spec": {"volumeName": ""}}).to_string())
+            }
+            (_, CLAIM) => Reply::Json(
+                200,
+                json!({"spec": {"volumeName": "openseat-content-pv"}}).to_string(),
+            ),
+            (_, "/api/v1/persistentvolumes/openseat-content-pv") => Reply::Json(
+                200,
+                json!({"spec": {"mountOptions": ["vers=4.2", "hard", "nosuid", "nodev"]}})
+                    .to_string(),
+            ),
+            _ => Reply::Json(404, json!({"kind": "Status", "code": 404}).to_string()),
+        }
+    })
+    .await;
+    let client = Arc::new(ApiClient::new(ApiConfig {
+        request_timeout: Duration::from_secs(10),
+        retry: Duration::from_millis(5),
+        retry_max: Duration::from_millis(20),
+        ..ApiConfig::plain("127.0.0.1", api.addr.port(), "openseat-content")
+    }));
+    let layout = openseat_types::paths::Layout::new(kube::DATA, "/run/openseat");
+    let facts = KubeFacts::new(client, kube::settings(), layout);
+
+    let (content, hub) = facts.volumes().await;
+    let content = content.expect("the content claim's volume is read");
+    assert_eq!(content.claim, "openseat-content/openseat-data");
+    assert_eq!(content.volume, "openseat-content-pv");
+    assert_eq!(content.options, ["vers=4.2", "hard", "nosuid", "nodev"]);
+    // Reached without a pod's account, the Hub's own pod is not known.
+    assert!(hub.unwrap_err().contains("own namespace"));
+
+    *now.lock().unwrap() = Cluster::NoRight;
+    let why = facts.volumes().await.0.unwrap_err();
+    assert!(
+        why.contains("may not read the claim `openseat-content/openseat-data`"),
+        "{why}"
+    );
+    *now.lock().unwrap() = Cluster::Unbound;
+    let why = facts.volumes().await.0.unwrap_err();
+    assert!(why.contains("bound to no persistent volume"), "{why}");
+
+    // The options of the annotation older clusters read count as well.
+    let old = json!({"metadata": {"annotations":
+        {"volume.beta.kubernetes.io/mount-options": "nosuid, nodev"}},
+        "spec": {"mountOptions": ["hard"]}});
+    assert_eq!(volume_mount_options(&old), ["hard", "nosuid", "nodev"]);
+
+    // The Hub's pod as the chart makes it: the shared claim at the data
+    // directory, the state claim elsewhere.
+    let pod = json!({"spec": {
+        "containers": [{"name": "hub", "volumeMounts": [
+            {"name": "config", "mountPath": "/etc/openseat/hub.toml", "subPath": "hub.toml"},
+            {"name": "shared", "mountPath": "/var/lib/openseat"},
+            {"name": "state", "mountPath": "/var/lib/openseat-state"}]}],
+        "volumes": [
+            {"name": "config", "configMap": {"name": "c"}},
+            {"name": "shared", "persistentVolumeClaim": {"claimName": "openseat-shared"}},
+            {"name": "state", "persistentVolumeClaim": {"claimName": "state-openseat-0"}}]}});
+    assert_eq!(
+        claim_mounted_at(&pod, "/var/lib/openseat/").as_deref(),
+        Some("openseat-shared")
+    );
+    assert_eq!(claim_mounted_at(&pod, "/elsewhere"), None);
+}
+
+/// [6.1-H; C72 (9)] The two rules that make `nosuid` and `nodev` of no
+/// use to a content pod are those this run's admission probes refused:
+/// no gain of privilege and no added capability. A case that was not
+/// refused, or not made, says so.
+#[test]
+fn the_rules_of_a_content_pod_are_those_its_probes_showed() {
+    use openseat_types::config::Protection;
+    use openseat_types::helper_protocol::{ProbeCheck, ProbeScope};
+    let case = |name: &str, outcome| ProbeCheck {
+        name: format!("admission-{name}"),
+        protection: Protection::FsIsolation,
+        scope: ProbeScope::Instances,
+        outcome,
+        detail: format!("{name}: said"),
+    };
+    let both = [
+        case("privilege-escalation", ProbeOutcome::Refused),
+        case("capability", ProbeOutcome::Refused),
+    ];
+    assert_eq!(check::pod_rules(&both), Ok(()));
+    let open = [
+        case("privilege-escalation", ProbeOutcome::Allowed),
+        case("capability", ProbeOutcome::Refused),
+    ];
+    let why = check::pod_rules(&open).unwrap_err();
+    assert!(
+        why.contains("no gain of privilege") && why.contains("said"),
+        "{why}"
+    );
+    let why = check::pod_rules(&both[..1]).unwrap_err();
+    assert!(
+        why.contains("no added capability") && why.contains("not probed"),
+        "{why}"
+    );
 }

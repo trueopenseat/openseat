@@ -41,7 +41,7 @@ use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{BuildId, InstanceId, RunId, SpaceId, VersionId};
 use openseat_types::plan::{EnvironmentPlan, PlanStep};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1763,8 +1763,20 @@ impl Backends {
     /// The images each configured backend found (stage 4.3): one entry
     /// per backend, empty for a kind without images.
     pub async fn images(&self) -> Vec<(String, Result<Vec<FoundImage>>)> {
+        self.images_but(&HashSet::new()).await
+    }
+
+    /// As [`Self::images`], without the backends named in `apart`, whose
+    /// images are not examined.
+    pub async fn images_but(
+        &self,
+        apart: &HashSet<String>,
+    ) -> Vec<(String, Result<Vec<FoundImage>>)> {
         let mut all = Vec::new();
         for named in &self.named {
+            if apart.contains(&named.name) {
+                continue;
+            }
             let found = named
                 .backend
                 .images()
@@ -1966,8 +1978,20 @@ impl Backends {
 
     /// Has every backend establish its protections.
     pub async fn establish_all(&self) -> Vec<(String, Result<Capabilities>)> {
+        self.establish_all_but(&HashSet::new()).await
+    }
+
+    /// As [`Self::establish_all`], leaving the backends named in `apart`
+    /// as they were made: nothing of theirs is probed.
+    pub async fn establish_all_but(
+        &self,
+        apart: &HashSet<String>,
+    ) -> Vec<(String, Result<Capabilities>)> {
         let mut all = Vec::new();
         for named in &self.named {
+            if apart.contains(&named.name) {
+                continue;
+            }
             all.push((named.name.clone(), named.backend.establish().await));
         }
         all
@@ -1975,8 +1999,19 @@ impl Backends {
 
     /// Runs every backend's own clean-up.
     pub async fn housekeeping_all(&self) -> Vec<(String, Result<()>)> {
+        self.housekeeping_where(|_| true).await
+    }
+
+    /// Runs the own clean-up of the backends named in `names` alone: of
+    /// the kinds whose clean-up has parts that are due more often than
+    /// the Hub's hourly one.
+    pub async fn housekeeping_of(&self, names: &HashSet<String>) -> Vec<(String, Result<()>)> {
+        self.housekeeping_where(|name| names.contains(name)).await
+    }
+
+    async fn housekeeping_where(&self, wanted: impl Fn(&str) -> bool) -> Vec<(String, Result<()>)> {
         let mut all = Vec::new();
-        for named in &self.named {
+        for named in self.named.iter().filter(|named| wanted(&named.name)) {
             let done = match self.may_begin("the backend's own clean-up", &named.name) {
                 Ok(()) => named.backend.housekeeping().await,
                 Err(e) => Err(e),

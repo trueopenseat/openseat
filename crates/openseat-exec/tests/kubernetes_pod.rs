@@ -1858,3 +1858,426 @@ fn a_pod_that_states_no_user_id_shows_no_user_id_unused() {
         assert!(why.contains("does not state its user id"), "{why}");
     }
 }
+
+/// What a cluster answered (`recorded/container-status-images-recorded.json`):
+/// the status of a pod that names its image by digest carries the image's
+/// id only while the node holds no tag of that image. With a tag beside
+/// the digest, the field is the tag, and the kind, which takes nothing but
+/// an id (C58), does not examine the image: `build-images.sh --import-k3s`
+/// therefore leaves no tag on the node.
+#[test]
+fn a_status_names_an_image_by_its_id_only_while_the_node_holds_no_tag_of_it() {
+    use openseat_exec::kubernetes::probes::{image_field, is_image_id};
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/kubernetes/recorded/container-status-images-recorded.json"),
+    )
+    .unwrap();
+    let recorded: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for container in ["agent", "app"] {
+        let with_tag = image_field(&recorded["held_by_digest_and_by_a_tag"], container).unwrap();
+        assert!(!is_image_id(&with_tag), "{with_tag}");
+        assert!(
+            with_tag.starts_with("localhost/") && !with_tag.contains('@'),
+            "{with_tag}"
+        );
+        let alone = image_field(&recorded["held_by_digest_alone"], container).unwrap();
+        assert!(is_image_id(&alone), "{alone}");
+        // Neither form is the digest the pod named.
+        let named = recorded["held_by_digest_alone"]["spec_images"][container]
+            .as_str()
+            .unwrap();
+        assert!(!named.ends_with(alone.trim_start_matches("sha256:")));
+    }
+}
+
+/// What a cluster answered, by how the node came to hold the image
+/// (`recorded/container-status-image-cases-recorded.json`, C58): `image`
+/// is the image's config digest whenever the node holds no tag of it, and
+/// the tag whenever it holds one. No id is derived from a tag itself. At a
+/// start, a tag is the examined image when `imageID` names a digest the
+/// image was examined by (the listed reference's, or the index's its check
+/// pod saw), and refused, with the tag named, when it does not; a running
+/// pod whose spec is as sent is kept whatever tag the node came to hold
+/// since, with a warning.
+#[test]
+fn what_a_node_reports_for_an_image_by_how_it_came_to_hold_it() {
+    use openseat_exec::kubernetes::probes::image_field;
+    use openseat_exec::remote::cluster::{Expected, ImageSeen, digest_of, named_otherwise};
+    let text = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/kubernetes/recorded/container-status-image-cases-recorded.json"),
+    )
+    .unwrap();
+    let recorded: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let cases = recorded["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 7);
+    // A started pod as the kind reads it, with the case's two fields.
+    let started = |image: &str, image_id: &str| {
+        let mut running = fixture("pod-running.json");
+        let app = running["status"]["containerStatuses"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["name"] == "app")
+            .unwrap();
+        app["image"] = json!(image);
+        app["imageID"] = json!(image_id);
+        pod_of(&running, 7443).unwrap()
+    };
+    let (mut ids, mut tags) = (0, 0);
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let field = image_field(case, "c").unwrap();
+        let config = case["config_digest"].as_str().unwrap();
+        let spec_image = case["spec_image"].as_str().unwrap();
+        let image_id = case["status"]["containerStatuses"][0]["imageID"]
+            .as_str()
+            .unwrap();
+        // `imageID` is never the config digest: no id is taken from it.
+        assert!(
+            !image_id.ends_with(config.trim_start_matches("sha256:")),
+            "{name}"
+        );
+        let pod = started(&field, image_id);
+        assert_eq!(pod.image_digest_ref.as_deref(), Some(image_id), "{name}");
+        // The image as listed (by the pod's reference) and examined.
+        let examined = Expected {
+            image_id: Some(config.to_owned()),
+            image_digests: digest_of(spec_image)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
+            ..Expected::default()
+        };
+        match case["image_is"].as_str().unwrap() {
+            "id" => {
+                ids += 1;
+                assert_eq!(field, config, "{name}");
+                assert_eq!(named_otherwise(&field), None, "{name}");
+                assert_eq!(examined.image_at_start(&pod), ImageSeen::Same, "{name}");
+                assert_eq!(examined.image_running(&pod), ImageSeen::Same, "{name}");
+            }
+            "tag" => {
+                tags += 1;
+                let why = named_otherwise(&field).unwrap();
+                assert!(why.contains("names the image by a tag"), "{name}: {why}");
+                assert!(why.contains(&format!("images rm {field}")), "{name}: {why}");
+                assert!(
+                    why.contains("list it in `[[images]]` by its digest")
+                        && why.contains("import it into a node untagged"),
+                    "{name}: {why}"
+                );
+                assert!(!why.contains("not supported"), "{name}: {why}");
+                // A pod whose spec is as sent, on a node that holds a tag
+                // of its image: kept, with the warning.
+                let ImageSeen::ByTag(warning) = examined.image_running(&pod) else {
+                    panic!("{name}: a running pod is kept");
+                };
+                assert!(
+                    warning.contains("names the image by a tag")
+                        && warning.contains("still runs the image sent by digest")
+                        && warning.contains(&field),
+                    "{name}: {warning}"
+                );
+                // At a start: the examined image by the digest it is
+                // listed by, which `imageID` names, or refused with the
+                // tag as the cause where nothing names it (a listing by
+                // a tag, which the kind refuses anyway).
+                match digest_of(spec_image) {
+                    Some(listed) => {
+                        assert_eq!(digest_of(image_id), Some(listed), "{name}");
+                        assert!(
+                            matches!(examined.image_at_start(&pod), ImageSeen::ByTag(_)),
+                            "{name}"
+                        );
+                    }
+                    None => {
+                        let ImageSeen::Changed(changed) = examined.image_at_start(&pod) else {
+                            panic!("{name}: nothing names the examined image");
+                        };
+                        assert!(
+                            changed.contains("names the image by a tag")
+                                && changed.contains("names none of the digests"),
+                            "{name}: {changed}"
+                        );
+                    }
+                }
+            }
+            other => panic!("{name}: {other}"),
+        }
+    }
+    assert_eq!((ids, tags), (4, 3));
+    // An image listed by its platform digest, which the node pulled by its
+    // index first: `imageID` names the index. The index is one of the
+    // image's digests only once its check pod's `imageID` named it beside
+    // the id; a tag the node holds then is the examined image at a start.
+    let after = cases
+        .iter()
+        .find(|c| c["name"] == "pulled_by_a_platform_digest_after_its_index")
+        .unwrap();
+    let image_id = after["status"]["containerStatuses"][0]["imageID"]
+        .as_str()
+        .unwrap();
+    let listed = digest_of(after["spec_image"].as_str().unwrap()).unwrap();
+    assert_ne!(digest_of(image_id), Some(listed));
+    let pod = started("docker.io/library/alpine:3.22", image_id);
+    let mut examined = Expected {
+        image_id: Some(after["config_digest"].as_str().unwrap().to_owned()),
+        image_digests: vec![listed.to_owned()],
+        ..Expected::default()
+    };
+    assert!(
+        matches!(examined.image_at_start(&pod), ImageSeen::Changed(_)),
+        "{:?}",
+        examined.image_at_start(&pod)
+    );
+    examined
+        .image_digests
+        .push(digest_of(image_id).unwrap().to_owned());
+    assert!(matches!(examined.image_at_start(&pod), ImageSeen::ByTag(_)));
+    // The pod as the kind reads it: a started application whose status
+    // carries a tag has no id, and the tag is kept to say why; one that
+    // has not started carries the reference the pod named, which is
+    // neither.
+    let mut running = fixture("pod-running.json");
+    let app = running["status"]["containerStatuses"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["name"] == "app")
+        .unwrap();
+    app["image"] = json!("docker.io/library/busybox:1.35.0");
+    let pod = pod_of(&running, 7443).unwrap();
+    assert_eq!(pod.image_id, None);
+    assert_eq!(
+        pod.image_tag.as_deref(),
+        Some("docker.io/library/busybox:1.35.0")
+    );
+    let mut waiting = running.clone();
+    let app = waiting["status"]["containerStatuses"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["name"] == "app")
+        .unwrap();
+    app["state"] = json!({"waiting": {"reason": "ContainerCreating"}});
+    let pod = pod_of(&waiting, 7443).unwrap();
+    assert_eq!((pod.image_id, pod.image_tag), (None, None));
+    assert_eq!(
+        pod_of(&fixture("pod-running.json"), 7443)
+            .unwrap()
+            .image_tag,
+        None
+    );
+    // What is neither an id nor a tag is still a runtime's own form.
+    let odd = named_otherwise("registry.example.com/a@sha256:00").unwrap();
+    assert!(odd.contains("not supported"), "{odd}");
+}
+
+/// `packaging/kubernetes/build-images.sh --import-k3s` leaves each image
+/// on the node under its digest alone (review of 6.1-H): run against
+/// stand-ins of `podman`, `sudo` and the cluster's `ctr`, which records
+/// every call it is given, the calls are exactly the import, the name by
+/// digest and its checks, and the removal of the tag.
+#[test]
+fn build_images_imports_into_k3s_and_removes_the_tag() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = root.join("packaging/kubernetes/build-images.sh");
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => {
+            eprintln!("skipped: the script builds for amd64 and arm64 only, not {other}");
+            return;
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let names = dir.path().join("names");
+    let calls = dir.path().join("calls");
+    std::fs::write(&names, "").unwrap();
+    std::fs::write(&calls, "").unwrap();
+    let digest = format!("sha256:{}", "cd".repeat(32));
+    let put = |name: &str, text: String| {
+        let path = bin.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    put(
+        "podman",
+        format!(
+            r#"#!/bin/bash
+case "$1 $2" in
+"image inspect")
+    case "$4" in
+    *Architecture*) echo {arch} ;;
+    *) echo "sha256:{id}" ;;
+    esac ;;
+"save --format") : >"$5" ;;
+build*) ;;
+*) exit 2 ;;
+esac
+exit 0
+"#,
+            id = "ef".repeat(32),
+        ),
+    );
+    put("sudo", "#!/bin/bash\nexec \"$@\"\n".into());
+    put(
+        "ctr",
+        format!(
+            r#"#!/bin/bash
+names={names}
+echo "$*" >>{calls}
+[ "$1" = --namespace ] && shift 2
+[ "$1" = images ] || exit 2
+case "$2" in
+import) echo "localhost/openseat-agent:t1" >>"$names" ;;
+ls)
+    if [ "$3" = --quiet ]; then grep -xF "${{4#name==}}" "$names"
+    else echo "REF TYPE DIGEST SIZE"; grep -qxF "${{3#name==}}" "$names" && echo "${{3#name==}} type {digest} 1"
+    fi ;;
+tag) [ "$3" = --force ] && shift; grep -qxF "$3" "$names" && echo "$4" >>"$names" ;;
+rm) grep -vxF "$3" "$names" >"$names.new"; mv "$names.new" "$names" ;;
+*) exit 2 ;;
+esac
+exit 0
+"#,
+            names = names.display(),
+            calls = calls.display(),
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let done = std::process::Command::new("bash")
+        .arg(&script)
+        .args(["--only", "agent", "--tag", "t1", "--import-k3s"])
+        .current_dir(&root)
+        .env("PATH", &path)
+        .env("OPENSEAT_CONTAINER_TOOL", "podman")
+        .env("OPENSEAT_K3S_CTR", bin.join("ctr"))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&done.stdout);
+    assert!(
+        done.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let by_digest = format!("localhost/openseat-agent@{digest}");
+    assert_eq!(
+        out.lines().last(),
+        Some(format!("agent, in k3s: {by_digest}").as_str())
+    );
+    let ns = "--namespace k8s.io images";
+    let recorded = std::fs::read_to_string(&calls).unwrap();
+    let mut recorded: Vec<String> = recorded.lines().map(str::to_owned).collect();
+    // The archive is a temporary file of the script's.
+    let first = recorded.first().cloned().unwrap_or_default();
+    assert!(
+        first.starts_with(&format!("{ns} import /")) && first.ends_with("/image.tar"),
+        "{first}"
+    );
+    recorded[0] = format!("{ns} import <archive>");
+    assert_eq!(
+        recorded,
+        [
+            format!("{ns} import <archive>"),
+            format!("{ns} ls name==localhost/openseat-agent:t1"),
+            format!("{ns} tag --force localhost/openseat-agent:t1 {by_digest}"),
+            format!("{ns} ls --quiet name=={by_digest}"),
+            format!("{ns} ls name=={by_digest}"),
+            format!("{ns} rm localhost/openseat-agent:t1"),
+            format!("{ns} ls --quiet name=={by_digest}"),
+        ]
+    );
+    // The node holds the image by its digest alone.
+    assert_eq!(std::fs::read_to_string(&names).unwrap().trim(), by_digest);
+}
+
+/// `tests/cluster/kubernetes/import-image.sh` leaves the image on the
+/// node under its digest alone: the tag an import needs is removed again,
+/// since a node that holds a tag of an image names the image by it (the
+/// recorded cases above). The script runs here against stand-ins of
+/// `podman`, `sudo` and the cluster's `ctr` that keep the names the
+/// node's containerd would hold in a file.
+#[test]
+fn the_import_script_leaves_the_image_under_its_digest_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/cluster/kubernetes/import-image.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let names = dir.path().join("names");
+    std::fs::write(&names, "").unwrap();
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let put = |name: &str, text: String| {
+        let path = bin.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    put(
+        "podman",
+        "#!/bin/bash\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && : >\"$2\"; shift; done\n"
+            .into(),
+    );
+    put("sudo", "#!/bin/bash\nexec \"$@\"\n".into());
+    put(
+        "ctr",
+        format!(
+            r#"#!/bin/bash
+names={names}
+[ "$1" = --namespace ] && shift 2
+[ "$1" = images ] || exit 2
+case "$2" in
+import) echo "docker.io/library/app:import" >>"$names" ;;
+ls)
+    if [ "$3" = --quiet ]; then grep -xF "${{4#name==}}" "$names"
+    else echo "REF TYPE DIGEST SIZE"; grep -qxF "${{3#name==}}" "$names" && echo "${{3#name==}} type {digest} 1"
+    fi ;;
+tag) grep -qxF "$4" "$names" && echo "$5" >>"$names" ;;
+rm) grep -vxF "$3" "$names" >"$names.new"; mv "$names.new" "$names" ;;
+*) exit 2 ;;
+esac
+exit 0
+"#,
+            names = names.display(),
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = |name: &str| {
+        std::process::Command::new("bash")
+            .arg(&script)
+            .args(["Containerfile", ".", name])
+            .env("PATH", &path)
+            .env("OPENSEAT_K3S_CTR", bin.join("ctr"))
+            .output()
+            .unwrap()
+    };
+    let done = run("docker.io/library/app");
+    let out = String::from_utf8_lossy(&done.stdout);
+    assert!(
+        done.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let reference = format!("docker.io/library/app@{digest}");
+    assert_eq!(out.lines().last(), Some(reference.as_str()));
+    // The node holds the digest's name and no tag.
+    assert_eq!(std::fs::read_to_string(&names).unwrap().trim(), reference);
+    // A name with a tag or a digest is refused before anything is built.
+    for name in ["docker.io/library/app:1", reference.as_str()] {
+        assert!(!run(name).status.success(), "{name}");
+    }
+}

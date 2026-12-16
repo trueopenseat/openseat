@@ -2455,6 +2455,114 @@ async fn a_reconnection_waits_for_the_image_id_too() {
     assert!(f.cluster.pods().is_empty());
 }
 
+/// The listed reference of the tests' image, by its digest, and the tag
+/// another namespace's pod pulled it by.
+const LISTED_DIGEST: &str =
+    "sha256:18a04cd1393d775eef9deed761c9440b8c1106cbed88b315d68dcb7249286623";
+const PULLED_TAG: &str = "registry.example.com/content/python:3.13";
+
+/// The node names the application's image by a tag, with `imageID`
+/// beside it (`<repository>@<digest>`), and no id.
+fn name_by_tag(f: &Fixture, digest: &str) {
+    let mut faults = f.cluster.faults();
+    faults.image_id = None;
+    faults.image_tag = Some(PULLED_TAG.to_owned());
+    faults.image_digest_ref = Some(format!("registry.example.com/content/python@{digest}"));
+    f.cluster.set_faults(faults);
+}
+
+/// [C58, review of 6.1-H] A running instance survives a tag of its image
+/// that another namespace's pod pulled later: at the Hub's restart the
+/// node's status names the tag, the pod's spec still names the image sent
+/// by digest, and the instance is kept with a warning, not ended as
+/// `backend.image_changed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_instance_survives_a_tag_pulled_later_by_another_pod() {
+    let f = fixture!();
+    let a = f.backend();
+    name_image(&f, Some(IMAGE_A));
+    let spec = f.harness.spec(&[]);
+    let mut plan = a.pod_plan(&spec);
+    plan.expected.image_id = Some(IMAGE_A.to_owned());
+    plan.expected.image_digests = vec![LISTED_DIGEST.to_owned()];
+    a.remote().start(&spec, plan).await.expect("start");
+    let id = spec.instance_id.clone();
+    let instance = InstanceRef::new(id.clone());
+    wait_ready(&a, &instance, READY).await;
+    assert_eq!(a.remote().link_status(&id).unwrap().image_warning, None);
+    drop(a);
+
+    // Another namespace pulls a tag of the image; the Hub starts again.
+    // A digest that is none of the image's is no matter here: the spec
+    // is as it was sent.
+    name_by_tag(&f, &IMAGE_B.replace("c227", "d338"));
+    let b = f.backend();
+    b.remote().settle().await.expect("settle");
+    until(READY, "the connection is accepted", || async {
+        b.remote().link_status(&id).is_some_and(|s| s.connected)
+    })
+    .await;
+    let st = b.remote().link_status(&id).unwrap();
+    let warning = st.image_warning.expect("a warning");
+    assert!(
+        warning.contains("names the image by a tag")
+            && warning.contains(PULLED_TAG)
+            && warning.contains("still runs the image sent by digest"),
+        "{warning}"
+    );
+    let row = row_of(&f, &id);
+    assert_eq!(row.state, RemoteState::Ready, "{row:?}");
+    assert_eq!(row.reason, None, "{row:?}");
+    assert_eq!(f.cluster.pods().len(), 1);
+    b.stop(&instance, Duration::from_secs(5)).await.unwrap();
+}
+
+/// [C58, review of 6.1-H] At a start the node may name the image by a tag
+/// already: the instance starts, with the warning, when the status's
+/// `imageID` names a digest the image was examined by, and is
+/// `backend.image_changed` with the tag named as the cause when it names
+/// none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_takes_a_tag_only_with_a_digest_the_image_was_examined_by() {
+    let f = fixture!();
+    let a = f.backend_with(|c| c.startup_timeout = Duration::from_secs(20));
+    let planned = |spec: &openseat_types::spec::InstanceSpec| {
+        let mut plan = a.pod_plan(spec);
+        plan.expected.image_id = Some(IMAGE_A.to_owned());
+        plan.expected.image_digests = vec![LISTED_DIGEST.to_owned()];
+        plan
+    };
+    name_by_tag(&f, LISTED_DIGEST);
+    let spec = f.harness.spec(&[]);
+    a.remote()
+        .start(&spec, planned(&spec))
+        .await
+        .expect("the examined image, by the digest it is listed by");
+    let first = spec.instance_id.clone();
+    wait_ready(&a, &InstanceRef::new(first.clone()), READY).await;
+    let warning = a.remote().link_status(&first).unwrap().image_warning;
+    assert!(
+        warning
+            .as_deref()
+            .is_some_and(|w| w.contains("names the image by a tag")),
+        "{warning:?}"
+    );
+
+    name_by_tag(&f, &IMAGE_B.replace("c227", "d338"));
+    let spec = f.harness.spec(&[]);
+    let error = a.remote().start(&spec, planned(&spec)).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BackendImageChanged, "{error}");
+    assert!(
+        error.message.contains("names the image by a tag")
+            && error.message.contains("names none of the digests"),
+        "{error}"
+    );
+    name_image(&f, Some(IMAGE_A));
+    a.stop(&InstanceRef::new(first), Duration::from_secs(5))
+        .await
+        .unwrap();
+}
+
 /// [C58] A reconnection does not wait for ever: a running pod whose node
 /// never names the image is asked again for as long as a start waits for
 /// the image's id, and is then ended with the reason a start would give,

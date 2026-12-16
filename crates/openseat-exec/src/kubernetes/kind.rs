@@ -1558,6 +1558,38 @@ mod tests {
         assert_eq!(backend.run_was_started(&run).await, Some(false));
     }
 
+    /// M1 (review of 6.1-H): `survives_hub_restart` is derived for runs
+    /// (and builds) only while this kind makes no pod for a run. Piece
+    /// 6.2-A, which makes run pods, fails here and must look again at
+    /// [`super::super::protect::RUNS_WOULD_BE`] and the column (C36).
+    #[tokio::test]
+    async fn runs_are_derived_only_while_the_kind_makes_no_run_pod() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, _cluster, _layout, _spec) = planned_on(dir.path());
+        let run = RunRef {
+            run_id: openseat_types::id::RunId::new(),
+            instance_id: InstanceId::new(),
+        };
+        let refused = backend.run_status(&run).await.unwrap_err();
+        assert!(
+            refused.message.contains("piece 6.2-A"),
+            "this kind has runs now: revisit the runs column of \
+             survives_hub_restart (protect::RUNS_WOULD_BE): {refused}"
+        );
+        assert_eq!(backend.run_was_started(&run).await, Some(false));
+        let caps = backend.capabilities();
+        let report = caps
+            .report(Protection::SurvivesHubRestart)
+            .expect("the column");
+        match &report.runs {
+            Established::Derived { from } => assert!(
+                from.contains("makes no pod for a run yet"),
+                "the sentence no longer says no run pod is made: {from}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// L1: a pending protection stops no start in the set of backends, so
     /// the kind refuses content itself until its protections are
     /// established, and says so. Nothing is planned, made or recorded.
@@ -1579,15 +1611,43 @@ mod tests {
                 lasting,
                 "{report:?}"
             );
-            // L2: nothing is derived for the builds and runs of later
-            // pieces.
-            assert!(
-                matches!(report.builds, Established::Pending { .. })
-                    && matches!(report.runs, Established::Pending { .. }),
-                "{report:?}"
-            );
+            // A build's pods are the cluster's as an instance's are
+            // (what the first cluster showed: with this column pending
+            // for builds, the default `require` refused every
+            // deployment), and a run's would be: with that column
+            // pending the Hub probed again for ever.
+            for column in [&report.builds, &report.runs] {
+                assert_eq!(
+                    matches!(column, Established::Derived { .. }),
+                    lasting,
+                    "{report:?}"
+                );
+            }
+            // A run survives a restart in C36's sense, and the column
+            // says how: its holder lost, it may still run, and a new
+            // holder takes it over.
+            if let (true, Established::Derived { from }) = (lasting, &report.runs) {
+                assert!(
+                    from.contains("`may_still_run`") && from.contains("new holder"),
+                    "{from}"
+                );
+            }
         }
         let error = backend.start(spec.clone()).await.unwrap_err();
+        // The default `require` of the kind refuses a build for nothing
+        // that the kind derives: only what a probe has yet to answer.
+        let default_require = [
+            Protection::FsIsolation,
+            Protection::PeerIsolation,
+            Protection::NetworkPolicy,
+            Protection::SurvivesHubRestart,
+        ];
+        assert!(
+            !caps
+                .missing_for(&default_require, crate::backend::Work::Builds)
+                .contains(&Protection::SurvivesHubRestart),
+            "a build is refused for `survives_hub_restart`"
+        );
         assert_eq!(error.code, ErrorCode::IsolationProtectionMissing, "{error}");
         assert!(
             error.message.contains("starts no content")

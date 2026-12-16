@@ -134,16 +134,22 @@ pub async fn at_start(
 ) -> Result<BTreeMap<String, SweepStart>, String> {
     let mut starts = BTreeMap::new();
     for backend in remote_backends(config) {
-        let recorded = store
-            .remote_sweep(&backend)
-            .await
-            .map_err(|e| {
-                format!("the record of the backend `{backend}`'s sweep cannot be read: {e}")
-            })?
-            .unwrap_or_else(|| RemoteSweep {
-                backend: backend.clone(),
-                ..RemoteSweep::default()
-            });
+        let recorded = store.remote_sweep(&backend).await.map_err(|e| {
+            format!("the record of the backend `{backend}`'s sweep cannot be read: {e}")
+        })?;
+        // New to the backend: no mark or word was ever recorded for it
+        // (a stop and the operator's command each leave its row), and no
+        // row of it, closed ones included, is held.
+        let fresh = recorded.is_none()
+            && store
+                .remote_instances(Some(&backend), false)
+                .await
+                .map_err(|e| format!("the rows of the backend `{backend}` cannot be read: {e}"))?
+                .is_empty();
+        let recorded = recorded.unwrap_or_else(|| RemoteSweep {
+            backend: backend.clone(),
+            ..RemoteSweep::default()
+        });
         let file = mark_file(layout, &backend);
         let word = allowed_file(layout, &backend);
         let clean_stop = matches(recorded.clean_stop.as_deref(), &file);
@@ -171,6 +177,7 @@ pub async fn at_start(
                 clean_stop,
                 allowed,
                 left: recorded.left,
+                fresh,
             },
         );
     }

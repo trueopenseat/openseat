@@ -3,8 +3,12 @@
 # namespace's own object, by its name, so that `openseat-hub check` can
 # read its labels (C45: a label that turns a mesh's injection on); one
 # `get` on its own pod (named replicas only) in the Hub's namespace for
-# C33. No secrets, no logs, no exec, no nodes, no other cluster-scoped
-# object, and no list of namespaces.
+# C33. For `check` to read the mount options the operator set on the
+# shared volume (C72 (9)): `get` on the two claims of the shared volume,
+# by name, and on the persistent volumes behind them, by name (the
+# chart's own with `storage.mode: nfs`, those of `nfsGuard.sharedVolumes`
+# otherwise). No secrets, no logs, no exec, no nodes, no other
+# cluster-scoped object, and no list of namespaces.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -38,6 +42,11 @@ rules:
     resources: ["namespaces"]
     verbs: ["get"]
     resourceNames: [{{ .Values.content.namespace | quote }}]
+  # The shared volume's claim, for the persistent volume behind it.
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+    resourceNames: [{{ .Values.content.volumeClaim | quote }}]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -70,6 +79,12 @@ rules:
       {{- range $i := until (int .Values.hub.replicas) }}
       - {{ include "openseat.fullname" $ }}-{{ $i }}
       {{- end }}
+  # The Hub's own claim of the shared volume, for the persistent volume
+  # behind it.
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+    resourceNames: [{{ include "openseat.hubClaim" . | quote }}]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -86,3 +101,42 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "openseat.fullname" . }}
     namespace: {{ .Release.Namespace }}
+{{- $volumes := .Values.nfsGuard.sharedVolumes | default list }}
+{{- if eq .Values.storage.mode "nfs" }}
+{{- $volumes = list (include "openseat.pvContent" .) (include "openseat.pvHub" .) }}
+{{- end }}
+{{- if $volumes }}
+---
+# The persistent volumes of the shared volume, each by its name: their
+# mount options are what `check` judges a mount without `nosuid` and
+# `nodev` by (C72 (9)).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "openseat.fullname" . }}-{{ .Release.Namespace }}-volumes
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get"]
+    resourceNames:
+      {{- range $volumes }}
+      - {{ . | quote }}
+      {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "openseat.fullname" . }}-{{ .Release.Namespace }}-volumes
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "openseat.fullname" . }}-{{ .Release.Namespace }}-volumes
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "openseat.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

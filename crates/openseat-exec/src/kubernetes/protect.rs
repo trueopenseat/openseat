@@ -472,6 +472,69 @@ pub trait Facts: Send + Sync + 'static {
     fn namespace(&self) -> BoxFuture<'_, NamespaceSeen> {
         Box::pin(async { NamespaceSeen::Unknown("it was not asked for".to_owned()) })
     }
+    /// The persistent volumes behind the shared volume's claims, with the
+    /// mount options the operator set on them (C54), for `check`: the
+    /// content namespace's claim, then the Hub's own (the claim of the
+    /// Hub's pod that is mounted at the data directory).
+    fn volumes(&self) -> BoxFuture<'_, (VolumeSeen, VolumeSeen)> {
+        Box::pin(async {
+            let no = || Err("it was not asked for".to_owned());
+            (no(), no())
+        })
+    }
+}
+
+/// A persistent volume behind a claim, or why it was not read.
+pub type VolumeSeen = Result<crate::backend::PersistentVolumeSeen, String>;
+
+/// The mount options a persistent volume names: its `mountOptions`, and
+/// those of the annotation that older clusters read in their place.
+pub fn volume_mount_options(volume: &Value) -> Vec<String> {
+    let mut options: Vec<String> = volume
+        .pointer("/spec/mountOptions")
+        .and_then(Value::as_array)
+        .map(|all| {
+            all.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(old) = volume
+        .pointer("/metadata/annotations")
+        .and_then(|a| a.get("volume.beta.kubernetes.io/mount-options"))
+        .and_then(Value::as_str)
+    {
+        options.extend(
+            old.split(',')
+                .map(str::trim)
+                .filter(|o| !o.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    options
+}
+
+/// The claim of a pod's volume that one of its containers mounts at
+/// `path`: what the Hub's own pod mounts as the data directory.
+pub fn claim_mounted_at(pod: &Value, path: &str) -> Option<String> {
+    let path = path.trim_end_matches('/');
+    let containers = pod.pointer("/spec/containers")?.as_array()?;
+    let volume = containers.iter().find_map(|c| {
+        c.get("volumeMounts")?.as_array()?.iter().find_map(|m| {
+            let at = m.get("mountPath")?.as_str()?.trim_end_matches('/');
+            (at == path && m.get("subPath").is_none())
+                .then(|| m.get("name")?.as_str())
+                .flatten()
+        })
+    })?;
+    pod.pointer("/spec/volumes")?
+        .as_array()?
+        .iter()
+        .find(|v| v.get("name").and_then(Value::as_str) == Some(volume))?
+        .pointer("/persistentVolumeClaim/claimName")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Whether the admission rules are in force.
@@ -968,17 +1031,24 @@ pub fn range_holds(range: &str, address: IpAddr) -> bool {
 
 /// The address a probe tries in an excluded range where no listener is
 /// known: the metadata address if the range holds it, else the first
-/// after the range's own, on the port 443.
-fn address_in(range: &str) -> Option<SocketAddr> {
+/// after the range's own, on the port 443. Never an address outside the
+/// range: a range of one address (`/32`, as the chart writes the NFS
+/// server and an operator the API server's or a node's) has no "first
+/// after", and the address after it is some other machine, which a pod
+/// with the network may well reach. The range's own address is tried
+/// then.
+pub fn address_in(range: &str) -> Option<SocketAddr> {
     if range_holds(range, IpAddr::V4(METADATA)) {
         return Some(SocketAddr::new(IpAddr::V4(METADATA), 80));
     }
     let (address, _) = range.split_once('/')?;
-    let next = match address.parse::<IpAddr>().ok()? {
-        IpAddr::V4(a) => IpAddr::V4(u32::from(a).checked_add(1)?.into()),
-        IpAddr::V6(a) => IpAddr::V6(u128::from(a).checked_add(1)?.into()),
+    let own = address.parse::<IpAddr>().ok()?;
+    let next = match own {
+        IpAddr::V4(a) => u32::from(a).checked_add(1).map(|n| IpAddr::V4(n.into())),
+        IpAddr::V6(a) => u128::from(a).checked_add(1).map(|n| IpAddr::V6(n.into())),
     };
-    Some(SocketAddr::new(next, 443))
+    let inside = next.filter(|next| range_holds(range, *next)).unwrap_or(own);
+    Some(SocketAddr::new(inside, 443))
 }
 
 /// Every range the network policies exclude (`ipBlock` `except`), each
@@ -1510,6 +1580,20 @@ fn judge_net(
     out.push(check(name, protection, p.scope, outcome, detail));
 }
 
+/// What a pod with the network that reached the cluster's API is most
+/// often about, and what closes it. What the first cluster showed (k3s,
+/// whose plug-in judges a connection after the service's address is
+/// translated): the API server's own address was a public one, outside
+/// every excluded range, so the service's address led an open pod to it.
+/// The finding is right, and `network_policy` is missing until the
+/// address is excluded.
+pub const API_REACHED: &str = ". If the API server's own address is outside the ranges the \
+     policy excludes, a network plug-in that applies its rules after a service's address is \
+     translated lets a pod with the network through: add the addresses of the `kubernetes` \
+     service's endpoints (`kubectl get endpointslices -n default -l \
+     kubernetes.io/service-name=kubernetes`) and the nodes' own addresses, each as a range of \
+     one address, to the chart's `network.extraExcludedRanges`";
+
 /// A failed case of C49 (6): the profile stops content, and the columns
 /// say so. The case is an attempt of its own in every column, never
 /// `Refused`, so that no record with it is settled ([`settled`]) and a
@@ -2013,6 +2097,11 @@ pub async fn probe_pods(
                     "api-server",
                     api_what,
                 );
+                if let Some(last) = out.last_mut()
+                    && last.outcome == ProbeOutcome::Allowed
+                {
+                    last.detail.push_str(API_REACHED);
+                }
             }
         }
         if ran(ib) {
@@ -2216,9 +2305,26 @@ pub async fn probe_pods(
                 )
             }
         } else {
+            // What was seen instead, for whoever reads why: the launcher's
+            // word of the workload's end and the container's end in the
+            // pod's status.
+            let word = match run.and_then(|r| r.ended) {
+                Some((Some(code), _)) => format!("the workload ended with {code}"),
+                Some((None, Some(signal))) => format!("the workload was ended by signal {signal}"),
+                Some((None, None)) => "the workload ended".to_owned(),
+                None => "the launcher said nothing of the workload's end".to_owned(),
+            };
+            let status = match run.and_then(|r| r.terminated.as_ref()) {
+                Some(t) => format!(
+                    "the pod's status shows its container ended with {} (`{}`)",
+                    t.code,
+                    crate::remote::link::brief(&t.reason, 32)
+                ),
+                None => "the pod's status did not show its container's end".to_owned(),
+            };
             (
                 ProbeOutcome::NotAttempted,
-                "the probe gave no answer".to_owned(),
+                format!("the probe gave no answer: {word}; {status}"),
             )
         };
         found.attempts.push(check(
@@ -2365,9 +2471,33 @@ pub fn process_limit(found: &PodFindings) -> String {
 /// The reason a column is derived for: pods outlive the Hub.
 pub const LASTING: &str = "pods are the cluster's, and their rows are in the database";
 
-/// Why `survives_hub_restart` is not established for builds.
-pub const BUILDS_DO_NOT_LAST: &str = "a build is one call of the Hub: a Hub that starts anew \
-     ends the pods a build left, discards its tree, and builds again when it is asked";
+/// What `survives_hub_restart` is derived from for builds, as the other
+/// kinds derive it: the workload is not the Hub's child. It says in the
+/// same sentence what a Hub that starts anew does with a build, which is
+/// not to continue it: the deployment fails cleanly and can be repeated.
+pub const BUILDS_ARE_THE_CLUSTERS: &str = "a build's pods are the cluster's, not children of \
+     the Hub; the build itself is one call of the Hub and is not continued: a Hub that starts \
+     anew ends the pods a build left and discards its tree, the deployment fails, and it can \
+     be repeated";
+
+/// What `survives_hub_restart` is derived from for runs (C36, C34): a
+/// run's pod is the cluster's, so a Hub that stops does not end it.
+/// Before piece 6.3-B a run has no moving deadline: one whose holder is
+/// lost is `may_still_run`, is not retried by itself, and is taken over
+/// when its agent answers a new holder. That is the column's meaning on
+/// every kind (the workload outlives the Hub), so it is derived as for
+/// instances. Pending would also keep the Hub probing again for ever
+/// (what the first cluster showed).
+///
+/// **Piece 6.2-A**, which makes the first run pod, must look at this
+/// again: the sentence says no run pod is made, and the test
+/// `runs_are_derived_only_while_the_kind_makes_no_run_pod` (kind.rs)
+/// fails once `run_status` answers.
+pub const RUNS_WOULD_BE: &str = "a run's pod is the cluster's, not a child of the Hub, and a \
+     Hub that stops does not end it: with no moving deadline before piece 6.3-B, a run whose \
+     holder is lost is `may_still_run`, is not retried by itself, and is taken over when its \
+     agent answers a new holder (C36). This version makes no pod for a run yet, and the kind \
+     refuses one itself";
 
 /// The protections that follow from what the probes found (§3), before
 /// the admission rules are looked at ([`with_admission`]).
@@ -2379,19 +2509,31 @@ pub fn protections(found: &PodFindings) -> Vec<ProtectionReport> {
             let column = |scope| fold(&found.attempts, probed(protection), scope);
             match protection {
                 Declared::SurvivesHubRestart => {
-                    // What follows from the rows follows for what has
-                    // rows that outlive the Hub: instances. A build
-                    // (piece 6.1-D3) does not: it is one call of the Hub,
-                    // and a Hub that starts anew ends the pods a build
-                    // left and discards its tree; the build is made
-                    // again. Runs are pods of a later piece (6.2-A).
+                    // What the column means on every kind is that the
+                    // workload is not the Hub's child (the `podman` and
+                    // `systemd` kinds derive it so for builds too), not
+                    // that a build goes on over a restart: on no kind
+                    // does it. Here a Hub that starts anew ends the pods
+                    // a build left and discards its tree (C71(3)); the
+                    // deployment failed and is made again. Runs are pods
+                    // of a later piece (6.2-A): the kind refuses one by
+                    // itself, and the column says what holds of a pod.
+                    // What the first cluster showed with the column
+                    // pending for runs: the Hub, which probes again
+                    // while a required protection has a pending column,
+                    // established anew for ever, six pods each time, and
+                    // announced that it refused every deployment.
                     ProtectionReport {
                         protection,
                         instances: Established::Derived {
                             from: LASTING.to_owned(),
                         },
-                        builds: Established::pending(BUILDS_DO_NOT_LAST),
-                        runs: Established::pending("the pods of runs are not made by this version"),
+                        builds: Established::Derived {
+                            from: BUILDS_ARE_THE_CLUSTERS.to_owned(),
+                        },
+                        runs: Established::Derived {
+                            from: RUNS_WOULD_BE.to_owned(),
+                        },
                     }
                 }
                 Declared::ResourceLimits => {
@@ -2639,6 +2781,9 @@ pub struct Protect {
     state: Mutex<State>,
     /// One establishment at a time.
     establishing: tokio::sync::Mutex<()>,
+    /// Whether this process looked for the check pods the process before
+    /// it left.
+    swept_own: std::sync::atomic::AtomicBool,
 }
 
 impl Protect {
@@ -2672,6 +2817,7 @@ impl Protect {
             admission_every: ADMISSION_EVERY,
             state: Mutex::new(State::default()),
             establishing: tokio::sync::Mutex::new(()),
+            swept_own: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2955,6 +3101,20 @@ impl Protect {
     /// open rows of builds hold.
     pub async fn establish(&self, held: &BTreeSet<u32>) {
         let _one = self.establishing.lock().await;
+        // Before a probe pod is made: what an interrupted start of this
+        // Hub left is deleted, so that the pods of this one have room.
+        if !self
+            .swept_own
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            match self.probes.sweep_own().await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(
+                    "{n} check pods that an earlier start of this Hub left were deleted"
+                ),
+                Err(e) => tracing::warn!("the check pods could not be looked for: {e}"),
+            }
+        }
         let adopted = self.state().adopted.take();
         let (admission, admission_attempts) = match self.admission_now().await {
             Some(found) => found,
@@ -3207,6 +3367,77 @@ impl KubeFacts {
     }
 }
 
+impl KubeFacts {
+    /// One object, or what stood in the way, naming `what`.
+    async fn read(&self, target: &str, what: &str) -> Result<Value, String> {
+        match self.client.get_object(target).await {
+            Ok(object) => Ok(object),
+            Err(ApiError::Refused {
+                refusal: Refusal::Forbidden,
+                ..
+            }) => Err(format!(
+                "the Hub's account may not read {what}: the chart gives `get` on it, by its \
+                 name, since the release whose `check` reads the volume's mount options \
+                 (`helm upgrade` with this chart gives it)"
+            )),
+            Err(e) => Err(format!("{what} could not be read: {e}")),
+        }
+    }
+
+    /// The persistent volume behind a claim, with its mount options.
+    async fn claim_volume(&self, namespace: &str, claim: &str) -> VolumeSeen {
+        let named = format!("{namespace}/{claim}");
+        let object = self
+            .read(
+                &format!("/api/v1/namespaces/{namespace}/persistentvolumeclaims/{claim}"),
+                &format!("the claim `{named}`"),
+            )
+            .await?;
+        let volume = object
+            .pointer("/spec/volumeName")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("the claim `{named}` is bound to no persistent volume"))?
+            .to_owned();
+        let object = self
+            .read(
+                &format!("/api/v1/persistentvolumes/{volume}"),
+                &format!("the persistent volume `{volume}`"),
+            )
+            .await?;
+        Ok(crate::backend::PersistentVolumeSeen {
+            claim: named,
+            volume,
+            options: volume_mount_options(&object),
+        })
+    }
+
+    /// The namespace and the claim of the Hub's own mount of the data
+    /// directory, read from the Hub's pod.
+    async fn own_claim(&self) -> Result<(String, String), String> {
+        let namespace = self.own_namespace().ok_or_else(|| {
+            "the Hub's own namespace is not known: the API is not reached as a pod reaches it"
+                .to_owned()
+        })?;
+        let pod = std::env::var("OPENSEAT_POD_NAME")
+            .ok()
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| "the Hub's own pod is not known by its name".to_owned())?;
+        let object = self
+            .read(
+                &format!("/api/v1/namespaces/{namespace}/pods/{pod}"),
+                &format!("the Hub's own pod `{namespace}/{pod}`"),
+            )
+            .await?;
+        let data_dir = self.layout.data_dir().to_string_lossy().into_owned();
+        let claim = claim_mounted_at(&object, &data_dir)
+            .ok_or_else(|| format!("the Hub's pod `{pod}` mounts no claim whole at {data_dir}"))?;
+        Ok((namespace, claim))
+    }
+}
+
 /// The first name server of a `resolv.conf`, on the port 53.
 pub fn name_server(resolv_conf: &str) -> Option<SocketAddr> {
     resolv_conf.lines().find_map(|line| {
@@ -3257,7 +3488,7 @@ impl Facts for KubeFacts {
                 spec_hash: String::new(),
                 image: self.settings.agent_image.clone(),
                 memory_bytes: super::probes::PROBE_MEMORY_BYTES,
-                cpu_millis: 500,
+                cpu_millis: super::probes::PROBE_CPU_MILLIS,
                 mounts: vec![
                     Mount::environment(&key, &self.layout.environment(&key)),
                     Mount::instance_log(id.as_str(), &log),
@@ -3384,6 +3615,19 @@ impl Facts for KubeFacts {
                 });
             }
             seen
+        })
+    }
+
+    fn volumes(&self) -> BoxFuture<'_, (VolumeSeen, VolumeSeen)> {
+        Box::pin(async move {
+            let content = self
+                .claim_volume(&self.settings.namespace, &self.settings.volume_claim)
+                .await;
+            let hub = match self.own_claim().await {
+                Ok((namespace, claim)) => self.claim_volume(&namespace, &claim).await,
+                Err(why) => Err(why),
+            };
+            (content, hub)
         })
     }
 
@@ -3559,7 +3803,7 @@ impl Examiner {
             // The tests' host pods have neither an image nor a profile.
             return Ok(plan);
         }
-        let Some((_, Some(image_id))) = known else {
+        let Some((reference, Some(image_id))) = known else {
             return Err(refusal(
                 reason::IMAGE_MISSING,
                 "no check pod has examined the instance's image on this backend, so its id \
@@ -3568,6 +3812,7 @@ impl Examiner {
             ));
         };
         plan.expected.image_id = Some(image_id);
+        plan.expected.image_digests = self.images.digests_of(&reference);
         self.expect_label(&mut plan.expected)
             .map_err(|why| refusal(reason::RUNTIME_UNAVAILABLE, why))?;
         Ok(plan)

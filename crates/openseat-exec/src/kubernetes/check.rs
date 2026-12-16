@@ -24,7 +24,7 @@ use super::protect::{
     Admission, DryRun, Examiner, NamespaceSeen, RightAnswer, Seen, not_askable, not_constrained,
     same_profile,
 };
-use crate::backend::{KindReport, ReportSection, SeenMount};
+use crate::backend::{KindReport, OperatorVolume, ReportSection, SeenMount};
 use crate::remote::machine::reason;
 use openseat_types::config::Protection;
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
@@ -746,5 +746,43 @@ pub async fn report(examiner: &Examiner, entry: &Entry<'_>) -> KindReport {
          Traefik): tested by `check` from the release that runs several replicas",
     );
     out.sections.push(later);
+    let (content, hub) = examiner.protect.facts().volumes().await;
+    out.operator_volume = Some(OperatorVolume {
+        content,
+        hub,
+        pod_rules: pod_rules(&examiner.protect.admission_attempts()),
+    });
     out
+}
+
+/// The two rules of a content pod that make a set-id file and a device
+/// node on the shared volume of no use in it, as this run's admission
+/// probes showed them (C72 (9)): no gain of privilege
+/// (`allowPrivilegeEscalation: false`, which sets `no_new_privs`, so that
+/// executing a set-id file gives no rights) and no added capability (the
+/// pod builder drops every capability, and the pod is compared field by
+/// field with what was sent, C28: without `CAP_MKNOD` no device node is
+/// made in a pod).
+pub fn pod_rules(attempts: &[ProbeCheck]) -> Result<(), String> {
+    for (case, rule) in [
+        ("privilege-escalation", "no gain of privilege"),
+        ("capability", "no added capability"),
+    ] {
+        let name = format!("admission-{case}");
+        match attempts.iter().find(|a| a.name == name) {
+            Some(a) if a.outcome == ProbeOutcome::Refused => {}
+            Some(a) => {
+                return Err(format!(
+                    "the admission rule \"{rule}\" was not shown in force by this run: {}",
+                    a.detail
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "the admission rule \"{rule}\" was not probed in this run"
+                ));
+            }
+        }
+    }
+    Ok(())
 }

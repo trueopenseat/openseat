@@ -1,0 +1,117 @@
+{
+  "_what": "The `image` and `imageID` fields of container statuses, as a one-node k3s v1.37.3 (containerd 2.3.7) wrote them for one-container pods (container `c`, pull policy IfNotPresent, command `/bin/true`), in the order given (piece 6.1-H, decision on C58). Each case used an image of its own content, so that no name of another case stood for the same image. Only these fields were recorded.",
+  "cases": [
+    {
+      "name": "imported_with_a_tag_and_named_by_digest",
+      "_what": "Built locally, imported into the node's containerd (`ctr images import`) as `:t`, then also named by its manifest digest; the pod named the digest.",
+      "spec_image": "localhost/h6-c58/a@sha256:18a04cd1393d775eef9deed761c9440b8c1106cbed88b315d68dcb7249286623",
+      "config_digest": "sha256:e5117b95893adf0a3908eda63fe5051f2fb1eecee21dcef96819b150a3584b5f",
+      "status": {
+        "containerStatuses": [
+          {
+            "name": "c",
+            "image": "localhost/h6-c58/a:t",
+            "imageID": "localhost/h6-c58/a@sha256:18a04cd1393d775eef9deed761c9440b8c1106cbed88b315d68dcb7249286623"
+          }
+        ]
+      },
+      "image_is": "tag"
+    },
+    {
+      "name": "imported_and_the_tag_removed",
+      "_what": "The same steps, and the tag removed again (`ctr images rm <name>:t`) before the pod was made.",
+      "spec_image": "localhost/h6-c58/b@sha256:c97b0b279681b8f2d07e3064218762c33ef7acda4989318131ec2e83a669715a",
+      "config_digest": "sha256:c6ae449adcc27850d10d011e19fa9d55b7441e44e578bd2c35a63e4460ff9936",
+      "status": {
+        "containerStatuses": [
+          {
+            "name": "c",
+            "image": "sha256:c6ae449adcc27850d10d011e19fa9d55b7441e44e578bd2c35a63e4460ff9936",
+            "imageID": "localhost/h6-c58/b@sha256:c97b0b279681b8f2d07e3064218762c33ef7acda4989318131ec2e83a669715a"
+          }
+        ]
+      },
+      "image_is": "id"
+    },
+    {
+      "name": "pulled_by_a_platform_digest",
+      "_what": "A public image the node did not hold, named by the digest of its amd64 manifest.",
+      "spec_image": "docker.io/library/alpine@sha256:b58899f069c47216f6002a6850143dc6fae0d35eb8b0df9300bbe6327b9c2171",
+      "config_digest": "sha256:83b2b6703a620bf2e001ab57f7adc414d891787b3c59859b1b62909e48dd2242",
+      "status": {
+        "containerStatuses": [
+          {
+            "name": "c",
+            "image": "sha256:83b2b6703a620bf2e001ab57f7adc414d891787b3c59859b1b62909e48dd2242",
+            "imageID": "docker.io/library/alpine@sha256:b58899f069c47216f6002a6850143dc6fae0d35eb8b0df9300bbe6327b9c2171"
+          }
+        ]
+      },
+      "image_is": "id"
+    },
+    {
+      "name": "pulled_by_an_index_digest",
+      "_what": "Another public image the node did not hold, named by the digest of its index.",
+      "spec_image": "docker.io/library/alpine@sha256:de0eb0b3f2a47ba1eb89389859a9bd88b28e82f5826b6969ad604979713c2d4f",
+      "config_digest": "sha256:802c91d5298192c0f3a08101aeb5f9ade2992e22c9e27fa8b88eab82602550d0",
+      "status": {
+        "containerStatuses": [
+          {
+            "name": "c",
+            "image": "sha256:802c91d5298192c0f3a08101aeb5f9ade2992e22c9e27fa8b88eab82602550d0",
+            "imageID": "docker.io/library/alpine@sha256:de0eb0b3f2a47ba1eb89389859a9bd88b28e82f5826b6969ad604979713c2d4f"
+          }
+        ]
+      },
+      "image_is": "id"
+    },
+    {
+      "name": "pulled_by_a_platform_digest_after_its_index",
+      "_what": "The image of the case before, named by the digest of its amd64 manifest once the node held it by the index's: `imageID` is the index's digest.",
+      "spec_image": "docker.io/library/alpine@sha256:fd032399cd767f310a1d1274e81cab9f0fd8a49b3589eba2c3420228cd45b6a7",
+      "config_digest": "sha256:802c91d5298192c0f3a08101aeb5f9ade2992e22c9e27fa8b88eab82602550d0",
+      "status": {
+        "containerStatuses": [
+          {
+            "name": "c",
+            "image": "sha256:802c91d5298192c0f3a08101aeb5f9ade2992e22c9e27fa8b88eab82602550d0",
+            "imageID": "docker.io/library/alpine@sha256:de0eb0b3f2a47ba1eb89389859a9bd88b28e82f5826b6969ad604979713c2d4f"
+          }
+        ]
+      },
+      "image_is": "id"
+    },
+    {
+      "name": "pulled_by_a_tag",
+      "_what": "A third public image, named by a tag by a pod that is not the Hub's.",
+      "spec_image": "docker.io/library/busybox:1.35.0",
+      "config_digest": "sha256:95f45f955052d6485b34fb167a1b938e3dd684b4fc43115a77faf23593d4c513",
+      "status": {
+        "containerStatuses": [
+          {
+            "name": "c",
+            "image": "docker.io/library/busybox:1.35.0",
+            "imageID": "docker.io/library/busybox@sha256:98ad9d1a2be345201bb0709b0d38655eb1b370145c7d94ca1fe9c421f76e245a"
+          }
+        ]
+      },
+      "image_is": "tag"
+    },
+    {
+      "name": "pulled_by_a_tag_and_then_named_by_digest",
+      "_what": "The image of the case before, named by the digest of its amd64 manifest while the node held the tag another pod had pulled: the status names the tag, and `imageID` the digest the pod named.",
+      "spec_image": "docker.io/library/busybox@sha256:584c3aa5ea2787155c186d156a85c380db220a8c886c01aac511b99880290010",
+      "config_digest": "sha256:95f45f955052d6485b34fb167a1b938e3dd684b4fc43115a77faf23593d4c513",
+      "status": {
+        "containerStatuses": [
+          {
+            "name": "c",
+            "image": "docker.io/library/busybox:1.35.0",
+            "imageID": "docker.io/library/busybox@sha256:584c3aa5ea2787155c186d156a85c380db220a8c886c01aac511b99880290010"
+          }
+        ]
+      },
+      "image_is": "tag"
+    }
+  ]
+}

@@ -8,7 +8,7 @@
 
 use super::authority::{Authorities, HubCredentials};
 use super::cluster::{
-    Cluster, ClusterError, Expected, LABEL_BACKEND, LABEL_INSTALLATION, LABEL_INSTANCE,
+    Cluster, ClusterError, Expected, ImageSeen, LABEL_BACKEND, LABEL_INSTALLATION, LABEL_INSTANCE,
     LABEL_OWNER, Pod, PodFailure, PodPlan, Sent, Waiting,
 };
 use super::link::{
@@ -225,6 +225,16 @@ pub struct SweepStart {
     /// The UIDs of the pods the operator chose to leave: never deleted
     /// for having no row.
     pub left: Vec<String>,
+    /// The database is new to this backend: it has never recorded a mark
+    /// of a stop or a word of the operator for it, and holds no row of it
+    /// (instances, builds, maintenance and runs are all rows), closed ones
+    /// included. No Hub before this one ran the backend on it, so there
+    /// is no clean stop to record; the gate opens when the first complete
+    /// list holds no pod of the installation at all (a check pod aside,
+    /// which has no row by design). Any such pod keeps it shut as without
+    /// a mark: a restored backup that holds rows is not new, and one that
+    /// holds none is still shut by the pods started since it was taken.
+    pub fresh: bool,
 }
 
 /// A pod with the Hub's labels and no row.
@@ -394,6 +404,10 @@ pub struct LinkStatus {
     /// sorted): in its `report`, or in its answer to a change of them.
     /// `None` for an agent that does not say.
     pub attested: Option<Vec<String>>,
+    /// C58: the node names the application's image by a tag, and the pod
+    /// still runs the image it was sent with by digest: it is kept, and
+    /// this says so. Set at the start or the last comparison of the pod.
+    pub image_warning: Option<String>,
 }
 
 #[derive(Default)]
@@ -415,6 +429,8 @@ struct ConnState {
     /// Since when the pod's status has named no image for its
     /// application at a reconnection (C58); `None` once it named one.
     image_unnamed_since: Option<Instant>,
+    /// What [`LinkStatus::image_warning`] shows.
+    image_warning: Option<String>,
 }
 
 struct Conn {
@@ -524,6 +540,43 @@ struct Shared {
     #[cfg_attr(not(feature = "host-pod"), allow(dead_code))]
     crash: Mutex<Option<CrashPoint>>,
     log_file: Box<dyn Fn(&InstanceId) -> PathBuf + Send + Sync>,
+}
+
+/// The types of streams the agent of a pod of `kind` may open by itself
+/// (§4 "Messages"): a build's connections to the package proxy, and
+/// nothing for any other pod.
+///
+/// What the first cluster showed: no type was named for any pod, so the
+/// Hub refused every `proxy` stream of a build's agent, and the first
+/// build in a real pod downloaded nothing ("tunnel error: unexpected end
+/// of file").
+pub fn stream_types_of(kind: RemoteKind) -> Vec<String> {
+    match kind {
+        RemoteKind::Build => vec!["proxy".to_owned()],
+        RemoteKind::Instance | RemoteKind::Run | RemoteKind::Maintenance => Vec::new(),
+    }
+}
+
+/// What a connection to the agent of `row`'s pod is made with, shown
+/// `identity`: the pod's address, the fingerprint it is pinned to or the
+/// one-time value of its first connection, the holder's epoch, and the
+/// types of streams its agent may open ([`stream_types_of`]).
+pub fn link_params(
+    row: &RemoteInstance,
+    identity: Arc<super::authority::HubIdentity>,
+) -> std::result::Result<LinkParams, LinkError> {
+    let addr = row
+        .address
+        .as_deref()
+        .and_then(parse_addr)
+        .ok_or_else(|| LinkError::Unreachable("the pod has no address yet".into()))?;
+    let mut p = LinkParams::new(addr, identity, row.id.as_str(), row.owner_epoch as u64);
+    match &row.cert_fingerprint {
+        Some(fp) => p.pin = Some(fp.clone()),
+        None => p.nonce = Some(row.nonce.clone()),
+    }
+    p.stream_types = stream_types_of(row.kind);
+    Ok(p)
 }
 
 /// The streams the agents of a machine's pods open by themselves
@@ -673,6 +726,7 @@ impl Remote {
             generation: st.generation,
             signal_refused: st.signal_refused.clone(),
             attested: lock(&self.sh.attested).get(id.as_str()).cloned(),
+            image_warning: st.image_warning.clone(),
         })
     }
 
@@ -1094,21 +1148,11 @@ impl Shared {
     }
 
     fn params(&self, row: &RemoteInstance) -> std::result::Result<LinkParams, LinkError> {
-        let addr = row
-            .address
-            .as_deref()
-            .and_then(parse_addr)
-            .ok_or_else(|| LinkError::Unreachable("the pod has no address yet".into()))?;
         let identity = self
             .creds
             .issue()
             .map_err(|e| LinkError::Protocol(e.to_string()))?;
-        let mut p = LinkParams::new(addr, identity, row.id.as_str(), row.owner_epoch as u64);
-        match &row.cert_fingerprint {
-            Some(fp) => p.pin = Some(fp.clone()),
-            None => p.nonce = Some(row.nonce.clone()),
-        }
-        Ok(p)
+        link_params(row, identity)
     }
 
     /// One attempt to connect, with what follows an accepted connection.
@@ -1167,7 +1211,21 @@ impl Shared {
                     Some(reason) => Err(reason),
                     None => match self.compare_again(row, &link).await {
                         Compared::Same => {
-                            lock(&conn.state).image_unnamed_since = None;
+                            let mut st = lock(&conn.state);
+                            st.image_unnamed_since = None;
+                            st.image_warning = None;
+                            Ok(())
+                        }
+                        // C58: a tag the node came to hold is no other
+                        // image for a pod whose spec still names the
+                        // image by digest: kept, with a warning.
+                        Compared::SameByTag(warning) => {
+                            if lock(&conn.state).image_warning.as_deref() != Some(&warning) {
+                                tracing::warn!(instance = %row.id, "{warning}");
+                            }
+                            let mut st = lock(&conn.state);
+                            st.image_unnamed_since = None;
+                            st.image_warning = Some(warning);
                             Ok(())
                         }
                         Compared::Differs(reason) => Err(reason),
@@ -1556,15 +1614,14 @@ impl Shared {
                     // the connection is not used, and it is asked again,
                     // as a start waits for it, and no longer than a start
                     // does.
-                    None => match sent.expected.image_changed(pod.image_id.as_deref()) {
-                        Some(d) => Compared::Differs(why(reason::IMAGE_CHANGED, d)),
-                        None if sent.expected.image_id.is_some()
-                            && pod.image_id.is_none()
-                            && pod.terminated.is_none() =>
-                        {
-                            Compared::ImageUnnamed
-                        }
-                        None => Compared::Same,
+                    // A tag in the status is no other image while the
+                    // spec names the image by digest as it was sent,
+                    // which `differs_from` has just shown.
+                    None => match sent.expected.image_running(&pod) {
+                        ImageSeen::Changed(d) => Compared::Differs(why(reason::IMAGE_CHANGED, d)),
+                        ImageSeen::ByTag(warning) => Compared::SameByTag(warning),
+                        ImageSeen::Unnamed if pod.terminated.is_none() => Compared::ImageUnnamed,
+                        ImageSeen::Unnamed | ImageSeen::Same => Compared::Same,
                     },
                 }
             }
@@ -2128,6 +2185,9 @@ enum Compared {
     Gone,
     /// The pod's status names no image for its application (C58).
     ImageUnnamed,
+    /// As `Same`, and the node names the image by a tag (C58): the
+    /// warning to show.
+    SameByTag(String),
 }
 
 enum TrustError {
@@ -2598,8 +2658,7 @@ impl Remote {
                 // C58: an application whose image the node has not named
                 // yet is waited for, as a pod that cannot be read is.
                 Ok(Some(p))
-                    if sent.expected.image_id.is_some()
-                        && p.image_id.is_none()
+                    if sent.expected.image_at_start(&p) == ImageSeen::Unnamed
                         && p.terminated.is_none()
                         && tokio::time::Instant::now() < deadline =>
                 {
@@ -2608,18 +2667,23 @@ impl Remote {
                 }
                 Ok(Some(p)) => differs_from(sh.cluster.as_ref(), &p, Some(&uid), &sent)
                     .map(|d| (reason::POD_MUTATED, d))
-                    .or_else(|| {
-                        sent.expected
-                            .image_changed(p.image_id.as_deref())
-                            .map(|d| (reason::IMAGE_CHANGED, d))
-                    })
-                    .or_else(|| {
-                        (sent.expected.image_id.is_some() && p.image_id.is_none()).then(|| {
-                            (
-                                reason::RUNTIME_UNAVAILABLE,
-                                "the node did not say which image the application runs".to_owned(),
-                            )
-                        })
+                    .or_else(|| match sent.expected.image_at_start(&p) {
+                        ImageSeen::Same => None,
+                        // The examined image by a digest it was examined
+                        // by, which the node names by a tag: started, with
+                        // the warning shown.
+                        ImageSeen::ByTag(warning) => {
+                            tracing::warn!(instance = %id, "{warning}");
+                            if let Some(c) = sh.conn(&id) {
+                                lock(&c.state).image_warning = Some(warning);
+                            }
+                            None
+                        }
+                        ImageSeen::Changed(d) => Some((reason::IMAGE_CHANGED, d)),
+                        ImageSeen::Unnamed => Some((
+                            reason::RUNTIME_UNAVAILABLE,
+                            "the node did not say which image the application runs".to_owned(),
+                        )),
                     }),
                 Ok(None) => Some((reason::POD_GONE, "the pod disappeared".to_owned())),
                 Err(_) if tokio::time::Instant::now() < deadline => {
@@ -3173,8 +3237,23 @@ impl Shared {
         // and a Hub started right after it would shut the gate over them.
         // Such a pod is going whatever the gate says.
         let listed: Vec<Pod> = pods.values().filter(|p| !p.deleting).cloned().collect();
-        let unknown = unknown_pods(&listed, all, &start.left);
-        let why = if !start.clean_stop && !start.allowed {
+        let mut unknown = unknown_pods(&listed, all, &start.left);
+        // A new database held no row at the start, so a row now is one
+        // this process made, and every other pod of the installation was
+        // there before it: such a pod counts, also one the cluster is
+        // deleting.
+        let all_pods: Vec<Pod> = pods.values().cloned().collect();
+        let before = unknown_pods(&all_pods, all, &[]);
+        let new_and_empty = start.fresh && before.is_empty();
+        let why = if !start.clean_stop && !start.allowed && start.fresh && !new_and_empty {
+            unknown = before;
+            Some(
+                "the database is new to this backend and the first complete list after the \
+                 start held pods with this Hub's labels: a database put in place of another \
+                 lacks the rows of pods that run"
+                    .to_owned(),
+            )
+        } else if !start.clean_stop && !start.allowed && !new_and_empty {
             Some(
                 "the database does not record the clean stop of the Hub that ran before this \
                  one: it may be a restored or copied database, which lacks the rows of pods \
