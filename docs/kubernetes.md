@@ -684,7 +684,8 @@ backend entry; for another name the chart writes the key. The same goes for
 
 A Hub with an entry of kind `kubernetes` starts, inside the cluster: it
 reaches the API as its pod does, with its service account, and refuses to
-start anywhere else. This release builds the kind for **services** only.
+start anywhere else. This release builds the kind for **services** and **runs**
+(scheduled and one-off jobs).
 Its tests use a stand-in whose pods are processes of one host; on a real
 cluster the Hub has started and established its protections, and no
 application has been published yet ("What a first cluster showed").
@@ -698,7 +699,7 @@ application has been published yet ("What a first cluster showed").
     (`OOMKilled`) among it; what the agent says is never taken for an
     exit. Readiness probes and requests go through the agent, and the log
     is read from the volume.
-*   **Not yet.** Runs are refused.
+*   **Runs** are pods as well, of kind `run` (see [runs](#runs) below).
 *   **`openseat-hub check`** examines the backend from the Hub's pod; see
     [what `check` examines](#what-check-examines) below.
 *   **Protections** are established with probe pods and dry runs; see
@@ -724,6 +725,66 @@ application has been published yet ("What a first cluster showed").
     is refused with `node.at_capacity`, and so is a removal that needs a
     maintenance pod; the removal is tried again by the housekeeping. A
     pod that was deleted and is still there counts until it is gone.
+
+### Runs
+
+A run is one pod of kind `run`, started as an instance is: the row
+first, then the pod, the comparison of what was admitted and the agent.
+What differs:
+
+*   **Directories.** A run writes in `runs/<run>/work` (a copy of its
+    bundle, with the parameters in `.openseat-params.json`) and
+    `runs/<run>/output`, on the shared volume; the agent's log of the run
+    is in `logs/runs/<instance>`. Each attempt of the runner is a run of
+    its own and so has a directory of its own: a retry never sees what an
+    earlier attempt left. A start of the same run again (one the Hub
+    queued again because it was never started) first ends the pods of
+    the earlier start and removes its directories; while one of those
+    pods is still shown, the start waits. `runs/<run>/attempt` names the
+    start that made the directories, and removing an earlier start never
+    removes what a later one made.
+*   **Ending.** The exit code and a memory kill (`OOMKilled`) are read
+    from the pod's status, never from the agent. On a real cluster a
+    memory kill was seen as a plain `Failed` with exit code 137 rather
+    than `OOMKilled`; such a run is shown as failed with code 137, not as
+    a memory kill. A pod the cluster evicts for its own limits (its
+    storage) is a failed run, not a memory kill. The Hub ends a run at
+    its time limit by its own clock, counted from the application's
+    start as the cluster shows it, and at its startup time-out counted
+    from when the pod was asked for, so a pull that hangs ends the run
+    as having failed to start. The reason is written in the run's row
+    before the pod is deleted, so a Hub that starts anew sees why it
+    ended. The run is shown as running until the cluster shows its pod
+    gone: a pod that is still being deleted, or is on a node that does
+    not answer, may still write, and the run is not started again beside
+    it.
+*   **Backstop.** Each run pod carries `activeDeadlineSeconds` of the
+    run's time limit, the startup time-out and one minute. It is a
+    backstop for a Hub that is gone, not the time limit: the cluster
+    counts from when the pod was scheduled, so it is late by the time
+    the image took to pull. A run whose pod the cluster ended so is shown
+    as timed out, unless the application had ended by itself before:
+    the agent keeps the pod running after the application, and the
+    application's own end is the run's.
+*   **Output.** At the end the agent in the pod lists the output, makes
+    it the volume group's to read and refuses links, devices and the
+    like; if the agent does not answer, a maintenance pod does the same
+    (`finish-run`), once the run's pod is shown gone, in the run's place
+    in `max_instances`. The Hub then moves the output aside, copies it with
+    the limits of `[limits]` (`output_size`, `output_files`), compares
+    its copy with the agent's list where there is one, and keeps the
+    copy. Output over a limit is refused, as on the other kinds.
+*   **Results.** The end of a run is written in its row and in
+    `runs/<run>/finished.json`; asking again gives the same result.
+    Removing a run removes `runs/<run>`; its row stays until the
+    housekeeping deletes closed rows a week after they closed.
+*   **A Hub that restarts.** A run is never started twice: a run whose
+    row exists but whose pod was not yet asked for is shown as not
+    started and is queued again; one whose pod was asked for is the
+    cluster's, and the new Hub takes it over.
+*   **Not done.** A run's deadline does not move while it runs (the
+    kind does not offer it), and the log is copied to the run's log when
+    the Hub looks at the run, not followed.
 
 ### The protections, and how they are established
 
@@ -807,7 +868,7 @@ What each protection rests on:
 | `peer_isolation` | The certificate. The Hub, offered another pod's agent as an instance's, refuses it; and each pod speaks to another pod's agent in plain text, without the Hub's certificate, and must be answered nothing (a TLS alert, or a closed connection). A pod that cannot even connect to the agent, while the Hub is connected to it, was refused before the certificate. |
 | `network_policy` | A pod with the network connects to the cluster's name service (the control); a pod without it cannot. No pod connects to a listener of the Hub's own, to another pod's agent, to the cluster's API, or into a range the policy excludes. |
 | `resource_limits` | A workload that takes twice its memory is ended (tried). The container's control group has a CPU quota (read from `cpu.max`, not tried; none is **missing**, one that cannot be read is said). Always **partial**: the number of processes is bounded only by the node's own setting, which the Hub cannot read and a pod cannot set; the reason says how many processes a probe held. |
-| `survives_hub_restart` | Not tried: it follows for instances from their rows, and for builds from what their pods are, the cluster's and not children of the Hub, as on the `podman` and `systemd` kinds. A build itself is one call of the Hub and is **not continued** over a restart: the Hub that starts anew ends the pods a build left and removes its tree, the deployment has failed, and it can be repeated. Derived for runs as well: this release makes no run as a pod, and one would be the cluster's like the rest (a column left pending would have the Hub probe again without end). |
+| `survives_hub_restart` | Not tried: it follows for instances from their rows, and for builds from what their pods are, the cluster's and not children of the Hub, as on the `podman` and `systemd` kinds. A build itself is one call of the Hub and is **not continued** over a restart: the Hub that starts anew ends the pods a build left and removes its tree, the deployment has failed, and it can be repeated. Derived for runs as well: a run's pod is the cluster's and not a child of the Hub. A Hub that starts anew takes the run over from its row and its pod and reads its end from the pod's status; until the Hub's own sweep of runs is finished (piece 6.3-B) a run that outlived the Hub is shown as `may_still_run`, and the run's backstop (`activeDeadlineSeconds`) ends its pod if no Hub comes back. |
 
 A protection is **present** when every attempt on it was refused,
 **missing** when one succeeded, and **pending** when one could not be

@@ -575,30 +575,24 @@ async fn connect_app(path: &std::path::Path) -> std::io::Result<UnixStream> {
 
 /// `finish`: the finishing checks of a tree this pod has mounted (§5
 /// "Finishing a build or a run", C30). The Hub asks only after the
-/// cluster reported the application's container as terminated (C31). Of
-/// `what`, an `environment` is built here; a `run`'s output is a later
-/// piece's.
+/// cluster reported the application's container as terminated (C31).
 ///
 /// ```text
 /// finish   { what: "environment", path, remove: [name...], max_bytes, max_entries, max_depth }
-/// finished { re, entries, directories, files, links, bytes, depth }
+/// finish   { what: "run", path, max_bytes, max_entries, max_depth }
+/// finished { re, entries, directories, files, links, bytes, depth [, listed, list: [{path, size}...]] }
 /// error    { re, code: "agent.finish_failed", message, refusal: "content" | "limit" | "io" | "no_space" }
 /// ```
+///
+/// A run's answer lists its files with their sizes when the list fits in
+/// a frame ([`RUN_LIST_MOST`]); `listed` says whether it does. Without
+/// it the Hub compares the counts only.
 async fn handle_finish(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
     use openseat_shim::finish;
     let bad = |why: &str| ctx.err(ERR_BAD_MESSAGE, why, id);
-    match str_of(m, "what").and_then(finish::What::parse) {
-        Some(finish::What::Environment) => {}
-        Some(finish::What::Run) => {
-            ctx.err(
-                ERR_FINISH_FAILED,
-                "`finish` of a run's output is not supported by this agent",
-                id,
-            );
-            return;
-        }
-        None => return bad("`what` is `environment` or `run`"),
-    }
+    let Some(what) = str_of(m, "what").and_then(finish::What::parse) else {
+        return bad("`what` is `environment` or `run`");
+    };
     let Some(path) = str_of(m, "path").filter(|p| p.starts_with('/')) else {
         return bad("`path` is an absolute path");
     };
@@ -623,6 +617,9 @@ async fn handle_finish(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
             _ => return bad("`remove` is a list of single names"),
         }
     }
+    if what == finish::What::Run && !remove.is_empty() {
+        return bad("a run's output has nothing to remove");
+    }
     let limits = openseat_shim::Limits {
         max_bytes,
         max_entries,
@@ -640,8 +637,11 @@ async fn handle_finish(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
         })?;
         let names: Vec<&std::ffi::OsStr> =
             remove.iter().map(std::ffi::OsString::as_os_str).collect();
-        finish::finish_shared(top.as_fd(), &names, limits)
-            .map_err(|refusal| (refusal.to_string(), finish::code(refusal.kind)))
+        match what {
+            finish::What::Environment => finish::finish_shared(top.as_fd(), &names, limits),
+            finish::What::Run => finish::finish_run_shared(top.as_fd(), limits),
+        }
+        .map_err(|refusal| (refusal.to_string(), finish::code(refusal.kind)))
     })
     .await;
     match done {
@@ -649,6 +649,13 @@ async fn handle_finish(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
             let mut v = crate::maintain::done_json(&done);
             v["type"] = json!("finished");
             v["re"] = json!(id);
+            if what == finish::What::Run {
+                let list = run_list(&done.files);
+                v["listed"] = json!(list.is_some());
+                if let Some(list) = list {
+                    v["list"] = list;
+                }
+            }
             ctx.send(v);
         }
         Ok(Err((message, refusal))) => {
@@ -658,6 +665,26 @@ async fn handle_finish(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
         }
         Err(_) => ctx.err(ERR_FINISH_FAILED, "the finishing did not end", id),
     }
+}
+
+/// The most bytes a run's list of files takes in an answer, well within
+/// a frame ([`proto::MAX_FRAME`]).
+pub const RUN_LIST_MOST: usize = 768 * 1024;
+
+/// A run's files with their sizes, as the answer carries them; `None`
+/// when they would take more than [`RUN_LIST_MOST`].
+fn run_list(files: &[openseat_shim::walk::FileEntry]) -> Option<Value> {
+    let mut size = 0usize;
+    let mut list = Vec::with_capacity(files.len());
+    for file in files {
+        // The path's text with its escapes at worst, and the number.
+        size = size.saturating_add(file.path.len() * 6 + 40);
+        if size > RUN_LIST_MOST {
+            return None;
+        }
+        list.push(json!({ "path": file.path, "size": file.size }));
+    }
+    Some(Value::Array(list))
 }
 
 async fn handle_env(ctx: &Arc<Ctx>, id: u64, m: &Msg) {

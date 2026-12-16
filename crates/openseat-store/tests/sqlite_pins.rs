@@ -314,8 +314,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/remote.rs",
-        20,
-        "2eb31dc3c2ff5e04a6792003a0f538f629eb554633a3fc1b9510e66f1ebcc6d3",
+        23,
+        "f160b549b56a46dfaaf4dd3c9679cc315d07e39d76af1df5b476e723b43aa610",
     ),
     (
         "src/sqlite/reviews.rs",

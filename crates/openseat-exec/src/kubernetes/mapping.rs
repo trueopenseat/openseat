@@ -300,6 +300,11 @@ pub fn pod_of(object: &Value, agent_port: u16) -> Option<Pod> {
             reason: text(t, "/reason").unwrap_or("").to_owned(),
             finished_ms: text(t, "/finishedAt").and_then(time_ms).unwrap_or(0),
         });
+    let app_started_ms = app
+        .and_then(|s| {
+            text(s, "/state/running/startedAt").or_else(|| text(s, "/state/terminated/startedAt"))
+        })
+        .and_then(time_ms);
     let image_id = app
         .and_then(|s| text(s, "/image"))
         .filter(|id| {
@@ -354,6 +359,7 @@ pub fn pod_of(object: &Value, agent_port: u16) -> Option<Pod> {
         agent_running: status_of(CONTAINER_AGENT)
             .is_some_and(|s| s.pointer("/state/running").is_some_and(Value::is_object)),
         terminated,
+        app_started_ms,
         shape: PodShape {
             containers,
             volumes: names(object, "/spec/volumes"),
