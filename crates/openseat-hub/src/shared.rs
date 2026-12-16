@@ -819,9 +819,25 @@ fn cluster_mark() -> Option<String> {
     if std::env::var_os("KUBERNETES_SERVICE_HOST").is_some_and(|v| !v.is_empty()) {
         return Some("KUBERNETES_SERVICE_HOST".to_owned());
     }
-    Path::new("/var/run/secrets/kubernetes.io/serviceaccount/token")
+    service_account_token()
         .exists()
         .then(|| "the service account's token".to_owned())
+}
+
+/// The variable that puts the service account's token elsewhere, for the
+/// tests: a test runner that is itself a pod has the token, and the Hubs
+/// it starts must not take it for their own. Read only in builds for
+/// development and tests (`debug_assertions`, as `cargo test` builds the
+/// binary, or the feature `test-hooks`), never in a release build.
+pub const TOKEN_VARIABLE: &str = "OPENSEAT_TEST_SERVICE_ACCOUNT_TOKEN";
+
+/// Where the kubelet mounts a service account's token.
+fn service_account_token() -> std::path::PathBuf {
+    #[cfg(any(feature = "test-hooks", debug_assertions))]
+    if let Some(path) = std::env::var_os(TOKEN_VARIABLE) {
+        return path.into();
+    }
+    "/var/run/secrets/kubernetes.io/serviceaccount/token".into()
 }
 
 /// The database's path with its directory's symbolic links, `.` and `..`

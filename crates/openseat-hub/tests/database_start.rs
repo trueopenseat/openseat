@@ -67,6 +67,7 @@ fn scratch() -> tempfile::TempDir {
 /// variable but those given.
 fn hub(config: &Path, args: &[&str], variables: &[(&str, &str)]) -> Command {
     let mut command = Command::new(common::hub_binary());
+    common::outside_a_cluster(&mut command);
     command.args(args).arg("--config").arg(config);
     for name in PG_VARIABLES {
         command.env_remove(name);
@@ -298,6 +299,19 @@ fn a_hub_on_sqlite_in_a_cluster_without_its_pod_refuses_unless_the_risk_is_accep
         all.contains("kubernetes.accept_shared_volume_risk = true"),
         "{all}"
     );
+    // The service account's token alone is the same mark.
+    let token = dir.path().join("token");
+    std::fs::write(&token, "not a token").unwrap();
+    let all = refused(hub(
+        &config,
+        &["serve"],
+        &[(
+            "OPENSEAT_TEST_SERVICE_ACCOUNT_TOKEN",
+            token.to_str().unwrap(),
+        )],
+    ));
+    assert!(all.contains("storage.database_unsupported"), "{all}");
+    assert!(all.contains("the service account's token"), "{all}");
     std::fs::write(
         &config,
         configuration(

@@ -48,6 +48,7 @@ fn small_environment(command: &mut Command, home: &str) {
         command.env("PATH", path);
     }
     command.env("HOME", home);
+    super::outside_a_cluster(command);
 }
 
 impl RunAs {
