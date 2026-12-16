@@ -2608,6 +2608,85 @@ async fn a_report_over_a_record_that_was_taken_is_a_problem() {
     assert!(lines(&report, ReportLevel::Problem).is_empty());
 }
 
+/// The pods of an establishment that made the memory probe.
+fn memory_pods(scripted: &Scripted) -> Vec<ProbePod> {
+    scripted
+        .world()
+        .opened
+        .iter()
+        .filter(|p| matches!(&p.work, Work::Probes(l) if l.iter().any(|w| w[0] == "memory")))
+        .cloned()
+        .collect()
+}
+
+fn memory_attempt(protect: &Protect) -> String {
+    let attempts = protect.attempts().unwrap();
+    let memory: Vec<_> = attempts
+        .iter()
+        .filter(|a| a.name == "instances-a-memory")
+        .collect();
+    assert_eq!(memory.len(), 1, "{memory:?}");
+    memory[0].detail.clone()
+}
+
+/// [6.1-H; C70, C71] The flake of the memory probe on a one-node k3s
+/// (containerd, cgroup v2): with `memory.oom.group` the kernel ends the
+/// container's every process, the launcher too, and containerd reports
+/// 137 with `Error`, not `OOMKilled`. That end is still not counted as
+/// the limit, and the probe is made again at once in a fresh pod, up to
+/// three in one establishment, each once the one before is shown gone
+/// and its id given back: two silent ends and an `OOMKilled` give the
+/// column the designed verdict; three silent ends leave it pending.
+#[tokio::test]
+async fn a_memory_probe_killed_whole_without_oomkilled_is_made_again() {
+    let mut world = World::sound();
+    world.memory_silent = 2;
+    let (scripted, protect) = established(world).await;
+    let reports = protect.protections();
+    let limits = report(&reports, Protection::ResourceLimits);
+    let Established::Partial { limit } = &limits.instances else {
+        panic!("{limits:?}");
+    };
+    assert!(limit.contains("the memory limit is enforced"), "{limit}");
+    assert!(protect.refusal().is_none(), "{:?}", protect.refusal());
+    let detail = memory_attempt(&protect);
+    assert!(detail.contains("attempt 3 of 3"), "{detail}");
+    let pods = memory_pods(&scripted);
+    assert_eq!(pods.len(), 3, "{pods:?}");
+    let ids: BTreeSet<_> = pods.iter().map(|p| p.id.clone()).collect();
+    assert_eq!(ids.len(), 3, "a fresh pod each time");
+    // Seven pods in all: the five of the establishment and two more.
+    assert_eq!(scripted.world().opened.len(), 7);
+    assert!(protect.claims().claims().await.unwrap().is_empty());
+
+    // Three silent ends: no answer, and the column waits.
+    let mut world = World::sound();
+    world.memory_silent = 3;
+    let (scripted, protect) = established(world).await;
+    let reports = protect.protections();
+    let limits = report(&reports, Protection::ResourceLimits);
+    let Established::Pending { reason } = &limits.instances else {
+        panic!("{limits:?}");
+    };
+    assert!(reason.contains("instances-a-memory"), "{reason}");
+    assert!(reason.contains("the probe gave no answer"), "{reason}");
+    assert!(reason.contains("137 (`Error`)"), "{reason}");
+    assert!(reason.contains("attempt 3 of 3"), "{reason}");
+    assert!(protect.refusal().is_some());
+    assert_eq!(memory_pods(&scripted).len(), 3);
+    assert!(protect.claims().claims().await.unwrap().is_empty());
+
+    // A pod not shown gone holds its id: no other is made.
+    let mut world = World::sound();
+    world.memory_silent = 1;
+    world.linger = true;
+    let (scripted, protect) = established(world).await;
+    assert_eq!(memory_pods(&scripted).len(), 1);
+    let detail = memory_attempt(&protect);
+    assert!(detail.contains("not shown gone"), "{detail}");
+    assert!(protect.refusal().is_some());
+}
+
 /// [Proof, 6.1-F; C70 (4)] What a start of content is refused with is a
 /// problem of `check`, in the words of the refusal, whatever
 /// `isolation.require` names: a column of the instances that is pending
