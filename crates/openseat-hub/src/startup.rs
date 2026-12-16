@@ -1922,8 +1922,10 @@ async fn start_janitor(app: &App) {
 /// What the janitor tells of the members it cleaned, where backends run
 /// their instances elsewhere (pods): the cleaning gave this member their
 /// pods' rows (C34), and this member adopts the instances among them,
-/// which its placement then keeps or stops, as a rejoin's (stage 6,
-/// piece 6.3-A). Nothing of the kind is kept by a clock of its own.
+/// which its placement then keeps or stops, as a rejoin's; and it takes
+/// over their running runs on those backends, whose pods' rows pass with
+/// the runs (stage 6, piece 6.3-A). Nothing of the kind is kept by a
+/// clock of its own.
 fn given_pods(app: &App) -> Option<openseat_deploy::janitor::AfterClean> {
     let backends: Vec<String> = kinds::entries(&app.config)
         .into_iter()
@@ -1933,63 +1935,136 @@ fn given_pods(app: &App) -> Option<openseat_deploy::janitor::AfterClean> {
     if backends.is_empty() {
         return None;
     }
-    let dispatcher = app.dispatcher.clone();
-    let deployer = app.deployer.clone();
-    let places = app.placing.is_some();
+    let given = Arc::new(GivenPods {
+        dispatcher: app.dispatcher.clone(),
+        deployer: app.deployer.clone(),
+        store: app.store.clone(),
+        sockets: app
+            .socket_backends
+            .iter()
+            .filter(|(name, _)| backends.contains(name))
+            .map(|(name, sockets)| (name.clone(), Arc::clone(sockets)))
+            .collect(),
+        backends,
+        places: app.placing.is_some(),
+    });
     let alone = Arc::new(tokio::sync::Mutex::new(()));
     Some(Arc::new(
         move |cleaned: Vec<openseat_store::model::NodeId>| {
-            let (dispatcher, deployer, backends) =
-                (dispatcher.clone(), deployer.clone(), backends.clone());
+            let given = Arc::clone(&given);
             let alone = Arc::clone(&alone);
             tokio::spawn(async move {
                 // One taking up at a time: a second waits and finds what the
                 // first adopted known.
                 let _alone = alone.lock().await;
-                take_up_given(&dispatcher, &deployer, &backends, places, &cleaned).await;
+                given.take_over_runs(&cleaned).await;
+                given.take_up(&cleaned).await;
             });
         },
     ))
 }
 
-/// Adopts what `backends` list of this member and its dispatcher does not
-/// know, after the cleaning of `cleaned`, and gives the adopted their
-/// places at once ([`given_pods`]).
-async fn take_up_given(
-    dispatcher: &Dispatcher,
-    deployer: &openseat_deploy::Deployer<HubStore>,
-    backends: &[String],
+/// What [`given_pods`] takes up with.
+struct GivenPods {
+    dispatcher: Dispatcher,
+    deployer: openseat_deploy::Deployer<HubStore>,
+    store: HubStore,
+    /// The Hub sockets of the backends among `backends` that have them.
+    sockets: Vec<(String, Arc<crate::hub_socket::SocketBackend>)>,
+    /// The configured backends that run their instances elsewhere.
+    backends: Vec<String>,
     places: bool,
-    cleaned: &[openseat_store::model::NodeId],
-) {
-    let specs = match deployer.wanted_specs().await {
-        Ok(specs) => specs,
-        Err(e) => {
-            // The pods are this member's all the same: a later cleaning's
-            // call, or the next start, adopts them.
-            tracing::warn!(
-                "what the spaces should run cannot be read, so the pods of the members that \
-                 were cleaned are not adopted now: {}",
-                e.message
-            );
-            return;
+}
+
+impl GivenPods {
+    /// Takes over the running runs of `cleaned` on the backends that run
+    /// elsewhere: each moves to this member with its pod's row (the run's
+    /// row says its member, and its pod's row passes with it, C34), then
+    /// its Hub socket is bound and its end is watched here. A run of
+    /// another backend is left to the rules of stage 5: its process went
+    /// with its member.
+    async fn take_over_runs(&self, cleaned: &[openseat_store::model::NodeId]) {
+        let runs = match openseat_store::repo::RunRepo::list_unfinished_runs(&self.store).await {
+            Ok(runs) => runs,
+            Err(e) => {
+                tracing::warn!(
+                    "the runs cannot be read, so the runs of the members that were cleaned are \
+                     not taken over now: {e}"
+                );
+                return;
+            }
+        };
+        for run in runs {
+            if run.state != openseat_types::api::runs::RunState::Running
+                || run.instance_id.is_none()
+                || !cleaned.iter().any(|id| id.as_str() == run.node_id)
+            {
+                continue;
+            }
+            let recorded = match self.store.run_backend(run.id).await {
+                Ok(None) => self.store.space_backend(run.space_id).await,
+                other => other,
+            };
+            let name = match recorded {
+                Ok(Some(name)) if self.backends.contains(&name) => name,
+                Ok(_) => continue,
+                Err(e) => {
+                    tracing::warn!(run = %run.id, "the run's backend cannot be read: {e}");
+                    continue;
+                }
+            };
+            let Some(taken) = self.deployer.take_over_run(&run).await else {
+                continue;
+            };
+            if let (Some((_, sockets)), Some(instance)) = (
+                self.sockets.iter().find(|(n, _)| *n == name),
+                &taken.instance_id,
+            ) {
+                sockets
+                    .adopt_all(&[(taken.space_id, instance.clone(), taken.version_id)])
+                    .await;
+            }
+            tracing::info!(run = %taken.id, from = %run.node_id, "a run of a member that is gone is taken over");
+            self.deployer.watch_taken(taken).await;
         }
-    };
-    let report = dispatcher.adopt_given(backends, specs.wanted).await;
-    for (name, why) in &report.held {
-        tracing::warn!(backend = %name, "the pods given by a cleaning cannot be listed: {why}");
     }
-    let adopted = report.ready.len() + report.starting.len() + report.draining.len();
-    if adopted > 0 || !report.stopped.is_empty() {
-        tracing::info!(
-            members = ?cleaned.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
-            adopted,
-            stopped = report.stopped.len(),
-            "the pods of members that are gone were taken up"
-        );
-    }
-    if places {
-        crate::placement::compare_once(dispatcher).await;
+
+    /// Adopts what the backends list of this member and its dispatcher
+    /// does not know, after the cleaning of `cleaned`, and gives the
+    /// adopted their places at once.
+    async fn take_up(&self, cleaned: &[openseat_store::model::NodeId]) {
+        let specs = match self.deployer.wanted_specs().await {
+            Ok(specs) => specs,
+            Err(e) => {
+                // The pods are this member's all the same: a later
+                // cleaning's call, or the next start, adopts them.
+                tracing::warn!(
+                    "what the spaces should run cannot be read, so the pods of the members that \
+                     were cleaned are not adopted now: {}",
+                    e.message
+                );
+                return;
+            }
+        };
+        let report = self
+            .dispatcher
+            .adopt_given(&self.backends, specs.wanted)
+            .await;
+        for (name, why) in &report.held {
+            tracing::warn!(backend = %name, "the pods given by a cleaning cannot be listed: {why}");
+        }
+        let adopted = report.ready.len() + report.starting.len() + report.draining.len();
+        if adopted > 0 || !report.stopped.is_empty() {
+            tracing::info!(
+                members = ?cleaned.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+                adopted,
+                stopped = report.stopped.len(),
+                "the pods of members that are gone were taken up"
+            );
+        }
+        if self.places {
+            crate::placement::compare_once(&self.dispatcher).await;
+        }
     }
 }
 

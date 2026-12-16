@@ -410,6 +410,7 @@ cases! {
         conformance::runs::a_run_is_changed_by_its_holder_only,
     runs_a_living_member_s_run_is_not_moved =>
         conformance::runs::a_living_member_s_run_is_not_moved,
+    runs_a_moved_run_takes_its_pods_row => conformance::runs::a_moved_run_takes_its_pods_row,
     runs_an_output_is_written_by_its_runs_holder_only =>
         conformance::runs::an_output_is_written_by_its_runs_holder_only,
     runs_a_lone_member_takes_the_run_of_a_one_node_space =>

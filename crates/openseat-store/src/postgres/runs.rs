@@ -76,6 +76,13 @@ const MOVE_RUN: &str = "UPDATE runs SET node_id = $3, updated_at = GREATEST(upda
         AND NOT EXISTS (SELECT 1 FROM nodes
             WHERE nodes.id = $2 AND nodes.state IN ('joining', 'active'))";
 
+/// The open row of the pod of the run `$1` that names the member `$2` is
+/// the member `$3`'s, with the epoch it had: in the transaction that
+/// moves the run (C32, C75 (5)).
+const MOVE_RUN_POD: &str = "UPDATE remote_instances SET member_id = $3
+     WHERE id = (SELECT instance_id FROM runs WHERE id = $1)
+        AND member_id = $2 AND state <> 'closed'";
+
 /// The member that holds a space alone, if one does (C102).
 const HOLDER: &str = "SELECT holder FROM space_placement WHERE space_id = $1";
 
@@ -691,7 +698,18 @@ impl RunRepo for PgStore {
                         .bind(to.as_str().to_owned()),
                 )
                 .await?;
-            Ok(End::Commit(moved == 1))
+            if moved != 1 {
+                return Ok(End::Rollback(false));
+            }
+            // The run's pod passes with it (piece 6.3-A, C75 (5)).
+            tx.execute(
+                sql(MOVE_RUN_POD)
+                    .bind(run.to_string())
+                    .bind(from.as_str().to_owned())
+                    .bind(to.as_str().to_owned()),
+            )
+            .await?;
+            Ok(End::Commit(true))
         })
     }
 

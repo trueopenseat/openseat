@@ -149,6 +149,7 @@ where
     boxed(runs::a_run_is_ended_by_its_holder_only, &open().await).await;
     boxed(runs::a_run_is_changed_by_its_holder_only, &open().await).await;
     boxed(runs::a_living_member_s_run_is_not_moved, &open().await).await;
+    boxed(runs::a_moved_run_takes_its_pods_row, &open().await).await;
     boxed(
         runs::an_output_is_written_by_its_runs_holder_only,
         &open().await,

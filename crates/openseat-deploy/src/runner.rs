@@ -1821,6 +1821,30 @@ impl<S: Store + 'static> Deployer<S> {
         report
     }
 
+    /// Takes over, while this Hub runs, a run that an ended member of
+    /// another node left going, on a backend whose units outlive their
+    /// Hub (pods; stage 6, piece 6.3-A, C34): the run is moved to this
+    /// member on the condition that its row still names that member and
+    /// that member is ended, and its pod's row passes with it (C75 (5)).
+    /// `Some` with the moved row; `None` when it was not moved (another
+    /// took it, it ended, its member lives, or the store did not say).
+    /// The caller binds what the run needs, then watches it with
+    /// [`Deployer::watch_taken`].
+    pub async fn take_over_run(&self, run: &Run) -> Option<Run> {
+        let (from, me) = (NodeId(run.node_id.clone()), NodeId(self.node_id()));
+        if from == me || run.state != RunState::Running {
+            return None;
+        }
+        self.move_to_me(run, &from, &me).await.flatten()
+    }
+
+    /// Watches a run this member took over ([`Deployer::take_over_run`])
+    /// as a run taken back is watched: its end is recorded by this member.
+    pub async fn watch_taken(&self, run: Run) {
+        self.carry_again(run, &mut ResumeReport::default()).await;
+        self.inner.jobs.wake.notify_one();
+    }
+
     /// Stops every run that a task of this process carries, and removes
     /// what is left of each, without writing a row (C92, C116(8),
     /// C124(8)): for a Hub whose join was refused after it was declared
