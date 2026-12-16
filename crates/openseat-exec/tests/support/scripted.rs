@@ -133,6 +133,10 @@ pub struct World {
     /// The memory probe's process ends short of what it asked for, and
     /// no kill for memory is counted: its control fails.
     pub memory_uncounted: bool,
+    /// How many pods of the memory probe, from the first, end as a
+    /// container killed whole whose end containerd reports as `Error`:
+    /// 137, no answer, and no word of the launcher.
+    pub memory_silent: usize,
     /// The network policies cannot be listed.
     pub policies_unreadable: bool,
     /// The API drops every setting a breaking pod carries before
@@ -207,6 +211,7 @@ impl World {
             node: Some("node-a".to_owned()),
             namespace_error: None,
             memory_uncounted: false,
+            memory_silent: 0,
             policies_unreadable: false,
             settings_dropped: false,
         }
@@ -402,7 +407,16 @@ impl PodProbes for Scripted {
                         run.stop = Some(json!({"type": "stopped", "term_sent": true,
                             "kill_sent": true, "ended": !world.stop_refused, "refused": refused}));
                     }
-                    if probes.iter().any(|p| p[0] == "memory") && !world.memory_uncounted {
+                    let memory = probes.iter().any(|p| p[0] == "memory");
+                    if memory && world.memory_silent > 0 {
+                        self.world().memory_silent -= 1;
+                        run.answers.retain(|a| a["probe"] != "memory");
+                        run.terminated = Some(Terminated {
+                            code: 137,
+                            reason: "Error".to_owned(),
+                            finished_ms: 0,
+                        });
+                    } else if memory && !world.memory_uncounted {
                         run.terminated = Some(Terminated {
                             code: 137,
                             reason: "OOMKilled".to_owned(),

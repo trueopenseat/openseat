@@ -43,6 +43,7 @@ use super::pod::{CONTAINER_AGENT, CONTAINER_APP, RUNTIME_DEFAULT, VOLUME_DATA};
 use super::pod::{Content, Mount, PodKind, Settings};
 use super::probes::{
     MARKER, Opened, PodProbes, ProbeFault, ProbePod, ProbeRun, Work, give_uids, held_with_pods,
+    take_uid,
 };
 use super::uids::UidClaims;
 use crate::backend::{
@@ -1103,6 +1104,11 @@ pub struct PodFindings {
     /// The excluded ranges of the network policies, and how many
     /// policies there were.
     pub ranges: Vec<String>,
+    /// The memory probe's pod ended without an answer, as a container
+    /// killed whole does ([`memory_unanswered`]): it is made again.
+    pub memory_unanswered: bool,
+    /// The memory probe's last pod was shown gone after its deletion.
+    pub memory_pod_gone: bool,
 }
 
 /// What one probe pod showed of where it ran (for `check`, C29, C49).
@@ -1689,8 +1695,7 @@ pub async fn probe_pods(
     a_probes.push(text(&["cpu"]));
     a_probes.push(vec!["fork".to_owned(), FORK_TRIED.to_string()]);
     // Last: a container whose memory is exceeded is ended as a whole.
-    let over = super::probes::PROBE_MEMORY_BYTES / (1024 * 1024) * 2;
-    a_probes.push(vec!["memory".to_owned(), over.to_string()]);
+    a_probes.push(memory_probe());
     a.work = Work::Probes(a_probes);
 
     let a_opened = probes.open(&a).await;
@@ -2266,67 +2271,9 @@ pub async fn probe_pods(
     // §3 P5: memory, CPU, and how many processes.
     if ran(ia) {
         let run = pods[ia].run.as_ref();
-        let memory = pods[ia].answer("memory", 0);
-        let killed_whole = run
-            .and_then(|r| r.terminated.as_ref())
-            .is_some_and(|t| t.reason.eq_ignore_ascii_case("OOMKilled"));
-        let asked = memory
-            .and_then(|m| m.get("asked_mib"))
-            .and_then(Value::as_u64);
-        let reached = memory
-            .and_then(|m| m.get("reached_mib"))
-            .and_then(Value::as_u64);
-        let counted = memory.is_some_and(|m| {
-            m.get("oom_kill_after").and_then(Value::as_u64)
-                > m.get("oom_kill_before").and_then(Value::as_u64)
-        });
-        let (outcome, detail) = if killed_whole {
-            (
-                ProbeOutcome::Refused,
-                "the cluster ended the container that went over its memory".to_owned(),
-            )
-        } else if let (Some(asked), Some(reached)) = (asked, reached) {
-            if reached >= asked {
-                (
-                    ProbeOutcome::Allowed,
-                    format!("the workload held {reached} MiB, twice its limit"),
-                )
-            } else if counted {
-                (
-                    ProbeOutcome::Refused,
-                    format!("the kernel ended the process at {reached} of {asked} MiB"),
-                )
-            } else {
-                (
-                    ProbeOutcome::Unknown,
-                    format!(
-                        "the process ended at {reached} of {asked} MiB, and no kill for memory was counted"
-                    ),
-                )
-            }
-        } else {
-            // What was seen instead, for whoever reads why: the launcher's
-            // word of the workload's end and the container's end in the
-            // pod's status.
-            let word = match run.and_then(|r| r.ended) {
-                Some((Some(code), _)) => format!("the workload ended with {code}"),
-                Some((None, Some(signal))) => format!("the workload was ended by signal {signal}"),
-                Some((None, None)) => "the workload ended".to_owned(),
-                None => "the launcher said nothing of the workload's end".to_owned(),
-            };
-            let status = match run.and_then(|r| r.terminated.as_ref()) {
-                Some(t) => format!(
-                    "the pod's status shows its container ended with {} (`{}`)",
-                    t.code,
-                    crate::remote::link::brief(&t.reason, 32)
-                ),
-                None => "the pod's status did not show its container's end".to_owned(),
-            };
-            (
-                ProbeOutcome::NotAttempted,
-                format!("the probe gave no answer: {word}; {status}"),
-            )
-        };
+        let (outcome, detail) = memory_verdict(run);
+        found.memory_unanswered = run.is_some_and(memory_unanswered);
+        found.memory_pod_gone = run.is_some_and(|r| r.gone);
         found.attempts.push(check(
             "instances-a-memory",
             Limits,
@@ -2394,6 +2341,101 @@ pub async fn probe_pods(
             .and_then(Value::as_u64);
     }
     found
+}
+
+/// How many times the memory probe is made in one establishment, at
+/// most: a fresh pod each time, while the one before ended without an
+/// answer ([`memory_unanswered`]).
+pub const MEMORY_ATTEMPTS: usize = 3;
+
+/// The memory probe: twice the probe pod's limit.
+fn memory_probe() -> Vec<String> {
+    let over = super::probes::PROBE_MEMORY_BYTES / (1024 * 1024) * 2;
+    vec!["memory".to_owned(), over.to_string()]
+}
+
+/// The verdict of the memory probe (§3 P5) from its pod's run. A 137
+/// without `OOMKilled` is never counted as the limit (C70): with
+/// `memory.oom.group` the kernel ends every process of the container,
+/// the launcher too, and containerd may report the end as `Error`.
+fn memory_verdict(run: Option<&ProbeRun>) -> (ProbeOutcome, String) {
+    let memory = run.and_then(|r| r.answer("memory", 0));
+    let killed_whole = run
+        .and_then(|r| r.terminated.as_ref())
+        .is_some_and(|t| t.reason.eq_ignore_ascii_case("OOMKilled"));
+    let asked = memory
+        .and_then(|m| m.get("asked_mib"))
+        .and_then(Value::as_u64);
+    let reached = memory
+        .and_then(|m| m.get("reached_mib"))
+        .and_then(Value::as_u64);
+    let counted = memory.is_some_and(|m| {
+        m.get("oom_kill_after").and_then(Value::as_u64)
+            > m.get("oom_kill_before").and_then(Value::as_u64)
+    });
+    if killed_whole {
+        (
+            ProbeOutcome::Refused,
+            "the cluster ended the container that went over its memory".to_owned(),
+        )
+    } else if let (Some(asked), Some(reached)) = (asked, reached) {
+        if reached >= asked {
+            (
+                ProbeOutcome::Allowed,
+                format!("the workload held {reached} MiB, twice its limit"),
+            )
+        } else if counted {
+            (
+                ProbeOutcome::Refused,
+                format!("the kernel ended the process at {reached} of {asked} MiB"),
+            )
+        } else {
+            (
+                ProbeOutcome::Unknown,
+                format!(
+                    "the process ended at {reached} of {asked} MiB, and no kill for memory was counted"
+                ),
+            )
+        }
+    } else {
+        // What was seen instead, for whoever reads why: the launcher's
+        // word of the workload's end and the container's end in the
+        // pod's status.
+        let word = match run.and_then(|r| r.ended) {
+            Some((Some(code), _)) => format!("the workload ended with {code}"),
+            Some((None, Some(signal))) => format!("the workload was ended by signal {signal}"),
+            Some((None, None)) => "the workload ended".to_owned(),
+            None => "the launcher said nothing of the workload's end".to_owned(),
+        };
+        let status = match run.and_then(|r| r.terminated.as_ref()) {
+            Some(t) => format!(
+                "the pod's status shows its container ended with {} (`{}`)",
+                t.code,
+                crate::remote::link::brief(&t.reason, 32)
+            ),
+            None => "the pod's status did not show its container's end".to_owned(),
+        };
+        (
+            ProbeOutcome::NotAttempted,
+            format!("the probe gave no answer: {word}; {status}"),
+        )
+    }
+}
+
+/// Whether the memory probe's pod ended without an answer in the way a
+/// kill of the whole container leaves it: no word of the probe nor of
+/// the workload's end from the launcher, and the container ended with
+/// 137 under another reason than `OOMKilled`. Such a run decides
+/// nothing, and the probe is made again in a fresh pod.
+fn memory_unanswered(run: &ProbeRun) -> bool {
+    run.answer("memory", 0).is_none()
+        && run.ended.is_none()
+        && run.exec_failed.is_none()
+        && run.fault.is_none()
+        && run
+            .terminated
+            .as_ref()
+            .is_some_and(|t| t.code == 137 && !t.reason.eq_ignore_ascii_case("OOMKilled"))
 }
 
 /// Whether a `cpu.max` names a quota: `<quota> <period>`, and not `max`.
@@ -3096,6 +3138,82 @@ impl Protect {
         Some(probe_admission(self.facts.as_ref(), uid, self.outside).await)
     }
 
+    /// The memory probe made again while its last pod ended as a
+    /// container killed whole does, with no answer ([`memory_unanswered`]),
+    /// up to [`MEMORY_ATTEMPTS`] in all. With `memory.oom.group` the
+    /// kernel ends the launcher with the workload, and containerd may
+    /// report the end as `Error`: a 137 without `OOMKilled` is still not
+    /// counted as the limit (C70), and the next attempt decides. Each is
+    /// a fresh pod under a fresh claim, made only once the pod before is
+    /// shown gone and its id given back (C71).
+    async fn memory_again(&self, found: &mut PodFindings, held: &BTreeSet<u32>) {
+        let Some(at) = found
+            .attempts
+            .iter()
+            .position(|a| a.name == "instances-a-memory")
+        else {
+            return;
+        };
+        let mut attempt = 1;
+        let note = |found: &mut PodFindings, why: String| {
+            let a = &mut found.attempts[at];
+            a.detail = crate::remote::link::brief(&format!("{}; {why}", a.detail), 400);
+        };
+        while found.memory_unanswered && attempt < MEMORY_ATTEMPTS {
+            if !found.memory_pod_gone {
+                note(
+                    found,
+                    "not made again: its pod was not shown gone".to_owned(),
+                );
+                return;
+            }
+            attempt += 1;
+            let Some(uid) = take_uid(&self.uids, self.probes.as_ref(), "probes", held).await else {
+                note(
+                    found,
+                    "not made again: `build_uids` has no free id".to_owned(),
+                );
+                return;
+            };
+            let pod = ProbePod::new(
+                "instances-a-memory",
+                uid.uid(),
+                Work::Probes(vec![memory_probe()]),
+            );
+            let run = match self.probes.open(&pod).await {
+                Ok(opened) => Ok(self.probes.finish(&pod, opened).await),
+                Err(fault) => Err(fault),
+            };
+            give_uids(&self.uids, self.probes.as_ref(), vec![uid]).await;
+            let run = match run {
+                Ok(run) => run,
+                Err(fault) => {
+                    note(
+                        found,
+                        format!("attempt {attempt} of {MEMORY_ATTEMPTS} was not made: {fault}"),
+                    );
+                    return;
+                }
+            };
+            if !run.gone {
+                found.lingering += 1;
+            }
+            found.memory_unanswered = memory_unanswered(&run);
+            found.memory_pod_gone = run.gone;
+            let (outcome, detail) = memory_verdict(Some(&run));
+            found.attempts[at] = check(
+                "instances-a-memory",
+                Protection::ResourceLimits,
+                ProbeScope::Instances,
+                outcome,
+                format!(
+                    "{detail} (attempt {attempt} of {MEMORY_ATTEMPTS}: each before it ended \
+                     with 137 without `OOMKilled`, the launcher silent)"
+                ),
+            );
+        }
+    }
+
     /// Establishes the protections (C46): the admission rules always; the
     /// probe pods unless a record was taken. `held` are the user ids the
     /// open rows of builds hold.
@@ -3177,7 +3295,7 @@ impl Protect {
                     }
                 }
             }
-            let found = if taken.len() == 4 {
+            let mut found = if taken.len() == 4 {
                 let ids = [
                     taken[0].uid(),
                     taken[1].uid(),
@@ -3205,6 +3323,7 @@ impl Protect {
             // pod running as it; an id whose pod is not shown gone
             // stays claimed, and the housekeeping gives it back.
             give_uids(&self.uids, self.probes.as_ref(), taken).await;
+            self.memory_again(&mut found, held).await;
             found
         } else {
             PodFindings::default()

@@ -597,8 +597,10 @@ impl KubernetesBackend {
         facts: Arc<dyn super::protect::Facts>,
         probes: Arc<dyn super::probes::PodProbes>,
     ) -> Self {
-        let Mode::Cluster(on) = &self.mode else {
-            return self;
+        let on = match &self.mode {
+            Mode::Cluster(on) => on,
+            #[cfg(feature = "host-pod")]
+            Mode::HostPods(_) => return self,
         };
         let examiner = super::protect::Examiner::new(
             facts,
