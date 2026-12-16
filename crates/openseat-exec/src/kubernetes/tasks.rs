@@ -824,6 +824,11 @@ impl Ctx<'_> {
         // C49 (5): the label and the mode an instance's pod must report
         // are a build's and a maintenance pod's too.
         if let Some(examiner) = self.examiner {
+            // C58: the digests that name its image, for a status that
+            // names it by a tag.
+            if expected.image_id.is_some() {
+                expected.image_digests = examiner.images.digests_of(&task.image);
+            }
             examiner
                 .expect_label(&mut expected)
                 .map_err(|why| unavailable(format!("{}: {why}", reason::RUNTIME_UNAVAILABLE)))?;

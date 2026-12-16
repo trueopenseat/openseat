@@ -60,6 +60,13 @@ pub struct Expected {
     /// The application image's id, as the image's check pod recorded it
     /// (C58): the pod's status must name the same, or the image changed.
     pub image_id: Option<String>,
+    /// The digests that name that image (`sha256:` and 64 hexadecimal
+    /// digits): the listed reference's own, an index's or a platform
+    /// manifest's, and the one the check pod's `imageID` named beside the
+    /// id. A started pod whose status names the image by a tag is the
+    /// examined image when its `imageID` names one of them (C58, the
+    /// recorded `container-status-image-cases-recorded.json`).
+    pub image_digests: Vec<String>,
     /// The mounts the report must list, each with its owner, group and
     /// mode; `None` leaves the mounts unchecked.
     pub mounts: Option<Vec<ExpectedMount>>,
@@ -187,6 +194,15 @@ pub struct Pod {
     /// The application image's id as the node reports it (C58): the
     /// `image` field of the container's status, never `imageID`.
     pub image_id: Option<String>,
+    /// The same field when a started container's status carries a tag
+    /// and no id: the node holds the image under that tag as well. No id
+    /// follows from it ([`named_otherwise`]); it is kept to say why.
+    pub image_tag: Option<String>,
+    /// The `imageID` field of a started application container's status
+    /// (`<repository>@sha256:<digest>`): a manifest's or an index's digest,
+    /// never the id. Compared only with the digests of
+    /// [`Expected::image_digests`], when the status names a tag.
+    pub image_digest_ref: Option<String>,
     /// Why the cluster ended the pod as a whole, or will never run it.
     pub failure: Option<PodFailure>,
     /// Whether the cluster is deleting it.
@@ -346,17 +362,144 @@ impl Expected {
         }
     }
 
-    /// C58: whether the pod's status names another image than the one
-    /// that was examined. A status that names none yet says nothing.
-    pub fn image_changed(&self, reported: Option<&str>) -> Option<String> {
-        match (&self.image_id, reported) {
-            (Some(want), Some(got)) if want != got => Some(format!(
-                "the node reports the image `{}`, and the image that was examined is `{want}`",
-                brief_label(got)
-            )),
-            _ => None,
+    /// C58, at a start, before the environment is sent: what the pod's
+    /// status says of the image its application runs. The id in `image`
+    /// is the examined one or another; a tag in `image` is the examined
+    /// image when `imageID` names one of [`Self::image_digests`], and is
+    /// refused, with the tag named as the cause, when it does not.
+    pub fn image_at_start(&self, pod: &Pod) -> ImageSeen {
+        let Some(want) = &self.image_id else {
+            return ImageSeen::Same;
+        };
+        if let Some(seen) = by_id(want, pod) {
+            return seen;
+        }
+        let Some(tag) = &pod.image_tag else {
+            return ImageSeen::Unnamed;
+        };
+        let named = pod.image_digest_ref.as_deref().and_then(digest_of);
+        if named.is_some_and(|d| self.image_digests.iter().any(|k| k == d)) {
+            return ImageSeen::ByTag(by_tag_warning(tag, want));
+        }
+        // The cause first: a reason's detail is cut at 300 characters.
+        ImageSeen::Changed(format!(
+            "the node names the image by a tag, `{}`, and the status's `imageID` names none of \
+             the digests the image was examined by ({}): `{}`. {}",
+            brief_label(tag),
+            if self.image_digests.is_empty() {
+                "none recorded".to_owned()
+            } else {
+                self.image_digests.join(", ")
+            },
+            pod.image_digest_ref
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), brief_label),
+            named_otherwise(tag).unwrap_or_default()
+        ))
+    }
+
+    /// C58, at a reconnection and every later look at a running pod whose
+    /// spec still names the image it was sent with by digest (the caller
+    /// compared it, C28): an id in `image` is the examined one or another;
+    /// a tag there is no other image. The node came to hold a tag of the
+    /// image since (another pod pulled it), and a container that runs does
+    /// not change its image: it is kept, with a warning to show.
+    pub fn image_running(&self, pod: &Pod) -> ImageSeen {
+        let Some(want) = &self.image_id else {
+            return ImageSeen::Same;
+        };
+        if let Some(seen) = by_id(want, pod) {
+            return seen;
+        }
+        match &pod.image_tag {
+            Some(tag) => ImageSeen::ByTag(by_tag_warning(tag, want)),
+            None => ImageSeen::Unnamed,
         }
     }
+}
+
+/// What a pod's status says of its application's image, against the
+/// image that was examined (C58).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageSeen {
+    /// The examined image, by its id.
+    Same,
+    /// The examined image, which the node names by a tag: the pod is kept
+    /// and this warning is shown.
+    ByTag(String),
+    /// Another image, or one that cannot be shown to be the examined one:
+    /// `backend.image_changed`, with this detail.
+    Changed(String),
+    /// The status names no image yet.
+    Unnamed,
+}
+
+fn by_id(want: &str, pod: &Pod) -> Option<ImageSeen> {
+    let id = pod.image_id.as_deref()?;
+    Some(if id == want {
+        ImageSeen::Same
+    } else {
+        ImageSeen::Changed(format!(
+            "the node reports the image `{}`, and the image that was examined is `{want}`",
+            brief_label(id)
+        ))
+    })
+}
+
+fn by_tag_warning(tag: &str, want: &str) -> String {
+    format!(
+        "the node names the image by a tag, `{}`; the pod still runs the image sent by digest \
+         (examined as `{want}`). Another pod pulled that tag, or it was imported with it (C58)",
+        brief_label(tag)
+    )
+}
+
+/// The digest of a reference by digest (`<repository>@sha256:<64 hex>`),
+/// `sha256:` included; `None` for any other form.
+pub fn digest_of(reference: &str) -> Option<&str> {
+    let (_, digest) = reference.rsplit_once('@')?;
+    is_image_id(digest).then_some(digest)
+}
+
+/// Whether a status's `image` field is an image's id (C58): `sha256:`
+/// and 64 hexadecimal digits.
+pub fn is_image_id(field: &str) -> bool {
+    field
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Why a status's `image` field is not an image's id, with what to do
+/// about it; `None` for an id.
+///
+/// What a cluster showed (k3s 1.37, containerd 2.3; the recorded
+/// `container-status-image-cases-recorded.json`): the field is the
+/// image's config digest whenever the node holds no tag of the image,
+/// whatever digest the pod named, and a tag whenever the node holds one,
+/// also one that another pod pulled. `imageID` beside it is a manifest's
+/// or an index's digest and depends on what the node pulled first, so no
+/// id is derived from it: the image is refused, and the cause is named.
+pub fn named_otherwise(field: &str) -> Option<String> {
+    if is_image_id(field) {
+        return None;
+    }
+    let shown = brief_label(field);
+    Some(if field.contains('@') || !field.contains([':', '/']) {
+        format!(
+            "the node reports the image as `{shown}`, which is not an image id (`sha256:` and \
+             64 hexadecimal digits): this container runtime is not supported"
+        )
+    } else {
+        format!(
+            "the node names the image by a tag, `{shown}`, and not by its id: it holds the \
+             image under that tag as well as by the digest the pod named, and a pod's status \
+             then carries the tag. An image is examined only as it is listed and run, by its \
+             digest (C58): list it in `[[images]]` by its digest, have no pod of the cluster \
+             pull it by a tag, and import it into a node untagged (`build-images.sh \
+             --import-k3s` and `tests/cluster/kubernetes/import-image.sh` do), or remove the \
+             tag from the node (`ctr --namespace k8s.io images rm {shown}` with containerd)"
+        )
+    })
 }
 
 /// What AppArmor appends to a label that is stacked with `unconfined`.

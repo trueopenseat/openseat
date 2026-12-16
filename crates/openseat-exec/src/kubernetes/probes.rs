@@ -52,6 +52,12 @@ use std::time::Duration;
 pub const CHECK_POD_LIFE: Duration = Duration::from_secs(15 * 60);
 /// The memory of a probe pod's application container.
 pub const PROBE_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The CPU a probe pod's application asks for and is held to. What the
+/// first cluster showed: at 500 m, with the agent's 100 m beside it, the
+/// six pods of an establishment asked for 3.6 CPUs at once, and a small
+/// node left some of them pending. No probe computes anything.
+pub const PROBE_CPU_MILLIS: u64 = 200;
 /// The most of a probe's output the Hub reads.
 pub const MAX_ANSWER_BYTES: u64 = 256 * 1024;
 /// The name every directory of the volume that is made for a probe
@@ -68,6 +74,15 @@ pub const ROOT_MARKER: &str = ".openseat-check";
 const GONE_WAIT: Duration = Duration::from_secs(45);
 /// The grace of the stop a probe asks for, in milliseconds.
 const STOP_GRACE_MS: u64 = 1000;
+/// How often a probe pod's status is read while its workload is waited
+/// for, and how long the launcher's word of the end is waited for once
+/// the status shows the application's container ended.
+const STATUS_LOOK: Duration = Duration::from_secs(2);
+const ENDED_WORD_WAIT: Duration = Duration::from_secs(2);
+/// How long the pod's status is waited for after a workload that ended
+/// before every probe had answered: a busy node shows a container's end
+/// seconds after the launcher said it.
+const STATUS_WAIT_CUT_SHORT: Duration = Duration::from_secs(20);
 
 /// Whether a pod is a check pod, by its label.
 pub fn is_check_pod(pod: &Pod) -> bool {
@@ -214,6 +229,8 @@ pub struct ProbeRun {
     pub agent_image_id: Option<String>,
     /// That field as the node wrote it, when it is not an id.
     pub image_field: Option<String>,
+    /// The application container's `imageID` (C58).
+    pub image_digest_ref: Option<String>,
     pub fault: Option<ProbeFault>,
     /// Whether the pod was shown gone after its deletion.
     pub gone: bool,
@@ -254,6 +271,16 @@ pub trait PodProbes: Send + Sync + 'static {
     /// Deletes the check pods that are past their time, and what is left
     /// of their directories. The number of pods deleted.
     fn sweep(&self) -> BoxFuture<'_, Result<usize, String>>;
+    /// As [`Self::sweep`], and deletes as well, whatever their age, the
+    /// check pods that carry this Hub's own name as their owner and that
+    /// this process is not probing with: what a start of the same Hub
+    /// that was interrupted left. For the first establishment of a
+    /// process. What the first cluster showed: a Hub whose start was cut
+    /// short left its six probe pods, and the next start made six more
+    /// beside them, on a node without room for twelve.
+    fn sweep_own(&self) -> BoxFuture<'_, Result<usize, String>> {
+        self.sweep()
+    }
     /// The user ids every pod of this backend the cluster has now runs
     /// as, check pods and all others, one that is being deleted
     /// included, from a complete list: an id that is not among them is
@@ -605,6 +632,7 @@ impl PodRunner {
                     apparmor_stacked: named,
                     apparmor_mode: named.then(|| "enforce".to_owned()),
                     image_id: None,
+                    image_digests: Vec::new(),
                     mounts: Some(expected),
                 };
                 plan.content = Some(Arc::new(Content {
@@ -618,7 +646,7 @@ impl PodRunner {
                         .clone()
                         .unwrap_or_else(|| settings.agent_image.clone()),
                     memory_bytes: PROBE_MEMORY_BYTES,
-                    cpu_millis: 500,
+                    cpu_millis: PROBE_CPU_MILLIS,
                     mounts,
                     proxy_port: None,
                 }));
@@ -955,9 +983,27 @@ impl PodRunner {
             Work::Probes(probes) => probes.len(),
             Work::Launcher(_) => 1,
         };
-        let until = tokio::time::Instant::now() + pod.time_limit;
+        let mut until = tokio::time::Instant::now() + pod.time_limit;
         let mut stop_asked = false;
+        // The application's container may end with no word of its
+        // launcher: the cluster ends a container that went over its
+        // memory as a whole, launcher and all. The pod's status shows that
+        // end, so it is looked at while waiting; the launcher's own word,
+        // where there is one, gets a moment more to arrive.
+        let mut look = tokio::time::Instant::now() + STATUS_LOOK;
+        let mut seen_ended = false;
         loop {
+            if !seen_ended && tokio::time::Instant::now() >= look {
+                look = tokio::time::Instant::now() + STATUS_LOOK;
+                if let Ok(Some(p)) = self.cluster.get(&live.pod_name).await
+                    && p.terminated.is_some()
+                {
+                    // Kept: the look after the wait may get no answer.
+                    run.terminated = p.terminated;
+                    seen_ended = true;
+                    until = until.min(tokio::time::Instant::now() + ENDED_WORD_WAIT);
+                }
+            }
             if pod.stop && !stop_asked {
                 let answers = answers_of(&read_capped(&live.log));
                 if answers.len() >= expected {
@@ -1020,9 +1066,22 @@ impl PodRunner {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         // The pod's own status: the application's end and its image.
-        let settle = tokio::time::Instant::now() + Duration::from_secs(5);
+        // A workload that ended before every probe answered was ended by
+        // someone: the status, which says by whom, is waited for longer.
+        let cut_short = run.answers.len() < expected;
+        let wait = if cut_short {
+            STATUS_WAIT_CUT_SHORT
+        } else {
+            Duration::from_secs(5)
+        };
+        let settle = tokio::time::Instant::now() + wait;
         loop {
-            if let Ok(Some(p)) = self.cluster.get(&live.pod_name).await {
+            // A look that got no answer is tried again: the status is what
+            // tells a container ended for its memory from a probe that
+            // said nothing.
+            let looked = self.cluster.get(&live.pod_name).await;
+            let answered = looked.is_ok();
+            if let Ok(Some(p)) = looked {
                 run.image_field = p
                     .object
                     .as_ref()
@@ -1033,18 +1092,31 @@ impl PodRunner {
                     .and_then(|o| image_field(o, super::pod::CONTAINER_AGENT))
                     .filter(|id| is_image_id(id));
                 run.image_id = p.image_id;
-                run.terminated = p.terminated;
+                run.image_digest_ref = p.image_digest_ref;
+                if p.terminated.is_some() {
+                    run.terminated = p.terminated;
+                }
             }
+            // Cut short, the end is waited for whether or not the
+            // launcher said a word: a container the cluster ended for its
+            // memory ends with its launcher, so no word comes, and the
+            // kubelet can write that end some seconds after the wait for
+            // the workload gave up (what left `resource_limits` pending
+            // on a busy node, "the probe gave no answer").
             let ended = run.ended.is_some() || run.exec_failed.is_some();
-            let shown = run.terminated.is_some() || !self.real_pods();
-            if !ended || shown || tokio::time::Instant::now() >= settle {
+            let done = if cut_short {
+                run.terminated.is_some()
+            } else {
+                !ended || run.terminated.is_some() || !self.real_pods()
+            };
+            if (answered && done) || tokio::time::Instant::now() >= settle {
                 break;
             }
             tokio::time::sleep(self.poll).await;
         }
     }
 
-    async fn sweep_now(&self) -> Result<usize, String> {
+    async fn sweep_now(&self, own_too: bool) -> Result<usize, String> {
         // What deleted pods left, once they are shown gone.
         let waiting = std::mem::take(&mut *self.deleted.lock().unwrap_or_else(|e| e.into_inner()));
         for pod in waiting {
@@ -1065,7 +1137,10 @@ impl PodRunner {
         for pod in listed.pods.iter().filter(|p| is_check_pod(p)) {
             let id = pod.labels.get(LABEL_INSTANCE).cloned().unwrap_or_default();
             kept.insert(id.clone());
-            if live.contains(&id) || pod.created_ms > old {
+            // A pod of this Hub's own name that this process does not
+            // probe with was left by the process before it.
+            let left_by_me = own_too && pod.labels.get(LABEL_OWNER) == Some(&self.owner_name);
+            if live.contains(&id) || (pod.created_ms > old && !left_by_me) {
                 continue;
             }
             if self.cluster.delete(&pod.name, Some(&pod.uid)).await.is_ok() {
@@ -1107,7 +1182,11 @@ impl PodRunner {
 }
 
 /// The `image` field of a container's status, as the node wrote it.
-fn image_field(object: &Value, container: &str) -> Option<String> {
+///
+/// What a cluster showed (k3s 1.37, containerd 2.3): for an image the
+/// node holds by its digest alone the field is the image's id; for one it
+/// also holds under a tag, the field is that tag, whatever the pod named.
+pub fn image_field(object: &Value, container: &str) -> Option<String> {
     object
         .pointer("/status/containerStatuses")?
         .as_array()?
@@ -1118,12 +1197,19 @@ fn image_field(object: &Value, container: &str) -> Option<String> {
         .map(|s| brief(s, 200))
 }
 
-/// Whether a status's `image` field is an image's id (C58): `sha256:`
-/// and 64 hexadecimal digits.
-fn is_image_id(field: &str) -> bool {
-    field
-        .strip_prefix("sha256:")
-        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+pub use crate::remote::cluster::is_image_id;
+
+/// What the owner name of a run of `openseat-hub check` begins with.
+pub const CHECK_OWNER_PREFIX: &str = "check-";
+
+/// The owner name of one run of `openseat-hub check`: `check-` and 12
+/// random letters and digits, its own for each run. A run deletes, young
+/// as they are, only the check pods of its own name that it is not
+/// probing with ([`PodProbes::sweep_own`]): two runs at once leave each
+/// other's alone, and what a run that died left goes by its age, as any
+/// other check pod does.
+pub fn check_run_owner() -> String {
+    format!("{CHECK_OWNER_PREFIX}{}", InstanceId::new())
 }
 
 impl PodProbes for PodRunner {
@@ -1200,7 +1286,11 @@ impl PodProbes for PodRunner {
     }
 
     fn sweep(&self) -> BoxFuture<'_, Result<usize, String>> {
-        Box::pin(self.sweep_now())
+        Box::pin(self.sweep_now(false))
+    }
+
+    fn sweep_own(&self) -> BoxFuture<'_, Result<usize, String>> {
+        Box::pin(self.sweep_now(true))
     }
 
     fn pod_uids(&self) -> BoxFuture<'_, Result<BTreeSet<u32>, String>> {

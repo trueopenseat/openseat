@@ -267,6 +267,17 @@ import_image() {
     named="$(k3s_digest_of "$repository@$digest")"
     [ "$named" = "$digest" ] ||
         die "the cluster's containerd holds $repository@$digest as '$named', not as that digest"
+    # The name by tag is taken away again, so that the node holds the
+    # image by its digest alone. The Hub reads an image's id from the
+    # `image` field of a pod's status, and for an image the node also
+    # holds under a tag the runtime writes that tag there, not the id
+    # (seen on k3s 1.37 with containerd 2.3): the Hub then shows the image
+    # as not examined and runs nothing in it.
+    "${k3s_ctr[@]}" --namespace k8s.io images rm "$reference" >&2 ||
+        die "cannot remove the name $reference from the cluster's containerd"
+    "${k3s_ctr[@]}" --namespace k8s.io images ls --quiet "name==$repository@$digest" |
+        grep -qxF "$repository@$digest" ||
+        die "$repository@$digest is gone from the cluster's containerd with its tag"
     echo "$repository@$digest"
 }
 

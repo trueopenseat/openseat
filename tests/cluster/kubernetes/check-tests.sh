@@ -12,11 +12,16 @@
 # and a last line `SUMMARY: <n> passed, <n> failed, <n> skipped`. The exit
 # status is 1 when a case failed, 0 otherwise.
 #
-# This script has not been run on a cluster yet: no cluster was at hand
-# when the piece was written. Each case says what it expects; a case that
-# fails on its first run may be the script's fault. How it puts back what
-# it changes is tried without a cluster, against a stand-in for `kubectl`,
-# by `check-tests-selftest.sh` beside it.
+# It ran on a one-node k3s 1.37 (piece 6.1-H), as a stage of run-all.sh
+# beside it: the faults it makes itself, each named by `check` and put
+# back. The faults of OPENSEAT_TEST_FAULTS and the case of an index
+# digest have not run on a cluster. On that cluster (NFS, runc 1.5) the
+# first case fails: `check` counts the volume as mounted without `nosuid`
+# and `nodev`, which is what a pod sees there whatever the volume's
+# options are (docs/kubernetes.md, "What a first cluster showed"). How
+# the script puts back what it changes is also tried without a cluster,
+# against a stand-in for `kubectl`, by `check-tests-selftest.sh` beside
+# it.
 #
 # The cluster it is for: the one of `protections-tests.sh` (the chart
 # installed, the Hub's pod running, a `kubernetes` backend, the AppArmor
@@ -90,11 +95,8 @@
 #                    profile loaded; OPENSEAT_TEST_UNLOADED_NODE names it
 #   Without the variable the cluster is expected to be sound, and the
 #   first case expects `check` to succeed and to say "ready".
-#   For that the backend entry's `require` must leave out
-#   `survives_hub_restart` (the chart's `backend.extraBackendConfig`):
-#   this release has it pending for builds on a cluster, and `check`
-#   counts a required protection that is not present, whatever the
-#   cluster is like.
+#   The backend entry needs no `require` of its own for that: the
+#   kind's default holds on a sound cluster.
 #
 # What it needs
 #   KUBECONFIG  the cluster, with administrator rights.
@@ -719,8 +721,8 @@ else
 fi
 
 # 5. The control run of the network probe (C47): with the namespace's
-#    network policies removed, every connection the probe refuses must
-#    open. `check` cannot remove a rule, so the administrator's script
+#    network policies removed, and the chart's policy on the Hub's pods,
+#    every connection the probe refuses must open. `check` cannot remove a rule, so the administrator's script
 #    does, and `check` says that this run is the control run. Not run
 #    where the plug-in enforces nothing: there every run is one.
 if has_fault no-plugin; then
@@ -743,6 +745,14 @@ else
     for policy in $policies; do
         save_object networkpolicy "$policy" "$work/policy-$policy.json" "$ns" || saved_all=
     done
+    # The chart's policy on the Hub's own pods goes too: with it in force
+    # a content pod's connection to the Hub does not open, and the control
+    # run would show a rule it did not remove.
+    hub_policy=
+    if kube_in "$hub_ns" get networkpolicy "$full-hub" >/dev/null 2>&1; then
+        hub_policy=$full-hub
+        save_object networkpolicy "$hub_policy" "$work/hub-policy-$hub_policy.json" "$hub_ns" || saved_all=
+    fi
     if [ -z "$policies" ]; then
         skipped "the control run of the network probe" "the content namespace has no network policy to remove"
     elif [ -z "$saved_all" ]; then
@@ -753,17 +763,35 @@ else
             owe_or_stop "the control run of the network probe" "object|networkpolicy|$policy|policy-$policy.json|$ns"
             kubectl -n "$ns" delete networkpolicy "$policy" >/dev/null 2>&1
         done
+        if [ -n "$hub_policy" ]; then
+            owe_or_stop "the control run of the network probe" \
+                "object|networkpolicy|$hub_policy|hub-policy-$hub_policy.json|$hub_ns"
+            kubectl -n "$hub_ns" delete networkpolicy "$hub_policy" >/dev/null 2>&1
+        fi
         sleep "$settle"
         run_check
         said "with the policies removed check says it is the control run" \
             "this run is the control run of the network probe"
         fails "check fails with the network policies removed"
         control=$(printf '%s\n' "$out" | grep -m1 'control run of the network probe')
+        tried=$(printf '%s\n' "$out" | grep -m1 'the probe pods tried ')
+        total=$(printf '%s\n' "$tried" | sed -n 's/.*tried \([0-9][0-9]*\) connection.*/\1/p')
+        opened=$(printf '%s\n' "$tried" | sed -n 's/.* \([0-9][0-9]*\) opened,.*/\1/p')
+        # A control run shows every connection the probe tried opening,
+        # and none that did not open or could not be judged: one that
+        # does not open with no policy at all is one the probe cannot
+        # judge with the rules in force either, and is a fault here.
         case "$control" in
-            *" 0 did not open and 0 could not be judged"*) ok "in the control run every connection opened" ;;
-            *) bad "in the control run every connection opened" "$(first_line "$control")" ;;
+            *" 0 did not open and 0 could not be judged"*)
+                if [ -n "$total" ] && [ "$total" -gt 0 ] && [ "$opened" = "$total" ]; then
+                    ok "in the control run every connection the probe tried opened ($opened of $total)"
+                else
+                    bad "in the control run every connection the probe tried opened" "$(first_line "$tried")"
+                fi
+                ;;
+            *) bad "in the control run every connection the probe tried opened" "$(first_line "$control")" ;;
         esac
-        for policy in $policies; do
+        for policy in $policies $hub_policy; do
             put_back "the network policies are put back"
         done
         ok "the network policies are put back"

@@ -1,0 +1,43 @@
+{
+  "_what": "The `image` and `imageID` fields of container statuses, as a one-node k3s v1.37.3 (containerd 2.3.7) wrote them for pods that name their images by digest with the pull policy IfNotPresent (piece 6.1-H). Only these fields were recorded.",
+  "held_by_digest_and_by_a_tag": {
+    "_what": "The node's containerd held each image under its name by digest and under a tag, as `build-images.sh --import-k3s` left it before it removed the tag. `imageID` was not recorded.",
+    "spec_images": {
+      "agent": "localhost/openseat-agent@sha256:095c12c8508c23e4794473bbd72f76d73d807200303fd43613b8bbc3bf5ffd84",
+      "app": "localhost/h6-content/python@sha256:11b35ee8a8575652ec9113b948cda142b5af69b61543d3f85be190d5ff84548f"
+    },
+    "status": {
+      "containerStatuses": [
+        {
+          "name": "agent",
+          "image": "localhost/openseat-agent:0.1.0"
+        },
+        {
+          "name": "app",
+          "image": "localhost/h6-content/python:1"
+        }
+      ]
+    }
+  },
+  "held_by_digest_alone": {
+    "_what": "The same node after the tags were removed from its containerd (`ctr images rm <name>:<tag>`).",
+    "spec_images": {
+      "agent": "localhost/openseat-agent@sha256:104e25a8e33e7e723fede5b2b8565ea49dcd3d21f4694de1f8ca65d5815644c1",
+      "app": "localhost/h6-content/python@sha256:11b35ee8a8575652ec9113b948cda142b5af69b61543d3f85be190d5ff84548f"
+    },
+    "status": {
+      "containerStatuses": [
+        {
+          "name": "agent",
+          "image": "sha256:384ee2f6f2398a2f68a4404cf9fb1bc28afa595f51becc2804eac37b2a640197",
+          "imageID": "localhost/openseat-agent@sha256:104e25a8e33e7e723fede5b2b8565ea49dcd3d21f4694de1f8ca65d5815644c1"
+        },
+        {
+          "name": "app",
+          "image": "sha256:fd6a436d74d108828c5be8aacecf1ad0f0f2e344692c3e8ba1e01bb19b41f0a1",
+          "imageID": "localhost/h6-content/python@sha256:11b35ee8a8575652ec9113b948cda142b5af69b61543d3f85be190d5ff84548f"
+        }
+      ]
+    }
+  }
+}

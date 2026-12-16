@@ -16,7 +16,9 @@ metadata:
   labels:
     {{- include "openseat.labels" . | nindent 4 }}
 spec:
-  replicas: {{ int $h.replicas }}
+  # None while `hub.initAdmin.enabled` or `hub.command.args` is set: the
+  # command needs the database to itself (hub-init-admin.yaml).
+  replicas: {{ if or $h.initAdmin.enabled $h.command.args }}0{{ else }}{{ int $h.replicas }}{{ end }}
   serviceName: {{ $full }}-pods
   selector:
     matchLabels:
@@ -58,6 +60,11 @@ spec:
         - name: hub
           image: {{ include "openseat.hubImage" . | quote }}
           imagePullPolicy: {{ $h.image.pullPolicy }}
+          {{- if eq $h.firstProcess "hub" }}
+          command: ["/usr/bin/openseat-hub"]
+          {{- else if ne $h.firstProcess "tini" }}
+          {{- fail "hub.firstProcess is `tini` or `hub`" }}
+          {{- end }}
           args: ["serve", "--config", "/etc/openseat/hub.toml"]
           ports:
             - name: http

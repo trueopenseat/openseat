@@ -3546,12 +3546,16 @@ impl HubConfig {
         // A Hub whose content runs only in images takes its interpreters
         // from `[[images]]` (stage 4.3, §4). The backends a test gives are
         // not counted.
+        // So does a Hub in a cluster, whose image holds no interpreter:
+        // content of the `kubernetes` kind runs in `[[images]]` too.
+        let in_images =
+            |b: &&BackendConfig| matches!(b.kind, BackendKind::Podman | BackendKind::Kubernetes);
         let only_images = self
             .backends
             .iter()
             .filter(|b| !b.kind.is_test())
-            .all(|b| b.kind == BackendKind::Podman)
-            && self.backends.iter().any(|b| b.kind == BackendKind::Podman);
+            .all(|b| in_images(&b))
+            && self.backends.iter().any(|b| in_images(&b));
         if i.python.is_empty() && i.r.is_empty() && !only_images {
             return Err(fail(
                 "interpreters",
@@ -7762,6 +7766,38 @@ path = "/usr/bin/python3.12"
             &bad_version,
             "images[two].python",
             "numbers separated by dots",
+        );
+    }
+
+    /// What the chart writes (`hub-config.yaml`): one entry of kind
+    /// `kubernetes`, the default, and no interpreter, since the Hub's
+    /// image holds none. A real cluster showed the Hub refusing it.
+    #[test]
+    fn a_hub_of_kubernetes_alone_needs_no_interpreters_of_the_host() {
+        let without = MINIMAL.replacen(
+            "[[interpreters.python]]\nversion = \"3.12\"\npath = \"/usr/bin/python3.12\"\n",
+            "",
+            1,
+        );
+        assert_ne!(without, MINIMAL);
+        let entry = format!(
+            "\n[[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\n\
+             namespace = \"openseat-content\"\nvolume_claim = \"openseat-data\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{DIGEST}\"\n\
+             architecture = \"amd64\"\nmax_instances = 200\nmax_memory = \"512GiB\"\n"
+        );
+        let alone = format!("{without}{entry}");
+        let config = HubConfig::parse(&alone).unwrap_or_else(|e| panic!("{e}\n{alone}"));
+        assert!(config.interpreters.python.is_empty() && config.interpreters.r.is_empty());
+        // Beside `systemd` the host's interpreters are still needed.
+        let beside = format!(
+            "{without}\n[[backends]]\nname = \"host\"\nkind = \"systemd\"\n{}",
+            entry.replacen("default = true\n", "", 1)
+        );
+        refused(
+            &beside,
+            "interpreters",
+            "at least one interpreter is required",
         );
     }
 

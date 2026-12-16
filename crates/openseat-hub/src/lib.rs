@@ -35,6 +35,7 @@ pub mod mounts;
 pub mod notify;
 pub mod origin;
 pub mod placement;
+pub mod reaper;
 pub mod remote_records;
 pub mod remote_sweep;
 pub mod rotate_keys;

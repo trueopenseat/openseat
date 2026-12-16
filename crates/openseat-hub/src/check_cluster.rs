@@ -29,10 +29,6 @@ use openseat_types::id::InstanceId;
 use openseat_types::remote::{MemberPod, RemoteChange, RemoteInstance};
 use std::sync::Arc;
 
-/// The name `check` gives as the holder and the owner of what it makes:
-/// it makes probe pods only, which have no row.
-pub const CHECK_MEMBER: &str = "check";
-
 /// The open rows as they were read at the start of the check. Nothing is
 /// written through it.
 pub struct ReadRows(pub Vec<RemoteInstance>);
@@ -213,13 +209,17 @@ pub async fn parts(
             AuthorityKey::generate("openseat check authority").map_err(|e| e.to_string())?,
         ),
     };
+    // The holder and the owner of what this run makes, probe pods only,
+    // which have no row: its own name, so that two runs at once do not
+    // take each other's pods for ones an earlier run left.
+    let owner = openseat_exec::kubernetes::probes::check_run_owner();
     Ok(Some(kinds::RemoteParts {
         records: Arc::new(ReadRows(rows)),
         holders: Arc::new(OnlyMember),
         authorities: Authorities::new(set),
         installation,
-        member_id: CHECK_MEMBER.to_owned(),
-        owner_name: CHECK_MEMBER.to_owned(),
+        member_id: owner.clone(),
+        owner_name: owner,
         sweeps: std::collections::BTreeMap::new(),
         gates: openseat_exec::remote::machine::SweepGates::default(),
         api,
@@ -229,17 +229,38 @@ pub async fn parts(
 }
 
 use crate::mounts::{Kind, MountFacts};
-use openseat_exec::backend::{KindReport, ReportLevel, ReportLine, ReportSection, SeenMount};
+use openseat_exec::backend::{
+    KindReport, OperatorVolume, PersistentVolumeSeen, ReportLevel, ReportLine, ReportSection,
+    SeenMount,
+};
 use std::fmt::Write as _;
 
 fn line(level: ReportLevel, text: String) -> ReportLine {
     ReportLine { level, text }
 }
 
+/// Why a mount without `nosuid` and `nodev` may be no problem: what the
+/// operator set for the volume, and whether the process that has the
+/// mount was shown to have the rules that make a set-id file and a device
+/// node of no use to it (C72 (9)).
+struct Excuse<'a> {
+    volume: &'a std::result::Result<PersistentVolumeSeen, String>,
+    rules: &'a std::result::Result<(), String>,
+    /// Who has the mount, and how its rules were shown.
+    whose: &'a str,
+    shown: &'a str,
+}
+
 /// What the options of one mount of the shared volume mean for a backend
 /// of pods (design §5, C29, C54 (3)). `in_pod` is a mount a probe pod
 /// reported: it is read-only by the probe's own plan.
-fn judge_mount(out: &mut Vec<ReportLine>, who: &str, facts: &MountFacts, in_pod: bool) {
+fn judge_mount(
+    out: &mut Vec<ReportLine>,
+    who: &str,
+    facts: &MountFacts,
+    in_pod: bool,
+    excuse: Option<&Excuse<'_>>,
+) {
     use ReportLevel::{Problem, Warning};
     match facts.kind {
         Kind::Nfs => {
@@ -271,16 +292,7 @@ fn judge_mount(out: &mut Vec<ReportLine>, who: &str, facts: &MountFacts, in_pod:
                 .filter(|o| !facts.has_option(o))
                 .collect();
             if !missing.is_empty() {
-                out.push(line(
-                    Problem,
-                    format!(
-                        "{who} is NFS mounted without `{}`: with an export that gives root \
-                         to the nodes, a file made on the export could then give root in a \
-                         pod. Set the volume's mount options to \
-                         `vers=4.2,hard,nosuid,nodev`",
-                        missing.join("` and `")
-                    ),
-                ));
+                out.push(judge_missing(who, &missing.join("` and `"), excuse));
             }
             let version = facts
                 .option_value("vers")
@@ -320,17 +332,158 @@ fn judge_mount(out: &mut Vec<ReportLine>, who: &str, facts: &MountFacts, in_pod:
     }
 }
 
+/// A mount of the shared volume on NFS without `nosuid` or `nodev` (C72
+/// (9)). What the operator controls is the persistent volume's mount
+/// options; a container runtime may leave them out of the mount it makes
+/// in a container (runc 1.5.3 did), and no option the operator sets
+/// changes that. What the two options guard against is a set-id file and
+/// a device node on the export; a process with `no_new_privs` gains no
+/// rights by a set-id file, and one without `CAP_MKNOD` makes no device
+/// node. So a mount that lacks them is a warning where the persistent
+/// volume names both and those rules were shown for whoever has the
+/// mount, and a problem otherwise.
+fn judge_missing(who: &str, missing: &str, excuse: Option<&Excuse<'_>>) -> ReportLine {
+    use ReportLevel::{Problem, Warning};
+    let risk = "with an export that gives root to the nodes, a file made on the export \
+                could then give root in a pod";
+    let advice = "Set the volume's mount options to `vers=4.2,hard,nosuid,nodev`";
+    let Some(excuse) = excuse else {
+        return line(
+            Problem,
+            format!("{who} is NFS mounted without `{missing}`: {risk}. {advice}"),
+        );
+    };
+    let pv = match excuse.volume {
+        Err(why) => {
+            return line(
+                Problem,
+                format!(
+                    "{who} is NFS mounted without `{missing}`: {risk}. What the persistent \
+                     volume names was not read, so nothing shows that the operator set them: \
+                     {why}. {advice}"
+                ),
+            );
+        }
+        Ok(pv) => pv,
+    };
+    let lacks: Vec<&str> = ["nosuid", "nodev"]
+        .into_iter()
+        .filter(|o| !pv.options.iter().any(|x| x == o))
+        .collect();
+    if !lacks.is_empty() {
+        return line(
+            Problem,
+            format!(
+                "{who} is NFS mounted without `{missing}`, and the persistent volume `{}` (of \
+                 the claim `{}`) does not name `{}` among its mount options ({}): {risk}. Set \
+                 its mount options to `vers=4.2,hard,nosuid,nodev`",
+                pv.volume,
+                pv.claim,
+                lacks.join("` and `"),
+                if pv.options.is_empty() {
+                    "it names none".to_owned()
+                } else {
+                    format!("`{}`", pv.options.join(","))
+                }
+            ),
+        );
+    }
+    let carried = format!(
+        "{who} is NFS mounted without `{missing}`, though the persistent volume `{}` names \
+         them: the container runtime did not carry them into the container's mount, and no \
+         mount option changes that",
+        pv.volume
+    );
+    match excuse.rules {
+        Err(why) => line(
+            Problem,
+            format!(
+                "{carried}. That is harmless only where {} can gain no privilege and has no \
+                 capability, and this was not shown: {why}",
+                excuse.whose
+            ),
+        ),
+        Ok(()) => line(
+            Warning,
+            format!(
+                "{carried}. Not a problem here: {} runs with `no_new_privs` \
+                 (`allowPrivilegeEscalation: false`), so a set-user-id or set-group-id file \
+                 on the volume gives it no rights, and without `CAP_MKNOD` it makes no \
+                 device node ({}). A device node made on the export from outside the \
+                 cluster is left to the runtime's device rules, which `check` does not probe",
+                excuse.whose, excuse.shown
+            ),
+        ),
+    }
+}
+
+/// Whether the process that reads `status` (the text of
+/// `/proc/self/status`) gains no privilege and cannot make a device node:
+/// `NoNewPrivs` is 1 and `CAP_MKNOD` is not in its bounding set. `check`
+/// runs in the Hub's container, as the Hub does, so its own status shows
+/// the container's rules.
+pub fn own_rules(status: &str) -> std::result::Result<(), String> {
+    const CAP_MKNOD: u32 = 27;
+    let field = |name: &str| {
+        status.lines().find_map(|l| {
+            l.strip_prefix(name)?
+                .strip_prefix(':')
+                .map(str::trim)
+                .map(str::to_owned)
+        })
+    };
+    if field("NoNewPrivs").as_deref() != Some("1") {
+        return Err(
+            "the Hub's container runs without `no_new_privs` (`NoNewPrivs` of its process is \
+             not 1): set `allowPrivilegeEscalation: false` on it, as the chart does"
+                .to_owned(),
+        );
+    }
+    let bounding = field("CapBnd")
+        .and_then(|hex| u64::from_str_radix(&hex, 16).ok())
+        .ok_or_else(|| "the capabilities of the Hub's process could not be read".to_owned())?;
+    if bounding & (1 << CAP_MKNOD) != 0 {
+        return Err(
+            "the Hub's container keeps `CAP_MKNOD` in its bounding set: drop every capability \
+             of it, as the chart does"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// The lines on the shared volume's mounts: the Hub's own mount of the
 /// data directory, read from its mount table, and the mounts the probe
 /// pods' agents reported, each judged, and compared with the Hub's own
 /// (C29).
+///
+/// `operator` is what the kind read of the persistent volumes and of the
+/// content pods' rules, and `own_rules` the Hub's own ([`own_rules`]):
+/// with them a mount the container runtime made without `nosuid` and
+/// `nodev` is judged by what the operator set ([`judge_missing`]).
 pub fn volume_lines(
     data_dir: &std::path::Path,
     own: Option<&MountFacts>,
     seen: &[SeenMount],
+    operator: Option<&OperatorVolume>,
+    own_rules: &std::result::Result<(), String>,
 ) -> Vec<ReportLine> {
     use ReportLevel::{NotProbed, Problem, Shown};
     let mut out = Vec::new();
+    let hub_excuse = operator.map(|o| Excuse {
+        volume: &o.hub,
+        rules: own_rules,
+        whose: "the Hub's process",
+        shown: "as its own status shows: `NoNewPrivs` is 1 and its bounding set has no \
+                capability `CAP_MKNOD`",
+    });
+    let pod_excuse = operator.map(|o| Excuse {
+        volume: &o.content,
+        rules: &o.pod_rules,
+        whose: "a content pod",
+        shown: "the admission rules \"no gain of privilege\" and \"no added capability\", which \
+                this run's dry runs showed in force; the pod drops every capability",
+    });
     match own {
         Some(facts) => {
             out.push(line(
@@ -343,7 +496,13 @@ pub fn volume_lines(
                     facts.options.join(",")
                 ),
             ));
-            judge_mount(&mut out, "the Hub's own mount", facts, false);
+            judge_mount(
+                &mut out,
+                "the Hub's own mount",
+                facts,
+                false,
+                hub_excuse.as_ref(),
+            );
         }
         None => out.push(line(
             NotProbed,
@@ -387,7 +546,13 @@ pub fn volume_lines(
                 by.join("; ")
             ),
         ));
-        judge_mount(&mut out, "the volume as mounted in a pod", &facts, true);
+        judge_mount(
+            &mut out,
+            "the volume as mounted in a pod",
+            &facts,
+            true,
+            pod_excuse.as_ref(),
+        );
         if let Some(own) = own
             && (own.kind != facts.kind || own.nfs_major != facts.nfs_major)
         {
@@ -484,6 +649,8 @@ mod tests {
                 seen("pod a on node n1", "nfs4", GOOD),
                 seen("pod b on node n1", "nfs4", GOOD),
             ],
+            None,
+            &Ok(()),
         );
         assert!(
             lines.iter().all(|l| l.level == ReportLevel::Shown),
@@ -500,20 +667,20 @@ mod tests {
     #[test]
     fn a_mount_option_that_breaks_the_volume_is_a_problem_by_name() {
         let own = nfs("rw,vers=4.2,soft,nosuid,nodev");
-        let lines = volume_lines(std::path::Path::new("/d"), Some(&own), &[]);
+        let lines = volume_lines(std::path::Path::new("/d"), Some(&own), &[], None, &Ok(()));
         let found = problems(&lines);
         assert_eq!(found.len(), 1, "{lines:?}");
         assert!(found[0].contains("`soft`"), "{lines:?}");
 
         let own = nfs("rw,vers=4.2,hard,nodev");
-        let lines = volume_lines(std::path::Path::new("/d"), Some(&own), &[]);
+        let lines = volume_lines(std::path::Path::new("/d"), Some(&own), &[], None, &Ok(()));
         let found = problems(&lines);
         assert_eq!(found.len(), 1, "{lines:?}");
         assert!(found[0].contains("without `nosuid`"), "{lines:?}");
         assert!(!found[0].contains("`nodev`"), "{lines:?}");
 
         let own = nfs("rw,vers=4.2,hard,nosuid,nodev,local_lock=all");
-        let lines = volume_lines(std::path::Path::new("/d"), Some(&own), &[]);
+        let lines = volume_lines(std::path::Path::new("/d"), Some(&own), &[], None, &Ok(()));
         let found = problems(&lines);
         assert_eq!(found.len(), 1, "{lines:?}");
         assert!(found[0].contains("local_lock"), "{lines:?}");
@@ -525,6 +692,8 @@ mod tests {
             std::path::Path::new("/d"),
             Some(&own),
             &[seen("pod a", "nfs4", "rw,vers=4.2,soft,nosuid,nodev")],
+            None,
+            &Ok(()),
         );
         let found = problems(&lines);
         assert_eq!(found.len(), 1, "{lines:?}");
@@ -534,12 +703,152 @@ mod tests {
         );
     }
 
+    /// What a cluster showed (runc 1.5.3): the persistent volumes name
+    /// `nosuid` and `nodev`, the node's mount has them, and the mount the
+    /// runtime makes in each container has neither. Where the persistent
+    /// volume names both and whoever has the mount gains no privilege and
+    /// has no `CAP_MKNOD`, as this run showed, that is a warning that says
+    /// why; it stays a problem where the persistent volume lacks one, was
+    /// not read, or the rules were not shown (C72 (9)).
+    #[test]
+    fn a_mount_the_runtime_made_without_nosuid_is_judged_by_the_persistent_volume() {
+        let sound = |volume: &str, options: &str| {
+            Ok(PersistentVolumeSeen {
+                claim: format!("ns/{volume}-claim"),
+                volume: volume.to_owned(),
+                options: options.split(',').map(str::to_owned).collect(),
+            })
+        };
+        let operator = |content, hub, pod_rules| OperatorVolume {
+            content,
+            hub,
+            pod_rules,
+        };
+        let pv = "vers=4.2,hard,nosuid,nodev";
+        // As the cluster showed it: `rw,relatime` in the container.
+        let own = MountFacts::from_parts(
+            "/var/lib/openseat".into(),
+            "nfs4",
+            "rw,relatime",
+            "rw,vers=4.2,hard,proto=tcp",
+        );
+        let pods = [SeenMount {
+            seen_by: "pod a".to_owned(),
+            fs_type: "nfs4".to_owned(),
+            options: "ro,relatime".to_owned(),
+            super_options: "rw,vers=4.2,hard,proto=tcp".to_owned(),
+        }];
+        let judge = |operator: Option<&OperatorVolume>,
+                     own_rules: std::result::Result<(), String>| {
+            volume_lines(
+                std::path::Path::new("/var/lib/openseat"),
+                Some(&own),
+                &pods,
+                operator,
+                &own_rules,
+            )
+        };
+        let warnings = |lines: &[ReportLine]| -> Vec<String> {
+            lines
+                .iter()
+                .filter(|l| l.level == ReportLevel::Warning)
+                .map(|l| l.text.clone())
+                .collect()
+        };
+
+        // The sound install: two warnings, no problem.
+        let good = operator(sound("pv-content", pv), sound("pv-hub", pv), Ok(()));
+        let lines = judge(Some(&good), Ok(()));
+        assert!(problems(&lines).is_empty(), "{lines:?}");
+        let said = warnings(&lines);
+        assert_eq!(said.len(), 2, "{lines:?}");
+        assert!(
+            said[0].starts_with("the Hub's own mount is NFS mounted without `nosuid` and `nodev`")
+                && said[0].contains("persistent volume `pv-hub` names them")
+                && said[0].contains("no_new_privs")
+                && said[0].contains("`NoNewPrivs` is 1"),
+            "{}",
+            said[0]
+        );
+        assert!(
+            said[1].starts_with("the volume as mounted in a pod is NFS mounted without")
+                && said[1].contains("`pv-content`")
+                && said[1].contains("CAP_MKNOD")
+                && said[1].contains("dry runs showed in force"),
+            "{}",
+            said[1]
+        );
+
+        // Without what the kind read: a problem, as before.
+        let lines = judge(None, Ok(()));
+        assert_eq!(problems(&lines).len(), 2, "{lines:?}");
+
+        // A persistent volume that lacks `nodev`: a problem that names it.
+        let lacking = operator(
+            sound("pv-content", "vers=4.2,hard,nosuid"),
+            sound("pv-hub", pv),
+            Ok(()),
+        );
+        let lines = judge(Some(&lacking), Ok(()));
+        let found = problems(&lines);
+        assert_eq!(found.len(), 1, "{lines:?}");
+        assert!(
+            found[0].contains("`pv-content`") && found[0].contains("does not name `nodev`"),
+            "{}",
+            found[0]
+        );
+
+        // One that could not be read: a problem that says why.
+        let unread = operator(
+            Err("the Hub's account may not read the claim `ns/x`".to_owned()),
+            sound("pv-hub", pv),
+            Ok(()),
+        );
+        let found_lines = judge(Some(&unread), Ok(()));
+        let found = problems(&found_lines);
+        assert_eq!(found.len(), 1, "{found_lines:?}");
+        assert!(found[0].contains("may not read the claim"), "{}", found[0]);
+
+        // The rules not shown: for the pods by this run's probes, for the
+        // Hub by its own status.
+        let ruleless = operator(
+            sound("pv-content", pv),
+            sound("pv-hub", pv),
+            Err("the admission rule \"no gain of privilege\" was not probed in this run".into()),
+        );
+        let lines = judge(Some(&ruleless), Err("no no_new_privs".to_owned()));
+        let found = problems(&lines);
+        assert_eq!(found.len(), 2, "{lines:?}");
+        assert!(found[0].contains("no no_new_privs"), "{}", found[0]);
+        assert!(
+            found[1].contains("was not probed in this run"),
+            "{}",
+            found[1]
+        );
+    }
+
+    /// The Hub's own rules are read from its status: `NoNewPrivs` and
+    /// the bounding set without `CAP_MKNOD` (bit 27).
+    #[test]
+    fn the_hubs_own_rules_are_read_from_its_status() {
+        let status = |nnp: &str, bounding: &str| {
+            format!("Name:\topenseat-hub\nCapBnd:\t{bounding}\nNoNewPrivs:\t{nnp}\n")
+        };
+        assert_eq!(own_rules(&status("1", "0000000000000000")), Ok(()));
+        // A container's default set has `CAP_MKNOD`.
+        let err = own_rules(&status("1", "00000000a80425fb")).unwrap_err();
+        assert!(err.contains("CAP_MKNOD"), "{err}");
+        let err = own_rules(&status("0", "0000000000000000")).unwrap_err();
+        assert!(err.contains("allowPrivilegeEscalation"), "{err}");
+        assert!(own_rules("Name:\tx\nNoNewPrivs:\t1\n").is_err());
+    }
+
     /// What was not tried is a warning, not a problem: another NFS
     /// version, a disk of one machine, a type nobody tried.
     #[test]
     fn what_was_not_tried_is_a_warning() {
         let warnings = |own: &MountFacts| -> Vec<String> {
-            let lines = volume_lines(std::path::Path::new("/d"), Some(own), &[]);
+            let lines = volume_lines(std::path::Path::new("/d"), Some(own), &[], None, &Ok(()));
             assert!(problems(&lines).is_empty(), "{lines:?}");
             lines
                 .into_iter()
@@ -571,6 +880,8 @@ mod tests {
             std::path::Path::new("/d"),
             Some(&own),
             &[seen("pod a", "ext4", "rw")],
+            None,
+            &Ok(()),
         );
         let found = problems(&lines);
         assert_eq!(found.len(), 1, "{lines:?}");
@@ -582,6 +893,8 @@ mod tests {
             std::path::Path::new("/d"),
             None,
             &[seen("pod a", "nfs4", GOOD)],
+            None,
+            &Ok(()),
         );
         assert_eq!(lines[0].level, ReportLevel::NotProbed, "{lines:?}");
         assert!(problems(&lines).is_empty(), "{lines:?}");

@@ -1990,7 +1990,18 @@ async fn report_and_identity(
             // and the mounts the probe pods reported, judged alike.
             let data_dir = config.server.data_dir.clone();
             let own = crate::mounts::of(&data_dir);
-            let lines = crate::check_cluster::volume_lines(&data_dir, own.as_ref(), &report.mounts);
+            // The Hub's own rules, read from this process: `check` runs
+            // in the Hub's container.
+            let own_rules = std::fs::read_to_string("/proc/self/status")
+                .map_err(|e| format!("the Hub's own status could not be read: {e}"))
+                .and_then(|status| crate::check_cluster::own_rules(&status));
+            let lines = crate::check_cluster::volume_lines(
+                &data_dir,
+                own.as_ref(),
+                &report.mounts,
+                report.operator_volume.as_ref(),
+                &own_rules,
+            );
             crate::check_cluster::with_volume(&mut report, lines);
         }
         said.push(report);

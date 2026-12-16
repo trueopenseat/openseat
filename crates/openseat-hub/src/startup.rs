@@ -41,6 +41,12 @@ const HOUSEKEEPING: Duration = openseat_deploy::retention::CLEANUP_PERIOD;
 /// they could not be put right; each is tried again only once its own
 /// pause, which grows to a bound, has passed (C129(1)).
 const HELD_PASS: Duration = Duration::from_secs(15);
+/// How often the Hub runs the own clean-up of the backends whose
+/// instances are pods, beside the hourly one: that kind probes its
+/// admission rules every five minutes and removes its check pods after a
+/// quarter of an hour, and each of its parts keeps its own time, so a
+/// pass that finds nothing due does little.
+const PODS_PASS: Duration = Duration::from_secs(60);
 /// How long to wait before adoption is tried again after it failed.
 const ADOPT_RETRY: Duration = Duration::from_secs(10);
 /// How often the instances are looked at for log files to export.
@@ -462,11 +468,23 @@ fn probe_again(
 /// The protections a backend is probed again for while one is pending:
 /// the required ones, with `distinct_identity` and `fs_isolation`, which
 /// decide whether the backend is unprotected (C50) whatever `require` says.
-fn watched(required: &[Protection]) -> Vec<Protection> {
+///
+/// A backend whose instances are pods starts no content at all while a
+/// protection is not probed, whatever `require` names (`every`): there
+/// every protection is watched. A cluster showed why: the probe of the
+/// memory limit gave no answer at one start in four, `resource_limits`
+/// was required by nobody and so never probed again, and every start of
+/// content was refused until the Hub was started anew.
+fn watched(required: &[Protection], every: bool) -> Vec<Protection> {
     let mut watched = required.to_vec();
-    for protection in [Protection::DistinctIdentity, Protection::FsIsolation] {
-        if !watched.contains(&protection) {
-            watched.push(protection);
+    let more: &[Protection] = if every {
+        &Protection::ALL
+    } else {
+        &[Protection::DistinctIdentity, Protection::FsIsolation]
+    };
+    for protection in more {
+        if !watched.contains(protection) {
+            watched.push(*protection);
         }
     }
     watched
@@ -585,10 +603,19 @@ where
 /// protection, so deployments that require it are refused; but it is no
 /// sign of a missing protection either, so the Hub does not stay that way
 /// until it is restarted: the backend is tried again.
-async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safeguards::Observer>) {
+async fn establish_at_start(
+    backends: &Arc<Backends>,
+    observer: &Arc<crate::safeguards::Observer>,
+    apart: &HashSet<String>,
+    of_pods: &HashSet<String>,
+    delays: ProbeDelays,
+) {
     // Each backend starts from what its last recorded check decided, so a
     // probe that fails now keeps a protection found missing before.
     for name in backends.names() {
+        if apart.contains(name) {
+            continue;
+        }
         observer.start_from_record(name).await;
         // C83: a kind compares what was recorded and may take it, so that
         // its next establishment runs no probe for it.
@@ -603,7 +630,7 @@ async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safe
             }
         }
     }
-    for (name, result) in backends.establish_all().await {
+    for (name, result) in backends.establish_all_but(apart).await {
         let Some(named) = backends.get(&name) else {
             continue;
         };
@@ -617,7 +644,7 @@ async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safe
                     let (asked, on) = (Arc::clone(&asked), on.clone());
                     async move { asked.retry_runtime(&on).await.map_err(|e| e.message) }
                 },
-                PROBE_DELAYS,
+                delays,
             ));
         }
         // What it declares now, established or still pending, is recorded
@@ -632,7 +659,10 @@ async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safe
                 result.is_ok(),
             )
             .await;
-        let required = watched(&crate::state::config_protections(&named.required));
+        let required = watched(
+            &crate::state::config_protections(&named.required),
+            of_pods.contains(&name),
+        );
         let result = result.map_err(|e| e.message);
         let Some(again) = probe_again(&result, &required) else {
             continue;
@@ -642,7 +672,7 @@ async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safe
                 backend = %name,
                 "the host's protections could not be established: {why}. Every deployment is \
                  refused until they are; trying again every {} seconds.",
-                PROBE_DELAYS.unreachable.as_secs()
+                delays.unreachable.as_secs()
             ),
             ProbeAgain::Undecided(names) => tracing::error!(
                 backend = %name,
@@ -651,7 +681,7 @@ async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safe
                  and the safeguards keep what an earlier probe decided, until a probe has \
                  decided them; trying again in {} seconds, then less often.",
                 names.join(", "),
-                PROBE_DELAYS.undecided.as_secs()
+                delays.undecided.as_secs()
             ),
         }
         let backend = Arc::clone(&named.backend);
@@ -676,7 +706,7 @@ async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safe
                 }
             },
             required,
-            PROBE_DELAYS,
+            delays,
             again,
         ));
     }
@@ -687,9 +717,9 @@ async fn establish_at_start(backends: &Arc<Backends>, observer: &Arc<crate::safe
 /// and tools configured for it when it is first seen. A backend that
 /// cannot answer now is said in the log; a deployment to it records them
 /// again before it chooses one.
-async fn record_images(backends: &Backends, store: &HubStore) {
+async fn record_images(backends: &Backends, store: &HubStore, apart: &HashSet<String>) {
     use openseat_store::repo::ImageRepo;
-    for (name, found) in backends.images().await {
+    for (name, found) in backends.images_but(apart).await {
         let found = match found {
             Ok(found) => found,
             Err(e) => {
@@ -983,6 +1013,43 @@ enum Opening {
     Command,
 }
 
+/// The backends a command neither establishes nor asks for their images:
+/// those whose instances are pods of a cluster. What the first cluster
+/// showed: `init-admin` made every probe pod and check pod of a start and
+/// took as long, to write one row. A Hub leaves none apart.
+fn left_apart(config: &HubConfig, opening: Opening) -> HashSet<String> {
+    match opening {
+        Opening::Hub => HashSet::new(),
+        Opening::Command => of_pods(config),
+    }
+}
+
+/// The backends whose instances are pods of a cluster: the ones a command
+/// leaves apart, and the ones whose own clean-up the Hub runs every
+/// [`PODS_PASS`].
+fn of_pods(config: &HubConfig) -> HashSet<String> {
+    kinds::entries(config)
+        .into_iter()
+        .filter(|entry| kinds::runs_elsewhere(entry))
+        .map(|entry| entry.name.clone())
+        .collect()
+}
+
+/// The own clean-up of the backends whose instances are pods, between two
+/// of the Hub's hourly ones (which run it too). Without it a rule that is
+/// removed from the cluster would show after an hour, not after five
+/// minutes, and a check pod would stay as long.
+async fn pods_pass(app: &App, names: &HashSet<String>) {
+    if names.is_empty() || !app.holding.can_work() {
+        return;
+    }
+    for (name, done) in app.backends.housekeeping_of(names).await {
+        if let Err(e) = done {
+            tracing::warn!(backend = %name, "the backend's own clean-up failed: {}", e.message);
+        }
+    }
+}
+
 /// What every `build*` comes to: the refusals of a start come first, so
 /// that no way of building a Hub passes them by.
 async fn build_app(
@@ -1125,8 +1192,19 @@ async fn build_app(
             kinds,
             &config,
         ));
-        establish_at_start(&backends, &observer).await;
-        record_images(&backends, &store).await;
+        // A command makes no pod (see `remote_parts`): the backends that
+        // run elsewhere are made, and neither probed nor asked for their
+        // images, which would each be pods of a cluster and minutes.
+        let apart = left_apart(&config, opening);
+        establish_at_start(
+            &backends,
+            &observer,
+            &apart,
+            &of_pods(&config),
+            PROBE_DELAYS,
+        )
+        .await;
+        record_images(&backends, &store, &apart).await;
         let signer: Arc<dyn Signer> = Arc::new(keys.signer());
         let mut options = DispatchOptions::from_config(&config.dispatch, &config.limits);
         options.budgets = budgets;
@@ -2268,6 +2346,8 @@ pub(crate) async fn runs_something(app: &App) -> bool {
 
 /// Runs the server until it is asked to stop.
 pub async fn serve(config_path: &Path) -> Result<(), String> {
+    // The first process of a container reaps what is given to it.
+    crate::reaper::start_if_first_process();
     let config = config::load(config_path)?;
     // Before telemetry is set up; `build` makes the same refusal.
     refuse_testing_backend(&config, privileges(), present)?;
@@ -2312,10 +2392,17 @@ pub async fn serve(config_path: &Path) -> Result<(), String> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut held = tokio::time::interval(HELD_PASS);
             held.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first pass a period after the start: the hourly clean-up
+            // runs at once and does the same.
+            let of_pods = of_pods(&app.config);
+            let mut pods =
+                tokio::time::interval_at(tokio::time::Instant::now() + PODS_PASS, PODS_PASS);
+            pods.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     _ = tick.tick() => housekeeping(&app).await,
                     _ = held.tick() => heal_held(&app).await,
+                    _ = pods.tick() => pods_pass(&app, &of_pods).await,
                 }
             }
         })
@@ -2458,9 +2545,156 @@ fn register_converters(config: &HubConfig, deployer: &Deployer<HubStore>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the first cluster showed: `init-admin` established the
+    /// `kubernetes` backend as a start does (six probe pods, a pod for
+    /// each image, minutes). A command leaves such a backend apart, and a
+    /// Hub leaves none.
+    #[test]
+    fn a_command_leaves_apart_the_backends_whose_instances_are_pods() {
+        let text = format!(
+            "[[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\n\
+             namespace = \"content\"\nvolume_claim = \"data\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{}\"\n\
+             architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"\n\
+             [[backends]]\nname = \"here\"\nkind = \"process\"\n",
+            "0".repeat(64)
+        );
+        let config: HubConfig = toml::from_str(&text).unwrap();
+        let apart = left_apart(&config, Opening::Command);
+        assert_eq!(apart, HashSet::from(["k8s".to_owned()]));
+        assert!(left_apart(&config, Opening::Hub).is_empty());
+        // The same backends are the ones whose own clean-up the Hub runs
+        // every minute: the admission rules are due every five minutes,
+        // which an hourly clean-up alone would not keep.
+        assert_eq!(of_pods(&config), HashSet::from(["k8s".to_owned()]));
+        // And the ones of which every protection is probed again while it
+        // is pending: such a backend starts nothing meanwhile.
+        let required = [Protection::FsIsolation];
+        assert!(watched(&required, true).contains(&Protection::ResourceLimits));
+        assert_eq!(watched(&required, true).len(), Protection::ALL.len());
+        assert_eq!(
+            watched(&required, false),
+            [Protection::FsIsolation, Protection::DistinctIdentity]
+        );
+        let limits_pending = answer(Protection::ResourceLimits, ProbeOutcome::NotAttempted);
+        assert!(probe_again(&Ok(limits_pending.clone()), &watched(&required, true)).is_some());
+        assert!(probe_again(&Ok(limits_pending), &watched(&required, false)).is_none());
+        const {
+            assert!(
+                PODS_PASS.as_secs() * 5
+                    <= openseat_exec::kubernetes::protect::ADMISSION_EVERY.as_secs()
+            );
+        }
+    }
     use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome, ProbeScope};
     use std::sync::Mutex;
     use std::time::Instant;
+
+    /// Review of 6.1-H: `establish_at_start` itself, with what
+    /// `left_apart`, `of_pods` and `watched` give it. As a command it
+    /// probes no backend whose instances are pods, and the others as
+    /// usual. As a Hub it probes every backend, and probes one of pods
+    /// again while any protection is pending, required or not; another
+    /// backend is probed again only for those it watches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn establish_at_start_leaves_apart_and_watches_as_the_opening_says() {
+        use openseat_exec::fake::{Call, FakeBackend};
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "[[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\n\
+             namespace = \"content\"\nvolume_claim = \"data\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{}\"\n\
+             architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"\n\
+             [[backends]]\nname = \"here\"\nkind = \"process\"\n",
+            "0".repeat(64)
+        );
+        let config: HubConfig = toml::from_str(&text).unwrap();
+        let store: HubStore =
+            openseat_store::sqlite::SqliteStore::open(&dir.path().join("hub.db"), 0)
+                .await
+                .unwrap()
+                .into();
+        let delays = ProbeDelays {
+            unreachable: Duration::from_millis(50),
+            undecided: Duration::from_millis(50),
+            undecided_max: Duration::from_millis(50),
+        };
+        // Each backend leaves `resource_limits` unprobed, which nobody
+        // requires.
+        let opened = |opening: Opening| {
+            let pods = Arc::new(FakeBackend::with_capabilities(answer(
+                Protection::ResourceLimits,
+                ProbeOutcome::NotAttempted,
+            )));
+            let here = Arc::new(FakeBackend::with_capabilities(answer(
+                Protection::ResourceLimits,
+                ProbeOutcome::NotAttempted,
+            )));
+            let backends = Arc::new(
+                Backends::new(
+                    vec![
+                        Named {
+                            name: "k8s".to_owned(),
+                            required: Vec::new(),
+                            backend: pods.clone(),
+                        },
+                        Named {
+                            name: "here".to_owned(),
+                            required: Vec::new(),
+                            backend: here.clone(),
+                        },
+                    ],
+                    "k8s",
+                    Arc::new(openseat_exec::set::MemoryRecords::default()),
+                )
+                .unwrap(),
+            );
+            let observer = Arc::new(crate::safeguards::Observer::new(
+                store.clone(),
+                Arc::new(openseat_store::sqlite::EventWriter::start(store.clone())),
+                None,
+                HashMap::new(),
+                &config,
+            ));
+            let apart = left_apart(&config, opening);
+            let of_pods = of_pods(&config);
+            async move {
+                establish_at_start(&backends, &observer, &apart, &of_pods, delays).await;
+                (pods, here)
+            }
+        };
+        let establishments = |fake: &FakeBackend| {
+            fake.calls()
+                .iter()
+                .filter(|c| matches!(c, Call::Establish))
+                .count()
+        };
+
+        let (pods, here) = opened(Opening::Command).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            establishments(&pods),
+            0,
+            "a command probes no backend of pods"
+        );
+        assert_eq!(establishments(&here), 1, "and the others once");
+
+        let (pods, here) = opened(Opening::Hub).await;
+        let began = Instant::now();
+        while establishments(&pods) < 3 && began.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            establishments(&pods) >= 3,
+            "a backend of pods is probed again while any protection is pending"
+        );
+        assert_eq!(
+            establishments(&here),
+            1,
+            "another only for those it watches"
+        );
+    }
 
     /// What a probing kind declares after a probe whose answer about one
     /// protection is one check for instances with `outcome`, and one for

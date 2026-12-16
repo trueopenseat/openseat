@@ -41,6 +41,10 @@
 #               left loaded; one the test loaded is unloaded again.
 #   OPENSEAT_TEST_KEEP=1
 #               leave the namespaces and the release in place for a look.
+#   OPENSEAT_TEST_NAME_PREFIX
+#               what the release's name begins with (default `openseat`),
+#               for a cluster whose other users go by a prefix. The chart's
+#               names are the release's only when it holds "openseat".
 #   OPENSEAT_TEST_RECORD_DIR
 #               an existing directory. The case of the Hub's own pod (the
 #               pod builder's `pod-planned.json`) writes there what it sent
@@ -50,7 +54,7 @@
 #               they are what the test
 #               `the_pod_a_cluster_admitted_is_the_pod_that_was_sent` compares.
 #
-# Names: the release `openseat-ct-<random>`, the namespaces
+# Names: the release `<prefix>-ct-<random>`, the namespaces
 # `<release>-hub`, `<release>-content` and `<release>-other`; everything
 # cluster-scoped it makes carries the release's name and is removed at the
 # end, whatever happens. The one thing it can leave: an empty directory
@@ -83,7 +87,12 @@ if [ -z "${KUBECONFIG:-}" ] && [ ! -r "$HOME/.kube/config" ]; then
 fi
 
 rand=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
-rel="openseat-ct-$rand"
+name_prefix=${OPENSEAT_TEST_NAME_PREFIX:-openseat}
+case "$name_prefix" in
+*openseat*) ;;
+*) echo "FAIL setup: OPENSEAT_TEST_NAME_PREFIX must hold \"openseat\""; echo "SUMMARY: 0 passed, 1 failed, 0 skipped"; exit 1 ;;
+esac
+rel="$name_prefix-ct-$rand"
 ns_hub="$rel-hub"
 ns_content="$rel-content"
 ns_other="$rel-other"
@@ -499,6 +508,30 @@ else
     bad "the Hub's network policy: the Hub's pods, in from its replicas and from the ingress namespace on the Hub's port, nothing else" "$(first_line "$hub_got")"
 fi
 
+# The Job of a command that needs the database to itself: one pod, run
+# once and never again (a second `init-admin` would be refused and the
+# first's one-time password lost with its pod), removed an hour after it
+# ends, and with the token of the Hub's account only for `backend ...`,
+# which speaks to the API.
+job_fields() {
+    helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
+        "$@" --show-only templates/hub-init-admin.yaml 2>&1 |
+        # The Job's document alone: kubectl prints one object as itself
+        # and several as a List, and the file may render a claim too.
+        awk 'function out() { if (job) printf "%s", doc; doc = ""; job = 0 }
+             /^---/ { out(); next } { doc = doc $0 "\n" } /^kind: Job$/ { job = 1 }
+             END { out() }' |
+        kc create --dry-run=client -f - \
+            -o jsonpath='{.spec.backoffLimit}|{.spec.ttlSecondsAfterFinished}|{.spec.template.spec.restartPolicy}|{.spec.template.spec.automountServiceAccountToken}' 2>&1
+}
+jobs_got="init-admin=$(job_fields --set hub.initAdmin.enabled=true) backend=$(job_fields --set-json 'hub.command.args=["backend","sweep","k8s","--list"]') rotate-keys=$(job_fields --set-json 'hub.command.args=["rotate-keys"]')"
+jobs_want="init-admin=0|3600|Never|false backend=0|3600|Never|true rotate-keys=0|3600|Never|false"
+if [ "$jobs_got" = "$jobs_want" ]; then
+    ok "the Job of a command runs once, goes an hour after it ends, and has the account's token only for backend"
+else
+    bad "the Job of a command runs once, goes an hour after it ends, and has the account's token only for backend" "$(first_line "$jobs_got")"
+fi
+
 # --- The Hub's rights (C42) ------------------------------------------------------
 wrong=
 can() { # WANT VERB RESOURCE[/SUBRESOURCE] NAMESPACE
@@ -524,6 +557,13 @@ can no create pods kube-system
 can no list pods "$ns_hub"
 can no get nodes default
 can no create namespaces default
+# The shared volume's claims and persistent volumes by name only, for
+# `check`'s look at their mount options (C72 (9)): no list of either.
+can no list persistentvolumeclaims "$ns_content"
+can no list persistentvolumes default
+can no get persistentvolumes default
+got=$(kc auth can-i get "persistentvolumeclaim/$claim" -n "$ns_content" --as="$sa" 2>/dev/null | head -n 1)
+[ "$got" = yes ] || wrong="$wrong [yes expected: get persistentvolumeclaim/$claim in $ns_content, got ${got:-nothing}]"
 # The Hub may get its own pod by name, and no other (resourceNames).
 got_own=$(kc --as="$sa" get pod "$full-0" -n "$ns_hub" 2>&1)
 case "$got_own" in

@@ -726,6 +726,37 @@ pub struct SeenMount {
     pub super_options: String,
 }
 
+/// A persistent volume behind a claim of the shared volume, as the
+/// cluster names it: what the operator set for the mounts (C54).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistentVolumeSeen {
+    /// The claim, as `<namespace>/<name>`.
+    pub claim: String,
+    /// The persistent volume's name.
+    pub volume: String,
+    /// Its `mountOptions`, in order.
+    pub options: Vec<String>,
+}
+
+/// What the operator set for the shared volume of a backend of pods, and
+/// whether this run showed the rules of a content pod that make a set-id
+/// file and a device node on the volume of no use in it (C72 (9)): a
+/// container runtime may leave `nosuid` and `nodev` out of the mount it
+/// makes in a container, whatever the persistent volume names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorVolume {
+    /// The persistent volume behind the content namespace's claim, or why
+    /// it was not read.
+    pub content: std::result::Result<PersistentVolumeSeen, String>,
+    /// The persistent volume behind the Hub's own claim, or why it was
+    /// not read.
+    pub hub: std::result::Result<PersistentVolumeSeen, String>,
+    /// That a content pod can gain no privilege (`no_new_privs`) and add
+    /// no capability, as this run's admission probes showed; or why that
+    /// was not shown.
+    pub pod_rules: std::result::Result<(), String>,
+}
+
 /// What a kind says to `openseat-hub check` beside its protections, its
 /// attempts and its images (stage 6, piece 6.1-F). Nothing in it is
 /// stored.
@@ -742,6 +773,9 @@ pub struct KindReport {
     /// Hub, with dry runs and probe pods,"); empty for the wording of a
     /// kind whose helper probes.
     pub attempts_made_by: String,
+    /// What the operator set for the shared volume, for a kind whose
+    /// pods mount it.
+    pub operator_volume: Option<OperatorVolume>,
 }
 
 /// A configured image as a kind with images found it (stage 4.3, C81):

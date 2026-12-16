@@ -218,7 +218,8 @@ FAKE
 chmod +x "$top/bin/kubectl"
 
 # A cluster as the chart leaves it: the binding of the admission policy,
-# two network policies, the namespace without a label for injection.
+# two network policies of the content namespace and the one on the Hub's
+# pods, the namespace without a label for injection.
 new_cluster() { # directory
     rm -rf "$1"
     mkdir -p "$1/obj" "$1/tmp"
@@ -241,6 +242,13 @@ EOF
  "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"], "marker": "$policy"}}
 EOF
     done
+    # The chart's policy on the Hub's own pods, in the Hub's namespace.
+    cat >"$1/obj/networkpolicy.hub.rel-hub.json" <<'EOF'
+{"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+ "metadata": {"name": "rel-hub", "namespace": "hub", "uid": "u-rel-hub",
+   "resourceVersion": "12", "generation": 1},
+ "spec": {"podSelector": {"matchLabels": {"app": "hub"}}, "policyTypes": ["Ingress"], "marker": "rel-hub"}}
+EOF
     cat >"$1/obj/namespace._.content.json" <<'EOF'
 {"apiVersion": "v1", "kind": "Namespace",
  "metadata": {"name": "content", "uid": "u-ns", "resourceVersion": "13",
@@ -437,6 +445,11 @@ grep -q '^delete validatingadmissionpolicybinding rel-content$' "$c/calls" &&
     grep -q '^create role openseat-check-tests-exec$' "$c/calls"
 expect "the whole run did remove the binding and the policies, label the namespace and give a right" $? \
     "$(tr '\n' ';' <"$c/calls")"
+# The control run removes the policy on the Hub's pods too: with it in
+# force, a content pod's connection to the Hub does not open, and the
+# control run would fail for a rule it did not remove.
+grep -q '^delete networkpolicy rel-hub$' "$c/calls"
+expect "the control run removes the policy on the Hub's pods as well" $? "$(tr '\n' ';' <"$c/calls")"
 grep -q "^create -f $(saved_of "$c")/binding.json\$" "$c/calls" && ! grep -q '^apply ' "$c/calls"
 expect "the whole run put every object back with create, and none with apply" $? "$(tr '\n' ';' <"$c/calls")"
 grep -q "^SAVED: .*put back by hand: kubectl create -f '$(saved_of "$c")' " "$c/out" && [ ! -e "$(saved_of "$c")" ]
@@ -512,8 +525,9 @@ run_script "$c"
 expect "after KILL with the network policies away they are away" $? "$(digest "$c")"
 second_run "$c"
 status=$?
-[ "$(sed -n 1p "$c/calls")" = "create -f $(saved_of "$c")/policy-deny-all.json" ] &&
-    [ "$(sed -n 2p "$c/calls")" = "create -f $(saved_of "$c")/policy-agent.json" ] &&
+[ "$(sed -n 1p "$c/calls")" = "create -f $(saved_of "$c")/hub-policy-rel-hub.json" ] &&
+    [ "$(sed -n 2p "$c/calls")" = "create -f $(saved_of "$c")/policy-deny-all.json" ] &&
+    [ "$(sed -n 3p "$c/calls")" = "create -f $(saved_of "$c")/policy-agent.json" ] &&
     grep -q '^LEFT OVER: ' "$c/out" && grep -q '^PASS what an earlier run left is put back$' "$c/out"
 expect "a run after KILL puts back from the saved copies before it does anything else" $? \
     "$(head -n 3 "$c/calls" | tr '\n' ';') $(head -n 6 "$c/out" | tr '\n' ' ')"
@@ -557,7 +571,7 @@ run_script "$c"
 second_run "$c" OPENSEAT_FAKE_APPLY_FAILS=1
 status=$?
 [ "$status" -eq 1 ] && grep -q '^RESTORE FAILED' "$c/out" && ! grep -q -e '^delete ' -e '^label ' "$c/calls" &&
-    [ "$(sort "$(saved_of "$c")/owed" 2>/dev/null | tr '\n' ';')" = "object|networkpolicy|agent|policy-agent.json|content;object|networkpolicy|deny-all|policy-deny-all.json|content;" ] &&
+    [ "$(sort "$(saved_of "$c")/owed" 2>/dev/null | tr '\n' ';')" = "object|networkpolicy|agent|policy-agent.json|content;object|networkpolicy|deny-all|policy-deny-all.json|content;object|networkpolicy|rel-hub|hub-policy-rel-hub.json|hub;" ] &&
     [ -s "$(saved_of "$c")/policy-agent.json" ] && [ -s "$(saved_of "$c")/policy-deny-all.json" ]
 expect "what an earlier run left and cannot be put back stops the run, with the copies and the list kept" $? \
     "status $status: $(tail -n 7 "$c/out" | tr '\n' ' '); $(tr '\n' ';' <"$c/calls")"

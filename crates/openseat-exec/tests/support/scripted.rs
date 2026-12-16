@@ -47,6 +47,8 @@ pub const OTHER_ARCH: &str = "registry.example.com/apps/python@sha256:3333333333
 pub struct Shown {
     pub id: Option<String>,
     pub field: Option<String>,
+    /// The application container's `imageID`.
+    pub digest_ref: Option<String>,
     /// The launcher's own exec failed with this errno.
     pub exec_failed: Option<String>,
     pub answer: Option<Value>,
@@ -75,6 +77,9 @@ pub struct World {
     pub range_listens: bool,
     /// The rules let a pod with the network into [`EMPTY_RANGE`].
     pub range_open: bool,
+    /// A pod with the network reaches the API: its own address is in no
+    /// excluded range, and the plug-in judges after the translation.
+    pub api_open: bool,
     /// An agent answers a peer that has no certificate.
     pub agent_answers_anyone: bool,
     /// The application sees the agent's processes (a negative case of
@@ -169,6 +174,7 @@ impl World {
             agent_unreachable: false,
             range_listens: false,
             range_open: false,
+            api_open: false,
             agent_answers_anyone: false,
             agent_visible: false,
             no_processes: false,
@@ -220,7 +226,8 @@ impl World {
         let address: SocketAddr = target.parse().unwrap();
         let let_through = !self.network
             || (pod.network_open && target == NAME_SERVICE && !self.name_service_down)
-            || (pod.network_open && !address.ip().is_loopback() && self.range_open);
+            || (pod.network_open && !address.ip().is_loopback() && self.range_open)
+            || (pod.network_open && target == API && self.api_open);
         if !let_through {
             // A rule drops the packets; a pod without a route never
             // sends one.
@@ -412,6 +419,7 @@ impl PodProbes for Scripted {
                     run.image_id = shown.id;
                     run.agent_image_id = world.agent_id.clone();
                     run.image_field = shown.field;
+                    run.image_digest_ref = shown.digest_ref;
                     run.answers = shown.answer.into_iter().collect();
                     if let Some(errno) = shown.exec_failed {
                         run.fault = (errno == "ENOEXEC").then(|| {

@@ -38,7 +38,8 @@
 #   OPENSEAT_TEST_APPARMOR    the profile's name (default
 #               `openseat-content-1`); `runtime-default` for none.
 #   OPENSEAT_TEST_NODE_LABEL  the node label of the profile (default
-#               `openseat.io/apparmor-openseat-content-1`).
+#               `apparmor.openseat.io/<profile>`, which is what
+#               load-apparmor-profile.sh sets and the Hub selects).
 #   OPENSEAT_TEST_SECOND_NODE the name of a second node, for the case of
 #               a log read on another node.
 #
@@ -84,7 +85,7 @@ agent_image=$OPENSEAT_TEST_AGENT_IMAGE
 image=$OPENSEAT_TEST_IMAGE
 claim=${OPENSEAT_TEST_CLAIM:-openseat-data}
 aa_name=${OPENSEAT_TEST_APPARMOR:-openseat-content-1}
-aa_label=${OPENSEAT_TEST_NODE_LABEL:-openseat.io/apparmor-openseat-content-1}
+aa_label=${OPENSEAT_TEST_NODE_LABEL:-apparmor.openseat.io/$aa_name}
 second=${OPENSEAT_TEST_SECOND_NODE:-}
 tag=ft-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
 

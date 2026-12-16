@@ -38,6 +38,13 @@ mod kube;
 mod stand_in;
 
 fn runner(f: &Fixture) -> PodRunner {
+    let owner = f.config().owner_name;
+    runner_of(f, &owner)
+}
+
+/// A runner of the Hub named `owner`: each call of the fixture's
+/// configuration is another Hub.
+fn runner_of(f: &Fixture, owner: &str) -> PodRunner {
     let cfg = f.config();
     let creds = HubCredentials::new(
         f.authorities.clone(),
@@ -51,7 +58,7 @@ fn runner(f: &Fixture) -> PodRunner {
         f.layout.clone(),
         fixture::BACKEND,
         fixture::INSTALLATION,
-        &cfg.owner_name,
+        owner,
         Shape::Host {
             launcher: f.cluster.shim().to_path_buf(),
         },
@@ -149,6 +156,87 @@ async fn a_workload_that_ignores_term_is_ended_by_the_launcher() {
     assert!(f.cluster.pods().is_empty());
 }
 
+/// What a cluster showed: a container that goes over its memory is ended
+/// as a whole, its launcher too, so no word of the end comes from the
+/// agent. The pod's status shows the end, and the probe is not waited for
+/// until its time limit (which made an establishment take two minutes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_container_the_cluster_ended_is_not_waited_for_to_the_time_limit() {
+    let f = fixture!();
+    let runner = runner(&f);
+    let mut pod = ProbePod::new(
+        "instances-a",
+        170_002,
+        Work::Probes(vec![text(&["stay", "60"])]),
+    );
+    pod.time_limit = Duration::from_secs(60);
+    let opened = runner.open(&pod).await.expect("the pod opens");
+    let name = f.cluster.pods()[0].name.clone();
+    let cluster = f.cluster.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cluster.set_terminated(&name, 137, "OOMKilled");
+    });
+    let began = std::time::Instant::now();
+    let run = runner.finish(&pod, opened).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "waited {:?}, as long as the time limit",
+        began.elapsed()
+    );
+    assert!(run.fault.is_none(), "{:?}", run.fault);
+    assert_eq!(run.ended, None, "the launcher said nothing");
+    assert_eq!(
+        run.terminated.as_ref().map(|t| t.reason.as_str()),
+        Some("OOMKilled")
+    );
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// [6.1-H] The flake of the memory probe ("the probe gave no answer" at
+/// three establishments of fifteen, on a busy node): a container the
+/// cluster ended for its memory ends with its launcher, so no word of
+/// the end comes, and the kubelet may write that end into the pod's
+/// status only after the wait for the workload gave up. The status is
+/// then still waited for, as it is after a launcher's word, and the end
+/// it shows is kept: before, the first look after the wait was taken as
+/// the last whenever the launcher had said nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_the_kubelet_writes_after_the_wait_is_still_seen() {
+    let f = fixture!();
+    let runner = runner(&f);
+    let mut pod = ProbePod::new(
+        "instances-a",
+        170_004,
+        // The second probe never answers: the first stays.
+        Work::Probes(vec![text(&["stay", "60"]), text(&["procs"])]),
+    );
+    pod.time_limit = Duration::from_secs(2);
+    let opened = runner.open(&pod).await.expect("the pod opens");
+    let name = f.cluster.pods()[0].name.clone();
+    let cluster = f.cluster.clone();
+    tokio::spawn(async move {
+        // Past the workload's time limit (2 s) and the three seconds
+        // its output is waited for after it.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        cluster.set_terminated(&name, 137, "OOMKilled");
+    });
+    let began = std::time::Instant::now();
+    let run = runner.finish(&pod, opened).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(run.ended, None, "the launcher said nothing");
+    assert_eq!(run.answers.len(), 1, "cut short: {:?}", run.answers);
+    assert_eq!(
+        run.terminated.as_ref().map(|t| t.reason.as_str()),
+        Some("OOMKilled"),
+        "the end the kubelet wrote late is kept"
+    );
+}
+
 /// [Proof, C28] A probe pod that the cluster changed gives no answer:
 /// it is deleted before its workload is started, whether the change
 /// shows at admission or only afterwards.
@@ -227,6 +315,86 @@ async fn a_check_pod_is_left_by_the_orphan_sweep_and_deleted_past_its_time() {
     assert!(f.cluster.pods().is_empty());
     assert!(!later.place(&pod.id).exists());
     drop(opened);
+}
+
+/// What the first cluster showed: a Hub whose start was interrupted left
+/// its probe pods, and the next start made its own beside them. At its
+/// first establishment a Hub deletes the check pods that carry its own
+/// name and that it is not probing with, young as they are; another
+/// Hub's young pod, and one of its own that it is using, are left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_deletes_the_check_pods_an_interrupted_start_of_the_same_hub_left() {
+    let f = fixture!();
+    let before = runner_of(&f, "hub-0");
+    let mut pod = ProbePod::new("instances-a", 170_000, Work::Probes(vec![text(&["procs"])]));
+    pod.own_dir = true;
+    let left = before.open(&pod).await.expect("the pod opens");
+    // The same process: it is probing with the pod.
+    assert_eq!(before.sweep_own().await.unwrap(), 0);
+    assert_eq!(f.cluster.pods().len(), 1);
+    // The process after it, of another Hub: not its pod, and young.
+    let other = runner_of(&f, "hub-1");
+    assert_eq!(other.sweep_own().await.unwrap(), 0);
+    assert_eq!(f.cluster.pods().len(), 1);
+    // The process after it, of the same Hub: the housekeeping's sweep
+    // leaves a young pod, the start's deletes it with its directory.
+    let after = runner_of(&f, "hub-0");
+    assert_eq!(after.sweep().await.unwrap(), 0);
+    assert_eq!(f.cluster.pods().len(), 1);
+    assert_eq!(after.sweep_own().await.unwrap(), 1);
+    assert!(f.cluster.pods().is_empty());
+    assert!(!after.place(&pod.id).exists());
+    drop(left);
+}
+
+/// L2 (review of 6.1-H): two runs of `openseat-hub check` at once. Each
+/// has an owner name of its own, so the start of the one does not delete
+/// the probe pods the other is probing with, young as they are; a run
+/// that died leaves pods that go by their age.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_runs_of_check_at_once_leave_each_other_s_pods_alone() {
+    use openseat_exec::kubernetes::probes::{CHECK_OWNER_PREFIX, check_run_owner};
+    let f = fixture!();
+    let (one, two) = (check_run_owner(), check_run_owner());
+    assert_ne!(one, two);
+    for owner in [&one, &two] {
+        // A label's value: at most 63 letters, digits and `-`.
+        assert!(
+            owner.starts_with(CHECK_OWNER_PREFIX) && owner.len() <= 63,
+            "{owner}"
+        );
+        assert!(
+            owner
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        );
+    }
+    let first = runner_of(&f, &one);
+    let second = runner_of(&f, &two);
+    let pod_of = |name: &str| {
+        let mut pod = ProbePod::new(name, 170_000, Work::Probes(vec![text(&["procs"])]));
+        pod.own_dir = true;
+        pod
+    };
+    let (a, b) = (pod_of("instances-a"), pod_of("instances-b"));
+    let (opened_a, opened_b) = tokio::join!(first.open(&a), second.open(&b));
+    let (opened_a, opened_b) = (opened_a.expect("a opens"), opened_b.expect("b opens"));
+    // Both starts sweep what they take for their own leftovers, at once.
+    let (swept_one, swept_two) = tokio::join!(first.sweep_own(), second.sweep_own());
+    assert_eq!((swept_one.unwrap(), swept_two.unwrap()), (0, 0));
+    assert_eq!(f.cluster.pods().len(), 2, "each run's pod is left");
+    assert!(first.place(&a.id).exists() && second.place(&b.id).exists());
+    // The second run dies; a third run leaves its young pod, and deletes
+    // it once it is past its time, as any other's.
+    drop(opened_b);
+    drop(second);
+    let mut third = runner_of(&f, &check_run_owner());
+    assert_eq!(third.sweep_own().await.unwrap(), 0);
+    assert_eq!(f.cluster.pods().len(), 2);
+    third.life = Duration::ZERO;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert_eq!(third.sweep().await.unwrap(), 2);
+    drop(opened_a);
 }
 
 /// The answers of an examiner whose cluster is not there: what the kind

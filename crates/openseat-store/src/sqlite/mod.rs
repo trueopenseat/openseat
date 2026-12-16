@@ -525,10 +525,27 @@ pub(crate) fn give_to_directory_owner(file: &std::fs::File, path: &Path) -> std:
     };
     let owner = std::fs::metadata(dir)?;
     let made = file.metadata()?;
-    if (made.uid(), made.gid()) != (owner.uid(), owner.gid()) {
+    if hand_over_needed(
+        (made.uid(), made.gid()),
+        (owner.uid(), owner.gid()),
+        rustix::process::geteuid().is_root(),
+    ) {
         std::os::unix::fs::fchown(file, Some(owner.uid()), Some(owner.gid()))?;
     }
     Ok(())
+}
+
+/// Whether a file of `made` (user, group) in a directory of `owner` is to
+/// be given to that owner by a process that is root or not.
+///
+/// A directory of root's needs none from a user who is not root: root
+/// opens a file whoever's it is, and such a user could give it nothing.
+/// What a cluster showed: the Hub's own volume in a pod is root's
+/// directory with the pod's group, the Hub is not root, and at every
+/// start it warned that the owner of the directory could not open the
+/// lock file, which was not so.
+fn hand_over_needed(made: (u32, u32), owner: (u32, u32), root: bool) -> bool {
+    made != owner && (root || owner.0 != 0)
 }
 
 /// Takes the lock that keeps a second process off the database. SQLite's own
@@ -891,6 +908,25 @@ fn unmatched<T>(stored: Option<T>) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a cluster showed: in a pod the directory of the database is
+    /// root's and the Hub is not root. Nothing is handed over then, and
+    /// nothing is warned of; every other difference is handed over as
+    /// before (C61(5), C62(4), C63(6)).
+    #[test]
+    fn a_file_in_roots_directory_is_not_handed_over_by_another_user() {
+        // The pod: the file is the Hub's with the volume's group.
+        assert!(!hand_over_needed((10001, 99000), (0, 99000), false));
+        // The same owner already.
+        assert!(!hand_over_needed((1000, 1000), (1000, 1000), false));
+        // A command run as root in the Hub's directory.
+        assert!(hand_over_needed((0, 0), (1000, 1000), true));
+        // Root in its own directory, with another group.
+        assert!(hand_over_needed((0, 0), (0, 99000), true));
+        // A user who is neither root nor the owner: tried, and its
+        // failure is what the caller warns of.
+        assert!(hand_over_needed((1001, 1001), (1000, 1000), false));
+    }
     use sqlx::Connection;
 
     #[tokio::test]

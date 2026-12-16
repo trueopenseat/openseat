@@ -1482,11 +1482,16 @@ impl Ctx<'_> {
                                 continue;
                             }
                             tokio::spawn(async move {
-                                if let Ok(mut to) =
-                                    tokio::net::TcpStream::connect(("127.0.0.1", port)).await
-                                {
-                                    let _ = tokio::io::copy_bidirectional(&mut one.stream, &mut to)
-                                        .await;
+                                match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                                    Ok(mut to) => {
+                                        let _ =
+                                            tokio::io::copy_bidirectional(&mut one.stream, &mut to)
+                                                .await;
+                                    }
+                                    Err(e) => tracing::warn!(
+                                        "a build's connection was not carried to the package \
+                                         proxy of its build (port {port}): {e}"
+                                    ),
                                 }
                             });
                         }
