@@ -125,6 +125,11 @@ ok() { printf 'PASS %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf 'FAIL %s: %s\n' "$1" "$2"; fail=$((fail + 1)); }
 skipped() { printf 'SKIP %s: %s\n' "$1" "$2"; skip=$((skip + 1)); }
 first_line() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+# What a failed command of the client said: its `error:` line, which a
+# deployment's log tail would hide, else its last lines.
+error_of() {
+    printf '%s\n' "$1" | grep -m1 '^error:' || printf '%s\n' "$1" | tail -n 6
+}
 summary() { echo "SUMMARY: $pass passed, $fail failed, $skip skipped"; }
 
 # --- What it was given ------------------------------------------------------
@@ -541,7 +546,7 @@ if has_stage content && [ "$installed" = yes ]; then
         deployed=yes
     else
         bad "a bundle with a uv.lock is deployed: its environment is built in build pods and an instance starts" \
-            "$(first_line "$(printf '%s\n' "$out" | tail -n 6)")"
+            "$(first_line "$(error_of "$out")")"
     fi
 fi
 if [ "$deployed" = yes ]; then
@@ -672,7 +677,7 @@ if has_stage runs && [ "$installed" = yes ]; then
         fi
         jobs_cli delete --yes >/dev/null 2>&1
     else
-        bad "a bash script is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | grep -v '^ *log: *|' | tail -n 6)")"
+        bad "a bash script is deployed on the kind" "$(first_line "$(error_of "$out")")"
         jobs_cli delete --yes >/dev/null 2>&1
         skipped "a one-off run prints its line and exits 0" "the script is not deployed"
     fi
@@ -717,7 +722,7 @@ if has_stage runs && [ "$installed" = yes ]; then
     else
         kill "$watcher" 2>/dev/null
         wait "$watcher" 2>/dev/null
-        bad "a space of finished files is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | grep -v '^ *log: *|' | tail -n 6)")"
+        bad "a space of finished files is deployed on the kind" "$(first_line "$(error_of "$out")")"
         # Made by `init` all the same: the stage `delete` finds no space
         # left on the volume.
         page_cli delete --yes >/dev/null 2>&1
