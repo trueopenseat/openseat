@@ -10,7 +10,14 @@ See the status and the known limitations in the [README](./README.md).
 
 ### The `kubernetes` kind: one pod on the Hub's SQLite file (stage 6, C81)
 
-- **The chart's claim for the Hub's own volume is `ReadWriteOncePod`.**
+- **BREAKING (upgrade): the chart's claim for the Hub's own volume is
+  `ReadWriteOncePod`.** An installation made by an earlier chart has a
+  `ReadWriteOnce` claim, which cannot change: its `helm upgrade` is
+  refused until it sets `storage.state.accessMode: ReadWriteOnce` (and,
+  on SQLite, accepts the risk below) or moves the database to a new claim
+  (docs/kubernetes.md, "Upgrading an installation whose claim is
+  `ReadWriteOnce`").
+- **The access of the Hub's own claim.**
   The cluster then lets one pod at a time mount the volume of the SQLite
   file, on the same node too; `ReadWriteOnce` kept a second pod off it
   only on another node. `storage.state.accessMode: ReadWriteOnce` is the
@@ -29,7 +36,11 @@ See the status and the known limitations in the [README](./README.md).
   `accept_shared_volume_risk = true` accepts the risk, and the Hub then
   warns at each start. `openseat-hub check` names the claim and its
   access, and the risk whether or not it is accepted (a problem when it
-  is not).
+  is not). The database's path is resolved (symbolic links, `..`) before
+  it is matched against the mounts of the Hub's own container; a Hub
+  that finds the marks of a cluster without its pod's variables is
+  refused the same way; and an API that does not answer is asked again
+  for about 30 seconds before the start is refused.
 
 ### The `kubernetes` kind: Hub replicas as members (stage 6, piece 6.3-A, first part)
 

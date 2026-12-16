@@ -232,12 +232,26 @@ pub enum StateAccess {
     OnePod(String),
     /// Another pod could mount it: the volume, and how.
     Shared(String),
-    /// Neither was shown: why.
+    /// Neither was shown, by an answer of the cluster or by the pod's
+    /// own facts: why.
     Unknown(String),
+    /// The cluster's API gave no answer that settles it (no connection, a
+    /// time-out, a server error, a throttled request): worth another try.
+    Unreached(String),
 }
 
 /// The access mode that lets one pod mount a claim.
 pub const ONE_POD_ACCESS: &str = "ReadWriteOncePod";
+
+/// Why an object was not read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectError {
+    /// The API answered, and refused (no right, a bad request): another
+    /// try answers the same.
+    Refused(String),
+    /// No answer that settles anything: another try may.
+    Unreached(String),
+}
 
 /// What reads one object of the cluster by its path: `Ok(None)` when the
 /// API answers that there is no such object.
@@ -245,41 +259,114 @@ pub trait HubObjects: Send + Sync + 'static {
     fn object<'a>(
         &'a self,
         target: &'a str,
-    ) -> BoxFuture<'a, Result<Option<serde_json::Value>, String>>;
+    ) -> BoxFuture<'a, Result<Option<serde_json::Value>, ObjectError>>;
 }
 
-/// The volume of `pod` that holds `path`: the volume of the deepest mount
-/// of a container at `path` or above it. `None` where no mount holds it
-/// (the container's own file system).
-fn volume_holding<'a>(pod: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+/// The Hub's own container of `pod`: the one whose environment names the
+/// pod's UID from the downward API, as the chart's does; the only one of
+/// a pod of one container otherwise. A sidecar's mounts are not the Hub's.
+fn hub_container(pod: &serde_json::Value) -> Result<&serde_json::Value, String> {
+    use serde_json::Value;
+    let containers: Vec<&Value> = pod
+        .pointer("/spec/containers")
+        .and_then(Value::as_array)
+        .map(|all| all.iter().collect())
+        .unwrap_or_default();
+    let names_uid = |c: &&Value| {
+        c.get("env").and_then(Value::as_array).is_some_and(|env| {
+            env.iter().any(|e| {
+                e.get("name").and_then(Value::as_str) == Some(POD_UID_VARIABLE)
+                    && e.pointer("/valueFrom/fieldRef/fieldPath")
+                        .and_then(Value::as_str)
+                        == Some("metadata.uid")
+            })
+        })
+    };
+    let own: Vec<&Value> = containers.iter().copied().filter(names_uid).collect();
+    match (own.as_slice(), containers.as_slice()) {
+        ([one], _) | ([], [one]) => Ok(one),
+        _ => Err(format!(
+            "which of the pod's {} containers is the Hub's is not known: one, and only one, \
+             takes `{POD_UID_VARIABLE}` from `metadata.uid`",
+            containers.len()
+        )),
+    }
+}
+
+/// `path` as plain absolute components, or why it is not: a path with `.`
+/// or `..` names another place than its text, and a relative one none.
+/// The Hub gives the canonical path of its database (its directory's
+/// symbolic links resolved).
+fn plain_path(path: &std::path::Path) -> Result<String, String> {
+    use std::path::Component;
+    // `components` drops a `.` inside the path: the text is read for it.
+    if path
+        .to_string_lossy()
+        .split('/')
+        .any(|part| part == "." || part == "..")
+    {
+        return Err(format!(
+            "{} is not a canonical path (it holds `.` or `..`)",
+            path.display()
+        ));
+    }
+    let mut plain = String::new();
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(format!("{} is not an absolute path", path.display()));
+    }
+    for component in components {
+        match component {
+            Component::Normal(part) => {
+                plain.push('/');
+                plain.push_str(&part.to_string_lossy());
+            }
+            _ => {
+                return Err(format!(
+                    "{} is not a canonical path (it holds `.` or `..`)",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if plain.is_empty() {
+        plain.push('/');
+    }
+    Ok(plain)
+}
+
+/// The volume of the container that holds `path` (plain): the volume of
+/// its deepest mount at `path` or above it. `None` where no mount holds
+/// it (the container's own file system).
+fn volume_holding<'a>(
+    pod: &'a serde_json::Value,
+    container: &serde_json::Value,
+    path: &str,
+) -> Option<&'a serde_json::Value> {
     use serde_json::Value;
     let mut best: Option<(usize, &str)> = None;
-    for container in pod
-        .pointer("/spec/containers")
+    for mount in container
+        .get("volumeMounts")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
-        for mount in container
-            .get("volumeMounts")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let (Some(at), Some(name)) = (
-                mount.get("mountPath").and_then(Value::as_str),
-                mount.get("name").and_then(Value::as_str),
-            ) else {
-                continue;
-            };
-            let at = at.trim_end_matches('/');
-            let below = path == at
-                || path
-                    .strip_prefix(at)
-                    .is_some_and(|rest| rest.starts_with('/'));
-            if below && best.is_none_or(|(len, _)| at.len() > len) {
-                best = Some((at.len(), name));
-            }
+        let (Some(at), Some(name)) = (
+            mount.get("mountPath").and_then(Value::as_str),
+            mount.get("name").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let Ok(at) = plain_path(std::path::Path::new(at)) else {
+            continue;
+        };
+        let below = at == "/"
+            || path == at
+            || path
+                .strip_prefix(at.as_str())
+                .is_some_and(|rest| rest.starts_with('/'));
+        if below && best.is_none_or(|(len, _)| at.len() > len) {
+            best = Some((at.len(), name));
         }
     }
     let (_, name) = best?;
@@ -292,15 +379,29 @@ fn volume_holding<'a>(pod: &'a serde_json::Value, path: &str) -> Option<&'a serd
 /// The kinds of volume that are the pod's own: no other pod mounts them.
 const OWN_VOLUMES: &[&str] = &["emptyDir"];
 
+/// A failed read as the access it leaves.
+fn not_read(what: String, e: ObjectError) -> StateAccess {
+    match e {
+        ObjectError::Refused(why) => StateAccess::Unknown(format!("{what} was not read: {why}")),
+        ObjectError::Unreached(why) => {
+            StateAccess::Unreached(format!("{what} was not read: {why}"))
+        }
+    }
+}
+
 /// How the file at `path` of the Hub's own pod `own` is kept to that pod
 /// (C33 (e)): by a fresh `get` of the pod, and of the claim that holds
-/// the file.
+/// the file. `path` must be canonical (see [`plain_path`]).
 pub async fn state_access(
     objects: &dyn HubObjects,
     own: &PodPlace,
     path: &std::path::Path,
 ) -> StateAccess {
     use serde_json::Value;
+    let path = match plain_path(path) {
+        Ok(path) => path,
+        Err(why) => return StateAccess::Unknown(why),
+    };
     let namespace = &own.namespace;
     let pod_named = format!("`{namespace}/{}`", own.name);
     let pod = match objects
@@ -313,9 +414,7 @@ pub async fn state_access(
                 "the cluster's API shows no pod {pod_named}, which the Hub's variables name"
             ));
         }
-        Err(e) => {
-            return StateAccess::Unknown(format!("the Hub's pod {pod_named} was not read: {e}"));
-        }
+        Err(e) => return not_read(format!("the Hub's pod {pod_named}"), e),
     };
     if pod.pointer("/metadata/uid").and_then(Value::as_str) != Some(own.uid.as_str()) {
         return StateAccess::Unknown(format!(
@@ -323,8 +422,11 @@ pub async fn state_access(
             own.uid
         ));
     }
-    let path = path.to_string_lossy();
-    let Some(volume) = volume_holding(&pod, path.trim_end_matches('/')) else {
+    let container = match hub_container(&pod) {
+        Ok(container) => container,
+        Err(why) => return StateAccess::Unknown(format!("the pod {pod_named}: {why}")),
+    };
+    let Some(volume) = volume_holding(&pod, container, &path) else {
         return StateAccess::OnePod(format!(
             "{path} is on the container's own file system, which no other pod mounts"
         ));
@@ -366,11 +468,7 @@ pub async fn state_access(
                 "the cluster's API shows no claim {named}, which holds {path}"
             ));
         }
-        Err(e) => {
-            return StateAccess::Unknown(format!(
-                "the claim {named}, which holds {path}, was not read: {e}"
-            ));
-        }
+        Err(e) => return not_read(format!("the claim {named}, which holds {path},"), e),
     };
     let modes: Vec<&str> = object
         .pointer("/spec/accessModes")
@@ -397,6 +495,43 @@ pub async fn state_access(
     ))
 }
 
+/// The waits between the tries of [`state_access_tried`] at a start:
+/// about 30 seconds in all before a Hub that cannot reach the API is
+/// refused.
+pub const STATE_ACCESS_WAITS: [std::time::Duration; 5] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(8),
+    std::time::Duration::from_secs(15),
+];
+
+/// [`state_access`], tried again after each of `waits` while the API
+/// gives no answer that settles it ([`StateAccess::Unreached`]). An
+/// answer, a refusal included, is not tried again.
+pub async fn state_access_tried(
+    objects: &dyn HubObjects,
+    own: &PodPlace,
+    path: &std::path::Path,
+    waits: &[std::time::Duration],
+) -> StateAccess {
+    let mut waits = waits.iter();
+    loop {
+        let access = state_access(objects, own, path).await;
+        let StateAccess::Unreached(why) = &access else {
+            return access;
+        };
+        let Some(wait) = waits.next() else {
+            return access;
+        };
+        tracing::warn!(
+            "the volume of the Hub's database could not be judged ({why}): tried again in {} s",
+            wait.as_secs()
+        );
+        tokio::time::sleep(*wait).await;
+    }
+}
+
 impl KubeHubPods {
     /// The objects of the Hub's namespace through the API as a pod
     /// reaches it; `None` outside a cluster.
@@ -410,7 +545,7 @@ impl HubObjects for KubeHubPods {
     fn object<'a>(
         &'a self,
         target: &'a str,
-    ) -> BoxFuture<'a, Result<Option<serde_json::Value>, String>> {
+    ) -> BoxFuture<'a, Result<Option<serde_json::Value>, ObjectError>> {
         Box::pin(async move {
             use crate::kubernetes::client::{ApiError, Refusal};
             let client = crate::kubernetes::client::ApiClient::new(self.api.clone());
@@ -423,11 +558,18 @@ impl HubObjects for KubeHubPods {
                 Err(ApiError::Refused {
                     refusal: Refusal::Forbidden,
                     ..
-                }) => Err(format!(
+                }) => Err(ObjectError::Refused(format!(
                     "the Hub's account may not read `{target}`: the chart gives `get` on the \
                      Hub's pods and their claims of the state directory, by name"
-                )),
-                Err(e) => Err(e.to_string()),
+                ))),
+                Err(
+                    e @ (ApiError::Transport(_)
+                    | ApiError::Refused {
+                        refusal: Refusal::Server | Refusal::Throttled,
+                        ..
+                    }),
+                ) => Err(ObjectError::Unreached(e.to_string())),
+                Err(e) => Err(ObjectError::Refused(e.to_string())),
             }
         })
     }
@@ -540,10 +682,13 @@ mod tests {
     }
 
     /// The objects of a stand-in API, by their path.
-    struct Objects(BTreeMap<String, Result<Option<Value>, String>>);
+    struct Objects(BTreeMap<String, Result<Option<Value>, ObjectError>>);
 
     impl HubObjects for Objects {
-        fn object<'a>(&'a self, target: &'a str) -> BoxFuture<'a, Result<Option<Value>, String>> {
+        fn object<'a>(
+            &'a self,
+            target: &'a str,
+        ) -> BoxFuture<'a, Result<Option<Value>, ObjectError>> {
             let answer = self.0.get(target).cloned().unwrap_or(Ok(None));
             Box::pin(async move { answer })
         }
@@ -716,11 +861,179 @@ mod tests {
         .await;
         assert!(matches!(other, StateAccess::Unknown(_)), "{other:?}");
         let mut refused = BTreeMap::new();
-        refused.insert(POD.to_owned(), Err("forbidden".to_owned()));
+        refused.insert(
+            POD.to_owned(),
+            Err(ObjectError::Refused("forbidden".to_owned())),
+        );
         let refused = state_access(&Objects(refused), &place(), Path::new(DATABASE)).await;
         assert!(
             matches!(&refused, StateAccess::Unknown(why) if why.contains("forbidden")),
             "{refused:?}"
         );
+    }
+
+    async fn at(world: &Objects, path: &str) -> StateAccess {
+        state_access(world, &place(), Path::new(path)).await
+    }
+
+    #[tokio::test]
+    async fn a_path_is_matched_by_its_components_and_only_when_canonical() {
+        let world = world(on_claim_pod(), Some(claim(&["ReadWriteOncePod"])));
+        // `..` names another place than its text: never matched as text.
+        let dots = at(&world, "/var/lib/openseat-state/../openseat/hub.db").await;
+        assert!(
+            matches!(&dots, StateAccess::Unknown(why) if why.contains("canonical")),
+            "{dots:?}"
+        );
+        let dot = at(&world, "/var/lib/openseat-state/./hub.db").await;
+        assert!(matches!(dot, StateAccess::Unknown(_)), "{dot:?}");
+        let relative = at(&world, "var/lib/openseat-state/hub.db").await;
+        assert!(matches!(relative, StateAccess::Unknown(_)), "{relative:?}");
+        // A trailing slash, of the path or of the mount, changes nothing.
+        let slash = at(&world, "/var/lib/openseat-state/").await;
+        assert!(matches!(slash, StateAccess::OnePod(_)), "{slash:?}");
+        let mut slashed = on_claim_pod();
+        slashed["spec"]["containers"][0]["volumeMounts"][1]["mountPath"] =
+            json!("/var/lib/openseat-state/");
+        let slashed = world_with(slashed, Some(claim(&["ReadWriteOncePod"])));
+        let one = at(&slashed, DATABASE).await;
+        assert!(matches!(one, StateAccess::OnePod(_)), "{one:?}");
+        // A path under no mount is on the container's own file system.
+        let none = at(&world, "/tmp/hub.db").await;
+        assert!(
+            matches!(&none, StateAccess::OnePod(what) if what.contains("own file system")),
+            "{none:?}"
+        );
+        // A mount of the root holds every path.
+        let mut root = on_claim_pod();
+        root["spec"]["containers"][0]["volumeMounts"] =
+            json!([{ "name": "shared", "mountPath": "/" }]);
+        let mut rooted = world_with(root, None);
+        rooted.0.insert(
+            "/api/v1/namespaces/hub/persistentvolumeclaims/openseat-shared".to_owned(),
+            Ok(Some(claim(&["ReadWriteMany"]))),
+        );
+        let shared = at(&rooted, "/tmp/hub.db").await;
+        assert!(matches!(shared, StateAccess::Shared(_)), "{shared:?}");
+    }
+
+    fn world_with(pod: Value, claim: Option<Value>) -> Objects {
+        world(pod, claim)
+    }
+
+    #[tokio::test]
+    async fn only_the_hubs_own_container_is_looked_at() {
+        // A sidecar that mounts a directory of the node where the Hub's
+        // container has its claim: the Hub's container names the pod's UID.
+        let mut pod = on_claim_pod();
+        pod["spec"]["containers"][0]["env"] = json!([{
+            "name": POD_UID_VARIABLE,
+            "valueFrom": { "fieldRef": { "fieldPath": "metadata.uid" } },
+        }]);
+        let hub = pod["spec"]["containers"][0].clone();
+        pod["spec"]["containers"] = json!([
+            {
+                "name": "sidecar",
+                "volumeMounts": [{ "name": "node", "mountPath": "/var/lib/openseat-state" }],
+            },
+            hub,
+        ]);
+        pod["spec"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "name": "node", "hostPath": { "path": "/srv" } }));
+        let one = at(
+            &world(pod.clone(), Some(claim(&["ReadWriteOncePod"]))),
+            DATABASE,
+        )
+        .await;
+        assert!(matches!(one, StateAccess::OnePod(_)), "{one:?}");
+        // Two containers, none of which names the UID: not known.
+        pod["spec"]["containers"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("env");
+        let which = at(&world(pod, Some(claim(&["ReadWriteOncePod"]))), DATABASE).await;
+        assert!(
+            matches!(&which, StateAccess::Unknown(why) if why.contains(POD_UID_VARIABLE)),
+            "{which:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_inline_csi_volume_is_shared() {
+        let world = world(
+            pod(json!({ "name": "state", "csi": { "driver": "nfs.csi.k8s.io" } })),
+            None,
+        );
+        let csi = at(&world, DATABASE).await;
+        assert!(
+            matches!(&csi, StateAccess::Shared(what) if what.contains("`csi`")),
+            "{csi:?}"
+        );
+    }
+
+    /// Answers every object as unreached `failures` times, then as `world`.
+    struct Flaky {
+        world: Objects,
+        failures: std::sync::atomic::AtomicUsize,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl HubObjects for Flaky {
+        fn object<'a>(
+            &'a self,
+            target: &'a str,
+        ) -> BoxFuture<'a, Result<Option<Value>, ObjectError>> {
+            use std::sync::atomic::Ordering;
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let left = self.failures.load(Ordering::SeqCst);
+            if left > 0 {
+                self.failures.store(left - 1, Ordering::SeqCst);
+                return Box::pin(async { Err(ObjectError::Unreached("timed out".into())) });
+            }
+            self.world.object(target)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreached_api_is_tried_again_and_a_refusal_is_not() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        let flaky = |failures| Flaky {
+            world: world(on_claim_pod(), Some(claim(&["ReadWriteOncePod"]))),
+            failures: AtomicUsize::new(failures),
+            asked: AtomicUsize::new(0),
+        };
+        let waits = [Duration::ZERO; 3];
+        // Two failures, then the answer.
+        let objects = flaky(2);
+        let access = state_access_tried(&objects, &place(), Path::new(DATABASE), &waits).await;
+        assert!(matches!(access, StateAccess::OnePod(_)), "{access:?}");
+        // Never an answer: one try and one after each wait.
+        let objects = flaky(usize::MAX);
+        let access = state_access_tried(&objects, &place(), Path::new(DATABASE), &waits).await;
+        assert!(
+            matches!(&access, StateAccess::Unreached(why) if why.contains("timed out")),
+            "{access:?}"
+        );
+        assert_eq!(objects.asked.load(Ordering::SeqCst), 4);
+        // A refusal is an answer: asked once.
+        let mut refused = BTreeMap::new();
+        refused.insert(
+            POD.to_owned(),
+            Err(ObjectError::Refused("forbidden".to_owned())),
+        );
+        let objects = Flaky {
+            world: Objects(refused),
+            failures: AtomicUsize::new(0),
+            asked: AtomicUsize::new(0),
+        };
+        let access = state_access_tried(&objects, &place(), Path::new(DATABASE), &waits).await;
+        assert!(matches!(access, StateAccess::Unknown(_)), "{access:?}");
+        assert_eq!(objects.asked.load(Ordering::SeqCst), 1);
+        // The waits of a start are about 30 seconds in all.
+        let total: Duration = STATE_ACCESS_WAITS.iter().sum();
+        assert_eq!(total, Duration::from_secs(30));
     }
 }

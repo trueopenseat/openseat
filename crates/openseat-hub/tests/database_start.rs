@@ -275,6 +275,67 @@ fn without_the_table_the_hub_starts_on_sqlite_in_its_data_directory_and_is_healt
     assert!(!output.contains(SECRET), "{output}");
 }
 
+/// Stage 6, C33 (e): a Hub on SQLite in a pod of a cluster whose pod and
+/// volume it cannot know (the cluster's variable without the chart's
+/// variables of the pod) refuses to start, unless the configuration
+/// accepts the risk; it then starts and warns. The rule is part of the
+/// start itself.
+#[test]
+fn a_hub_on_sqlite_in_a_cluster_without_its_pod_refuses_unless_the_risk_is_accepted() {
+    let dir = scratch();
+    let config = dir.path().join("hub.toml");
+    let log = dir.path().join("hub.log");
+    let port = free_port();
+    let cluster = [
+        ("KUBERNETES_SERVICE_HOST", "127.0.0.1"),
+        ("KUBERNETES_SERVICE_PORT", "1"),
+    ];
+    std::fs::write(&config, configuration(dir.path(), port, "")).unwrap();
+    let all = refused(hub(&config, &["serve"], &cluster));
+    assert!(all.contains("storage.database_unsupported"), "{all}");
+    assert!(all.contains("KUBERNETES_SERVICE_HOST"), "{all}");
+    assert!(
+        all.contains("kubernetes.accept_shared_volume_risk = true"),
+        "{all}"
+    );
+    std::fs::write(
+        &config,
+        configuration(
+            dir.path(),
+            port,
+            "[kubernetes]\naccept_shared_volume_risk = true\n",
+        ),
+    )
+    .unwrap();
+    let mut child = serve(&config, &log, &cluster);
+    let hub_host = format!("localhost:{port}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && http(port, "GET", &hub_host, "/api/v1/meta", &[], None).status == 200
+        {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "the Hub ended at start ({status}): {}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+        }
+        assert!(Instant::now() < deadline, "the Hub did not answer");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let _ = child.wait();
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        output.contains("accept_shared_volume_risk = true` accepts that two Hub pods"),
+        "{output}"
+    );
+}
+
 /// The answers need no database: with the store closed, `/live` and
 /// `/ready` answer as before, until the last ping is older than
 /// `access.max_stale`.

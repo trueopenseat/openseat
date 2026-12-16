@@ -1670,7 +1670,12 @@ whose database file is on a volume that another pod could mount: a claim
 whose access is not `ReadWriteOncePod` (with `ReadWriteOnce` a second pod
 on the same node can mount it), a volume of another kind than a claim or
 the pod's own `emptyDir`, or a volume the Hub could not read from the
-cluster's API (the message says why). Two Hub pods could then open one
+cluster's API (the message says why: `the cluster's API was not
+reachable` when the API did not answer, after about 30 seconds of tries;
+the Hub's pod reaches the API by its service account and the cluster's
+network rules, which must let it out to the API server). A Hub in a
+cluster whose pod's variables `OPENSEAT_POD_NAMESPACE`, `OPENSEAT_POD_NAME`
+and `OPENSEAT_POD_UID` are not set is refused the same way. Two Hub pods could then open one
 SQLite file: the epoch keeps the agents from a former Hub, not the file.
 Give the Hub's own claim the access `ReadWriteOncePod` (the chart's
 default, `storage.state.accessMode`), or, where the storage cannot give

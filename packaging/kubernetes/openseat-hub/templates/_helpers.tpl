@@ -187,7 +187,7 @@ of the update. `lookup` finds nothing without a cluster. */ -}}
 {{- if $set -}}
 {{- range $t := $set.spec.volumeClaimTemplates | default list -}}
 {{- if and (eq $t.metadata.name "state") (not (has $mode ($t.spec.accessModes | default list))) -}}
-{{- fail (printf "storage.state.accessMode is %s, but the Hub's StatefulSet was made with the access %s, and a StatefulSet's claims cannot change: set storage.state.accessMode to %s (with ReadWriteOnce, also `accept_shared_volume_risk = true` in a `[kubernetes]` table of hub.extraConfig), or move the database to a new claim (docs/kubernetes.md, \"The Hub's own volume\")" $mode (join ", " $t.spec.accessModes) (first $t.spec.accessModes)) -}}
+{{- fail (printf "storage.state.accessMode is %s, but the Hub's StatefulSet was made with the access %s, and a StatefulSet's claims cannot change: set storage.state.accessMode to %s (with ReadWriteOnce on SQLite, also `accept_shared_volume_risk = true` in a `[kubernetes]` table of hub.extraConfig), or move the database to a new claim (docs/kubernetes.md, \"The Hub's own volume\")" $mode (join ", " $t.spec.accessModes) (first $t.spec.accessModes)) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
