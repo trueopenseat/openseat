@@ -277,6 +277,283 @@ async fn a_token_is_sent_only_where_the_authority_is_checked() {
 }
 
 // ---------------------------------------------------------------------
+// A Hub outside the cluster (stage 6, §10.1, piece 6.4-B; C82, C83).
+
+/// The keys directory of a Hub outside: the API's authority and a token
+/// of the Hub's user, of mode 0600. The API as the entry names it.
+fn outside_keys(authority: &str, port: u16) -> (tempfile::TempDir, ApiConfig) {
+    use std::os::unix::fs::PermissionsExt;
+    let keys = tempfile::tempdir().unwrap();
+    std::fs::write(keys.path().join("kubernetes-ca.crt"), authority).unwrap();
+    let token = keys.path().join("kubernetes-token");
+    std::fs::write(&token, "token-one\n").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let entry: openseat_types::config::BackendConfig = toml::from_str(&format!(
+        "name = \"k8s\"\nkind = \"kubernetes\"\n\
+         api_server = \"https://127.0.0.1:{port}\"\n\
+         api_ca_file = \"kubernetes-ca.crt\"\napi_token_file = \"kubernetes-token\""
+    ))
+    .unwrap();
+    let api = entry.kubernetes_api(keys.path()).unwrap();
+    (keys, ApiConfig::outside(&api, "openseat-content"))
+}
+
+/// Writes a new token beside the file and renames it into place, as the
+/// operator's renewal does (C83).
+fn renew(keys: &std::path::Path, token: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let new = keys.join("kubernetes-token.new");
+    std::fs::write(&new, token).unwrap();
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(mode)).unwrap();
+    std::fs::rename(&new, keys.join("kubernetes-token")).unwrap();
+}
+
+/// [6.4-B] The answers a cluster recorded replay through the API as a Hub
+/// outside reaches it: the server, the authority and the token of its
+/// entry, the token sent only over the checked connection.
+#[tokio::test]
+async fn recorded_answers_replay_through_the_api_a_hub_outside_is_given() {
+    let pending = kube::recorded_path("pod-pending-recorded.json");
+    let admitted = kube::recorded_path("pod-admitted-recorded.json");
+    let (pending, admitted) = (
+        std::fs::read_to_string(pending).unwrap(),
+        std::fs::read_to_string(admitted).unwrap(),
+    );
+    let (authority, server) = tls_pair();
+    let answers = (pending.clone(), admitted.clone());
+    let api = Api::tls(server, move |asked, _| match asked.method.as_str() {
+        "POST" => Reply::Json(201, answers.1.clone()),
+        _ => Reply::Json(200, answers.0.clone()),
+    })
+    .await;
+    let (_keys, cfg) = outside_keys(&authority, api.addr.port());
+    assert!(cfg.outside);
+    assert!(matches!(
+        &cfg.access,
+        Access::Tls {
+            token_file: Some(_),
+            ..
+        }
+    ));
+    let client = ApiClient::new(cfg);
+    let read = client
+        .get_pod("openseat-pod-i-0001")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, serde_json::from_str::<Value>(&pending).unwrap());
+    let made = client
+        .create_pod(&json!({"kind": "Pod"}), true)
+        .await
+        .unwrap();
+    assert_eq!(made, serde_json::from_str::<Value>(&admitted).unwrap());
+    for asked in api.asked() {
+        assert_eq!(asked.headers["authorization"], "Bearer token-one");
+    }
+}
+
+/// [6.4-B] The token file of a Hub outside is read again at each request,
+/// with its mode and owner (C83): a token renamed into place is used from
+/// the next request, and a file whose mode is widened between two
+/// requests stops the second, which is not sent, as an unreachable API.
+/// Narrowed again, the next request goes.
+#[tokio::test]
+async fn a_renewed_token_is_used_next_and_a_widened_file_sends_nothing() {
+    let (authority, server) = tls_pair();
+    let api = Api::tls(server, |_, _| {
+        Reply::Json(200, fixture_text("pod-running.json"))
+    })
+    .await;
+    let (keys, cfg) = outside_keys(&authority, api.addr.port());
+    let client = ApiClient::new(cfg);
+    client.get_pod("openseat-pod-i-0001").await.unwrap();
+    renew(keys.path(), "token-two\n", 0o600);
+    client.get_pod("openseat-pod-i-0001").await.unwrap();
+    let asked = api.asked();
+    assert_eq!(asked[0].headers["authorization"], "Bearer token-one");
+    assert_eq!(asked[1].headers["authorization"], "Bearer token-two");
+
+    for mode in [0o640, 0o604, 0o644, 0o700, 0o4600] {
+        renew(keys.path(), "token-three\n", mode);
+        let answer = client.get_pod("openseat-pod-i-0001").await;
+        let Err(ApiError::Transport(why)) = &answer else {
+            panic!("{mode:o}: {answer:?}");
+        };
+        assert!(
+            why.contains("kubernetes-token") && why.contains("0600"),
+            "{why}"
+        );
+        assert_eq!(
+            openseat_exec::kubernetes::mapping::api_reason(answer.as_ref().unwrap_err()),
+            "backend.runtime_unavailable"
+        );
+        assert_eq!(api.asked().len(), 2, "{mode:o}: nothing was sent");
+    }
+    renew(keys.path(), "token-four\n", 0o400);
+    client.get_pod("openseat-pod-i-0001").await.unwrap();
+    assert_eq!(api.asked()[2].headers["authorization"], "Bearer token-four");
+
+    // A token of a service account's directory, inside a cluster, is the
+    // kubelet's: its mode and owner are not the Hub's to judge.
+    let account = tempfile::tempdir().unwrap();
+    std::fs::write(account.path().join("ca.crt"), &authority).unwrap();
+    std::fs::write(account.path().join("token"), "token-in\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            account.path().join("token"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+    }
+    let inside = ApiClient::new(ApiConfig::with_account(
+        "127.0.0.1",
+        api.addr.port(),
+        account.path(),
+        "openseat-content",
+    ));
+    assert!(!inside.config().outside);
+    inside.get_pod("openseat-pod-i-0001").await.unwrap();
+}
+
+/// [6.4-B] The owner of the token file is the Hub's user: any other owner,
+/// and anything but a plain file, is refused, whatever the mode.
+#[test]
+fn a_token_file_of_another_owner_or_kind_is_refused() {
+    use openseat_exec::kubernetes::client::token_file_fault;
+    let me = 1000;
+    assert_eq!(token_file_fault(0o100_600, me, me), None);
+    assert_eq!(token_file_fault(0o100_400, me, me), None);
+    for (mode, owner) in [
+        (0o100_600, 0),
+        (0o100_600, 1001),
+        (0o100_640, me),
+        (0o100_660, me),
+        (0o100_602, me),
+        (0o100_700, me),
+        (0o102_600, me),
+        (0o040_600, me),
+        (0o020_600, me),
+    ] {
+        let fault = token_file_fault(mode, owner, me);
+        assert!(fault.is_some(), "{mode:o} {owner}");
+    }
+    assert!(
+        token_file_fault(0o100_600, 0, me)
+            .unwrap()
+            .contains("owned by")
+    );
+}
+
+/// [6.4-B] An answer `401` is an API that cannot be used now, as an
+/// unreachable one (§1, C83): a list is unknown, a create is no refusal of
+/// the pod, and nothing is deleted.
+#[tokio::test]
+async fn an_unauthorized_answer_closes_nothing() {
+    let (authority, server) = tls_pair();
+    let api = Api::tls(server, |_, _| refusal("the token is not accepted")).await;
+    let (_keys, cfg) = outside_keys(&authority, api.addr.port());
+    let cluster = KubeCluster::new(Arc::new(ApiClient::new(cfg)), settings());
+    let listed = cluster.list("inst-1", "k8s").await;
+    assert!(
+        matches!(&listed, Err(ClusterError::Unavailable(m)) if m.contains("401")),
+        "{listed:?}"
+    );
+    let plan = plan(PodKind::Service);
+    let sent = cluster.planned(&plan).unwrap();
+    let created = cluster.create(&plan, &sent).await;
+    assert!(
+        matches!(&created, Err(ClusterError::Unavailable(_))),
+        "{created:?}"
+    );
+    assert_eq!(Refusal::Unauthorized.code(), "backend.runtime_unavailable");
+    assert!(api.asked().iter().all(|a| a.method != "DELETE"));
+}
+
+/// [6.4-B] What `check` asks of the API from outside (C84): who the token
+/// is for, by a `SelfSubjectReview`, and the API's clock, by its `Date`
+/// header with the times the request was sent and answered.
+#[tokio::test]
+async fn the_account_and_the_clock_are_read_from_the_api() {
+    let (authority, server) = tls_pair();
+    let api = Api::tls(server, |asked, _| match asked.path() {
+        "/apis/authentication.k8s.io/v1/selfsubjectreviews" => Reply::Json(
+            201,
+            json!({"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview",
+                "metadata": {"creationTimestamp": null},
+                "status": {"userInfo": {
+                    "username": "system:serviceaccount:openseat:openseat-hub",
+                    "uid": "0b8a3c1e-4b5f-4f43-9d2f-7f7e2a1c9b10",
+                    "groups": ["system:serviceaccounts", "system:serviceaccounts:openseat",
+                        "system:authenticated"]}}})
+            .to_string(),
+        ),
+        _ => Reply::JsonWith(
+            200,
+            json!({"gitVersion": "v1.37.3"}).to_string(),
+            vec![(
+                "Date".to_owned(),
+                kube_api::http_date(
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(30),
+                ),
+            )],
+        ),
+    })
+    .await;
+    let (_keys, cfg) = outside_keys(&authority, api.addr.port());
+    let client = ApiClient::new(cfg);
+    assert_eq!(
+        client.who_am_i().await.unwrap(),
+        "system:serviceaccount:openseat:openseat-hub"
+    );
+    let asked = api.asked();
+    assert_eq!(asked[0].method, "POST");
+    assert_eq!(asked[0].json()["kind"], "SelfSubjectReview");
+    let clock = client.clock().await.unwrap();
+    assert!(clock.sent <= clock.received);
+    let date = clock.date.unwrap();
+    let ahead = date.duration_since(clock.received).unwrap();
+    assert!((28..=31).contains(&ahead.as_secs()), "{ahead:?}");
+    // RFC 9110's own example, and what is no such date.
+    use openseat_exec::kubernetes::client::parse_http_date;
+    assert_eq!(
+        parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(784_111_777))
+    );
+    for bad in [
+        "Sunday, 06-Nov-94 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:37 UTC",
+        "Sun, 06 Foo 1994 08:49:37 GMT",
+        "",
+    ] {
+        assert_eq!(parse_http_date(bad), None, "{bad}");
+    }
+}
+
+/// [6.4-B] The token's end is read from its claims, unchecked, only to say
+/// how long it has (C83). A token that is no JWT, or has no end, says
+/// nothing.
+#[test]
+fn a_token_s_end_is_read_from_its_claims() {
+    use base64::Engine as _;
+    use openseat_exec::kubernetes::client::token_expiry;
+    let part = |v: &Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    let header = part(&json!({"alg": "RS256", "kid": "k"}));
+    let token = format!(
+        "{header}.{}.c2lnbmF0dXJl",
+        part(
+            &json!({"aud": ["https://kubernetes.default.svc"], "exp": 1_800_000_000,
+            "sub": "system:serviceaccount:openseat:openseat-hub"})
+        )
+    );
+    assert_eq!(token_expiry(&token), Some(1_800_000_000));
+    let endless = format!("{header}.{}.c2ln", part(&json!({"sub": "x"})));
+    assert_eq!(token_expiry(&endless), None);
+    assert_eq!(token_expiry("not-a-jwt"), None);
+    assert_eq!(token_expiry("a.!!!.b"), None);
+}
+
+// ---------------------------------------------------------------------
 // Create, get, delete: the modelled answers, through the cluster.
 
 #[tokio::test]

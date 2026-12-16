@@ -9,6 +9,12 @@
 //!   was checked against the authority: a configuration either has an
 //!   authority, with or without a token, or is plain HTTP and has no token
 //!   at all ([`Access`]), so there is no way to say "this token, in clear".
+//!   Outside a cluster (stage 6, §10.1, C83): the API's address, its
+//!   authority and a token file named by the backend's entry, the token
+//!   read again at every request as well, and **its file's mode and owner
+//!   checked at every read**: a file wider than 0600, of another owner
+//!   than the Hub's user, or that is no plain file, and nothing is sent.
+//!   No kubeconfig is read and no program is run for a credential.
 //! * **Lists** are read in pages of 250 until the continuation ends. A
 //!   list whose page failed, or whose continuation the API refused as
 //!   expired, is *unknown*: it is answered as incomplete, never as the
@@ -122,6 +128,11 @@ pub struct ApiConfig {
     /// `retry_max`.
     pub retry: Duration,
     pub retry_max: Duration,
+    /// The Hub runs outside the cluster (C82): the token's file is the
+    /// operator's, and its mode and owner are checked at each read
+    /// ([`token_file_fault`]); no service account's directory is read
+    /// beside it.
+    pub outside: bool,
 }
 
 impl ApiConfig {
@@ -163,6 +174,21 @@ impl ApiConfig {
             max_page: MAX_PAGE,
             retry: Duration::from_secs(1),
             retry_max: Duration::from_secs(30),
+            outside: false,
+        }
+    }
+
+    /// The API as a Hub outside the cluster reaches it (C83): the address,
+    /// the authority and the token file of the entry, for the pods of
+    /// `namespace`.
+    pub fn outside(api: &openseat_types::config::KubernetesApi, namespace: &str) -> ApiConfig {
+        ApiConfig {
+            access: Access::Tls {
+                ca_file: api.ca_file.clone(),
+                token_file: Some(api.token_file.clone()),
+            },
+            outside: true,
+            ..ApiConfig::with_account(&api.host, api.port, Path::new("/"), namespace)
         }
     }
 
@@ -173,6 +199,146 @@ impl ApiConfig {
             ..ApiConfig::with_account(host, port, Path::new("/"), namespace)
         }
     }
+}
+
+/// Why a token file of a Hub outside the cluster is not used (C83), from
+/// its `st_mode`, its owner and the Hub's user: anything but a plain file,
+/// a mode wider than 0600 (the set-id and sticky bits too), or an owner
+/// that is not the Hub's user. `None`: it may be read.
+pub fn token_file_fault(mode: u32, owner: u32, me: u32) -> Option<String> {
+    const FILE_TYPE: u32 = 0o170_000;
+    const PLAIN: u32 = 0o100_000;
+    if mode & FILE_TYPE != PLAIN {
+        return Some("it is not a plain file".to_owned());
+    }
+    if mode & 0o7177 != 0 {
+        return Some(format!(
+            "its mode is {:04o}, wider than 0600: another user of the host may have read it",
+            mode & 0o7777
+        ));
+    }
+    if owner != me {
+        return Some(format!(
+            "it is owned by the user id {owner}, not by the Hub's user ({me})"
+        ));
+    }
+    None
+}
+
+/// The token file of a Hub outside the cluster as the Hub's start judges
+/// it (C83): there, a plain file of the Hub's user of mode 0600 or
+/// narrower, and not empty. Each request judges it again.
+pub fn check_token_file(file: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt;
+    let named = file.display();
+    let mut opened = std::fs::File::open(file)
+        .map_err(|e| format!("the token file {named} cannot be read: {e}"))?;
+    let meta = opened
+        .metadata()
+        .map_err(|e| format!("the token file {named} cannot be read: {e}"))?;
+    if let Some(fault) =
+        token_file_fault(meta.mode(), meta.uid(), rustix::process::geteuid().as_raw())
+    {
+        return Err(format!(
+            "the token file {named} is not used: {fault}. It must be a plain file of the \
+             Hub's user, of mode 0600 or narrower"
+        ));
+    }
+    let mut text = String::new();
+    opened
+        .read_to_string(&mut text)
+        .map_err(|e| format!("the token file {named} cannot be read: {e}"))?;
+    if text.trim().is_empty() {
+        return Err(format!("the token file {named} is empty"));
+    }
+    Ok(())
+}
+
+/// The end of a token's life (`exp`, seconds since the epoch), read from
+/// its claims without judging its signature: only to say how long it has
+/// (C83). `None` for a token that is no JWT or names no end.
+pub fn token_expiry(token: &str) -> Option<i64> {
+    use base64::Engine as _;
+    let mut parts = token.trim().split('.');
+    let (_, claims, _) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(claims.trim_end_matches('='))
+        .ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()?["exp"].as_i64()
+}
+
+/// A time of HTTP's `Date` header (IMF-fixdate, RFC 9110 §5.6.7), as the
+/// API server writes it: `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn parse_http_date(text: &str) -> Option<std::time::SystemTime> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut words = text.split_whitespace();
+    let _weekday = words.next()?.strip_suffix(',')?;
+    let day: i64 = words.next()?.parse().ok()?;
+    let month = words.next()?;
+    let month = MONTHS.iter().position(|m| *m == month)?;
+    let year: i64 = words.next()?.parse().ok()?;
+    let mut clock = words.next()?.split(':').map(str::parse::<i64>);
+    let (h, m, s) = (
+        clock.next()?.ok()?,
+        clock.next()?.ok()?,
+        clock.next()?.ok()?,
+    );
+    if words.next() != Some("GMT") || words.next().is_some() || clock.next().is_some() {
+        return None;
+    }
+    if !(1..=31).contains(&day) || h > 23 || m > 59 || s > 60 || year < 1970 {
+        return None;
+    }
+    // A civil date to days since the epoch (H. Hinnant's algorithm).
+    let month = i64::try_from(month).ok()? + 1;
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = u64::try_from(days * 86_400 + h * 3600 + m * 60 + s).ok()?;
+    Some(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// A time in seconds since the epoch as `YYYY-MM-DD HH:MM:SS UTC`, for
+/// what `check` says of a token's end.
+pub fn utc_text(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    // Days since the epoch to a civil date (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// The API's clock against the Hub's (C84): when the request was sent and
+/// its answer received, by the Hub's clock, and the answer's `Date`.
+#[derive(Clone, Debug)]
+pub struct Clock {
+    pub sent: std::time::SystemTime,
+    pub received: std::time::SystemTime,
+    /// `None`: the answer had no `Date` that could be read.
+    pub date: Option<std::time::SystemTime>,
 }
 
 /// The ways the API refuses a request. Each has its reason of §6
@@ -530,6 +696,59 @@ impl ApiClient {
         Ok(sender)
     }
 
+    /// The token as its file holds it now. Outside a cluster the file is
+    /// opened, and its mode and owner are read from what was opened, so
+    /// that the bytes read are of the file that was judged (C83).
+    async fn read_token(&self, file: &Path) -> Result<String, ApiError> {
+        let token = if self.cfg.outside {
+            use std::os::unix::fs::MetadataExt;
+            let named = file.display();
+            let mut opened = tokio::fs::File::open(file)
+                .await
+                .map_err(|e| transport(&format!("cannot read the token file {named}"), e))?;
+            let meta = opened
+                .metadata()
+                .await
+                .map_err(|e| transport(&format!("cannot read the token file {named}"), e))?;
+            let me = rustix::process::geteuid().as_raw();
+            if let Some(fault) = token_file_fault(meta.mode(), meta.uid(), me) {
+                return Err(ApiError::Transport(format!(
+                    "the token file {named} is not used, and nothing is sent: {fault}. It \
+                     must be a plain file of the Hub's user, of mode 0600 or narrower"
+                )));
+            }
+            let mut text = String::new();
+            tokio::io::AsyncReadExt::read_to_string(&mut opened, &mut text)
+                .await
+                .map_err(|e| transport(&format!("cannot read the token file {named}"), e))?;
+            text
+        } else {
+            tokio::fs::read_to_string(file)
+                .await
+                .map_err(|e| transport("cannot read the service account's token", e))?
+        };
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(ApiError::Transport(format!(
+                "the token file {} is empty",
+                file.display()
+            )));
+        }
+        Ok(token.to_owned())
+    }
+
+    /// The token the next request would carry, read and checked as for a
+    /// request; `None` where the configuration sends none.
+    pub async fn token(&self) -> Result<Option<String>, ApiError> {
+        match &self.cfg.access {
+            Access::Tls {
+                token_file: Some(file),
+                ..
+            } => Ok(Some(self.read_token(file).await?)),
+            _ => Ok(None),
+        }
+    }
+
     /// The request, with the token as its file holds it now.
     async fn request(
         &self,
@@ -554,15 +773,7 @@ impl ApiClient {
             ..
         } = &self.cfg.access
         {
-            let token = tokio::fs::read_to_string(file)
-                .await
-                .map_err(|e| transport("cannot read the service account's token", e))?;
-            let token = token.trim();
-            if token.is_empty() {
-                return Err(ApiError::Transport(
-                    "the service account's token file is empty".into(),
-                ));
-            }
+            let token = self.read_token(file).await?;
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
         if body.is_some() {
@@ -582,6 +793,18 @@ impl ApiClient {
         body: Option<&Value>,
         limit: usize,
     ) -> Result<(u16, Bytes), Unsent> {
+        let (status, bytes, _) = self.send_dated(method, target, body, limit).await?;
+        Ok((status, bytes))
+    }
+
+    /// [`ApiClient::send`], with the answer's `Date` header as sent.
+    async fn send_dated(
+        &self,
+        method: Method,
+        target: &str,
+        body: Option<&Value>,
+        limit: usize,
+    ) -> Result<(u16, Bytes, Option<String>), Unsent> {
         let bytes = match body {
             Some(v) => Some(
                 serde_json::to_vec(v).map_err(|e| transport("the request cannot be written", e))?,
@@ -611,11 +834,16 @@ impl ApiClient {
                     Err(e) => return Err(transport("the request failed", e).into()),
                     Ok(response) => {
                         let status = response.status().as_u16();
+                        let date = response
+                            .headers()
+                            .get(hyper::header::DATE)
+                            .and_then(|d| d.to_str().ok())
+                            .map(str::to_owned);
                         // A body that is not read to its end leaves the
                         // connection unusable: it is dropped, not kept.
                         let body = read_body(response.into_body(), limit).await?;
                         self.keep(sender);
-                        return Ok((status, body));
+                        return Ok((status, body, date));
                     }
                 }
             }
@@ -692,6 +920,50 @@ impl ApiClient {
             Some(review),
         )
         .await
+    }
+
+    /// Who the token is for: a `SelfSubjectReview` (C84), which every
+    /// authenticated account may create and which makes nothing. The
+    /// account's user name.
+    pub async fn who_am_i(&self) -> Result<String, ApiError> {
+        let review = json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "SelfSubjectReview",
+        });
+        let answered = self
+            .object(
+                Method::POST,
+                "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+                Some(&review),
+            )
+            .await?;
+        answered
+            .pointer("/status/userInfo/username")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                ApiError::Transport("the review of the account named no user".to_owned())
+            })
+    }
+
+    /// The API's clock against the Hub's (C84): the version is asked for,
+    /// and the answer's `Date` kept with the Hub's times around the
+    /// request.
+    pub async fn clock(&self) -> Result<Clock, ApiError> {
+        let sent = std::time::SystemTime::now();
+        let (status, bytes, date) = self
+            .send_dated(Method::GET, "/version", None, self.cfg.max_object)
+            .await?;
+        let received = std::time::SystemTime::now();
+        if !(200..300).contains(&status) {
+            return Err(ApiError::of_status(status, &bytes));
+        }
+        Ok(Clock {
+            sent,
+            received,
+            date: date.as_deref().and_then(parse_http_date),
+        })
     }
 
     /// Creates a pod and answers it as admitted. With `dry_run` nothing is

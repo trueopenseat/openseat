@@ -66,6 +66,9 @@ fn decode(value: &str) -> String {
 pub enum Reply {
     /// A whole answer: the status and a JSON body.
     Json(u16, String),
+    /// The same with more header lines, each a name and a value (the
+    /// API's `Date`, for the clock of a Hub outside the cluster).
+    JsonWith(u16, String, Vec<(String, String)>),
     /// An HTTP 200 whose body is sent line by line and then ended as the
     /// API ends a watch at its time limit.
     Lines(Vec<String>),
@@ -226,10 +229,18 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             seen.push(asked.clone());
             seen.len() - 1
         };
-        match script(&asked, before) {
-            Reply::Json(status, body) => {
+        let reply = match script(&asked, before) {
+            Reply::Json(status, body) => Reply::JsonWith(status, body, Vec::new()),
+            reply => reply,
+        };
+        match reply {
+            Reply::JsonWith(status, body, more) => {
+                let more: String = more
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\r\n"))
+                    .collect();
                 let head = format!(
-                    "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\n{more}Content-Length: {}\r\n\r\n",
                     status_text(status),
                     body.len()
                 );
@@ -274,6 +285,36 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
+}
+
+/// A time as HTTP writes it in `Date` (IMF-fixdate, RFC 9110), to the
+/// second.
+pub fn http_date(at: std::time::SystemTime) -> String {
+    let secs = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let days = i64::try_from(secs / 86_400).unwrap();
+    let rest = secs % 86_400;
+    // Days to a civil date (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{}, {day:02} {} {year} {:02}:{:02}:{:02} GMT",
+        WEEKDAYS[usize::try_from(days.rem_euclid(7)).unwrap()],
+        MONTHS[usize::try_from(month - 1).unwrap()],
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
 
 /// An authority and a server certificate for 127.0.0.1 signed by it: the
