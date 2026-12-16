@@ -1497,7 +1497,8 @@ impl Membership {
                     self.shared.set_unconfirmed(true);
                     Refusal::new(
                         ErrorCode::NodeUnconfirmed,
-                        "an administrator to confirm that the installation's spaces may run on                          several nodes (`openseat admin nodes confirm --yes`)",
+                        "an administrator to confirm that the installation's spaces may run on \
+                         several nodes (`openseat admin nodes confirm --yes`)",
                     )
                 }
                 Ok(MemberActivated::NotSeen) => {

@@ -1026,7 +1026,10 @@ impl Drop for Shared {
 /// What a second node says while nobody has confirmed (C98).
 pub fn unconfirmed_text() -> String {
     format!(
-        "this node is the second of the installation and stays `joining`: an administrator has          not yet confirmed that its spaces may run on several nodes. Run `openseat admin nodes          confirm` on a node that serves, read the spaces it lists, and run it again with `--yes`          ({})",
+        "this node is the second of the installation and stays `joining`: an administrator has \
+         not yet confirmed that its spaces may run on several nodes. Run `openseat admin nodes \
+         confirm` on a node that serves, read the spaces it lists, and run it again with `--yes` \
+         ({})",
         ErrorCode::NodeUnconfirmed.as_str()
     )
 }
@@ -1850,6 +1853,18 @@ mod tests {
 
     /// [C144 L8] A part of the published value that does not parse is left
     /// out; the others are kept.
+    /// The log line of a second node that waits for the confirmation is
+    /// one sentence with single spaces, as the cluster run read it.
+    #[test]
+    fn the_unconfirmed_text_has_single_spaces() {
+        let text = unconfirmed_text();
+        assert!(!text.contains("  "), "{text}");
+        assert!(
+            text.contains("an administrator has not yet confirmed"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_part_that_does_not_parse_does_not_take_the_others_with_it() {
         let space = openseat_types::id::SpaceId::new();
