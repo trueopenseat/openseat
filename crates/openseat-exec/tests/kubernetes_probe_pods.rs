@@ -271,6 +271,22 @@ async fn a_mutated_probe_pod_is_deleted_and_gives_no_answer() {
     let pod = ProbePod::new("runs-a", 170_003, Work::Probes(vec![text(&["procs"])]));
     let fault = runner.open(&pod).await.unwrap_err();
     assert_eq!(fault.reason, reason::FORBIDDEN, "{fault}");
+    // The API refused the pod: it made none, so its directory goes at
+    // once, also when a look at the pod would not be answered (as a
+    // stand-in that answers a bare 404 is not).
+    f.cluster.set_faults(Faults {
+        refuse_creates: Some("denied by a policy".to_owned()),
+        fail_get: true,
+        ..Default::default()
+    });
+    let mut pod = ProbePod::new("runs-b", 170_004, Work::Probes(vec![text(&["procs"])]));
+    pod.own_dir = true;
+    let fault = runner.open(&pod).await.unwrap_err();
+    assert_eq!(fault.reason, reason::FORBIDDEN, "{fault}");
+    assert!(
+        !runner.place(&pod.id).exists(),
+        "the directory of a pod the API refused is left for later"
+    );
     f.cluster.set_faults(Faults::default());
 }
 

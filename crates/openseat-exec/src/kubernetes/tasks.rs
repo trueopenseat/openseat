@@ -889,11 +889,8 @@ impl Ctx<'_> {
             uid: task.uid,
             command: task.command.clone(),
             workdir: task.workdir.clone(),
-            app_socket: self.layout.instance_socket(id),
-            run_dir: task
-                .run
-                .as_ref()
-                .map_or_else(|| self.layout.instance_run_dir(id), |r| r.run_dir.clone()),
+            app_socket: shared_dir_and_socket(self.layout, id, task.run.as_ref()).1,
+            run_dir: shared_dir_and_socket(self.layout, id, task.run.as_ref()).0,
             log_dir: task.log_dir.clone().unwrap_or_default(),
             shape: PodShape {
                 containers: Vec::new(),
@@ -1577,6 +1574,26 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// The shared directory of a task's pod (the agent's and the launcher's
+/// `emptyDir`) and the application's socket, which must be inside it
+/// ([`super::pod::build`]): an instance's runtime directory, or a run's.
+/// The cluster showed every run refused as `backend.forbidden` ("the
+/// application's socket is not in the shared directory") while a run's
+/// pod had its own directory and an instance's socket.
+fn shared_dir_and_socket(
+    layout: &Layout,
+    id: &InstanceId,
+    run: Option<&RunPart>,
+) -> (PathBuf, PathBuf) {
+    match run {
+        Some(run) => (
+            run.run_dir.clone(),
+            run.run_dir.join(openseat_types::paths::SOCKET_NAME),
+        ),
+        None => (layout.instance_run_dir(id), layout.instance_socket(id)),
+    }
+}
+
 #[cfg(feature = "host-pod")]
 fn host_plan(layout: &Layout, spec: &InstanceSpec) -> Result<PodPlan> {
     Ok(crate::host_pod::pod_plan(layout, spec))
@@ -1750,4 +1767,35 @@ pub(super) async fn check_planned_pods(
     assert_eq!(error.code, ErrorCode::BackendRuntimeRefused, "{error}");
     assert!(error.message.contains("the operator removes it"), "{error}");
     assert!(file.exists());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The application's socket of every pod is inside its shared
+    /// directory, a run's as an instance's, so that the pod is built.
+    #[test]
+    fn the_socket_of_a_runs_pod_is_in_its_shared_directory() {
+        let layout = Layout::new(PathBuf::from("/data"), PathBuf::from("/run/openseat"));
+        let id = InstanceId::new();
+        let run = RunPart {
+            run_id: openseat_types::id::RunId::new(),
+            version: openseat_types::id::VersionId::new(),
+            network_open: false,
+            active_deadline_seconds: 300,
+            run_dir: layout.run_run_dir(&id),
+        };
+        for part in [None, Some(&run)] {
+            let (shared, socket) = shared_dir_and_socket(&layout, &id, part);
+            assert!(
+                socket.starts_with(&shared) && socket != shared,
+                "{socket:?} is not in {shared:?}"
+            );
+        }
+        assert_eq!(
+            shared_dir_and_socket(&layout, &id, Some(&run)).0,
+            run.run_dir
+        );
+    }
 }
