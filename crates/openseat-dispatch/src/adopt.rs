@@ -248,6 +248,77 @@ impl Dispatcher {
         report
     }
 
+    /// Adopts, while the Hub runs, the instances that `backends` list now
+    /// and this node did not know: those that became this node's without
+    /// a start of its own, as the pods a gone member left once its
+    /// cleaning gave their rows to this node (stage 6, piece 6.3-A, C34).
+    /// They are taken over as [`Dispatcher::adopt`] takes them, against
+    /// what each space wants in `wanted` (or, for a space not in it, what
+    /// it wants now here), and are given their places by the next
+    /// comparison ([`Dispatcher::compare_places`]): one that finds no room
+    /// is stopped, newest first, with `space.over_limit`, as a rejoin's
+    /// are. An instance this node knows is left as it is. A backend that
+    /// cannot list is named in the report and changes nothing.
+    pub async fn adopt_given(
+        &self,
+        backends: &[String],
+        wanted: Vec<(SpaceId, WantedSpec)>,
+    ) -> AdoptionReport {
+        let mut report = AdoptionReport::default();
+        let wanted: HashMap<SpaceId, Arc<WantedSpec>> = wanted
+            .into_iter()
+            .map(|(space, spec)| (space, Arc::new(spec)))
+            .collect();
+        let known: HashSet<openseat_types::id::InstanceId> = self
+            .all_spaces()
+            .iter()
+            .flat_map(|shared| shared.lock().instances.keys().cloned().collect::<Vec<_>>())
+            .collect();
+        let held: HashSet<openseat_types::id::InstanceId> = self
+            .held_spaces()
+            .values()
+            .flatten()
+            .map(|(_, listed)| listed.instance.instance_id.clone())
+            .collect();
+        let mut found = Vec::new();
+        for name in backends {
+            match self.ctx.backend.list_backend(name).await {
+                Ok(listed) => found.push((
+                    name.clone(),
+                    listed
+                        .into_iter()
+                        .filter(|l| {
+                            !known.contains(&l.instance.instance_id)
+                                && !held.contains(&l.instance.instance_id)
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+                Err(e) => report.held.push((name.clone(), e.message)),
+            }
+        }
+        let kept = self
+            .take_over(
+                found,
+                |space| {
+                    wanted.get(&space).cloned().or_else(|| {
+                        self.find(space)
+                            .and_then(|shared| shared.lock().current.clone())
+                    })
+                },
+                &mut report,
+            )
+            .await;
+        report.spaces = wanted.len();
+        for (space, found) in by_space(kept) {
+            let shared = self.find_or_create(space);
+            let spec = Arc::clone(&found[0].spec);
+            self.place(&shared, &spec, found, true, &mut report);
+        }
+        self.poke_all();
+        sort(&mut report);
+        report
+    }
+
     fn hold_backend(&self, name: String, why: String, report: &mut AdoptionReport) {
         self.ctx.budgets().hold(&name);
         report.held.push((name, why));

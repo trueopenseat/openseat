@@ -848,6 +848,96 @@ async fn a_rejoin_keeps_what_has_room_and_stops_the_newest() {
     drop(leases);
 }
 
+/// An instance another member started, as this node's backend lists it
+/// once the cleaning of that member gave its row to this node (6.3-A).
+fn given(h: &Hub, app: &App, hash: &str, started_at: i64) -> InstanceId {
+    let instance = InstanceRef::new(InstanceId::new());
+    h.fake.insert_existing(
+        &instance,
+        Some(openseat_types::spec::InstanceMetadata {
+            instance_id: instance.instance_id.clone(),
+            space_id: app.space,
+            version_id: app.version,
+            spec_hash: hash.to_owned(),
+            started_at,
+            user_id: None,
+        }),
+    );
+    instance.instance_id
+}
+
+/// [6.3-A, C34] The instances a gone member left, given to this node by
+/// the cleaning while the node runs, are adopted and then kept or stopped
+/// by placement, as a rejoin's are: the space's newest instances ask for
+/// the places its entry lacks, and with room for two of three the newest
+/// is stopped with `space.over_limit`. The node's own instance serves on,
+/// and an
+/// instance of a space the node had not served is adopted with that
+/// space's spec.
+#[tokio::test]
+async fn instances_given_to_a_running_node_are_kept_or_stopped_by_their_places() {
+    let places = Places::default();
+    let h = Hub::new();
+    let node = h.join(&places, None);
+    let app = service(2);
+    wanted(&h, &app, "h1").await;
+    let waiting = asking(&h, &app);
+    h.run(secs(2)).await;
+    let Acquired::Granted(lease) = waiting.await.unwrap() else {
+        panic!("the request got no instance");
+    };
+    let own = lease.instance_id().clone();
+    assert_eq!(places.of(&node.id, app.space), 1);
+    // The gone member's two instances, and one of another space.
+    // Started long before the node's own, and long after it: the
+    // comparison takes the places of the newest away first (5.2c1).
+    let older = given(&h, &app, "h1", 1);
+    let newer = given(&h, &app, "h1", i64::MAX / 2);
+    let elsewhere = service(2);
+    let lone = given(&h, &elsewhere, "e1", 1_700_000_000_000);
+    let backend = app.spec("h1").backend.clone();
+    let report =
+        h.d.adopt_given(
+            std::slice::from_ref(&backend),
+            vec![
+                (app.space, app.spec("h1")),
+                (elsewhere.space, elsewhere.spec("e1")),
+            ],
+        )
+        .await;
+    h.settle().await;
+    let mut adopted = [report.ready.clone(), report.starting.clone()].concat();
+    adopted.sort();
+    let mut expected = vec![older.clone(), newer.clone(), lone.clone()];
+    expected.sort();
+    assert_eq!(adopted, expected, "{report:?}");
+    assert!(!report.ready.contains(&own) && !report.starting.contains(&own));
+    let compared = h.d.compare_places().await.unwrap();
+    h.settle().await;
+    // The places are counts: the two newest of the space ask (the node's
+    // own and the newer given one), and the newest finds no room.
+    let mut claimed = compared.claimed.clone();
+    claimed.sort();
+    let mut asked = vec![own.clone(), lone.clone()];
+    asked.sort();
+    assert_eq!(claimed, asked);
+    assert_eq!(compared.stopped, vec![newer.clone()]);
+    assert_eq!(places.of(&node.id, app.space), 2);
+    assert_eq!(places.of(&node.id, elsewhere.space), 1);
+    let over = h.events.of("space.over_limit");
+    assert_eq!(over.len(), 1);
+    assert_eq!(over[0].detail["instances"][0], newer.as_str());
+    h.run(secs(3)).await;
+    let live: Vec<InstanceId> = h.live(app.space).into_iter().map(|i| i.id).collect();
+    assert!(live.contains(&own) && live.contains(&older) && !live.contains(&newer));
+    // Given again (a second cleaning's call): nothing is adopted twice.
+    let again =
+        h.d.adopt_given(&[backend], vec![(app.space, app.spec("h1"))])
+            .await;
+    assert!(again.ready.is_empty() && again.starting.is_empty() && again.stopped.is_empty());
+    drop(lease);
+}
+
 /// Places that answer an error, or not at all, for 90 s: nothing starts,
 /// nothing crashes, and open sessions are served.
 #[tokio::test]

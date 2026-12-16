@@ -521,7 +521,13 @@ pub struct Janitor<S> {
     /// found: an ended member cannot claim one again, so it is not asked
     /// about again while its row stays.
     freed: BTreeSet<NodeId>,
+    /// Told the members a pass cleaned, after the pass.
+    after_clean: Option<AfterClean>,
 }
+
+/// What a pass tells of the members it cleaned: the Hub takes up the pods
+/// the cleaning gave this member (stage 6, piece 6.3-A, C34).
+pub type AfterClean = Arc<dyn Fn(Vec<NodeId>) + Send + Sync>;
 
 impl<S: Store + 'static> Janitor<S> {
     /// A janitor that counts on [`openseat_store::lease_clock`]. It keeps
@@ -546,7 +552,16 @@ impl<S: Store + 'static> Janitor<S> {
             held: None,
             ends: BTreeMap::new(),
             freed: BTreeSet::new(),
+            after_clean: None,
         }
+    }
+
+    /// Tells `told` the members each pass cleaned, once the pass is over,
+    /// when it cleaned any.
+    #[must_use]
+    pub fn after_clean(mut self, told: AfterClean) -> Self {
+        self.after_clean = Some(told);
+        self
     }
 
     /// The counts of the second wait.
@@ -729,6 +744,13 @@ impl<S: Store + 'static> Janitor<S> {
         if !report.stopped {
             self.free_holders(&members, database_now, &lease, &mut report)
                 .await;
+        }
+        // What the cleanings gave this member is taken up by the Hub, in
+        // a task of its own: a pass does not wait for pods (6.3-A).
+        if let Some(told) = &self.after_clean
+            && !report.cleaned.is_empty()
+        {
+            told(report.cleaned.iter().map(|(id, _)| id.clone()).collect());
         }
         report
     }
@@ -953,9 +975,17 @@ impl<S: Store + 'static> Janitor<S> {
 /// is the member this process is; the task keeps it weakly, and ends
 /// once nothing else holds it or the runs are let go of at a stop. The
 /// Hub calls it once, on PostgreSQL alone: on SQLite there is no janitor
-/// (C106).
-pub fn start<S: Store + 'static>(deployer: &Deployer<S>, view: Arc<dyn MemberView>, times: Times) {
+/// (C106). `after_clean` is told the members each pass cleaned.
+pub fn start<S: Store + 'static>(
+    deployer: &Deployer<S>,
+    view: Arc<dyn MemberView>,
+    times: Times,
+    after_clean: Option<AfterClean>,
+) {
     let mut janitor = Janitor::new(deployer, &view, times);
+    if let Some(told) = after_clean {
+        janitor = janitor.after_clean(told);
+    }
     drop(view);
     let deployer = deployer.clone();
     tokio::spawn(async move {

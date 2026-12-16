@@ -170,6 +170,35 @@ async fn gone_events(hub: &Hub) -> usize {
         .count()
 }
 
+/// [6.3-A, C34] A pass that cleans a member tells what was given to tell
+/// it (the Hub, which takes up the pods the cleaning gave this member),
+/// with the members it cleaned, once; a pass that cleans nobody tells
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_that_cleans_a_member_tells_whom_it_cleaned() {
+    let hub = Hub::new().await;
+    if !several_members(&hub, "a_pass_that_cleans_a_member_tells_whom_it_cleaned") {
+        return;
+    }
+    let store = &hub.store.inner;
+    join_member_as(store, "silent-1", "silent", false).await;
+    tokio::time::sleep(TIMEOUT + Duration::from_millis(200)).await;
+    let me = view();
+    let as_view: Arc<dyn MemberView> = me.clone();
+    let (_, clock) = own_clock();
+    let told: Arc<std::sync::Mutex<Vec<Vec<NodeId>>>> = Arc::default();
+    let mut janitor = Janitor::with_clock(&hub.deployer, &as_view, times(), clock).after_clean({
+        let told = Arc::clone(&told);
+        Arc::new(move |cleaned: Vec<NodeId>| told.lock().unwrap().push(cleaned))
+    });
+    let report = janitor.pass().await;
+    assert_eq!(report.cleaned.len(), 1, "{report:?}");
+    assert_eq!(*told.lock().unwrap(), vec![vec![NodeId("silent-1".into())]]);
+    let report = janitor.pass().await;
+    assert!(report.cleaned.is_empty(), "{report:?}");
+    assert_eq!(told.lock().unwrap().len(), 1, "told once");
+}
+
 /// [5.2a3, G-2, G-6] A pass end to end, with two other members and a
 /// short node timeout: no pass judges while the janitor's own heartbeats
 /// were late; then the silent member is declared and cleaned in the same

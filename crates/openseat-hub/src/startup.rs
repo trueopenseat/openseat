@@ -1899,6 +1899,7 @@ async fn start_janitor(app: &App) {
                 node_timeout: app.config.cluster.node_timeout.as_std(),
                 run_grace: app.config.cluster.run_grace.as_std(),
             },
+            given_pods(app),
         );
         // The deployer keeps this closure, and the membership keeps the
         // deployer (its steps of a rejoin): a strong hold on the
@@ -1915,6 +1916,80 @@ async fn start_janitor(app: &App) {
             }),
             app.config.cluster.run_grace.as_std(),
         );
+    }
+}
+
+/// What the janitor tells of the members it cleaned, where backends run
+/// their instances elsewhere (pods): the cleaning gave this member their
+/// pods' rows (C34), and this member adopts the instances among them,
+/// which its placement then keeps or stops, as a rejoin's (stage 6,
+/// piece 6.3-A). Nothing of the kind is kept by a clock of its own.
+fn given_pods(app: &App) -> Option<openseat_deploy::janitor::AfterClean> {
+    let backends: Vec<String> = kinds::entries(&app.config)
+        .into_iter()
+        .filter(|entry| kinds::runs_elsewhere(entry))
+        .map(|entry| entry.name.clone())
+        .collect();
+    if backends.is_empty() {
+        return None;
+    }
+    let dispatcher = app.dispatcher.clone();
+    let deployer = app.deployer.clone();
+    let places = app.placing.is_some();
+    let alone = Arc::new(tokio::sync::Mutex::new(()));
+    Some(Arc::new(
+        move |cleaned: Vec<openseat_store::model::NodeId>| {
+            let (dispatcher, deployer, backends) =
+                (dispatcher.clone(), deployer.clone(), backends.clone());
+            let alone = Arc::clone(&alone);
+            tokio::spawn(async move {
+                // One taking up at a time: a second waits and finds what the
+                // first adopted known.
+                let _alone = alone.lock().await;
+                take_up_given(&dispatcher, &deployer, &backends, places, &cleaned).await;
+            });
+        },
+    ))
+}
+
+/// Adopts what `backends` list of this member and its dispatcher does not
+/// know, after the cleaning of `cleaned`, and gives the adopted their
+/// places at once ([`given_pods`]).
+async fn take_up_given(
+    dispatcher: &Dispatcher,
+    deployer: &openseat_deploy::Deployer<HubStore>,
+    backends: &[String],
+    places: bool,
+    cleaned: &[openseat_store::model::NodeId],
+) {
+    let specs = match deployer.wanted_specs().await {
+        Ok(specs) => specs,
+        Err(e) => {
+            // The pods are this member's all the same: a later cleaning's
+            // call, or the next start, adopts them.
+            tracing::warn!(
+                "what the spaces should run cannot be read, so the pods of the members that \
+                 were cleaned are not adopted now: {}",
+                e.message
+            );
+            return;
+        }
+    };
+    let report = dispatcher.adopt_given(backends, specs.wanted).await;
+    for (name, why) in &report.held {
+        tracing::warn!(backend = %name, "the pods given by a cleaning cannot be listed: {why}");
+    }
+    let adopted = report.ready.len() + report.starting.len() + report.draining.len();
+    if adopted > 0 || !report.stopped.is_empty() {
+        tracing::info!(
+            members = ?cleaned.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
+            adopted,
+            stopped = report.stopped.len(),
+            "the pods of members that are gone were taken up"
+        );
+    }
+    if places {
+        crate::placement::compare_once(dispatcher).await;
     }
 }
 
