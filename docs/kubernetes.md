@@ -698,6 +698,10 @@ application has been published yet ("What a first cluster showed").
     (`OOMKilled`) among it; what the agent says is never taken for an
     exit. Readiness probes and requests go through the agent, and the log
     is read from the volume.
+*   **The Hub socket** of an instance is the agent's: see
+    [the Hub socket, through the agent](#the-hub-socket-through-the-agent)
+    below. **Per-user instances** (`identity = "start"`) start as on a
+    host, one for each user, told whose it is.
 *   **Not yet.** Runs are refused.
 *   **`openseat-hub check`** examines the backend from the Hub's pod; see
     [what `check` examines](#what-check-examines) below.
@@ -1254,6 +1258,49 @@ taken after the command does not carry it to a later restore, and the
 word never opens the sweep while a pod without a row is there: the pods
 started since a backup are not deleted when the backup is restored.
 
+### The Hub socket, through the agent
+
+Nothing in a content pod can open a connection to the Hub: the network
+rules give a pod no way out but its own space's (none at all for the
+Hub's addresses, which `network.excludedRanges` covers), and the only
+connection between the two is the agent's link, which the Hub opens. An
+application that speaks the Hub socket ([the Hub socket](hub-socket.md))
+needs no change all the same:
+
+*   **The socket.** The agent of an instance's pod binds `hub.sock` in
+    the pod's shared directory (mode 0600, the application's user) and
+    the instance gets its path as `OPENSEAT_HUB_SOCKET`, as an instance
+    on a host does; what the Hub answers on it depends on the space's
+    settings, as there. A build's pod, a maintenance pod and a check pod have no such
+    socket, and their agents offer none.
+*   **One stream for each connection.** Each connection the application
+    makes becomes a stream of type `hub_socket` on the agent's link, its
+    header naming the type and nothing else; the bytes pass through
+    unread. The agent opens nothing of its own: with no connection of the
+    Hub to carry it (between two Hubs, say), it holds the application's
+    connection for up to 10 seconds and then closes it, and its log says
+    so.
+*   **Whose context.** The Hub serves the stream as a connection of the
+    instance whose row the link was verified for (the certificate's
+    name and the fingerprint pinned when the pod started), exactly as a
+    host's Hub serves a socket it bound for that instance. Nothing the
+    stream carries names an instance: a header such as
+    `X-OpenSeat-Instance`, or anything in the request, is not read for
+    it. The Hub refuses a `hub_socket` stream on the link of any pod that
+    is not an instance's: a build, maintenance, check or probe pod, or a
+    run's.
+*   **Bounds.** The agent carries at most 8 connections at once (the
+    9th waits for one to end) and ends a connection after 60 seconds;
+    the Hub keeps its own bounds of the socket on top (8 connections a
+    unit, 40 a space, 10 seconds for a request).
+*   **A Hub restarted.** The new Hub takes the streams of each instance
+    it adopts and serves them in that instance's context again; the
+    application's next connection works without a restart of the pod.
+
+The tests prove this on the stand-in whose pods are processes of one
+host, with the real agent; on a cluster it is the stage `hubsocket` of
+the harness, which has not run yet.
+
 ### A Hub restarted, and a Hub pod replaced
 
 Two cases look alike from outside and are proven differently.
@@ -1606,6 +1653,11 @@ readiness; then the same with the pod deleted by force, and the former
 process, where its container still runs on the node, fenced, read from
 its log through `k3s crictl` (`OPENSEAT_K3S_CRICTL`); not yet run on a
 cluster),
+`hubsocket` (a space of the Hub tests' `hub-socket` fixture gets its own
+space from `OPENSEAT_HUB_SOCKET`, finds it in the pod's shared directory,
+and its pod reaches no port of the Hub's pod; a space of the `per-user`
+fixture starts an instance for the administrator and tells it so; both
+deleted again; not yet run on a cluster),
 `delete` (the space gone, with its pod, its directory and the builds'
 user ids), `check` (`openseat-hub check` in the Hub's pod, then
 check-tests.sh) and `files` (files-tests.sh); `OPENSEAT_TEST_STAGES`
