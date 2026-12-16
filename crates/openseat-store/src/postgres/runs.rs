@@ -74,12 +74,13 @@ const MOVE_RUN: &str = "UPDATE runs SET node_id = $3, updated_at = GREATEST(upda
         revision = revision + 1
      WHERE id = $1 AND node_id = $2 AND state = 'running'
         AND NOT EXISTS (SELECT 1 FROM nodes
-            WHERE nodes.id = $2 AND nodes.state IN ('joining', 'active'))";
+            WHERE nodes.id = $2 AND nodes.ended_at IS NULL)";
 
 /// The open row of the pod of the run `$1` that names the member `$2` is
-/// the member `$3`'s, with the epoch it had: in the transaction that
-/// moves the run (C32, C75 (5)).
-const MOVE_RUN_POD: &str = "UPDATE remote_instances SET member_id = $3
+/// the member `$3`'s, under its node's name and with the epoch it had: in
+/// the transaction that moves the run (C32, C75 (5)).
+const MOVE_RUN_POD: &str = "UPDATE remote_instances SET member_id = $3,
+        owner_name = COALESCE((SELECT name FROM nodes WHERE id = $3), owner_name)
      WHERE id = (SELECT instance_id FROM runs WHERE id = $1)
         AND member_id = $2 AND state <> 'closed'";
 

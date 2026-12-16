@@ -615,7 +615,7 @@ impl RunRepo for SqliteStore {
                     updated_at = MAX(updated_at, CAST(unixepoch('subsec') * 1000 AS INTEGER))
                  WHERE id = ?1 AND node_id = ?2 AND state = 'running'
                     AND NOT EXISTS (SELECT 1 FROM nodes
-                        WHERE nodes.id = ?2 AND nodes.state IN ('joining', 'active'))",
+                        WHERE nodes.id = ?2 AND nodes.ended_at IS NULL)",
             )
             .bind(run.to_string())
             .bind(from.as_str())
@@ -629,7 +629,8 @@ impl RunRepo for SqliteStore {
         // The run's pod passes with it (piece 6.3-A, C32, C75 (5)).
         execute(
             sqlx::query(
-                "UPDATE remote_instances SET member_id = ?3
+                "UPDATE remote_instances SET member_id = ?3,
+                    owner_name = COALESCE((SELECT name FROM nodes WHERE id = ?3), owner_name)
                  WHERE id = (SELECT instance_id FROM runs WHERE id = ?1)
                     AND member_id = ?2 AND state <> 'closed'",
             )

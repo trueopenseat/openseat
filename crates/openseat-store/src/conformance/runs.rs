@@ -1750,6 +1750,23 @@ pub async fn a_living_member_s_run_is_not_moved<S: Store>(store: &S) {
         "a member that is active keeps its run"
     );
     assert_eq!(store.run(going.id).await.unwrap().unwrap(), going);
+    // Nor one that drains: it is not ended (C129(2)).
+    if !store.drain_member(&alive.id, None).await.unwrap() {
+        // The last active member is not drained: another one works.
+        let other = super::members::joined(store, "beta").await;
+        super::members::confirmed(store).await;
+        assert!(store.witness_member(&other.id, &alive.id).await.unwrap());
+        store.activate_member(&other.id).await.unwrap();
+        assert!(store.drain_member(&alive.id, None).await.unwrap());
+    }
+    assert!(
+        !store
+            .move_run(going.id, &alive.id, &node("node-2"))
+            .await
+            .unwrap(),
+        "a member that drains keeps its run"
+    );
+    assert_eq!(store.run(going.id).await.unwrap().unwrap(), going);
     assert!(store.leave_member(&alive.id, true).await.unwrap());
     assert!(
         store
@@ -1845,6 +1862,31 @@ pub async fn a_moved_run_takes_its_pods_row<S: Store>(store: &S) {
             .unwrap()
     );
     assert_eq!(holder(&ended).await, ("node-1".to_owned(), 6));
+    // To a member: under that member's node name, so that a later member
+    // of its node takes it should this one go before it took it.
+    let to = super::members::joined(store, "gamma").await;
+    let third = taken(store, &w, "node-1").await;
+    assert!(
+        store
+            .insert_remote_instance(&pod_of(&third, "node-1"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .move_run(third.id, &node("node-1"), &to.id)
+            .await
+            .unwrap()
+    );
+    let row = store
+        .remote_instance(third.instance_id.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.member_id.as_str(), row.owner_name.as_str()),
+        (to.id.as_str(), "gamma")
+    );
 }
 
 /// [5.2d1] An output is recorded and made current only by the member

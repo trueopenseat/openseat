@@ -296,26 +296,42 @@ pub async fn a_cleaned_member_s_pods_are_its_cleaners_with<S: Store>(
     revive(&alpha.id).await;
     let janitor = lease(store, "janitor", &alpha.id).await;
     a_moment().await;
-    store
+    let report = store
         .clean_member(&beta.id, &janitor)
         .await
         .unwrap()
         .expect("the member is cleaned");
+    // The rows it gave, so that the cleaner adopts those and no other.
+    let mut given = vec![
+        instance.id.clone(),
+        build.id.clone(),
+        maintenance.id.clone(),
+    ];
+    given.sort();
+    let mut told = report.given.clone();
+    told.sort();
+    assert_eq!(told, given);
     let holder = async |r: &crate::model::RemoteInstance| {
         let stored = store.remote_instance(&r.id).await.unwrap().unwrap();
-        (stored.member_id, stored.owner_epoch)
+        (stored.member_id, stored.owner_name, stored.owner_epoch)
     };
+    // Each is the cleaner's under the cleaner's node name, so that a later
+    // member of that node takes it too if the cleaner goes before it took
+    // it; the epoch is kept.
     for (r, epoch) in [(&instance, 7), (&build, 7), (&maintenance, 8)] {
         assert_eq!(
             holder(r).await,
-            (alpha.id.as_str().to_owned(), epoch),
+            (alpha.id.as_str().to_owned(), alpha.name.clone(), epoch),
             "{:?} is the cleaner's",
             r.kind
         );
     }
-    assert_eq!(holder(&run).await, (beta.id.as_str().to_owned(), 7));
-    assert_eq!(holder(&closed).await, (beta.id.as_str().to_owned(), 7));
-    assert_eq!(holder(&own).await, (alpha.id.as_str().to_owned(), 9));
+    let kept = |r: &crate::model::RemoteInstance, member: &NodeId, epoch: i64| {
+        (member.as_str().to_owned(), r.owner_name.clone(), epoch)
+    };
+    assert_eq!(holder(&run).await, kept(&run, &beta.id, 7));
+    assert_eq!(holder(&closed).await, kept(&closed, &beta.id, 7));
+    assert_eq!(holder(&own).await, kept(&own, &alpha.id, 9));
 }
 
 /// One member, from its join to its orderly stop.

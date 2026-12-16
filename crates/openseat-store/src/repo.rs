@@ -2051,10 +2051,12 @@ pub trait RunRepo: Send + Sync {
 
     /// Moves a run from the member `from` to the member `to`, on the
     /// condition that its row names `from` and is `running` (C83), and
-    /// that `from` is not a member that lives: a member that is
-    /// `joining` or `active` keeps its runs, whoever asks (C90,
-    /// C129(2)). Returns whether it was moved; nothing is written
-    /// otherwise.
+    /// that `from` is not a member that lives: a member that is not
+    /// ended (`joining`, `active` or `draining`) keeps its runs, whoever
+    /// asks (C90, C129(2)). The open row of the run's pod that names
+    /// `from` passes to `to` in the same transaction, under `to`'s node
+    /// name (piece 6.3-A). Returns whether it was moved; nothing is
+    /// written otherwise.
     fn move_run(
         &self,
         run: RunId,
