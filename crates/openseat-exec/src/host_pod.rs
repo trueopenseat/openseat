@@ -392,9 +392,6 @@ impl HostPodCluster {
             .arg(&plan.log_dir)
             .arg("--launcher-timeout")
             .arg("30");
-        if let Some(socket) = &plan.hub_socket {
-            agent.arg("--hub-socket").arg(socket);
-        }
         agent
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -807,6 +804,7 @@ impl Backend for HostPodBackend {
         self.relays.give(&mut spec, &mut plan);
         let id = spec.instance_id.clone();
         self.remote.start(&spec, plan).await?;
+        self.relays.begin(&id);
         Ok(InstanceRef::new(id))
     }
     async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
@@ -870,6 +868,11 @@ impl Backend for HostPodBackend {
         instance: &InstanceId,
     ) -> Result<HubSocketPlace> {
         self.relays.open(instance);
+        // At an adoption the row is held already, and its streams are
+        // served from now on; a start's are once the start returned.
+        if self.remote.holds(instance).await? {
+            self.relays.begin(instance);
+        }
         Ok(HubSocketPlace::Relayed)
     }
     async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {

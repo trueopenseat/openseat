@@ -9,22 +9,24 @@
 //!     the Hub socket (`openseat-hub`), which this crate does not link.
 //! *   [`HubSocketEntry`] is where the Hub puts it once it has one: the
 //!     backends are made before the Hub's sockets.
-//! *   [`HubSocketRelays`] is what a kind keeps: for each unit that has a
-//!     relayed place (`hub_socket_dir`), a task that takes the streams its
-//!     agent opens, on each connection in turn, to the entry.
+//! *   [`HubSocketRelays`] is what a kind keeps: the units that have a
+//!     relayed place (`hub_socket_dir`) and, for each one whose pod is up
+//!     and its row held, a task that takes the streams its agent opens, on
+//!     each connection in turn, to the entry.
 //!
-//! The instance a stream is served for is the one its connection's
-//! certificate was checked against: the row's id, which the agent's
-//! certificate names and whose fingerprint the row pins (§4). Nothing the
-//! stream carries is read here: the agent's header names its type only,
-//! and the bytes after it are the application's, for the server.
+//! The instance a stream is served for is the one its connection was made
+//! and checked for: the row's id, which the agent's certificate names and
+//! whose fingerprint the row pins (§4). A connection is made for one row
+//! only. Nothing the stream carries is read here: the agent's header names
+//! its type only, and the bytes after it are the application's, for the
+//! server.
 
 use super::cluster::PodPlan;
 use super::link::Incoming;
 use super::machine::{Remote, Streams};
 use crate::backend::{BoxFuture, BoxStream};
 use openseat_types::api::hub_socket::HUB_SOCKET_ENV;
-use openseat_types::error::Result;
+use openseat_types::error::{ErrorCode, Result};
 use openseat_types::id::InstanceId;
 use openseat_types::spec::InstanceSpec;
 use std::collections::BTreeMap;
@@ -39,9 +41,11 @@ pub const HUB_SOCKET_STREAM: &str = "hub_socket";
 /// application finds it by `OPENSEAT_HUB_SOCKET`, as on every kind.
 pub const HUB_SOCKET_FILE: &str = "hub.sock";
 
-/// How often a unit's task looks again for a connection to its agent when
-/// it has none to take streams from.
+/// How soon a unit's task looks again for a connection to its agent when
+/// it has none to take streams from; doubled after each look that found
+/// none, up to [`LOOK_AT_MOST`].
 const LOOK_AGAIN: Duration = Duration::from_millis(250);
+const LOOK_AT_MOST: Duration = Duration::from_secs(5);
 
 /// How many refused streams of one unit are written to the log.
 const REFUSALS_LOGGED: u64 = 8;
@@ -96,11 +100,11 @@ impl Drop for Task {
 }
 
 /// The units of a remote kind's backend that have a relayed Hub socket,
-/// each with the task that serves its streams.
+/// each with the task that serves its streams once it is begun.
 pub struct HubSocketRelays {
     streams: Streams,
     entry: HubSocketEntry,
-    units: Mutex<BTreeMap<InstanceId, Task>>,
+    units: Mutex<BTreeMap<InstanceId, Option<Task>>>,
 }
 
 impl std::fmt::Debug for HubSocketRelays {
@@ -130,20 +134,44 @@ impl HubSocketRelays {
         &self.entry
     }
 
-    /// Gives the unit `id` its relayed Hub socket: from now on the
-    /// `hub_socket` streams its agent opens are served for it. Asked
-    /// again, as at an adoption, it keeps the task it has.
+    /// Gives the unit `id` its relayed Hub socket: its pod is planned with
+    /// one ([`HubSocketRelays::give`]). Nothing is served for it until it
+    /// is begun: a start's row is not looked at, and no connection to its
+    /// agent made, while the start makes its own.
     pub fn open(&self, id: &InstanceId) {
+        lock(&self.units).entry(id.clone()).or_insert(None);
+    }
+
+    /// From now on the `hub_socket` streams the unit's agent opens are
+    /// served for it: called once its start returned, or at an adoption,
+    /// when its row is held already. A unit that was not opened, or is
+    /// served already, is left as it is.
+    pub fn begin(&self, id: &InstanceId) {
         let mut units = lock(&self.units);
-        if units.contains_key(id) {
+        let Some(unit) = units.get_mut(id) else {
+            return;
+        };
+        if unit.as_ref().is_some_and(|t| !t.0.is_finished()) {
             return;
         }
-        let task = tokio::spawn(serve_unit(
+        *unit = Some(Task(tokio::spawn(serve_unit(
             self.streams.clone(),
             self.entry.clone(),
             id.clone(),
-        ));
-        units.insert(id.clone(), Task(task));
+        ))));
+    }
+
+    /// Whether serving the unit's streams was begun, whether or not it has
+    /// ended since.
+    pub fn begun(&self, id: &InstanceId) -> bool {
+        lock(&self.units).get(id).is_some_and(Option::is_some)
+    }
+
+    /// Whether the unit's streams are being served.
+    pub fn serving(&self, id: &InstanceId) -> bool {
+        lock(&self.units)
+            .get(id)
+            .is_some_and(|t| t.as_ref().is_some_and(|t| !t.0.is_finished()))
     }
 
     /// Takes the unit's Hub socket away: its task ends, and with it every
@@ -195,21 +223,30 @@ pub async fn relayed_units(relays: &HubSocketRelays, remote: &Remote) -> Result<
 }
 
 /// Serves the `hub_socket` streams of one unit's agent: on each of its
-/// connections in turn, the streams the agent opened on it.
+/// connections in turn, the streams the agent opened on it. Ends when the
+/// unit is lost (its row closed, or held by another Hub); a connection
+/// that cannot be had is looked for again less and less often.
 async fn serve_unit(streams: Streams, entry: HubSocketEntry, id: InstanceId) {
     let mut serving = tokio::task::JoinSet::new();
     let mut refused = 0u64;
+    let mut wait = LOOK_AGAIN;
     loop {
-        // The connection's streams, once for each connection: until the
-        // pod's row is there and its agent answered, there are none.
-        let incoming = match streams.incoming(&id).await {
-            Ok(Some(incoming)) => Some(incoming),
-            Ok(None) | Err(_) => None,
+        // The connection's streams, once for each connection.
+        let mut incoming = match streams.incoming(&id).await {
+            Ok(Some(incoming)) => incoming,
+            Err(e) if e.code == ErrorCode::InstanceLost => {
+                tracing::debug!(instance = %id, "the unit's Hub socket is no longer served: {}", e.message);
+                return;
+            }
+            // Taken by another task of this unit that is ending, or no
+            // connection now.
+            Ok(None) | Err(_) => {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(LOOK_AT_MOST);
+                continue;
+            }
         };
-        let Some(mut incoming) = incoming else {
-            tokio::time::sleep(LOOK_AGAIN).await;
-            continue;
-        };
+        wait = LOOK_AGAIN;
         loop {
             let one = tokio::select! {
                 one = incoming.recv() => one,
@@ -244,12 +281,6 @@ fn take(
             super::link::brief(&one.kind, 32)
         ));
     }
-    // The connection's own instance: what its certificate named and its
-    // row pinned. A connection is made for one row only, so this is the
-    // unit asked for; a stream on any other is not served for it.
-    if one.instance != id.as_str() {
-        return Err("the stream came on a connection of another instance".to_owned());
-    }
     let Some(server) = entry.get() else {
         return Err("this process serves no Hub socket".to_owned());
     };
@@ -271,29 +302,23 @@ mod tests {
         }
     }
 
-    fn incoming(kind: &str, instance: &str) -> Incoming {
+    fn incoming(kind: &str) -> Incoming {
         Incoming {
             kind: kind.to_owned(),
-            instance: instance.to_owned(),
             stream: crate::backend::boxed(tokio::io::duplex(16).0),
         }
     }
 
-    /// [C22] Only a `hub_socket` stream on a connection of the unit itself
-    /// is served, and for that unit; with no entry nothing is.
+    /// [C22] Only a `hub_socket` stream is served, and for the unit whose
+    /// connection carried it; with no entry nothing is.
     #[tokio::test]
-    async fn only_a_hub_socket_stream_of_the_units_own_connection_is_served_for_it() {
-        let (entry, id, other) = (
-            HubSocketEntry::default(),
-            InstanceId::new(),
-            InstanceId::new(),
-        );
-        assert!(take(&entry, &id, incoming(HUB_SOCKET_STREAM, id.as_str())).is_err());
+    async fn only_a_hub_socket_stream_is_served_and_for_the_unit_asked() {
+        let (entry, id) = (HubSocketEntry::default(), InstanceId::new());
+        assert!(take(&entry, &id, incoming(HUB_SOCKET_STREAM)).is_err());
         let counting = Arc::new(Counting(AtomicUsize::new(0), Mutex::default()));
         entry.set(counting.clone());
-        assert!(take(&entry, &id, incoming("proxy", id.as_str())).is_err());
-        assert!(take(&entry, &id, incoming(HUB_SOCKET_STREAM, other.as_str())).is_err());
-        take(&entry, &id, incoming(HUB_SOCKET_STREAM, id.as_str()))
+        assert!(take(&entry, &id, incoming("proxy")).is_err());
+        take(&entry, &id, incoming(HUB_SOCKET_STREAM))
             .unwrap()
             .await;
         assert_eq!(counting.0.load(Ordering::SeqCst), 1);

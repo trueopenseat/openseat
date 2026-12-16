@@ -7,6 +7,7 @@
 mod common;
 use common::*;
 use openseat_agent::proto;
+use serde_json::json;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -264,4 +265,46 @@ fn the_agent_opens_no_connection_of_its_own_for_the_hub_socket() {
         rest.contains("no connection of the Hub came to carry it"),
         "{rest}"
     );
+}
+
+/// [6.2-B, L3] Negotiated, not argued: the agent says in its report that it
+/// offers a Hub socket, and binds `hub.sock` beside its launcher socket
+/// (mode 0600) only when the environment asks for it. An environment that
+/// does not ask, as a Hub of an earlier release sends, leaves the pod
+/// without one.
+#[tokio::test]
+async fn the_hub_socket_is_bound_when_the_environment_asks_for_it_and_only_then() {
+    for asks in [false, true] {
+        let rig = Rig::with(|c| c.launcher_timeout = Duration::from_secs(2)).await;
+        let path = rig.cfg.launcher_socket.with_file_name("hub.sock");
+        let (mut hub, report) = rig.hub(MEMBER, 1).await;
+        assert_eq!(report["hub_socket"], true, "{report:?}");
+        assert!(!path.exists(), "nothing is bound before it is asked for");
+        let mut env = json!({"type": "env", "entries": [{"name": "A", "value": "eA=="}]});
+        if asks {
+            env["hub_socket"] = json!(true);
+        }
+        hub.send(env).await.unwrap();
+        // Bound before the environment waits for the launcher.
+        let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        while asks && !path.exists() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(path.exists(), asks, "asks: {asks}");
+        if asks {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert!(meta.file_type().is_socket());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            // And it is served: a connection becomes a stream to the Hub.
+            let mut app = UnixStream::connect(&path).await.unwrap();
+            app.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut s = tokio::time::timeout(WAIT, hub.inbound.recv())
+                .await
+                .unwrap()
+                .expect("a stream from the agent");
+            let header = proto::read_msg(&mut s).await.unwrap();
+            assert_eq!(header["type"], "hub_socket");
+        }
+    }
 }

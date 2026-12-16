@@ -9,17 +9,22 @@
 //! socket its agent offers (`OPENSEAT_HUB_SOCKET`, in the pod's shared
 //! directory), on the connection the Hub opened; the instance it is served
 //! for is the one that connection was made for, whatever the application
-//! writes; a unit given no relayed place has no socket; the socket is
-//! served again after a restart of the Hub; and a per-user instance keeps
-//! its user and is given the user's variables.
+//! writes; a run's pod has its socket as an instance's does; a unit's
+//! streams are served from its start on, no longer once it is lost, and
+//! again when it is given its place again; a unit given no relayed place
+//! has no socket; the socket is served again after a restart of the Hub;
+//! and a per-user instance keeps its user and is given the user's
+//! variables.
 
 #![cfg(feature = "host-pod")]
 
-use openseat_exec::backend::{Backend, BoxFuture, BoxStream, HubSocketPlace};
+use openseat_exec::backend::{Backend, BoxFuture, BoxStream, HubSocketPlace, RunRef};
+use openseat_exec::conformance::runs::wait_ended;
 use openseat_exec::conformance::{http_get, wait_ready};
 use openseat_exec::kubernetes::KubernetesBackend;
 use openseat_exec::remote::hub_socket::{HUB_SOCKET_FILE, HubSocketEntry, PinnedHubSocket};
 use openseat_types::id::{InstanceId, SpaceId, UserId};
+use openseat_types::spec::{RunEnd, RunStatus};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -235,6 +240,15 @@ async fn a_unit_given_no_place_has_no_socket_and_one_whose_place_is_gone_is_not_
         "a unit without its place is not served: {body}"
     );
     assert_eq!(recorder.seen().len(), 1);
+    // [L4] Given its place again, on the same live connection to its
+    // agent, it is served again.
+    b.hub_socket_dir(SpaceId::new(), &a).await.unwrap();
+    let body = through_the_socket(&b, &a, "").await;
+    assert!(
+        body.contains(&format!("pinned={a}")),
+        "served again: {body}"
+    );
+    assert_eq!(recorder.seen().len(), 2);
     b.stop(
         &openseat_exec::backend::InstanceRef::new(a),
         Duration::from_secs(5),
@@ -305,4 +319,127 @@ async fn after_a_restart_the_socket_is_served_again_and_a_per_user_instance_keep
     assert_eq!(recorder.seen().len(), 2);
     again.stop(&instance, Duration::from_secs(5)).await.unwrap();
     assert!(again.list().await.unwrap().is_empty());
+}
+
+/// Waits until `f` holds, for at most ten seconds.
+async fn until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(tokio::time::Instant::now() < end, "{what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// [6.2-B, L1] Nothing is served for a unit, nor its row looked at, until
+/// its start returned; from then on its streams are; a unit whose row is
+/// closed without its place being taken away (a stop the Hub saw fail) is
+/// let go, not looked for again for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_units_streams_are_served_from_its_start_on_and_not_once_it_is_lost() {
+    let f = fixture!();
+    let (entry, recorder) = (HubSocketEntry::default(), Recorder::default());
+    entry.set(Arc::new(recorder.clone()));
+    let b = kind(&f, &entry);
+    let space = SpaceId::new();
+    let spec = f.harness.spec_in(space, &[]);
+    let id = spec.instance_id.clone();
+    b.hub_socket_dir(space, &id).await.unwrap();
+    assert!(b.hub_socket_relays().contains(&id));
+    assert!(
+        !b.hub_socket_relays().begun(&id),
+        "nothing of a unit about to start is looked at before its start returns"
+    );
+    let instance = b.start(spec).await.unwrap();
+    assert!(b.hub_socket_relays().serving(&id), "served once started");
+    wait_ready(&b, &instance, READY).await;
+    assert!(
+        through_the_socket(&b, &id, "")
+            .await
+            .contains(&format!("pinned={id}"))
+    );
+    // Stopped beside the Hub socket's own bookkeeping: its place is kept.
+    b.stop(&instance, Duration::from_secs(5)).await.unwrap();
+    assert!(b.hub_socket_relays().contains(&id));
+    until("a lost unit is no longer served", || {
+        !b.hub_socket_relays().serving(&id)
+    })
+    .await;
+}
+
+/// A run that asks its Hub socket for `POST /v1/space/runs`, with a header
+/// naming `claimed`, and prints what it was answered.
+fn asking_run(f: &Fixture, claimed: &InstanceId) -> openseat_types::spec::RunSpec {
+    let mut spec = f.harness.run_spec("exec /usr/bin/python3 -c \"$ASK\"");
+    let ask = format!(
+        r#"import os, socket
+s = socket.socket(socket.AF_UNIX)
+s.connect(os.environ["OPENSEAT_HUB_SOCKET"])
+s.sendall(b"POST /v1/space/runs HTTP/1.1\r\nHost: hub\r\nX-Openseat-Instance: {claimed}\r\n\r\n")
+got = b""
+while True:
+    b = s.recv(4096)
+    if not b:
+        break
+    got += b
+print("answer:", got.decode())
+"#
+    );
+    spec.env.insert("ASK".to_owned(), ask);
+    spec
+}
+
+/// [6.2-B, M1; stage 2b §5: every instance has a Hub socket, a run's
+/// included] Two runs, each given a relayed place: each run's pod has the
+/// socket, and what it asks is served for its own run, never for the other
+/// run its request names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runs_pod_has_its_hub_socket_and_is_served_as_its_own_run() {
+    let f = fixture!();
+    let (entry, recorder) = (HubSocketEntry::default(), Recorder::default());
+    entry.set(Arc::new(recorder.clone()));
+    let b = kind(&f, &entry);
+    let other = InstanceId::new();
+    let first = asking_run(&f, &other);
+    let second = asking_run(&f, &first.instance_id);
+    let mut runs: Vec<RunRef> = Vec::new();
+    for spec in [first, second] {
+        assert_eq!(
+            b.hub_socket_dir(spec.space_id, &spec.instance_id)
+                .await
+                .unwrap(),
+            HubSocketPlace::Relayed
+        );
+        runs.push(b.start_run(spec).await.expect("the run starts"));
+    }
+    for run in &runs {
+        let status = wait_ended(&b, run, Duration::from_secs(60)).await;
+        let log = std::fs::read_to_string(openseat_exec::runs::run_log(&f.layout, run.run_id))
+            .unwrap_or_default();
+        assert_eq!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::Success,
+                exit_code: Some(0)
+            },
+            "log: {log}"
+        );
+        assert!(
+            log.contains(&format!("pinned={}", run.instance_id)),
+            "the run is answered as itself: {log}"
+        );
+    }
+    let seen = recorder.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    for run in &runs {
+        let (_, request) = seen
+            .iter()
+            .find(|(pinned, _)| *pinned == run.instance_id)
+            .expect("each run served as itself");
+        assert!(String::from_utf8_lossy(request).starts_with("POST /v1/space/runs "));
+    }
+    for run in &runs {
+        b.finish_run(run, false).await.unwrap();
+        b.remove_run(run).await.unwrap();
+        assert!(!b.hub_socket_relays().contains(&run.instance_id));
+    }
 }

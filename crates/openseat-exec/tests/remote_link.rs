@@ -87,8 +87,9 @@ async fn a_stream_of_a_type_the_kind_does_not_use_is_refused_and_the_connection_
     let r = rig().await;
     // An instance's connection takes no `proxy` stream.
     let link = AgentLink::connect(params(&r, &r.authority)).await.unwrap();
-    assert!(link.take_incoming().is_some(), "given once");
-    assert!(link.take_incoming().is_none());
+    let held = link.take_incoming();
+    assert!(held.is_some(), "given");
+    assert!(link.take_incoming().is_none(), "not given twice at once");
     let mut build = TcpStream::connect(("127.0.0.1", r.proxy_port))
         .await
         .unwrap();
@@ -113,6 +114,36 @@ async fn a_stream_of_a_type_the_kind_does_not_use_is_refused_and_the_connection_
         .await
         .unwrap();
     assert_eq!(error_code(&answer), None, "{answer:?}");
+    r.agent.stop().await;
+}
+
+/// [6.2-B, L4] The streams of a live connection are taken again once
+/// their taker let them go: a unit served again after it was closed is
+/// given the streams its agent opens from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_streams_of_a_live_connection_are_taken_again_after_their_taker_let_them_go() {
+    let r = rig().await;
+    let mut p = params(&r, &r.authority);
+    p.stream_types = vec!["proxy".to_owned()];
+    let link = AgentLink::connect(p).await.unwrap();
+    for round in 0..2 {
+        let mut incoming = link
+            .take_incoming()
+            .unwrap_or_else(|| panic!("taken in round {round}"));
+        let mut build = TcpStream::connect(("127.0.0.1", r.proxy_port))
+            .await
+            .unwrap();
+        build.write_all(b"ping").await.unwrap();
+        let mut got = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
+            .await
+            .expect("a stream arrives")
+            .expect("the connection is open");
+        let mut buf = [0u8; 4];
+        got.stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping", "round {round}");
+        drop(incoming);
+    }
+    assert_eq!(link.refused_streams(), 0);
     r.agent.stop().await;
 }
 
@@ -223,8 +254,8 @@ async fn the_machine_names_the_proxy_stream_for_a_build_and_for_no_other_pod() {
 /// [6.2-B: a build's, a run's, a maintenance pod's and a check pod's
 /// `hub_socket` stream is refused] The parameters the machine makes from
 /// a row hand over the stream of an application's connection to its Hub
-/// socket for an instance's pod only, and say which instance the
-/// connection was made for; a check pod's connection
+/// socket for the pod of an instance or a run only (stage 2b §5: every
+/// instance has one, a run's included); a check pod's connection
 /// (`LinkParams::new`, as the probe pods make it) takes no stream at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_machine_takes_the_hub_socket_stream_of_an_instance_and_of_no_other_pod() {
@@ -291,13 +322,12 @@ async fn the_machine_takes_the_hub_socket_stream_of_an_instance_and_of_no_other_
         app.write_all(b"GET /v1/space HTTP/1.1\r\n\r\n")
             .await
             .unwrap();
-        if kind == Some(RemoteKind::Instance) {
+        if matches!(kind, Some(RemoteKind::Instance | RemoteKind::Run)) {
             let mut got = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
                 .await
                 .expect("a stream arrives")
                 .expect("the connection is open");
             assert_eq!(got.kind, "hub_socket");
-            assert_eq!(got.instance, id.as_str(), "the connection's own instance");
             let mut buf = [0u8; 13];
             got.stream.read_exact(&mut buf).await.unwrap();
             assert_eq!(&buf, b"GET /v1/space");

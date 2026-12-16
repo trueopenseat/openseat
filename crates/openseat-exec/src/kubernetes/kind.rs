@@ -544,6 +544,7 @@ impl KubernetesBackend {
                 Mode::HostPods(_) => None,
             },
             examiner: self.examiner.as_ref(),
+            relays: Some(&self.relays),
         }
     }
 
@@ -640,6 +641,11 @@ impl KubernetesBackend {
         &self.remote
     }
 
+    /// The units of this backend with a relayed Hub socket.
+    pub fn hub_socket_relays(&self) -> &HubSocketRelays {
+        &self.relays
+    }
+
     /// The same backend, whose units' Hub sockets are served by `entry`:
     /// the Hub's server, given once the Hub has made it (piece 6.2-B).
     #[must_use]
@@ -681,7 +687,10 @@ impl KubernetesBackend {
         let id = spec.instance_id.clone();
         let mounted = super::tasks::mounted_paths(&plan);
         match self.remote.start(&spec, plan).await {
-            Ok(()) => Ok(InstanceRef::new(id)),
+            Ok(()) => {
+                self.relays.begin(&id);
+                Ok(InstanceRef::new(id))
+            }
             Err(error) => {
                 // C55: a directory the node made for a pod that is now
                 // deleted.
@@ -894,6 +903,11 @@ impl Backend for KubernetesBackend {
         instance: &InstanceId,
     ) -> Result<HubSocketPlace> {
         self.relays.open(instance);
+        // At an adoption the row is held already, and its streams are
+        // served from now on; a start's are once the start returned.
+        if self.remote.holds(instance).await? {
+            self.relays.begin(instance);
+        }
         Ok(HubSocketPlace::Relayed)
     }
     async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {

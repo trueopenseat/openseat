@@ -272,17 +272,16 @@ struct Shared {
     /// Requests that wait for their answer.
     asking: AtomicUsize,
     refused_streams: AtomicU64,
-    incoming: Mutex<Option<mpsc::Receiver<Incoming>>>,
+    incoming: Arc<Mutex<Option<mpsc::Receiver<Incoming>>>>,
+    /// Set while the streams were let go by their taker and not taken
+    /// again: a stream that comes then is refused, not kept for nobody.
+    released: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A stream the agent opened, of a type the connection takes: the type of
 /// its header and the raw bytes after it.
 pub struct Incoming {
     pub kind: String,
-    /// The instance the connection was made for: the one its agent's
-    /// certificate names and its row pins (§4). Never anything the stream
-    /// says.
-    pub instance: String,
     pub stream: BoxStream,
 }
 
@@ -290,8 +289,42 @@ impl std::fmt::Debug for Incoming {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Incoming")
             .field("kind", &self.kind)
-            .field("instance", &self.instance)
             .finish_non_exhaustive()
+    }
+}
+
+/// The streams of one connection, as one taker holds them: given back to
+/// the connection when dropped.
+pub struct IncomingStreams {
+    rx: Option<mpsc::Receiver<Incoming>>,
+    slot: Arc<Mutex<Option<mpsc::Receiver<Incoming>>>>,
+    released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl IncomingStreams {
+    /// The next stream; `None` once the connection is closed.
+    pub async fn recv(&mut self) -> Option<Incoming> {
+        self.rx.as_mut()?.recv().await
+    }
+
+    pub fn try_recv(&mut self) -> Result<Incoming, mpsc::error::TryRecvError> {
+        match self.rx.as_mut() {
+            Some(rx) => rx.try_recv(),
+            None => Err(mpsc::error::TryRecvError::Disconnected),
+        }
+    }
+}
+
+impl Drop for IncomingStreams {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.rx.take() {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            // Refused from now on, and what waits is closed: nobody serves
+            // it until the streams are taken again.
+            self.released.store(true, Ordering::SeqCst);
+            while rx.try_recv().is_ok() {}
+            *slot = Some(rx);
+        }
     }
 }
 
@@ -546,7 +579,8 @@ impl AgentLink {
             open: Arc::new(AtomicUsize::new(0)),
             asking: AtomicUsize::new(0),
             refused_streams: AtomicU64::new(early),
-            incoming: Mutex::new(Some(in_rx)),
+            incoming: Arc::new(Mutex::new(Some(in_rx))),
+            released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         // The agent's own streams: one header frame names the type. A type
         // the instance's kind does not use is refused, and so is a stream
@@ -578,10 +612,12 @@ impl AgentLink {
                                 "streams of the type `{}` are not taken from this pod",
                                 brief(&kind, 32)
                             )),
+                            Some(_) if shared.released.load(Ordering::SeqCst) => {
+                                Some("nothing takes this connection's streams now".to_owned())
+                            }
                             Some(kind) => tx
                                 .try_send(Incoming {
                                     kind,
-                                    instance: instance.clone(),
                                     stream: boxed(Relay {
                                         inner: s,
                                         open: None,
@@ -726,14 +762,24 @@ impl AgentLink {
     }
 
     /// The streams the agent opens, of the types the connection was made
-    /// for. Given once; until it is taken, and when it is full, such a
-    /// stream is refused.
-    pub fn take_incoming(&self) -> Option<mpsc::Receiver<Incoming>> {
-        self.shared
+    /// for. Given to one taker at a time: while it is held it is not given
+    /// again, and once the taker drops it, it can be taken again on the
+    /// same connection (a unit served again after it was let go). Streams
+    /// wait for a taker in a bounded queue; when it is full, such a stream
+    /// is refused.
+    pub fn take_incoming(&self) -> Option<IncomingStreams> {
+        let rx = self
+            .shared
             .incoming
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .take()?;
+        self.shared.released.store(false, Ordering::SeqCst);
+        Some(IncomingStreams {
+            rx: Some(rx),
+            slot: self.shared.incoming.clone(),
+            released: self.shared.released.clone(),
+        })
     }
 
     /// Closes the connection and every stream on it.

@@ -886,13 +886,12 @@ fn a_plan_that_cannot_be_a_pod_is_refused_before_the_cluster_is_asked() {
     );
 }
 
-/// [6.2-B, C22] An instance's pod given a Hub socket: the agent offers it
-/// at a name of its own in the shared directory, which both containers
-/// mount; no other pod has one, and a name outside the shared directory
-/// or one of its other names is refused. A pod without it gives the agent
-/// no such argument.
+/// [6.2-B, C22] The pod of an instance or a run given a Hub socket: it is
+/// `hub.sock` in the shared directory, which both containers mount; no
+/// other pod has one, any other name is refused, and nothing of it is in
+/// the agent's arguments (the agent binds it when the environment asks).
 #[test]
-fn only_an_instances_agent_offers_a_hub_socket_in_the_shared_directory() {
+fn only_an_instances_or_a_runs_pod_has_a_hub_socket_and_never_in_its_arguments() {
     let s = settings();
     let agent_args = |pod: &Value| -> Vec<String> {
         pod["spec"]["containers"][0]["args"]
@@ -902,38 +901,34 @@ fn only_an_instances_agent_offers_a_hub_socket_in_the_shared_directory() {
             .map(|a| a.as_str().unwrap().to_owned())
             .collect()
     };
-    let plain = build(&s, &plan(PodKind::Service)).unwrap();
-    assert!(!agent_args(&plain).iter().any(|a| a == "--hub-socket"));
-    let mut given = plan(PodKind::Service);
-    given.hub_socket = Some("/run/openseat/hub.sock".into());
-    let pod = build(&s, &given).unwrap();
-    let args = agent_args(&pod);
-    assert!(
-        args.windows(2)
-            .any(|w| w[0] == "--hub-socket" && w[1] == "/run/openseat/hub.sock"),
-        "{args:?}"
-    );
-    for container in ["agent", "app"] {
+    // The agent binds it when the environment asks (L3): an agent of an
+    // earlier release, which knows no such argument, runs the same pod.
+    for kind in [PodKind::Service, PodKind::Run] {
+        let mut given = plan(kind);
+        given.hub_socket = Some("/run/openseat/hub.sock".into());
+        let pod = build(&s, &given).unwrap_or_else(|e| panic!("{kind:?}: {}", e.0));
+        let args = agent_args(&pod);
         assert!(
-            mounts_of(&pod, container)
-                .iter()
-                .any(|m| m["name"] == "shared" && m["mountPath"] == "/run/openseat"),
-            "{container} mounts the shared directory"
+            !args.iter().any(|a| a.contains("hub")),
+            "{kind:?}: {args:?}"
         );
+        for container in ["agent", "app"] {
+            assert!(
+                mounts_of(&pod, container)
+                    .iter()
+                    .any(|m| m["name"] == "shared" && m["mountPath"] == "/run/openseat"),
+                "{kind:?}: {container} mounts the shared directory"
+            );
+        }
     }
-    for kind in [
-        PodKind::Build,
-        PodKind::Run,
-        PodKind::Check,
-        PodKind::Maintenance,
-    ] {
+    for kind in [PodKind::Build, PodKind::Check, PodKind::Maintenance] {
         let mut other = plan(kind);
         other.hub_socket = Some("/run/openseat/hub.sock".into());
         assert!(
             build(&s, &other)
                 .unwrap_err()
                 .0
-                .contains("only an instance's pod"),
+                .contains("only the pod of an instance or a run"),
             "{kind:?}"
         );
     }
@@ -943,6 +938,7 @@ fn only_an_instances_agent_offers_a_hub_socket_in_the_shared_directory() {
         "/run/openseat",
         "/run/openseat/app.sock",
         "/run/openseat/agent.sock",
+        "/run/openseat/other.sock",
     ] {
         let mut bad = plan(PodKind::Service);
         bad.hub_socket = Some(wrong.into());

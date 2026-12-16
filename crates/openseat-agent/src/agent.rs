@@ -153,6 +153,7 @@ pub async fn start(cfg: AgentConfig) -> io::Result<RunningAgent> {
         log,
         own_inode,
         hub_gen: watch::channel(0).0,
+        hub_socket: Mutex::new(hub_socket.is_some()),
         shutdown: CancellationToken::new(),
     });
 
@@ -380,6 +381,26 @@ async fn hub_socket_loop(core: Arc<Core>, l: tokio::net::UnixListener) {
 /// The type of the streams that carry the application's connections to its
 /// Hub socket (§4 "Streams").
 pub const HUB_SOCKET_STREAM: &str = "hub_socket";
+
+/// The name of the application's Hub socket, beside the agent's own socket
+/// for the launcher in the pod's shared directory.
+pub const HUB_SOCKET_NAME: &str = "hub.sock";
+
+/// Offers the application its Hub socket, as the Hub asked with the
+/// environment: binds `hub.sock` beside the launcher's socket (mode 0600)
+/// and serves it from now on. Asked again, or with one bound from the
+/// start, it changes nothing.
+pub(crate) fn offer_hub_socket(core: &Arc<Core>) -> std::io::Result<()> {
+    let mut bound = core.hub_socket.lock().unwrap_or_else(|e| e.into_inner());
+    if *bound {
+        return Ok(());
+    }
+    let path = core.cfg.launcher_socket.with_file_name(HUB_SOCKET_NAME);
+    let l = launcher::bind(&path)?;
+    tokio::spawn(hub_socket_loop(core.clone(), l));
+    *bound = true;
+    Ok(())
+}
 
 async fn wait_for_hub(
     core: &Arc<Core>,

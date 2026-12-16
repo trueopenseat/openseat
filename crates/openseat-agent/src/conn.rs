@@ -438,6 +438,9 @@ async fn build_report(core: &Arc<Core>) -> Value {
     v["agent_version"] = json!(env!("CARGO_PKG_VERSION"));
     // This agent answers a `relay` stream opened with `ack` before data.
     v["relay_ack"] = json!(true);
+    // This agent offers the application a Hub socket when the environment
+    // asks for one (`hub_socket` in `env`).
+    v["hub_socket"] = json!(true);
     v["instance"] = json!(core.cfg.instance);
     v["highest_epoch"] = json!(core.highest_epoch());
     v["authorities"] = json!(core.trust.fingerprints());
@@ -725,6 +728,18 @@ async fn handle_env(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
         ctx.err(
             ERR_BAD_MESSAGE,
             "the environment is larger than the limit of 1 MiB",
+            id,
+        );
+        return;
+    }
+    // The Hub socket first: the application must find it when it starts.
+    if m.get("hub_socket").and_then(Value::as_bool) == Some(true)
+        && let Err(e) = crate::agent::offer_hub_socket(&ctx.core)
+    {
+        scrub(&mut entries);
+        ctx.err(
+            ERR_BAD_MESSAGE,
+            &format!("the Hub socket cannot be bound: {e}"),
             id,
         );
         return;
