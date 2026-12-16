@@ -649,6 +649,7 @@ impl PodRunner {
                     cpu_millis: PROBE_CPU_MILLIS,
                     mounts,
                     proxy_port: None,
+                    active_deadline_seconds: None,
                 }));
             }
             #[cfg(feature = "host-pod")]

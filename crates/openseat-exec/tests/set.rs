@@ -757,6 +757,16 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
                 })
                 .collect(),
         ),
+        // `check` asks each configured backend by its name, after its
+        // `establish` (6.1-F).
+        "check_report" => {
+            let mut asked = Vec::new();
+            for n in set.names() {
+                let _ = set.get(n).unwrap().backend.check_report().await;
+                asked.push((*n).to_owned());
+            }
+            names(asked)
+        }
         // Asked of every configured backend; each note is prefixed with
         // its name (the fake has no notes: the calls show who was asked).
         "unreadable_notes" => {
@@ -947,6 +957,8 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         "heal_bare",
         // Read by admin status and check, of every backend (C139(5)).
         "unreadable_notes",
+        // Asked by `check` of each backend by its name (6.1-F).
+        "check_report",
     ];
     let by_instance = [
         "stop",

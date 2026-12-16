@@ -846,10 +846,8 @@ Kinds:
     `podman` entry does not start yet, as the kind itself comes in a later
     release of stage 4.3.
 *   `kubernetes`: each instance runs in a pod of a Kubernetes cluster
-    (stage 6). This release has the kind for services only: a Hub with a
-    `kubernetes` entry starts inside the cluster, and nothing can be
-    deployed to the backend until the later pieces of stage 6 build its
-    environments and its probes. The Helm chart that installs the Hub and
+    (stage 6), and so does each run of a script or a document. A Hub
+    with a `kubernetes` entry starts inside the cluster only. The Helm chart that installs the Hub and
     the cluster's rules, and what the kind does so far, are described in
     [kubernetes.md](./kubernetes.md).
 

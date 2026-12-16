@@ -1431,6 +1431,7 @@ impl Ctx<'_> {
             memory_bytes,
             cpu_millis,
             proxy_port: self.on.is_some().then_some(BUILD_RELAY_PORT),
+            run: None,
             purpose: format!("build {}", note.build),
         };
         let started = tokio::time::timeout_at(run.deadline, self.start_with(id, &task, true)).await;

@@ -286,7 +286,11 @@ pub fn make(
                         config.builds.memory.as_bytes(),
                         ((config.builds.cpu * 1000.0).round() as u64).max(1),
                     )
-                    .with_rooms(remote.map(|parts| parts.rooms.clone()).unwrap_or_default()),
+                    .with_rooms(remote.map(|parts| parts.rooms.clone()).unwrap_or_default())
+                    .with_output_limits(OutputLimits {
+                        size: config.limits.output_size.as_bytes(),
+                        files: u64::from(config.limits.output_files),
+                    }),
                 ),
             )
         }

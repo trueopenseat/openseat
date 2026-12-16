@@ -409,6 +409,210 @@ impl Volume {
     }
 }
 
+/// The deepest tree a run's copy of its bundle or the take of its output
+/// goes.
+const RUN_DEPTH: usize = crate::runs::MAX_DEPTH;
+
+impl Volume {
+    /// Copies the bundle at `from`, a tree of the volume the Hub wrote,
+    /// into the directory `to`, which the Hub made and no pod has mounted
+    /// yet: a run's working copy (piece 6.2-A). Every directory is made as
+    /// the Hub makes those a pod mounts (the volume's group, `2770`), and
+    /// every file is the group's to read and write, so that the run's
+    /// user, another user of the group, works in it. With `params`, the
+    /// file of the run's parameters is written at its top, new: an entry
+    /// of that name in the bundle is an error. Nothing but directories
+    /// and regular files is copied, and no link is followed.
+    pub async fn copy_bundle(
+        &self,
+        from: &Path,
+        to: &Path,
+        params: Option<String>,
+    ) -> io::Result<()> {
+        let source = names_of(&self.root, from)?;
+        let target = names_of(&self.root, to)?;
+        let (root, group) = (self.root.clone(), self.group);
+        tokio::task::spawn_blocking(move || {
+            let src = open_beneath(&root, &source)?;
+            let dst = open_beneath(&root, &target)?;
+            copy_dir(src.as_fd(), dst.as_fd(), group, 0)?;
+            if let Some(values) = params {
+                let name = openseat_types::params::FILE_NAME;
+                let fd = rustix::fs::openat(
+                    &dst,
+                    name,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_bits_truncate(0o640),
+                )
+                .map_err(|e| {
+                    if e == Errno::EXIST {
+                        io::Error::other(format!(
+                            "the bundle has an entry `{name}` at its top, where the Hub writes \
+                             the values of the parameters; rename or remove it and deploy again"
+                        ))
+                    } else {
+                        io::Error::from(e)
+                    }
+                })?;
+                rustix::fs::fchown(&fd, None, Some(rustix::fs::Gid::from_raw(group)))?;
+                rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o640))?;
+                let file = std::fs::File::from(fd);
+                file.write_all_at(values.as_bytes(), 0)?;
+                file.sync_all()?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// Copies the tree at `from` (a run's output, which its pod no longer
+    /// writes) into `into`, a directory the Hub makes anew, as the Hub's
+    /// own: by the tree rules and within `limits`, no link followed and
+    /// every file read through a descriptor opened without following one
+    /// (S5 C69). Answers what the copy holds, read back from it, with
+    /// its regular files and their sizes, or why the tree was refused; a
+    /// refusal leaves `into` for the caller to remove.
+    pub async fn take_tree(
+        &self,
+        from: &Path,
+        into: &Path,
+        limits: Limits,
+    ) -> io::Result<Result<(Summary, Vec<walk::FileEntry>), Refusal>> {
+        let source = names_of(&self.root, from)?;
+        let target = names_of(&self.root, into)?;
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let src = open_beneath(&root, &source)?;
+            let Some((last, parents)) = target.split_last() else {
+                return Err(io::Error::other("the copy has no place"));
+            };
+            let parent = open_beneath(&root, parents)?;
+            walk::remove(parent.as_fd(), last.as_os_str())?;
+            rustix::fs::mkdirat(&parent, last.as_os_str(), Mode::from_bits_truncate(0o700))?;
+            let dst = rustix::fs::openat(&parent, last.as_os_str(), DIR, Mode::empty())?;
+            let (reader, mut writer) = std::io::pipe()?;
+            let packed = std::thread::scope(|scope| {
+                let packing = scope.spawn(move || {
+                    let packed = openseat_shim::archive::pack(src.as_fd(), &mut writer, limits);
+                    drop(writer);
+                    packed
+                });
+                let mut reader = reader;
+                let unpacked = openseat_shim::archive::unpack(&mut reader, dst.as_fd(), limits);
+                // What is left unread ends the packer's writes.
+                drop(reader);
+                let Ok(packed) = packing.join() else {
+                    return Err(io::Error::other("the copy's packer failed"));
+                };
+                // The packer's refusal names what the tree holds; the
+                // unpacker's follows from it.
+                Ok(packed.and(unpacked))
+            })?;
+            if let Err(refusal) = packed {
+                return Ok(Err(refusal));
+            }
+            Ok(walk::list_files(dst.as_fd(), limits))
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// Renames the entry `from` to `to`, both in one directory of the
+    /// volume, no link followed on the way; an empty directory at `to` is
+    /// replaced.
+    pub async fn rename_in(&self, dir: &Path, from: &str, to: &str) -> io::Result<()> {
+        let names = names_of(&self.root, dir)?;
+        let root = self.root.clone();
+        let (from, to) = (from.to_owned(), to.to_owned());
+        files::call(move || {
+            let dir = open_beneath(&root, &names)?;
+            rustix::fs::renameat(&dir, from.as_str(), &dir, to.as_str())?;
+            rustix::fs::fsync(&dir)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Up to `most` bytes of the file `name` in the directory `dir` from
+    /// `at`, and the file's length, by the rules of [`Volume::read_log`]:
+    /// `None` when it, or its directory, is not there.
+    pub async fn read_bytes(
+        &self,
+        dir: &Path,
+        name: &str,
+        at: u64,
+        most: usize,
+    ) -> io::Result<Option<(u64, Vec<u8>)>> {
+        let names = names_of(&self.root, dir)?;
+        let root = self.root.clone();
+        let name = name.to_owned();
+        files::call(move || look(&root, &names, &name, at, most)).await
+    }
+}
+
+/// Copies the directory `src` into the empty directory `dst`, as
+/// [`Volume::copy_bundle`] says.
+fn copy_dir(src: BorrowedFd<'_>, dst: BorrowedFd<'_>, group: u32, depth: usize) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    if depth > RUN_DEPTH {
+        return Err(io::Error::other(format!(
+            "the bundle is deeper than {RUN_DEPTH} directories"
+        )));
+    }
+    let gid = Some(rustix::fs::Gid::from_raw(group));
+    for entry in rustix::fs::Dir::read_from(src)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let name = std::ffi::OsStr::from_bytes(name);
+        let stat = rustix::fs::statat(src, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let kind = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+        if kind.is_dir() {
+            rustix::fs::mkdirat(dst, name, Mode::from_bits_truncate(0o770))?;
+            let made = rustix::fs::openat(dst, name, DIR, Mode::empty())?;
+            // The group first: a change of group clears the bit.
+            rustix::fs::fchown(&made, None, gid)?;
+            rustix::fs::fchmod(&made, Mode::from_bits_truncate(super::kind::DIR_MODE))?;
+            let inner = rustix::fs::openat(src, name, DIR, Mode::empty())?;
+            copy_dir(inner.as_fd(), made.as_fd(), group, depth + 1)?;
+        } else if kind.is_file() {
+            let from = rustix::fs::openat(
+                src,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )?;
+            let to = rustix::fs::openat(
+                dst,
+                name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            )?;
+            let mut from = std::fs::File::from(from);
+            let mut to = std::fs::File::from(to);
+            std::io::copy(&mut from, &mut to)?;
+            rustix::fs::fchown(&to, None, gid)?;
+            rustix::fs::fchmod(
+                &to,
+                Mode::from_bits_truncate((stat.st_mode & 0o777) | 0o660),
+            )?;
+        } else {
+            return Err(io::Error::other(format!(
+                "`{}` in the bundle is neither a file nor a directory",
+                name.to_string_lossy()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// One look at a log: its length, and up to `most` bytes from `at`.
 /// `None` when the log, or its directory, is not there.
 fn look(
