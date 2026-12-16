@@ -423,7 +423,11 @@ mod tests {
         let top = open_tree(&out).unwrap();
         let refusal = finish_run_shared(top.as_fd(), LIMITS).unwrap_err();
         assert_eq!(refusal.kind, RefusalKind::Content);
-        assert!(refusal.reason.contains("symbolic link"), "{}", refusal.reason);
+        assert!(
+            refusal.reason.contains("symbolic link"),
+            "{}",
+            refusal.reason
+        );
     }
 
     /// A run's output on a shared volume: directories the group's to
