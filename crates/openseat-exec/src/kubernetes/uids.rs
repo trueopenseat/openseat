@@ -556,6 +556,11 @@ impl UidClaims {
         io::Error::new(io::ErrorKind::PermissionDenied, FENCED)
     }
 
+    /// The word of this handle: of this Hub process.
+    pub fn process(&self) -> &str {
+        &self.process
+    }
+
     /// The holder's name of a check of this process.
     pub fn check_holder(&self, what: &str) -> String {
         format!("{CHECK_HOLDER}{}:{what}", self.process)

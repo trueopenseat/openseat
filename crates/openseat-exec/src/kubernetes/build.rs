@@ -129,7 +129,21 @@ pub struct Note {
     /// The pods of the build, each written here before it is made.
     #[serde(default)]
     pub pods: Vec<InstanceId>,
+    /// The word of the Hub process that wrote the note (that of its
+    /// claims of build ids); none where ids are not claimed, or from a
+    /// writer of an earlier release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    /// When the note was last written, in milliseconds since the Unix
+    /// epoch on its writer's clock: at the start and before each pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_at: Option<i64>,
 }
+
+/// What is added to the longest a build or a removal lasts before the
+/// note of another Hub process is taken to be of a call that ended: the
+/// clocks of two replicas apart, and a note written late in its call.
+pub const OTHER_NOTE_SLACK: Duration = Duration::from_secs(120);
 
 fn refused(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::BackendRuntimeRefused, message.into())
@@ -264,6 +278,47 @@ impl Ctx<'_> {
         read_json(self.note_path(key))
             .await
             .map_err(|e| self.kept("note", &e))
+    }
+
+    /// Writes a note with this process's word and the time of writing.
+    async fn write_note(&self, note: &mut Note) -> Result<()> {
+        note.process = self
+            .claims_ids()
+            .then(|| self.claims().process().to_owned());
+        note.written_at = Some(env::now_millis());
+        self.write_kept(self.note_path(&note.key), &*note, "note")
+            .await
+    }
+
+    /// The longest a build or a removal of another Hub process lasts
+    /// after the last write of its note: the build's time, its
+    /// finishing, a maintenance pod and its going, and
+    /// [`OTHER_NOTE_SLACK`].
+    fn other_note_life(&self) -> Duration {
+        let waits = self.work.waits();
+        waits.other_note_life.unwrap_or(
+            self.work.builds.timeout
+                + waits.finish_allowance
+                + waits.maintenance
+                + waits.gone
+                + OTHER_NOTE_SLACK,
+        )
+    }
+
+    /// Whether a note is of a call of another Hub process that may still
+    /// be going (6.3-A): replicas share the notes, and each knows only its
+    /// own calls. A note of an earlier writer, or of where ids are not
+    /// claimed, is not.
+    fn of_another_live_call(&self, note: &Note) -> bool {
+        let (Some(process), Some(written_at)) = (&note.process, note.written_at) else {
+            return false;
+        };
+        if !self.claims_ids() || process == self.claims().process() {
+            return false;
+        }
+        let age = env::now_millis().saturating_sub(written_at);
+        let life = i64::try_from(self.other_note_life().as_millis()).unwrap_or(i64::MAX);
+        age < life
     }
 
     async fn write_kept<T: Serialize>(&self, path: PathBuf, value: &T, what: &str) -> Result<()> {
@@ -510,10 +565,11 @@ impl Ctx<'_> {
             uid,
             space: spec.space_id,
             pods: Vec::new(),
+            process: None,
+            written_at: None,
         };
         let built = async {
-            self.write_kept(self.note_path(&note.key), &note, "note")
-                .await?;
+            self.write_note(&mut note).await?;
             // The note names the id now.
             drop(taken);
             let (image, summary) = self.build(&spec, &mut note, &mount, &sink).await?;
@@ -654,6 +710,15 @@ impl Ctx<'_> {
 
     async fn heal_locked(&self, key: &str) -> Result<()> {
         match self.note(key).await? {
+            // Another replica's build or removal under way: its own to
+            // finish or to put right.
+            Some(note) if self.of_another_live_call(&note) => Err(crate::error::busy(
+                "builds",
+                format!(
+                    "the environment {key} is being built or removed by another Hub process; \
+                     try again later"
+                ),
+            )),
             // A record beside the note: the build ended, and only its
             // leftovers were not removed.
             Some(note) => {
@@ -713,6 +778,16 @@ impl Ctx<'_> {
             }
             let turn = self.work.key_lock(&key);
             let Ok(_turn) = turn.try_lock() else { continue };
+            match self.note(&key).await {
+                Ok(Some(note)) if self.of_another_live_call(&note) => {
+                    tracing::debug!(
+                        environment = %key,
+                        "the note is of another Hub process's call that may still be going"
+                    );
+                    continue;
+                }
+                _ => {}
+            }
             if let Err(e) = self.heal_locked(&key).await {
                 tracing::warn!(
                     environment = %key,
@@ -887,14 +962,16 @@ impl Ctx<'_> {
         // directory whose rights were taken away since is emptied as its
         // owner only if that id can be claimed ([`Ctx::remove_dir`]).
         let (uid, taken) = self.take_uid(key).await?;
-        let note = Note {
+        let mut note = Note {
             key: key.to_owned(),
             build: format!("removal-{}", InstanceId::new()),
             uid,
             space: record.space,
             pods: Vec::new(),
+            process: None,
+            written_at: None,
         };
-        self.write_kept(self.note_path(key), &note, "note").await?;
+        self.write_note(&mut note).await?;
         drop(taken);
         forget(self.record_path(key))
             .await
@@ -1433,8 +1510,7 @@ impl Ctx<'_> {
         let id = InstanceId::new();
         let log_dir = self.layout.build_logs().join(id.as_str());
         note.pods.push(id.clone());
-        self.write_kept(self.note_path(&note.key), note, "note")
-            .await?;
+        self.write_note(note).await?;
         self.make_dir(&log_dir).await?;
         let (memory_bytes, cpu_millis) = self.work.build_sizes;
         let task = Task {
@@ -1632,6 +1708,8 @@ mod tests {
             uid: 170_000,
             space: SpaceId::new(),
             pods: vec![InstanceId::new()],
+            process: Some("0123456789abcdef".to_owned()),
+            written_at: Some(1_797_000_000_000),
         };
         let text = serde_json::to_string(&note).unwrap();
         assert_eq!(serde_json::from_str::<Note>(&text).unwrap(), note);

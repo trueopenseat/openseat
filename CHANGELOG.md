@@ -22,6 +22,14 @@ See the status and the known limitations in the [README](./README.md).
   files are symbolic links its group can read. An init container now copies
   the keys, as the Hub's user, into a directory of mode 0700 in memory,
   which is `server.keys_dir`; the Hub's container never mounts the secret.
+- **A replica no longer removes the environment another replica builds.**
+  Every replica's housekeeping put right each note of a build that no
+  call of its own held, so it took another replica's build under way for
+  one that was cut off: the cluster run saw an environment removed just
+  after it was built, and the instance's start failed (`bin/uvicorn`:
+  ENOENT). A note now names the Hub process that wrote it and when; the
+  note of another process is put right only once it is older than a
+  build, its finishing and a maintenance pod may last.
 
 ### The `kubernetes` kind: Hub replicas as members (stage 6, piece 6.3-A, first part)
 

@@ -138,6 +138,10 @@ pub struct Waits {
     /// check of another Hub process that has no pod now is taken to
     /// exist still.
     pub check_life: Duration,
+    /// How long the note of a build or a removal of another Hub process
+    /// is taken to be of a live call: `None` is the longest such a call
+    /// lasts ([`Ctx::other_note_life`](super::tasks::Ctx)).
+    pub other_note_life: Option<Duration>,
 }
 
 impl Default for Waits {
@@ -149,6 +153,7 @@ impl Default for Waits {
             maintenance: MAINTENANCE_LIMIT,
             claim_settle: CLAIM_SETTLE,
             check_life: super::probes::CHECK_POD_LIFE,
+            other_note_life: None,
         }
     }
 }

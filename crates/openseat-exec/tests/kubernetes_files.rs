@@ -1045,6 +1045,82 @@ async fn a_fenced_hub_changes_no_claim_of_its_successor() {
     assert!(!claim.exists(), "the control: a holding Hub gives it back");
 }
 
+/// Holders to which every other member is alive while the test says so.
+struct OthersAlive(Arc<std::sync::atomic::AtomicBool>);
+
+impl openseat_exec::remote::records::Holders for OthersAlive {
+    fn is_gone<'a>(&'a self, _: &'a str) -> openseat_exec::backend::BoxFuture<'a, bool> {
+        let alive = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { !alive })
+    }
+    fn holds(&self) -> bool {
+        true
+    }
+}
+
+/// [6.3-A] A build of another live Hub process is not put right by this
+/// Hub's housekeeping: two replicas share the notes of builds, and each
+/// knows only its own calls. The cluster run saw a replica remove the
+/// tree another had just built (`bin/uvicorn`: ENOENT at the instance's
+/// start). While the note is younger than a build may last, its pod, its
+/// tree, its id and its note stay, and the build ends as built. The
+/// control: a note of another process older than that is put right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_live_processs_build_is_left_alone_by_the_housekeeping() {
+    let f = fixture!();
+    let (builder, gate) = ranged(&f, |_| {});
+    // Another replica: a member of its own, to which the builder's
+    // member is alive.
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let other = f.kind_ranged_held(
+        builds(stand_in_uv(gate.path())),
+        BUILD_UIDS,
+        Arc::new(OthersAlive(alive.clone())),
+        |cfg| cfg.member_id = "the-other-replica".to_owned(),
+    );
+    other.work().set_waits(|w| w.claim_settle = Duration::ZERO);
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let spec = planned(&builder, &bundle(&f), "uv.lock");
+    let inside = gate.path().join("inside");
+    let tree = f.layout.environment(&spec.key);
+    let (built, ()) = tokio::join!(builder.prepare(spec.clone(), LogSink::discard()), async {
+        until("the build's command", || inside.exists()).await;
+        other.housekeeping().await.expect("housekeeping");
+        assert!(tree.exists(), "another process removed the tree of a build");
+        assert!(note_of(&f, &spec.key).exists());
+        assert!(claim_of(&f, BUILD_UIDS.0).exists());
+        std::fs::remove_file(gate.path().join("hold")).unwrap();
+    });
+    let built = built.expect("the build ends as built");
+    assert!(built.path.join("pyvenv.cfg").is_file());
+    other.housekeeping().await.expect("housekeeping");
+    assert!(built.path.join("pyvenv.cfg").is_file());
+    assert_nothing_is_left(&f);
+
+    // The control: a build of another process that stopped (its member
+    // gone), whose note is past the time any build may take, is put
+    // right.
+    drop(builder);
+    let (builder, gate2) = ranged(&f, |_| {});
+    std::fs::write(gate2.path().join("hold"), b"").unwrap();
+    let inside = gate2.path().join("inside");
+    let spec = planned(&builder, &bundle(&f), "pylock.toml");
+    tokio::select! {
+        ended = builder.prepare(spec.clone(), LogSink::discard()) => {
+            panic!("the build ended: {ended:?}");
+        }
+        () = until("the build's command", || inside.exists()) => {}
+    }
+    alive.store(false, std::sync::atomic::Ordering::SeqCst);
+    other
+        .work()
+        .set_waits(|w| w.other_note_life = Some(Duration::ZERO));
+    other.housekeeping().await.expect("housekeeping");
+    assert!(!f.layout.environment(&spec.key).exists());
+    assert!(!note_of(&f, &spec.key).exists());
+    drop(gate);
+}
+
 /// [6.3-A, C71 (2)] An emptying of another live Hub process holds its
 /// build id as a check does: this Hub's housekeeping leaves its claim
 /// alone, also before its maintenance pod is made and between two tries
