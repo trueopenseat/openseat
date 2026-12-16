@@ -733,9 +733,12 @@ first, then the pod, the comparison of what was admitted and the agent.
 What differs:
 
 *   **Directories.** A run writes in `runs/<run>/work` (a copy of its
-    bundle, with the parameters in `.openseat-params.json`) and
-    `runs/<run>/output`, on the shared volume; the agent's log of the run
-    is in `logs/runs/<instance>`. Each attempt of the runner is a run of
+    bundle, with the parameters in `.openseat-params.json`, where its
+    content type asks for a copy; otherwise the directory stays empty
+    and the run reads its bundle in place) and `runs/<run>/output`, on
+    the shared volume; the agent's log of the run is in
+    `logs/runs/<instance>`. A start refused before any pod was made (the
+    cluster refused the pod) removes them again. Each attempt of the runner is a run of
     its own and so has a directory of its own: a retry never sees what an
     earlier attempt left. A start of the same run again (one the Hub
     queued again because it was never started) first ends the pods of
@@ -1324,9 +1327,16 @@ Two cases look alike from outside and are proven differently.
     the lock in it proves that the earlier process ended, as on a host:
     the new process takes over from the earlier member at once. The
     cluster is not asked about the earlier member's pod, which is this
-    pod. A pod that keeps its UID but not its runtime directory (a node
-    that rebooted under it) is no proof either way: the slow path below
-    decides.
+    pod. The lock proves this only within the same pod: the Hub's mark
+    names its pod's UID, so a replaced pod whose new runtime directory
+    happens to have the former lock file's numbers (a memory-backed
+    `emptyDir` on the same node can) is not taken for the earlier
+    process. A pod that keeps its UID but not its runtime directory (a
+    node that rebooted under it) is no proof either way: the slow path
+    below decides. So does the first start of a Hub after an upgrade
+    from a release whose mark did not name the pod: its successor in the
+    same pod finds a row it cannot prove and waits for that row's
+    heartbeat to go stale.
 *   **The Hub's pod is replaced** (deleted, evicted, moved to another
     node): a new pod of the same name with a new UID and a new runtime
     directory. Each Hub records the pod it runs in (its namespace, name
@@ -1367,7 +1377,9 @@ gone. Such a Hub is harmless, not stopped: its successor's epoch is higher,
 and from the successor's first contact on every agent refuses the earlier
 Hub and cuts the connections and relays it had open; on PostgreSQL its
 member is ended, so the database refuses its writes (on SQLite the
-claim's one-pod access mode keeps a second pod from the file); and when it notices that it was
+file's lock keeps a second process on the same node from it; the
+chart's claim is `ReadWriteOnce`, which does not keep a pod on another
+node from it); and when it notices that it was
 declared gone it tries to join again, finds the successor's pod there, and
 leaves. The claims of build user ids on the shared volume are the one
 thing the database's fence does not cover: a Hub changes them (takes,
@@ -1658,6 +1670,10 @@ AppArmor profile, the chart with the Job of the first administrator, the
 Hub ready, a sign-in through a forwarded port), `status` (the protections
 as above, the image usable, no check pod left), `content` (a FastAPI
 bundle with a `uv.lock` deployed and fetched through the Hub, its log),
+`runs` (a bash script's one-off run and a run of its schedule as pods
+of kind `run`, each with its backstop `activeDeadlineSeconds`; a space
+of finished files whose deployment's run leaves the page the Hub takes
+and serves; no run pod and none of the runs' directories left),
 `protections` (protections-tests.sh), `restart` (the Hub's pod replaced,
 the same pod of content and the same instance after it, the sweep open),
 `succession` (the Hub's pod replaced again while an instance runs: a pod
@@ -1665,11 +1681,13 @@ of another UID, the log line of the proof that the earlier pod is gone,
 and the same instance answering within a minute of the new Hub's
 readiness; then the same with the pod deleted by force, and the former
 process, where its container still runs on the node, fenced, read from
-its log through `k3s crictl` (`OPENSEAT_K3S_CRICTL`); not yet run on a
-cluster),
+its log through `k3s crictl` (`OPENSEAT_K3S_CRICTL`); on the cluster
+below the kubelet ended the former container at once, so that case was
+skipped),
 `delete` (the space gone, with its pod, its directory and the builds'
 user ids), `check` (`openseat-hub check` in the Hub's pod, then
-check-tests.sh) and `files` (files-tests.sh); `OPENSEAT_TEST_STAGES`
+check-tests.sh), `files` (files-tests.sh) and `command` (a Job of
+`hub.command.args`); `OPENSEAT_TEST_STAGES`
 names the ones to run. The backend entry has the kind's default
 `require`. It gives the chart the addresses of the API server's
 endpoints and of the nodes as `network.extraExcludedRanges`. Most of
@@ -1677,14 +1695,16 @@ a run is the waits for the Hub's probe of the admission rules and the
 runs of `check`.
 
 On that cluster the whole run, every stage, against a cluster that held
-nothing of it before, ended with `SUMMARY: 208 passed, 2 failed, 19
-skipped` in 21 minutes, twice, and left nothing behind (no namespace,
-volume, admission rule, directory in the export, node label or profile).
-Both failures are the one fault of "What is open" above: `openseat-hub
-check` does not say `ready` there, in the harness's own stage and in the
-first case of check-tests.sh. The skipped cases each print what they
-need: a second node, an image prepared for the case, a fault prepared by
-hand, or the Hub driven through a failure.
+nothing of it before, ended with `SUMMARY: 234 passed, 1 failed, 20
+skipped` in 25 minutes and left nothing behind (no namespace, volume,
+admission rule, directory in the export, node label or profile). The
+one failure was a case of the harness itself, which took the runs' log
+files for directories left; with it corrected, the stages `install`,
+`status`, `content`, `runs`, `succession` and `delete` ended with
+`SUMMARY: 45 passed, 0 failed, 1 skipped`. The skipped cases each
+print what they need: a second node, an image prepared for the case, a
+fault prepared by hand, the Hub driven through a failure, or a former
+Hub container that still runs after its pod was deleted by force.
 
 The workflow `kubernetes` (`.github/workflows/kubernetes.yml`) runs the
 script on a hosted machine when it is started by hand and once a week,
