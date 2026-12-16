@@ -733,9 +733,12 @@ first, then the pod, the comparison of what was admitted and the agent.
 What differs:
 
 *   **Directories.** A run writes in `runs/<run>/work` (a copy of its
-    bundle, with the parameters in `.openseat-params.json`) and
-    `runs/<run>/output`, on the shared volume; the agent's log of the run
-    is in `logs/runs/<instance>`. Each attempt of the runner is a run of
+    bundle, with the parameters in `.openseat-params.json`, where its
+    content type asks for a copy; otherwise the directory stays empty
+    and the run reads its bundle in place) and `runs/<run>/output`, on
+    the shared volume; the agent's log of the run is in
+    `logs/runs/<instance>`. A start refused before any pod was made (the
+    cluster refused the pod) removes them again. Each attempt of the runner is a run of
     its own and so has a directory of its own: a retry never sees what an
     earlier attempt left. A start of the same run again (one the Hub
     queued again because it was never started) first ends the pods of

@@ -180,7 +180,10 @@ async fn a_start_refused_before_anything_ran_leaves_no_directory() {
     });
     let spec = f.harness.run_spec("echo never");
     let (run, instance) = (spec.run_id, spec.instance_id.clone());
-    let error = backend.start_run(spec).await.expect_err("the pod is refused");
+    let error = backend
+        .start_run(spec)
+        .await
+        .expect_err("the pod is refused");
     f.cluster.set_faults(Faults::default());
     assert!(
         openseat_exec::error::refused_before_start(&error),

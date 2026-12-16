@@ -1793,6 +1793,9 @@ mod tests {
                 "{socket:?} is not in {shared:?}"
             );
         }
-        assert_eq!(shared_dir_and_socket(&layout, &id, Some(&run)).0, run.run_dir);
+        assert_eq!(
+            shared_dir_and_socket(&layout, &id, Some(&run)).0,
+            run.run_dir
+        );
     }
 }
