@@ -1327,9 +1327,16 @@ Two cases look alike from outside and are proven differently.
     the lock in it proves that the earlier process ended, as on a host:
     the new process takes over from the earlier member at once. The
     cluster is not asked about the earlier member's pod, which is this
-    pod. A pod that keeps its UID but not its runtime directory (a node
-    that rebooted under it) is no proof either way: the slow path below
-    decides.
+    pod. The lock proves this only within the same pod: the Hub's mark
+    names its pod's UID, so a replaced pod whose new runtime directory
+    happens to have the former lock file's numbers (a memory-backed
+    `emptyDir` on the same node can) is not taken for the earlier
+    process. A pod that keeps its UID but not its runtime directory (a
+    node that rebooted under it) is no proof either way: the slow path
+    below decides. So does the first start of a Hub after an upgrade
+    from a release whose mark did not name the pod: its successor in the
+    same pod finds a row it cannot prove and waits for that row's
+    heartbeat to go stale.
 *   **The Hub's pod is replaced** (deleted, evicted, moved to another
     node): a new pod of the same name with a new UID and a new runtime
     directory. Each Hub records the pod it runs in (its namespace, name
