@@ -743,15 +743,13 @@ impl Ctx<'_> {
     /// while its member no longer holds, this returns at once, and
     /// [`UidClaims::give`](super::uids::UidClaims::give) refuses as well.
     ///
-    /// **Not safe between two live Hub processes** (several replicas,
-    /// release 3). What is open is written at
-    /// [`UidClaims::give`](super::uids::UidClaims::give):
-    /// the last look at a claim and its unlink are two calls, with a
-    /// `take` possible between; an `emptying` claim of another process
-    /// is given back here once it is 120 s old and no pod is listed as
-    /// its id; and the 15 minutes of another process's check are counted
-    /// from the time the check last refreshed its claim, which it does
-    /// before each pod. Piece 6.3 must close them.
+    /// **Between two live Hub processes** (several replicas, 6.3-A,
+    /// C71 (2)): a give is made under the claims' lock that every
+    /// process takes; a check or an emptying of another process is left
+    /// alone until it is as old as a check pod may become, which its
+    /// process prevents while it lives by keeping it fresh, and is given
+    /// back only while it is still that old. What stays open is written
+    /// at [`UidClaims::give`](super::uids::UidClaims::give).
     pub(super) async fn free_claims(&self) {
         if !self.claims_ids() {
             return;
@@ -792,15 +790,32 @@ impl Ctx<'_> {
             if self.claims().is_being_taken(claim.uid) {
                 continue;
             }
-            if super::uids::is_check(&claim.holder)
-                && !self.claims().is_own_check(&claim.holder)
-                && claim.age < self.work.waits().check_life
+            // A check or an emptying of another process stands until it
+            // is as old as a check pod may become; its process keeps it
+            // fresh while it lives, and the give holds only while it is
+            // still that old (6.3-A, C71 (2)).
+            let life = if super::uids::is_process_claim(&claim.holder)
+                && !self.claims().is_own(&claim.holder)
             {
+                self.work.waits().check_life
+            } else {
+                Duration::ZERO
+            };
+            if claim.age < life {
                 continue;
             }
             match self.uid_unused(claim.uid).await {
-                Ok(true) => match self.claims().give(claim.uid, &claim.holder).await {
-                    Ok(_) => tracing::info!(
+                Ok(true) => match self
+                    .claims()
+                    .give_older(claim.uid, &claim.holder, life)
+                    .await
+                {
+                    Ok(false) => tracing::debug!(
+                        uid = claim.uid,
+                        holder = %claim.holder,
+                        "a claim of a user id stays: it changed since it was listed"
+                    ),
+                    Ok(true) => tracing::info!(
                         uid = claim.uid,
                         holder = %claim.holder,
                         "a claim of a user id of `build_uids` whose holder is gone was given back"

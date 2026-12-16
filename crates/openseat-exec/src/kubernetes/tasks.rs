@@ -1304,16 +1304,20 @@ impl Ctx<'_> {
         let mut last = None;
         for uid in writers {
             // A build's id that the caller does not hold is taken for
-            // this pod, or left alone while another build holds it.
-            let holder = format!("emptying {}", mount.sub_path());
+            // this pod, or left alone while another build holds it. It
+            // is held, and its claim kept fresh, until the pod is shown
+            // gone (6.3-A, C71 (2)): no process frees it meanwhile.
             let claimed = Some(uid) != writer && self.claims_ids() && self.claims().contains(uid);
+            let mut emptying = None;
             if claimed {
                 let taken = self
                     .claims()
-                    .take_exactly(uid, &holder)
+                    .take_for_emptying(uid, mount.sub_path())
                     .await
                     .map_err(|e| self.volume_error("the claim of a build's user id", &e))?;
-                if taken.is_none() {
+                if let Some(taken) = taken {
+                    emptying = Some(taken);
+                } else {
                     last = Some(crate::error::busy(
                         "builds",
                         format!(
@@ -1359,8 +1363,10 @@ impl Ctx<'_> {
             }
             // Given back only when no pod runs as it; otherwise the
             // housekeeping gives it back.
-            if claimed && matches!(self.uid_unused(uid).await, Ok(true)) {
-                let _ = self.claims().give(uid, &holder).await;
+            if let Some(held) = emptying.take()
+                && matches!(self.uid_unused(uid).await, Ok(true))
+            {
+                let _ = self.claims().give(uid, held.holder()).await;
             }
             if remove().await? == Removal::Gone {
                 return Ok(());

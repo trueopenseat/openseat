@@ -43,10 +43,16 @@ See the status and the known limitations in the [README](./README.md).
   and a start without room is refused with `node.at_capacity` before any
   pod is made. Migration 37 adds the backend's record, each row's memory
   and an index of the rows by member for the cleaning.
+- **Live replicas share the claims of build ids as equals (C71 (2)).**
+  A claim is given back under a lock of the claims' directory that
+  every replica takes, so one taken again meanwhile is never removed. A
+  check or an emptying names its replica and keeps its claim fresh every
+  minute while it runs; another replica leaves it alone until it is 15
+  minutes old and gives it back only if it has not been refreshed since
+  it looked.
 - **Not yet:** builds and maintenance pods, which have no such row, are
-  still counted by the replica that runs them; several live replicas
-  sharing the claims of user ids on the shared volume; and none of this
-  has run on a cluster of several nodes.
+  still counted by the replica that runs them; and none of this has run
+  on a cluster of several nodes.
 
 ### The `kubernetes` kind: the Hub socket through the agent, and per-user instances (stage 6, piece 6.2-B)
 

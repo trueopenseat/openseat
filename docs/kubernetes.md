@@ -990,9 +990,10 @@ for a short time, and they count in the namespace's quota while they
 are there. They run as ids of `build_uids`, which `check` claims in
 the same directory as the Hub (`kubernetes-envs/` of the data
 directory) under a holder of its own, and gives back. `check` renews
-the time of a claim before each pod that uses it, and makes no pod as
-an id whose claim it no longer holds; the Hub's housekeeping frees a
-check's claim only 15 minutes after that time. A `check` that is
+the time of a claim before each pod that uses it, and every minute while
+it holds it, and makes no pod as an id whose claim it no longer holds;
+the Hub's housekeeping frees a check's claim only 15 minutes after that
+time, and only if the time has not changed since it looked. A `check` that is
 killed leaves claims the housekeeping frees after those 15 minutes,
 and pods it removes by their label. Where the keys directory has no agent authority
 yet, it makes one in memory for the run and writes it nowhere. On the
@@ -1494,9 +1495,18 @@ the member that holds it and the epoch the agent knows it by.
     earlier. A build's pod and a maintenance pod have no such row and
     are still counted by the replica that runs them.
 
-Not yet covered: builds and maintenance pods counted across replicas;
-several live replicas share the claims
-of user ids on the shared volume without the guards a single Hub has;
+*   The claims of build ids in `kubernetes-envs/` are shared by every
+    replica (and by `check`) as equals. A claim is given back under a
+    lock of that directory (`uid-claims.lock`) that each takes, so a
+    claim taken again meanwhile is never removed. A check or an emptying
+    (a maintenance pod that empties a tree as a build's id) names its
+    replica, keeps its claim's time fresh every minute while it runs, and
+    is left alone by the others until that time is 15 minutes old. The
+    lock is the file system's: on NFS it needs the server's locks, which
+    the mount checks already require. The clocks of the nodes must agree
+    within minutes.
+
+Not yet covered: builds and maintenance pods counted across replicas,
 and none of this has been tried on a cluster of several nodes. Until it
 has, run one Hub replica.
 

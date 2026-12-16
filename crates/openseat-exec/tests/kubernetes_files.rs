@@ -1045,6 +1045,39 @@ async fn a_fenced_hub_changes_no_claim_of_its_successor() {
     assert!(!claim.exists(), "the control: a holding Hub gives it back");
 }
 
+/// [6.3-A, C71 (2)] An emptying of another live Hub process holds its
+/// build id as a check does: this Hub's housekeeping leaves its claim
+/// alone, also before its maintenance pod is made and between two tries
+/// (no pod runs as the id), until the claim is as old as a check pod may
+/// become. A claim of the earlier form, without a process, is collected
+/// once it is past the settling time, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_processs_emptying_keeps_its_build_id() {
+    let f = fixture!();
+    let gate = tempfile::Builder::new()
+        .prefix("osg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let backend = f.kind_ranged(builds(stand_in_uv(gate.path())), BUILD_UIDS, |_| {});
+    backend
+        .work()
+        .set_waits(|w| w.claim_settle = Duration::ZERO);
+    let other = claim_of(&f, BUILD_UIDS.0);
+    let earlier = claim_of(&f, BUILD_UIDS.0 + 1);
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, b"emptying:0123456789abcdef:data/apps/x").unwrap();
+    std::fs::write(&earlier, b"emptying data/apps/y").unwrap();
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(other.exists(), "another process's emptying lost its id");
+    assert!(!earlier.exists(), "the earlier form is collected as before");
+    backend.work().set_waits(|w| w.check_life = Duration::ZERO);
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(
+        !other.exists(),
+        "the control: once it is old, it is collected"
+    );
+}
+
 /// C18: every id of `build_uids` held is a build that waits its turn,
 /// answered as busy; an id is another build's as soon as it was given
 /// back.
