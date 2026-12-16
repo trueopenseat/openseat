@@ -2877,3 +2877,75 @@ async fn a_database_of_stage_3d_takes_backends_and_changes_nothing_until_assigne
     assert_eq!(after, before);
     pool.close().await;
 }
+
+/// [6.3-A, C37, L2] Migration 37 backfills what each open row made before
+/// it takes, from the pod its row records: the sum of its containers'
+/// memory limits. After it, a counted insert counts those rows' memory
+/// as it counts a newer row's; a closed row and a row whose record is no
+/// JSON count none.
+#[tokio::test]
+async fn the_open_rows_before_migration_37_count_their_pods_memory() {
+    use openseat_store::model::{Inserted, RemoteState, Room};
+    use openseat_store::repo::RemoteRepo;
+    fn sent_with(limits: &[&str]) -> String {
+        let containers: Vec<serde_json::Value> = limits
+            .iter()
+            .map(|m| serde_json::json!({ "name": "c", "resources": { "limits": { "memory": m } } }))
+            .collect();
+        serde_json::json!({ "pod": { "kind": "Pod", "spec": { "containers": containers } } })
+            .to_string()
+    }
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let gib = 1u64 << 30;
+    let pod = gib + (64u64 << 20);
+    for (state, text) in [
+        (RemoteState::Ready, sent_with(&[&gib.to_string(), "64Mi"])),
+        (RemoteState::Creating, sent_with(&["1Gi", "65536Ki"])),
+        (RemoteState::Closed, sent_with(&["1Gi", "64Mi"])),
+        (RemoteState::Ready, "not json".to_owned()),
+    ] {
+        let mut row = conformance::remote::instance("member-a", 1);
+        row.state = state;
+        row.sent_pod = Some(text);
+        assert!(store.insert_remote_instance(&row).await.unwrap());
+    }
+    store.close().await;
+    drop(store);
+    // The database as the release before left it.
+    let pool = one_connection(&path).await.unwrap();
+    for statement in [
+        "DROP INDEX remote_instances_member",
+        "DROP TABLE remote_room",
+        "DROP TABLE remote_capacity",
+        "DELETE FROM schema_migrations WHERE number = 37",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let room = |memory| Room {
+        max_instances: 100,
+        max_memory: Some(2 * pod + 100),
+        memory,
+    };
+    let mut row = conformance::remote::instance("member-b", 1);
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&row, &room(100))
+            .await
+            .unwrap(),
+        Inserted::Stored
+    );
+    row.id = openseat_types::id::InstanceId::new();
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&row, &room(1))
+            .await
+            .unwrap(),
+        Inserted::Full,
+        "the rows made before the migration count no memory"
+    );
+}

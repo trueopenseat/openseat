@@ -38,21 +38,30 @@ See the status and the known limitations in the [README](./README.md).
 - **The backend's limits are counted from every replica's rows (C37).**
   A pod's row is written in the transaction that counts the backend's
   open rows and their memory, under the space's row, its placement row
-  and the backend's record, in that order on PostgreSQL and SQLite: two
-  replicas starting at once never pass `max_instances` or `max_memory`,
-  and a start without room is refused with `node.at_capacity` before any
-  pod is made. Migration 37 adds the backend's record, each row's memory
-  and an index of the rows by member for the cleaning.
+  and the backend's record, in that order on PostgreSQL; SQLite has one
+  writer and counts in its writer's transaction. Two replicas starting
+  at once never pass `max_instances` or `max_memory`. Builds' pods and
+  maintenance pods have rows too and are counted the same way across
+  replicas, so a build or a removal that needs a maintenance pod can be
+  refused with `node.at_capacity` because of another replica's pods; a
+  start without room makes no pod. Migration 37 adds the backend's
+  record, each row's memory (filled in for the open rows from before it,
+  from the pod each row records), and an index of the rows by member for
+  the cleaning.
 - **Live replicas share the claims of build ids as equals (C71 (2)).**
   A claim is given back under a lock of the claims' directory that
   every replica takes, so one taken again meanwhile is never removed. A
+  replica makes the lock's file before its first give, and again if it
+  was deleted; a lock another process does not let go of is waited for
+  outside the guarded threads, at most 30 seconds, so it never holds
+  them. A
   check or an emptying names its replica and keeps its claim fresh every
   minute while it runs; another replica leaves it alone until it is 15
   minutes old and gives it back only if it has not been refreshed since
   it looked.
-- **Not yet:** builds and maintenance pods, which have no such row, are
-  still counted by the replica that runs them; and none of this has run
-  on a cluster of several nodes.
+- **Not yet:** none of this has run on a cluster of several nodes; the
+  check pods of the protections and images have no row and are not
+  counted (C71 (4)).
 
 ### The `kubernetes` kind: ingress and draining with several replicas behind Traefik (stage 6, piece 6.3-C; C38, C63)
 

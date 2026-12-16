@@ -1004,3 +1004,70 @@ async fn two_processes_inserting_at_once_never_pass_the_backends_limits() {
         );
     }
 }
+
+/// [6.3-A, C37, L2] Migration 37 on PostgreSQL backfills what each open
+/// row made before it takes, as on SQLite: a counted insert after it
+/// counts those rows' memory; a closed row counts none.
+#[tokio::test]
+async fn the_open_rows_before_migration_37_count_their_pods_memory() {
+    use openseat_store::model::{Inserted, RemoteState, Room};
+    use openseat_store::repo::RemoteRepo;
+    fn sent_with(limits: &[&str]) -> String {
+        let containers: Vec<serde_json::Value> = limits
+            .iter()
+            .map(|m| serde_json::json!({ "name": "c", "resources": { "limits": { "memory": m } } }))
+            .collect();
+        serde_json::json!({ "pod": { "kind": "Pod", "spec": { "containers": containers } } })
+            .to_string()
+    }
+
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let gib = 1u64 << 30;
+    let pod = gib + (64u64 << 20);
+    for (state, text) in [
+        (RemoteState::Ready, sent_with(&[&gib.to_string(), "64Mi"])),
+        (RemoteState::Creating, sent_with(&["1Gi", "65536Ki"])),
+        (RemoteState::Closed, sent_with(&["1Gi", "64Mi"])),
+    ] {
+        let mut row = fx::remote::instance("member-a", 1);
+        row.state = state;
+        row.sent_pod = Some(text);
+        assert!(store.insert_remote_instance(&row).await.unwrap());
+    }
+    store.close().await;
+    drop(store);
+    let mut admin = case.admin().await;
+    for statement in [
+        "DROP INDEX remote_instances_member",
+        "DROP TABLE remote_room",
+        "DROP TABLE remote_capacity",
+        "DELETE FROM schema_migrations WHERE number = 37",
+    ] {
+        sqlx::query(statement).execute(&mut admin).await.unwrap();
+    }
+    drop(admin);
+    let store = case.open().await;
+    let room = |memory| Room {
+        max_instances: 100,
+        max_memory: Some(2 * pod + 100),
+        memory,
+    };
+    let mut row = fx::remote::instance("member-b", 1);
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&row, &room(100))
+            .await
+            .unwrap(),
+        Inserted::Stored
+    );
+    row.id = openseat_types::id::InstanceId::new();
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&row, &room(1))
+            .await
+            .unwrap(),
+        Inserted::Full,
+        "the rows made before the migration count no memory"
+    );
+}

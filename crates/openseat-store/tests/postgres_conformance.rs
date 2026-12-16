@@ -1039,10 +1039,16 @@ fn migration_37_is_sqlite_s_translated() {
     let postgres = statements(include_str!(
         "../migrations/postgres/0037_remote_capacity.sql"
     ));
-    assert_eq!(sqlite.len(), 3, "{sqlite:#?}");
+    assert_eq!(sqlite.len(), 4, "{sqlite:#?}");
+    assert_eq!(postgres.len(), 4, "{postgres:#?}");
     assert_eq!(sqlite.iter().filter(|s| s.ends_with(") STRICT")).count(), 2);
-    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
-    assert_eq!(postgres, want);
+    // The tables and the index translated; the backfill is written in each
+    // database's own JSON functions, into the same table.
+    for at in [0, 1, 3] {
+        assert_eq!(postgres[at], translated(&sqlite[at]));
+    }
+    assert!(sqlite[2].starts_with("INSERT OR IGNORE INTO remote_room (id, memory)"));
+    assert!(postgres[2].starts_with("INSERT INTO remote_room (id, memory)"));
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 

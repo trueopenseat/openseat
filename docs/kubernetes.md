@@ -1555,18 +1555,25 @@ the member that holds it and the epoch the agent knows it by.
 *   The backend's `max_instances` and `max_memory` are counted from the
     pods' rows of every replica, in the transaction that writes the new
     pod's row: under the space's row, then its placement row, then a
-    record of the backend, in that order on both databases. Two replicas
-    that start pods at once never pass the limits together; a start that
-    finds no room is refused with `node.at_capacity` and makes no pod.
+    record of the backend, in that order on PostgreSQL; SQLite has one
+    writer and counts in its writer's transaction. Two replicas that
+    start pods at once never pass the limits together; a start that finds
+    no room is refused with `node.at_capacity` and makes no pod. A
+    build's pods and maintenance pods have rows as well and are counted
+    the same way, so another replica's pods can make a build, or a
+    removal that needs a maintenance pod, wait with `node.at_capacity`.
     Each replica still checks its own budget first, which can only refuse
-    earlier. A build's pod and a maintenance pod have no such row and
-    are still counted by the replica that runs them.
+    earlier. The pods that ran before the upgrade count the memory their
+    rows record they were given.
 
 *   The claims of build ids in `kubernetes-envs/` are shared by every
     replica (and by `check`) as equals. A claim is given back under a
-    lock of that directory (`claims.lock`, made by a replica's
-    housekeeping) that each takes, so a
-    claim taken again meanwhile is never removed. A check or an emptying
+    lock of that directory (`claims.lock`, which a replica makes before
+    its first give, and again if it is deleted; `check` makes none) that
+    each takes, so a claim taken again meanwhile is never removed. A
+    replica waits for a lock another holds outside its guarded threads,
+    at most 30 seconds, then tries again later: a frozen holder never
+    holds those threads. A check or an emptying
     (a maintenance pod that empties a tree as a build's id) names its
     replica, keeps its claim's time fresh every minute while it runs, and
     is left alone by the others until that time is 15 minutes old. The
@@ -1574,8 +1581,8 @@ the member that holds it and the epoch the agent knows it by.
     the mount checks already require. The clocks of the nodes must agree
     within minutes.
 
-Not yet covered: builds and maintenance pods counted across replicas,
-and none of this has been tried on a cluster of several nodes. Until it
+Not yet covered: none of this has been tried on a cluster of several
+nodes. Until it
 has, run one Hub replica.
 
 ### The agent's authority while the Hub runs

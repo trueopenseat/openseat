@@ -126,7 +126,9 @@ impl RemoteRepo for SqliteStore {
         row: &RemoteInstance,
         room: &Room,
     ) -> StoreResult<Inserted> {
-        // One writer: the count and the insert are one step.
+        // One writer: the count and the insert are one step. SQLite relies
+        // on its single writer, not on the lock order PostgreSQL takes
+        // (space, placement, backend; C37): nothing else writes meanwhile.
         let mut tx = self.writer.begin().await.map_err(super::map_error)?;
         let (open, used): (i64, i64) = sqlx::query_as(
             "SELECT count(*), COALESCE(sum(m.memory), 0)
