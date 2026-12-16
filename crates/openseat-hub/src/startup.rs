@@ -1694,6 +1694,11 @@ pub fn server(app: &Arc<App>) -> Arc<Server> {
     // last run published.
     proxy.serve_outputs(Arc::new(app.deployer.outputs()));
     proxy.close_with(Arc::clone(&app.open_addresses));
+    // Behind Traefik with several replicas the balancer's cookie holds the
+    // value the Hub computes for a replica (piece 6.3-C, C63).
+    if let Some(route) = crate::sticky::start(app) {
+        proxy.route_with(route);
+    }
     Arc::new(Server {
         router: api::router(Arc::clone(app)),
         proxy,

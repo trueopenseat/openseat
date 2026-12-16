@@ -1642,6 +1642,60 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
     .await;
 }
 
+/// Traefik's cookie as the Hub computes it (piece 6.3-C, C63): for each
+/// active replica, a request through the ingress with the value computed
+/// for it must reach it. Only with `cluster.balancer_cookie_value =
+/// "traefik"`; it needs the database and the cluster's API, so it is run
+/// in a Hub pod. A replica the cookie does not reach is a problem: the
+/// Hub would send browsers where Traefik does not.
+async fn check_traefik_cookie(
+    out: &mut String,
+    config: &HubConfig,
+    db: &DbRead,
+    problems: &mut u32,
+) {
+    use openseat_types::config::BalancerCookieValue;
+    if config.cluster.balancer_cookie_value != BalancerCookieValue::Traefik {
+        return;
+    }
+    let Some(cookie) = config.cluster.balancer_cookie.as_deref() else {
+        return;
+    };
+    let _ = writeln!(
+        out,
+        "ingress: Traefik's cookie `{cookie}`, computed by the Hub for each replica \
+         (cluster.balancer_cookie_value = \"traefik\")"
+    );
+    let store = match db.store() {
+        Ok(store) => store.clone(),
+        Err(why) => {
+            *problems += 1;
+            let _ = writeln!(out, "  PROBLEM: the replicas could not be read: {why}");
+            return;
+        }
+    };
+    let Some(pods) = openseat_exec::remote::succession::KubeHubPods::addresses_in_cluster() else {
+        *problems += 1;
+        let _ = writeln!(
+            out,
+            "  PROBLEM: the cluster's API is not reachable from here, so no replica's address \
+             can be read: run `check` in a Hub pod"
+        );
+        return;
+    };
+    let replicas = std::sync::Arc::new(crate::sticky::StoreReplicas {
+        store,
+        pods: Some(pods),
+    });
+    let ingress = crate::sticky::HttpIngress::new(config::hub_origin(config));
+    let (lines, found) =
+        crate::sticky::check_lines(replicas, config.server.listen.port(), &ingress, cookie).await;
+    for line in lines {
+        let _ = writeln!(out, "  {line}");
+    }
+    *problems += found;
+}
+
 /// The spaces that are on one node: by their own `capacity.nodes`, or, for
 /// a space that sets none, by the installation's default
 /// `defaults.capacity.nodes` (C157). Sorted.
@@ -1683,6 +1737,7 @@ fn balancer_warning(
     default: openseat_types::settings::Nodes,
     spaces: &[(String, Option<openseat_types::settings::Nodes>)],
     balancer_cookie: Option<&str>,
+    traefik: bool,
 ) -> Option<String> {
     let names = one_node_spaces(default, spaces);
     let default_one = default == openseat_types::settings::Nodes::One;
@@ -1707,6 +1762,14 @@ fn balancer_warning(
         );
     }
     let support = match balancer_cookie {
+        // Behind Traefik on a cluster the Hub computes Traefik's value for
+        // the holder's replica (piece 6.3-C, C63).
+        Some(cookie) if traefik => format!(
+            "Such spaces are supported behind Traefik, whose cookie `{cookie}` the Hub computes \
+             for the holder's replica once a request through the ingress showed that the value \
+             reaches it (the `ingress:` lines); behind AWS Elastic Load Balancing they are not \
+             supported"
+        ),
         Some(cookie) => format!(
             "Such spaces are supported only behind a balancer that routes by the cookie \
              `{cookie}` (`cluster.balancer_cookie`), which the Hub sets; behind AWS Elastic Load \
@@ -1734,6 +1797,8 @@ fn check_one_node_spaces(
         config.defaults.capacity.nodes,
         spaces,
         config.cluster.balancer_cookie.as_deref(),
+        config.cluster.balancer_cookie_value
+            == openseat_types::config::BalancerCookieValue::Traefik,
     ) {
         let _ = writeln!(out, "  {text}");
     }
@@ -2217,6 +2282,7 @@ async fn report_and_identity(
 
     let db = DbRead::open(&mut out, config, &mut problems).await;
     check_node(&mut out, config, &db, &mut problems).await;
+    check_traefik_cookie(&mut out, config, &db, &mut problems).await;
 
     let identity_missing = check_safeguards(
         &mut out,
@@ -3063,15 +3129,15 @@ mod tests {
         use openseat_types::settings::Nodes;
         let any = Nodes::Any;
         let none: Vec<(String, Option<Nodes>)> = Vec::new();
-        assert_eq!(balancer_warning(any, &none, None), None);
+        assert_eq!(balancer_warning(any, &none, None, false), None);
         let others = vec![("c".to_owned(), Some(any)), ("d".to_owned(), None)];
-        assert_eq!(balancer_warning(any, &others, None), None);
+        assert_eq!(balancer_warning(any, &others, None, false), None);
         let some = vec![
             ("b".to_owned(), Some(Nodes::One)),
             ("a".to_owned(), Some(Nodes::One)),
             ("c".to_owned(), Some(any)),
         ];
-        let text = balancer_warning(any, &some, None).expect("a warning");
+        let text = balancer_warning(any, &some, None, false).expect("a warning");
         assert!(text.contains("`a`, `b`"), "{text}");
         assert!(!text.contains("`c`"), "{text}");
         assert!(
@@ -3084,22 +3150,30 @@ mod tests {
         );
         // The default `"one"`: a space that sets nothing is on one node,
         // and with no space at all the default is named.
-        let text = balancer_warning(Nodes::One, &others, None).expect("a warning");
+        let text = balancer_warning(Nodes::One, &others, None, false).expect("a warning");
         assert!(
             text.contains("`d`") && text.contains("defaults.capacity.nodes"),
             "{text}"
         );
         assert!(!text.contains("`c`"), "{text}");
-        let text = balancer_warning(Nodes::One, &none, None).expect("a warning");
+        let text = balancer_warning(Nodes::One, &none, None, false).expect("a warning");
         assert!(text.contains("defaults.capacity.nodes"), "{text}");
         // With a cookie named, such spaces are for a balancer that routes by it.
-        let text = balancer_warning(any, &some, Some("SERVERID")).expect("a warning");
+        let text = balancer_warning(any, &some, Some("SERVERID"), false).expect("a warning");
         assert!(
             text.contains("supported only behind a balancer that routes by the cookie `SERVERID`"),
             "{text}"
         );
         assert!(
             !text.contains("are not supported behind AWS Elastic Load Balancing or Traefik:"),
+            "{text}"
+        );
+        // Behind Traefik with the cookie the Hub computes (piece 6.3-C),
+        // such spaces are supported there, and still not behind ELB.
+        let text = balancer_warning(any, &some, Some("openseat_lb"), true).expect("a warning");
+        assert!(text.contains("supported behind Traefik"), "{text}");
+        assert!(
+            text.contains("behind AWS Elastic Load Balancing they are not supported"),
             "{text}"
         );
     }

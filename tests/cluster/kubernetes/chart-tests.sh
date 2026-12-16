@@ -508,6 +508,52 @@ else
     bad "the Hub's network policy: the Hub's pods, in from its replicas and from the ingress namespace on the Hub's port, nothing else" "$(first_line "$hub_got")"
 fi
 
+# Traefik's sticky cookie (piece 6.3-C): the Hub's Service carries Traefik's
+# five sticky-cookie annotations only when `service.traefikStickyCookie`
+# names the cookie, and a name that could not be a cookie's is refused.
+sticky_of() {
+    helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
+        "$@" --show-only templates/hub-statefulset.yaml 2>&1
+}
+sticky_on=$(sticky_of --set service.traefikStickyCookie=openseat_lb |
+    grep -c '^    traefik.ingress.kubernetes.io/service.sticky.cookie')
+sticky_off=$(sticky_of | grep -c 'traefik.ingress.kubernetes.io')
+sticky_bad=$(sticky_of --set 'service.traefikStickyCookie=a;b')
+if [ "$sticky_on" = 5 ] && [ "$sticky_off" = 0 ] &&
+    printf '%s' "$sticky_bad" | grep -q -F 'service.traefikStickyCookie is 1 to 64'; then
+    ok "the Hub's Service carries Traefik's sticky cookie only when it is named, and a bad name is refused"
+else
+    bad "the Hub's Service carries Traefik's sticky cookie only when it is named, and a bad name is refused" "on=$sticky_on off=$sticky_off $(first_line "$sticky_bad")"
+fi
+
+# The cookie Traefik keeps browsers by must be the one the Hub computes: a
+# `balancer_cookie` in hub.extraConfig naming another, or the Hub computing
+# Traefik's value with no cookie in the Service, is refused. The cookie is
+# secure unless the Hub allows cookies over plain http, or it is set.
+sticky_same=$(sticky_of --set service.traefikStickyCookie=openseat_lb --set-string \
+    'hub.extraConfig=[cluster]
+balancer_cookie = "openseat_lb"
+balancer_cookie_value = "traefik"' | grep -c 'service.sticky.cookie.name: "openseat_lb"')
+sticky_other=$(sticky_of --set service.traefikStickyCookie=openseat_lb --set-string \
+    'hub.extraConfig=[cluster]
+balancer_cookie = "other"')
+sticky_none=$(sticky_of --set-string 'hub.extraConfig=[cluster]
+balancer_cookie = "openseat_lb"
+balancer_cookie_value = "traefik"')
+sticky_plain=$(sticky_of --set service.traefikStickyCookie=openseat_lb \
+    --set-string 'hub.serverExtra=allow_insecure_cookies = true' |
+    grep -c 'service.sticky.cookie.secure: "false"')
+sticky_set=$(sticky_of --set service.traefikStickyCookie=openseat_lb \
+    --set service.traefikStickyCookieSecure=false |
+    grep -c 'service.sticky.cookie.secure: "false"')
+if [ "$sticky_same" = 1 ] && [ "$sticky_plain" = 1 ] && [ "$sticky_set" = 1 ] &&
+    printf '%s' "$sticky_other" | grep -q -F 'is not the cookie hub.extraConfig names' &&
+    printf '%s' "$sticky_none" | grep -q -F 'set service.traefikStickyCookie to the same name'; then
+    ok "Traefik's sticky cookie is the one the Hub computes, and secure unless plain http is allowed"
+else
+    bad "Traefik's sticky cookie is the one the Hub computes, and secure unless plain http is allowed" "same=$sticky_same plain=$sticky_plain set=$sticky_set $(first_line "$sticky_other") $(first_line "$sticky_none")"
+fi
+
 # The Job of a command that needs the database to itself: one pod, run
 # once and never again (a second `init-admin` would be refused and the
 # first's one-time password lost with its pod), removed an hour after it

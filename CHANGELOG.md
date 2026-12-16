@@ -8,6 +8,48 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: ingress and draining with several replicas behind Traefik (stage 6, piece 6.3-C; C38, C63)
+
+What several Hub replicas behind Traefik need from the Hub. The chart
+still refuses more than one replica; this is tested with stand-ins only.
+See "Several replicas behind Traefik" in
+[kubernetes.md](./docs/kubernetes.md#several-replicas-behind-traefik).
+
+- **The Hub computes Traefik's cookie.** With `cluster.balancer_cookie_value
+  = "traefik"` (and `cluster.balancer_cookie` naming the cookie) the value
+  the Hub sets for a replica is Traefik's own: the first 16 hexadecimal
+  digits of `sha256("http://<pod address>:<port>")`, from the pod the
+  replica's member recorded and a fresh `get` of it, kept per pod. The
+  redirect of a space on one node sets it for the holder's replica; a
+  holder whose value is not known is answered with `503
+  node.space_elsewhere`. The key is compared between nodes when it is set.
+- **Tested through the ingress before it is used.** A replica sets
+  computed cookies only once a request through the ingress to the new
+  address `/.openseat-hub/node`, which answers the node's name, with a
+  value that names no replica was answered with a new cookie of that name
+  (Traefik keeps browsers by it), and three with the value computed for
+  it reached it and none was answered so. Until then the Hub answers as
+  without a cookie. The test is made again every ten minutes; a failure
+  puts the replica back to before it passed. It does not follow
+  `HTTPS_PROXY`.
+  `check` makes the same test for every active replica (`ingress:`) and
+  counts each one the cookie does not reach as a problem; its warning of
+  spaces on one node says they are supported behind Traefik with it.
+- **A draining replica sends new browsers away.** Traefik keeps a draining
+  replica in the endpoints (its probe reads `/serving`) and still sends it
+  new browsers. A draining replica keeps the browsers that carry its own
+  value and sends a page request without it to an active replica, in
+  turn, by a `307` with that replica's value; the loop cookie stops a
+  second move. A space on one node is not moved: the slot serves it or
+  sends the browser to its holder. The active replicas are read again at
+  most every five seconds.
+- **The chart.** `service.traefikStickyCookie` puts Traefik's sticky-cookie
+  annotations on the Hub's `Service`; a name that cannot be a cookie's
+  stops the install, and so does a `balancer_cookie` in `hub.extraConfig`
+  that names another cookie, or `balancer_cookie_value = "traefik"`
+  without it. The cookie is `Secure` unless the Hub allows cookies over
+  plain http or `service.traefikStickyCookieSecure` is `false`.
+
 ### The `kubernetes` kind: the moving deadline held by the agent (stage 6, piece 6.3-B; C36)
 
 On PostgreSQL a run on a `kubernetes` backend now has a moving deadline,

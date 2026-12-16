@@ -78,6 +78,16 @@ pub fn fingerprints(
         "cluster.balancer_cookie",
         json(&config.cluster.balancer_cookie),
     );
+    // What the cookie holds (piece 6.3-C): one node that computes
+    // Traefik's value beside one that writes names would send browsers
+    // where the balancer does not. Only when it is not the default, so
+    // that the items of a cluster that does not use it are unchanged.
+    if config.cluster.balancer_cookie_value != openseat_types::config::BalancerCookieValue::Node {
+        put(
+            "cluster.balancer_cookie_value",
+            json(&config.cluster.balancer_cookie_value),
+        );
+    }
     // Whether a space is limited to one node is decided alike on every
     // node (C157): the installation's default, and the operator's content
     // type definitions as a whole (C158(1)).
@@ -303,7 +313,12 @@ fn rest_of_configuration(config: &HubConfig) -> String {
         part(
             "cluster",
             &config.cluster,
-            &["node_timeout", "run_grace", "balancer_cookie"],
+            &[
+                "node_timeout",
+                "run_grace",
+                "balancer_cookie",
+                "balancer_cookie_value",
+            ],
         ),
     ];
     serde_json::to_string(&parts).unwrap_or_default()
@@ -430,6 +445,28 @@ mod tests {
             nfs_major: major,
             options: options.iter().map(|o| (*o).to_owned()).collect(),
         }
+    }
+
+    #[test]
+    fn what_the_balancer_cookie_holds_is_enforced_and_its_default_adds_no_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::load_or_create(dir.path()).unwrap();
+        let mut named = config();
+        named.cluster.balancer_cookie = Some("openseat_lb".to_owned());
+        let mut traefik = named.clone();
+        traefik.cluster.balancer_cookie_value =
+            openseat_types::config::BalancerCookieValue::Traefik;
+        let named = fingerprints(&named, &keys, None, "p");
+        let traefik = fingerprints(&traefik, &keys, None, "p");
+        // A member of an earlier release recorded no such item: the
+        // default records none either, so the two are alike.
+        assert!(!named.contains_key("cluster.balancer_cookie_value"));
+        let enforced: Vec<String> = differences(&traefik, &named)
+            .into_iter()
+            .filter(|d| d.enforced)
+            .map(|d| d.item)
+            .collect();
+        assert_eq!(enforced, vec!["cluster.balancer_cookie_value"]);
     }
 
     #[test]
