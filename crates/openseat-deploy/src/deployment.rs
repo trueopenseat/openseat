@@ -4416,6 +4416,14 @@ impl<S: Store + 'static> Deployer<S> {
         .unwrap_or(0)
     }
 
+    /// The rule by which [`Deployer::resume_runs`] takes up a run, by the
+    /// member its row names, read now: what else at a start is bound to
+    /// the runs it takes up (a run's Hub socket) is bound to the same
+    /// runs, and to no run another node's member left (C74, C75).
+    pub async fn runs_taken_up(&self) -> Result<RunsTakenUp> {
+        Ok(RunsTakenUp(self.earlier_work().await?))
+    }
+
     /// Whose unfinished work this process puts right at its start.
     pub(crate) async fn earlier_work(&self) -> Result<Earlier> {
         let me = self.node_id();
@@ -4824,6 +4832,18 @@ impl Earlier {
     /// has none of it.
     pub fn takes(&self, node: &str) -> bool {
         !self.others.contains(node) && (self.one_member || !self.of_other_nodes.contains(node))
+    }
+}
+
+/// Which runs [`Deployer::resume_runs`] takes up, by the member a run's row
+/// names: see [`Deployer::runs_taken_up`].
+#[derive(Clone, Debug)]
+pub struct RunsTakenUp(Earlier);
+
+impl RunsTakenUp {
+    /// Whether a run whose row names the member `node` is taken up.
+    pub fn takes(&self, node: &str) -> bool {
+        self.0.takes(node)
     }
 }
 

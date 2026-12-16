@@ -50,6 +50,8 @@ async fn rig_for(instance: &str) -> Rig {
     cfg.launcher_socket = dir.path().join("agent.sock");
     cfg.proxy_port = Some(proxy_port);
     cfg.proxy_hub_wait = Duration::from_secs(5);
+    cfg.hub_socket = Some(dir.path().join("hub.sock"));
+    cfg.hub_socket_wait = Duration::from_secs(5);
     let agent = openseat_agent::start(cfg).await.unwrap();
     Rig {
         dir,
@@ -85,8 +87,9 @@ async fn a_stream_of_a_type_the_kind_does_not_use_is_refused_and_the_connection_
     let r = rig().await;
     // An instance's connection takes no `proxy` stream.
     let link = AgentLink::connect(params(&r, &r.authority)).await.unwrap();
-    assert!(link.take_incoming().is_some(), "given once");
-    assert!(link.take_incoming().is_none());
+    let held = link.take_incoming();
+    assert!(held.is_some(), "given");
+    assert!(link.take_incoming().is_none(), "not given twice at once");
     let mut build = TcpStream::connect(("127.0.0.1", r.proxy_port))
         .await
         .unwrap();
@@ -111,6 +114,36 @@ async fn a_stream_of_a_type_the_kind_does_not_use_is_refused_and_the_connection_
         .await
         .unwrap();
     assert_eq!(error_code(&answer), None, "{answer:?}");
+    r.agent.stop().await;
+}
+
+/// [6.2-B, L4] The streams of a live connection are taken again once
+/// their taker let them go: a unit served again after it was closed is
+/// given the streams its agent opens from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_streams_of_a_live_connection_are_taken_again_after_their_taker_let_them_go() {
+    let r = rig().await;
+    let mut p = params(&r, &r.authority);
+    p.stream_types = vec!["proxy".to_owned()];
+    let link = AgentLink::connect(p).await.unwrap();
+    for round in 0..2 {
+        let mut incoming = link
+            .take_incoming()
+            .unwrap_or_else(|| panic!("taken in round {round}"));
+        let mut build = TcpStream::connect(("127.0.0.1", r.proxy_port))
+            .await
+            .unwrap();
+        build.write_all(b"ping").await.unwrap();
+        let mut got = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
+            .await
+            .expect("a stream arrives")
+            .expect("the connection is open");
+        let mut buf = [0u8; 4];
+        got.stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping", "round {round}");
+        drop(incoming);
+    }
+    assert_eq!(link.refused_streams(), 0);
     r.agent.stop().await;
 }
 
@@ -213,6 +246,105 @@ async fn the_machine_names_the_proxy_stream_for_a_build_and_for_no_other_pod() {
             })
             .await;
             assert!(incoming.try_recv().is_err(), "{kind:?}");
+        }
+        r.agent.stop().await;
+    }
+}
+
+/// [6.2-B: a build's, a run's, a maintenance pod's and a check pod's
+/// `hub_socket` stream is refused] The parameters the machine makes from
+/// a row hand over the stream of an application's connection to its Hub
+/// socket for the pod of an instance or a run only (stage 2b §5: every
+/// instance has one, a run's included); a check pod's connection
+/// (`LinkParams::new`, as the probe pods make it) takes no stream at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_machine_takes_the_hub_socket_stream_of_an_instance_and_of_no_other_pod() {
+    use openseat_exec::remote::machine::link_params;
+    use openseat_types::id::{InstanceId, SpaceId, VersionId};
+    use openseat_types::remote::{RemoteInstance, RemoteKind, RemoteState};
+    use tokio::net::UnixStream;
+    for kind in [
+        Some(RemoteKind::Instance),
+        Some(RemoteKind::Build),
+        Some(RemoteKind::Run),
+        Some(RemoteKind::Maintenance),
+        None,
+    ] {
+        let id = InstanceId::new();
+        let r = rig_for(id.as_str()).await;
+        let identity = params(&r, &r.authority).identity;
+        let p = match kind {
+            Some(kind) => {
+                let row = RemoteInstance {
+                    id: id.clone(),
+                    backend: "k8s".to_owned(),
+                    member_id: MEMBER.to_owned(),
+                    owner_name: MEMBER.to_owned(),
+                    owner_epoch: 7,
+                    kind,
+                    space_id: SpaceId::new(),
+                    version_id: VersionId::new(),
+                    spec_hash: String::new(),
+                    run_id: None,
+                    bound_user_id: None,
+                    uid: 100_000,
+                    nonce: NONCE.to_owned(),
+                    state: RemoteState::Starting,
+                    started_at: 0,
+                    asked_at: Some(0),
+                    pod_uid: Some("uid-1".to_owned()),
+                    address: Some(r.agent.local_addr().to_string()),
+                    cert_fingerprint: None,
+                    image_id: None,
+                    trusted: Vec::new(),
+                    authority: None,
+                    exit_code: None,
+                    exit_reason: None,
+                    ended_at: None,
+                    finish: None,
+                    reason: None,
+                    reason_detail: None,
+                    sent_pod: None,
+                };
+                link_params(&row, identity).unwrap()
+            }
+            None => {
+                let mut p = LinkParams::new(r.agent.local_addr(), identity, id.as_str(), 7);
+                p.nonce = Some(NONCE.to_owned());
+                p
+            }
+        };
+        let link = AgentLink::connect(p).await.unwrap();
+        let mut incoming = link.take_incoming().unwrap();
+        let mut app = UnixStream::connect(r.dir.path().join("hub.sock"))
+            .await
+            .unwrap();
+        app.write_all(b"GET /v1/space HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        if matches!(kind, Some(RemoteKind::Instance | RemoteKind::Run)) {
+            let mut got = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
+                .await
+                .expect("a stream arrives")
+                .expect("the connection is open");
+            assert_eq!(got.kind, "hub_socket");
+            let mut buf = [0u8; 13];
+            got.stream.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"GET /v1/space");
+            assert_eq!(link.refused_streams(), 0);
+        } else {
+            until(&format!("the stream of a {kind:?} pod is refused"), || {
+                link.refused_streams() == 1
+            })
+            .await;
+            assert!(incoming.try_recv().is_err(), "{kind:?}");
+            // The application's connection ends with nothing read.
+            let mut buf = [0u8; 8];
+            let n = tokio::time::timeout(Duration::from_secs(10), app.read(&mut buf))
+                .await
+                .expect("the connection ends")
+                .unwrap_or(0);
+            assert_eq!(n, 0, "{kind:?}");
         }
         r.agent.stop().await;
     }

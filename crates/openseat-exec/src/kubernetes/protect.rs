@@ -3590,6 +3590,7 @@ impl Facts for KubeFacts {
             command: vec!["probe".to_owned()],
             workdir: "/tmp".into(),
             app_socket: self.layout.instance_socket(&id),
+            hub_socket: None,
             run_dir: self.layout.instance_run_dir(&id),
             log_dir: log.clone(),
             shape: PodShape {

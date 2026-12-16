@@ -59,6 +59,20 @@ pub struct AgentConfig {
     /// How long a build's proxy connection waits for a connection of the Hub
     /// when the agent has none, before it is closed.
     pub proxy_hub_wait: Duration,
+    /// The Hub socket the agent offers the application, in the pod's shared
+    /// directory (from 6.2; C22): each connection to it becomes a
+    /// `hub_socket` stream on the newest connection of the Hub. `None`: no
+    /// socket, as in a build's, a maintenance pod's or a check pod's.
+    pub hub_socket: Option<PathBuf>,
+    /// Connections to the Hub socket at once; one beyond is closed at once.
+    /// The Hub counts them again for the unit, its space and in all.
+    pub max_hub_socket_connections: usize,
+    /// The longest a connection to the Hub socket stays open, its waiting
+    /// for the Hub included.
+    pub hub_socket_life: Duration,
+    /// How long a connection to the Hub socket waits for a connection of
+    /// the Hub when the agent has none, before it is closed.
+    pub hub_socket_wait: Duration,
     /// Notices the agent keeps for a connection that is slow to read them;
     /// beyond it the connection is sent the current state again.
     pub bus_capacity: usize,
@@ -91,6 +105,13 @@ impl AgentConfig {
             max_connections: 32,
             max_proxy_connections: 64,
             proxy_hub_wait: Duration::from_secs(120),
+            hub_socket: None,
+            // As the Hub's own bound of one unit's socket
+            // (`MAX_CONNECTIONS`), and its longest connection
+            // (`CONNECTION_SECONDS`).
+            max_hub_socket_connections: 8,
+            hub_socket_life: Duration::from_secs(60),
+            hub_socket_wait: Duration::from_secs(10),
             bus_capacity: 256,
         }
     }

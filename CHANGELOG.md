@@ -8,6 +8,41 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: the Hub socket through the agent, and per-user instances (stage 6, piece 6.2-B)
+
+- **Every instance's pod has its Hub socket, a run's included.** The Hub
+  asks the agent for it with the environment, and the agent binds
+  `hub.sock` in the pod's shared directory (mode 0600) before the
+  application starts; the application gets its path as
+  `OPENSEAT_HUB_SOCKET`, unchanged from a host. Each connection becomes a
+  `hub_socket` stream on the agent's link, which the Hub opened; the
+  agent opens no connection of its own and closes the application's
+  after 10 seconds when no Hub carries it. It carries at most 8
+  connections at once (it closes a 9th) and ends each after 60 seconds;
+  the Hub's own bounds of the socket apply on top.
+- **Negotiated with the agent.** The agent says in its report that it
+  offers a Hub socket; the Hub asks only such an agent, and a pod whose
+  agent image is of an earlier release runs without the socket, with a
+  warning naming the agent's version. Nothing of it is in the pod's
+  arguments.
+- **The context is the link's, never the stream's.** The Hub serves the
+  stream as the unit whose row the link was verified for, from the end
+  of its start on; a header or anything else in the stream that names
+  another unit changes nothing. A `hub_socket` stream on the link of a
+  build, maintenance, check or probe pod is refused, and those pods have
+  no socket.
+- **After a Hub restart** the adopted instances and runs are served again
+  on their sockets without a restart of their pods, a run that goes on
+  included: by the member that takes the run up, from the moment it
+  takes the run's row back, and never by a member of another node; their
+  places are listed once for all of them.
+- **Per-user instances** (`identity = "start"`) start on the kind as on a
+  host, with `OPENSEAT_USER` and `OPENSEAT_GROUPS`, and keep their user
+  across a restart of the Hub.
+- **The cluster harness** has a stage `hubsocket` (a Hub socket bundle,
+  a probe of the Hub's addresses from its pod beside a control that must
+  reach them, and a per-user bundle); it has not run on a cluster yet.
+
 ### The `kubernetes` kind: a replaced Hub pod takes over at once (stage 6, piece 6.1-G)
 
 - **Each Hub records the pod it runs in** (`member_pods`: namespace, name

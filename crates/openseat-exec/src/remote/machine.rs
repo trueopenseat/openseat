@@ -20,6 +20,7 @@ use crate::kubernetes::mapping::failure_reason;
 use crate::logs::LogStream;
 use base64::Engine as _;
 use openseat_agent::proto;
+use openseat_types::api::hub_socket::HUB_SOCKET_ENV;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::InstanceId;
 use openseat_types::remote::{RemoteChange, RemoteInstance, RemoteKind, RemoteState};
@@ -522,6 +523,9 @@ struct Shared {
     /// Rows this process took again with an epoch above its own, because
     /// their agent had seen a higher one (C32): the epoch it gave each.
     raised: Mutex<HashMap<String, i64>>,
+    /// Told the id of each row this process takes from another holder or
+    /// an earlier epoch, once it holds it (see [`Streams::on_taken`]).
+    on_taken: Mutex<Vec<TakenHook>>,
     /// What each agent last said it trusts.
     attested: Mutex<HashMap<String, Vec<String>>>,
     /// One change of an agent's authorities at a time.
@@ -547,8 +551,10 @@ struct Shared {
 }
 
 /// The types of streams the agent of a pod of `kind` may open by itself
-/// (§4 "Messages"): a build's connections to the package proxy, and
-/// nothing for any other pod.
+/// (§4 "Messages"): a build's connections to the package proxy, an
+/// instance's connections to its Hub socket (C22, piece 6.2-B), and
+/// nothing for any other pod: a run's, a maintenance pod's, and a check
+/// pod's, whose connection is made with no type at all.
 ///
 /// What the first cluster showed: no type was named for any pod, so the
 /// Hub refused every `proxy` stream of a build's agent, and the first
@@ -557,8 +563,48 @@ struct Shared {
 pub fn stream_types_of(kind: RemoteKind) -> Vec<String> {
     match kind {
         RemoteKind::Build => vec!["proxy".to_owned()],
-        RemoteKind::Instance | RemoteKind::Run | RemoteKind::Maintenance => Vec::new(),
+        // Every instance has a Hub socket, a run's included (stage 2b §5).
+        RemoteKind::Instance | RemoteKind::Run => {
+            vec![super::hub_socket::HUB_SOCKET_STREAM.to_owned()]
+        }
+        RemoteKind::Maintenance => Vec::new(),
     }
+}
+
+/// The `env` message for an agent that sent `report`. When the unit has a
+/// Hub socket (`wants_hub_socket`) and the agent offers one, the message
+/// asks for it; an agent of an earlier release, which does not, is not
+/// asked, and the unit is not told of a socket: the second value is then
+/// the agent's version, for the warning.
+pub fn env_message(
+    mut entries: Vec<Value>,
+    wants_hub_socket: bool,
+    report: &Msg,
+) -> (Value, Option<String>) {
+    if !wants_hub_socket {
+        return (json!({"type": "env", "entries": entries}), None);
+    }
+    if offers_hub_socket(report) {
+        return (
+            json!({"type": "env", "entries": entries, "hub_socket": true}),
+            None,
+        );
+    }
+    entries.retain(|e| e["name"] != HUB_SOCKET_ENV);
+    let version = report
+        .get("agent_version")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    (
+        json!({"type": "env", "entries": entries}),
+        Some(brief(version, 64)),
+    )
+}
+
+/// Whether the agent of a report offers the application a Hub socket when
+/// the environment asks for one (`hub_socket` in its report).
+pub fn offers_hub_socket(report: &Msg) -> bool {
+    report.get("hub_socket").and_then(Value::as_bool) == Some(true)
 }
 
 /// What a connection to the agent of `row`'s pod is made with, shown
@@ -585,21 +631,32 @@ pub fn link_params(
 
 /// The streams the agents of a machine's pods open by themselves
 /// ([`Remote::streams`]).
+#[derive(Clone)]
 pub struct Streams {
     sh: Arc<Shared>,
 }
 
 impl Streams {
     /// See [`Remote::incoming`].
-    pub async fn incoming(
-        &self,
-        id: &InstanceId,
-    ) -> Result<Option<tokio::sync::mpsc::Receiver<super::link::Incoming>>> {
+    pub async fn incoming(&self, id: &InstanceId) -> Result<Option<super::link::IncomingStreams>> {
         let row = self.sh.held(id).await?;
         let link = self.sh.link_for(&row).await?;
         Ok(link.take_incoming())
     }
+
+    /// `hook` is told the id of each row this process takes from another
+    /// holder or from an earlier epoch of its member, once it holds it:
+    /// whatever takes it (a run's watcher, an adoption's listing). What
+    /// serves a unit's Hub socket begins then, so that it is served by
+    /// the process that holds the unit, and only once it does.
+    pub fn on_taken(&self, hook: TakenHook) {
+        lock(&self.sh.on_taken).push(hook);
+    }
 }
+
+/// What is told the id of a row this process took: see
+/// [`Streams::on_taken`].
+pub type TakenHook = Box<dyn Fn(&InstanceId) + Send + Sync>;
 
 /// The remote kind's machine.
 pub struct Remote {
@@ -635,6 +692,7 @@ impl Remote {
                 creds,
                 epoch: OnceCell::new(),
                 raised: Mutex::new(HashMap::new()),
+                on_taken: Mutex::new(Vec::new()),
                 attested: Mutex::new(HashMap::new()),
                 trust_locks: Mutex::new(HashMap::new()),
                 conns: Mutex::new(HashMap::new()),
@@ -885,9 +943,24 @@ impl Shared {
             {
                 Some(taken) => {
                     self.ensure_conn(&taken);
+                    for hook in lock(&self.on_taken).iter() {
+                        hook(id);
+                    }
                     Ok(taken)
                 }
-                None => Err(lost(id)),
+                // Not taken: another task of this process may have taken
+                // it since it was read. The row as it is now says.
+                None => match self.records.get(id).await? {
+                    Some(row)
+                        if row.backend == self.cfg.backend
+                            && row.state != RemoteState::Closed
+                            && self.is_mine(&row, epoch) =>
+                    {
+                        self.ensure_conn(&row);
+                        Ok(row)
+                    }
+                    _ => Err(lost(id)),
+                },
             };
         }
         Err(lost(id))
@@ -899,6 +972,22 @@ impl Shared {
         row.member_id == self.cfg.member_id
             && (row.owner_epoch == epoch
                 || lock(&self.raised).get(row.id.as_str()) == Some(&row.owner_epoch))
+    }
+
+    /// Whether a unit's row with a Hub socket is this process's: held now,
+    /// or a run's that the first use takes (as `held` does): a run goes
+    /// on across a restart of the Hub, and its row is taken back only
+    /// when it is next looked at.
+    async fn is_or_becomes_mine(&self, row: &RemoteInstance, epoch: i64) -> bool {
+        match row.kind {
+            RemoteKind::Instance => self.is_mine(row, epoch),
+            RemoteKind::Run => {
+                self.is_mine(row, epoch)
+                    || row.member_id == self.cfg.member_id
+                    || self.holders.is_gone(&row.member_id).await
+            }
+            _ => false,
+        }
     }
 
     /// One change to a row this process read as its own.
@@ -2372,6 +2461,9 @@ impl Remote {
         }
         let mut entries = Vec::with_capacity(spec.env.len());
         let mut total = 0usize;
+        // The Hub socket is the agent's to offer: asked for with the
+        // environment, and only of an agent that says it offers one.
+        let wants_hub_socket = plan.hub_socket.is_some();
         for (k, v) in &spec.env {
             total += v.len();
             entries.push(json!({
@@ -2735,12 +2827,16 @@ impl Remote {
             }
             break;
         }
-        let answer = link
-            .request(
-                json!({"type": "env", "entries": entries}),
-                Duration::from_secs(30),
-            )
-            .await;
+        let (env, without) = env_message(entries, wants_hub_socket, link.report());
+        if let Some(version) = without {
+            tracing::warn!(
+                instance = %id,
+                agent_version = %version,
+                "the agent does not offer a Hub socket, so the unit runs without one: its \
+                 image is of an earlier release than the Hub"
+            );
+        }
+        let answer = link.request(env, Duration::from_secs(30)).await;
         match answer {
             Ok(m) if error_code(&m).is_none() => {}
             Ok(m) => {
@@ -2844,6 +2940,49 @@ impl Remote {
             });
         }
         Ok(out)
+    }
+
+    /// The units of this backend with a Hub socket that are this
+    /// process's, for a relayed Hub socket after a restart of the Hub:
+    /// open rows of instances and runs that it holds (its member and its
+    /// epoch), and of runs that it takes at their first use (its member
+    /// with an earlier epoch, or a holder that is gone; see `held`). An
+    /// instance's row is taken again by [`Remote::list`], which the Hub's
+    /// adoption calls first; a run's is taken only by what takes the run
+    /// up, after the Hub's start adopted the units, and its socket is
+    /// served from then on ([`Streams::on_taken`]). Which runs are adopted
+    /// is the Hub's: those its start takes up. Not a build's or a
+    /// maintenance pod's.
+    pub async fn held_instances(&self) -> Result<Vec<InstanceId>> {
+        let sh = &self.sh;
+        let epoch = sh.epoch().await?;
+        let mut out = Vec::new();
+        for row in sh.records.list(Some(&sh.cfg.backend), true).await? {
+            if row.state != RemoteState::Closed && sh.is_or_becomes_mine(&row, epoch).await {
+                out.push(row.id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether this process holds the open row of the instance or run
+    /// `id` now (its member and its epoch), read once: nothing is taken
+    /// and no connection is made. A run's row that it would take is not
+    /// held: it is taken by what takes the run up, and
+    /// [`Streams::on_taken`] is told then.
+    pub async fn holds(&self, id: &InstanceId) -> Result<bool> {
+        let sh = &self.sh;
+        let Some(row) = sh.records.get(id).await? else {
+            return Ok(false);
+        };
+        if row.backend != sh.cfg.backend
+            || row.state == RemoteState::Closed
+            || !matches!(row.kind, RemoteKind::Instance | RemoteKind::Run)
+        {
+            return Ok(false);
+        }
+        let epoch = sh.epoch().await?;
+        Ok(sh.is_mine(&row, epoch))
     }
 
     pub async fn probe(&self, id: &InstanceId, check: &Check) -> ProbeResult {
@@ -2983,10 +3122,7 @@ impl Remote {
     /// The streams the agent of a pod opens by itself (a build's
     /// connections to the package proxy), from its current connection:
     /// given once for each connection, `None` after.
-    pub async fn incoming(
-        &self,
-        id: &InstanceId,
-    ) -> Result<Option<tokio::sync::mpsc::Receiver<super::link::Incoming>>> {
+    pub async fn incoming(&self, id: &InstanceId) -> Result<Option<super::link::IncomingStreams>> {
         self.streams().incoming(id).await
     }
 
@@ -3448,6 +3584,48 @@ fn differs_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [6.2-B, L3] The Hub asks for the Hub socket only of an agent whose
+    /// report offers one; an agent of an earlier release is not asked, the
+    /// unit is not told of a socket, and its version is given for the
+    /// warning. A unit without a Hub socket asks for none.
+    #[test]
+    fn the_hub_socket_is_asked_for_only_of_an_agent_that_offers_one() {
+        let entries = || {
+            vec![
+                json!({"name": HUB_SOCKET_ENV, "value": "L3J1bi9odWIuc29jaw=="}),
+                json!({"name": "OTHER", "value": "eA=="}),
+            ]
+        };
+        let report = |v: Value| v.as_object().unwrap().clone();
+        let offers =
+            report(json!({"type": "report", "agent_version": "9.9.9", "hub_socket": true}));
+        let earlier = report(json!({"type": "report", "agent_version": "0.1.0"}));
+
+        let (env, without) = env_message(entries(), true, &offers);
+        assert_eq!(env["hub_socket"], true);
+        assert_eq!(env["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(without, None);
+
+        let (env, without) = env_message(entries(), true, &earlier);
+        assert!(env.get("hub_socket").is_none(), "{env}");
+        let names: Vec<&str> = env["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["OTHER"]);
+        assert_eq!(without.as_deref(), Some("0.1.0"));
+
+        let (env, without) = env_message(
+            vec![json!({"name": "OTHER", "value": "eA=="})],
+            false,
+            &offers,
+        );
+        assert!(env.get("hub_socket").is_none(), "{env}");
+        assert_eq!(without, None);
+    }
 
     #[test]
     fn every_error_code_of_the_agent_has_its_consequence() {
