@@ -546,6 +546,14 @@ impl Ctx<'_> {
                 "the run's command is empty",
             )));
         }
+        // As on the other kinds (`runs::prepare_scratch`): values for a
+        // file of parameters need a working copy to be put in.
+        if spec.work_path.is_none() && spec.params_file.is_some() {
+            return Err(mark_not_started(Error::new(
+                ErrorCode::RunFailed,
+                "the run has values for a file of parameters but no working copy to put it in",
+            )));
+        }
         let turn = self.work.space(spec.space_id);
         if turn.is_being_removed() {
             return Err(mark_not_started(crate::error::busy(
@@ -610,15 +618,25 @@ impl Ctx<'_> {
             Ok(_held) => Ok(run),
             Err(error) => {
                 let error = self.run_start_error(&spec.instance_id, error).await;
-                // Answered as having made nothing, and no pod was ever
-                // made (the plan or the pod was refused): the runner
-                // removes nothing after it, so the directories made above
-                // go now. A pod that was made keeps them for `run_status`
-                // and `remove_run`; what cannot be removed is the sweep's
-                // of `runs/`.
+                // Answered as having made nothing: the runner removes
+                // nothing after it, so the directories made above go now,
+                // once no pod of the attempt can be there (C18): no row,
+                // a row whose pod was never asked for, or a pod the row
+                // never took (the cluster refused it, or admitted it
+                // changed) that a fresh `get` does not find. A pod that
+                // was admitted changed and deleted may still be there and
+                // mount them; they stay, and the sweep of `runs/` removes
+                // them later. An error of the `get` is never "gone". A pod
+                // the row took (a pull that hung) keeps them for
+                // `run_status` and `remove_run`.
                 let no_pod = match self.remote.records().get(&spec.instance_id).await {
                     Ok(None) => true,
-                    Ok(Some(row)) => row.pod_uid.is_none(),
+                    Ok(Some(row)) if row.asked_at.is_none() => true,
+                    Ok(Some(row)) if row.pod_uid.is_some() => false,
+                    Ok(Some(row)) => matches!(
+                        self.remote.cluster().get(&pod_name(row.id.as_str())).await,
+                        Ok(None)
+                    ),
                     Err(_) => false,
                 };
                 if crate::error::refused_before_start(&error) && no_pod {

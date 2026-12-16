@@ -200,6 +200,66 @@ async fn a_start_refused_before_anything_ran_leaves_no_directory() {
     no_pod_left(&f).await;
 }
 
+/// Values for a file of parameters without a working copy to put them in
+/// are refused, as on the other kinds, and nothing is made: they are not
+/// dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parameters_for_a_file_without_a_working_copy_are_refused() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let mut spec = f.harness.run_spec("echo in place");
+    spec.workdir = spec.bundle_path.clone();
+    spec.work_path = None;
+    spec.params_file = Some("{\"a\": 1}".to_owned());
+    let run = spec.run_id;
+    let error = backend
+        .start_run(spec)
+        .await
+        .expect_err("the values have no place");
+    assert_eq!(error.code, ErrorCode::RunFailed, "{error}");
+    assert!(error.message.contains("file of parameters"), "{error}");
+    assert!(!f.layout.run_scratch(run).exists());
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// [C18] A pod that was admitted changed (a mutating webhook) is deleted
+/// and the start is answered as having made nothing, but the pod may still
+/// be there, being deleted, with the run's directories mounted: they stay
+/// until no pod of the attempt can be found, so that no kubelet makes a
+/// sub-path again under a pod that still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mutated_pod_that_lingers_keeps_the_runs_directories() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    f.cluster.set_faults(Faults {
+        mutate_shape: true,
+        linger_deleted: Some(Duration::from_secs(600)),
+        ..Faults::default()
+    });
+    let spec = f.harness.run_spec("echo never");
+    let (run, instance) = (spec.run_id, spec.instance_id.clone());
+    let error = backend
+        .start_run(spec)
+        .await
+        .expect_err("the admitted pod differs");
+    assert!(
+        openseat_exec::error::refused_before_start(&error),
+        "{error}"
+    );
+    let lingering: Vec<String> = f.cluster.pods().into_iter().map(|p| p.name).collect();
+    assert_eq!(lingering.len(), 1, "the deleted pod is still shown");
+    assert!(
+        f.layout.run_scratch(run).exists(),
+        "the run's directory was removed while its pod may still run"
+    );
+    assert!(f.layout.run_logs().join(instance.as_str()).exists());
+    f.cluster.set_faults(Faults::default());
+    for name in lingering {
+        f.cluster.vanish(&name);
+    }
+    no_pod_left(&f).await;
+}
+
 /// `run_was_started` is the row's (§7): `Some(false)` while `asked_at`
 /// is unset, so that a run whose Hub died before it asked the cluster is
 /// queued again (the runner removes it and starts it again, with the
