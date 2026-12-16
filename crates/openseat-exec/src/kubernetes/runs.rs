@@ -608,7 +608,29 @@ impl Ctx<'_> {
         // here.
         match self.start_with(spec.instance_id.clone(), &task, true).await {
             Ok(_held) => Ok(run),
-            Err(error) => Err(self.run_start_error(&spec.instance_id, error).await),
+            Err(error) => {
+                let error = self.run_start_error(&spec.instance_id, error).await;
+                // Answered as having made nothing, and no pod was ever
+                // made (the plan or the pod was refused): the runner
+                // removes nothing after it, so the directories made above
+                // go now. A pod that was made keeps them for `run_status`
+                // and `remove_run`; what cannot be removed is the sweep's
+                // of `runs/`.
+                let no_pod = match self.remote.records().get(&spec.instance_id).await {
+                    Ok(None) => true,
+                    Ok(Some(row)) => row.pod_uid.is_none(),
+                    Err(_) => false,
+                };
+                if crate::error::refused_before_start(&error) && no_pod {
+                    let _ = self.remove_run_dirs(spec.run_id, None).await;
+                    if let Ok(volume) = self.volume() {
+                        let _ = volume
+                            .remove_tree(&agent_log_dir(self.layout, &spec.instance_id))
+                            .await;
+                    }
+                }
+                Err(error)
+            }
         }
     }
 

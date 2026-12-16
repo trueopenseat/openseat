@@ -165,6 +165,38 @@ async fn a_run_without_a_working_copy_or_outputs_is_started() {
     no_pod_left(&f).await;
 }
 
+/// A start the kind refuses before anything runs (here the cluster
+/// refuses the pod) is marked as having made nothing, so the runner
+/// removes nothing after it: the kind leaves none of the run's
+/// directories behind. The cluster showed `runs/<run>` and
+/// `logs/runs/<instance>` left by every refused start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_refused_before_anything_ran_leaves_no_directory() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    f.cluster.set_faults(Faults {
+        refuse_creates: Some("refused by the test".to_owned()),
+        ..Faults::default()
+    });
+    let spec = f.harness.run_spec("echo never");
+    let (run, instance) = (spec.run_id, spec.instance_id.clone());
+    let error = backend.start_run(spec).await.expect_err("the pod is refused");
+    f.cluster.set_faults(Faults::default());
+    assert!(
+        openseat_exec::error::refused_before_start(&error),
+        "the start is marked as having made nothing: {error}"
+    );
+    assert!(
+        !f.layout.run_scratch(run).exists(),
+        "the run's directory is left"
+    );
+    assert!(
+        !f.layout.run_logs().join(instance.as_str()).exists(),
+        "the agent's log directory of the run is left"
+    );
+    no_pod_left(&f).await;
+}
+
 /// `run_was_started` is the row's (§7): `Some(false)` while `asked_at`
 /// is unset, so that a run whose Hub died before it asked the cluster is
 /// queued again (the runner removes it and starts it again, with the
