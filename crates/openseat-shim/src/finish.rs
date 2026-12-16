@@ -317,12 +317,21 @@ pub fn finish_shared(
 /// directory beneath the top gets [`SHARED_DIR_MODE`] (no set-group-id
 /// bit, which the tree rules refuse), the tree is checked by stage 2a's
 /// rules and limits and its regular files are listed with their sizes
-/// ([`walk::list_files`]), and then every regular file loses its write
+/// ([`walk::list_files`]); a symbolic link in it is refused, as the
+/// Hub refuses one in its copy; and then every regular file loses its write
 /// bits and gains the group's read bit. The Hub copies the tree out
 /// itself and compares what it read with the list. A tree that is
 /// refused is left as it is; the Hub removes it.
 pub fn finish_run_shared(tree: BorrowedFd<'_>, limits: Limits) -> Result<Done, Refusal> {
     beneath(tree, 1, &mut |dir, name, stat| {
+        // An output holds files and directories only: the Hub refuses a
+        // link in its copy, and it is refused here first, by its name.
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_symlink() {
+            return Err(Refusal::new(
+                crate::names::show(crate::names::os(name)),
+                "is a symbolic link, which an output may not hold",
+            ));
+        }
         if !is_dir(stat) {
             return Ok(false);
         }
@@ -404,9 +413,22 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn a_link_in_a_shared_run_output_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("index.html"), b"<p>hi</p>\n").unwrap();
+        std::os::unix::fs::symlink("/", out.join("root")).unwrap();
+        let top = open_tree(&out).unwrap();
+        let refusal = finish_run_shared(top.as_fd(), LIMITS).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::Content);
+        assert!(refusal.reason.contains("symbolic link"), "{}", refusal.reason);
+    }
+
     /// A run's output on a shared volume: directories the group's to
     /// enter and remove, files the group's to read and nobody's to
-    /// write, the files listed with their sizes; a pipe in it is refused
+    /// write, the files listed with their sizes; a link in it is refused
     /// naming it, and nothing a link points to is changed.
     #[test]
     fn a_shared_run_output_is_listed_and_made_the_groups_to_read() {
