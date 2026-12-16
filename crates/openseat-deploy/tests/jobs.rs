@@ -5421,7 +5421,11 @@ async fn a_run_left_by_a_member_of_another_node_is_taken_over_and_ends_here() {
 
     // Another node's process: its member lives, so it takes nothing.
     hub.deployer.set_member("node-2");
-    assert_eq!(hub.deployer.take_over_run(&going).await, None);
+    assert_eq!(
+        hub.deployer.take_over_run(&going).await,
+        openseat_deploy::TakeOver::Unknown,
+        "a member that lives keeps its run: asked again later"
+    );
     assert_eq!(hub.deployer.run(run.id).await.unwrap().node_id, "node-1");
 
     // The member is ended (declared gone, or it left with the run going).
@@ -5432,25 +5436,20 @@ async fn a_run_left_by_a_member_of_another_node_is_taken_over_and_ends_here() {
             .unwrap()
     );
     join_member_as(&hub.store.inner, "node-2", "other", false).await;
-    let moved = hub
-        .deployer
-        .take_over_run(&going)
-        .await
-        .expect("the run is taken over");
+    let openseat_deploy::TakeOver::Taken(moved) = hub.deployer.take_over_run(&going).await else {
+        panic!("the run is taken over");
+    };
     assert_eq!(moved.node_id, "node-2");
     assert_eq!(moved.state, RunState::Running);
     // A second take (a move whose answer was lost) finds it this
     // member's already.
-    assert_eq!(
-        hub.deployer
-            .take_over_run(&going)
-            .await
-            .map(|row| row.node_id),
-        Some("node-2".to_owned())
-    );
+    assert!(matches!(
+        hub.deployer.take_over_run(&going).await,
+        openseat_deploy::TakeOver::Taken(row) if row.node_id == "node-2"
+    ));
     let watching = {
         let deployer = hub.deployer.clone();
-        tokio::spawn(async move { deployer.watch_taken(moved).await })
+        tokio::spawn(async move { deployer.watch_taken(*moved).await })
     };
     hub.until("the run to be watched here", || async {
         hub.clock.advance(Duration::from_millis(500));

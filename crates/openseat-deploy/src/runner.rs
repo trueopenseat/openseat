@@ -1826,16 +1826,18 @@ impl<S: Store + 'static> Deployer<S> {
     /// Hub (pods; stage 6, piece 6.3-A, C34): the run is moved to this
     /// member on the condition that its row still names that member and
     /// that member is ended, and its pod's row passes with it (C75 (5)).
-    /// `Some` with the moved row; `None` when it was not moved (another
-    /// took it, it ended, its member lives, or the store did not say).
     /// The caller binds what the run needs, then watches it with
     /// [`Deployer::watch_taken`].
-    pub async fn take_over_run(&self, run: &Run) -> Option<Run> {
+    pub async fn take_over_run(&self, run: &Run) -> TakeOver {
         let (from, me) = (NodeId(run.node_id.clone()), NodeId(self.node_id()));
         if from == me || run.state != RunState::Running {
-            return None;
+            return TakeOver::No;
         }
-        self.move_to_me(run, &from, &me).await.flatten()
+        match self.move_to_me(run, &from, &me).await {
+            Some(Some(row)) => TakeOver::Taken(Box::new(row)),
+            Some(None) => TakeOver::No,
+            None => TakeOver::Unknown,
+        }
     }
 
     /// Watches a run this member took over ([`Deployer::take_over_run`])
@@ -5251,4 +5253,17 @@ mod log_pump_tests {
         joined.push_str(&String::from_utf8(pump.partial.clone()).unwrap());
         assert_eq!(joined, text);
     }
+}
+
+/// What [`Deployer::take_over_run`] came to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TakeOver {
+    /// The run is this member's now: the stored row.
+    Taken(Box<Run>),
+    /// It was not moved and will not be: another member took it, it
+    /// ended, or it was this member's already.
+    No,
+    /// It was not moved, and why is not known: its member still lives,
+    /// or the store did not say. Asking again later may move it.
+    Unknown,
 }

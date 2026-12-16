@@ -1465,14 +1465,24 @@ the member that holds it and the epoch the agent knows it by.
 *   A row of a live member is never taken. When a member is gone, a new
     member of the **same** node name takes its rows at once. A member of
     **another** node takes them only after the janitor has cleaned the
-    gone member, which gives its pods' rows to the member that cleaned
-    it. That member then adopts the instances among them and its
-    placement keeps them or stops the newest beyond the space's places,
-    with the event `space.over_limit`, as after a rejoin. Nothing is
-    kept or stopped by a timer of its own.
+    gone member: the cleaning gives the rows of its pods to the member
+    that cleaned it, under that member's node name, and that member
+    adopts exactly those instances. Its placement keeps them or stops the
+    newest beyond the space's places, with the event `space.over_limit`,
+    as after a rejoin. Nothing is kept or stopped by a timer of its own.
+    What cannot be adopted at once (a backend that does not list, a
+    database that does not answer) is tried again every 30 seconds; if
+    the cleaning member stops first, the next member of its node takes
+    the rows.
+*   The former holder is refused by an agent only once the new holder
+    has taken the row and reached the agent with its higher epoch, not at
+    the cleaning itself. Until then a connection the former Hub still has
+    open (if it still runs at all) goes on.
 *   A gone member's running run moves to the member that cleaned it,
     with its pod's row, in one transaction. Its Hub socket is bound
-    again and its new member watches its end.
+    again and its new member watches its end. A run that cannot be moved
+    then is offered again by the janitor before it would be recorded
+    lost; it is recorded lost only when it can no longer be moved.
 
 Not yet covered: the backend's `max_instances` and `max_memory` are
 counted by each Hub process on its own, so two replicas together can

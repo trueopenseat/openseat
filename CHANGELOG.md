@@ -22,15 +22,19 @@ See the status and the known limitations in the [README](./README.md).
   cleaning's transaction, on SQLite in the join that cleans); a live
   member's rows are never taken.
 - **The cleaner adopts what it was given, and its placement keeps or
-  stops it.** The janitor tells the Hub which members it cleaned; the
-  Hub adopts the instances of the backends that run elsewhere and gives
-  them their places at once, as at a rejoin: the newest beyond the
-  space's places are stopped with `space.over_limit`. Nothing is kept or
-  stopped by a clock of its own.
+  stops it.** The cleaning gives the gone member's pod rows to the
+  cleaner under the cleaner's node name and tells which; the Hub adopts
+  exactly those and gives them their places at once, as at a rejoin: the
+  newest beyond the space's places are stopped with `space.over_limit`.
+  What cannot be adopted at once is tried again every 30 seconds, and a
+  later member of the cleaner's node takes what the cleaner left.
+  Nothing is kept or stopped by a clock of its own.
 - **A gone member's running run on pods is taken over** by the member
   that cleaned it: the run's row and its pod's row move together, in one
   transaction and only from the member the run names; the run's Hub
-  socket is bound again and its end is watched by its new member.
+  socket is bound again and its end is watched by its new member. A run
+  that cannot be moved then is offered again before the janitor would
+  record it lost. A run is no longer moved from a member that drains.
 - **Not yet:** the backend's `max_instances` and `max_memory` are still
   counted by each Hub process, not from the rows under the database's
   lock (C37); several live replicas sharing the claims of user ids on the

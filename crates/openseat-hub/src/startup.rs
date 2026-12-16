@@ -1892,6 +1892,7 @@ async fn start_janitor(app: &App) {
     };
     if member.kind() == openseat_store::DatabaseKind::Postgres {
         let view: Arc<dyn openseat_deploy::janitor::MemberView> = member.clone();
+        let given = given_pods(app);
         openseat_deploy::janitor::start(
             &app.deployer,
             view,
@@ -1899,7 +1900,8 @@ async fn start_janitor(app: &App) {
                 node_timeout: app.config.cluster.node_timeout.as_std(),
                 run_grace: app.config.cluster.run_grace.as_std(),
             },
-            given_pods(app),
+            given.as_ref().map(|given| GivenPods::after_clean(given)),
+            given.as_ref().map(|given| GivenPods::before_lose(given)),
         );
         // The deployer keeps this closure, and the membership keeps the
         // deployer (its steps of a rejoin): a strong hold on the
@@ -1920,13 +1922,13 @@ async fn start_janitor(app: &App) {
 }
 
 /// What the janitor tells of the members it cleaned, where backends run
-/// their instances elsewhere (pods): the cleaning gave this member their
-/// pods' rows (C34), and this member adopts the instances among them,
-/// which its placement then keeps or stops, as a rejoin's; and it takes
-/// over their running runs on those backends, whose pods' rows pass with
-/// the runs (stage 6, piece 6.3-A). Nothing of the kind is kept by a
-/// clock of its own.
-fn given_pods(app: &App) -> Option<openseat_deploy::janitor::AfterClean> {
+/// their instances elsewhere (pods): the cleaning gave this member the
+/// rows of their pods (C34), and this member adopts those instances, which
+/// its placement then keeps or stops, as a rejoin's; and it takes over
+/// their running runs on those backends, whose pods' rows pass with the
+/// runs (stage 6, piece 6.3-A). What cannot be taken up at once is tried
+/// again until it is. Nothing of the kind is kept by a clock of its own.
+fn given_pods(app: &App) -> Option<Arc<GivenPods>> {
     let backends: Vec<String> = kinds::entries(&app.config)
         .into_iter()
         .filter(|entry| kinds::runs_elsewhere(entry))
@@ -1935,7 +1937,7 @@ fn given_pods(app: &App) -> Option<openseat_deploy::janitor::AfterClean> {
     if backends.is_empty() {
         return None;
     }
-    let given = Arc::new(GivenPods {
+    Some(Arc::new(GivenPods {
         dispatcher: app.dispatcher.clone(),
         deployer: app.deployer.clone(),
         store: app.store.clone(),
@@ -1947,22 +1949,15 @@ fn given_pods(app: &App) -> Option<openseat_deploy::janitor::AfterClean> {
             .collect(),
         backends,
         places: app.placing.is_some(),
-    });
-    let alone = Arc::new(tokio::sync::Mutex::new(()));
-    Some(Arc::new(
-        move |cleaned: Vec<openseat_store::model::NodeId>| {
-            let given = Arc::clone(&given);
-            let alone = Arc::clone(&alone);
-            tokio::spawn(async move {
-                // One taking up at a time: a second waits and finds what the
-                // first adopted known.
-                let _alone = alone.lock().await;
-                given.take_over_runs(&cleaned).await;
-                given.take_up(&cleaned).await;
-            });
-        },
-    ))
+        pending: std::sync::Mutex::new(HashSet::new()),
+        alone: tokio::sync::Mutex::new(()),
+        retrying: std::sync::atomic::AtomicBool::new(false),
+    }))
 }
+
+/// How long [`GivenPods`] waits before it tries again to take up what a
+/// cleaning gave and it could not take up.
+const GIVEN_AGAIN: Duration = Duration::from_secs(30);
 
 /// What [`given_pods`] takes up with.
 struct GivenPods {
@@ -1974,22 +1969,124 @@ struct GivenPods {
     /// The configured backends that run their instances elsewhere.
     backends: Vec<String>,
     places: bool,
+    /// The rows cleanings gave this member that are not taken up yet. A
+    /// row is taken up once its instance is adopted (or stopped), or once
+    /// no backend lists it as this member's any more. Should this process
+    /// end first, a later member of this node takes the rows: they carry
+    /// its name (C34).
+    pending: std::sync::Mutex<HashSet<InstanceId>>,
+    /// One taking up at a time: a second waits and finds what the first
+    /// adopted known.
+    alone: tokio::sync::Mutex<()>,
+    /// Whether a task tries again later.
+    retrying: std::sync::atomic::AtomicBool,
 }
 
 impl GivenPods {
+    /// What the janitor tells after each pass that cleaned members.
+    fn after_clean(this: &Arc<Self>) -> openseat_deploy::janitor::AfterClean {
+        let this = Arc::clone(this);
+        Arc::new(
+            move |cleaned: Vec<(openseat_store::model::NodeId, Vec<InstanceId>)>| {
+                let this = Arc::clone(&this);
+                tokio::spawn(async move {
+                    let members: Vec<_> = cleaned.iter().map(|(id, _)| id.clone()).collect();
+                    this.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(cleaned.into_iter().flat_map(|(_, given)| given));
+                    {
+                        let _alone = this.alone.lock().await;
+                        this.take_over_runs(&members).await;
+                    }
+                    Self::take_up_until_done(&this).await;
+                });
+            },
+        )
+    }
+
+    /// What the janitor asks before it records lost a run a member left
+    /// going: such a run on a backend that runs elsewhere is taken over,
+    /// as at its member's cleaning, since its pod goes on; while that
+    /// cannot be told, the run is left for a later pass. Any other run is
+    /// lost as before.
+    fn before_lose(this: &Arc<Self>) -> openseat_deploy::janitor::BeforeLose {
+        let this = Arc::clone(this);
+        Arc::new(move |run| {
+            let this = Arc::clone(&this);
+            Box::pin(async move {
+                use openseat_deploy::janitor::LeftRun;
+                match this.backend_of(&run).await {
+                    Ok(Some(name)) => match this.take_over(&run, &name).await {
+                        openseat_deploy::TakeOver::Taken(_) => LeftRun::TakenOver,
+                        // Ended or taken by another: the janitor's write is
+                        // conditioned on the row and changes nothing then.
+                        openseat_deploy::TakeOver::No => LeftRun::Lose,
+                        openseat_deploy::TakeOver::Unknown => LeftRun::Later,
+                    },
+                    Ok(None) => LeftRun::Lose,
+                    Err(()) => LeftRun::Later,
+                }
+            })
+        })
+    }
+
+    /// The backend among `backends` that `run` is on: `Ok(None)` for a
+    /// run of another backend, `Err` when the store did not say.
+    async fn backend_of(&self, run: &openseat_store::model::Run) -> Result<Option<String>, ()> {
+        let recorded = match self.store.run_backend(run.id).await {
+            Ok(None) => self.store.space_backend(run.space_id).await,
+            other => other,
+        };
+        match recorded {
+            Ok(Some(name)) if self.backends.contains(&name) => Ok(Some(name)),
+            Ok(_) => Ok(None),
+            Err(e) => {
+                tracing::warn!(run = %run.id, "the run's backend cannot be read: {e}");
+                Err(())
+            }
+        }
+    }
+
+    /// Moves `run` to this member, binds its Hub socket on `backend` and
+    /// watches its end here.
+    async fn take_over(
+        &self,
+        run: &openseat_store::model::Run,
+        backend: &str,
+    ) -> openseat_deploy::TakeOver {
+        let answer = self.deployer.take_over_run(run).await;
+        if let openseat_deploy::TakeOver::Taken(taken) = &answer {
+            if let (Some((_, sockets)), Some(instance)) = (
+                self.sockets.iter().find(|(n, _)| n == backend),
+                &taken.instance_id,
+            ) {
+                sockets
+                    .adopt_all(&[(taken.space_id, instance.clone(), taken.version_id)])
+                    .await;
+            }
+            tracing::info!(
+                run = %taken.id,
+                from = %run.node_id,
+                "a run of a member that is gone is taken over"
+            );
+            self.deployer.watch_taken((**taken).clone()).await;
+        }
+        answer
+    }
+
     /// Takes over the running runs of `cleaned` on the backends that run
-    /// elsewhere: each moves to this member with its pod's row (the run's
-    /// row says its member, and its pod's row passes with it, C34), then
-    /// its Hub socket is bound and its end is watched here. A run of
-    /// another backend is left to the rules of stage 5: its process went
-    /// with its member.
+    /// elsewhere. A run that cannot be taken over now is offered again by
+    /// the janitor before it would be lost ([`GivenPods::before_lose`]).
+    /// A run of another backend is left to the rules of stage 5: its
+    /// process went with its member.
     async fn take_over_runs(&self, cleaned: &[openseat_store::model::NodeId]) {
         let runs = match openseat_store::repo::RunRepo::list_unfinished_runs(&self.store).await {
             Ok(runs) => runs,
             Err(e) => {
                 tracing::warn!(
                     "the runs cannot be read, so the runs of the members that were cleaned are \
-                     not taken over now: {e}"
+                     taken over later: {e}"
                 );
                 return;
             }
@@ -2001,70 +2098,107 @@ impl GivenPods {
             {
                 continue;
             }
-            let recorded = match self.store.run_backend(run.id).await {
-                Ok(None) => self.store.space_backend(run.space_id).await,
-                other => other,
-            };
-            let name = match recorded {
-                Ok(Some(name)) if self.backends.contains(&name) => name,
-                Ok(_) => continue,
-                Err(e) => {
-                    tracing::warn!(run = %run.id, "the run's backend cannot be read: {e}");
-                    continue;
-                }
-            };
-            let Some(taken) = self.deployer.take_over_run(&run).await else {
-                continue;
-            };
-            if let (Some((_, sockets)), Some(instance)) = (
-                self.sockets.iter().find(|(n, _)| *n == name),
-                &taken.instance_id,
-            ) {
-                sockets
-                    .adopt_all(&[(taken.space_id, instance.clone(), taken.version_id)])
-                    .await;
+            if let Ok(Some(name)) = self.backend_of(&run).await {
+                self.take_over(&run, &name).await;
             }
-            tracing::info!(run = %taken.id, from = %run.node_id, "a run of a member that is gone is taken over");
-            self.deployer.watch_taken(taken).await;
         }
     }
 
-    /// Adopts what the backends list of this member and its dispatcher
-    /// does not know, after the cleaning of `cleaned`, and gives the
-    /// adopted their places at once.
-    async fn take_up(&self, cleaned: &[openseat_store::model::NodeId]) {
+    /// Takes up what is pending, and while anything is left, again after
+    /// [`GIVEN_AGAIN`], in one task at a time.
+    async fn take_up_until_done(this: &Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if !this.take_up().await || this.retrying.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = Arc::clone(this);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(GIVEN_AGAIN).await;
+                if this.take_up().await {
+                    continue;
+                }
+                this.retrying.store(false, Ordering::SeqCst);
+                // Given meanwhile, and missed by a caller that saw this
+                // task still trying.
+                if !this.left().is_empty() && !this.retrying.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                return;
+            }
+        });
+    }
+
+    fn left(&self) -> HashSet<InstanceId> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Adopts the pending rows that the backends list of this member and
+    /// its dispatcher does not know, and gives the adopted their places
+    /// at once. Whether anything is left to take up.
+    async fn take_up(&self) -> bool {
+        let _alone = self.alone.lock().await;
+        let ids = self.left();
+        if ids.is_empty() {
+            return false;
+        }
         let specs = match self.deployer.wanted_specs().await {
             Ok(specs) => specs,
             Err(e) => {
-                // The pods are this member's all the same: a later
-                // cleaning's call, or the next start, adopts them.
                 tracing::warn!(
                     "what the spaces should run cannot be read, so the pods of the members that \
-                     were cleaned are not adopted now: {}",
+                     were cleaned are adopted later: {}",
                     e.message
                 );
-                return;
+                return true;
             }
         };
         let report = self
             .dispatcher
-            .adopt_given(&self.backends, specs.wanted)
+            .adopt_given(&self.backends, specs.wanted, &ids)
             .await;
         for (name, why) in &report.held {
-            tracing::warn!(backend = %name, "the pods given by a cleaning cannot be listed: {why}");
+            tracing::warn!(
+                backend = %name,
+                "the pods given by a cleaning cannot be listed, and are adopted later: {why}"
+            );
         }
+        let done: HashSet<InstanceId> = if report.held.is_empty() {
+            // Every backend listed: what it did not list is not this
+            // member's to adopt (closed, or another's).
+            ids.clone()
+        } else {
+            report
+                .ready
+                .iter()
+                .chain(&report.starting)
+                .chain(&report.draining)
+                .chain(report.stopped.iter().map(|(id, _)| id))
+                .chain(&report.kept)
+                .cloned()
+                .collect()
+        };
+        let left = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|id| !done.contains(id));
+            pending.len()
+        };
         let adopted = report.ready.len() + report.starting.len() + report.draining.len();
         if adopted > 0 || !report.stopped.is_empty() {
             tracing::info!(
-                members = ?cleaned.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
                 adopted,
                 stopped = report.stopped.len(),
+                left,
                 "the pods of members that are gone were taken up"
             );
         }
         if self.places {
             crate::placement::compare_once(&self.dispatcher).await;
         }
+        left > 0
     }
 }
 
