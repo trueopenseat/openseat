@@ -41,7 +41,12 @@ The content namespace and the claims carry `helm.sh/resource-policy: keep`:
 `helm uninstall` leaves them (and so the data) in place. It runs no
 privileged pod, makes no `ClusterRole` and loads nothing on the nodes. The Hub's keys are not made by the chart: the Hub makes them at its
 first start on its own volume, or reads a secret you name
-(`hub.keys.existingSecret`).
+(`hub.keys.existingSecret`). The kubelet mounts a secret as a directory
+that others can write to (mode 3777 under `fsGroup`), whose files are
+symbolic links of mode 0440, and the Hub trusts no key there: an init
+container of the Hub's image copies the keys, as the Hub's user, into
+`/etc/openseat/keys/copy` on an emptyDir in memory (mode 0700, files 0400),
+which is `server.keys_dir`, mounted read-only in the Hub's container.
 
 ## Installing
 

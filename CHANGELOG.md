@@ -16,6 +16,12 @@ See the status and the known limitations in the [README](./README.md).
   that several replicas need. A Hub whose backends are all of the kind
   `kubernetes` makes those sockets only inside pods, one pod each, and is
   no longer refused for them; `check` says nothing of them either.
+- **The Hub starts with its keys from a secret.** With
+  `hub.keys.existingSecret` the Hub refused its keys and stopped: the
+  kubelet mounts a secret as a directory that others can write to, whose
+  files are symbolic links its group can read. An init container now copies
+  the keys, as the Hub's user, into a directory of mode 0700 in memory,
+  which is `server.keys_dir`; the Hub's container never mounts the secret.
 
 ### The `kubernetes` kind: Hub replicas as members (stage 6, piece 6.3-A, first part)
 
