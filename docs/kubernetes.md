@@ -1688,14 +1688,16 @@ a run is the waits for the Hub's probe of the admission rules and the
 runs of `check`.
 
 On that cluster the whole run, every stage, against a cluster that held
-nothing of it before, ended with `SUMMARY: 208 passed, 2 failed, 19
-skipped` in 21 minutes, twice, and left nothing behind (no namespace,
-volume, admission rule, directory in the export, node label or profile).
-Both failures are the one fault of "What is open" above: `openseat-hub
-check` does not say `ready` there, in the harness's own stage and in the
-first case of check-tests.sh. The skipped cases each print what they
-need: a second node, an image prepared for the case, a fault prepared by
-hand, or the Hub driven through a failure.
+nothing of it before, ended with `SUMMARY: 234 passed, 1 failed, 20
+skipped` in 25 minutes and left nothing behind (no namespace, volume,
+admission rule, directory in the export, node label or profile). The
+one failure was a case of the harness itself, which took the runs' log
+files for directories left; with it corrected, the stages `install`,
+`status`, `content`, `runs`, `succession` and `delete` ended with
+`SUMMARY: 45 passed, 0 failed, 1 skipped`. The skipped cases each
+print what they need: a second node, an image prepared for the case, a
+fault prepared by hand, the Hub driven through a failure, or a former
+Hub container that still runs after its pod was deleted by force.
 
 The workflow `kubernetes` (`.github/workflows/kubernetes.yml`) runs the
 script on a hosted machine when it is started by hand and once a week,
