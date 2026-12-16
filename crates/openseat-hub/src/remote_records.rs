@@ -3,6 +3,8 @@
 //! `member_pods`, and the proof that a holder is gone from the members'
 //! table.
 
+use std::sync::Arc;
+
 use openseat_exec::backend::BoxFuture;
 use openseat_exec::remote::records::{Holders, RemoteRecords};
 use openseat_store::HubStore;
@@ -71,21 +73,52 @@ impl RemoteRecords for StoreRecords {
     }
 }
 
+/// Whether this process's member still holds: read often, cheaply.
+pub type StillHolds = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// A holder is gone when the members' table has no row of it, or its row is
 /// ended (S5 C83): its instances may then be taken over.
+///
+/// Whether this process's own member still holds ([`Holders::holds`];
+/// piece 6.1-G) is the membership's word, given by
+/// [`StoreHolders::while_current`]: without it (a command, a test) it
+/// always holds.
 #[derive(Clone)]
-pub struct StoreHolders(pub HubStore);
+pub struct StoreHolders {
+    store: HubStore,
+    current: Option<StillHolds>,
+}
+
+impl StoreHolders {
+    pub fn new(store: HubStore) -> StoreHolders {
+        StoreHolders {
+            store,
+            current: None,
+        }
+    }
+
+    /// This process's member holds while `current` answers `true`.
+    #[must_use]
+    pub fn while_current(mut self, current: StillHolds) -> StoreHolders {
+        self.current = Some(current);
+        self
+    }
+}
 
 impl Holders for StoreHolders {
     fn is_gone<'a>(&'a self, member_id: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(async move {
             let id = NodeId(member_id.to_owned());
-            match self.0.member(&id).await {
+            match self.store.member(&id).await {
                 Ok(Some(m)) => m.ended_at.is_some(),
                 Ok(None) => true,
                 // Not known: not gone.
                 Err(_) => false,
             }
         })
+    }
+
+    fn holds(&self) -> bool {
+        self.current.as_ref().is_none_or(|current| current())
     }
 }

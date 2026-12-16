@@ -316,6 +316,20 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// Whether a `404`'s body is the API's `Status` saying that the pod
+/// `name` is not found: the reason `NotFound`, the kind `pods`, and the
+/// name where the body names one.
+fn pod_not_found(body: &[u8], name: &str) -> bool {
+    let Ok(status) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let details = &status["details"];
+    status["kind"] == "Status"
+        && status["reason"] == "NotFound"
+        && details["kind"] == "pods"
+        && details["name"].as_str().is_none_or(|named| named == name)
+}
+
 fn transport(what: &str, e: impl std::fmt::Display) -> ApiError {
     ApiError::Transport(format!("{what}: {e}"))
 }
@@ -670,16 +684,42 @@ impl ApiClient {
     }
 
     /// The pod of that name, or `None` when the API says there is none.
+    ///
+    /// "None" is positive evidence (C35, C71 (1)): only a `404` whose body
+    /// is the API's own `Status` with the reason `NotFound` for the kind
+    /// `pods` (and, where it names one, this pod's name). A bare `404`, as
+    /// a proxy in front of the API or a wrong path gives, is no answer.
     pub async fn get_pod(&self, name: &str) -> Result<Option<Value>, ApiError> {
         let target = format!("{}/{}", self.pods_path(), encode(name));
-        match self.object(Method::GET, &target, None).await {
-            Ok(pod) => Ok(Some(pod)),
-            Err(ApiError::Refused {
-                refusal: Refusal::NotFound,
-                ..
-            }) => Ok(None),
-            Err(e) => Err(e),
+        let (status, bytes) = self
+            .send(Method::GET, &target, None, self.cfg.max_object)
+            .await?;
+        if (200..300).contains(&status) {
+            return Ok(Some(
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| transport("the answer is not an object", e))?,
+            ));
         }
+        let error = ApiError::of_status(status, &bytes);
+        if status == 404 && pod_not_found(&bytes, name) {
+            return Ok(None);
+        }
+        Err(match error {
+            ApiError::Refused {
+                refusal: Refusal::NotFound,
+                status,
+                reason,
+                message,
+            } => ApiError::Refused {
+                refusal: Refusal::Other,
+                status,
+                reason,
+                message: format!(
+                    "a 404 that is not the API's word that the pod is not there: {message}"
+                ),
+            },
+            other => other,
+        })
     }
 
     /// Deletes the pod if its UID is `uid`. A pod that is not there is

@@ -58,7 +58,6 @@ pub const CHECK_HOLDER: &str = "check:";
 const TEMP_AGE: Duration = Duration::from_secs(600);
 
 /// The claims of one backend's `build_uids`.
-#[derive(Debug)]
 pub struct UidClaims {
     dir: PathBuf,
     first: u32,
@@ -68,7 +67,28 @@ pub struct UidClaims {
     taking: Mutex<BTreeSet<u32>>,
     /// The word of this handle in the holders' names of its checks.
     process: String,
+    /// Whether this process's member still holds (piece 6.1-G): set
+    /// once by the kind. No claim is taken, given back, refreshed or
+    /// collected while it answers `false`.
+    fence: std::sync::OnceLock<std::sync::Arc<dyn crate::remote::records::Holders>>,
 }
+
+impl std::fmt::Debug for UidClaims {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UidClaims")
+            .field("dir", &self.dir)
+            .field("first", &self.first)
+            .field("last", &self.last)
+            .field("process", &self.process)
+            .field("fenced_by_member", &self.fence.get().is_some())
+            .finish()
+    }
+}
+
+/// Why a claim was not taken: this process's member no longer holds.
+pub const FENCED: &str = "this Hub's member no longer holds (its membership is lost or its \
+                          heartbeat is past the fence's deadline): no claim of a user id is \
+                          changed";
 
 /// Whether a holder's name is a check's.
 pub fn is_check(holder: &str) -> bool {
@@ -178,7 +198,25 @@ impl UidClaims {
                 let _ = rustix::rand::getrandom(&mut random, rustix::rand::GetRandomFlags::empty());
                 format!("{:016x}", u64::from_ne_bytes(random))
             },
+            fence: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Changes of claims follow `holders`' word that this process's
+    /// member still holds ([`crate::remote::records::Holders::holds`]).
+    /// The first call counts; later ones change nothing.
+    pub fn fence_by(&self, holders: std::sync::Arc<dyn crate::remote::records::Holders>) {
+        let _ = self.fence.set(holders);
+    }
+
+    /// Whether this process may change claims now: no fence was set, or
+    /// its member still holds.
+    pub fn is_current(&self) -> bool {
+        self.fence.get().is_none_or(|holders| holders.holds())
+    }
+
+    fn fenced() -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, FENCED)
     }
 
     /// The holder's name of a check of this process.
@@ -257,6 +295,9 @@ impl UidClaims {
         if !self.contains(uid) {
             return Ok(None);
         }
+        if !self.is_current() {
+            return Err(UidClaims::fenced());
+        }
         // Marked before the claim is there: nothing sees a claim of this
         // process that it could take for one left behind.
         let fresh = lock(&self.taking).insert(uid);
@@ -279,10 +320,18 @@ impl UidClaims {
     /// seen that no pod runs as it (C18). `false` when the claim is
     /// another holder's, which stays.
     ///
-    /// **Not safe between two Hub processes** (release 1 runs one, and
-    /// the chart refuses more; `openseat-hub check` beside a running Hub
-    /// is a second process on the same claims). What is done, and what
-    /// stays open for piece 6.3:
+    /// **Between two Hub processes.** A former Hub that still runs beside
+    /// its successor (a pod deleted by force, piece 6.1-G) changes no
+    /// claim once its member no longer holds ([`UidClaims::fence_by`]):
+    /// that is closed for a succession, but for one window: the former
+    /// Hub learns that its member is gone at its next heartbeat (every
+    /// 5 s), and one whose heartbeat cannot reach the database holds by
+    /// its own clock until the fence's deadline (20 s after its last
+    /// heartbeat was sent). A successor that took over at once by the
+    /// pod proof can meet it in that window. Several
+    /// live replicas (release 3; `openseat-hub check` beside a running
+    /// Hub is a second process on the same claims too) are not closed by
+    /// that. What is done, and what stays open for piece 6.3:
     ///
     /// 1. The claim is opened, read, and looked at once more by its
     ///    name immediately before it is unlinked: the name must still be
@@ -310,6 +359,11 @@ impl UidClaims {
     pub async fn give(&self, uid: u32, holder: &str) -> io::Result<bool> {
         use std::io::Read;
         use std::os::unix::fs::MetadataExt;
+        // A former Hub beside its successor gives nothing back: the id
+        // may be the successor's again by now (piece 6.1-G).
+        if !self.is_current() {
+            return Ok(false);
+        }
         let (path, holder) = (self.path(uid), holder.to_owned());
         files::call(move || {
             let mut file = match std::fs::File::open(&path) {
@@ -353,6 +407,9 @@ impl UidClaims {
     /// the id is no longer this check's, and no pod may be made as it.
     pub async fn refresh_check(&self, uid: u32) -> io::Result<bool> {
         use std::io::Read;
+        if !self.is_current() {
+            return Ok(false);
+        }
         let (path, process) = (self.path(uid), self.process.clone());
         files::call(move || {
             let mut file = match std::fs::OpenOptions::new()
@@ -532,6 +589,69 @@ mod tests {
         assert_eq!(again.uid(), 170_000);
         // Outside the range nothing is taken.
         assert!(one.take_exactly(169_999, "x").await.unwrap().is_none());
+    }
+
+    /// A member's word that it still holds, switched by the test.
+    struct Holding(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl crate::remote::records::Holders for Holding {
+        fn is_gone<'a>(&'a self, _: &'a str) -> crate::backend::BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn holds(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// [6.1-G, M2] A former Hub beside its successor: once its member no
+    /// longer holds, it takes no claim (refused, as a start of a fenced
+    /// member is), gives none back and refreshes none, also its own; the
+    /// successor's claims stay. Holding again, it does all three.
+    #[tokio::test]
+    async fn a_fenced_process_changes_no_claim() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let holds = std::sync::Arc::new(AtomicBool::new(true));
+        let former = UidClaims::new(dir.path().join("claims"), (170_000, 170_002));
+        former.fence_by(std::sync::Arc::new(Holding(holds.clone())));
+        let successor = UidClaims::new(dir.path().join("claims"), (170_000, 170_002));
+        let check = former
+            .take_for_check("probes", &none())
+            .await
+            .unwrap()
+            .unwrap();
+        let check_uid = check.uid();
+        drop(check);
+        let mine = former.take("key-a", &none()).await.unwrap().unwrap();
+        let mine_uid = mine.uid();
+        drop(mine);
+        let theirs = successor.take("key-b", &none()).await.unwrap().unwrap();
+        let theirs_uid = theirs.uid();
+        drop(theirs);
+
+        holds.store(false, Ordering::SeqCst);
+        assert!(!former.is_current());
+        let refused = former.take("key-c", &none()).await.err().unwrap();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(refused.to_string().contains(FENCED));
+        assert!(former.take_exactly(170_002, "key-c").await.is_err());
+        assert!(!former.give(mine_uid, "key-a").await.unwrap());
+        assert!(!former.give(theirs_uid, "key-b").await.unwrap());
+        assert!(!former.refresh_check(check_uid).await.unwrap());
+        let held: Vec<u32> = successor
+            .claims()
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| c.uid)
+            .collect();
+        assert_eq!(held, vec![check_uid, mine_uid, theirs_uid]);
+
+        // A handle without a fence (one Hub, no membership) is never fenced.
+        assert!(successor.is_current());
+        holds.store(true, Ordering::SeqCst);
+        assert!(former.refresh_check(check_uid).await.unwrap());
+        assert!(former.give(mine_uid, "key-a").await.unwrap());
     }
 
     /// Every id held: the next taking has none, from either process.

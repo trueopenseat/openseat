@@ -708,12 +708,15 @@ impl Ctx<'_> {
 
     /// The claims of this backend's build ids.
     pub(super) fn claims(&self) -> &super::uids::UidClaims {
-        self.work.claims.get_or_init(|| {
+        let claims = self.work.claims.get_or_init(|| {
             Arc::new(super::uids::UidClaims::new(
                 self.layout.data_dir().join(super::build::RECORDS_DIR),
                 self.work.build_uids,
             ))
-        })
+        });
+        // Changes follow this member's hold (piece 6.1-G); set once.
+        claims.fence_by(self.remote.holders().clone());
+        claims
     }
 
     /// Whether builds take their user ids by claims here: on a cluster,

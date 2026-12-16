@@ -50,6 +50,7 @@ async fn join(
             lock,
             wait: Duration::ZERO,
             layout: Layout::new(root.join("data"), root.join(format!("run-{name}"))),
+            pods: openseat_hub::membership::PodFacts::default(),
         },
     )
     .await

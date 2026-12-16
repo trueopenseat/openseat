@@ -658,6 +658,11 @@ impl Remote {
         &self.sh.records
     }
 
+    /// Who judges the holders, this process's own member among them.
+    pub fn holders(&self) -> &Arc<dyn Holders> {
+        &self.sh.holders
+    }
+
     pub fn cluster(&self) -> &Arc<dyn Cluster> {
         &self.sh.cluster
     }
