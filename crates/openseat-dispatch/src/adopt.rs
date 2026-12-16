@@ -248,10 +248,12 @@ impl Dispatcher {
         report
     }
 
-    /// Adopts, while the Hub runs, the instances that `backends` list now
-    /// and this node did not know: those that became this node's without
-    /// a start of its own, as the pods a gone member left once its
-    /// cleaning gave their rows to this node (stage 6, piece 6.3-A, C34).
+    /// Adopts, while the Hub runs, the instances among `given` that
+    /// `backends` list now and this node did not know: the pods a gone
+    /// member left once its cleaning gave their rows to this node (stage
+    /// 6, piece 6.3-A, C34). Nothing else listed is adopted, so that an
+    /// instance this node removed while its pod still ends, or one a start
+    /// makes meanwhile, is not taken for a given one.
     /// They are taken over as [`Dispatcher::adopt`] takes them, against
     /// what each space wants in `wanted` (or, for a space not in it, what
     /// it wants now here), and are given their places by the next
@@ -263,6 +265,7 @@ impl Dispatcher {
         &self,
         backends: &[String],
         wanted: Vec<(SpaceId, WantedSpec)>,
+        given: &HashSet<openseat_types::id::InstanceId>,
     ) -> AdoptionReport {
         let mut report = AdoptionReport::default();
         let wanted: HashMap<SpaceId, Arc<WantedSpec>> = wanted
@@ -288,7 +291,8 @@ impl Dispatcher {
                     listed
                         .into_iter()
                         .filter(|l| {
-                            !known.contains(&l.instance.instance_id)
+                            given.contains(&l.instance.instance_id)
+                                && !known.contains(&l.instance.instance_id)
                                 && !held.contains(&l.instance.instance_id)
                         })
                         .collect::<Vec<_>>(),

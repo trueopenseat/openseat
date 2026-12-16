@@ -17,6 +17,7 @@ use openseat_types::id::{ContentSessionId, InstanceId, UserId};
 use openseat_types::ports::{ClaimReason, Claimed, PlaceLimits, Placement};
 use openseat_types::settings::Identity;
 use openseat_types::units;
+use std::collections::HashSet;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
@@ -895,7 +896,11 @@ async fn instances_given_to_a_running_node_are_kept_or_stopped_by_their_places()
     let newer = given(&h, &app, "h1", i64::MAX / 2);
     let elsewhere = service(2);
     let lone = given(&h, &elsewhere, "e1", 1_700_000_000_000);
+    // Listed too, and not given: an instance of this node that it removed
+    // while its pod ends, or one a start makes now. It is not adopted.
+    let stray = given(&h, &app, "h1", 5);
     let backend = app.spec("h1").backend.clone();
+    let ids: HashSet<InstanceId> = [&older, &newer, &lone].into_iter().cloned().collect();
     let report =
         h.d.adopt_given(
             std::slice::from_ref(&backend),
@@ -903,6 +908,7 @@ async fn instances_given_to_a_running_node_are_kept_or_stopped_by_their_places()
                 (app.space, app.spec("h1")),
                 (elsewhere.space, elsewhere.spec("e1")),
             ],
+            &ids,
         )
         .await;
     h.settle().await;
@@ -930,9 +936,10 @@ async fn instances_given_to_a_running_node_are_kept_or_stopped_by_their_places()
     h.run(secs(3)).await;
     let live: Vec<InstanceId> = h.live(app.space).into_iter().map(|i| i.id).collect();
     assert!(live.contains(&own) && live.contains(&older) && !live.contains(&newer));
+    assert!(!live.contains(&stray), "what was not given is not adopted");
     // Given again (a second cleaning's call): nothing is adopted twice.
     let again =
-        h.d.adopt_given(&[backend], vec![(app.space, app.spec("h1"))])
+        h.d.adopt_given(&[backend], vec![(app.space, app.spec("h1"))], &ids)
             .await;
     assert!(again.ready.is_empty() && again.starting.is_empty() && again.stopped.is_empty());
     drop(lease);
