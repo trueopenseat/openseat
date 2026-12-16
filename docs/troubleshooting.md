@@ -1416,7 +1416,8 @@ and says what was found:
     locks, and writable.
 *   `sockets`: the instances' sockets would be on the data directory's
     network file system. Keep the runtime directory on the node's own
-    machine.
+    machine. A Hub whose backends are all of the kind `kubernetes` is
+    not checked for this: its sockets are made inside pods.
 *   `runtime directory`: the directory of the lock `member.lock` is
     inside the data directory, and the data directory is a network
     mount or a node of another name uses it. Set

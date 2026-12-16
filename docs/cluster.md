@@ -573,7 +573,7 @@ secrets.
 | Check | What is refused |
 | --- | --- |
 | `mount options` | A network file system mounted with `soft` or `softerr`, with `nolock`, with `local_lock` other than `none`, or read-only. |
-| `sockets` | The instances' sockets on the data directory's network file system. A socket belongs to one machine. |
+| `sockets` | The instances' sockets on the data directory's network file system. A socket belongs to one machine. Not made for a Hub whose backends are all of the kind `kubernetes`: their sockets are made and used inside one pod each. |
 | `runtime directory` | The lock's directory inside the data directory, when that directory is a network mount or when a node of another name uses it. Set [`node.runtime_dir`](./configuration.md#node) to a directory on the node's own machine. |
 | `write and sync` | The member's file cannot be written and synced under `members/` in the data directory, or the directory does not answer within 5 s. |
 | `root is root` | The helper, as root, cannot do in the data directory what the Hub needs of it: make a directory, give it to a space's user and to an id that has no account, write into it again, take it back, and put a tree and a file in place without replacing anything. It tries all of that in a directory of its own under `probes/` and removes it. Only where a backend of the kind `systemd` is configured. A helper that answers that it is busy is asked again, five times at most, 2 s apart. Only a step of the trial that failed refuses the node; a helper that stays busy, or a fault of the helper itself, is a warning that the trial was not made. |

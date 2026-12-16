@@ -8,6 +8,15 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: what the cluster run of 6.3-A, 6.3-B and 6.3-C found
+
+- **The chart's Hub on PostgreSQL started.** The check of the data
+  directory `sockets` refused it on the NFS volume, and on PostgreSQL a
+  refused check stops the start: no replica could run on the database
+  that several replicas need. A Hub whose backends are all of the kind
+  `kubernetes` makes those sockets only inside pods, one pod each, and is
+  no longer refused for them; `check` says nothing of them either.
+
 ### The `kubernetes` kind: Hub replicas as members (stage 6, piece 6.3-A, first part)
 
 - **A take of a pod's row names the holder it read.** A member takes a

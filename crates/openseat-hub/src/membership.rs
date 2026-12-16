@@ -1034,6 +1034,9 @@ impl Membership {
         membership
             .shared
             .set_helper(crate::shared::helper_socket(config));
+        membership
+            .shared
+            .set_sockets_at(crate::shared::SocketsAt::of(config));
         *locked(&membership.joined_as) = Some(membership.note_case(&case, &by_pod));
         // On SQLite no heartbeat is written and nobody judges the one
         // member: nothing runs every five seconds.
