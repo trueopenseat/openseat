@@ -7,13 +7,31 @@
 use crate::backend::BoxFuture;
 use openseat_types::error::Result;
 use openseat_types::id::InstanceId;
-use openseat_types::remote::{MemberPod, RemoteChange, RemoteInstance};
+use openseat_types::remote::{Inserted, MemberPod, RemoteChange, RemoteInstance, Room};
 
 /// The rows of `remote_instances` and `member_pods`.
 pub trait RemoteRecords: Send + Sync + 'static {
     /// Records an instance before its pod is made; `false` if the id is
     /// stored.
     fn insert<'a>(&'a self, row: &'a RemoteInstance) -> BoxFuture<'a, Result<bool>>;
+    /// As [`RemoteRecords::insert`], counted against the backend's limits
+    /// in the same step (stage 6, C37): the backend's open rows of every
+    /// member, with their memory. Records that count nothing insert as
+    /// [`RemoteRecords::insert`] does.
+    fn insert_counted<'a>(
+        &'a self,
+        row: &'a RemoteInstance,
+        room: &'a Room,
+    ) -> BoxFuture<'a, Result<Inserted>> {
+        let _ = room;
+        Box::pin(async move {
+            Ok(if self.insert(row).await? {
+                Inserted::Stored
+            } else {
+                Inserted::Exists
+            })
+        })
+    }
     fn get<'a>(&'a self, id: &'a InstanceId) -> BoxFuture<'a, Result<Option<RemoteInstance>>>;
     /// Every row of the backend (of every backend with `None`), the open
     /// ones only with `open_only`, whichever member holds it. A listed
@@ -102,6 +120,8 @@ mod mem {
     #[derive(Default)]
     struct Inner {
         rows: BTreeMap<String, RemoteInstance>,
+        /// The memory each counted row was inserted with (C37).
+        memory: BTreeMap<String, u64>,
         pods: BTreeMap<String, MemberPod>,
         unreadable: bool,
         unlistable: bool,
@@ -192,6 +212,39 @@ mod mem {
                 }
                 g.rows.insert(key, row.clone());
                 Ok(true)
+            })
+        }
+
+        fn insert_counted<'a>(
+            &'a self,
+            row: &'a RemoteInstance,
+            room: &'a Room,
+        ) -> BoxFuture<'a, Result<Inserted>> {
+            Box::pin(async move {
+                let mut g = self.lock();
+                let key = row.id.to_string();
+                if g.rows.contains_key(&key) {
+                    return Ok(Inserted::Exists);
+                }
+                let open: Vec<&RemoteInstance> = g
+                    .rows
+                    .values()
+                    .filter(|r| r.backend == row.backend && r.state != RemoteState::Closed)
+                    .collect();
+                let used: u64 = open
+                    .iter()
+                    .map(|r| g.memory.get(&r.id.to_string()).copied().unwrap_or(0))
+                    .sum();
+                if open.len() >= room.max_instances as usize
+                    || room
+                        .max_memory
+                        .is_some_and(|max| used.saturating_add(room.memory) > max)
+                {
+                    return Ok(Inserted::Full);
+                }
+                g.memory.insert(key.clone(), room.memory);
+                g.rows.insert(key, row.clone());
+                Ok(Inserted::Stored)
             })
         }
 

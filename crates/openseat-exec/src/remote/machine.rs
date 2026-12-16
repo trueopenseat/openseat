@@ -23,7 +23,9 @@ use openseat_agent::proto;
 use openseat_types::api::hub_socket::HUB_SOCKET_ENV;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::InstanceId;
-use openseat_types::remote::{RemoteChange, RemoteInstance, RemoteKind, RemoteState};
+use openseat_types::remote::{
+    Inserted, RemoteChange, RemoteInstance, RemoteKind, RemoteState, Room,
+};
 use openseat_types::spec::{InstanceMetadata, InstanceSpec};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -155,11 +157,22 @@ pub fn without_volume_paths(message: &str, data_dir: &std::path::Path) -> String
     out
 }
 
+/// A backend's limits, as [`RemoteConfig::room`] counts them (C37).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomLimits {
+    pub max_instances: u32,
+    pub max_memory: Option<u64>,
+}
+
 /// What the machine is configured with. The defaults are those of a real
 /// cluster; tests shorten the waits.
 #[derive(Clone, Debug)]
 pub struct RemoteConfig {
     pub backend: String,
+    /// The backend's `max_instances` and `max_memory`, counted from the
+    /// rows of every Hub process when a row is inserted (stage 6, C37).
+    /// `None` counts nothing here (the host-pod kind of the tests).
+    pub room: Option<RoomLimits>,
     pub installation: String,
     pub member_id: String,
     pub owner_name: String,
@@ -328,6 +341,7 @@ impl RemoteConfig {
     pub fn new(backend: &str, installation: &str, member_id: &str, owner_name: &str) -> Self {
         RemoteConfig {
             backend: backend.to_owned(),
+            room: None,
             installation: installation.to_owned(),
             member_id: member_id.to_owned(),
             owner_name: owner_name.to_owned(),
@@ -2604,12 +2618,48 @@ impl Remote {
         };
         // Said before it is written, as a take is (see `written`).
         lock(&sh.written).insert(id.to_string());
-        if !sh.records.insert(&row).await? {
-            lock(&sh.written).remove(id.as_str());
-            return Err(Error::new(
-                ErrorCode::InstanceExitedAtStart,
-                format!("instance {id} exists: an id is used once"),
-            ));
+        let inserted = match sh.cfg.room {
+            Some(limits) => {
+                // What the pod takes: its containers' limits, the agent's
+                // included (C25, C50).
+                let room = Room {
+                    max_instances: limits.max_instances,
+                    max_memory: limits.max_memory,
+                    memory: plan.content.as_ref().map_or(0, |c| {
+                        c.memory_bytes
+                            .saturating_add(crate::kubernetes::pod::AGENT_MEMORY_BYTES)
+                    }),
+                };
+                sh.records.insert_counted(&row, &room).await?
+            }
+            None => {
+                if sh.records.insert(&row).await? {
+                    Inserted::Stored
+                } else {
+                    Inserted::Exists
+                }
+            }
+        };
+        match inserted {
+            Inserted::Stored => {}
+            Inserted::Exists => {
+                lock(&sh.written).remove(id.as_str());
+                return Err(Error::new(
+                    ErrorCode::InstanceExitedAtStart,
+                    format!("instance {id} exists: an id is used once"),
+                ));
+            }
+            Inserted::Full => {
+                lock(&sh.written).remove(id.as_str());
+                return Err(Error::new(
+                    ErrorCode::NodeAtCapacity,
+                    format!(
+                        "the backend `{}` has no room: its open pods, counted for every Hub \
+                         process, reach its `max_instances` or `max_memory`",
+                        sh.cfg.backend
+                    ),
+                ));
+            }
         }
         *recorded = true;
         let _starting = Starting::new(sh, &id);

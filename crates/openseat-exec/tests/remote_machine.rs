@@ -11,7 +11,7 @@ use openseat_exec::conformance::{ready_check, wait_ready};
 use openseat_exec::remote::authority::{AuthorityKey, AuthoritySet, HubCertSpec};
 use openseat_exec::remote::cluster::{PodFailure, Sent, pod_name};
 use openseat_exec::remote::link::{AgentLink, LinkError, LinkParams, backoff, error_code};
-use openseat_exec::remote::machine::{CrashPoint, SweepGate, reason};
+use openseat_exec::remote::machine::{CrashPoint, RemoteConfig, RoomLimits, SweepGate, reason};
 use openseat_exec::remote::records::{Holders, MemRecords, OnlyMember, RemoteRecords};
 use openseat_exec::remote::rotation::{
     AuthorityStore, Options, Rotation, RotationError, not_only, unconfirmed_connection,
@@ -217,6 +217,41 @@ async fn a_live_member_of_another_node_takes_a_gone_members_rows_only_once_they_
     assert!(taken.owner_epoch > was.owner_epoch);
     wait_ready(&other, &i, READY).await;
     other.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
+/// [6.3-A, C37] Two Hub processes of one backend count its `max_instances`
+/// from the rows of both: once the open rows of both reach it, a start in
+/// either is refused with `node.at_capacity` and makes no pod and no row.
+/// A row that closes gives its room back to whichever process starts next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_backends_limit_counts_the_rows_of_every_hub_process() {
+    let f = fixture!();
+    let room = |c: &mut RemoteConfig| {
+        c.room = Some(RoomLimits {
+            max_instances: 2,
+            max_memory: None,
+        });
+    };
+    let a = f.backend_over(Arc::new(f.records.clone()), Arc::new(NoneGone), room);
+    let b = f.backend_over(Arc::new(f.records.clone()), Arc::new(NoneGone), room);
+    let first = started(&f, &a).await;
+    let _second = started(&f, &b).await;
+    for (who, backend) in [("a", &a), ("b", &b)] {
+        let refused = backend
+            .start(f.harness.spec(&[]))
+            .await
+            .expect_err("a third start");
+        assert_eq!(refused.code, ErrorCode::NodeAtCapacity, "{who}: {refused}");
+    }
+    assert_eq!(open_rows(&f).len(), 2, "no row for a refused start");
+    assert_eq!(f.cluster.pods().len(), 2, "and no pod");
+    a.stop(&first, Duration::from_secs(5)).await.unwrap();
+    until(READY, "the stopped row closes", || async {
+        open_rows(&f).len() == 1
+    })
+    .await;
+    let _third = started(&f, &b).await;
+    assert_eq!(open_rows(&f).len(), 2);
 }
 
 /// [6.3-A, C32, C34] A row the cleaning gave is taken at its first use even

@@ -1,10 +1,11 @@
 //! `remote_instances` and `member_pods` (stage 6, piece 6.1-B; §6, C32,
 //! C33).
 
-use super::tx::End;
+use super::tx::{End, Tx, TxResult};
 use super::{PgStore, get, parsed, parsed_opt, sql, word};
 use crate::model::{
-    MemberPod, Millis, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep,
+    Inserted, MemberPod, Millis, RemoteChange, RemoteInstance, RemoteKind, RemoteState,
+    RemoteSweep, Room,
 };
 use crate::repo::{RemoteRepo, StoreResult};
 use openseat_types::id::InstanceId;
@@ -76,56 +77,118 @@ fn highest_from(row: &PgRow) -> StoreResult<i64> {
     get(row, "highest")
 }
 
+/// Inserts `row` in `tx`; whether it was stored (`false`: the id is).
+async fn insert_row(tx: &mut Tx<'_>, row: &RemoteInstance) -> TxResult<bool> {
+    Ok(tx
+        .execute(
+            sql(
+                "INSERT INTO remote_instances (id, backend, member_id, owner_name,
+                    owner_epoch, kind, space_id, version_id, spec_hash, run_id,
+                    bound_user_id, uid, nonce, state, started_at, asked_at, pod_uid,
+                    address, cert_fingerprint, image_id, trusted, authority, exit_code,
+                    exit_reason, ended_at, finish, reason, reason_detail, sent_pod)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+                    $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
+                    $28, $29)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(row.id.to_string())
+            .bind(&row.backend)
+            .bind(&row.member_id)
+            .bind(&row.owner_name)
+            .bind(row.owner_epoch)
+            .bind(row.kind.as_str())
+            .bind(row.space_id.to_string())
+            .bind(row.version_id.to_string())
+            .bind(&row.spec_hash)
+            .bind(row.run_id.as_ref().map(ToString::to_string))
+            .bind(row.bound_user_id.as_ref().map(ToString::to_string))
+            .bind(row.uid)
+            .bind(&row.nonce)
+            .bind(row.state.as_str())
+            .bind(row.started_at)
+            .bind(row.asked_at)
+            .bind(&row.pod_uid)
+            .bind(&row.address)
+            .bind(&row.cert_fingerprint)
+            .bind(&row.image_id)
+            .bind(row.trusted.join(","))
+            .bind(&row.authority)
+            .bind(row.exit_code)
+            .bind(&row.exit_reason)
+            .bind(row.ended_at)
+            .bind(&row.finish)
+            .bind(&row.reason)
+            .bind(&row.reason_detail)
+            .bind(&row.sent_pod),
+        )
+        .await?
+        > 0)
+}
+
+/// The space's row, shared (C37's first lock): a space that goes waits.
+pub(crate) const SHARE_SPACE: &str = "SELECT 1 AS found FROM spaces WHERE id = $1 FOR SHARE";
+/// The space's placement row, when there is one (C37's second lock):
+/// none is made here.
+const LOCK_PLACEMENT_IF_ANY: &str =
+    "SELECT space_id FROM space_placement WHERE space_id = $1 FOR UPDATE";
+/// The backend's record (C37's last lock), made if absent.
+const PLACE_CAPACITY: &str = "INSERT INTO remote_capacity (backend) VALUES ($1)
+    ON CONFLICT (backend) DO NOTHING";
+pub(crate) const LOCK_CAPACITY: &str =
+    "SELECT backend FROM remote_capacity WHERE backend = $1 FOR UPDATE";
+/// The backend's open rows and their memory.
+const COUNT_OPEN: &str = "SELECT count(*) AS n, COALESCE(sum(m.memory), 0)::bigint AS memory
+    FROM remote_instances r LEFT JOIN remote_room m ON m.id = r.id
+    WHERE r.backend = $1 AND r.state <> 'closed'";
+const INSERT_ROOM: &str = "INSERT INTO remote_room (id, memory) VALUES ($1, $2)
+    ON CONFLICT (id) DO NOTHING";
+
 impl RemoteRepo for PgStore {
     async fn insert_remote_instance(&self, row: &RemoteInstance) -> StoreResult<bool> {
         // Kind R: an insert on the unique key.
         with_retry!(self, "insert_remote_instance", |tx| {
-            let stored = tx
-                .execute(
-                    sql(
-                        "INSERT INTO remote_instances (id, backend, member_id, owner_name,
-                            owner_epoch, kind, space_id, version_id, spec_hash, run_id,
-                            bound_user_id, uid, nonce, state, started_at, asked_at, pod_uid,
-                            address, cert_fingerprint, image_id, trusted, authority, exit_code,
-                            exit_reason, ended_at, finish, reason, reason_detail, sent_pod)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                            $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27,
-                            $28, $29)
-                         ON CONFLICT (id) DO NOTHING",
-                    )
-                    .bind(row.id.to_string())
-                    .bind(&row.backend)
-                    .bind(&row.member_id)
-                    .bind(&row.owner_name)
-                    .bind(row.owner_epoch)
-                    .bind(row.kind.as_str())
-                    .bind(row.space_id.to_string())
-                    .bind(row.version_id.to_string())
-                    .bind(&row.spec_hash)
-                    .bind(row.run_id.as_ref().map(ToString::to_string))
-                    .bind(row.bound_user_id.as_ref().map(ToString::to_string))
-                    .bind(row.uid)
-                    .bind(&row.nonce)
-                    .bind(row.state.as_str())
-                    .bind(row.started_at)
-                    .bind(row.asked_at)
-                    .bind(&row.pod_uid)
-                    .bind(&row.address)
-                    .bind(&row.cert_fingerprint)
-                    .bind(&row.image_id)
-                    .bind(row.trusted.join(","))
-                    .bind(&row.authority)
-                    .bind(row.exit_code)
-                    .bind(&row.exit_reason)
-                    .bind(row.ended_at)
-                    .bind(&row.finish)
-                    .bind(&row.reason)
-                    .bind(&row.reason_detail)
-                    .bind(&row.sent_pod),
-                )
-                .await?
-                > 0;
+            let stored = insert_row(tx, row).await?;
             Ok(End::Commit(stored))
+        })
+    }
+
+    async fn insert_counted_remote_instance(
+        &self,
+        row: &RemoteInstance,
+        room: &Room,
+    ) -> StoreResult<Inserted> {
+        let space = row.space_id.to_string();
+        let memory = i64::try_from(room.memory).unwrap_or(i64::MAX);
+        with_retry!(self, "insert_counted_remote_instance", |tx| {
+            // The one order of C37: space, placement row, backend record.
+            tx.all(sql(SHARE_SPACE).bind(&space), |_| Ok(())).await?;
+            tx.all(sql(LOCK_PLACEMENT_IF_ANY).bind(&space), |_| Ok(()))
+                .await?;
+            tx.execute(sql(PLACE_CAPACITY).bind(&row.backend)).await?;
+            tx.all(sql(LOCK_CAPACITY).bind(&row.backend), |_| Ok(()))
+                .await?;
+            let (open, used) = tx
+                .one(sql(COUNT_OPEN).bind(&row.backend), |r| {
+                    Ok((get::<i64, _>(r, "n")?, get::<i64, _>(r, "memory")?))
+                })
+                .await?;
+            let over_count = open >= i64::from(room.max_instances);
+            let over_memory = room.max_memory.is_some_and(|max| {
+                u64::try_from(used.max(0))
+                    .unwrap_or(0)
+                    .saturating_add(room.memory)
+                    > max
+            });
+            if over_count || over_memory {
+                return Ok(End::Rollback(Inserted::Full));
+            }
+            if !insert_row(tx, row).await? {
+                return Ok(End::Rollback(Inserted::Exists));
+            }
+            tx.execute(sql(INSERT_ROOM).bind(row.id.to_string()).bind(memory))
+                .await?;
+            Ok(End::Commit(Inserted::Stored))
         })
     }
 
@@ -303,6 +366,12 @@ impl RemoteRepo for PgStore {
                     .bind(ended_before),
                 )
                 .await?;
+            // What a closed row was counted with counts no more (C37).
+            tx.execute(sql(
+                "DELETE FROM remote_room WHERE NOT EXISTS (SELECT 1
+                    FROM remote_instances r WHERE r.id = remote_room.id AND r.state <> 'closed')",
+            ))
+            .await?;
             Ok(End::Commit(gone))
         })
     }

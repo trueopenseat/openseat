@@ -2522,5 +2522,5 @@ pub enum NotifySealed {
 // `openseat_types::remote`, which the backend crate shares.
 
 pub use openseat_types::remote::{
-    MemberPod, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep,
+    Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep, Room,
 };

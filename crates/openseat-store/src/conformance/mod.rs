@@ -562,6 +562,11 @@ where
     .await;
     boxed(remote::a_take_names_the_holder_it_takes_from, &open().await).await;
     boxed(
+        remote::a_counted_insert_keeps_within_the_backends_limits,
+        &open().await,
+    )
+    .await;
+    boxed(
         remote::rows_are_listed_and_ended_rows_go_by_age,
         &open().await,
     )

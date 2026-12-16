@@ -353,6 +353,15 @@ fn kubernetes(
             .as_millis(),
     );
     cfg.sweep_start = parts.sweeps.get(name).cloned().unwrap_or_default();
+    // Counted from the rows of every Hub process (C37). A `kubernetes`
+    // entry requires both limits; one without them counts here nothing,
+    // as its own budget does not either.
+    if let Some(max_instances) = entry.max_instances {
+        cfg.room = Some(crate::remote::machine::RoomLimits {
+            max_instances,
+            max_memory: entry.max_memory.map(|m| m.as_bytes()),
+        });
+    }
     let creds = HubCredentials::new(
         parts.authorities.clone(),
         &parts.member_id,

@@ -943,8 +943,9 @@ the newest of the rest (`space.over_limit`). A running run there is
 taken over by the same member, and its end is recorded there; the
 janitor records it lost only when it cannot be moved. A new member of the gone member's own node name takes
 its rows at once, without waiting for the cleaning. The backend's
-`max_instances` and `max_memory` are still counted by each member on its
-own: see [the Kubernetes guide](./kubernetes.md#several-hub-replicas).
+`max_instances` and `max_memory` are counted from the pods' rows of every
+member, in the transaction that writes a new pod's row: see [the
+Kubernetes guide](./kubernetes.md#several-hub-replicas).
 
 ## The moving deadline of a run
 

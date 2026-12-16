@@ -567,3 +567,92 @@ pub async fn a_backend_s_sweep_is_one_row<S: Store>(store: &S) {
     // Another backend's row is its own.
     assert_eq!(store.remote_sweep("k2").await.unwrap(), None);
 }
+
+/// [6.3-A, C37] A counted insert keeps the backend within its limits: its
+/// open rows of every member and kind, and their memory. A closed row
+/// counts nothing, nor does another backend's; an id is used once.
+pub async fn a_counted_insert_keeps_within_the_backends_limits<S: Store>(store: &S) {
+    use crate::model::{Inserted, Room};
+    let room = |memory: u64| Room {
+        max_instances: 2,
+        max_memory: Some(250),
+        memory,
+    };
+    let on = |member: &str| {
+        let mut row = instance(member, 3);
+        row.backend = "counted".to_owned();
+        row
+    };
+    let first = on("member-a");
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&first, &room(100))
+            .await
+            .unwrap(),
+        Inserted::Stored
+    );
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&first, &room(100))
+            .await
+            .unwrap(),
+        Inserted::Exists
+    );
+    // Over the memory: 100 + 200 > 250.
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&on("member-b"), &room(200))
+            .await
+            .unwrap(),
+        Inserted::Full
+    );
+    let second = on("member-b");
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&second, &room(100))
+            .await
+            .unwrap(),
+        Inserted::Stored
+    );
+    // Over the count, though the memory fits.
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&on("member-c"), &room(0))
+            .await
+            .unwrap(),
+        Inserted::Full
+    );
+    // Another backend's rows are not counted.
+    let mut elsewhere = on("member-c");
+    elsewhere.backend = "other".to_owned();
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&elsewhere, &room(100))
+            .await
+            .unwrap(),
+        Inserted::Stored
+    );
+    // A closed row gives its room back.
+    let close = RemoteChange::Closed {
+        reason: "stopped".to_owned(),
+        detail: None,
+        at: T0 + 5,
+        exit_code: None,
+        exit_reason: None,
+    };
+    assert!(
+        store
+            .change_remote_instance(&first.id, "member-a", 3, &close)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&on("member-c"), &room(150))
+            .await
+            .unwrap(),
+        Inserted::Stored
+    );
+    let open = store.remote_instances(Some("counted"), true).await.unwrap();
+    assert_eq!(open.len(), 2);
+}

@@ -1484,9 +1484,18 @@ the member that holds it and the epoch the agent knows it by.
     then is offered again by the janitor before it would be recorded
     lost; it is recorded lost only when it can no longer be moved.
 
-Not yet covered: the backend's `max_instances` and `max_memory` are
-counted by each Hub process on its own, so two replicas together can
-start more than the limits allow; several live replicas share the claims
+*   The backend's `max_instances` and `max_memory` are counted from the
+    pods' rows of every replica, in the transaction that writes the new
+    pod's row: under the space's row, then its placement row, then a
+    record of the backend, in that order on both databases. Two replicas
+    that start pods at once never pass the limits together; a start that
+    finds no room is refused with `node.at_capacity` and makes no pod.
+    Each replica still checks its own budget first, which can only refuse
+    earlier. A build's pod and a maintenance pod have no such row and
+    are still counted by the replica that runs them.
+
+Not yet covered: builds and maintenance pods counted across replicas;
+several live replicas share the claims
 of user ids on the shared volume without the guards a single Hub has;
 and none of this has been tried on a cluster of several nodes. Until it
 has, run one Hub replica.

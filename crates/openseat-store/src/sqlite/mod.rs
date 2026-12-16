@@ -180,6 +180,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         36,
         include_str!("../../migrations/sqlite/0036_remote_sweeps.sql"),
     ),
+    (
+        37,
+        include_str!("../../migrations/sqlite/0037_remote_capacity.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.

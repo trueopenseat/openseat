@@ -21,6 +21,13 @@ impl RemoteRecords for StoreRecords {
     fn insert<'a>(&'a self, row: &'a RemoteInstance) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move { Ok(self.0.insert_remote_instance(row).await?) })
     }
+    fn insert_counted<'a>(
+        &'a self,
+        row: &'a RemoteInstance,
+        room: &'a openseat_types::remote::Room,
+    ) -> BoxFuture<'a, Result<openseat_types::remote::Inserted>> {
+        Box::pin(async move { Ok(self.0.insert_counted_remote_instance(row, room).await?) })
+    }
     fn get<'a>(&'a self, id: &'a InstanceId) -> BoxFuture<'a, Result<Option<RemoteInstance>>> {
         Box::pin(async move { Ok(self.0.remote_instance(id).await?) })
     }

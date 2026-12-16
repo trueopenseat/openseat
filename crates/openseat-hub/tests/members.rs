@@ -151,6 +151,10 @@ fn a_hub_on_the_sqlite_database_of_the_release_before_serves_at_its_first_start(
                 .await
                 .unwrap();
             for undo in [
+                "DROP INDEX remote_instances_member",
+                "DROP TABLE remote_room",
+                "DROP TABLE remote_capacity",
+                "DELETE FROM schema_migrations WHERE number = 37",
                 "DROP TABLE remote_sweeps",
                 "DELETE FROM schema_migrations WHERE number = 36",
                 "DROP TABLE member_pods",

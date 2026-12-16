@@ -594,6 +594,8 @@ cases! {
         conformance::remote::a_new_holder_takes_a_row_with_a_higher_epoch,
     remote_a_take_names_the_holder_it_takes_from =>
         conformance::remote::a_take_names_the_holder_it_takes_from,
+    remote_a_counted_insert_keeps_within_the_backends_limits =>
+        conformance::remote::a_counted_insert_keeps_within_the_backends_limits,
     remote_rows_are_listed_and_ended_rows_go_by_age =>
         conformance::remote::rows_are_listed_and_ended_rows_go_by_age,
     remote_a_member_s_pod_is_one_row => conformance::remote::a_member_s_pod_is_one_row,
@@ -1028,6 +1030,22 @@ fn migration_35_is_sqlite_s_translated() {
     assert!(postgres.iter().all(|s| !s.contains("STRICT")));
 }
 
+/// Migration 37: two tables and an index, the SQLite statements translated.
+#[test]
+fn migration_37_is_sqlite_s_translated() {
+    let sqlite = statements(include_str!(
+        "../migrations/sqlite/0037_remote_capacity.sql"
+    ));
+    let postgres = statements(include_str!(
+        "../migrations/postgres/0037_remote_capacity.sql"
+    ));
+    assert_eq!(sqlite.len(), 3, "{sqlite:#?}");
+    assert_eq!(sqlite.iter().filter(|s| s.ends_with(") STRICT")).count(), 2);
+    let want: Vec<String> = sqlite.iter().map(|s| translated(s)).collect();
+    assert_eq!(postgres, want);
+    assert!(postgres.iter().all(|s| !s.contains("STRICT")));
+}
+
 /// Migration 36: one table, the SQLite statement translated.
 #[test]
 fn migration_36_is_sqlite_s_translated() {
@@ -1186,7 +1204,7 @@ fn migration_18_is_sqlite_s_translated() {
 /// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
+const UNDO_20: &str = "DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
     DROP INDEX remote_instances_ended;
     DROP INDEX remote_instances_holder;
     DROP TABLE remote_instances;
@@ -1237,7 +1255,7 @@ const UNDO_20: &str = "DROP TABLE remote_sweeps; DELETE FROM schema_migrations W
 /// Undoes migrations 30 to 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
+const UNDO_18: &str = "DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
     DROP INDEX remote_instances_ended;
     DROP INDEX remote_instances_holder;
     DROP TABLE remote_instances;
@@ -1332,7 +1350,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
     assert_eq!(
         applied,
         [
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
         ]
     );
     assert_eq!(
@@ -1672,7 +1690,7 @@ async fn a_migration_that_cannot_get_its_lock_is_tried_again() {
     case.open().await.close().await;
     let mut admin = case.admin().await;
     sqlx::raw_sql(
-        "DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
+        "DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
          DROP INDEX remote_instances_ended;
          DROP INDEX remote_instances_holder;
          DROP TABLE remote_instances;
@@ -2222,6 +2240,7 @@ const WRITE_METHODS: &[&str] = &[
     "delete_space_leaving",
     "insert_remain",
     "insert_remote_instance",
+    "insert_counted_remote_instance",
     "change_remote_instance",
     "take_remote_instance",
     "delete_ended_remote_instances",
@@ -2621,6 +2640,19 @@ async fn call(store: &PgStore, method: &str) {
         "insert_remote_instance" => ignore(
             store
                 .insert_remote_instance(&conformance::remote::instance("m", 1))
+                .await
+                .unwrap(),
+        ),
+        "insert_counted_remote_instance" => ignore(
+            store
+                .insert_counted_remote_instance(
+                    &conformance::remote::instance("m", 1),
+                    &openseat_store::model::Room {
+                        max_instances: 10,
+                        max_memory: None,
+                        memory: 0,
+                    },
+                )
                 .await
                 .unwrap(),
         ),

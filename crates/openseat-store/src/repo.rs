@@ -43,7 +43,7 @@ use crate::model::{
     SpaceNotify,
 };
 use crate::model::{DeploymentEnd, EndedDeployment};
-use crate::model::{MemberPod, RemoteChange, RemoteInstance, RemoteSweep};
+use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -3393,6 +3393,24 @@ pub trait RemoteRepo: Send + Sync {
         &self,
         row: &RemoteInstance,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// As [`RemoteRepo::insert_remote_instance`], counted against the
+    /// backend's limits in the same transaction (stage 6, C37): the open
+    /// rows of `row.backend`, of every kind and every member, with the
+    /// memory each was inserted with, and `room.memory` for this one.
+    /// [`Inserted::Full`], and nothing stored, when the row would pass
+    /// `room.max_instances` or `room.max_memory`.
+    ///
+    /// On PostgreSQL the transaction takes its locks in the one order of
+    /// C37: the space's row (shared), then the space's placement row
+    /// (when there is one; none is made), then the backend's record last
+    /// (`remote_capacity`, made if absent). A claim of a place takes the
+    /// first two in the same order and never the third, so no two of
+    /// these wait on each other. SQLite has one writer.
+    fn insert_counted_remote_instance(
+        &self,
+        row: &RemoteInstance,
+        room: &Room,
+    ) -> impl Future<Output = StoreResult<Inserted>> + Send;
     fn remote_instance(
         &self,
         id: &InstanceId,

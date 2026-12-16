@@ -35,10 +35,18 @@ See the status and the known limitations in the [README](./README.md).
   socket is bound again and its end is watched by its new member. A run
   that cannot be moved then is offered again before the janitor would
   record it lost. A run is no longer moved from a member that drains.
-- **Not yet:** the backend's `max_instances` and `max_memory` are still
-  counted by each Hub process, not from the rows under the database's
-  lock (C37); several live replicas sharing the claims of user ids on the
-  shared volume; and none of this has run on a cluster of several nodes.
+- **The backend's limits are counted from every replica's rows (C37).**
+  A pod's row is written in the transaction that counts the backend's
+  open rows and their memory, under the space's row, its placement row
+  and the backend's record, in that order on PostgreSQL and SQLite: two
+  replicas starting at once never pass `max_instances` or `max_memory`,
+  and a start without room is refused with `node.at_capacity` before any
+  pod is made. Migration 37 adds the backend's record, each row's memory
+  and an index of the rows by member for the cleaning.
+- **Not yet:** builds and maintenance pods, which have no such row, are
+  still counted by the replica that runs them; several live replicas
+  sharing the claims of user ids on the shared volume; and none of this
+  has run on a cluster of several nodes.
 
 ### The `kubernetes` kind: the Hub socket through the agent, and per-user instances (stage 6, piece 6.2-B)
 

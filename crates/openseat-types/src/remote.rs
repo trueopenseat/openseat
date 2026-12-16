@@ -76,6 +76,32 @@ impl RemoteKind {
     }
 }
 
+/// A backend's limits, and what one pod takes of them, for the insert of
+/// its row (stage 6, C37): the backend's open rows are counted in the
+/// transaction that writes the row, under the lock of the backend's
+/// record, whichever Hub process writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// The backend's `max_instances`: open rows, of every kind.
+    pub max_instances: u32,
+    /// The backend's `max_memory`, in bytes: the sum of the open rows'
+    /// memory. `None` counts no memory.
+    pub max_memory: Option<u64>,
+    /// What this pod takes: the sum of its containers' memory limits.
+    pub memory: u64,
+}
+
+/// What a counted insert of a row came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inserted {
+    Stored,
+    /// The id is stored already: an id is used once.
+    Exists,
+    /// The row would pass the backend's `max_instances` or `max_memory`:
+    /// nothing is stored (`node.at_capacity`).
+    Full,
+}
+
 /// One row of `remote_instances` (§6): a pod of a remote kind, recorded
 /// before it is made.
 #[derive(Clone, Debug, PartialEq, Eq)]
