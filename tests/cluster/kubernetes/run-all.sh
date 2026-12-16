@@ -566,25 +566,46 @@ if [ "$deployed" = yes ]; then
     fi
 fi
 
-# --- runs: a one-off run and a scheduled one, each a pod of kind `run` -----------
+# --- runs: a one-off run, a scheduled one, and a run's output ---------------------
 # A script of its own space (bash, no environment to build): a run asked
-# for prints a line and its exit code is the script's; a run of the
-# schedule follows within two minutes; no run pod and no work directory
-# is left once they ended.
+# for is seen as a pod of kind `run`, prints a line and exits 0; a run of
+# the schedule follows within two minutes. A space of finished files
+# (`static`): its deployment's run copies the page into the run's output,
+# which the Hub takes and serves. No run pod and no work directory is
+# left once they ended.
 if has_stage runs && [ "$installed" = yes ]; then
+    run_pods() { kc -n "$ns" get pods -l openseat.io/kind=run -o name 2>/dev/null; }
+    # Notes every pod of a run it sees, for `$2` seconds, into `$1`.
+    watch_run_pods() {
+        local until=$((SECONDS + $2))
+        while [ "$SECONDS" -lt "$until" ]; do
+            run_pods >>"$1"
+            sleep 1
+        done
+    }
     job="${space}j"
     mkdir "$work/$job"
     # shellcheck disable=SC2016 # the script expands it, not this shell
-    printf 'echo "run of $OPENSEAT_SPACE"\n' >"$work/$job/main.sh"
+    printf 'echo "run of $OPENSEAT_SPACE"\nsleep 5\n' >"$work/$job/main.sh"
     jobs_cli() { (cd "$work/$job" && "${cli[@]}" "$@"); }
     if out=$(jobs_cli init --name "$job" 2>&1 && cd "$work/$job" && timeout 600 "${cli[@]}" deploy 2>&1); then
         ok "a bash script is deployed on the kind"
+        seen="$work/run-pods-$job"
+        : >"$seen"
+        watch_run_pods "$seen" 120 &
+        watcher=$!
         if out=$(timeout 300 "${cli[@]}" run "$job" --follow 2>&1) && printf '%s\n' "$out" | grep -q "run of $job"; then
-            ok "a one-off run is a pod: what it printed is shown and it exits 0"
+            ok "a one-off run prints its line and exits 0"
         else
-            bad "a one-off run is a pod: what it printed is shown and it exits 0" "$(first_line "$out")"
+            bad "a one-off run prints its line and exits 0" "$(first_line "$out")"
         fi
-        run_pods() { kc -n "$ns" get pods -l openseat.io/kind=run -o name 2>/dev/null; }
+        kill "$watcher" 2>/dev/null
+        wait "$watcher" 2>/dev/null
+        if grep -q '^pod/' "$seen"; then
+            ok "the one-off run was a pod of kind run"
+        else
+            bad "the one-off run was a pod of kind run" "no pod with openseat.io/kind=run was seen"
+        fi
         no_run_pod() { [ -z "$(run_pods)" ]; }
         if wait_for 120 no_run_pod; then
             ok "no pod of a run is left once it ended"
@@ -612,7 +633,50 @@ if has_stage runs && [ "$installed" = yes ]; then
         jobs_cli delete --yes >/dev/null 2>&1
     else
         bad "a bash script is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | tail -n 6)")"
-        skipped "a one-off run is a pod: what it printed is shown and it exits 0" "the script is not deployed"
+        skipped "a one-off run prints its line and exits 0" "the script is not deployed"
+    fi
+
+    # The run's output, taken: a page only the run's copy put there.
+    page="${space}s"
+    marker="run-output-$rand"
+    mkdir "$work/$page"
+    printf '<p>%s</p>\n' "$marker" >"$work/$page/index.html"
+    page_cli() { (cd "$work/$page" && "${cli[@]}" "$@"); }
+    seen="$work/run-pods-$page"
+    : >"$seen"
+    watch_run_pods "$seen" 300 &
+    watcher=$!
+    if out=$(page_cli init --name "$page" 2>&1 && cd "$work/$page" && timeout 600 "${cli[@]}" deploy 2>&1); then
+        kill "$watcher" 2>/dev/null
+        wait "$watcher" 2>/dev/null
+        if grep -q '^pod/' "$seen"; then
+            ok "the deployment of finished files ran a pod of kind run"
+        else
+            bad "the deployment of finished files ran a pod of kind run" "no pod with openseat.io/kind=run was seen"
+        fi
+        page_token=$(page_cli tokens create --label harness --scope read 2>/dev/null |
+            awk '$1 == "token:" { print $2 }')
+        page_body=
+        page_served() {
+            page_body=$(curl --silent --fail --max-time 15 -H "Host: $page.$content_domain:$port" \
+                -H "Authorization: Bearer $page_token" "$hub_url/" 2>/dev/null) &&
+                printf '%s' "$page_body" | grep -q "$marker"
+        }
+        if [ -n "$page_token" ] && wait_for 60 page_served; then
+            ok "the run's output was taken by the Hub and is served"
+        else
+            bad "the run's output was taken by the Hub and is served" "$(first_line "${page_body:-no answer}")"
+        fi
+        if page_cli runs outputs 2>/dev/null | grep -q .; then
+            ok "the space lists the output the run left"
+        else
+            bad "the space lists the output the run left" "$(first_line "$(page_cli runs outputs 2>&1)")"
+        fi
+        page_cli delete --yes >/dev/null 2>&1
+    else
+        kill "$watcher" 2>/dev/null
+        wait "$watcher" 2>/dev/null
+        bad "a space of finished files is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | tail -n 6)")"
     fi
 fi
 

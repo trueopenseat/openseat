@@ -740,25 +740,37 @@ What differs:
     earlier attempt left. A start of the same run again (one the Hub
     queued again because it was never started) first ends the pods of
     the earlier start and removes its directories; while one of those
-    pods is still shown, the start waits.
+    pods is still shown, the start waits. `runs/<run>/attempt` names the
+    start that made the directories, and removing an earlier start never
+    removes what a later one made.
 *   **Ending.** The exit code and a memory kill (`OOMKilled`) are read
-    from the pod's status, never from the agent. The Hub ends a run at
+    from the pod's status, never from the agent. On a real cluster a
+    memory kill was seen as a plain `Failed` with exit code 137 rather
+    than `OOMKilled`; such a run is shown as failed with code 137, not as
+    a memory kill. A pod the cluster evicts for its own limits (its
+    storage) is a failed run, not a memory kill. The Hub ends a run at
     its time limit by its own clock, counted from the application's
     start as the cluster shows it, and at its startup time-out counted
     from when the pod was asked for, so a pull that hangs ends the run
     as having failed to start. The reason is written in the run's row
     before the pod is deleted, so a Hub that starts anew sees why it
-    ended.
+    ended. The run is shown as running until the cluster shows its pod
+    gone: a pod that is still being deleted, or is on a node that does
+    not answer, may still write, and the run is not started again beside
+    it.
 *   **Backstop.** Each run pod carries `activeDeadlineSeconds` of the
     run's time limit, the startup time-out and one minute. It is a
     backstop for a Hub that is gone, not the time limit: the cluster
     counts from when the pod was scheduled, so it is late by the time
     the image took to pull. A run whose pod the cluster ended so is shown
-    as timed out.
+    as timed out, unless the application had ended by itself before:
+    the agent keeps the pod running after the application, and the
+    application's own end is the run's.
 *   **Output.** At the end the agent in the pod lists the output, makes
     it the volume group's to read and refuses links, devices and the
     like; if the agent does not answer, a maintenance pod does the same
-    (`finish-run`). The Hub then moves the output aside, copies it with
+    (`finish-run`), once the run's pod is shown gone, in the run's place
+    in `max_instances`. The Hub then moves the output aside, copies it with
     the limits of `[limits]` (`output_size`, `output_files`), compares
     its copy with the agent's list where there is one, and keeps the
     copy. Output over a limit is refused, as on the other kinds.
