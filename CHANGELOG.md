@@ -23,7 +23,14 @@ kind `run`, started record first as an instance is. See "Runs" in
   clock, from the application's start, and at the startup time-out from
   when the pod was asked for, so a pull that hangs ends as a start that
   failed. Each run pod carries `activeDeadlineSeconds` (time limit,
-  startup time-out and one minute) as a backstop for a Hub that is gone.
+  startup time-out and one minute) as a backstop for a Hub that is gone;
+  an application that had ended by itself keeps its own end. A run the
+  Hub ends is shown running until the cluster shows its pod gone. On a
+  real cluster a memory kill reads as exit code 137 and is shown as a
+  failure; an eviction for the pod's own storage is a failure too.
+- **Finishing on a shared volume is bounded.** The walk that gives an
+  environment's or a run output's directories their mode stops at the
+  limits' entries and levels, and refuses the tree there.
 - **Output.** The agent in the pod finishes the output (`finish` with
   `what: "run"`), lists it and makes it the volume group's to read; a
   maintenance pod does it (`finish-run`) when the agent does not answer.
