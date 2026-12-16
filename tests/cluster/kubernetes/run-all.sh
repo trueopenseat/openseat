@@ -672,7 +672,8 @@ if has_stage runs && [ "$installed" = yes ]; then
         fi
         jobs_cli delete --yes >/dev/null 2>&1
     else
-        bad "a bash script is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | tail -n 6)")"
+        bad "a bash script is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | grep -v '^ *log: *|' | tail -n 6)")"
+        jobs_cli delete --yes >/dev/null 2>&1
         skipped "a one-off run prints its line and exits 0" "the script is not deployed"
     fi
 
@@ -716,7 +717,10 @@ if has_stage runs && [ "$installed" = yes ]; then
     else
         kill "$watcher" 2>/dev/null
         wait "$watcher" 2>/dev/null
-        bad "a space of finished files is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | tail -n 6)")"
+        bad "a space of finished files is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | grep -v '^ *log: *|' | tail -n 6)")"
+        # Made by `init` all the same: the stage `delete` finds no space
+        # left on the volume.
+        page_cli delete --yes >/dev/null 2>&1
     fi
 fi
 
