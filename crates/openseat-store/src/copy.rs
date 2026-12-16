@@ -102,8 +102,10 @@ impl TableSpec {
 /// until the operator decides (C35: the sweep of such pods is off after a
 /// move). For the same reason what a backend records of that sweep stays
 /// behind (6.1-D1): the mark of a clean stop and the operator's word are
-/// about the source's rows.
-pub const NOT_COPIED: [&str; 12] = [
+/// about the source's rows. And what a remote backend counts against its
+/// limits (6.3-A, C37): its record and each row's memory go with the rows
+/// they count.
+pub const NOT_COPIED: [&str; 14] = [
     "bound_instances",
     "cache_claims",
     "environment_builds",
@@ -112,7 +114,9 @@ pub const NOT_COPIED: [&str; 12] = [
     "node_beats",
     "nodes",
     "placement_entries",
+    "remote_capacity",
     "remote_instances",
+    "remote_room",
     "remote_sweeps",
     "schema_migrations",
     "space_placement",
