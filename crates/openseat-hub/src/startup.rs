@@ -967,6 +967,7 @@ pub async fn build_with_clocks(
         clock,
         Vec::new(),
         Opening::Hub,
+        Vec::new(),
     )
     .await
 }
@@ -985,6 +986,7 @@ pub async fn build_for_command(config: HubConfig) -> Result<Arc<App>, String> {
         Arc::new(SystemClock::new()),
         Vec::new(),
         Opening::Command,
+        Vec::new(),
     )
     .await
 }
@@ -1008,6 +1010,33 @@ pub async fn build_with_backends(
         clock,
         given,
         Opening::Hub,
+        Vec::new(),
+    )
+    .await
+}
+
+/// As [`build_with_backends`], where some backends a test gives carry the
+/// streams of their units' Hub sockets to the Hub (a remote kind over the
+/// tests' host pods): the Hub gives each of `served` its server of pinned
+/// streams, as it gives the one a configured `kubernetes` entry has.
+pub async fn build_with_relayed_backends(
+    config: HubConfig,
+    metrics: Option<Metrics>,
+    auth_clock: Arc<dyn openseat_auth::Clock>,
+    checker: crate::eval_child::Checker,
+    clock: Arc<dyn Clock>,
+    given: Vec<(String, Arc<dyn KindBackend>)>,
+    served: Vec<openseat_exec::remote::hub_socket::HubSocketEntry>,
+) -> Result<Arc<App>, String> {
+    build_app(
+        config,
+        metrics,
+        auth_clock,
+        checker,
+        clock,
+        given,
+        Opening::Hub,
+        served,
     )
     .await
 }
@@ -1068,6 +1097,7 @@ async fn build_app(
     clock: Arc<dyn Clock>,
     given: Vec<(String, Arc<dyn KindBackend>)>,
     opening: Opening,
+    served: Vec<openseat_exec::remote::hub_socket::HubSocketEntry>,
 ) -> Result<Arc<App>, String> {
     refuse_testing_backend(&config, privileges(), present)?;
     crate::environment::before_opening(&config)?;
@@ -1175,10 +1205,10 @@ async fn build_app(
         // C22: the streams a `kubernetes` backend's agents carry for their
         // units' Hub sockets are served here, each with the instance its
         // connection was made for.
-        if let Some(parts) = &remote {
-            parts
-                .hub_sockets
-                .set(Arc::new(crate::hub_socket::Pinned::new(&hub_sockets)));
+        let pinned: Arc<dyn openseat_exec::remote::hub_socket::PinnedHubSocket> =
+            Arc::new(crate::hub_socket::Pinned::new(&hub_sockets));
+        for entry in remote.iter().map(|parts| &parts.hub_sockets).chain(&served) {
+            entry.set(Arc::clone(&pinned));
         }
         let mut named = Vec::new();
         let mut socket_backends = Vec::new();

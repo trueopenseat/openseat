@@ -66,7 +66,9 @@ impl SocketBackend {
             })
     }
 
-    async fn close(&self, id: &InstanceId) {
+    /// Releases the unit's context and takes its place away (the end of
+    /// a unit, or a Hub that lets its units go).
+    pub async fn close(&self, id: &InstanceId) {
         self.sockets.release(id);
         if let Err(e) = self.inner.remove_hub_socket_dir(id).await {
             tracing::warn!(instance = %id, "the unit's Hub socket directory was not removed: {}", e.message);

@@ -438,7 +438,8 @@ pub fn podman_settings(
 /// alone, and only together: `location = remote` needs `storage = volume`,
 /// `capacity = own`, `file_work = workload` and `listen_modes` with `tcp`
 /// (to the agent), and `listen = tcp` and `storage = volume` need
-/// `location = remote`. Every other kind is refused all three, by name.
+/// `location = remote`. Every other kind is refused all three, by name,
+/// but `test`, which may stand for a remote kind under the same rules.
 pub fn check_declarations(kind: BackendKind, caps: &Capabilities) -> Result<(), String> {
     let mut refused: Vec<&str> = Vec::new();
     let left_out: Vec<&str> = Protection::ALL
@@ -459,7 +460,9 @@ pub fn check_declarations(kind: BackendKind, caps: &Capabilities) -> Result<(), 
     let remote = caps.location == Location::Remote;
     let tcp = caps.listen_modes.contains(&ListenMode::Tcp);
     let volume = caps.storage == Storage::Volume;
-    if kind == BackendKind::Kubernetes {
+    // An entry of kind `test` stands for the kind a test gives it, a remote
+    // one included, and is held to that kind's rules.
+    if kind == BackendKind::Kubernetes || (kind == BackendKind::Test && remote) {
         if remote {
             if !volume {
                 refused.push("`location = remote` needs `storage = volume`");

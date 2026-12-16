@@ -1,12 +1,13 @@
 //! The Hub socket of a `kubernetes` instance, through its agent, served by
 //! the Hub's own server (stage 6, piece 6.2-B; C8, C22): the kind over the
-//! tests' cluster of host processes, wrapped as the Hub wraps every
-//! backend (`SocketBackend`), with the Hub's sockets given to it as
-//! `startup` gives them (`hub_socket::Pinned`). The application asks its
-//! socket for its own space (`GET /v1/space`) through the agent; the
-//! answer is the space of the instance whose connection carried the
-//! stream, whatever the application wrote; after a restart of the Hub,
-//! the instances it adopts are served again.
+//! tests' cluster of host processes is a backend of the Hub, which wraps
+//! it (`SocketBackend`) and gives it its server of pinned streams at its
+//! start, as it does for a configured `kubernetes` entry. The application
+//! asks its socket for its own space (`GET /v1/space`) through the agent;
+//! the answer is the space of the instance whose connection carried the
+//! stream, whatever the application wrote; two users' per-user instances
+//! are each served as themselves and keep their users; after a restart of
+//! the Hub, the instances it adopts are served again.
 //!
 //! Needs the agent and the shim built beside the test (`cargo build -p
 //! openseat-agent -p openseat-shim`), Python at `/usr/local/bin/python3`,
@@ -25,12 +26,12 @@ use openseat_exec::remote::machine::RemoteConfig;
 use openseat_exec::remote::records::{MemRecords, OnlyMember};
 use openseat_exec::set::KindBackend;
 use openseat_exec::{DynBackend, InstanceRef, ProbeResult};
-use openseat_hub::hub_socket::{Pinned, SocketBackend};
+use openseat_hub::hub_socket::SocketBackend;
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
 use openseat_store::repo::{IntegrationRepo, UserRepo};
 use openseat_types::config::HubConfig;
-use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::id::{InstanceId, SpaceId, UserId};
 use openseat_types::paths::Layout;
 use std::path::Path;
 use std::sync::Arc;
@@ -47,7 +48,8 @@ fn config(dir: &Path) -> HubConfig {
          data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
-         [[backends]]\nname = \"a\"\nkind = \"test\"\ndefault = true\n",
+         [[backends]]\nname = \"a\"\nkind = \"test\"\ndefault = true\n\
+         [[backends]]\nname = \"k\"\nkind = \"test\"\nmax_instances = 10\nmax_memory = \"20GiB\"\n",
         dir.display()
     );
     HubConfig::parse(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
@@ -152,10 +154,22 @@ fn is_root() -> bool {
     rustix::process::geteuid().is_root()
 }
 
-/// [6.2-B acceptance] Stage 2b's own-state request on a relayed stream:
-/// each application gets its own space; a frame or a header naming
-/// another instance changes nothing; a stopped unit's context is gone;
-/// after a restart the adopted unit is served again.
+/// What the application was started with, as the test server shows it.
+async fn env_of(
+    backend: &dyn DynBackend,
+    id: &InstanceId,
+) -> std::collections::BTreeMap<String, String> {
+    let (status, body) = get(backend, id, "/env").await;
+    assert_eq!(status, 200, "{body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+/// [6.2-B acceptance] Stage 2b's own-state request on a relayed stream,
+/// with the Hub's own wiring: each application gets its own space; a
+/// frame or a header naming another instance changes nothing; two users'
+/// per-user instances are two, each served as itself and told its user; a
+/// stopped unit's context is gone; after a restart the adopted units are
+/// served again and keep their users.
 #[test]
 fn a_kubernetes_instance_gets_its_own_spaces_answers_through_its_agent() {
     if is_root() {
@@ -188,18 +202,28 @@ fn a_kubernetes_instance_gets_its_own_spaces_answers_through_its_agent() {
         .unwrap();
     listener::install_crypto_provider();
     runtime.block_on(async {
-        let given: Vec<(String, Arc<dyn KindBackend>)> =
-            vec![("a".to_owned(), Arc::new(FakeBackend::new()))];
-        let app: Arc<App> = startup::build_with_backends(
+        // The kind's entry for the Hub's server is left as the kind makes
+        // it: the Hub's start gives it the server.
+        let entry = HubSocketEntry::default();
+        let given: Vec<(String, Arc<dyn KindBackend>)> = vec![
+            ("a".to_owned(), Arc::new(FakeBackend::new())),
+            ("k".to_owned(), Arc::new(pods.kind(&entry))),
+        ];
+        let app: Arc<App> = startup::build_with_relayed_backends(
             config(dir.path()),
             None,
             Arc::new(openseat_auth::SystemClock),
             openseat_hub::eval_child::Checker::new(env!("CARGO_BIN_EXE_openseat-hub")),
             Arc::new(openseat_dispatch::SystemClock::new()),
             given,
+            vec![entry.clone()],
         )
         .await
         .unwrap();
+        assert!(
+            entry.get().is_some(),
+            "the Hub's start gives the kind its server"
+        );
         startup::recover(&app).await.unwrap();
         let user = app.auth.init_admin("admin", None).await.unwrap().user.id;
         let mut spaces = Vec::new();
@@ -218,33 +242,45 @@ fn a_kubernetes_instance_gets_its_own_spaces_answers_through_its_agent() {
         }
         assert!(app.store.user_by_name("admin").await.unwrap().is_some());
 
-        // The Hub's sockets given to the kind as `startup` gives them.
-        let entry = HubSocketEntry::default();
-        entry.set(Arc::new(Pinned::new(&app.hub_sockets)));
-        let wrapped = SocketBackend::new(Arc::new(pods.kind(&entry)), app.hub_sockets.clone());
-        let start = |space: SpaceId| {
-            let spec = pods.harness.spec_in(space, &[]);
+        // The Hub's own wrapper of the backend `k`.
+        let wrapped: Arc<SocketBackend> = app
+            .socket_backends
+            .iter()
+            .find(|(name, _)| name == "k")
+            .map(|(_, b)| Arc::clone(b))
+            .expect("the Hub wraps the backend `k`");
+        let start = |space: SpaceId, user: Option<(UserId, &'static str)>| {
+            let mut spec = pods.harness.spec_in(space, &[]);
+            if let Some((id, name)) = user {
+                spec.metadata.user_id = Some(id);
+                spec.env.insert("OPENSEAT_USER".to_owned(), name.to_owned());
+            }
             let id = spec.instance_id.clone();
             let wrapped = &wrapped;
             async move {
                 wrapped.start(spec).await.expect("start");
-                wait_ready(wrapped, &id).await;
+                wait_ready(wrapped.as_ref(), &id).await;
                 id
             }
         };
-        let left = start(spaces[0]).await;
-        let right = start(spaces[1]).await;
+        let left = start(spaces[0], None).await;
+        let right = start(spaces[1], None).await;
         assert!(app.hub_sockets.is_bound(&left) && app.hub_sockets.is_bound(&right));
 
-        let body = own_space(&wrapped, &left, "").await;
+        let body = own_space(wrapped.as_ref(), &left, "").await;
         assert!(body.starts_with("HTTP/1.1 200"), "{body}");
         assert!(body.contains("\"name\":\"left\""), "{body}");
-        let body = own_space(&wrapped, &right, "").await;
+        let body = own_space(wrapped.as_ref(), &right, "").await;
         assert!(body.contains("\"name\":\"right\""), "{body}");
 
         // A header naming the other instance is a header.
         let header = format!("X-Openseat-Instance: {right}");
-        let body = own_space(&wrapped, &left, &format!("&header={}", encode(&header))).await;
+        let body = own_space(
+            wrapped.as_ref(),
+            &left,
+            &format!("&header={}", encode(&header)),
+        )
+        .await;
         assert!(body.contains("\"name\":\"left\""), "{body}");
         // A frame such as the agent's, naming the other instance, is
         // bytes before the request: not a request the Hub answers for
@@ -252,9 +288,87 @@ fn a_kubernetes_instance_gets_its_own_spaces_answers_through_its_agent() {
         let frame = format!(r#"{{"type":"hub_socket","instance":"{right}"}}"#);
         let mut forged = String::from_utf8_lossy(&(frame.len() as u32).to_be_bytes()).into_owned();
         forged.push_str(&frame);
-        let body = own_space(&wrapped, &left, &format!("&forge={}", encode(&forged))).await;
+        let body = own_space(
+            wrapped.as_ref(),
+            &left,
+            &format!("&forge={}", encode(&forged)),
+        )
+        .await;
         assert!(!body.contains("\"name\":\"right\""), "{body}");
         assert!(!body.contains("\"name\":\"left\""), "{body}");
+
+        // Per-user instances (`identity = "start"`): the dispatcher starts
+        // one for each user, with the user in its metadata and variables;
+        // on this kind each is a pod of its own, served as itself.
+        let (alice, bob) = (UserId::new(), UserId::new());
+        let of_alice = start(spaces[0], Some((alice, "alice"))).await;
+        let of_bob = start(spaces[0], Some((bob, "bob"))).await;
+        assert_ne!(of_alice, of_bob);
+        for (id, name) in [(&of_alice, "alice"), (&of_bob, "bob")] {
+            assert_eq!(
+                env_of(wrapped.as_ref(), id)
+                    .await
+                    .get("OPENSEAT_USER")
+                    .map(String::as_str),
+                Some(name)
+            );
+            let body = own_space(wrapped.as_ref(), id, "").await;
+            assert!(body.contains("\"name\":\"left\""), "{name}: {body}");
+        }
+
+        // A run's pod has its Hub socket as an instance's does (stage 2b
+        // §5), served by the Hub as the run's own unit: a header naming
+        // another unit changes nothing.
+        let mut run = pods.harness.run_spec("exec /usr/bin/python3 -c \"$ASK\"");
+        run.space_id = spaces[1];
+        run.space_data_path = pods.layout.space_data(spaces[1]);
+        run.bundle_path = pods
+            .layout
+            .data_dir()
+            .join("bundles")
+            .join(spaces[1].to_string())
+            .join("b1");
+        std::fs::create_dir_all(&run.bundle_path).unwrap();
+        std::fs::write(run.bundle_path.join("README"), "a run's bundle\n").unwrap();
+        wrapped.prepare_space(spaces[1]).await.unwrap();
+        run.env.insert(
+            "ASK".to_owned(),
+            format!(
+                r#"import os, socket
+s = socket.socket(socket.AF_UNIX)
+s.connect(os.environ["OPENSEAT_HUB_SOCKET"])
+s.sendall(b"GET /v1/space HTTP/1.1\r\nHost: hub\r\nX-Openseat-Instance: {left}\r\nConnection: close\r\n\r\n")
+got = b""
+while True:
+    b = s.recv(4096)
+    if not b:
+        break
+    got += b
+print("answer:", got.decode())
+"#
+            ),
+        );
+        let run = wrapped.start_run(run).await.expect("the run starts");
+        assert!(app.hub_sockets.is_bound(&run.instance_id));
+        let mut ended = wrapped.run_status(&run).await.unwrap();
+        for _ in 0..1200 {
+            if !matches!(ended, openseat_types::spec::RunStatus::Running) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ended = wrapped.run_status(&run).await.unwrap();
+        }
+        let log = std::fs::read_to_string(openseat_exec::runs::run_log(&pods.layout, run.run_id))
+            .unwrap_or_default();
+        assert!(
+            matches!(ended, openseat_types::spec::RunStatus::Ended { exit_code: Some(0), .. }),
+            "{ended:?}: {log}"
+        );
+        assert!(log.contains("HTTP/1.1 200"), "{log}");
+        assert!(log.contains("\"name\":\"right\""), "the run's own space: {log}");
+        assert!(!log.contains("\"name\":\"left\""), "{log}");
+        wrapped.finish_run(&run, false).await.unwrap();
+        wrapped.remove_run(&run).await.unwrap();
 
         // A stopped unit's context is released.
         wrapped
@@ -265,20 +379,35 @@ fn a_kubernetes_instance_gets_its_own_spaces_answers_through_its_agent() {
 
         // A restart of the Hub: a new object of the kind, wrapped anew.
         // Its list adopts the instance and binds its relayed socket again.
+        // The Hub that stops lets its units go; their pods run on.
+        for id in [&left, &of_alice, &of_bob] {
+            wrapped.close(id).await;
+            assert!(!app.hub_sockets.is_bound(id));
+        }
         drop(wrapped);
-        app.hub_sockets.release(&left);
-        assert!(!app.hub_sockets.is_bound(&left));
         let again = SocketBackend::new(Arc::new(pods.kind(&entry)), app.hub_sockets.clone());
         let listed = again.list().await.unwrap();
-        assert_eq!(listed.len(), 1, "{listed:?}");
-        assert!(app.hub_sockets.is_bound(&left), "adopted with its socket");
-        let body = own_space(&again, &left, "").await;
-        assert!(body.contains("\"name\":\"left\""), "{body}");
-        again
-            .stop(&InstanceRef::new(left.clone()), Duration::from_secs(5))
-            .await
-            .unwrap();
-        assert!(!app.hub_sockets.is_bound(&left));
+        assert_eq!(listed.len(), 3, "{listed:?}");
+        let user_of = |id: &InstanceId| {
+            listed
+                .iter()
+                .find(|l| l.instance.instance_id == *id)
+                .and_then(|l| l.metadata.as_ref())
+                .and_then(|m| m.user_id)
+        };
+        assert_eq!(user_of(&of_alice), Some(alice));
+        assert_eq!(user_of(&of_bob), Some(bob));
+        assert_eq!(user_of(&left), None);
+        for id in [&left, &of_alice, &of_bob] {
+            assert!(app.hub_sockets.is_bound(id), "adopted with its socket");
+            let body = own_space(&again, id, "").await;
+            assert!(body.contains("\"name\":\"left\""), "{body}");
+            again
+                .stop(&InstanceRef::new(id.clone()), Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(!app.hub_sockets.is_bound(id));
+        }
         app.dispatcher.shutdown();
         app.events.flush().await;
         app.store.close().await;
