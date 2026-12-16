@@ -80,8 +80,8 @@ impl Backend for FakeRemoteBackend {
         caps.storage = Storage::Volume;
         caps.capacity = Capacity::Own;
         caps.file_work = FileWork::Workload;
-        // As the kind it stands for, until the agent holds the deadline
-        // (piece 6.3-B).
+        // No agent here holds a deadline (the kind's agent does from
+        // piece 6.3-B): the stand-in arms none.
         caps.moving_deadline = false;
         caps
     }

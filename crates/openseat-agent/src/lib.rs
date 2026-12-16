@@ -17,6 +17,8 @@
 //!     environment (C53); its frames are `openseat_shim::wire`.
 //! *   [`report`] and [`listeners`]: the first-contact report (C28, C55)
 //!     and the sockets that listen beyond loopback (C62).
+//! *   [`deadline`]: the moving deadline of the pod's workload, held on
+//!     the agent's clock from boot (C36).
 //! *   [`logs`]: the bounded, rotated log (C30).
 //! *   [`copy`]: `--copy-launcher`, what the pod's first container runs:
 //!     the launcher into the pod's shared directory (C68 (8)).
@@ -34,6 +36,7 @@ pub mod config;
 mod conn;
 pub mod copy;
 mod core;
+pub mod deadline;
 pub mod launcher;
 pub mod listeners;
 pub mod logs;

@@ -939,9 +939,11 @@ holds the run moves it on while the node is well: the new deadline is
 the time of the last good heartbeat plus `cluster.run_grace`, on the
 boot clock of the host (a clock that does not follow changes of the wall
 clock). The Hub does not keep the deadline: the helper arms a timer of
-systemd bound to the run's unit, and a podman run's supervisor reads a
-file. The host stops the run at the deadline also when the Hub is dead,
-stopped or cut off from the database.
+systemd bound to the run's unit, a podman run's supervisor reads a
+file, and on `kubernetes` the agent in the run's pod is sent what is
+left and counts it on its node's boot clock. The host stops the run at
+the deadline also when the Hub is dead, stopped or cut off from the
+database.
 
 *   The helper reads the boot clock itself and arms the timer for what is
     left, so a difference between the Hub's clock and the helper's does

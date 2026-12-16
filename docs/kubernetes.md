@@ -789,9 +789,74 @@ What differs:
     row exists but whose pod was not yet asked for is shown as not
     started and is queued again; one whose pod was asked for is the
     cluster's, and the new Hub takes it over.
-*   **Not done.** A run's deadline does not move while it runs (the
-    kind does not offer it), and the log is copied to the run's log when
-    the Hub looks at the run, not followed.
+*   **The moving deadline** (on PostgreSQL, where the Hub moves a run's
+    deadline at all). The agent in the run's pod holds the run's
+    deadline on its own clock, the one that counts from the node's boot
+    and through a suspension: the Hub's clock is not the node's. After
+    each heartbeat that succeeded, at most every minute and every sixth
+    of `cluster.run_grace`, the Hub sends the agent what is left of the
+    deadline (its last good heartbeat plus `cluster.run_grace`) and the
+    moment it sent it, on its own clock from boot. The agent carries
+    that moment to its own clock by the smallest difference of the two
+    clocks it has seen on the connection (the connection's first message
+    carries the Hub's clock too), so whatever the confirmation waited
+    for on the way (a connection being made, a node that did not answer)
+    is not added: a confirmation that comes late never sets the agent's
+    deadline later than the Hub's by more than the one-way delay of the
+    connection's fastest message, at most the 15 seconds the Hub waits
+    for the agent's first answer. The two boot clocks may run at slightly
+    different rates. The baseline is the smallest difference seen, so a
+    node's clock that runs fast moves the agent's deadline earlier (the
+    safe side), by about the difference in parts per million times the
+    connection's age; one that runs slow is followed by the baseline, and
+    the deadline is later only by that difference times what was left
+    (microseconds for a grace of minutes). The run's record says it has a
+    deadline only once an agent acknowledged one: an agent that does not
+    answer within five seconds, or cannot be reached, armed nothing, and
+    the Hub asks again five seconds later. When no confirmation came by
+    the deadline (the Hub is gone, cut off, or its heartbeats fail), the
+    agent writes a mark `deadline` in the run's log directory, which
+    only the agent's container mounts, and has the launcher stop the
+    workload: `TERM`, then `KILL` five seconds later. The stop is sent
+    again until the launcher answers; a launcher that connects after the
+    deadline is told to stop before it has an environment, and the
+    environment is refused, so the workload never starts (the launcher
+    then exits as a `TERM` would, and the mark stays: the deadline ended
+    the run, which is tried again). When the launcher says the workload
+    had ended already, the mark is removed. The mark's state (`stopping`
+    until the launcher says it signalled the workload, then `stopped`)
+    is for information only: the Hub looks only at whether the mark is
+    there. The run's end is then `deadline` only when the mark is there
+    and the application was ended by `TERM` or `KILL` (exit 143 or 137,
+    not killed for its memory), no earlier than a second before the time
+    the mark names (the node's clock, which the cluster reports the end
+    by, in whole seconds; for an exit already stored, the time the pod
+    still shows, if it does). Any other end is the workload's own: one
+    that exits 0 on the stop's `TERM`, or succeeds as its deadline
+    comes, is a success. A mark that cannot be read (the volume does not
+    answer, or the mark is not a file) leaves the end unknown: the run's
+    status is an error and nothing is concluded. When the agent's
+    directory is gone, whether there was a mark can never be told: the
+    run is `lost`, and the Hub then goes by whether a deadline was armed
+    for it (`deadline` and tried again, or `may_still_run`). A Hub that comes back reads the end the same
+    way. A run that never had a deadline acknowledged (its node could
+    not be reached) is `may_still_run` when its Hub is lost: it is not
+    started again by itself. An instance of a space kept on one node has
+    its deadline held the same way (`confirm_instance`), with the same
+    mark and stop.
+*   **An agent older than the Hub.** Pods made by a release before this
+    one have agents that do not know the confirmation. Such a pod is
+    recorded, with a warning, as one that holds no deadline, and is not
+    asked again: a run in it keeps only the backstop (`may_still_run` if
+    its Hub is lost), and an instance of a space on one node in it is
+    stopped, as one that cannot be armed. Every other pod's agent is
+    still confirmed. When a pod this Hub process asked for answers so,
+    the agent image it makes pods with (or a node's copy of it) is out
+    of date: until the Hub restarts, no instance of a space on one node
+    is started on the backend, with a warning, rather than started and
+    stopped again and again; runs still start, with no deadline.
+*   **Not done.** The log is copied to the run's log when the Hub looks
+    at the run, not followed.
 
 ### The protections, and how they are established
 
@@ -875,7 +940,7 @@ What each protection rests on:
 | `peer_isolation` | The certificate. The Hub, offered another pod's agent as an instance's, refuses it; and each pod speaks to another pod's agent in plain text, without the Hub's certificate, and must be answered nothing (a TLS alert, or a closed connection). A pod that cannot even connect to the agent, while the Hub is connected to it, was refused before the certificate. |
 | `network_policy` | A pod with the network connects to the cluster's name service (the control); a pod without it cannot. No pod connects to a listener of the Hub's own, to another pod's agent, to the cluster's API, or into a range the policy excludes. |
 | `resource_limits` | A workload that takes twice its memory is ended (tried). The container's control group has a CPU quota (read from `cpu.max`, not tried; none is **missing**, one that cannot be read is said). Always **partial**: the number of processes is bounded only by the node's own setting, which the Hub cannot read and a pod cannot set; the reason says how many processes a probe held. |
-| `survives_hub_restart` | Not tried: it follows for instances from their rows, and for builds from what their pods are, the cluster's and not children of the Hub, as on the `podman` and `systemd` kinds. A build itself is one call of the Hub and is **not continued** over a restart: the Hub that starts anew ends the pods a build left and removes its tree, the deployment has failed, and it can be repeated. Derived for runs as well: a run's pod is the cluster's and not a child of the Hub. A Hub that starts anew takes the run over from its row and its pod and reads its end from the pod's status; until the Hub's own sweep of runs is finished (piece 6.3-B) a run that outlived the Hub is shown as `may_still_run`, and the run's backstop (`activeDeadlineSeconds`) ends its pod if no Hub comes back. |
+| `survives_hub_restart` | Not tried: it follows for instances from their rows, and for builds from what their pods are, the cluster's and not children of the Hub, as on the `podman` and `systemd` kinds. A build itself is one call of the Hub and is **not continued** over a restart: the Hub that starts anew ends the pods a build left and removes its tree, the deployment has failed, and it can be repeated. Derived for runs as well: a run's pod is the cluster's and not a child of the Hub. A Hub that starts anew takes the run over from its row and its pod and reads its end from the pod's status; the pod's agent holds the run's moving deadline on its own clock and ends the run at it, with the mark `deadline`, when no Hub confirms it any more; a run whose deadline no agent acknowledged is shown as `may_still_run` once its Hub is lost, and the run's backstop (`activeDeadlineSeconds`) ends its pod if no Hub comes back. |
 
 A protection is **present** when every attempt on it was refused,
 **missing** when one succeeded, and **pending** when one could not be

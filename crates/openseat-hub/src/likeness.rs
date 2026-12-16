@@ -588,6 +588,19 @@ mod tests {
         );
     }
 
+    /// [6.3-B, C36] A backend of the `kubernetes` kind is shown as one
+    /// that sets a deadline for a run: the agent of each pod holds it.
+    #[test]
+    fn a_kubernetes_backend_is_shown_as_setting_a_deadline() {
+        let mut config = config();
+        config.backends[0].kind = openseat_types::config::BackendKind::Kubernetes;
+        let name = config.backends[0].name.clone();
+        assert_eq!(
+            deadlines_of(&config).lines().next(),
+            Some(format!("{name} yes").as_str())
+        );
+    }
+
     /// The items of a configuration whose first backend is of `kind`,
     /// after `change`.
     fn items_with(

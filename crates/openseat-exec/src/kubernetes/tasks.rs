@@ -643,6 +643,8 @@ pub struct Ctx<'a> {
     /// The units with a relayed Hub socket: a run's pod has one when the
     /// Hub gave it a place (stage 2b §5).
     pub(super) relays: Option<&'a crate::remote::hub_socket::HubSocketRelays>,
+    /// Whether the pods' agents hold the moving deadline (piece 6.3-B).
+    pub(super) holding: &'a super::deadline::Holding,
 }
 
 fn refused(message: impl Into<String>) -> Error {

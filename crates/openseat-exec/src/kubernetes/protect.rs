@@ -2527,19 +2527,23 @@ pub const BUILDS_ARE_THE_CLUSTERS: &str = "a build's pods are the cluster's, not
 /// attempt of a run: the pod is the cluster's, not a child of the Hub, so
 /// a Hub that stops does not end it, and the run's row and its pod are
 /// what a Hub that starts anew takes the run over by (it follows the run
-/// to its end and finishes it). Before piece 6.3-B a run has no moving
-/// deadline: one whose holder is lost is `may_still_run`, is not retried
-/// by itself, and is taken over when its agent answers a new holder; the
-/// pod's `activeDeadlineSeconds` ends it if no Hub ever comes back. That
+/// to its end and finishes it). From piece 6.3-B the pod's agent holds the
+/// run's moving deadline on its own clock and ends the run at it when no
+/// Hub confirms it any more; a run whose deadline was never acknowledged
+/// (its agent could not be reached) is `may_still_run` when its holder is
+/// lost, is not retried by itself, and is taken over when its agent
+/// answers a new holder; the pod's `activeDeadlineSeconds` ends it if no
+/// Hub ever comes back. That
 /// is the column's meaning on every kind (the workload outlives the Hub),
 /// so it is derived as for instances, and not probed: pending would keep
 /// the Hub probing again for ever (what the first cluster showed).
 pub const RUNS_ARE_THE_CLUSTERS: &str = "a run's pod is the cluster's, not a child of the Hub, \
      and a Hub that stops does not end it: a Hub that starts anew takes the run over from its \
-     row and its pod, follows it to its end and finishes it; with no moving deadline before \
-     piece 6.3-B, a run whose holder is lost is `may_still_run`, is not retried by itself, and \
-     is taken over when its agent answers a new holder (C36), and the pod's own time limit \
-     ends it if no Hub comes back";
+     row and its pod, follows it to its end and finishes it; the pod's agent holds the run's \
+     moving deadline on its own clock and ends the run at it when no Hub confirms it, a run \
+     whose deadline its agent never acknowledged is `may_still_run` when its holder is lost, \
+     is not retried by itself, and is taken over when its agent answers a new holder (C36), \
+     and the pod's own time limit ends it if no Hub comes back";
 
 /// The protections that follow from what the probes found (§3), before
 /// the admission rules are looked at ([`with_admission`]).

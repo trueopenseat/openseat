@@ -135,7 +135,7 @@ async fn every_move_is_unsupported_and_the_fixed_answers_are_as_the_design_says(
     let caps = b.establish().await.unwrap();
     assert_eq!(caps, b.capabilities());
     assert_eq!(caps.kind, "kubernetes");
-    assert!(!caps.moving_deadline && !caps.testing_only);
+    assert!(caps.moving_deadline && !caps.testing_only);
     assert!(
         caps.note.is_some(),
         "the volume's ownership is said once (C20)"

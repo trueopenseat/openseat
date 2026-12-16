@@ -922,16 +922,16 @@ impl BackendKind {
 
     /// Whether the kind can set a deadline for a run (stage 5, §4): the
     /// helper arms a timer for a unit of the service manager, `podman`
-    /// reads a deadline file in the container, and a plain process of the
-    /// Hub's own user cannot. The likeness of the nodes shows it, and
-    /// does not enforce it (C136(4)).
+    /// reads a deadline file in the container, the agent of a pod holds
+    /// it on its own clock (stage 6, C36, piece 6.3-B), and a plain
+    /// process of the Hub's own user cannot. The likeness of the nodes
+    /// shows it, and does not enforce it (C136(4)).
     pub const fn can_set_deadline(self) -> bool {
         match self {
-            BackendKind::Systemd | BackendKind::Podman => true,
+            BackendKind::Systemd | BackendKind::Podman | BackendKind::Kubernetes => true,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => false,
-            // Until piece 6.3-B: the agent holds the deadline then.
-            BackendKind::Process | BackendKind::Kubernetes => false,
+            BackendKind::Process => false,
         }
     }
 
@@ -7322,7 +7322,9 @@ path = "/usr/bin/python3.12"
         assert_eq!(entry.kind.as_str(), "kubernetes");
         assert!(!entry.kind.testing_only() && !entry.kind.is_test());
         assert!(!entry.kind.uses_helper() && !entry.kind.ran_earlier_stages());
-        assert!(!entry.kind.uses_host_limits() && !entry.kind.can_set_deadline());
+        assert!(!entry.kind.uses_host_limits());
+        // The agent of each pod holds a run's deadline (piece 6.3-B).
+        assert!(entry.kind.can_set_deadline());
         assert_eq!(entry.namespace.as_deref(), Some("openseat-content"));
         assert_eq!(entry.volume_claim.as_deref(), Some("openseat-data"));
         assert_eq!(entry.architecture.as_deref(), Some("amd64"));

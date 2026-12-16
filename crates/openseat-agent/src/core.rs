@@ -2,6 +2,7 @@
 //! launcher said, and what is reported to the Hub.
 
 use crate::config::AgentConfig;
+use crate::deadline::DeadlineState;
 use crate::launcher::LauncherState;
 use crate::listeners::Listener;
 use crate::logs::LogSink;
@@ -164,6 +165,8 @@ pub struct Core {
     /// Messages from the agent that every live connection passes on.
     pub bus: broadcast::Sender<(&'static str, Map<String, Value>)>,
     pub launcher: LauncherState,
+    /// The moving deadline of the workload (C36).
+    pub deadline: DeadlineState,
     pub log: Option<LogSink>,
     /// The inode of the agent's own listening socket, which `/proc/net`
     /// shows and the listener report leaves out (C62).
@@ -370,6 +373,7 @@ mod tests {
             status: Mutex::new(Status::default()),
             bus: broadcast::channel(2).0,
             launcher: LauncherState::default(),
+            deadline: DeadlineState::default(),
             log: None,
             own_inode: None,
             hub_gen: watch::channel(0).0,

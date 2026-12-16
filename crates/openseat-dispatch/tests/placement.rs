@@ -2054,6 +2054,24 @@ async fn a_node_with_no_deadline_to_give_yet_does_not_start_a_space_on_one_node(
     assert!(claims(&places).is_empty(), "a claim was made");
 }
 
+/// [6.3-B, H1] A backend that moves deadlines but cannot give one to a new
+/// instance now (a `kubernetes` backend whose agent image is older than
+/// the Hub) does not start a space on one node: no claim, nothing runs.
+#[tokio::test]
+async fn a_backend_that_arms_no_new_instance_does_not_start_a_space_on_one_node() {
+    let places = Places::default();
+    let h = Hub::new();
+    let _node = h.join(&places, None);
+    can_arm(&h);
+    h.fake.set_arms_new_instances(false);
+    let app = one_node_service();
+    wanted(&h, &app, "h1").await;
+    let _page = asking_a_page(&h, &app);
+    h.run(secs(10)).await;
+    assert_eq!(starts_of(&h), 0, "an instance was started");
+    assert!(claims(&places).is_empty(), "a claim was made");
+}
+
 /// [5.2d3, C141(1), H1] An instance whose first deadline is refused is
 /// stopped at once, and none is ready.
 #[tokio::test]
