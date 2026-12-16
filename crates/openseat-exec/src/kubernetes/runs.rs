@@ -852,7 +852,7 @@ impl Ctx<'_> {
     /// The end of a run whose row is closed, once its pod is shown gone
     /// (C35): a pod that was deleted and is still there is deleted
     /// again, and the run is `Running` until a look shows it gone.
-    async fn closed_end(&self, row: &RemoteInstance) -> RunStatus {
+    async fn closed_end(&self, row: &RemoteInstance) -> Result<RunStatus> {
         if row.asked_at.is_some() && !matches!(self.remote.shown_gone(&row.id).await, Ok(true)) {
             let name = pod_name(row.id.as_str());
             if let Ok(Some(pod)) = self.remote.cluster().get(&name).await
@@ -861,7 +861,7 @@ impl Ctx<'_> {
                 let uid = row.pod_uid.clone().unwrap_or(pod.uid);
                 let _ = self.remote.cluster().delete(&name, Some(&uid)).await;
             }
-            return RunStatus::Running;
+            return Ok(RunStatus::Running);
         }
         let closed = end_of_closed(row);
         // An end read from the stored exit, which the agent's mark may
@@ -870,38 +870,40 @@ impl Ctx<'_> {
             Some(code) if closed == end_of_exit(code, row.exit_reason.as_deref().unwrap_or("")) => {
                 self.stored_exit_end(row).await
             }
-            _ => closed,
+            _ => Ok(closed),
         }
     }
 
     /// The end the row's stored exit gives. The exit may have been stored
     /// with the cluster's reason before anything looked at the agent's
     /// mark (the machine stores it when the agent says the workload
-    /// ended): an end that is not a memory kill, with the mark in place,
-    /// is the deadline's. The mark is written only when the agent had not
-    /// heard of the workload's end by the deadline.
-    async fn stored_exit_end(&self, row: &RemoteInstance) -> RunStatus {
+    /// ended): an end by the stop's signal (143 or 137, not a memory
+    /// kill) with the mark in place is the deadline's (C36); any other is
+    /// the workload's own. The agent removes its mark when the workload
+    /// had ended before its stop. A mark that cannot be read leaves the
+    /// end unknown: an error, and nothing is concluded.
+    async fn stored_exit_end(&self, row: &RemoteInstance) -> Result<RunStatus> {
         let code = row.exit_code.unwrap_or(0);
         let reason = row.exit_reason.as_deref().unwrap_or("");
-        if reason != "OOMKilled"
-            && reason != why::DEADLINE_EXIT
-            && self.deadline_mark(row).await.is_some()
-        {
-            return end_of_exit(code, why::DEADLINE_EXIT);
+        if reason != why::DEADLINE_EXIT && self.stored_by_deadline(row, code, reason).await? {
+            return Ok(end_of_exit(code, why::DEADLINE_EXIT));
         }
-        end_of_exit(code, reason)
+        Ok(end_of_exit(code, reason))
     }
 
     /// The exit reason to store for the application's end `t`: the
     /// cluster's, or [`why::DEADLINE_EXIT`] when the agent's mark says the
-    /// moving deadline ended it (C36).
-    async fn exit_reason<'t>(&self, row: &RemoteInstance, t: &'t Terminated) -> &'t str {
-        let mark = self.deadline_mark(row).await;
-        if super::deadline::ended_by_deadline(mark.as_ref(), t) {
+    /// moving deadline ended it (C36). An error when that cannot be told.
+    async fn exit_reason<'t>(&self, row: &RemoteInstance, t: &'t Terminated) -> Result<&'t str> {
+        if !super::deadline::stop_exit(t.code, &t.reason) {
+            return Ok(&t.reason);
+        }
+        let mark = self.deadline_mark(row).await?;
+        Ok(if super::deadline::ended_by_deadline(mark.as_ref(), t) {
             why::DEADLINE_EXIT
         } else {
             &t.reason
-        }
+        })
     }
 
     /// `run_status`: from the row and the pod, by the Hub's clock.
@@ -917,7 +919,7 @@ impl Ctx<'_> {
             return Ok(stored.status);
         }
         if row.state == RemoteState::Closed {
-            return Ok(self.closed_end(&row).await);
+            return self.closed_end(&row).await;
         }
         // Taken over by this process where another held it (C36).
         let row = match self.remote.hold(&row.id).await {
@@ -925,9 +927,7 @@ impl Ctx<'_> {
             Err(e) if e.code == ErrorCode::InstanceLost => {
                 // Closed meanwhile, or another holder's.
                 return match self.run_row(run).await? {
-                    Some(row) if row.state == RemoteState::Closed => {
-                        Ok(self.closed_end(&row).await)
-                    }
+                    Some(row) if row.state == RemoteState::Closed => self.closed_end(&row).await,
                     _ => Err(unavailable(format!(
                         "the run is held by another Hub process: {}",
                         e.message
@@ -941,12 +941,12 @@ impl Ctx<'_> {
         if row.state == RemoteState::Stopping && row.reason.is_some() {
             let _ = self.remote.stop(&row.id, Duration::ZERO).await;
             return match self.run_row(run).await? {
-                Some(now) if now.state == RemoteState::Closed => Ok(self.closed_end(&now).await),
+                Some(now) if now.state == RemoteState::Closed => self.closed_end(&now).await,
                 _ => Ok(RunStatus::Running),
             };
         }
         if row.exit_code.is_some() {
-            return Ok(self.stored_exit_end(&row).await);
+            return self.stored_exit_end(&row).await;
         }
         let pod = self
             .remote
@@ -985,7 +985,7 @@ impl Ctx<'_> {
             && !deadline.as_ref().is_some_and(|_| deadline_killed(t))
         {
             // C31: stored before anything else is done with the pod.
-            let reason = self.exit_reason(&row, t).await;
+            let reason = self.exit_reason(&row, t).await?;
             self.remote.record_exit(&row.id, t.code, reason).await?;
             self.sync_run_log(run.run_id, &row.id).await;
             return Ok(end_of_exit(t.code, reason));
@@ -1115,8 +1115,10 @@ impl Ctx<'_> {
         if let Ok(Some(pod)) = self.remote.cluster().get(&pod_name(row.id.as_str())).await
             && let Some(t) = &pod.terminated
         {
-            let reason = self.exit_reason(&row, t).await;
-            let _ = self.remote.record_exit(&row.id, t.code, reason).await;
+            // An end that cannot be told yet is stored by a later look.
+            if let Ok(reason) = self.exit_reason(&row, t).await {
+                let _ = self.remote.record_exit(&row.id, t.code, reason).await;
+            }
             return Ok(());
         }
         self.remote.stop(&row.id, grace).await

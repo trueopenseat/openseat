@@ -1082,8 +1082,10 @@ async fn a_hub_out_of_contact_ends_the_run_at_the_agents_deadline_with_the_mark(
 /// `may_still_run`: no deadline is armed for it (so its row never says it
 /// has one, and a holder that is lost leaves it not retried), and the run
 /// is not concluded while the node does not answer. (A confirmation the
-/// Hub gave up on may still reach the agent when the node answers again;
-/// it can only end the run sooner than the Hub counts.)
+/// Hub gave up on may still reach the agent when the node answers again:
+/// the agent times it from the moment the Hub stamped it, so it never
+/// sets the agent's deadline later than the Hub's; see
+/// `a_confirmation_delivered_late_does_not_move_the_deadline_past_the_hubs`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_on_an_unreachable_node_is_may_still_run() {
     let f = fixture!();
@@ -1106,5 +1108,118 @@ async fn a_run_on_an_unreachable_node_is_may_still_run() {
     );
     f.cluster.resume_agent(&pod);
     stop_and_remove(&backend, &run).await;
+    no_pod_left(&f).await;
+}
+
+/// [6.3-B, C36] A confirmation that reaches the agent late (here, held
+/// while the node was frozen, long after the Hub gave up on it) does not
+/// move the agent's deadline past the Hub's: the agent times it from the
+/// moment the Hub stamped it, and ends the run at once when that deadline
+/// is past, not what was left of it after the confirmation came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmation_delivered_late_does_not_move_the_deadline_past_the_hubs() {
+    let f = fixture!();
+    let backend = f.kind_with(|cfg| cfg.connect_wait = Duration::from_secs(2));
+    let run = a_run_that_goes_on(&f, &backend).await;
+    let pod = openseat_exec::remote::cluster::pod_name(run.instance_id.as_str());
+    let began = Instant::now();
+    f.cluster.pause_agent(&pod);
+    let answer = backend
+        .move_run_deadline(&run, boot_now() + Duration::from_secs(6), GRACE)
+        .await;
+    assert!(
+        !matches!(answer, Ok(DeadlineSet::Armed)),
+        "nothing is armed while the node is frozen: {answer:?}"
+    );
+    // The Hub's deadline passes while the node is frozen.
+    tokio::time::sleep(Duration::from_secs(10).saturating_sub(began.elapsed())).await;
+    f.cluster.resume_agent(&pod);
+    let resumed = Instant::now();
+    let status = wait_ended(&backend, &run, Duration::from_secs(5)).await;
+    assert!(
+        resumed.elapsed() < Duration::from_secs(5),
+        "the run ends at once, not six seconds after the confirmation came"
+    );
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Deadline,
+            exit_code: None
+        }
+    );
+    backend.finish_run(&run, false).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// [6.3-B, C36, M2] A run that ended by itself is its own end, even with
+/// the agent's mark in place (one that succeeded as its deadline came):
+/// only an end by the stop's signal is the deadline's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_that_succeeded_as_its_deadline_came_is_a_success() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let run = backend
+        .start_run(f.harness.run_spec("sleep 3; exit 0"))
+        .await
+        .unwrap();
+    let dir = openseat_exec::kubernetes::runs::agent_log_dir(&f.layout, &run.instance_id);
+    let mark = openseat_agent::deadline::Mark {
+        wall_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64,
+        boot_ms: 1,
+        stopped: true,
+    };
+    std::fs::write(dir.join(openseat_agent::deadline::MARK_NAME), mark.text()).unwrap();
+    let status = wait_ended(&backend, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        }
+    );
+    // Read again so by a Hub that started anew.
+    let again = f.kind_with(|_| {});
+    assert_eq!(again.run_status(&run).await.unwrap(), status);
+    again.finish_run(&run, false).await.unwrap();
+    again.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// [6.3-B, C36, L2] An end by the stop's signal whose mark cannot be told
+/// (the agent's directory is gone) is not concluded: the status is an
+/// error, not a failure, until the mark can be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_whose_mark_cannot_be_read_is_not_concluded() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let run = backend
+        .start_run(f.harness.run_spec("sleep 2; kill -TERM $$"))
+        .await
+        .unwrap();
+    let dir = openseat_exec::kubernetes::runs::agent_log_dir(&f.layout, &run.instance_id);
+    let kept = dir.with_extension("kept");
+    std::fs::rename(&dir, &kept).unwrap();
+    app_ended(&f, &run.instance_id).await;
+    for _ in 0..3 {
+        let status = backend.run_status(&run).await;
+        assert!(status.is_err(), "not concluded: {status:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    std::fs::rename(&kept, &dir).unwrap();
+    let status = wait_ended(&backend, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(143)
+        },
+        "no mark: the signal was not the agent's stop"
+    );
+    backend.finish_run(&run, false).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
     no_pod_left(&f).await;
 }

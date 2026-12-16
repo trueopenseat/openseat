@@ -795,27 +795,52 @@ What differs:
     and through a suspension: the Hub's clock is not the node's. After
     each heartbeat that succeeded, at most every minute and every sixth
     of `cluster.run_grace`, the Hub sends the agent what is left of the
-    deadline (its last good heartbeat plus `cluster.run_grace`), and the
-    agent sets its deadline to its own clock plus that. The run's record
-    says it has a deadline only once an agent acknowledged one: an agent
-    that does not answer within five seconds, or cannot be reached,
-    armed nothing, and the Hub asks again five seconds later. When no
-    confirmation came by the deadline (the Hub is gone, cut off, or its
-    heartbeats fail), the agent writes a mark `deadline` in the run's
-    log directory, which only the agent's container mounts, and has the
-    launcher stop the workload: `TERM`, then `KILL` five seconds later.
-    The run's end is then `deadline`: the mark is there and the
-    application ended no earlier than the time the mark names (the
-    node's clock, which the cluster reports the end by), and was not
-    killed for its memory. A workload that ended by itself before its
-    deadline keeps its own end. A Hub that comes back reads the end the
-    same way. A run that never had a deadline acknowledged (its node
-    could not be reached) is `may_still_run` when its Hub is lost: it is
-    not started again by itself. An instance of a space kept on one node
-    has its deadline held the same way, without a mark. Pods made by a
-    release before this one have agents that refuse the confirmation;
-    the Hub logs each refused round and their runs keep no moving
-    deadline, only the backstop.
+    deadline (its last good heartbeat plus `cluster.run_grace`) and the
+    moment it sent it, on its own clock from boot. The agent carries
+    that moment to its own clock by the smallest difference of the two
+    clocks it has seen on the connection (the connection's first message
+    carries the Hub's clock too), so whatever the confirmation waited
+    for on the way (a connection being made, a node that did not answer)
+    is not added: a confirmation that comes late never sets the agent's
+    deadline later than the Hub's by more than the one-way delay of the
+    connection's fastest message, at most the 15 seconds the Hub waits
+    for the agent's first answer. The run's record says it has a
+    deadline only once an agent acknowledged one: an agent that does not
+    answer within five seconds, or cannot be reached, armed nothing, and
+    the Hub asks again five seconds later. When no confirmation came by
+    the deadline (the Hub is gone, cut off, or its heartbeats fail), the
+    agent writes a mark `deadline` in the run's log directory, which
+    only the agent's container mounts, and has the launcher stop the
+    workload: `TERM`, then `KILL` five seconds later. The stop is sent
+    again until the launcher answers; a launcher that connects after the
+    deadline is told to stop before it has an environment, and the
+    environment is refused, so the workload never starts. The mark says
+    `stopping` until the launcher says it signalled the workload, then
+    `stopped`; when the launcher says the workload had ended already,
+    the mark is removed. The run's end is then `deadline` only when the
+    mark is there and the application was ended by `TERM` or `KILL`
+    (exit 143 or 137, not killed for its memory), no earlier than a
+    second before the time the mark names (the node's clock, which the
+    cluster reports the end by, in whole seconds). Any other end is the
+    workload's own: one that exits 0 on the stop's
+    `TERM`, or succeeds as its deadline comes, is a success. A mark that
+    cannot be read (the volume does not answer, or the agent's directory
+    is gone) leaves the end unknown: the run's status is an error and
+    nothing is concluded. A Hub that comes back reads the end the same
+    way. A run that never had a deadline acknowledged (its node could
+    not be reached) is `may_still_run` when its Hub is lost: it is not
+    started again by itself. An instance of a space kept on one node has
+    its deadline held the same way (`confirm_instance`), with the same
+    mark and stop.
+*   **An agent older than the Hub.** Pods made by a release before this
+    one have agents that do not know the confirmation. Their runs keep
+    no moving deadline, only the backstop, and the Hub logs each refused
+    round; an instance of a space on one node in such a pod is stopped,
+    as one that cannot be armed. When a pod this Hub process asked for
+    answers so, the configured agent image is out of date: the backend
+    says from then on, until the Hub restarts, that it holds no moving
+    deadline, with a warning, so spaces on one node are refused rather
+    than started and stopped again and again.
 *   **Not done.** The log is copied to the run's log when the Hub looks
     at the run, not followed.
 

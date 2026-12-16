@@ -465,11 +465,14 @@ A run ends in one of these ways, and its record says which.
     its deadline, not the Hub: on `systemd` a timer of the helper stops
     the unit, on `podman` the run's supervisor reads a file the Hub
     writes, on `kubernetes` the agent stops it once no confirmation came
-    and leaves a mark `deadline`. A run that ignores the stop signal is killed later: 10
-    seconds after on `systemd`, 5 seconds after on `podman` and
-    `kubernetes`. The run's result says `deadline`, and its record says `lost`
-    with the detail `deadline`; **such a run is started again by
-    `retries`**, because it is known to be stopped.
+    and leaves a mark `deadline`. A run that ignores the stop signal is
+    killed later: 10 seconds after on `systemd`, 5 seconds after on
+    `podman` and `kubernetes`. The run's result says `deadline`, and its
+    record says `lost` with the detail `deadline`; **such a run is
+    started again by `retries`**, because it is known to be stopped. On
+    `kubernetes` only a run ended by the stop's signal is a `deadline`
+    end: one that exits 0 on it, or succeeds as its deadline comes,
+    keeps its own end.
 *   **No deadline.** A run that has none (the `process` backend, a
     helper that cannot arm one, SQLite) goes on while the Hub is away.
     On a cluster a run like that on a node that is gone is recorded

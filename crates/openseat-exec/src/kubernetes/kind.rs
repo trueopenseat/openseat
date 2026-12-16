@@ -105,6 +105,8 @@ pub struct KubernetesBackend {
     /// The protections and the images (piece 6.1-D2). `None` over the
     /// tests' host pods unless a test gives one ([`Self::examined_by`]).
     examiner: Option<super::protect::Examiner>,
+    /// Whether the pods' agents hold the moving deadline (piece 6.3-B).
+    holding: super::deadline::Holding,
 }
 
 impl std::fmt::Debug for KubernetesBackend {
@@ -509,6 +511,7 @@ impl KubernetesBackend {
             version: Mutex::default(),
             work,
             examiner: Some(examiner),
+            holding: super::deadline::Holding::default(),
         }
     }
 
@@ -545,6 +548,7 @@ impl KubernetesBackend {
             },
             examiner: self.examiner.as_ref(),
             relays: Some(&self.relays),
+            holding: &self.holding,
         }
     }
 
@@ -585,6 +589,7 @@ impl KubernetesBackend {
             observe: false,
             version: Mutex::default(),
             examiner: None,
+            holding: super::deadline::Holding::default(),
         }
     }
 
@@ -795,8 +800,9 @@ impl KubernetesBackend {
             file_work: FileWork::Workload,
             capacity: Capacity::Own,
             // The agent of each pod holds it on its own clock (C36,
-            // piece 6.3-B).
-            moving_deadline: true,
+            // piece 6.3-B), until a pod this process asked for answers as
+            // an agent older than the Hub.
+            moving_deadline: self.holding.agents_hold(),
             platforms,
             instance_memory,
             testing_only: false,
