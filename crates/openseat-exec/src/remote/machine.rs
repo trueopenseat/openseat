@@ -26,7 +26,7 @@ use openseat_types::id::InstanceId;
 use openseat_types::remote::{RemoteChange, RemoteInstance, RemoteKind, RemoteState};
 use openseat_types::spec::{InstanceMetadata, InstanceSpec};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -523,6 +523,12 @@ struct Shared {
     /// Rows this process took again with an epoch above its own, because
     /// their agent had seen a higher one (C32): the epoch it gave each.
     raised: Mutex<HashMap<String, i64>>,
+    /// Rows this process wrote with its own epoch: those it inserted and
+    /// those it took. A row of this member at this process's epoch that is
+    /// not among them was given by a cleaning from a member whose epoch
+    /// happened to be the same (piece 6.3-A): it is taken, not held as it
+    /// is, since its agent may know that epoch from the former holder.
+    written: Mutex<HashSet<String>>,
     /// Told the id of each row this process takes from another holder or
     /// an earlier epoch, once it holds it (see [`Streams::on_taken`]).
     on_taken: Mutex<Vec<TakenHook>>,
@@ -692,6 +698,7 @@ impl Remote {
                 creds,
                 epoch: OnceCell::new(),
                 raised: Mutex::new(HashMap::new()),
+                written: Mutex::new(HashSet::new()),
                 on_taken: Mutex::new(Vec::new()),
                 attested: Mutex::new(HashMap::new()),
                 trust_locks: Mutex::new(HashMap::new()),
@@ -944,9 +951,15 @@ impl Shared {
             // C67 (6)). Said before it is written, so that no other task
             // of this process sees the row as another holder's in between.
             let take_at = epoch.max(row.owner_epoch.saturating_add(1));
-            if take_at != epoch {
+            // Whether this task said it: of two tasks that race to take
+            // the row at this process's epoch, the one whose take fails
+            // leaves the other's word.
+            let said = if take_at != epoch {
                 lock(&self.raised).insert(id.to_string(), take_at);
-            }
+                false
+            } else {
+                lock(&self.written).insert(id.to_string())
+            };
             let taken = self
                 .records
                 .take(
@@ -957,10 +970,14 @@ impl Shared {
                     take_at,
                 )
                 .await;
-            if take_at != epoch && !matches!(taken, Ok(Some(_))) {
-                let mut raised = lock(&self.raised);
-                if raised.get(id.as_str()) == Some(&take_at) {
-                    raised.remove(id.as_str());
+            if !matches!(taken, Ok(Some(_))) {
+                if take_at != epoch {
+                    let mut raised = lock(&self.raised);
+                    if raised.get(id.as_str()) == Some(&take_at) {
+                        raised.remove(id.as_str());
+                    }
+                } else if said {
+                    lock(&self.written).remove(id.as_str());
                 }
             }
             return match taken? {
@@ -1002,7 +1019,7 @@ impl Shared {
     /// with the one it raised the row to itself.
     fn is_mine(&self, row: &RemoteInstance, epoch: i64) -> bool {
         row.member_id == self.cfg.member_id
-            && (row.owner_epoch == epoch
+            && ((row.owner_epoch == epoch && lock(&self.written).contains(row.id.as_str()))
                 || lock(&self.raised).get(row.id.as_str()) == Some(&row.owner_epoch))
     }
 
@@ -1065,6 +1082,7 @@ impl Shared {
             c.token.cancel();
         }
         lock(&self.raised).remove(id.as_str());
+        lock(&self.written).remove(id.as_str());
         lock(&self.attested).remove(id.as_str());
         lock(&self.trust_locks).remove(id.as_str());
     }
@@ -2584,7 +2602,10 @@ impl Remote {
             reason_detail: None,
             sent_pod: sent_text,
         };
+        // Said before it is written, as a take is (see `written`).
+        lock(&sh.written).insert(id.to_string());
         if !sh.records.insert(&row).await? {
+            lock(&sh.written).remove(id.as_str());
             return Err(Error::new(
                 ErrorCode::InstanceExitedAtStart,
                 format!("instance {id} exists: an id is used once"),

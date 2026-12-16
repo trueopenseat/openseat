@@ -163,9 +163,9 @@ mod mem {
 
         /// What the cleaning of the member `from` does to its rows in the
         /// Hub's store (piece 6.3-A, C34): each open row that is not a
-        /// run's is the member `to`'s, with the epoch it had. How many
-        /// rows changed.
-        pub fn reown_pods(&self, from: &str, to: &str) -> usize {
+        /// run's is the member `to`'s, under its node name `to_name`, with
+        /// the epoch it had. How many rows changed.
+        pub fn reown_pods(&self, from: &str, to: &str, to_name: &str) -> usize {
             let mut g = self.lock();
             let mut n = 0;
             for r in g.rows.values_mut() {
@@ -174,6 +174,7 @@ mod mem {
                     && r.kind != openseat_types::remote::RemoteKind::Run
                 {
                     r.member_id = to.to_owned();
+                    r.owner_name = to_name.to_owned();
                     n += 1;
                 }
             }

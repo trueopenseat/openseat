@@ -209,13 +209,56 @@ async fn a_live_member_of_another_node_takes_a_gone_members_rows_only_once_they_
 
     // The cleaning gives it to the other member.
     let me = other.remote().config().member_id.clone();
-    assert_eq!(f.records.reown_pods(&was.member_id, &me), 1);
+    assert_eq!(f.records.reown_pods(&was.member_id, &me, "hub-1"), 1);
     let listed = other.list().await.unwrap();
     assert!(listed.iter().any(|l| l.instance == i));
     let taken = row_of(&f, &i.instance_id);
     assert_eq!(taken.member_id, me);
     assert!(taken.owner_epoch > was.owner_epoch);
     wait_ready(&other, &i, READY).await;
+    other.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
+/// [6.3-A, C32, C34] A row the cleaning gave is taken at its first use even
+/// when its epoch is the one the new holder's process has (two processes
+/// that first used their epochs in the same millisecond): the agent may
+/// have seen that epoch from the former holder. After the take the former
+/// holder, still running, can neither stop the pod nor take the row back:
+/// the row names another node now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_given_row_is_taken_even_at_the_new_holders_epoch_and_the_former_holder_is_refused() {
+    let f = fixture!();
+    let former = f.backend();
+    let i = started(&f, &former).await;
+    let other = f.backend_with(|c| c.owner_name = "hub-1".to_owned());
+    let epoch = other.remote().epoch().await.unwrap();
+    // The former holder had the same epoch.
+    let mut row = row_of(&f, &i.instance_id);
+    row.owner_epoch = epoch;
+    f.records.put(row.clone());
+    let me = other.remote().config().member_id.clone();
+    assert_eq!(f.records.reown_pods(&row.member_id, &me, "hub-1"), 1);
+    let listed = other.list().await.unwrap();
+    assert!(listed.iter().any(|l| l.instance == i));
+    let taken = row_of(&f, &i.instance_id);
+    assert_eq!(taken.member_id, me);
+    assert!(
+        taken.owner_epoch > epoch,
+        "a given row is taken above its epoch, not held as it is"
+    );
+    wait_ready(&other, &i, READY).await;
+
+    // The former holder runs on and judges every other member gone: it
+    // takes nothing back and stops nothing.
+    let _ = former.stop(&i, Duration::from_secs(2)).await;
+    let _ = former.list().await;
+    let now = row_of(&f, &i.instance_id);
+    assert_eq!(
+        (now.member_id.as_str(), now.owner_epoch),
+        (me.as_str(), taken.owner_epoch)
+    );
+    assert_eq!(f.cluster.pods().len(), 1, "the pod runs on");
+    assert!(other.probe(&i, &ready_check()).await.passed());
     other.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
 
