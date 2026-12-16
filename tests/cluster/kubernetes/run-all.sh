@@ -612,9 +612,17 @@ if has_stage runs && [ "$installed" = yes ]; then
     # The directories of the runs that ended and were removed: neither
     # `runs/<run>/` nor the agent's directory `logs/runs/<instance>` is
     # left (the run's log, `logs/runs/<run>.log`, is the Hub's and stays).
+    # Both directories must be there and readable, and `find` must not
+    # fail: a path that is wrong or cannot be read is no answer.
     no_run_dirs() {
-        [ -z "$(find "$volume/runs" -mindepth 1 -maxdepth 1 2>/dev/null)" ] &&
-            [ -z "$(find "$volume/logs/runs" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)" ]
+        local dir left
+        for dir in "$volume/runs" "$volume/logs/runs"; do
+            [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || return 1
+        done
+        left=$(find "$volume/runs" -mindepth 1 -maxdepth 1 2>&1) || return 1
+        [ -z "$left" ] || return 1
+        left=$(find "$volume/logs/runs" -mindepth 1 -maxdepth 1 -type d 2>&1) || return 1
+        [ -z "$left" ]
     }
     job="${space}j"
     mkdir "$work/$job"
