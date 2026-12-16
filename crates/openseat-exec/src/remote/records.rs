@@ -55,6 +55,18 @@ pub trait RemoteRecords: Send + Sync + 'static {
 /// replica, a former Hub process is the only holder there can be.
 pub trait Holders: Send + Sync + 'static {
     fn is_gone<'a>(&'a self, member_id: &'a str) -> BoxFuture<'a, bool>;
+
+    /// Whether this process's own member still holds what it holds: its
+    /// membership is not lost and its fence's deadline has not passed
+    /// (piece 6.1-G). What only the database's fence cannot keep from a
+    /// former Hub that still runs beside its successor, the claims of
+    /// user ids on the shared volume (C71 (2)), is changed only while
+    /// this answers `true`. Read often: it must be cheap. Without a
+    /// membership (a Hub of one process on SQLite, a test) it is always
+    /// `true`.
+    fn holds(&self) -> bool {
+        true
+    }
 }
 
 /// Every other holder is gone: a Hub with a single member.

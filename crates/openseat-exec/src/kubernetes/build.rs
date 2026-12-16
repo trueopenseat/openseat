@@ -301,6 +301,14 @@ impl Ctx<'_> {
         if !self.claims_ids() {
             return Ok((rustix::process::getuid().as_raw(), None));
         }
+        // A member that no longer holds starts no build (piece 6.1-G):
+        // the refusal a Hub gives while its heartbeat is late.
+        if !self.claims().is_current() {
+            return Err(openseat_types::error::Error::new(
+                openseat_types::error::ErrorCode::StorageDatabaseUnavailable,
+                super::uids::FENCED,
+            ));
+        }
         // The ids of pods the cluster has, whoever made them, and of the
         // open rows. A list that is not complete adds nothing; the
         // claims hold what builds hold.
@@ -661,6 +669,16 @@ impl Ctx<'_> {
     /// call of this process holds. What cannot be put right now (a pod
     /// that is not shown gone) stays noted and is logged.
     pub(super) async fn heal_notes(&self) {
+        // A former Hub beside its successor puts nothing right: the note
+        // may be of the successor's build, and healing gives its id back
+        // (piece 6.1-G).
+        if self.claims_ids() && !self.claims().is_current() {
+            tracing::debug!(
+                "the notes of builds are not healed: {}",
+                super::uids::FENCED
+            );
+            return;
+        }
         let dir = self.records_dir();
         let listed = files::call(move || {
             let list = match std::fs::read_dir(&dir) {
@@ -721,8 +739,13 @@ impl Ctx<'_> {
     /// back: one of a probe that was given up part way keeps its id
     /// until its pod is shown gone, and no longer.
     ///
-    /// **Not safe between two Hub processes** (release 1 runs one). What
-    /// is open is written at [`UidClaims::give`](super::uids::UidClaims::give):
+    /// **A former Hub beside its successor** (piece 6.1-G) frees nothing:
+    /// while its member no longer holds, this returns at once, and
+    /// [`UidClaims::give`](super::uids::UidClaims::give) refuses as well.
+    ///
+    /// **Not safe between two live Hub processes** (several replicas,
+    /// release 3). What is open is written at
+    /// [`UidClaims::give`](super::uids::UidClaims::give):
     /// the last look at a claim and its unlink are two calls, with a
     /// `take` possible between; an `emptying` claim of another process
     /// is given back here once it is 120 s old and no pod is listed as
@@ -731,6 +754,10 @@ impl Ctx<'_> {
     /// before each pod. Piece 6.3 must close them.
     pub(super) async fn free_claims(&self) {
         if !self.claims_ids() {
+            return;
+        }
+        if !self.claims().is_current() {
+            tracing::debug!("no claim of a build's id is freed: {}", super::uids::FENCED);
             return;
         }
         let claims = match self.claims().claims().await {

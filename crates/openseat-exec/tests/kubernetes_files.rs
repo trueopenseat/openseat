@@ -12,6 +12,7 @@ use openseat_exec::backend::{Backend, EnvKind, Environments, Interpreter, LogSin
 use openseat_exec::conformance::{http_get, ready_check, wait_ready};
 use openseat_exec::env::BuildSettings;
 use openseat_exec::kubernetes::KubernetesBackend;
+use openseat_exec::kubernetes::uids::FENCED;
 use openseat_exec::remote::cluster::ExpectedMount;
 use openseat_types::error::ErrorCode;
 use openseat_types::id::SpaceId;
@@ -970,6 +971,78 @@ async fn a_claim_that_no_note_names_is_given_back_by_the_next_hub() {
     backend.housekeeping().await.expect("housekeeping");
     assert!(!claim_of(&f, BUILD_UIDS.0).exists());
     drop(gate);
+}
+
+/// A member's word that it still holds, switched by the test.
+struct Holding(Arc<std::sync::atomic::AtomicBool>);
+
+impl openseat_exec::remote::records::Holders for Holding {
+    fn is_gone<'a>(&'a self, _: &'a str) -> openseat_exec::backend::BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+    fn holds(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// [6.1-G, M2] C71 (2): a former Hub that runs on beside its successor
+/// (a pod deleted by force, its container still running) shares the
+/// claims of user ids with it. Once its member no longer holds, its
+/// housekeeping leaves the successor's fresh claim alone (one no note
+/// names yet, old enough to be given back otherwise), and a build it
+/// would start is refused as the start of a fenced member is. Holding
+/// again, the same housekeeping gives the claim back: the fence is what
+/// kept it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fenced_hub_changes_no_claim_of_its_successor() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let f = fixture!();
+    let gate = tempfile::Builder::new()
+        .prefix("osg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let holds = Arc::new(AtomicBool::new(true));
+    let backend = f.kind_ranged_held(
+        builds(stand_in_uv(gate.path())),
+        BUILD_UIDS,
+        Arc::new(Holding(holds.clone())),
+        |_| {},
+    );
+    backend
+        .work()
+        .set_waits(|w| w.claim_settle = Duration::ZERO);
+    // The successor's claim, its note not written yet.
+    let claim = claim_of(&f, BUILD_UIDS.0);
+    std::fs::create_dir_all(claim.parent().unwrap()).unwrap();
+    std::fs::write(&claim, b"the-successors-build").unwrap();
+
+    holds.store(false, Ordering::SeqCst);
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(
+        claim.exists(),
+        "a fenced Hub gave back its successor's claim"
+    );
+    let spec = planned(&backend, &bundle(&f), "uv.lock");
+    let refused = backend
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.code,
+        ErrorCode::StorageDatabaseUnavailable,
+        "{refused}"
+    );
+    assert!(refused.message.contains(FENCED), "{refused}");
+    assert!(f.cluster.pods().is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&claim).unwrap(),
+        "the-successors-build"
+    );
+    assert!(!claim_of(&f, BUILD_UIDS.0 + 1).exists());
+
+    holds.store(true, Ordering::SeqCst);
+    backend.housekeeping().await.expect("housekeeping");
+    assert!(!claim.exists(), "the control: a holding Hub gives it back");
 }
 
 /// C18: every id of `build_uids` held is a build that waits its turn,

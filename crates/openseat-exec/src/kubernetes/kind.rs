@@ -498,6 +498,9 @@ impl KubernetesBackend {
             on.build_uids,
         );
         work.adopt_claims(examiner.claims().clone());
+        // The examiner's checks take claims too: they follow this
+        // member's hold from the start (piece 6.1-G).
+        examiner.claims().fence_by(holders.clone());
         let remote = Remote::new(cfg, cluster, records, holders, creds, move |id| {
             log_dir(&for_logs, id).join(openseat_agent::logs::LOG_NAME)
         });
@@ -522,6 +525,7 @@ impl KubernetesBackend {
     pub fn with_builds(mut self, mut work: super::tasks::Work) -> Self {
         if let Some(examiner) = &self.examiner {
             work.adopt_claims(examiner.claims().clone());
+            examiner.claims().fence_by(self.remote.holders().clone());
         }
         self.work = work;
         self
@@ -614,6 +618,7 @@ impl KubernetesBackend {
             on.images.clone(),
         );
         self.work.adopt_claims(examiner.claims().clone());
+        examiner.claims().fence_by(self.remote.holders().clone());
         self.examiner = Some(examiner);
         self
     }
@@ -624,6 +629,7 @@ impl KubernetesBackend {
     #[must_use]
     pub fn examined_by(mut self, examiner: super::protect::Examiner) -> Self {
         self.work.adopt_claims(examiner.claims().clone());
+        examiner.claims().fence_by(self.remote.holders().clone());
         self.examiner = Some(examiner);
         self
     }

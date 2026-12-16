@@ -3,7 +3,8 @@
 # Hub in a real cluster, from the chart to a served page, end to end. It
 # installs the chart with the Hub's own workload on a prepared one-node
 # cluster, lets the Hub establish its protections in real pods, publishes
-# a small application through the Hub's API, restarts the Hub, deletes the
+# a small application through the Hub's API, restarts the Hub, replaces its
+# pod while an instance runs (the succession of piece 6.1-G), deletes the
 # space, and runs the other cluster scripts of this directory against that
 # installation. One line for each case:
 #
@@ -74,11 +75,12 @@
 #               hold "openseat". Passed on to chart-tests.sh.
 #   OPENSEAT_TEST_STAGES
 #               the stages to run, as words. Default "chart install
-#               status content protections restart delete check files command",
+#               status content protections restart succession delete check
+#               files command",
 #               which
 #               is also their order whatever the order of the words.
 #               `install` is needed by every later one, and `content` by
-#               `restart` and `delete`. `chart` is chart-tests.sh, which
+#               `restart`, `succession` and `delete`. `chart` is chart-tests.sh, which
 #               installs a release of its own before this one.
 #   OPENSEAT_TEST_INTERVAL
 #               passed on to protections-tests.sh: the seconds it waits
@@ -95,6 +97,11 @@
 #               content image by a tag, which the node then names the
 #               image by (C58); the instance must survive the restart with
 #               a warning. The tag and the namespace are removed again.
+#   OPENSEAT_K3S_CRICTL
+#               the command that reaches the node's container runtime as
+#               crictl (default `k3s crictl`). The stage `succession`
+#               reads with it whether the container of a Hub pod deleted
+#               by force still runs on the node, and that container's log.
 #   OPENSEAT_TEST_KEEP=1
 #               leave everything in place for a look, and say where.
 #
@@ -152,7 +159,7 @@ python_path=${OPENSEAT_TEST_PYTHON_PATH:-/usr/local/bin/python3.13}
 uv_dir=${OPENSEAT_TEST_UV_DIR:-/opt/uv}
 port=${OPENSEAT_TEST_PORT:-18480}
 require=${OPENSEAT_TEST_REQUIRE:-default}
-stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart delete check files command}
+stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart succession delete check files command}
 first_process=${OPENSEAT_TEST_FIRST_PROCESS:-hub}
 fixture=${OPENSEAT_TEST_FIXTURE:-$repo/crates/openseat-hub/tests/fixtures/fastapi}
 has_stage() { case " $stages " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -222,6 +229,7 @@ trap cleanup EXIT INT TERM
 ns_tag="$rel-tag"
 tagged="${content_image%@*}:harness-$rand"
 read -r -a k3s_ctr <<<"${OPENSEAT_K3S_CTR:-k3s ctr}"
+read -r -a k3s_crictl <<<"${OPENSEAT_K3S_CRICTL:-k3s crictl}"
 tagged_by_us=
 untag() {
     [ -n "$tagged_by_us" ] || return 0
@@ -651,6 +659,113 @@ if has_stage restart && [ "$deployed" = yes ]; then
         fi
     else
         bad "the Hub's pod is replaced and is ready again" "after 10 minutes: $(hub_log)"
+    fi
+fi
+
+# --- succession: a replaced Hub pod adopts at once (C33 (b), piece 6.1-G) ------
+# The Hub's pod is deleted while an instance runs. Its replacement is a new
+# pod of the same name with a new UID and a new runtime directory, so the
+# lock of S5 C93 proves nothing; the new Hub asks the cluster for the pod
+# the earlier member recorded in `member_pods`, finds it gone (the name is
+# its own pod's, of another UID), says so in its log, and takes the
+# earlier member's instance over at once: the same content pod answers as
+# the same instance within a minute of the new Hub being ready. Then the
+# same with the pod deleted by force, and the former process, where its
+# container runs on, fenced.
+if has_stage succession && [ "$deployed" = yes ]; then
+    wait_for 120 served
+    instance_before=$(instance_of "$(ask)")
+    before=$(content_pods)
+    old_uid=$(kc -n "$ns_hub" get pod "$hub_pod" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+    kc -n "$ns_hub" delete pod "$hub_pod" --wait=true --timeout=120s >/dev/null 2>&1
+    replaced() {
+        local uid
+        uid=$(kc -n "$ns_hub" get pod "$hub_pod" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+        [ -n "$uid" ] && [ "$uid" != "$old_uid" ] && hub_ready
+    }
+    proof() { kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep 'the cluster shows gone' | grep -q "$old_uid"; }
+    same_instance() { [ -n "$instance_before" ] && [ "$(instance_of "$(ask)")" = "$instance_before" ]; }
+    if [ -n "$old_uid" ] && wait_for 600 replaced && forward; then
+        ready_at=$(date +%s)
+        new_uid=$(kc -n "$ns_hub" get pod "$hub_pod" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+        ok "the Hub's pod is replaced by a pod of another UID ($old_uid, then $new_uid)"
+        if wait_for 60 proof; then
+            ok "the new Hub took over from the earlier member by the proof that its pod is gone"
+            echo "INFO $(kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep -m1 'the cluster shows gone' | cut -c1-240)"
+        else
+            bad "the new Hub took over from the earlier member by the proof that its pod is gone" \
+                "$(first_line "$(kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep -E 'took over|joined as|earlier member' | head -n 3)")"
+        fi
+        if wait_for 60 same_instance; then
+            ok "the same instance answers through the new Hub within $(( $(date +%s) - ready_at )) s of its readiness"
+        else
+            bad "the same instance answers through the new Hub within a minute of its readiness" \
+                "$(first_line "$(ask 2>&1 || echo no answer)")"
+        fi
+        after=$(content_pods)
+        if [ -n "$before" ] && [ "$before" = "$after" ]; then
+            ok "the instance's pod is the same pod after the succession"
+        else
+            bad "the instance's pod is the same pod after the succession" "before \`$(first_line "$before")\`, after \`$(first_line "$after")\`"
+        fi
+    else
+        bad "the Hub's pod is replaced by a pod of another UID" "after 10 minutes: $(hub_log)"
+    fi
+
+    # The same, deleted by force (`--grace-period=0 --force`): the API
+    # forgets the pod at once, while its container may still run on the
+    # node. The successor takes over by the same proof; the former
+    # process, if it runs on, is fenced: its member is ended, its writes
+    # are refused, the agents refuse its epoch, and its rejoin is refused
+    # beside the successor's pod (read from its own log on the node).
+    wait_for 120 served
+    instance_before=$(instance_of "$(ask)")
+    old_uid=$(kc -n "$ns_hub" get pod "$hub_pod" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+    old_container=$(kc -n "$ns_hub" get pod "$hub_pod" \
+        -o 'jsonpath={.status.containerStatuses[?(@.name=="hub")].containerID}' 2>/dev/null)
+    old_container=${old_container#*://}
+    kc -n "$ns_hub" delete pod "$hub_pod" --grace-period=0 --force >/dev/null 2>&1
+    if [ -n "$old_uid" ] && wait_for 600 replaced && forward; then
+        ready_at=$(date +%s)
+        ok "a Hub pod deleted by force is replaced by a pod of another UID"
+        if wait_for 60 proof; then
+            ok "after a deletion by force the new Hub took over by the proof that the former pod is gone"
+        else
+            bad "after a deletion by force the new Hub took over by the proof that the former pod is gone" \
+                "$(first_line "$(kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep -E 'took over|joined as|earlier member|not checked|does not show' | head -n 3)")"
+        fi
+        if wait_for 60 same_instance; then
+            ok "after a deletion by force the same instance answers within $(( $(date +%s) - ready_at )) s"
+        else
+            bad "after a deletion by force the same instance answers within a minute" \
+                "$(first_line "$(ask 2>&1 || echo no answer)")"
+        fi
+        former_log() { "${k3s_crictl[@]}" logs "$old_container" 2>&1; }
+        former_runs() {
+            "${k3s_crictl[@]}" inspect -o go-template --template '{{.status.state}}' \
+                "$old_container" 2>/dev/null | grep -q CONTAINER_RUNNING
+        }
+        fenced() {
+            former_log | grep -qE 'was declared gone|is ended, or its hold was given up|agent\.epoch_lower|could not rejoin and leaves'
+        }
+        if [ -z "$old_container" ] || ! "${k3s_crictl[@]}" version >/dev/null 2>&1; then
+            skipped "the former process of a pod deleted by force is fenced" \
+                "the node's container runtime cannot be read here (${k3s_crictl[*]}; OPENSEAT_K3S_CRICTL)"
+        elif ! former_runs && ! former_log >/dev/null 2>&1; then
+            skipped "the former process of a pod deleted by force is fenced" \
+                "its container ended with the pod and is gone from the node"
+        elif wait_for 60 fenced; then
+            ok "the former process of a pod deleted by force is fenced (its own log)"
+            echo "INFO $(former_log | grep -m1 -E 'was declared gone|is ended|epoch_lower|could not rejoin' | cut -c1-240)"
+        elif former_runs; then
+            bad "the former process of a pod deleted by force is fenced" \
+                "it still runs and its log says nothing of a fence: $(first_line "$(former_log | tail -n 3)")"
+        else
+            skipped "the former process of a pod deleted by force is fenced" \
+                "its container ended before the successor came: $(first_line "$(former_log | tail -n 1)")"
+        fi
+    else
+        bad "a Hub pod deleted by force is replaced by a pod of another UID" "after 10 minutes: $(hub_log)"
     fi
 fi
 

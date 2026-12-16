@@ -299,6 +299,9 @@ impl Joining {
                 lock: self.lock,
                 wait: self.wait,
                 layout: self.layout,
+                // A Hub in a pod records its pod and proves a replaced
+                // one gone by the cluster (C33 (b)).
+                pods: crate::membership::PodFacts::from_environment(),
             },
         )
         .await
@@ -1928,6 +1931,17 @@ impl Holding {
     pub fn can_work(&self) -> bool {
         if let Some(member) = &self.member {
             return member.can_work();
+        }
+        !self.is_lost() && self.age() <= STOP_WORK_AFTER
+    }
+
+    /// Whether this process still holds what it holds: as
+    /// [`crate::membership::Membership::is_current`] for a member, and
+    /// otherwise its lease is not lost and was renewed within
+    /// [`STOP_WORK_AFTER`] (piece 6.1-G).
+    pub fn is_current(&self) -> bool {
+        if let Some(member) = &self.member {
+            return member.is_current();
         }
         !self.is_lost() && self.age() <= STOP_WORK_AFTER
     }

@@ -133,6 +133,79 @@ async fn a_higher_epoch_takes_the_instance_and_the_earlier_client_is_refused() {
     b.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
 
+/// [6.1-G, C32] A successor (a new member with a higher epoch, its holder
+/// gone) takes every instance at its first list and reaches every agent at
+/// once; after that first contact every agent refuses the former Hub's
+/// epoch, and a relay the former Hub had open, idle at the moment, is cut
+/// by the agent. (The Hub's own form, with members and the cluster's proof,
+/// is in the Hub's `remote_kind` tests.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_reaches_every_agent_at_once_and_the_former_relays_are_cut() {
+    let f = fixture!();
+    let a = f.backend();
+    let first = started(&f, &a).await;
+    let second = started(&f, &a).await;
+    let a_epoch = a.remote().epoch().await.unwrap();
+    let mut relay = a.connect(&first).await.expect("a relay of the former Hub");
+    let mut byte = [0u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), relay.read(&mut byte))
+            .await
+            .is_err(),
+        "the relay is open before the successor comes"
+    );
+
+    let b = f.backend();
+    let listed = b.list().await.unwrap();
+    for i in [&first, &second] {
+        assert!(listed.iter().any(|l| &l.instance == i));
+        wait_ready(&b, i, READY).await;
+    }
+    let cut = tokio::time::timeout(Duration::from_secs(10), async {
+        let _ = relay
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut seen = Vec::new();
+        relay.read_to_end(&mut seen).await.map(|_| seen)
+    })
+    .await
+    .expect("the former Hub's relay was not cut");
+    assert!(
+        cut.as_ref().map(|seen| seen.is_empty()).unwrap_or(true),
+        "the cut relay carried an answer"
+    );
+    let creds = f.authorities.get();
+    for i in [&first, &second] {
+        let row = row_of(&f, &i.instance_id);
+        assert!(row.owner_epoch > a_epoch);
+        let identity = Arc::new(
+            creds
+                .signing()
+                .issue(&HubCertSpec {
+                    member: a.remote().config().member_id.clone(),
+                    installation: INSTALLATION.to_owned(),
+                    life: Duration::from_secs(3600),
+                })
+                .unwrap(),
+        );
+        let mut p = LinkParams::new(
+            row.address.as_deref().unwrap().parse().unwrap(),
+            identity,
+            i.instance_id.as_str(),
+            a_epoch as u64,
+        );
+        p.pin = row.cert_fingerprint.clone();
+        match AgentLink::connect(p).await {
+            Err(LinkError::Agent { code, .. }) => assert_eq!(code, "agent.epoch_lower"),
+            other => panic!("the former epoch must be refused: {:?}", other.map(|_| ())),
+        }
+        assert!(!a.probe(i, &ready_check()).await.passed());
+    }
+    for i in [&first, &second] {
+        b.stop(i, Duration::from_secs(5)).await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_database_restored_over_a_newer_one_is_accepted_by_surviving_agents() {
     let f = fixture!();

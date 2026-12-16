@@ -24,18 +24,33 @@
 //! It cancels the work of the earlier member, joins as a new member,
 //! takes back what it may keep, and is `active` again. Until its new row
 //! is decided it answers its readiness as it did before.
+//!
+//! **A replaced Hub pod** (stage 6, piece 6.1-G; C33 (b), (c)). A Hub
+//! container restarted in the same pod keeps its runtime directory, and
+//! the lock proves as above. A pod that is replaced has a new runtime
+//! directory, so the lock never proves it: the Hub records its own pod in
+//! `member_pods` once it joins ([`PodFacts`]), if a fresh `get` of that
+//! pod answers its own UID (otherwise it records nothing and uses no pod
+//! proof: its variables are not the cluster's word), and a later Hub of the same
+//! name whose lock does not prove an earlier row asks the cluster for the
+//! pod that row recorded. When a fresh `get` shows that pod gone (no pod
+//! of that name, or one of another UID), the row is proven as by the
+//! lock: the Hub succeeds it at once, or takes back from it (C100).
+//! Without that answer the row is unknown, and the Hub takes the slow path
+//! of C106: it waits for the row's heartbeat to go stale.
 
+use openseat_exec::remote::succession::{HubPods, MemberPod, PodPlace, PodSeen};
 use openseat_store::model::EndedDeployment;
 use openseat_store::model::{
     Beat, Beaten, EndedWhy, HostMark, JoinRefused, JoinRule, Member, MemberActivated, MemberState,
     Millis, NewMember, NodeId, Release,
 };
-use openseat_store::repo::{MemberRepo, StoreError};
+use openseat_store::repo::{MemberRepo, RemoteRepo, StoreError};
 use openseat_store::{DatabaseKind, Follow, HeldMember, HubStore, MemberHold, lease_clock};
 use openseat_types::ErrorCode;
 use openseat_types::config::HubConfig;
 use openseat_types::paths::Layout;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -468,13 +483,26 @@ pub fn case_of(
     wait: Duration,
     now: Millis,
 ) -> StartCase {
-    let wait = Millis::try_from(wait.as_millis()).unwrap_or(Millis::MAX);
+    case_with(rows, mark, &BTreeSet::new(), wait, now)
+}
+
+/// [`case_of`], where the rows `pod_gone` names are proven too: the pod
+/// each recorded in `member_pods` was shown gone by the cluster (C33
+/// (b)). A replaced Hub pod has a new runtime directory, so the lock of
+/// C93 cannot prove such a row; the cluster's answer stands in for it.
+pub fn case_with(
+    rows: &[(Member, Option<Beat>)],
+    mark: &HostMark,
+    pod_gone: &BTreeSet<NodeId>,
+    wait: Duration,
+    now: Millis,
+) -> StartCase {
+    let proven =
+        |member: &Member, mark: &HostMark| proven(member, mark) || pod_gone.contains(&member.id);
+    let wait = millis(wait);
     // A row that can be succeeded: not ended, or left with work running
     // and not yet cleaned. The index allows one row that is not ended.
     for (member, _) in rows {
-        let left_running = member.state == MemberState::Left
-            && member.ended_why == Some(EndedWhy::StoppedRunning)
-            && member.cleaned_at.is_none();
         if !member.state.is_ended() {
             return if proven(member, mark) {
                 StartCase::Succeed(member.id.clone())
@@ -482,7 +510,7 @@ pub fn case_of(
                 StartCase::WaitThenJoin(member.id.clone())
             };
         }
-        if left_running && proven(member, mark) {
+        if left_running(member) && proven(member, mark) {
             return StartCase::Succeed(member.id.clone());
         }
     }
@@ -490,21 +518,44 @@ pub fn case_of(
     let mut back: Vec<&Member> = rows
         .iter()
         .map(|(member, _)| member)
-        .filter(|member| {
-            let silent =
-                member.state == MemberState::Gone && member.ended_why == Some(EndedWhy::Silent);
-            let left_cleaned = member.state == MemberState::Left
-                && member.ended_why == Some(EndedWhy::StoppedRunning)
-                && member.cleaned_at.is_some();
-            let since = member.last_beat_at.or(member.ended_at).unwrap_or(0);
-            (silent || left_cleaned) && proven(member, mark) && now.saturating_sub(since) <= wait
-        })
+        .filter(|member| taken_back(member, wait, now) && proven(member, mark))
         .collect();
     if back.is_empty() {
         return StartCase::New;
     }
     back.sort_by_key(|member| member.created_at);
     StartCase::TakeBack(back.into_iter().map(|member| member.id.clone()).collect())
+}
+
+fn millis(wait: Duration) -> Millis {
+    Millis::try_from(wait.as_millis()).unwrap_or(Millis::MAX)
+}
+
+/// A row that left with work running and was not cleaned: a start may
+/// succeed it, however long ago it left.
+fn left_running(member: &Member) -> bool {
+    member.state == MemberState::Left
+        && member.ended_why == Some(EndedWhy::StoppedRunning)
+        && member.cleaned_at.is_none()
+}
+
+/// A row that ended while its host lived (declared silent, or left with
+/// work running and cleaned), not longer ago than `wait`: a start takes
+/// back from it (C100).
+fn taken_back(member: &Member, wait: Millis, now: Millis) -> bool {
+    let silent = member.state == MemberState::Gone && member.ended_why == Some(EndedWhy::Silent);
+    let left_cleaned = member.state == MemberState::Left
+        && member.ended_why == Some(EndedWhy::StoppedRunning)
+        && member.cleaned_at.is_some();
+    let since = member.last_beat_at.or(member.ended_at).unwrap_or(0);
+    (silent || left_cleaned) && now.saturating_sub(since) <= wait
+}
+
+/// Whether [`case_with`] can act on the row, given its proof: not ended,
+/// [`left_running`], or [`taken_back`]. Exactly these rows are worth a
+/// question to the cluster about their pod ([`pods_gone`]).
+fn usable(member: &Member, wait: Millis, now: Millis) -> bool {
+    !member.state.is_ended() || left_running(member) || taken_back(member, wait, now)
 }
 
 // ---------------------------------------------------------------------
@@ -523,6 +574,176 @@ pub struct Facts {
     /// The Hub's directories: the member's file is written below the
     /// data directory (C104).
     pub layout: Layout,
+    /// Where the Hub runs as a pod, and what reads the Hub's pods (C33
+    /// (b)): [`PodFacts::default`] for a Hub that is no pod.
+    pub pods: PodFacts,
+}
+
+/// Where this Hub runs as a pod, and what reads the Hub's pods: for the
+/// proof of a succession of a replaced Hub pod (C33 (b), piece 6.1-G).
+/// A join uses them only once a `get` of `own` through `pods` answered
+/// `own`'s UID ([`PodFacts::checked`]). Then the Hub records its pod in
+/// `member_pods`, and asks the cluster for the pod an earlier row of its
+/// name recorded. Otherwise: only the lock proves (C93).
+#[derive(Clone, Default)]
+pub struct PodFacts {
+    pub own: Option<PodPlace>,
+    pub pods: Option<Arc<dyn HubPods>>,
+}
+
+impl PodFacts {
+    /// From the variables of the downward API that the chart sets, and the
+    /// cluster's API as a pod reaches it. A Hub that is no pod has
+    /// neither; variables that are set only in part are a warning, and
+    /// nothing is recorded or asked.
+    pub fn from_environment() -> PodFacts {
+        let own = match PodPlace::from_environment() {
+            Ok(own) => own,
+            Err(why) => {
+                tracing::warn!("{why}");
+                None
+            }
+        };
+        let pods = own
+            .as_ref()
+            .and_then(|_| openseat_exec::remote::succession::KubeHubPods::in_cluster());
+        PodFacts { own, pods }
+    }
+
+    /// Whether `recorded` is this very pod: a container restarted in the
+    /// same pod, which only the lock proves (C33 (a)).
+    fn is_own(&self, recorded: &MemberPod) -> bool {
+        self.own.as_ref().is_some_and(|own| {
+            own.uid == recorded.pod_uid
+                && own.name == recorded.pod_name
+                && own.namespace == recorded.namespace
+        })
+    }
+
+    /// What a join may use of these facts: all of them once a fresh `get`
+    /// of this Hub's own pod (its namespace and name) answered its own
+    /// UID, nothing otherwise (piece 6.1-G). The variables are only what
+    /// the pod's manifest says: a manifest outside the chart may name a
+    /// UID that is no pod's, or a pod deleted by force may still run its
+    /// container. Unchecked, its pod is not recorded (a later Hub of the
+    /// name would see the real pod's UID differ and take over a live
+    /// member), and no other member's pod is asked about (a process whose
+    /// own pod is gone does not succeed anyone by the pod proof): the
+    /// lock and the slow path decide.
+    async fn checked(&self) -> PodFacts {
+        let Some(own) = &self.own else {
+            return PodFacts::default();
+        };
+        let place = format!("`{}/{}` (uid {})", own.namespace, own.name, own.uid);
+        let Some(lookup) = self.pods.as_deref() else {
+            tracing::warn!(
+                "this Hub's pod {place} cannot be checked: the cluster's API is not reachable                  from this process. Its pod is not recorded; a Hub that replaces it waits for                  its heartbeat to go stale"
+            );
+            return PodFacts::default();
+        };
+        match openseat_exec::remote::succession::seen(lookup, &own.row("")).await {
+            PodSeen::Present => self.clone(),
+            PodSeen::Gone => {
+                tracing::warn!(
+                    "the variables of this Hub name the pod {place}, which the cluster's API                      does not show (no pod of the name, or one of another uid): a manifest                      outside the chart, or a pod deleted while its container runs on. Its pod                      is not recorded and the pods of earlier members prove nothing: only the                      lock, or a stale heartbeat, lets this Hub succeed"
+                );
+                PodFacts::default()
+            }
+            PodSeen::Unknown(why) => {
+                tracing::warn!(
+                    "this Hub's pod {place} could not be checked ({why}): its pod is not                      recorded and the pods of earlier members prove nothing: only the lock, or                      a stale heartbeat, lets this Hub succeed"
+                );
+                PodFacts::default()
+            }
+        }
+    }
+
+    /// Records this member's pod. A row that cannot be written leaves the
+    /// next Hub without the proof, on the slow path: a warning.
+    async fn record(&self, store: &HubStore, id: &NodeId) {
+        let Some(own) = &self.own else {
+            return;
+        };
+        if let Err(e) = store.set_member_pod(&own.row(id.as_str())).await {
+            tracing::warn!(
+                "the pod of this member could not be recorded ({e}): a Hub that replaces this \
+                 pod will wait for its heartbeat to go stale before it takes over"
+            );
+        }
+    }
+}
+
+/// The rows of `rows` whose recorded pod a fresh `get` shows gone (C33
+/// (b), C71 (1)), with what each recorded. Asked only for rows the lock
+/// does not prove and that [`case_with`] could act on ([`usable`]): not
+/// ended; left with work running and not cleaned, however long ago (as
+/// `case_with` succeeds it); or ended while its host lived within the
+/// wait (as it takes back). A row with no recorded pod, a pod that is
+/// this one, and every answer that is not "gone" prove nothing.
+async fn pods_gone(
+    store: &HubStore,
+    rows: &[(Member, Option<Beat>)],
+    mark: &HostMark,
+    pods: &PodFacts,
+    wait: Duration,
+    now: Millis,
+) -> BTreeMap<NodeId, MemberPod> {
+    let mut gone = BTreeMap::new();
+    let Some(lookup) = pods.pods.as_deref() else {
+        return gone;
+    };
+    let wait = millis(wait);
+    for (member, _) in rows {
+        if proven(member, mark) || !usable(member, wait, now) {
+            continue;
+        }
+        let recorded = match store.member_pod(member.id.as_str()).await {
+            Ok(Some(recorded)) => recorded,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    member = %member.id,
+                    "the pod of the earlier member could not be read from the database ({e}): \
+                     not shown gone"
+                );
+                continue;
+            }
+        };
+        if pods.is_own(&recorded) {
+            continue;
+        }
+        match openseat_exec::remote::succession::seen(lookup, &recorded).await {
+            PodSeen::Gone => {
+                tracing::info!(
+                    member = %member.id,
+                    "the pod `{}/{}` (uid {}) of the earlier member is gone",
+                    recorded.namespace,
+                    recorded.pod_name,
+                    recorded.pod_uid
+                );
+                gone.insert(member.id.clone(), recorded);
+            }
+            PodSeen::Present => {
+                tracing::info!(
+                    member = %member.id,
+                    "the pod `{}/{}` (uid {}) of the earlier member is still there",
+                    recorded.namespace,
+                    recorded.pod_name,
+                    recorded.pod_uid
+                );
+            }
+            PodSeen::Unknown(why) => {
+                tracing::warn!(
+                    member = %member.id,
+                    "the pod `{}/{}` of the earlier member was not shown gone: {why}. Its \
+                     ownership is unknown: this Hub waits for its heartbeat to go stale",
+                    recorded.namespace,
+                    recorded.pod_name
+                );
+            }
+        }
+    }
+    gone
 }
 
 /// The name this node goes by (C85).
@@ -596,6 +817,8 @@ pub struct Membership {
     wait: Duration,
     lock: RuntimeLock,
     mark: HostMark,
+    /// The pod this Hub runs in, and what reads the Hub's pods (C33).
+    pods: PodFacts,
     hold: tokio::sync::Mutex<Option<MemberHold>>,
     id: Mutex<NodeId>,
     /// The member's state as the database last said it.
@@ -610,6 +833,9 @@ pub struct Membership {
     /// When the last heartbeat that succeeded was sent, in ms on
     /// [`lease_clock`].
     beat_sent_at: AtomicU64,
+    /// No heartbeat is sent while set: a test's frozen Hub
+    /// ([`Membership::pause_heartbeats`]).
+    paused: AtomicBool,
     /// Set once this process is no member and will not be one again.
     lost: watch::Sender<bool>,
     why_lost: Mutex<Option<Refusal>>,
@@ -654,7 +880,7 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// What one try of the joining transaction came to.
 enum Tried {
-    Held(Box<MemberHold>, StartCase),
+    Held(Box<MemberHold>, StartCase, BTreeMap<NodeId, MemberPod>),
     /// Refused for now, for this reason: asked again until the wait of
     /// its kind is over.
     Wait(Waiting, Refusal),
@@ -708,12 +934,13 @@ impl Membership {
         // keys; the next start writes what the join ended. The keys for
         // the fingerprint are read after the join.
         let none = BTreeMap::new();
-        let (hold, case) = join_as(
+        let (hold, case, by_pod) = join_as(
             store,
             Own {
                 name: &facts.name,
                 platform: &facts.platform,
                 fingerprints: &none,
+                pods: &facts.pods,
             },
             &mark,
             node_timeout,
@@ -759,6 +986,7 @@ impl Membership {
             wait,
             lock: facts.lock,
             mark,
+            pods: facts.pods,
             id: Mutex::new(hold.id().clone()),
             state: watch::channel(MemberState::Joining).0,
             shown: watch::channel(MemberState::Joining).0,
@@ -766,6 +994,7 @@ impl Membership {
             following,
             follow,
             beat_sent_at: AtomicU64::new(ms(hold.beat_sent_at())),
+            paused: AtomicBool::new(false),
             hold: tokio::sync::Mutex::new(Some(*hold)),
             lost: watch::channel(false).0,
             why_lost: Mutex::new(None),
@@ -789,7 +1018,7 @@ impl Membership {
         membership
             .shared
             .set_helper(crate::shared::helper_socket(config));
-        *locked(&membership.joined_as) = Some(membership.note_case(&case));
+        *locked(&membership.joined_as) = Some(membership.note_case(&case, &by_pod));
         // On SQLite no heartbeat is written and nobody judges the one
         // member: nothing runs every five seconds.
         if membership.kind == DatabaseKind::Postgres {
@@ -801,6 +1030,9 @@ impl Membership {
                     let Some(membership) = weak.upgrade() else {
                         return;
                     };
+                    if membership.paused.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     failed = !membership.beat().await;
                     if membership.is_lost() {
                         return;
@@ -819,20 +1051,34 @@ impl Membership {
     /// line is not written here: [`Membership::announce`] writes it once
     /// the warnings of the start are out, so that a start log still
     /// begins with them.
-    fn note_case(&self, case: &StartCase) -> String {
+    fn note_case(&self, case: &StartCase, by_pod: &BTreeMap<NodeId, MemberPod>) -> String {
         match case {
             StartCase::Succeed(earlier) => {
                 *locked(&self.succeeded) = Some(earlier.clone());
-                format!(
-                    "this Hub took over from the earlier process of its node (member {earlier})"
-                )
+                match by_pod.get(earlier) {
+                    Some(pod) => format!(
+                        "this Hub took over from the earlier member of its node (member \
+                         {earlier}), whose pod `{}/{}` (uid {}) the cluster shows gone",
+                        pod.namespace, pod.pod_name, pod.pod_uid
+                    ),
+                    None => format!(
+                        "this Hub took over from the earlier process of its node (member \
+                         {earlier})"
+                    ),
+                }
             }
             StartCase::TakeBack(rows) => {
                 locked(&self.takes_back).extend(rows.iter().cloned());
+                let pods = rows.iter().filter(|row| by_pod.contains_key(row)).count();
                 format!(
                     "this Hub joined as a new member; {} earlier row(s) of its node ended while \
-                     the host lived, and what they still run is taken back",
-                    rows.len()
+                     the host lived{}, and what they still run is taken back",
+                    rows.len(),
+                    if pods > 0 {
+                        format!(" or their pod is gone ({pods})")
+                    } else {
+                        String::new()
+                    }
                 )
             }
             StartCase::New | StartCase::WaitThenJoin(_) => {
@@ -1411,6 +1657,26 @@ impl Membership {
             && !self.shared.stops_work()
     }
 
+    /// For tests: a Hub frozen as a process that is stopped is (`true`)
+    /// sends no heartbeat until it is thawed (`false`); what else it does
+    /// goes on.
+    #[doc(hidden)]
+    pub fn pause_heartbeats(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+
+    /// Whether this process's member still holds what it holds (piece
+    /// 6.1-G): it is not lost, its row is not ended as far as it knows
+    /// (not between a heartbeat that found it gone and a rejoin), and its
+    /// last heartbeat is young enough for the database's fence. A former
+    /// Hub that runs on beside its successor changes no claim of a user
+    /// id from then (C71 (2)). It reads memory only.
+    pub fn is_current(&self) -> bool {
+        !self.is_lost()
+            && !matches!(*self.state.borrow(), MemberState::Gone | MemberState::Left)
+            && self.age() <= STOP_WORK_AFTER
+    }
+
     /// Whether the member may end what it runs: as [`Membership::can_work`],
     /// and also while it drains (stage 5, piece 5.2e1).
     pub fn can_wind_down(&self) -> bool {
@@ -1635,6 +1901,7 @@ impl Membership {
                 name: &self.name,
                 platform: &self.platform,
                 fingerprints: &mine,
+                pods: &self.pods,
             },
             &self.mark,
             self.node_timeout,
@@ -1642,7 +1909,7 @@ impl Membership {
             None,
         )
         .await;
-        let (hold, case) = match joined {
+        let (hold, case, _) = match joined {
             Ok(joined) => joined,
             Err(refusal) => {
                 // Step 4's refusal: the node stops what it runs and
@@ -1988,7 +2255,12 @@ struct Own<'a> {
     name: &'a str,
     platform: &'a str,
     fingerprints: &'a BTreeMap<String, String>,
+    pods: &'a PodFacts,
 }
+
+/// A join that was held: the hold, its case, and the rows proven by their
+/// pod being gone.
+type Held = (Box<MemberHold>, StartCase, BTreeMap<NodeId, MemberPod>);
 
 async fn join_as(
     store: &HubStore,
@@ -1997,12 +2269,15 @@ async fn join_as(
     node_timeout: Duration,
     wait: Duration,
     start_wait: Option<Duration>,
-) -> Result<(Box<MemberHold>, StartCase), Refusal> {
+) -> Result<Held, Refusal> {
     let Own {
         name,
         platform,
         fingerprints,
+        pods,
     } = own;
+    // The pod facts count only once this Hub's own pod was checked.
+    let pods = &pods.checked().await;
     let rejoin = start_wait.is_none();
     let start_wait = start_wait.unwrap_or(COMMAND_WAIT);
     let started = std::time::Instant::now();
@@ -2013,13 +2288,21 @@ async fn join_as(
             name,
             platform,
             fingerprints,
+            pods,
             mark,
             node_timeout,
             wait,
         )
         .await
         {
-            Tried::Held(hold, case) => return Ok((hold, case)),
+            Tried::Held(hold, case, by_pod) => {
+                // Where this member runs, for the Hub that replaces its
+                // pod (C33), through the member's own handle: on
+                // PostgreSQL the handle the store was opened with writes
+                // nothing but a join once a member is held.
+                pods.record(&hold.store(), hold.id()).await;
+                return Ok((hold, case, by_pod));
+            }
             Tried::Refused(refusal) => return Err(refusal),
             Tried::Wait(waiting, refusal) => (waiting, refusal),
         };
@@ -2051,11 +2334,13 @@ async fn join_as(
 }
 
 /// One try: the rows of the name, the case, and the joining transaction.
+#[allow(clippy::too_many_arguments)]
 async fn try_join(
     store: &HubStore,
     name: &str,
     platform: &str,
     fingerprints: &BTreeMap<String, String>,
+    pods: &PodFacts,
     mark: &HostMark,
     node_timeout: Duration,
     wait: Duration,
@@ -2086,7 +2371,9 @@ async fn try_join(
         Ok(now) => now,
         Err(e) => return unavailable(&e),
     };
-    let case = case_of(&rows, mark, wait, now);
+    let by_pod = pods_gone(store, &rows, mark, pods, wait, now).await;
+    let gone: BTreeSet<NodeId> = by_pod.keys().cloned().collect();
+    let case = case_with(&rows, mark, &gone, wait, now);
     let rule = JoinRule {
         node_timeout,
         succeeds: match &case {
@@ -2107,7 +2394,7 @@ async fn try_join(
         proof: random_proof(),
     };
     let refused = match store.hold_member(&member, &rule).await {
-        Ok(HeldMember::Held(hold)) => return Tried::Held(hold, case),
+        Ok(HeldMember::Held(hold)) => return Tried::Held(hold, case, by_pod),
         Ok(HeldMember::Refused(refused)) => refused,
         Err(e) => return unavailable(&e),
     };
@@ -2308,6 +2595,7 @@ mod tests {
                 lock,
                 wait: Duration::ZERO,
                 layout: Layout::new(dir.path(), dir.path().join("run")),
+                pods: PodFacts::default(),
             },
         )
         .await
@@ -2472,6 +2760,227 @@ mod tests {
         // Long ago too: the wait is not asked of a row that is succeeded.
         left.last_beat_at = Some(0);
         assert_eq!(case(&[left]), StartCase::Succeed(NodeId("a".into())));
+    }
+
+    /// The cluster's answers on the Hub's pods, by "namespace/name", and
+    /// the pods it was asked about. `None`: the API does not answer.
+    struct Cluster {
+        uids: Option<BTreeMap<String, String>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Cluster {
+        fn new(uids: &[(&str, &str)]) -> Arc<Cluster> {
+            Arc::new(Cluster {
+                uids: Some(
+                    uids.iter()
+                        .map(|(pod, uid)| ((*pod).to_owned(), (*uid).to_owned()))
+                        .collect(),
+                ),
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn unreachable() -> Arc<Cluster> {
+            Arc::new(Cluster {
+                uids: None,
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<String> {
+            locked(&self.asked).clone()
+        }
+    }
+
+    impl HubPods for Cluster {
+        fn uid_of<'a>(
+            &'a self,
+            namespace: &'a str,
+            name: &'a str,
+        ) -> openseat_exec::backend::BoxFuture<'a, Result<Option<String>, String>> {
+            let pod = format!("{namespace}/{name}");
+            locked(&self.asked).push(pod.clone());
+            let answer = match &self.uids {
+                Some(uids) => Ok(uids.get(&pod).cloned()),
+                None => Err("the API did not answer".to_owned()),
+            };
+            Box::pin(async move { answer })
+        }
+    }
+
+    fn place(name: &str, uid: &str) -> PodPlace {
+        PodPlace {
+            namespace: "hub".to_owned(),
+            name: name.to_owned(),
+            uid: uid.to_owned(),
+        }
+    }
+
+    fn facts(own: Option<PodPlace>, cluster: &Arc<Cluster>) -> PodFacts {
+        PodFacts {
+            own,
+            pods: Some(cluster.clone() as Arc<dyn HubPods>),
+        }
+    }
+
+    async fn sqlite() -> (tempfile::TempDir, HubStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store: HubStore =
+            openseat_store::sqlite::SqliteStore::open(&dir.path().join("hub.db"), 0)
+                .await
+                .unwrap()
+                .into();
+        (dir, store)
+    }
+
+    async fn record(store: &HubStore, member: &str, name: &str, uid: &str) {
+        store
+            .set_member_pod(&place(name, uid).row(member))
+            .await
+            .unwrap();
+    }
+
+    /// [6.1-G, M1] The pod facts count only once a fresh `get` of this
+    /// Hub's own pod answered its own UID. A UID the cluster does not
+    /// show (a manifest outside the chart, a pod deleted while its
+    /// container runs on), no pod of the name, an API that does not
+    /// answer, or no API at all: nothing is recorded or asked.
+    #[tokio::test]
+    async fn the_pod_facts_count_only_once_the_hubs_own_pod_is_checked() {
+        let cluster = Cluster::new(&[("hub/openseat-0", "uid-real")]);
+        let real = facts(Some(place("openseat-0", "uid-real")), &cluster);
+        let checked = real.checked().await;
+        assert!(checked.own.is_some() && checked.pods.is_some());
+        assert_eq!(cluster.asked(), ["hub/openseat-0"]);
+        for own in [
+            place("openseat-0", "uid-forged"),
+            place("openseat-1", "uid-real"),
+        ] {
+            let checked = facts(Some(own), &cluster).checked().await;
+            assert!(checked.own.is_none() && checked.pods.is_none());
+        }
+        let away = Cluster::unreachable();
+        let checked = facts(Some(place("openseat-0", "uid-real")), &away)
+            .checked()
+            .await;
+        assert!(checked.own.is_none() && checked.pods.is_none());
+        let no_api = PodFacts {
+            own: Some(place("openseat-0", "uid-real")),
+            pods: None,
+        };
+        assert!(no_api.checked().await.own.is_none());
+        // No variables: nothing to check, and nothing asked.
+        let before = cluster.asked().len();
+        let none = facts(None, &cluster).checked().await;
+        assert!(none.own.is_none() && none.pods.is_none());
+        assert_eq!(cluster.asked().len(), before);
+    }
+
+    /// [6.1-G, L2] The cluster is asked about exactly the rows
+    /// [`case_with`] can act on. A row that stopped cleanly with work
+    /// running long ago (longer than the wait) and was not cleaned is
+    /// succeeded however long ago it left: it is asked about, and its
+    /// pod being gone makes the start its successor. A row that stopped
+    /// in order, recently or not, and a silent row older than the wait
+    /// are never used: never asked about.
+    #[tokio::test]
+    async fn the_cluster_is_asked_about_the_rows_a_start_can_act_on() {
+        let (_dir, store) = sqlite().await;
+        let other = HostMark {
+            boot_id: "boot-b".into(),
+            ..mark()
+        };
+        let mut left = ended(
+            row("left-running", other.clone()),
+            MemberState::Left,
+            EndedWhy::StoppedRunning,
+            0,
+        );
+        left.created_at = 0;
+        let stopped_now = ended(
+            row("stopped-now", other.clone()),
+            MemberState::Left,
+            EndedWhy::Stopped,
+            NOW,
+        );
+        let stopped_long_ago = ended(
+            row("stopped-long-ago", other.clone()),
+            MemberState::Left,
+            EndedWhy::Stopped,
+            0,
+        );
+        let silent_long_ago = ended(
+            row("silent-long-ago", other.clone()),
+            MemberState::Gone,
+            EndedWhy::Silent,
+            0,
+        );
+        let rows: Vec<(Member, Option<Beat>)> =
+            [left, stopped_now, stopped_long_ago, silent_long_ago]
+                .into_iter()
+                .map(|member| (member, None))
+                .collect();
+        for (member, _) in &rows {
+            let name = format!("pod-{}", member.id);
+            record(&store, member.id.as_str(), &name, "uid-old").await;
+        }
+        let cluster = Cluster::new(&[]);
+        let pods = facts(Some(place("openseat-0", "uid-self")), &cluster);
+        let gone = pods_gone(&store, &rows, &mark(), &pods, WAIT, NOW).await;
+        assert_eq!(cluster.asked(), ["hub/pod-left-running"]);
+        let gone: BTreeSet<NodeId> = gone.into_keys().collect();
+        assert_eq!(
+            case_with(&rows, &mark(), &gone, WAIT, NOW),
+            StartCase::Succeed(NodeId("left-running".into()))
+        );
+        // Without the proof, the same rows are no succession.
+        assert_eq!(
+            case_with(&rows, &mark(), &BTreeSet::new(), WAIT, NOW),
+            StartCase::New
+        );
+    }
+
+    /// [6.1-G] A silent row within the wait whose pod is gone is taken
+    /// back from by the pod proof (C100), as by the lock; a row whose
+    /// recorded pod is this very pod (a container restarted in the same
+    /// pod, a node rebooted under it) is not asked about: only the lock
+    /// proves that one (C33 (a)).
+    #[tokio::test]
+    async fn a_silent_row_is_taken_back_by_the_pod_proof_and_this_pod_is_never_asked() {
+        let (_dir, store) = sqlite().await;
+        let other = HostMark {
+            boot_id: "boot-b".into(),
+            ..mark()
+        };
+        let silent = ended(
+            row("silent", other.clone()),
+            MemberState::Gone,
+            EndedWhy::Silent,
+            NOW - 1_000,
+        );
+        let rows = vec![(silent, None)];
+        record(&store, "silent", "openseat-0", "uid-old").await;
+        let cluster = Cluster::new(&[("hub/openseat-0", "uid-new")]);
+        let pods = facts(Some(place("openseat-0", "uid-new")), &cluster);
+        let gone = pods_gone(&store, &rows, &mark(), &pods, WAIT, NOW).await;
+        let gone: BTreeSet<NodeId> = gone.into_keys().collect();
+        assert_eq!(
+            case_with(&rows, &mark(), &gone, WAIT, NOW),
+            StartCase::TakeBack(vec![NodeId("silent".into())])
+        );
+        // The same pod's UID: not asked, and not gone.
+        let active = row("same-pod", other);
+        let rows = vec![(active, None)];
+        record(&store, "same-pod", "openseat-0", "uid-new").await;
+        let before = cluster.asked().len();
+        let gone = pods_gone(&store, &rows, &mark(), &pods, WAIT, NOW).await;
+        assert!(gone.is_empty());
+        assert_eq!(cluster.asked().len(), before);
+        assert_eq!(
+            case_with(&rows, &mark(), &BTreeSet::new(), WAIT, NOW),
+            StartCase::WaitThenJoin(NodeId("same-pod".into()))
+        );
     }
 
     #[test]
