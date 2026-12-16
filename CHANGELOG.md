@@ -8,6 +8,34 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: Hub replicas as members (stage 6, piece 6.3-A, first part)
+
+- **A take of a pod's row names the holder it read.** A member takes a
+  row only from the member and epoch it read, and above the row's epoch
+  whatever its own: a member that started before the row's holder still
+  gives the agent an epoch it has not seen, and two members that read the
+  same row cannot both take it.
+- **A gone member's pods are another node's only once its cleaning gives
+  them.** A member of the same node takes an earlier member's rows
+  directly, as before. A member of another node takes them only after
+  the janitor's cleaning moved them to its holder (on PostgreSQL in the
+  cleaning's transaction, on SQLite in the join that cleans); a live
+  member's rows are never taken.
+- **The cleaner adopts what it was given, and its placement keeps or
+  stops it.** The janitor tells the Hub which members it cleaned; the
+  Hub adopts the instances of the backends that run elsewhere and gives
+  them their places at once, as at a rejoin: the newest beyond the
+  space's places are stopped with `space.over_limit`. Nothing is kept or
+  stopped by a clock of its own.
+- **A gone member's running run on pods is taken over** by the member
+  that cleaned it: the run's row and its pod's row move together, in one
+  transaction and only from the member the run names; the run's Hub
+  socket is bound again and its end is watched by its new member.
+- **Not yet:** the backend's `max_instances` and `max_memory` are still
+  counted by each Hub process, not from the rows under the database's
+  lock (C37); several live replicas sharing the claims of user ids on the
+  shared volume; and none of this has run on a cluster of several nodes.
+
 ### The `kubernetes` kind: the Hub socket through the agent, and per-user instances (stage 6, piece 6.2-B)
 
 - **Every instance's pod has its Hub socket, a run's included.** The Hub

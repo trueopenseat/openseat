@@ -1452,6 +1452,35 @@ next heartbeat, at most five seconds later; until then it may still
 change a claim. Several live replicas sharing the claims are not covered
 by this and remain for a later release.
 
+### Several Hub replicas
+
+On PostgreSQL several Hubs can share one database as members of a
+cluster (see [the cluster guide](./cluster.md)). Every pod's row names
+the member that holds it and the epoch the agent knows it by.
+
+*   A member takes a row only from the member and epoch it read, and
+    with an epoch above the row's, so the agent always sees a higher one
+    and refuses the former holder from then on. Two members that read
+    the same row cannot both take it.
+*   A row of a live member is never taken. When a member is gone, a new
+    member of the **same** node name takes its rows at once. A member of
+    **another** node takes them only after the janitor has cleaned the
+    gone member, which gives its pods' rows to the member that cleaned
+    it. That member then adopts the instances among them and its
+    placement keeps them or stops the newest beyond the space's places,
+    with the event `space.over_limit`, as after a rejoin. Nothing is
+    kept or stopped by a timer of its own.
+*   A gone member's running run moves to the member that cleaned it,
+    with its pod's row, in one transaction. Its Hub socket is bound
+    again and its new member watches its end.
+
+Not yet covered: the backend's `max_instances` and `max_memory` are
+counted by each Hub process on its own, so two replicas together can
+start more than the limits allow; several live replicas share the claims
+of user ids on the shared volume without the guards a single Hub has;
+and none of this has been tried on a cluster of several nodes. Until it
+has, run one Hub replica.
+
 ### The agent's authority while the Hub runs
 
 `openseat-hub rotate-keys --agent-authority` still runs with the Hub
