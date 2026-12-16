@@ -1370,7 +1370,9 @@ gone. Such a Hub is harmless, not stopped: its successor's epoch is higher,
 and from the successor's first contact on every agent refuses the earlier
 Hub and cuts the connections and relays it had open; on PostgreSQL its
 member is ended, so the database refuses its writes (on SQLite the
-claim's one-pod access mode keeps a second pod from the file); and when it notices that it was
+file's lock keeps a second process on the same node from it; the
+chart's claim is `ReadWriteOnce`, which does not keep a pod on another
+node from it); and when it notices that it was
 declared gone it tries to join again, finds the successor's pod there, and
 leaves. The claims of build user ids on the shared volume are the one
 thing the database's fence does not cover: a Hub changes them (takes,
@@ -1661,6 +1663,10 @@ AppArmor profile, the chart with the Job of the first administrator, the
 Hub ready, a sign-in through a forwarded port), `status` (the protections
 as above, the image usable, no check pod left), `content` (a FastAPI
 bundle with a `uv.lock` deployed and fetched through the Hub, its log),
+`runs` (a bash script's one-off run and a run of its schedule as pods
+of kind `run`, each with its backstop `activeDeadlineSeconds`; a space
+of finished files whose deployment's run leaves the page the Hub takes
+and serves; no run pod and none of the runs' directories left),
 `protections` (protections-tests.sh), `restart` (the Hub's pod replaced,
 the same pod of content and the same instance after it, the sweep open),
 `succession` (the Hub's pod replaced again while an instance runs: a pod
@@ -1668,11 +1674,13 @@ of another UID, the log line of the proof that the earlier pod is gone,
 and the same instance answering within a minute of the new Hub's
 readiness; then the same with the pod deleted by force, and the former
 process, where its container still runs on the node, fenced, read from
-its log through `k3s crictl` (`OPENSEAT_K3S_CRICTL`); not yet run on a
-cluster),
+its log through `k3s crictl` (`OPENSEAT_K3S_CRICTL`); on the cluster
+below the kubelet ended the former container at once, so that case was
+skipped),
 `delete` (the space gone, with its pod, its directory and the builds'
 user ids), `check` (`openseat-hub check` in the Hub's pod, then
-check-tests.sh) and `files` (files-tests.sh); `OPENSEAT_TEST_STAGES`
+check-tests.sh), `files` (files-tests.sh) and `command` (a Job of
+`hub.command.args`); `OPENSEAT_TEST_STAGES`
 names the ones to run. The backend entry has the kind's default
 `require`. It gives the chart the addresses of the API server's
 endpoints and of the nodes as `network.extraExcludedRanges`. Most of
