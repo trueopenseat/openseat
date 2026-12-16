@@ -294,12 +294,23 @@ mod tests {
         };
         assert_eq!(finish("3"), STATUS_LIMIT);
         assert_eq!(finish("100"), 0);
-        let mode = std::fs::metadata(out.join("sub/a")).unwrap().permissions().mode();
+        let mode = std::fs::metadata(out.join("sub/a"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o7777, 0o440);
         std::os::unix::fs::symlink("/", out.join("link")).unwrap();
         assert_eq!(finish("100"), STATUS_REFUSED);
         assert_eq!(
-            run(&words(&[MAINTAIN_ARGUMENT, FINISH_RUN, path, "1", "2", "3", "x"])),
+            run(&words(&[
+                MAINTAIN_ARGUMENT,
+                FINISH_RUN,
+                path,
+                "1",
+                "2",
+                "3",
+                "x"
+            ])),
             2
         );
     }

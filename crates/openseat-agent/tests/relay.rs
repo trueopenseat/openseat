@@ -484,13 +484,21 @@ async fn finish_lists_a_runs_output_and_refuses_a_hostile_entry() {
     };
     let answer = hub.request(ask(json!([]))).await.unwrap();
     assert_eq!(answer["type"], "finished", "{answer:?}");
-    assert_eq!((answer["files"].as_u64(), answer["bytes"].as_u64()), (Some(2), Some(18)));
+    assert_eq!(
+        (answer["files"].as_u64(), answer["bytes"].as_u64()),
+        (Some(2), Some(18))
+    );
     assert_eq!(answer["listed"], true);
     let mut list: Vec<(String, u64)> = answer["list"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|f| (f["path"].as_str().unwrap().to_owned(), f["size"].as_u64().unwrap()))
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap().to_owned(),
+                f["size"].as_u64().unwrap(),
+            )
+        })
         .collect();
     list.sort();
     assert_eq!(
@@ -498,7 +506,10 @@ async fn finish_lists_a_runs_output_and_refuses_a_hostile_entry() {
         vec![("index.html".to_owned(), 13), ("sub/a.txt".to_owned(), 5)]
     );
     use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(out.join("sub/a.txt")).unwrap().permissions().mode();
+    let mode = std::fs::metadata(out.join("sub/a.txt"))
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o7777, 0o440);
 
     let answer = hub.request(ask(json!(["sub"]))).await.unwrap();

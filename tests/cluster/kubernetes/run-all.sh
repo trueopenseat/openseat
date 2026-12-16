@@ -74,8 +74,8 @@
 #               hold "openseat". Passed on to chart-tests.sh.
 #   OPENSEAT_TEST_STAGES
 #               the stages to run, as words. Default "chart install
-#               status content protections restart delete check files command",
-#               which
+#               status content runs protections restart delete check files
+#               command", which
 #               is also their order whatever the order of the words.
 #               `install` is needed by every later one, and `content` by
 #               `restart` and `delete`. `chart` is chart-tests.sh, which
@@ -152,7 +152,7 @@ python_path=${OPENSEAT_TEST_PYTHON_PATH:-/usr/local/bin/python3.13}
 uv_dir=${OPENSEAT_TEST_UV_DIR:-/opt/uv}
 port=${OPENSEAT_TEST_PORT:-18480}
 require=${OPENSEAT_TEST_REQUIRE:-default}
-stages=${OPENSEAT_TEST_STAGES:-chart install status content protections restart delete check files command}
+stages=${OPENSEAT_TEST_STAGES:-chart install status content runs protections restart delete check files command}
 first_process=${OPENSEAT_TEST_FIRST_PROCESS:-hub}
 fixture=${OPENSEAT_TEST_FIXTURE:-$repo/crates/openseat-hub/tests/fixtures/fastapi}
 has_stage() { case " $stages " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -563,6 +563,56 @@ if [ "$deployed" = yes ]; then
     else
         bad "the instance's log is read from the volume" \
             "$(first_line "$(cd "$work/$space" && "${cli[@]}" logs --limit 5 2>&1)")"
+    fi
+fi
+
+# --- runs: a one-off run and a scheduled one, each a pod of kind `run` -----------
+# A script of its own space (bash, no environment to build): a run asked
+# for prints a line and its exit code is the script's; a run of the
+# schedule follows within two minutes; no run pod and no work directory
+# is left once they ended.
+if has_stage runs && [ "$installed" = yes ]; then
+    job="${space}j"
+    mkdir "$work/$job"
+    # shellcheck disable=SC2016 # the script expands it, not this shell
+    printf 'echo "run of $OPENSEAT_SPACE"\n' >"$work/$job/main.sh"
+    jobs_cli() { (cd "$work/$job" && "${cli[@]}" "$@"); }
+    if out=$(jobs_cli init --name "$job" 2>&1 && cd "$work/$job" && timeout 600 "${cli[@]}" deploy 2>&1); then
+        ok "a bash script is deployed on the kind"
+        if out=$(timeout 300 "${cli[@]}" run "$job" --follow 2>&1) && printf '%s\n' "$out" | grep -q "run of $job"; then
+            ok "a one-off run is a pod: what it printed is shown and it exits 0"
+        else
+            bad "a one-off run is a pod: what it printed is shown and it exits 0" "$(first_line "$out")"
+        fi
+        run_pods() { kc -n "$ns" get pods -l openseat.io/kind=run -o name 2>/dev/null; }
+        no_run_pod() { [ -z "$(run_pods)" ]; }
+        if wait_for 120 no_run_pod; then
+            ok "no pod of a run is left once it ended"
+        else
+            bad "no pod of a run is left once it ended" "$(first_line "$(run_pods)")"
+        fi
+        no_work() { [ -z "$(find "$volume/runs" -mindepth 2 -maxdepth 2 -name work 2>/dev/null)" ]; }
+        if wait_for 60 no_work; then
+            ok "no work directory of a run is left on the volume"
+        else
+            bad "no work directory of a run is left on the volume" "$(first_line "$(ls -R "$volume/runs" 2>&1)")"
+        fi
+        if out=$(jobs_cli schedule "* * * * *" 2>&1); then
+            scheduled() { jobs_cli runs -n 10 2>/dev/null | awk '$4 == "schedule" && $2 == "succeeded"' | grep -q .; }
+            if wait_for 150 scheduled; then
+                ok "a run of the schedule is started as a pod and succeeds"
+            else
+                bad "a run of the schedule is started as a pod and succeeds" \
+                    "$(first_line "$(jobs_cli runs -n 5 2>&1)")"
+            fi
+            jobs_cli schedule --clear >/dev/null 2>&1
+        else
+            bad "a run of the schedule is started as a pod and succeeds" "$(first_line "$out")"
+        fi
+        jobs_cli delete --yes >/dev/null 2>&1
+    else
+        bad "a bash script is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | tail -n 6)")"
+        skipped "a one-off run is a pod: what it printed is shown and it exits 0" "the script is not deployed"
     fi
 fi
 

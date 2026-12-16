@@ -8,6 +8,35 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: runs as pods (stage 6, piece 6.2-A; C31, C36, C59, C73)
+
+Scripts and documents run on a `kubernetes` backend: a run is one pod of
+kind `run`, started record first as an instance is. See "Runs" in
+[kubernetes.md](./docs/kubernetes.md#runs).
+
+- **One directory per attempt.** A run writes in `runs/<run>/work` and
+  `runs/<run>/output` on the shared volume; a retry is a run of its own.
+  A start of the same run again first ends the earlier start's pods and
+  removes its directories, and waits while a pod of it is still shown.
+- **The end is the cluster's.** The exit code and a memory kill are read
+  from the pod's status. The Hub ends a run at its time limit by its own
+  clock, from the application's start, and at the startup time-out from
+  when the pod was asked for, so a pull that hangs ends as a start that
+  failed. Each run pod carries `activeDeadlineSeconds` (time limit,
+  startup time-out and one minute) as a backstop for a Hub that is gone.
+- **Output.** The agent in the pod finishes the output (`finish` with
+  `what: "run"`), lists it and makes it the volume group's to read; a
+  maintenance pod does it (`finish-run`) when the agent does not answer.
+  The Hub copies it within `[limits]` and compares its copy with the
+  agent's list.
+- **Restarts.** A run whose pod was never asked for is shown as not
+  started and queued again; one whose pod was asked for is taken over by
+  the Hub that starts anew. The kind's `survives_hub_restart` stays
+  derived for runs, with that reason. A finished run's result is kept in
+  its row and in `runs/<run>/finished.json`, and asking again gives it
+  again.
+- **Not offered:** a deadline that moves while the run goes.
+
 ### The `kubernetes` kind: the Hub in a real cluster for the first time (stage 6, piece 6.1-H)
 
 The Hub ran in a one-node k3s 1.37 from the chart and both images, and

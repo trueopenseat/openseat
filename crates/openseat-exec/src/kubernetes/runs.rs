@@ -173,6 +173,12 @@ pub fn end_of_exit(code: i64, reason: &str) -> RunStatus {
 /// The end of a run whose row is closed and holds no result of its
 /// finishing: the reason the Hub wrote first, then the exit the cluster
 /// reported, then the reason the row was closed with.
+/// The run a run's row is of; a row of kind `run` always names one.
+fn run_of(row: &RemoteInstance) -> Result<RunId> {
+    row.run_id
+        .ok_or_else(|| crate::error::not_found("run", "the record of the run's pod names no run"))
+}
+
 pub fn end_of_closed(row: &RemoteInstance) -> RunStatus {
     let detail = row.reason_detail.clone().unwrap_or_default();
     let ended = |end| RunStatus::Ended {
@@ -296,7 +302,11 @@ impl Ctx<'_> {
             }
             _ => return Err(outside("the bundle", &spec.bundle_path)),
         }
-        if let Some(env) = spec.env_path.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(env) = spec
+            .env_path
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             match names(env).as_deref() {
                 Some([top, key]) if top == "envs" => mounts.push(Mount::environment(key, env)),
                 _ => return Err(outside("the environment", env)),
@@ -331,7 +341,11 @@ impl Ctx<'_> {
     /// run's directory goes. Busy while a pod is not shown gone.
     async fn clear_earlier(&self, run: RunId, except: &InstanceId) -> Result<()> {
         let cfg = self.remote.config();
-        let rows = self.remote.records().list(Some(&cfg.backend), false).await?;
+        let rows = self
+            .remote
+            .records()
+            .list(Some(&cfg.backend), false)
+            .await?;
         let earlier: Vec<&RemoteInstance> = rows
             .iter()
             .filter(|r| r.kind == RemoteKind::Run && r.run_id == Some(run) && &r.id != except)
@@ -365,7 +379,11 @@ impl Ctx<'_> {
     /// directory of that attempt. Where the Hub may not remove the
     /// working copy or the output, a maintenance pod empties it as the
     /// run's user (`uid`).
-    async fn remove_run_dirs(&self, run: RunId, attempt: Option<(&RemoteInstance, u32)>) -> Result<()> {
+    async fn remove_run_dirs(
+        &self,
+        run: RunId,
+        attempt: Option<(&RemoteInstance, u32)>,
+    ) -> Result<()> {
         let volume = self.volume()?;
         let scratch = self.layout.run_scratch(run);
         let name = run.to_string();
@@ -393,7 +411,9 @@ impl Ctx<'_> {
                         )));
                     }
                     Err(e) => {
-                        return Err(self.volume_error("a directory of the run cannot be removed", &e));
+                        return Err(
+                            self.volume_error("a directory of the run cannot be removed", &e)
+                        );
                     }
                 },
             }
@@ -410,10 +430,8 @@ impl Ctx<'_> {
         }
         if let Some((row, _)) = attempt {
             let logs = agent_log_dir(self.layout, &row.id);
-            if let Ok(Removal::Denied(why)) | Err(why) = volume
-                .remove_tree(&logs)
-                .await
-                .map_err(|e| e.to_string())
+            if let Ok(Removal::Denied(why)) | Err(why) =
+                volume.remove_tree(&logs).await.map_err(|e| e.to_string())
             {
                 tracing::warn!(
                     run = %run,
@@ -581,7 +599,8 @@ impl Ctx<'_> {
     /// the parameters, its output, and the agent's log directory.
     async fn make_run_dirs(&self, spec: &RunSpec) -> Result<()> {
         let volume = self.volume()?;
-        let wrong = |e: std::io::Error| self.volume_error("the run's directories cannot be made", &e);
+        let wrong =
+            |e: std::io::Error| self.volume_error("the run's directories cannot be made", &e);
         let scratch = self.layout.run_scratch(spec.run_id);
         let work = self.layout.run_work(spec.run_id);
         self.make_dir(&scratch).await?;
@@ -632,7 +651,9 @@ impl Ctx<'_> {
             if len < at {
                 // Begun anew: from its start.
                 at = 0;
-                out.extend_from_slice(b"(the agent's log of the run was begun anew; lines may be missing)\n");
+                out.extend_from_slice(
+                    b"(the agent's log of the run was begun anew; lines may be missing)\n",
+                );
                 continue;
             }
             if chunk.is_empty() {
@@ -733,7 +754,12 @@ impl Ctx<'_> {
             }
             // Positive evidence (C35): a fresh `get` finds no pod.
             return Ok(self
-                .end_pod_for(&row, reason::POD_GONE, "the run's pod is gone", RunStatus::Lost)
+                .end_pod_for(
+                    &row,
+                    reason::POD_GONE,
+                    "the run's pod is gone",
+                    RunStatus::Lost,
+                )
                 .await);
         };
         if let Some(PodFailure::Other(detail)) = &pod.failure
@@ -744,7 +770,9 @@ impl Ctx<'_> {
                 end: RunEnd::TimedOut,
                 exit_code: None,
             };
-            return Ok(self.end_pod_for(&row, why::TIMED_OUT, detail, timed_out).await);
+            return Ok(self
+                .end_pod_for(&row, why::TIMED_OUT, detail, timed_out)
+                .await);
         }
         if let Some(t) = &pod.terminated {
             // C31: stored before anything else is done with the pod.
@@ -770,7 +798,8 @@ impl Ctx<'_> {
                     let failed = RunStatus::SetupFailed {
                         message: format!("the cluster ended the run's pod: {detail}"),
                     };
-                    self.end_pod_for(&row, why::POD_FAILED, &detail, failed).await
+                    self.end_pod_for(&row, why::POD_FAILED, &detail, failed)
+                        .await
                 }
             });
         }
@@ -785,7 +814,9 @@ impl Ctx<'_> {
                         exit_code: None,
                     };
                     let detail = format!("the run passed its time limit of {limit} ms");
-                    return Ok(self.end_pod_for(&row, why::TIMED_OUT, &detail, timed_out).await);
+                    return Ok(self
+                        .end_pod_for(&row, why::TIMED_OUT, &detail, timed_out)
+                        .await);
                 }
             }
             None => {
@@ -833,7 +864,9 @@ impl Ctx<'_> {
         match self.remote.records().get(&row.id).await {
             // A row closed by another reason (a stop beside this) says the
             // end.
-            Ok(Some(now)) if now.state == RemoteState::Closed && now.reason.as_deref() != Some(code) => {
+            Ok(Some(now))
+                if now.state == RemoteState::Closed && now.reason.as_deref() != Some(code) =>
+            {
                 end_of_closed(&now)
             }
             _ => status,
@@ -884,16 +917,12 @@ impl Ctx<'_> {
             && row.asked_at.is_some()
             && row.exit_code.is_none()
             && row.finish.is_none()
+            && self.run_status(run).await? == RunStatus::Running
         {
-            match self.run_status(run).await? {
-                RunStatus::Running => {
-                    return Err(crate::error::busy(
-                        "run",
-                        "the run is going; it is removed once it ended",
-                    ));
-                }
-                _ => {}
-            }
+            return Err(crate::error::busy(
+                "run",
+                "the run is going; it is removed once it ended",
+            ));
         }
         let turn = self.work.space(row.space_id);
         let _shared = turn.gate.clone().read_owned().await;
@@ -1026,11 +1055,13 @@ impl Ctx<'_> {
                 Err(e) => return Err(e),
             }
         }
-        let scratch = self.layout.run_scratch(row.run_id.unwrap_or_else(RunId::new));
+        let scratch = self.layout.run_scratch(run_of(row)?);
         self.volume()?
             .write_file(&scratch, FINISHED_FILE, text.into_bytes())
             .await
-            .map_err(|e| self.volume_error("the result of the run's finishing cannot be written", &e))
+            .map_err(|e| {
+                self.volume_error("the result of the run's finishing cannot be written", &e)
+            })
     }
 
     /// The run's output, taken by the Hub (C30): finished by the agent of
@@ -1038,7 +1069,7 @@ impl Ctx<'_> {
     /// moved aside, copied into the Hub's own tree and checked there; the
     /// copy is put in the output's place.
     async fn take_output(&self, row: &RemoteInstance) -> Result<OutputTree> {
-        let run = row.run_id.unwrap_or_else(RunId::new);
+        let run = run_of(row)?;
         let volume = self.volume()?;
         let scratch = self.layout.run_scratch(run);
         let output = self.layout.run_output(run);
@@ -1063,7 +1094,8 @@ impl Ctx<'_> {
             let said = if row.state == RemoteState::Closed {
                 Said::NoAnswer("the run's pod is gone".to_owned())
             } else {
-                self.finish_output_by_agent(&row.id, &output, crossing).await
+                self.finish_output_by_agent(&row.id, &output, crossing)
+                    .await
             };
             let listed = match said {
                 Said::Listed { files, bytes, list } => Some((files, bytes, list)),
@@ -1077,7 +1109,10 @@ impl Ctx<'_> {
                     // C30: no other pod mounts the tree while it is
                     // finished.
                     self.end(&row.id).await?;
-                    if let Err(tree) = self.finish_output_by_maintenance(row, &output, crossing).await? {
+                    if let Err(tree) = self
+                        .finish_output_by_maintenance(row, &output, crossing)
+                        .await?
+                    {
                         return Ok(tree);
                     }
                     // A maintenance pod gives no counts.
@@ -1085,13 +1120,19 @@ impl Ctx<'_> {
                 }
             };
             // Aside: the copy is made from where no pod looks.
-            volume.rename_in(&scratch, "output", LEFT).await.map_err(io)?;
+            volume
+                .rename_in(&scratch, "output", LEFT)
+                .await
+                .map_err(io)?;
             listed
         };
         let mut tries = 0;
         loop {
             tries += 1;
-            let copy = volume.take_tree(&left, &taken, crossing).await.map_err(io)?;
+            let copy = volume
+                .take_tree(&left, &taken, crossing)
+                .await
+                .map_err(io)?;
             let (summary, files) = match copy {
                 Ok(found) => found,
                 Err(refusal) => {
@@ -1163,9 +1204,14 @@ impl Ctx<'_> {
                 // A copy put in place by a Hub that stopped part way is
                 // replaced by this one.
                 if let Ok(Removal::Denied(why)) = volume.remove_tree(&output).await {
-                    return Err(refused(format!("the run's output directory cannot be replaced: {why}")));
+                    return Err(refused(format!(
+                        "the run's output directory cannot be replaced: {why}"
+                    )));
                 }
-                volume.rename_in(&scratch, TAKEN, "output").await.map_err(io)?;
+                volume
+                    .rename_in(&scratch, TAKEN, "output")
+                    .await
+                    .map_err(io)?;
                 OutputTree::Accepted {
                     path: output,
                     size,
@@ -1249,7 +1295,7 @@ impl Ctx<'_> {
         output: &Path,
         limits: openseat_shim::Limits,
     ) -> Result<std::result::Result<(), OutputTree>> {
-        let run = row.run_id.unwrap_or_else(RunId::new).to_string();
+        let run = run_of(row)?.to_string();
         let words = [
             openseat_agent::maintain::FINISH_RUN.to_owned(),
             output.to_string_lossy().into_owned(),

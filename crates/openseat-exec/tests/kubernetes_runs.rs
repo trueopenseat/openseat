@@ -42,7 +42,11 @@ fn ref_of(spec: &openseat_types::spec::RunSpec) -> RunRef {
 async fn no_pod_left(f: &Fixture) {
     let until = Instant::now() + Duration::from_secs(10);
     while !f.cluster.pods().is_empty() {
-        assert!(Instant::now() < until, "a pod is left: {:?}", f.cluster.pods());
+        assert!(
+            Instant::now() < until,
+            "a pod is left: {:?}",
+            f.cluster.pods()
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -134,7 +138,9 @@ async fn a_time_limit_ends_the_run_by_the_hubs_clock_and_the_row_says_so() {
 async fn run_was_started_follows_asked_at_and_a_run_that_died_with_the_hub_is_queued_again() {
     let f = fixture!();
     let dying = f.kind_with(|_| {});
-    let spec = f.harness.run_spec("echo '<p>again</p>' > \"$OUT/index.html\"");
+    let spec = f
+        .harness
+        .run_spec("echo '<p>again</p>' > \"$OUT/index.html\"");
     let run = ref_of(&spec);
     assert_eq!(dying.run_was_started(&run).await, Some(false));
     dying.remote().crash_at(Some(CrashPoint::AfterInsert));
@@ -162,7 +168,10 @@ async fn run_was_started_follows_asked_at_and_a_run_that_died_with_the_hub_is_qu
         }
     );
     let finished = next.finish_run(&rerun, true).await.unwrap();
-    assert!(matches!(finished.output, OutputTree::Accepted { files: 1, .. }));
+    assert!(matches!(
+        finished.output,
+        OutputTree::Accepted { files: 1, .. }
+    ));
     next.remove_run(&rerun).await.unwrap();
 
     // Asked of the cluster, then the Hub died: started, and looked for.
@@ -256,8 +265,12 @@ async fn a_pull_that_hangs_ends_the_run_at_the_start_timeout() {
 async fn two_attempts_write_to_different_directories() {
     let f = fixture!();
     let backend = f.kind_with(|_| {});
-    let first = f.harness.run_spec("echo first > \"$OUT/index.html\"; sleep 1");
-    let second = f.harness.run_spec("echo second > \"$OUT/index.html\"; sleep 1");
+    let first = f
+        .harness
+        .run_spec("echo first > \"$OUT/index.html\"; sleep 1");
+    let second = f
+        .harness
+        .run_spec("echo second > \"$OUT/index.html\"; sleep 1");
     let (a, b) = (ref_of(&first), ref_of(&second));
     assert_ne!(first.output_path, second.output_path);
     backend.start_run(first.clone()).await.unwrap();
@@ -271,7 +284,10 @@ async fn two_attempts_write_to_different_directories() {
             panic!("{finished:?}");
         };
         assert_eq!(Some(path), spec.output_path.as_ref());
-        assert_eq!(std::fs::read_to_string(path.join("index.html")).unwrap(), text);
+        assert_eq!(
+            std::fs::read_to_string(path.join("index.html")).unwrap(),
+            text
+        );
     }
     backend.remove_run(&a).await.unwrap();
     backend.remove_run(&b).await.unwrap();
@@ -305,15 +321,26 @@ async fn two_attempts_write_to_different_directories() {
 async fn the_stored_result_is_given_again() {
     let f = fixture!();
     let backend = f.kind_with(|_| {});
-    let spec = f.harness.run_spec("echo '<p>kept</p>' > \"$OUT/index.html\"");
+    let spec = f
+        .harness
+        .run_spec("echo '<p>kept</p>' > \"$OUT/index.html\"");
     let output = spec.output_path.clone().unwrap();
     let run = backend.start_run(spec).await.unwrap();
     wait_ended(&backend, &run, LIMIT).await;
     let finished = backend.finish_run(&run, true).await.unwrap();
-    assert!(matches!(finished.output, OutputTree::Accepted { files: 1, size: 12, .. }));
+    assert!(matches!(
+        finished.output,
+        OutputTree::Accepted {
+            files: 1,
+            size: 12,
+            ..
+        }
+    ));
     let row = row_of(&f, &run.instance_id);
     assert!(
-        row.finish.as_deref().is_some_and(|t| t.contains("\"what\":\"run\"")),
+        row.finish
+            .as_deref()
+            .is_some_and(|t| t.contains("\"what\":\"run\"")),
         "{:?}",
         row.finish
     );
@@ -368,7 +395,9 @@ async fn a_maintenance_pod_finishes_the_output_when_the_agent_does_not() {
     backend.remove_run(&run).await.unwrap();
 
     // A hostile entry: refused by the maintenance pod's check.
-    let spec = f.harness.run_spec("echo ok > \"$OUT/index.html\"; mkfifo \"$OUT/qx-fifo\"");
+    let spec = f
+        .harness
+        .run_spec("echo ok > \"$OUT/index.html\"; mkfifo \"$OUT/qx-fifo\"");
     let output = spec.output_path.clone().unwrap();
     let run = backend.start_run(spec).await.unwrap();
     wait_ended(&backend, &run, LIMIT).await;

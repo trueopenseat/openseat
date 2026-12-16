@@ -599,7 +599,10 @@ fn copy_dir(src: BorrowedFd<'_>, dst: BorrowedFd<'_>, group: u32, depth: usize) 
             let mut to = std::fs::File::from(to);
             std::io::copy(&mut from, &mut to)?;
             rustix::fs::fchown(&to, None, gid)?;
-            rustix::fs::fchmod(&to, Mode::from_bits_truncate((stat.st_mode & 0o777) | 0o660))?;
+            rustix::fs::fchmod(
+                &to,
+                Mode::from_bits_truncate((stat.st_mode & 0o777) | 0o660),
+            )?;
         } else {
             return Err(io::Error::other(format!(
                 "`{}` in the bundle is neither a file nor a directory",

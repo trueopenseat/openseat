@@ -1514,10 +1514,7 @@ impl Ctx<'_> {
 /// The machine's part of a task: who it is for, and what is pushed to
 /// it.
 fn spec_of(id: &InstanceId, task: &Task) -> InstanceSpec {
-    let version = task
-        .run
-        .as_ref()
-        .map_or_else(VersionId::new, |r| r.version);
+    let version = task.run.as_ref().map_or_else(VersionId::new, |r| r.version);
     InstanceSpec {
         instance_id: id.clone(),
         space_id: task.space,
