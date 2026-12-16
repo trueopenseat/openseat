@@ -567,6 +567,13 @@ impl openseat_exec::remote::hub_socket::PinnedHubSocket for Pinned {
             }
         })
     }
+
+    /// A unit lost to this Hub (its row closed, or held by another member)
+    /// keeps no context here: one bound at an adoption whose unit was
+    /// then not this Hub's is released.
+    fn lost(&self, unit: InstanceId) {
+        self.0.release(&unit);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

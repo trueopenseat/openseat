@@ -1366,9 +1366,11 @@ needs no change all the same:
 *   **A Hub restarted.** The new Hub takes the streams of each instance
     and run it adopts and serves them in that unit's context again; the
     application's next connection works without a restart of the pod. A
-    run that goes on is adopted before its row is taken back (which
-    happens when the run is next looked at): the row of a run of the same
-    node, or of a Hub that is gone, counts as the new Hub's for this.
+    run that goes on is adopted by the member that takes the run up (the
+    same member or a later one of its node, never another node's), and
+    its socket is served from the moment that member takes the run's row
+    back, when it next looks at the run: the run's holder and its
+    socket's are one.
 
 The tests prove this on the stand-in whose pods are processes of one
 host, with the real agent; on a cluster it is the stage `hubsocket` of

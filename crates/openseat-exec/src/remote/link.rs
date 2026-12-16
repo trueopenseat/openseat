@@ -667,7 +667,12 @@ impl AgentLink {
                         _ = shared.token.cancelled() => break,
                         s = inbound.recv() => s,
                     };
-                    let Some(mut s) = s else { break };
+                    let Some(mut s) = s else {
+                        // The multiplexer ended: so does the connection, and
+                        // with it every taker's wait for a stream.
+                        shared.token.cancel();
+                        break;
+                    };
                     let (shared, types) = (shared.clone(), types.clone());
                     let instance = instance.clone();
                     tokio::spawn(async move {

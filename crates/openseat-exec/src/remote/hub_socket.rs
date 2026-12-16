@@ -58,6 +58,11 @@ pub trait PinnedHubSocket: Send + Sync + 'static {
     /// connection was authenticated for. Resolves when the connection
     /// ends, or at once when it is refused.
     fn serve(&self, pinned: InstanceId, stream: BoxStream) -> BoxFuture<'static, ()>;
+
+    /// The unit is lost to this process (its row closed, or held by
+    /// another Hub): nothing is served for it here any more, and what the
+    /// server keeps for it can go.
+    fn lost(&self, _unit: InstanceId) {}
 }
 
 /// Where the Hub puts its [`PinnedHubSocket`] once it has one: the
@@ -102,51 +107,17 @@ impl Drop for Task {
 /// The units of a remote kind's backend that have a relayed Hub socket,
 /// each with the task that serves its streams once it is begun.
 pub struct HubSocketRelays {
+    inner: Arc<Relays>,
+}
+
+struct Relays {
     streams: Streams,
-    entry: HubSocketEntry,
+    entry: Mutex<HubSocketEntry>,
     units: Mutex<BTreeMap<InstanceId, Option<Task>>>,
 }
 
-impl std::fmt::Debug for HubSocketRelays {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HubSocketRelays")
-            .field("units", &lock(&self.units).len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl HubSocketRelays {
-    pub fn new(streams: Streams) -> Self {
-        Self {
-            streams,
-            entry: HubSocketEntry::default(),
-            units: Mutex::default(),
-        }
-    }
-
-    /// Where the streams go: the Hub's entry, given now or later.
-    pub fn serve_with(&mut self, entry: HubSocketEntry) {
-        self.entry = entry;
-    }
-
-    /// The entry the streams go to.
-    pub fn entry(&self) -> &HubSocketEntry {
-        &self.entry
-    }
-
-    /// Gives the unit `id` its relayed Hub socket: its pod is planned with
-    /// one ([`HubSocketRelays::give`]). Nothing is served for it until it
-    /// is begun: a start's row is not looked at, and no connection to its
-    /// agent made, while the start makes its own.
-    pub fn open(&self, id: &InstanceId) {
-        lock(&self.units).entry(id.clone()).or_insert(None);
-    }
-
-    /// From now on the `hub_socket` streams the unit's agent opens are
-    /// served for it: called once its start returned, or at an adoption,
-    /// when its row is held already. A unit that was not opened, or is
-    /// served already, is left as it is.
-    pub fn begin(&self, id: &InstanceId) {
+impl Relays {
+    fn begin(&self, id: &InstanceId) {
         let mut units = lock(&self.units);
         let Some(unit) = units.get_mut(id) else {
             return;
@@ -156,20 +127,75 @@ impl HubSocketRelays {
         }
         *unit = Some(Task(tokio::spawn(serve_unit(
             self.streams.clone(),
-            self.entry.clone(),
+            lock(&self.entry).clone(),
             id.clone(),
         ))));
+    }
+}
+
+impl std::fmt::Debug for HubSocketRelays {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubSocketRelays")
+            .field("units", &lock(&self.inner.units).len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HubSocketRelays {
+    /// The relays of the machine whose `streams` these are. A unit's row
+    /// that the machine takes from another holder, or from an earlier
+    /// epoch, is begun once it is taken ([`Streams::on_taken`]).
+    pub fn new(streams: Streams) -> Self {
+        let inner = Arc::new(Relays {
+            streams: streams.clone(),
+            entry: Mutex::new(HubSocketEntry::default()),
+            units: Mutex::default(),
+        });
+        // Weak: the machine keeps the hook, and the relays the machine.
+        let weak = Arc::downgrade(&inner);
+        streams.on_taken(Box::new(move |id| {
+            if let Some(relays) = weak.upgrade() {
+                relays.begin(id);
+            }
+        }));
+        Self { inner }
+    }
+
+    /// Where the streams go: the Hub's entry, given now or later.
+    pub fn serve_with(&mut self, entry: HubSocketEntry) {
+        *lock(&self.inner.entry) = entry;
+    }
+
+    /// The entry the streams go to.
+    pub fn entry(&self) -> HubSocketEntry {
+        lock(&self.inner.entry).clone()
+    }
+
+    /// Gives the unit `id` its relayed Hub socket: its pod is planned with
+    /// one ([`HubSocketRelays::give`]). Nothing is served for it until it
+    /// is begun: a start's row is not looked at, and no connection to its
+    /// agent made, while the start makes its own.
+    pub fn open(&self, id: &InstanceId) {
+        lock(&self.inner.units).entry(id.clone()).or_insert(None);
+    }
+
+    /// From now on the `hub_socket` streams the unit's agent opens are
+    /// served for it: called once its start returned, at an adoption when
+    /// its row is held already, and when the machine takes its row. A
+    /// unit that was not opened, or is served already, is left as it is.
+    pub fn begin(&self, id: &InstanceId) {
+        self.inner.begin(id);
     }
 
     /// Whether serving the unit's streams was begun, whether or not it has
     /// ended since.
     pub fn begun(&self, id: &InstanceId) -> bool {
-        lock(&self.units).get(id).is_some_and(Option::is_some)
+        lock(&self.inner.units).get(id).is_some_and(Option::is_some)
     }
 
     /// Whether the unit's streams are being served.
     pub fn serving(&self, id: &InstanceId) -> bool {
-        lock(&self.units)
+        lock(&self.inner.units)
             .get(id)
             .is_some_and(|t| t.as_ref().is_some_and(|t| !t.0.is_finished()))
     }
@@ -177,16 +203,16 @@ impl HubSocketRelays {
     /// Takes the unit's Hub socket away: its task ends, and with it every
     /// connection it serves.
     pub fn close(&self, id: &InstanceId) {
-        lock(&self.units).remove(id);
+        lock(&self.inner.units).remove(id);
     }
 
     pub fn contains(&self, id: &InstanceId) -> bool {
-        lock(&self.units).contains_key(id)
+        lock(&self.inner.units).contains_key(id)
     }
 
     /// The units with a relayed Hub socket.
     pub fn ids(&self) -> Vec<InstanceId> {
-        lock(&self.units).keys().cloned().collect()
+        lock(&self.inner.units).keys().cloned().collect()
     }
 
     /// What a unit that was given a relayed Hub socket starts with: its
@@ -236,6 +262,9 @@ async fn serve_unit(streams: Streams, entry: HubSocketEntry, id: InstanceId) {
             Ok(Some(incoming)) => incoming,
             Err(e) if e.code == ErrorCode::InstanceLost => {
                 tracing::debug!(instance = %id, "the unit's Hub socket is no longer served: {}", e.message);
+                if let Some(server) = entry.get() {
+                    server.lost(id);
+                }
                 return;
             }
             // Taken by another task of this unit that is ending, or no

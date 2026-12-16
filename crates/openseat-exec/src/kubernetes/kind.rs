@@ -903,8 +903,10 @@ impl Backend for KubernetesBackend {
         instance: &InstanceId,
     ) -> Result<HubSocketPlace> {
         self.relays.open(instance);
-        // At an adoption the row is held already, and its streams are
-        // served from now on; a start's are once the start returned.
+        // An adopted instance's row is held already (the listing took it),
+        // and its streams are served from now on; a run's are once what
+        // takes the run up took its row; a start's once the start
+        // returned.
         if self.remote.holds(instance).await? {
             self.relays.begin(instance);
         }

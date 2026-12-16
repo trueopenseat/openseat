@@ -33,8 +33,9 @@ See the status and the known limitations in the [README](./README.md).
   no socket.
 - **After a Hub restart** the adopted instances and runs are served again
   on their sockets without a restart of their pods, a run that goes on
-  included (adopted before its row is taken back); their places are
-  listed once for all of them.
+  included: by the member that takes the run up, from the moment it
+  takes the run's row back, and never by a member of another node; their
+  places are listed once for all of them.
 - **Per-user instances** (`identity = "start"`) start on the kind as on a
   host, with `OPENSEAT_USER` and `OPENSEAT_GROUPS`, and keep their user
   across a restart of the Hub.

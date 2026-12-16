@@ -1918,10 +1918,11 @@ async fn start_janitor(app: &App) {
     }
 }
 
-/// Binds the Hub socket of every run the store says is running, other
-/// than those of another member that lives. Returns
-/// the units of runs that could not be placed on a configured backend:
-/// their directories are kept by the sweeps, as the runs may still go.
+/// Binds the Hub socket of every run the store says is running that this
+/// start takes up (as [`openseat_deploy::Deployer::resume_runs`] does).
+/// Returns the units of runs that could not be placed on a configured
+/// backend, and those of runs another member takes up: their directories
+/// are kept by the sweeps, as the runs may still go.
 ///
 /// A run whose version is recorded on no backend (a row of an upgraded
 /// installation that is not assigned yet) is bound on the backend that
@@ -1937,20 +1938,15 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
         }
     };
     // Among several members the socket of a run is bound by the member
-    // its row names: the run is on that node (C124). The runs of ended
-    // members are looked at as before: this node may take them back.
-    let elsewhere: HashSet<String> = {
-        let me = app.holding.member().map(|member| member.id());
-        match openseat_store::repo::MemberRepo::members(&app.store).await {
-            Ok(members) => members
-                .into_iter()
-                .filter(|(member, _)| !member.state.is_ended() && Some(&member.id) != me.as_ref())
-                .map(|(member, _)| member.id.as_str().to_owned())
-                .collect(),
-            Err(e) => {
-                tracing::warn!("the members cannot be read, so no run's Hub socket is bound: {e}");
-                return unplaced;
-            }
+    // that takes the run up, by the rule `resume_runs` takes it up by:
+    // the runs of this member and of the earlier members of this node,
+    // never those of another live member or of another node's ended one
+    // (C74, C75). The run's holder and its socket's are then one.
+    let taken_up = match app.deployer.runs_taken_up().await {
+        Ok(taken_up) => taken_up,
+        Err(e) => {
+            tracing::warn!("the members cannot be read, so no run's Hub socket is bound: {e}");
+            return unplaced;
         }
     };
     // The units to adopt, gathered per backend first: each backend lists
@@ -1958,7 +1954,12 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
     let mut per_backend: Vec<Vec<(SpaceId, InstanceId, VersionId)>> =
         vec![Vec::new(); app.socket_backends.len()];
     for run in runs {
-        if elsewhere.contains(&run.node_id) {
+        if !taken_up.takes(&run.node_id) {
+            // Another member's run: its place is not this start's to
+            // remove either.
+            if let Some(instance) = &run.instance_id {
+                unplaced.insert(instance.clone());
+            }
             continue;
         }
         if run.state == openseat_types::api::runs::RunState::Running

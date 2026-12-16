@@ -523,6 +523,9 @@ struct Shared {
     /// Rows this process took again with an epoch above its own, because
     /// their agent had seen a higher one (C32): the epoch it gave each.
     raised: Mutex<HashMap<String, i64>>,
+    /// Told the id of each row this process takes from another holder or
+    /// an earlier epoch, once it holds it (see [`Streams::on_taken`]).
+    on_taken: Mutex<Vec<TakenHook>>,
     /// What each agent last said it trusts.
     attested: Mutex<HashMap<String, Vec<String>>>,
     /// One change of an agent's authorities at a time.
@@ -640,7 +643,20 @@ impl Streams {
         let link = self.sh.link_for(&row).await?;
         Ok(link.take_incoming())
     }
+
+    /// `hook` is told the id of each row this process takes from another
+    /// holder or from an earlier epoch of its member, once it holds it:
+    /// whatever takes it (a run's watcher, an adoption's listing). What
+    /// serves a unit's Hub socket begins then, so that it is served by
+    /// the process that holds the unit, and only once it does.
+    pub fn on_taken(&self, hook: TakenHook) {
+        lock(&self.sh.on_taken).push(hook);
+    }
 }
+
+/// What is told the id of a row this process took: see
+/// [`Streams::on_taken`].
+pub type TakenHook = Box<dyn Fn(&InstanceId) + Send + Sync>;
 
 /// The remote kind's machine.
 pub struct Remote {
@@ -676,6 +692,7 @@ impl Remote {
                 creds,
                 epoch: OnceCell::new(),
                 raised: Mutex::new(HashMap::new()),
+                on_taken: Mutex::new(Vec::new()),
                 attested: Mutex::new(HashMap::new()),
                 trust_locks: Mutex::new(HashMap::new()),
                 conns: Mutex::new(HashMap::new()),
@@ -926,9 +943,24 @@ impl Shared {
             {
                 Some(taken) => {
                     self.ensure_conn(&taken);
+                    for hook in lock(&self.on_taken).iter() {
+                        hook(id);
+                    }
                     Ok(taken)
                 }
-                None => Err(lost(id)),
+                // Not taken: another task of this process may have taken
+                // it since it was read. The row as it is now says.
+                None => match self.records.get(id).await? {
+                    Some(row)
+                        if row.backend == self.cfg.backend
+                            && row.state != RemoteState::Closed
+                            && self.is_mine(&row, epoch) =>
+                    {
+                        self.ensure_conn(&row);
+                        Ok(row)
+                    }
+                    _ => Err(lost(id)),
+                },
             };
         }
         Err(lost(id))
@@ -2916,9 +2948,11 @@ impl Remote {
     /// epoch), and of runs that it takes at their first use (its member
     /// with an earlier epoch, or a holder that is gone; see `held`). An
     /// instance's row is taken again by [`Remote::list`], which the Hub's
-    /// adoption calls first; a run's is taken only when the run is next
-    /// looked at, after the Hub's start adopted the units. Not a build's
-    /// or a maintenance pod's.
+    /// adoption calls first; a run's is taken only by what takes the run
+    /// up, after the Hub's start adopted the units, and its socket is
+    /// served from then on ([`Streams::on_taken`]). Which runs are adopted
+    /// is the Hub's: those its start takes up. Not a build's or a
+    /// maintenance pod's.
     pub async fn held_instances(&self) -> Result<Vec<InstanceId>> {
         let sh = &self.sh;
         let epoch = sh.epoch().await?;
@@ -2931,19 +2965,24 @@ impl Remote {
         Ok(out)
     }
 
-    /// Whether the open row of the instance or run `id` is this process's
-    /// as [`Remote::held_instances`] counts it, read once: nothing is
-    /// taken and no connection is made.
+    /// Whether this process holds the open row of the instance or run
+    /// `id` now (its member and its epoch), read once: nothing is taken
+    /// and no connection is made. A run's row that it would take is not
+    /// held: it is taken by what takes the run up, and
+    /// [`Streams::on_taken`] is told then.
     pub async fn holds(&self, id: &InstanceId) -> Result<bool> {
         let sh = &self.sh;
         let Some(row) = sh.records.get(id).await? else {
             return Ok(false);
         };
-        if row.backend != sh.cfg.backend || row.state == RemoteState::Closed {
+        if row.backend != sh.cfg.backend
+            || row.state == RemoteState::Closed
+            || !matches!(row.kind, RemoteKind::Instance | RemoteKind::Run)
+        {
             return Ok(false);
         }
         let epoch = sh.epoch().await?;
-        Ok(sh.is_or_becomes_mine(&row, epoch).await)
+        Ok(sh.is_mine(&row, epoch))
     }
 
     pub async fn probe(&self, id: &InstanceId, check: &Check) -> ProbeResult {

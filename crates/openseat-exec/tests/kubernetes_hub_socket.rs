@@ -41,11 +41,16 @@ type Served = Vec<(InstanceId, Vec<u8>)>;
 /// A stand-in for the Hub's server: it reads one request, keeps it with
 /// the instance it was given, and answers `pinned=<instance>`.
 #[derive(Clone, Default)]
-struct Recorder(Arc<Mutex<Served>>);
+struct Recorder(Arc<Mutex<Served>>, Arc<Mutex<Vec<InstanceId>>>);
 
 impl Recorder {
     fn seen(&self) -> Vec<(InstanceId, Vec<u8>)> {
         self.0.lock().unwrap().clone()
+    }
+
+    /// The units the server was told were lost.
+    fn lost(&self) -> Vec<InstanceId> {
+        self.1.lock().unwrap().clone()
     }
 }
 
@@ -70,6 +75,10 @@ impl PinnedHubSocket for Recorder {
             let _ = stream.write_all(answer.as_bytes()).await;
             let _ = stream.shutdown().await;
         })
+    }
+
+    fn lost(&self, unit: InstanceId) {
+        self.1.lock().unwrap().push(unit);
     }
 }
 
@@ -364,6 +373,11 @@ async fn a_units_streams_are_served_from_its_start_on_and_not_once_it_is_lost() 
         !b.hub_socket_relays().serving(&id)
     })
     .await;
+    assert_eq!(
+        recorder.lost(),
+        vec![id.clone()],
+        "the server is told, so that it lets go of the unit's context"
+    );
 }
 
 /// A run that asks its Hub socket for `POST /v1/space/runs`, with a header
@@ -456,28 +470,7 @@ async fn a_run_that_goes_on_across_a_restart_keeps_its_hub_socket() {
     let (entry, recorder) = (HubSocketEntry::default(), Recorder::default());
     entry.set(Arc::new(recorder.clone()));
     let b = kind(&f, &entry);
-    // The run waits past the restart, then asks once; an answer that
-    // never comes ends it with a timeout instead of hanging the test.
-    let mut spec = f
-        .harness
-        .run_spec("sleep 4; exec /usr/bin/python3 -c \"$ASK\"");
-    let ask = r#"import os, socket
-s = socket.socket(socket.AF_UNIX)
-s.settimeout(15)
-s.connect(os.environ["OPENSEAT_HUB_SOCKET"])
-s.sendall(b"GET /v1/space HTTP/1.1\r\nHost: hub\r\n\r\n")
-got = b""
-try:
-    while True:
-        b = s.recv(4096)
-        if not b:
-            break
-        got += b
-except socket.timeout:
-    print("no answer")
-print("answer:", got.decode())
-"#;
-    spec.env.insert("ASK".to_owned(), ask.to_owned());
+    let spec = late_asking_run(&f, 4);
     let (id, space) = (spec.instance_id.clone(), spec.space_id);
     b.hub_socket_dir(space, &id).await.unwrap();
     let run = b.start_run(spec).await.expect("the run starts");
@@ -512,4 +505,189 @@ print("answer:", got.decode())
     assert_eq!(recorder.seen().len(), 1);
     again.finish_run(&run, false).await.unwrap();
     again.remove_run(&run).await.unwrap();
+}
+
+/// A run that waits `wait` seconds, then asks its Hub socket for its space
+/// once and prints what it was answered; an answer that never comes ends
+/// it with a timeout instead of hanging the test.
+fn late_asking_run(f: &Fixture, wait: u32) -> openseat_types::spec::RunSpec {
+    let mut spec = f
+        .harness
+        .run_spec(&format!("sleep {wait}; exec /usr/bin/python3 -c \"$ASK\""));
+    let ask = r#"import os, socket
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(15)
+s.connect(os.environ["OPENSEAT_HUB_SOCKET"])
+s.sendall(b"GET /v1/space HTTP/1.1\r\nHost: hub\r\n\r\n")
+got = b""
+try:
+    while True:
+        b = s.recv(4096)
+        if not b:
+            break
+        got += b
+except socket.timeout:
+    print("no answer")
+print("answer:", got.decode())
+"#;
+    spec.env.insert("ASK".to_owned(), ask.to_owned());
+    spec
+}
+
+/// Holders for which the members `gone` are gone and every other lives.
+/// Once armed, the first two that ask meet before either is answered:
+/// two lookups of one row then both read it before either takes it.
+struct Meeting {
+    gone: Vec<&'static str>,
+    armed: std::sync::atomic::AtomicBool,
+    met: std::sync::atomic::AtomicUsize,
+    barrier: tokio::sync::Barrier,
+}
+
+impl Meeting {
+    fn new(gone: &[&'static str]) -> Arc<Meeting> {
+        Arc::new(Meeting {
+            gone: gone.to_vec(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            met: std::sync::atomic::AtomicUsize::new(0),
+            barrier: tokio::sync::Barrier::new(2),
+        })
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl openseat_exec::remote::records::Holders for Meeting {
+    fn is_gone<'a>(&'a self, member_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            use std::sync::atomic::Ordering;
+            if self.armed.load(Ordering::SeqCst) && self.met.fetch_add(1, Ordering::SeqCst) < 2 {
+                let _ = tokio::time::timeout(Duration::from_secs(5), self.barrier.wait()).await;
+            }
+            self.gone.contains(&member_id)
+        })
+    }
+}
+
+/// The run's log once it ended with 0, and that it was answered as itself.
+async fn ended_answered(f: &Fixture, b: &KubernetesBackend, run: &RunRef) {
+    let status = wait_ended(b, run, Duration::from_secs(60)).await;
+    let log = std::fs::read_to_string(openseat_exec::runs::run_log(&f.layout, run.run_id))
+        .unwrap_or_default();
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        },
+        "log: {log}"
+    );
+    assert!(
+        log.contains(&format!("pinned={}", run.instance_id)),
+        "the run is answered as itself: {log}"
+    );
+}
+
+/// [6.2-B, third review M1] Two lookups in one process of a run's row
+/// that an earlier holder left race to take it: the one whose take finds
+/// the row taken already reads it again and finds it its own, not lost.
+/// And the run's Hub socket is served once the row is taken, though the
+/// adoption did not begin it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_lookups_that_race_to_take_a_runs_row_both_find_it_held() {
+    let f = fixture!();
+    let (entry, recorder) = (HubSocketEntry::default(), Recorder::default());
+    entry.set(Arc::new(recorder.clone()));
+    let b = f
+        .kind_with(|c| c.member_id = "a".to_owned())
+        .with_hub_sockets(entry.clone());
+    let spec = late_asking_run(&f, 5);
+    let (id, space) = (spec.instance_id.clone(), spec.space_id);
+    b.hub_socket_dir(space, &id).await.unwrap();
+    let run = b.start_run(spec).await.expect("the run starts");
+    drop(b);
+
+    let holders = Meeting::new(&["a"]);
+    let again = f
+        .kind_built_held(Default::default(), holders.clone(), |c| {
+            c.member_id = "b".to_owned()
+        })
+        .with_hub_sockets(entry.clone());
+    let listed = again.hub_socket_dirs().await.unwrap();
+    assert!(listed.contains(&id), "{listed:?}");
+    again.hub_socket_dir(space, &id).await.unwrap();
+    assert!(
+        !again.hub_socket_relays().begun(&id),
+        "a run's row that is not held yet is not looked up by its socket's server"
+    );
+    holders.arm();
+    let (one, two) = tokio::join!(again.run_status(&run), again.run_status(&run));
+    assert!(
+        matches!(one, Ok(RunStatus::Running)) && matches!(two, Ok(RunStatus::Running)),
+        "both lookups find the run: {one:?}, {two:?}"
+    );
+    assert!(again.hub_socket_relays().begun(&id), "begun once taken");
+    ended_answered(&f, &again, &run).await;
+    again.finish_run(&run, false).await.unwrap();
+    again.remove_run(&run).await.unwrap();
+}
+
+/// [6.2-B, third review M2; C74, C75] Two members on two nodes. A run of
+/// the member `a`, which is gone, is adopted by `b`, a live member of
+/// another node, as its listing names it; `a2`, the member that succeeded
+/// `a` on its node, takes the run up. The run's row is `a2`'s, and its
+/// Hub socket is served by `a2`, never by `b`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_is_served_by_the_member_that_takes_it_up_not_by_another_nodes() {
+    let f = fixture!();
+    let (entry_a, recorder_a) = (HubSocketEntry::default(), Recorder::default());
+    entry_a.set(Arc::new(recorder_a.clone()));
+    let a = f
+        .kind_with(|c| c.member_id = "a".to_owned())
+        .with_hub_sockets(entry_a.clone());
+    let spec = late_asking_run(&f, 5);
+    let (id, space) = (spec.instance_id.clone(), spec.space_id);
+    a.hub_socket_dir(space, &id).await.unwrap();
+    let run = a.start_run(spec).await.expect("the run starts");
+    drop(a);
+
+    // `b`, of another node: its adoption lists the run (its holder is
+    // gone) and gives it its place, as the Hub's adoption does.
+    let (entry_b, recorder_b) = (HubSocketEntry::default(), Recorder::default());
+    entry_b.set(Arc::new(recorder_b.clone()));
+    let b = f
+        .kind_built_held(Default::default(), Meeting::new(&["a"]), |c| {
+            c.member_id = "b".to_owned()
+        })
+        .with_hub_sockets(entry_b.clone());
+    for unit in b.hub_socket_dirs().await.unwrap() {
+        b.hub_socket_dir(space, &unit).await.unwrap();
+    }
+    // `a2` takes the run up.
+    let (entry_a2, recorder_a2) = (HubSocketEntry::default(), Recorder::default());
+    entry_a2.set(Arc::new(recorder_a2.clone()));
+    let a2 = f
+        .kind_built_held(Default::default(), Meeting::new(&["a"]), |c| {
+            c.member_id = "a2".to_owned()
+        })
+        .with_hub_sockets(entry_a2.clone());
+    for unit in a2.hub_socket_dirs().await.unwrap() {
+        a2.hub_socket_dir(space, &unit).await.unwrap();
+    }
+    assert!(
+        matches!(a2.run_status(&run).await, Ok(RunStatus::Running)),
+        "the member that takes the run up holds it"
+    );
+    ended_answered(&f, &a2, &run).await;
+    assert!(
+        !b.hub_socket_relays().begun(&id),
+        "`b` never serves the run"
+    );
+    assert!(recorder_b.seen().is_empty());
+    assert_eq!(recorder_a2.seen().len(), 1);
+    assert!(recorder_a.seen().is_empty());
+    a2.finish_run(&run, false).await.unwrap();
+    a2.remove_run(&run).await.unwrap();
 }
