@@ -330,6 +330,13 @@ nfsGuard:
 service:
   type: ClusterIP
   port: 80
+  # Traefik's sticky cookie (piece 6.3-C): the name of the cookie Traefik
+  # keeps a browser on its replica by. Set, the Service carries Traefik's
+  # sticky-cookie annotations (secure, httpOnly, sameSite lax). Name the
+  # same cookie in the Hub's `[cluster]` table, with
+  # `balancer_cookie_value = "traefik"`, in `hub.extraConfig` (the Hub
+  # then computes Traefik's value for a replica). Empty: no stickiness.
+  traefikStickyCookie: ""
 
 # The operator's ingress usually exists already; this makes a plain one.
 ingress:

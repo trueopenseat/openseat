@@ -455,7 +455,9 @@ drains.
     visitors go to the other nodes and each visitor the node had is moved
     to another node at its next request, once, with no failed request; a
     WebSocket that is open stays open until its instance stops or the node
-    stops.
+    stops. Hub replicas on Kubernetes have no such file: there a draining
+    replica sends new browsers to an active one itself (see [Several
+    replicas behind Traefik](./kubernetes.md#several-replicas-behind-traefik)).
 
 ## Looking at the members
 
@@ -1133,9 +1135,13 @@ balancer only. It is **not supported behind AWS Elastic Load Balancing or
 Traefik**, whose cookies are their own: use `capacity.nodes = "any"`, and put
 work that must happen once for the cluster in a scheduled job (see [Sticky
 sessions and scheduled jobs](#sticky-sessions-and-scheduled-jobs)).
-`openseat-hub check` warns of such a space in a cluster. HAProxy and nginx
-are not tested: a balancer set up for the cookie should be tried before a
-space depends on it.
+`openseat-hub check` warns of such a space in a cluster. The one exception
+is Hub replicas on Kubernetes behind Traefik with
+`cluster.balancer_cookie_value = "traefik"`: there the Hub computes the
+value of Traefik's cookie for the holder's replica (see [Several replicas
+behind Traefik](./kubernetes.md#several-replicas-behind-traefik)).
+HAProxy and nginx are not tested: a balancer set up for the cookie should
+be tried before a space depends on it.
 
 ### The confirmation of a second node
 

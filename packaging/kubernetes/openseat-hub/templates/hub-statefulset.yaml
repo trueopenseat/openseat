@@ -204,6 +204,19 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "openseat.labels" . | nindent 4 }}
+  {{- with .Values.service.traefikStickyCookie }}
+  {{- if not (regexMatch "^[A-Za-z][A-Za-z0-9_-]{0,63}$" .) }}
+  {{- fail "service.traefikStickyCookie is 1 to 64 letters, digits, `-` and `_`, and begins with a letter" }}
+  {{- end }}
+  # Traefik keeps a browser on its replica by this cookie; the Hub
+  # computes its value for a replica (piece 6.3-C, C63).
+  annotations:
+    traefik.ingress.kubernetes.io/service.sticky.cookie: "true"
+    traefik.ingress.kubernetes.io/service.sticky.cookie.name: {{ . | quote }}
+    traefik.ingress.kubernetes.io/service.sticky.cookie.secure: "true"
+    traefik.ingress.kubernetes.io/service.sticky.cookie.httponly: "true"
+    traefik.ingress.kubernetes.io/service.sticky.cookie.samesite: "lax"
+  {{- end }}
 spec:
   type: {{ .Values.service.type }}
   selector:

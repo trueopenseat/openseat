@@ -508,6 +508,24 @@ else
     bad "the Hub's network policy: the Hub's pods, in from its replicas and from the ingress namespace on the Hub's port, nothing else" "$(first_line "$hub_got")"
 fi
 
+# Traefik's sticky cookie (piece 6.3-C): the Hub's Service carries Traefik's
+# five sticky-cookie annotations only when `service.traefikStickyCookie`
+# names the cookie, and a name that could not be a cookie's is refused.
+sticky_of() {
+    helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
+        "$@" --show-only templates/hub-statefulset.yaml 2>&1
+}
+sticky_on=$(sticky_of --set service.traefikStickyCookie=openseat_lb |
+    grep -c '^    traefik.ingress.kubernetes.io/service.sticky.cookie')
+sticky_off=$(sticky_of | grep -c 'traefik.ingress.kubernetes.io')
+sticky_bad=$(sticky_of --set 'service.traefikStickyCookie=a;b')
+if [ "$sticky_on" = 5 ] && [ "$sticky_off" = 0 ] &&
+    printf '%s' "$sticky_bad" | grep -q -F 'service.traefikStickyCookie is 1 to 64'; then
+    ok "the Hub's Service carries Traefik's sticky cookie only when it is named, and a bad name is refused"
+else
+    bad "the Hub's Service carries Traefik's sticky cookie only when it is named, and a bad name is refused" "on=$sticky_on off=$sticky_off $(first_line "$sticky_bad")"
+fi
+
 # The Job of a command that needs the database to itself: one pod, run
 # once and never again (a second `init-admin` would be refused and the
 # first's one-time password lost with its pod), removed an hour after it

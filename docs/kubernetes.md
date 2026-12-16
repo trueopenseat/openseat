@@ -1183,7 +1183,9 @@ line, and none of it is claimed:
     judge. `tests/cluster/kubernetes/check-tests.sh` makes this run and
     requires every connection to open.
 *   **The ingress keeping a browser on its replica** (the cookie the Hub
-    computes for Traefik): from the release that runs several replicas.
+    computes for Traefik): only with `cluster.balancer_cookie_value =
+    "traefik"`, in the lines `ingress:`. See [Several replicas behind
+    Traefik](#several-replicas-behind-traefik).
 
 `check` takes four ids of `build_uids` for its probe pods and one for
 each image's check pod, as a start does, and gives them back; it needs
@@ -1521,6 +1523,102 @@ by this and remain for a later release.
 
 `openseat-hub rotate-keys --agent-authority` still runs with the Hub
 stopped. A running Hub reads the authority once, at its start.
+
+## Several replicas behind Traefik
+
+The chart still refuses more than one replica: several replicas come
+with release 3, after the cells the design owes for it have been run on
+a cluster. What the Hub does for them is built (piece 6.3-C) and tested
+with stand-ins for the cluster and for Traefik only; nothing below has
+run on a cluster yet. Traefik is the only ingress controller it is made
+for.
+
+**Setting it up.** Name Traefik's sticky cookie in the chart's values,
+and the same cookie in the Hub's `[cluster]` table (PostgreSQL only),
+in `hub.extraConfig`:
+
+```yaml
+service:
+  traefikStickyCookie: openseat_lb
+hub:
+  extraConfig: |
+    [cluster]
+    balancer_cookie = "openseat_lb"
+    balancer_cookie_value = "traefik"
+```
+
+The first puts Traefik's sticky-cookie annotations on the Hub's
+`Service` (the cookie `Secure`, `HttpOnly`, `SameSite=Lax`); a name that
+cannot be a cookie's stops `helm install`. The second makes the Hub
+compute Traefik's value for a replica. Both keys must be equal on every
+replica: a replica that differs is refused at its join, as for any key
+of the table.
+
+**What the cookie holds.** Traefik's cookie does not hold a name the
+Hub may choose: its value is the first 16 hexadecimal digits of
+`sha256("http://<pod address>:<port>")`, the address of the replica's
+pod and the port it listens on (the port of `server.listen`, the same on
+every replica). The Hub computes it for a replica from the pod that
+replica's member recorded in `member_pods` and a fresh `get` of that
+pod (the chart's Role allows it on the Hub's own replicas), and keeps
+it for the life of that pod: a replaced pod is a new member with a new
+pod and another address, so another value. A cookie that names a pod
+that is gone is balanced by Traefik as no cookie, and the Hub's
+redirect corrects it.
+
+**Tested before it is used.** The value is Traefik's internal format,
+not a promise, and an upgrade of Traefik could change it. So a replica
+uses computed values only once a request through the ingress has shown
+that the value computed for it reaches it: from its start, while it
+serves, it sends `GET https://<hub_host>/.openseat-hub/node` with the
+cookie three times, and each answer must name this replica and set no
+new cookie of that name (Traefik sets its cookie again when a request's
+value named no replica and it chose one, which may by chance be the
+replica named). The address `/.openseat-hub/node` answers the node's
+name on any host. A failed test is tried again every five seconds and
+logged at once and then about every minute. Until it passes the Hub
+sets no computed cookie: a space on one node is answered at another
+replica with `503 node.space_elsewhere`, and a draining replica sends
+no browser elsewhere. `check` makes the same test for every active
+replica, in the lines `ingress:`, and fails for each one the cookie
+does not reach.
+
+**What uses it.**
+
+*   **A space on one node.** A replica that does not hold the space
+    answers a page request with the redirect of [a space on one
+    node](./cluster.md#a-space-on-one-node), and the cookie it sets
+    holds the value computed for the holder's replica. A holder whose
+    value is not known (no pod recorded, the API not reached) is
+    answered with `503 node.space_elsewhere` and its name, as without a
+    cookie.
+*   **A draining replica.** The readiness probe reads `/serving`, which
+    answers `200` while the replica drains, so the replica stays in the
+    `Service`'s endpoints and Traefik, which knows only up and down,
+    keeps its browsers there and still sends it new ones. The Hub keeps
+    the browsers that carry the draining replica's own value and sends
+    a page request without it, by a `307` to the same address, to an
+    active replica, with that replica's value (each active replica in
+    turn). The loop cookie of the redirect stops a second move, and a
+    request that is not a page, and an open WebSocket, stay.
+
+**Draining a replica.** Drain it as any node (`openseat admin nodes
+drain <pod name> --deadline 10m`, see [Draining a
+node](./cluster.md#draining-a-node)): it starts nothing new, new
+browsers go to the other replicas as above, and what is left at the
+deadline is stopped. Once it is `draining (empty)`, or past its
+deadline, remove it: a StatefulSet removes the replica with the highest
+ordinal first, so drain that one before you lower `hub.replicas`.
+Traefik kept sending a cookie's browsers to a pod that was terminating
+and still served (U-E10), so the deadline, not the pod's deletion, is
+what bounds a drain.
+
+**Not tried.** All of this on a cluster: U-E10 is to be run again for it
+before several replicas are released. That Traefik sets no cookie when
+a request's value names a healthy replica is read from how Traefik
+works, not observed: if it does, the test never passes, and the Hub
+answers as without a cookie. A per-replica address (a `Service` and a
+route per replica), the design's alternative, is not built.
 
 ## The first administrator, and other commands of `openseat-hub`
 
