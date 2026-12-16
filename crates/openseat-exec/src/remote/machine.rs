@@ -2630,14 +2630,20 @@ impl Remote {
                             .saturating_add(crate::kubernetes::pod::AGENT_MEMORY_BYTES)
                     }),
                 };
-                sh.records.insert_counted(&row, &room).await?
+                sh.records.insert_counted(&row, &room).await
             }
-            None => {
-                if sh.records.insert(&row).await? {
-                    Inserted::Stored
-                } else {
-                    Inserted::Exists
-                }
+            None => match sh.records.insert(&row).await {
+                Ok(true) => Ok(Inserted::Stored),
+                Ok(false) => Ok(Inserted::Exists),
+                Err(e) => Err(e),
+            },
+        };
+        // Not written after all: the id is no longer said to be (C34).
+        let inserted = match inserted {
+            Ok(inserted) => inserted,
+            Err(e) => {
+                lock(&sh.written).remove(id.as_str());
+                return Err(e);
             }
         };
         match inserted {
