@@ -539,6 +539,10 @@ struct Shared {
     /// (C28).
     #[cfg_attr(not(feature = "host-pod"), allow(dead_code))]
     crash: Mutex<Option<CrashPoint>>,
+    /// Whether a test's crash point was reached: a crashed Hub cleans
+    /// nothing up after it.
+    #[cfg_attr(not(feature = "host-pod"), allow(dead_code))]
+    crashed: std::sync::atomic::AtomicBool,
     log_file: Box<dyn Fn(&InstanceId) -> PathBuf + Send + Sync>,
 }
 
@@ -640,6 +644,7 @@ impl Remote {
                 gate: Arc::new(Mutex::new(SweepGate::Waiting)),
                 starting: Mutex::new(std::collections::HashSet::new()),
                 crash: Mutex::new(None),
+                crashed: std::sync::atomic::AtomicBool::new(false),
                 log_file: Box::new(log_file),
             }),
             _stop: root.drop_guard(),
@@ -673,6 +678,13 @@ impl Remote {
     #[cfg(feature = "host-pod")]
     pub fn crash_at(&self, point: Option<CrashPoint>) {
         *lock(&self.sh.crash) = point;
+    }
+
+    /// Whether this process reached a test's crash point: what calls the
+    /// machine cleans up nothing after it, as a Hub that died would not.
+    #[cfg(feature = "host-pod")]
+    pub fn has_crashed(&self) -> bool {
+        self.sh.crashed.load(Ordering::SeqCst)
     }
 
     /// This process's epoch (C32): above every epoch stored and above the
@@ -797,6 +809,7 @@ impl Shared {
         let mut c = lock(&self.crash);
         if *c == Some(point) {
             *c = None;
+            self.crashed.store(true, Ordering::SeqCst);
             return Err(unavailable(format!("the Hub stopped at {point:?}")));
         }
         Ok(())
@@ -2291,9 +2304,24 @@ impl Remote {
         spec: &InstanceSpec,
         plan: PodPlan,
     ) -> Result<()> {
+        self.start_with_run(kind, None, spec, plan).await
+    }
+
+    /// [`Remote::start_as`] with the run the pod is an attempt of, kept
+    /// in its row (piece 6.2-A): `run_was_started` and the run's status
+    /// are answered from that row.
+    pub async fn start_with_run(
+        &self,
+        kind: RemoteKind,
+        run_id: Option<openseat_types::id::RunId>,
+        spec: &InstanceSpec,
+        plan: PodPlan,
+    ) -> Result<()> {
         let sh = &self.sh;
         let mut recorded = false;
-        let result = self.start_steps(kind, spec, plan, &mut recorded).await;
+        let result = self
+            .start_steps(kind, run_id, spec, plan, &mut recorded)
+            .await;
         if !recorded {
             return result;
         }
@@ -2325,6 +2353,7 @@ impl Remote {
     async fn start_steps(
         &self,
         kind: RemoteKind,
+        run_id: Option<openseat_types::id::RunId>,
         spec: &InstanceSpec,
         mut plan: PodPlan,
         recorded: &mut bool,
@@ -2396,7 +2425,7 @@ impl Remote {
             space_id: spec.space_id,
             version_id: spec.version_id,
             spec_hash: spec.metadata.spec_hash.clone(),
-            run_id: None,
+            run_id,
             bound_user_id: spec.metadata.user_id,
             uid: i64::from(plan.uid),
             nonce,
@@ -2884,6 +2913,37 @@ impl Remote {
             &row,
             RemoteChange::Finished {
                 result: result.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Writes that the pod is being ended for `code`, before it is
+    /// stopped (record first, §6): the row is closed with that reason
+    /// whatever stops the pod afterwards, and the agent is not asked to
+    /// stop its workload. `false` when nothing was written (the row is
+    /// closed, being stopped already, or another holder's).
+    pub async fn record_ending(
+        &self,
+        id: &InstanceId,
+        code: &'static str,
+        detail: &str,
+    ) -> Result<bool> {
+        let sh = &self.sh;
+        let row = sh.held(id).await?;
+        Ok(sh.record_failing(&row, &why(code, detail)).await)
+    }
+
+    /// Stores the application's end as the cluster reports it (C31): the
+    /// first one stored stays. `false` when nothing was written.
+    pub async fn record_exit(&self, id: &InstanceId, code: i64, exit_reason: &str) -> Result<bool> {
+        let sh = &self.sh;
+        let row = sh.held(id).await?;
+        sh.change(
+            &row,
+            RemoteChange::Exit {
+                code,
+                reason: brief(exit_reason, BRIEF),
             },
         )
         .await

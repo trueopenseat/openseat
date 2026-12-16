@@ -66,6 +66,10 @@ pub struct Faults {
     pub mutate_shape: bool,
     /// Pods stay pending with this reason and nothing runs.
     pub unschedulable: Option<String>,
+    /// The pull of every pod's image hangs, with this message: the pod
+    /// stays waiting for its image (`ContainerCreating`, then
+    /// `ErrImagePull`) and nothing runs (C59).
+    pub pull_hangs: Option<String>,
     /// The cluster ends every pod as a whole before anything runs in it,
     /// for this reason.
     pub fail_pods: Option<crate::remote::cluster::PodFailure>,
@@ -321,6 +325,7 @@ impl HostPodCluster {
             address: None,
             agent_running: false,
             terminated: None,
+            app_started_ms: None,
             shape,
             waiting: None,
             node: None,
@@ -331,8 +336,14 @@ impl HostPodCluster {
             deleting: false,
             object: None,
         };
-        if faults.unschedulable.is_some() || faults.fail_pods.is_some() {
-            pod.waiting = faults.unschedulable.map(Waiting::Unschedulable);
+        if faults.unschedulable.is_some()
+            || faults.fail_pods.is_some()
+            || faults.pull_hangs.is_some()
+        {
+            pod.waiting = faults
+                .unschedulable
+                .map(Waiting::Unschedulable)
+                .or_else(|| faults.pull_hangs.map(Waiting::ImagePull));
             pod.failure = faults.fail_pods;
             lock(&self.state).pods.insert(
                 plan.name.clone(),
@@ -457,6 +468,7 @@ impl HostPodCluster {
         });
         pod.address = Some(address);
         pod.agent_running = true;
+        pod.app_started_ms = Some(now_ms());
         lock(&self.state).pods.insert(
             plan.name.clone(),
             Entry {

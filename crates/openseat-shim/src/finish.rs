@@ -308,6 +308,51 @@ pub fn finish_shared(
     })
 }
 
+/// Finishes a run's output on a shared volume (stage 6, §5, C30): the
+/// tree whose top is open as `tree`, the run's output directory, which
+/// the Hub made and this process, the run's user, has mounted.
+///
+/// As [`finish_shared`] does for an environment, the tree is made the
+/// group's to read and to remove, and nothing is given away: every
+/// directory beneath the top gets [`SHARED_DIR_MODE`] (no set-group-id
+/// bit, which the tree rules refuse), the tree is checked by stage 2a's
+/// rules and limits and its regular files are listed with their sizes
+/// ([`walk::list_files`]), and then every regular file loses its write
+/// bits and gains the group's read bit. The Hub copies the tree out
+/// itself and compares what it read with the list. A tree that is
+/// refused is left as it is; the Hub removes it.
+pub fn finish_run_shared(tree: BorrowedFd<'_>, limits: Limits) -> Result<Done, Refusal> {
+    beneath(tree, 1, &mut |dir, name, stat| {
+        if !is_dir(stat) {
+            return Ok(false);
+        }
+        if stat.st_mode & 0o7777 != SHARED_DIR_MODE {
+            chmod_entry(dir, name, stat, SHARED_DIR_MODE)
+                .map_err(|e| refused("cannot be given the directory's mode", name, e))?;
+        }
+        Ok(true)
+    })?;
+    let (summary, files) = walk::list_files(tree, limits)?;
+    beneath(tree, 1, &mut |dir, name, stat| {
+        if is_dir(stat) {
+            return Ok(true);
+        }
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() {
+            let mode = if stat.st_mode & 0o100 == 0 {
+                0o440
+            } else {
+                0o550
+            };
+            if stat.st_mode & 0o7777 != mode {
+                chmod_entry(dir, name, stat, mode)
+                    .map_err(|e| refused("cannot be made read-only", name, e))?;
+            }
+        }
+        Ok(false)
+    })?;
+    Ok(Done { summary, files })
+}
+
 /// The word that tells what a refusal is, for the answer of `finish`
 /// (`code`): `content`, `limit`, `io` or `no_space`.
 pub fn code(kind: RefusalKind) -> &'static str {
@@ -357,6 +402,56 @@ mod tests {
         std::fs::write(out.join("sub/deep/c"), b"").unwrap();
         symlink("a.txt", out.join("link")).unwrap();
         dir
+    }
+
+    /// A run's output on a shared volume: directories the group's to
+    /// enter and remove, files the group's to read and nobody's to
+    /// write, the files listed with their sizes; a pipe in it is refused
+    /// naming it, and nothing a link points to is changed.
+    #[test]
+    fn a_shared_run_output_is_listed_and_made_the_groups_to_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        std::fs::write(out.join("index.html"), b"<p>hi</p>\n").unwrap();
+        std::fs::write(out.join("sub/run.sh"), b"#!/bin/sh\n").unwrap();
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        mode(&out.join("sub/run.sh"), 0o700);
+        mode(&out.join("index.html"), 0o600);
+        mode(&out.join("sub"), 0o2700);
+        let top = open_tree(&out).unwrap();
+        let done = finish_run_shared(top.as_fd(), LIMITS).unwrap();
+        let mut files = done.files.clone();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            files,
+            vec![
+                FileEntry {
+                    path: "index.html".to_owned(),
+                    size: 10
+                },
+                FileEntry {
+                    path: "sub/run.sh".to_owned(),
+                    size: 10
+                },
+            ]
+        );
+        assert_eq!((done.summary.files, done.summary.bytes), (2, 20));
+        let got = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(got(&out.join("sub")), 0o770);
+        assert_eq!(got(&out.join("index.html")), 0o440);
+        assert_eq!(got(&out.join("sub/run.sh")), 0o550);
+
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"x").unwrap();
+        mode(&victim, 0o600);
+        symlink(&victim, out.join("qx-link")).unwrap();
+        let refusal = finish_run_shared(top.as_fd(), LIMITS).unwrap_err();
+        assert!(refusal.to_string().contains("qx-link"), "{refusal}");
+        assert_eq!(refusal.kind, RefusalKind::Content);
+        assert_eq!(got(&victim), 0o600, "what a link points to is not changed");
     }
 
     fn run(dir: &Path, limits: Limits) -> Result<Done, Refusal> {

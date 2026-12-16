@@ -458,3 +458,61 @@ async fn finish_refuses_a_name_to_remove_that_is_not_one_entry() {
     assert!(tree.join("keep").is_dir());
     assert!(dir.path().join("beside").is_file());
 }
+
+/// `finish` of a run's output (C30): the files are listed with their
+/// sizes and made the group's to read; a hostile entry is refused as the
+/// content's fault, naming it; a run's output has nothing to remove.
+#[tokio::test]
+async fn finish_lists_a_runs_output_and_refuses_a_hostile_entry() {
+    let rig = Rig::new().await;
+    let (mut hub, _) = rig.hub(MEMBER, 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("output");
+    std::fs::create_dir_all(out.join("sub")).unwrap();
+    std::fs::write(out.join("index.html"), b"<p>hello</p>\n").unwrap();
+    std::fs::write(out.join("sub/a.txt"), b"data\n").unwrap();
+    let ask = |remove: serde_json::Value| {
+        json!({
+            "type": "finish",
+            "what": "run",
+            "path": out,
+            "remove": remove,
+            "max_bytes": 1 << 20,
+            "max_entries": 100,
+            "max_depth": 8,
+        })
+    };
+    let answer = hub.request(ask(json!([]))).await.unwrap();
+    assert_eq!(answer["type"], "finished", "{answer:?}");
+    assert_eq!((answer["files"].as_u64(), answer["bytes"].as_u64()), (Some(2), Some(18)));
+    assert_eq!(answer["listed"], true);
+    let mut list: Vec<(String, u64)> = answer["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap().to_owned(), f["size"].as_u64().unwrap()))
+        .collect();
+    list.sort();
+    assert_eq!(
+        list,
+        vec![("index.html".to_owned(), 13), ("sub/a.txt".to_owned(), 5)]
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(out.join("sub/a.txt")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o440);
+
+    let answer = hub.request(ask(json!(["sub"]))).await.unwrap();
+    assert_eq!(answer["code"], proto::ERR_BAD_MESSAGE, "{answer:?}");
+    assert!(out.join("sub").is_dir());
+
+    std::fs::hard_link(out.join("index.html"), out.join("qx-hard-7")).unwrap();
+    let answer = hub.request(ask(json!([]))).await.unwrap();
+    assert_eq!(answer["type"], "error", "{answer:?}");
+    assert_eq!(answer["code"], proto::ERR_FINISH_FAILED);
+    assert_eq!(answer["refusal"], "content");
+    assert!(
+        answer["message"].as_str().unwrap().contains("qx-hard-7")
+            || answer["message"].as_str().unwrap().contains("index.html"),
+        "{answer:?}"
+    );
+}

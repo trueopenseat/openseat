@@ -47,8 +47,16 @@ pub const EMPTY: &str = "empty";
 /// The operation that finishes an environment.
 pub const FINISH_ENVIRONMENT: &str = "finish-environment";
 
+/// The operation that finishes a run's output when the agent of the
+/// run's pod did not (C30): `finish-run <dir> <max bytes> <max entries>
+/// <max depth>`.
+pub const FINISH_RUN: &str = "finish-run";
+
 /// The status of a tree that was refused for what it holds.
 pub const STATUS_REFUSED: u8 = 3;
+
+/// The status of a run's output that passed a limit (`finish-run`).
+pub const STATUS_LIMIT: u8 = 4;
 
 /// The deepest a tree is entered to give rights back.
 const MAX_DEPTH: u32 = 128;
@@ -137,8 +145,9 @@ fn number<T: std::str::FromStr>(word: &OsString) -> Option<T> {
 pub fn run(words: &[OsString]) -> u8 {
     let usage = || {
         eprintln!(
-            "openseat-agent: `{MAINTAIN_ARGUMENT}` takes `{EMPTY} <dir>` or \
-             `{FINISH_ENVIRONMENT} <dir> <max bytes> <max entries> <max depth> [<name>...]`"
+            "openseat-agent: `{MAINTAIN_ARGUMENT}` takes `{EMPTY} <dir>`, \
+             `{FINISH_ENVIRONMENT} <dir> <max bytes> <max entries> <max depth> [<name>...]` or \
+             `{FINISH_RUN} <dir> <max bytes> <max entries> <max depth>`"
         );
         2
     };
@@ -194,6 +203,44 @@ pub fn run(words: &[OsString]) -> u8 {
                 }
             }
         }
+        Some(FINISH_RUN) => {
+            let [_, _, dir, bytes, entries, depth] = words else {
+                return usage();
+            };
+            let (Some(bytes), Some(entries), Some(depth)) = (
+                number::<u64>(bytes),
+                number::<u64>(entries),
+                number::<u32>(depth),
+            ) else {
+                return usage();
+            };
+            let limits = Limits {
+                max_bytes: bytes,
+                max_entries: entries,
+                max_depth: depth,
+            };
+            let top = match finish::open_tree(Path::new(dir)) {
+                Ok(top) => top,
+                Err(e) => {
+                    eprintln!("openseat-agent: the tree cannot be opened: {e}");
+                    return 1;
+                }
+            };
+            match finish::finish_run_shared(top.as_fd(), limits) {
+                Ok(done) => {
+                    println!("{}", done_json(&done));
+                    0
+                }
+                Err(refusal) => {
+                    eprintln!("openseat-agent: the run's output is refused: {refusal}");
+                    match refusal.kind {
+                        RefusalKind::Content => STATUS_REFUSED,
+                        RefusalKind::Limit => STATUS_LIMIT,
+                        RefusalKind::Io | RefusalKind::NoSpace => 1,
+                    }
+                }
+            }
+        }
         _ => usage(),
     }
 }
@@ -226,6 +273,35 @@ mod tests {
         assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
         // The link was removed, not followed.
         assert!(Path::new("/").is_dir());
+    }
+
+    #[test]
+    fn a_runs_output_is_finished_and_its_status_tells_content_from_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("output");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        std::fs::write(out.join("sub/a"), b"12345").unwrap();
+        let path = out.to_str().unwrap();
+        let finish = |bytes: &str| {
+            run(&words(&[
+                MAINTAIN_ARGUMENT,
+                FINISH_RUN,
+                path,
+                bytes,
+                "10",
+                "4",
+            ]))
+        };
+        assert_eq!(finish("3"), STATUS_LIMIT);
+        assert_eq!(finish("100"), 0);
+        let mode = std::fs::metadata(out.join("sub/a")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o440);
+        std::os::unix::fs::symlink("/", out.join("link")).unwrap();
+        assert_eq!(finish("100"), STATUS_REFUSED);
+        assert_eq!(
+            run(&words(&[MAINTAIN_ARGUMENT, FINISH_RUN, path, "1", "2", "3", "x"])),
+            2
+        );
     }
 
     #[test]
