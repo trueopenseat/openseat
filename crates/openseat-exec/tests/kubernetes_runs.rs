@@ -11,11 +11,15 @@ use openseat_exec::backend::{Backend, RunRef};
 use openseat_exec::conformance::runs::{self, Hostile, HostileFound, wait_ended};
 use openseat_exec::host_pod::Faults;
 use openseat_exec::kubernetes::runs::why;
+use openseat_exec::kubernetes::tasks::{Crash, PodRoom};
+use openseat_exec::remote::cluster::PodFailure;
 use openseat_exec::remote::machine::{CrashPoint, reason};
 use openseat_types::error::ErrorCode;
 use openseat_types::id::InstanceId;
 use openseat_types::remote::{RemoteInstance, RemoteKind, RemoteState};
 use openseat_types::spec::{OutputTree, RunEnd, RunStatus};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[path = "support/host_pod.rs"]
@@ -408,5 +412,411 @@ async fn a_maintenance_pod_finishes_the_output_when_the_agent_does_not() {
     );
     assert!(!output.exists());
     backend.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+fn pod_of(id: &InstanceId) -> String {
+    openseat_exec::remote::cluster::pod_name(id.as_str())
+}
+
+/// Waits until the cluster shows the run's application as ended.
+async fn app_ended(f: &Fixture, id: &InstanceId) {
+    let name = pod_of(id);
+    let until = Instant::now() + LIMIT;
+    loop {
+        if f.cluster
+            .pods()
+            .iter()
+            .any(|p| p.name == name && p.terminated.is_some())
+        {
+            return;
+        }
+        assert!(Instant::now() < until, "the run's application did not end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits until the cluster shows the run's application as running.
+async fn app_running(f: &Fixture, id: &InstanceId) {
+    let name = pod_of(id);
+    let until = Instant::now() + LIMIT;
+    while !f
+        .cluster
+        .pods()
+        .iter()
+        .any(|p| p.name == name && p.app_started_ms.is_some())
+    {
+        assert!(
+            Instant::now() < until,
+            "the run's application did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn deadline() -> PodFailure {
+    PodFailure::Other(
+        "DeadlineExceeded: Pod was active on the node longer than the specified deadline"
+            .to_owned(),
+    )
+}
+
+/// M1 (C31): the agent's container keeps the pod running after the
+/// application ended, so the backstop may end the pod of a run that had
+/// succeeded (a Hub that was away longer than the deadline). The
+/// application's own end decides, and its output is taken; only an end
+/// that is the deadline's kill is a time-out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backstop_after_the_runs_own_end_leaves_that_end() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let spec = f
+        .harness
+        .run_spec("echo '<p>done</p>' > \"$OUT/index.html\"");
+    let run = backend.start_run(spec).await.unwrap();
+    app_ended(&f, &run.instance_id).await;
+    // The Hub that started it is gone before it stored the end: the next
+    // reads it from the pod alone.
+    drop(backend);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut row = row_of(&f, &run.instance_id);
+    row.exit_code = None;
+    row.exit_reason = None;
+    f.records.put(row);
+    f.cluster.set_failure(&pod_of(&run.instance_id), deadline());
+    let next = f.kind_with(|_| {});
+    assert_eq!(
+        next.run_status(&run).await.unwrap(),
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        }
+    );
+    let finished = next.finish_run(&run, true).await.unwrap();
+    assert!(
+        matches!(finished.output, OutputTree::Accepted { files: 1, .. }),
+        "{finished:?}"
+    );
+    next.remove_run(&run).await.unwrap();
+
+    // Killed by the deadline: the backstop's end.
+    let backend = next;
+    let spec = f.harness.run_spec("sleep 300");
+    let run = backend.start_run(spec).await.unwrap();
+    app_running(&f, &run.instance_id).await;
+    f.cluster
+        .set_terminated(&pod_of(&run.instance_id), 137, "Error");
+    f.cluster.set_failure(&pod_of(&run.instance_id), deadline());
+    assert_eq!(
+        wait_ended(&backend, &run, LIMIT).await,
+        RunStatus::Ended {
+            end: RunEnd::TimedOut,
+            exit_code: None
+        }
+    );
+    backend.finish_run(&run, true).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// M2 (C35, C71 (1)): a run the Hub ends (its time limit) is `Running`
+/// until its pod is shown gone: a pod that stays terminating may still
+/// write, and a run concluded beside it could be started again. Then
+/// the reason written first is the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_is_not_concluded_while_its_deleted_pod_is_still_there() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    f.cluster.set_faults(Faults {
+        linger_deleted: Some(Duration::from_secs(4)),
+        ..Faults::default()
+    });
+    let mut spec = f.harness.run_spec("sleep 300");
+    spec.timeout = openseat_types::units::Duration::from_secs(1);
+    let run = backend.start_run(spec).await.unwrap();
+    app_running(&f, &run.instance_id).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let began = Instant::now();
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Running);
+    assert_eq!(
+        row_of(&f, &run.instance_id).reason.as_deref(),
+        Some(why::TIMED_OUT),
+        "the reason is written before the pod is deleted"
+    );
+    assert!(f.cluster.pods().iter().any(|p| p.deleting));
+    // A new object sees the same: the pod is still there.
+    let next = f.kind_with(|_| {});
+    assert_eq!(next.run_status(&run).await.unwrap(), RunStatus::Running);
+    let status = wait_ended(&next, &run, LIMIT).await;
+    assert!(
+        began.elapsed() >= Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::TimedOut,
+            exit_code: None
+        }
+    );
+    f.cluster.set_faults(Faults::default());
+    next.finish_run(&run, true).await.unwrap();
+    next.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// A pod deleted from outside while its run goes: once a fresh look
+/// finds no pod, the run is lost (positive evidence, C35).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_deleted_from_outside_mid_run_is_a_lost_run() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let run = backend
+        .start_run(f.harness.run_spec("sleep 300"))
+        .await
+        .unwrap();
+    app_running(&f, &run.instance_id).await;
+    f.cluster.vanish(&pod_of(&run.instance_id));
+    assert_eq!(backend.run_status(&run).await.unwrap(), RunStatus::Lost);
+    let row = row_of(&f, &run.instance_id);
+    assert_eq!(row.reason.as_deref(), Some(reason::POD_GONE));
+    backend.finish_run(&run, true).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// L1 (C73 (9)): an eviction for the pod's own limits is its storage's
+/// (a memory kill is the container's `OOMKilled` or 137): the run failed,
+/// and is not shown as a memory kill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_eviction_for_the_pods_own_storage_is_a_failure_not_a_memory_kill() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let run = backend
+        .start_run(f.harness.run_spec("sleep 300"))
+        .await
+        .unwrap();
+    app_running(&f, &run.instance_id).await;
+    f.cluster.set_failure(
+        &pod_of(&run.instance_id),
+        PodFailure::OverOwnLimit(
+            "Evicted: Pod ephemeral local storage usage exceeds the total limit of containers \
+             1Gi."
+                .to_owned(),
+        ),
+    );
+    let status = wait_ended(&backend, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: None
+        }
+    );
+    assert_eq!(
+        row_of(&f, &run.instance_id).reason.as_deref(),
+        Some(why::OVER_LIMIT)
+    );
+    // Read back from the closed row the same.
+    let next = f.kind_with(|_| {});
+    assert_eq!(next.run_status(&run).await.unwrap(), status);
+    next.finish_run(&run, true).await.unwrap();
+    next.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// A room for pods that counts what it is asked for (C37).
+#[derive(Default)]
+struct Room {
+    most: usize,
+    held: Arc<AtomicUsize>,
+}
+
+struct Taken(Arc<AtomicUsize>);
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl PodRoom for Room {
+    fn take(&self, backend: &str, memory: u64) -> Option<Box<dyn Send + Sync>> {
+        if self.held.load(Ordering::SeqCst) >= self.most {
+            return None;
+        }
+        Some(self.count(backend, memory))
+    }
+
+    fn count(&self, _backend: &str, _memory: u64) -> Box<dyn Send + Sync> {
+        self.held.fetch_add(1, Ordering::SeqCst);
+        Box::new(Taken(self.held.clone()))
+    }
+}
+
+/// M3 (C37): with room for one pod, held by the Hub for the run, the
+/// maintenance pod that finishes the output takes the run pod's place
+/// once that pod is shown gone, and needs no room of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_capacity_one_a_maintenance_pod_finishes_the_runs_output() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let room = Room {
+        most: 1,
+        ..Room::default()
+    };
+    let held = room.held.clone();
+    let room = Arc::new(room);
+    backend.work().rooms().set(room.clone());
+    backend.work().mute_agent(true);
+    // The Hub's room for the run, as it holds it while the run goes.
+    let slot = room
+        .take(fixture::BACKEND, 512 << 20)
+        .expect("room for the run");
+    let spec = f
+        .harness
+        .run_spec("echo '<p>one</p>' > \"$OUT/index.html\"");
+    let run = backend.start_run(spec).await.unwrap();
+    wait_ended(&backend, &run, LIMIT).await;
+    let finished = backend.finish_run(&run, true).await.unwrap();
+    assert!(
+        matches!(finished.output, OutputTree::Accepted { files: 1, .. }),
+        "{finished:?}"
+    );
+    let rows = f.records.rows();
+    let maintenance = rows
+        .iter()
+        .find(|r| r.kind == RemoteKind::Maintenance)
+        .expect("a maintenance pod finished the output");
+    let run_row = row_of(&f, &run.instance_id);
+    assert!(
+        run_row
+            .ended_at
+            .is_some_and(|ended| ended <= maintenance.started_at),
+        "the run's pod was ended before the maintenance pod was asked for"
+    );
+    assert_eq!(
+        held.load(Ordering::SeqCst),
+        1,
+        "only the run's room is held"
+    );
+    drop(slot);
+    backend.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// L3: `remove_run` without a row removes `runs/<run>` by the run's id;
+/// and an earlier attempt's removal leaves what a later attempt of the
+/// same run made, which names its attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removal_by_the_runs_id_and_never_of_a_later_attempts_directories() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    // A directory with no row: a start that made it and died before
+    // its row (or a row the housekeeping deleted).
+    let spec = f.harness.run_spec("echo x");
+    let run = ref_of(&spec);
+    let scratch = f.layout.run_scratch(run.run_id);
+    std::fs::create_dir_all(scratch.join("output")).unwrap();
+    std::fs::write(scratch.join("output/left.txt"), b"x").unwrap();
+    backend.remove_run(&run).await.unwrap();
+    assert!(!scratch.exists(), "runs/<run> is removed without a row");
+
+    // Two attempts under one run id: the first ended, the second started
+    // after it, and the first's removal comes late.
+    let spec = f
+        .harness
+        .run_spec("echo first > \"$OUT/index.html\"; exit 3");
+    let first = backend.start_run(spec.clone()).await.unwrap();
+    wait_ended(&backend, &first, LIMIT).await;
+    let mut again = spec.clone();
+    again.instance_id = InstanceId::new();
+    again.command[2] = "echo second > \"$OUT/index.html\"; sleep 1".to_owned();
+    let second = backend.start_run(again).await.unwrap();
+    backend.remove_run(&first).await.unwrap();
+    let scratch = f.layout.run_scratch(second.run_id);
+    assert!(scratch.exists(), "the later attempt's directories stay");
+    assert_eq!(backend.run_status(&first).await.unwrap(), RunStatus::Lost);
+    let status = wait_ended(&backend, &second, LIMIT).await;
+    assert!(
+        matches!(
+            status,
+            RunStatus::Ended {
+                end: RunEnd::Success,
+                ..
+            }
+        ),
+        "{status:?}"
+    );
+    let finished = backend.finish_run(&second, true).await.unwrap();
+    let OutputTree::Accepted { path, .. } = &finished.output else {
+        panic!("{finished:?}");
+    };
+    assert_eq!(
+        std::fs::read_to_string(path.join("index.html")).unwrap(),
+        "second\n"
+    );
+    backend.remove_run(&second).await.unwrap();
+    assert!(!scratch.exists());
+    no_pod_left(&f).await;
+}
+
+/// C30: the output changed after the agent listed it (a writer that
+/// outlived the run): the Hub's copy differs from the list, and the
+/// output is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_output_changed_after_the_agents_list_is_refused() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    backend.work().after_agent_finished(Some(Arc::new(
+        |_pod: &InstanceId, tree: &std::path::Path| {
+            std::fs::write(tree.join("late.txt"), b"written after the list").unwrap();
+        },
+    )));
+    let spec = f.harness.run_spec("echo '<p>a</p>' > \"$OUT/index.html\"");
+    let run = backend.start_run(spec).await.unwrap();
+    wait_ended(&backend, &run, LIMIT).await;
+    let finished = backend.finish_run(&run, true).await.unwrap();
+    assert!(
+        matches!(&finished.output, OutputTree::Refused { reason } if reason.contains("differs")),
+        "{finished:?}"
+    );
+    backend.work().after_agent_finished(None);
+    backend.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// A Hub that stopped after it moved the finished output aside: the
+/// next takes the copy from where it was moved, without a list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_after_the_output_was_moved_aside_is_finished_by_the_next_hub() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let spec = f
+        .harness
+        .run_spec("echo '<p>aside</p>' > \"$OUT/index.html\"");
+    let output = spec.output_path.clone().unwrap();
+    let run = backend.start_run(spec).await.unwrap();
+    wait_ended(&backend, &run, LIMIT).await;
+    backend.work().crash_at(Some(Crash::AfterOutputAside));
+    assert!(backend.finish_run(&run, true).await.is_err());
+    assert!(!output.exists(), "moved aside");
+    drop(backend);
+    let next = f.kind_with(|_| {});
+    let finished = next.finish_run(&run, true).await.unwrap();
+    assert_eq!(
+        finished.output,
+        OutputTree::Accepted {
+            path: output.clone(),
+            size: 13,
+            files: 1
+        }
+    );
+    assert_eq!(
+        std::fs::read_to_string(output.join("index.html")).unwrap(),
+        "<p>aside</p>\n"
+    );
+    next.remove_run(&run).await.unwrap();
     no_pod_left(&f).await;
 }

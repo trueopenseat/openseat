@@ -42,13 +42,22 @@
 //!     followed to its end and finished. A row whose `asked_at` is unset
 //!     was never asked of the cluster: `run_was_started` answers
 //!     `Some(false)` and the runner queues the run again.
+//! *   **The holder** of a run's row is its `member_id`, as for every
+//!     other pod, and not empty as C32 says for runs: the machine fences
+//!     every change of a row by its member and epoch (`change`, `take`,
+//!     `is_mine`), and the backend sees no `runs.node_id` to hold a run
+//!     by. Moving a run's holder to `runs.node_id` is piece 6.3-A's.
+//! *   **A run is concluded only once its pod is shown gone** (C35,
+//!     C71 (1)): a run the Hub ends is `Running` until a fresh `get`
+//!     finds no pod of its own, and the reason written first is then its
+//!     end.
 
 use super::files::Removal;
 use super::pod::Mount;
 use super::tasks::{Ctx, RunPart, Task};
 use crate::backend::RunRef;
 use crate::error::{mark_not_started, mark_start_no_crash};
-use crate::remote::cluster::{PodFailure, Waiting, pod_name};
+use crate::remote::cluster::{PodFailure, Terminated, Waiting, pod_name};
 use crate::remote::machine::reason;
 use crate::runs::{check_hub_copy, run_log};
 use openseat_types::error::{Error, ErrorCode, Result};
@@ -61,13 +70,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Why the Hub ended a run's pod, as its row's reason: written before the
-/// pod is touched, and read back as the run's end.
+/// pod is touched, and read back as the run's end. Only `TIMED_OUT` is a
+/// registered code (`run.timed_out`); the others are the row's words and
+/// the log's, never shown as codes: the run's end says them in a
+/// sentence.
 pub mod why {
-    /// The run passed its time limit on the Hub's clock (C31).
-    pub const TIMED_OUT: &str = "run.timed_out";
+    use openseat_types::error::ErrorCode;
+    /// The run passed its time limit on the Hub's clock (C31): the
+    /// registered code of a run that timed out.
+    pub const TIMED_OUT: &str = ErrorCode::RunTimedOut.as_str();
     /// The pod did not start the run within `startup_timeout` (C59).
     pub const START_TIMED_OUT: &str = "run.start_timed_out";
-    /// The cluster ended the pod for passing its own memory or storage.
+    /// The cluster evicted the pod for passing its own (storage) limits.
     pub const OVER_LIMIT: &str = "run.over_limit";
     /// The cluster ended the pod as a whole for another reason.
     pub const POD_FAILED: &str = "run.pod_failed";
@@ -98,6 +112,10 @@ const TAKE_SLACK: u64 = 16;
 const TAKEN: &str = "taken";
 const LEFT: &str = "left";
 const FINISHED_FILE: &str = "finished.json";
+/// The attempt whose directories `runs/<run>` holds: the instance id of
+/// its start, written when they are made. An earlier attempt of the
+/// same run never reads or removes what a later one made.
+const ATTEMPT_FILE: &str = "attempt";
 const LOG_READ_FILE: &str = "log-read";
 
 /// `activeDeadlineSeconds` of a run's pod: its time limit, its start
@@ -170,6 +188,14 @@ pub fn end_of_exit(code: i64, reason: &str) -> RunStatus {
     }
 }
 
+/// Whether the application's end is the kill of a pod's deadline
+/// (`activeDeadlineSeconds`): ended by a signal (`SIGKILL`, or `SIGTERM`
+/// in the grace), and not for its memory. An exit of its own, with any
+/// code, is the application's end.
+pub fn deadline_killed(t: &Terminated) -> bool {
+    t.reason != "OOMKilled" && matches!(t.code, 137 | 143)
+}
+
 /// The end of a run whose row is closed and holds no result of its
 /// finishing: the reason the Hub wrote first, then the exit the cluster
 /// reported, then the reason the row was closed with.
@@ -187,10 +213,18 @@ pub fn end_of_closed(row: &RemoteInstance) -> RunStatus {
     };
     match row.reason.as_deref() {
         Some(why::TIMED_OUT) => return ended(RunEnd::TimedOut),
-        Some(why::OVER_LIMIT) => return ended(RunEnd::OomKilled),
+        // The cluster evicts a pod over its own limits for its storage
+        // (a memory kill is the container's, `OOMKilled` or 137): a
+        // failure, as the other kinds end a run whose disk ran over.
+        Some(why::OVER_LIMIT) => return ended(RunEnd::Failed),
         Some(why::START_TIMED_OUT) => {
             return RunStatus::SetupFailed {
-                message: format!("the run's pod did not start in time: {detail}"),
+                message: start_timed_out_message(&detail),
+            };
+        }
+        Some(why::POD_FAILED) => {
+            return RunStatus::SetupFailed {
+                message: pod_failed_message(&detail),
             };
         }
         // A stop that was asked: the end is the stop's, whatever the
@@ -203,14 +237,28 @@ pub fn end_of_closed(row: &RemoteInstance) -> RunStatus {
     }
     match row.reason.as_deref() {
         None | Some(reason::POD_GONE | reason::POD_EVICTED) => RunStatus::Lost,
-        Some(other) => RunStatus::SetupFailed {
+        // A reason of the remote kind's machine (the start's): its code
+        // is the machine's and the Hub's, and the sentence says it.
+        Some(_) => RunStatus::SetupFailed {
             message: if detail.is_empty() {
-                other.to_owned()
+                "the run's pod did not start".to_owned()
             } else {
-                format!("{other}: {detail}")
+                format!("the run's pod did not start: {detail}")
             },
         },
     }
+}
+
+/// What the user reads of a run whose pod did not start within the
+/// start timeout; the row keeps `run.start_timed_out`.
+fn start_timed_out_message(detail: &str) -> String {
+    format!("the run's pod did not start within the start timeout: {detail}")
+}
+
+/// What the user reads of a run whose pod the cluster ended as a whole;
+/// the row keeps `run.pod_failed`.
+fn pod_failed_message(detail: &str) -> String {
+    format!("the cluster ended the run's pod: {detail}")
 }
 
 /// The result of a finishing as a row keeps it.
@@ -257,10 +305,38 @@ impl Ctx<'_> {
         })
     }
 
-    /// Whether the run's directory is there: `remove_run` removes it, and
-    /// a run without one is removed (its row may outlive it until the
-    /// closed rows are deleted).
-    async fn run_dir_there(&self, run: RunId) -> Result<bool> {
+    /// The attempt whose directories `runs/<run>` holds, as written when
+    /// they were made: `None` when nothing says (no directory, or one made
+    /// before attempts were written).
+    async fn attempt_of(&self, run: RunId) -> Option<String> {
+        let (_, bytes) = self
+            .volume()
+            .ok()?
+            .read_bytes(&self.layout.run_scratch(run), ATTEMPT_FILE, 0, 256)
+            .await
+            .ok()??;
+        Some(String::from_utf8_lossy(&bytes).trim().to_owned())
+    }
+
+    /// Whether `runs/<run>` is another attempt's than `run`'s: one started
+    /// later under the same run id.
+    async fn dirs_are_another_attempts(&self, run: &RunRef) -> bool {
+        self.attempt_of(run.run_id)
+            .await
+            .is_some_and(|attempt| attempt != run.instance_id.as_str())
+    }
+
+    /// Whether the run's directory is there, and this attempt's:
+    /// `remove_run` removes it, and a run without one is removed (its row
+    /// may outlive it until the closed rows are deleted).
+    async fn run_dir_there(&self, run: &RunRef) -> Result<bool> {
+        if self.dirs_are_another_attempts(run).await {
+            return Ok(false);
+        }
+        self.run_dir_exists(run.run_id).await
+    }
+
+    async fn run_dir_exists(&self, run: RunId) -> Result<bool> {
         self.volume()?
             .is_there(&self.layout.run_scratch(run))
             .await
@@ -604,6 +680,14 @@ impl Ctx<'_> {
         let scratch = self.layout.run_scratch(spec.run_id);
         let work = self.layout.run_work(spec.run_id);
         self.make_dir(&scratch).await?;
+        volume
+            .write_file(
+                &scratch,
+                ATTEMPT_FILE,
+                spec.instance_id.as_str().as_bytes().to_vec(),
+            )
+            .await
+            .map_err(wrong)?;
         self.make_dir(&work).await?;
         volume
             .copy_bundle(&spec.bundle_path, &work, spec.params_file.clone())
@@ -706,12 +790,29 @@ impl Ctx<'_> {
         finish_read(&String::from_utf8_lossy(&bytes))
     }
 
+    /// The end of a run whose row is closed, once its pod is shown gone
+    /// (C35): a pod that was deleted and is still there is deleted
+    /// again, and the run is `Running` until a look shows it gone.
+    async fn closed_end(&self, row: &RemoteInstance) -> RunStatus {
+        if row.asked_at.is_some() && !matches!(self.remote.shown_gone(&row.id).await, Ok(true)) {
+            let name = pod_name(row.id.as_str());
+            if let Ok(Some(pod)) = self.remote.cluster().get(&name).await
+                && !pod.deleting
+            {
+                let uid = row.pod_uid.clone().unwrap_or(pod.uid);
+                let _ = self.remote.cluster().delete(&name, Some(&uid)).await;
+            }
+            return RunStatus::Running;
+        }
+        end_of_closed(row)
+    }
+
     /// `run_status`: from the row and the pod, by the Hub's clock.
     pub async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
         let Some(row) = self.run_row(run).await? else {
             return Ok(RunStatus::Lost);
         };
-        if !self.run_dir_there(run.run_id).await? {
+        if !self.run_dir_there(run).await? {
             return Ok(RunStatus::Lost);
         }
         self.sync_run_log(run.run_id, &row.id).await;
@@ -719,7 +820,7 @@ impl Ctx<'_> {
             return Ok(stored.status);
         }
         if row.state == RemoteState::Closed {
-            return Ok(end_of_closed(&row));
+            return Ok(self.closed_end(&row).await);
         }
         // Taken over by this process where another held it (C36).
         let row = match self.remote.hold(&row.id).await {
@@ -727,7 +828,9 @@ impl Ctx<'_> {
             Err(e) if e.code == ErrorCode::InstanceLost => {
                 // Closed meanwhile, or another holder's.
                 return match self.run_row(run).await? {
-                    Some(row) if row.state == RemoteState::Closed => Ok(end_of_closed(&row)),
+                    Some(row) if row.state == RemoteState::Closed => {
+                        Ok(self.closed_end(&row).await)
+                    }
                     _ => Err(unavailable(format!(
                         "the run is held by another Hub process: {}",
                         e.message
@@ -736,6 +839,15 @@ impl Ctx<'_> {
             }
             Err(e) => return Err(e),
         };
+        // Being ended for a reason the Hub wrote first: that reason is
+        // the end, once the pod is shown gone (C35).
+        if row.state == RemoteState::Stopping && row.reason.is_some() {
+            let _ = self.remote.stop(&row.id, Duration::ZERO).await;
+            return match self.run_row(run).await? {
+                Some(now) if now.state == RemoteState::Closed => Ok(self.closed_end(&now).await),
+                _ => Ok(RunStatus::Running),
+            };
+        }
         if let Some(code) = row.exit_code {
             return Ok(end_of_exit(code, row.exit_reason.as_deref().unwrap_or("")));
         }
@@ -762,9 +874,25 @@ impl Ctx<'_> {
                 )
                 .await);
         };
-        if let Some(PodFailure::Other(detail)) = &pod.failure
-            && detail.starts_with("DeadlineExceeded")
+        let deadline = match &pod.failure {
+            Some(PodFailure::Other(detail)) if detail.starts_with("DeadlineExceeded") => {
+                Some(detail.clone())
+            }
+            _ => None,
+        };
+        // The application's own end decides first (C31): the agent's
+        // container keeps the pod running after it, so the backstop may
+        // end the pod of a run that had ended. Only an end that is the
+        // deadline's kill, or none, is the backstop's.
+        if let Some(t) = &pod.terminated
+            && !deadline.as_ref().is_some_and(|_| deadline_killed(t))
         {
+            // C31: stored before anything else is done with the pod.
+            self.remote.record_exit(&row.id, t.code, &t.reason).await?;
+            self.sync_run_log(run.run_id, &row.id).await;
+            return Ok(end_of_exit(t.code, &t.reason));
+        }
+        if let Some(detail) = &deadline {
             // The backstop ended it: its time limit is past.
             let timed_out = RunStatus::Ended {
                 end: RunEnd::TimedOut,
@@ -774,12 +902,6 @@ impl Ctx<'_> {
                 .end_pod_for(&row, why::TIMED_OUT, detail, timed_out)
                 .await);
         }
-        if let Some(t) = &pod.terminated {
-            // C31: stored before anything else is done with the pod.
-            self.remote.record_exit(&row.id, t.code, &t.reason).await?;
-            self.sync_run_log(run.run_id, &row.id).await;
-            return Ok(end_of_exit(t.code, &t.reason));
-        }
         if let Some(failure) = &pod.failure {
             let detail = failure.detail().to_owned();
             return Ok(match failure {
@@ -787,16 +909,20 @@ impl Ctx<'_> {
                     self.end_pod_for(&row, reason::POD_EVICTED, &detail, RunStatus::Lost)
                         .await
                 }
+                // An eviction for the pod's own storage (C73 (9): a
+                // memory kill is the container's end, read above): a
+                // failure of the run, as on the kinds whose disk ran over.
                 PodFailure::OverOwnLimit(_) => {
-                    let oom = RunStatus::Ended {
-                        end: RunEnd::OomKilled,
+                    let failed = RunStatus::Ended {
+                        end: RunEnd::Failed,
                         exit_code: None,
                     };
-                    self.end_pod_for(&row, why::OVER_LIMIT, &detail, oom).await
+                    self.end_pod_for(&row, why::OVER_LIMIT, &detail, failed)
+                        .await
                 }
                 PodFailure::Runtime(_) | PodFailure::Other(_) => {
                     let failed = RunStatus::SetupFailed {
-                        message: format!("the cluster ended the run's pod: {detail}"),
+                        message: pod_failed_message(&detail),
                     };
                     self.end_pod_for(&row, why::POD_FAILED, &detail, failed)
                         .await
@@ -830,9 +956,7 @@ impl Ctx<'_> {
                         None => "its container did not start".to_owned(),
                     };
                     let failed = RunStatus::SetupFailed {
-                        message: format!(
-                            "the run's pod did not start within the start timeout: {detail}"
-                        ),
+                        message: start_timed_out_message(&detail),
                     };
                     return Ok(self
                         .end_pod_for(&row, why::START_TIMED_OUT, &detail, failed)
@@ -844,8 +968,13 @@ impl Ctx<'_> {
     }
 
     /// Ends the run's pod for `code`, written to its row first, and
-    /// answers `status`. A pod that is not deleted now is deleted by the
-    /// next look at the pods, which finds the row `stopping`.
+    /// answers `status` once the pod is shown gone (C35, C71 (1)): until
+    /// then the run is `Running`, since a pod that was deleted and is
+    /// still there (in its grace, or on a node that does not answer) may
+    /// still write, and a run concluded now could be started again beside
+    /// it. The next look finds the row closed with the reason and the pod
+    /// there, asks the delete again, and answers the stored end once the
+    /// pod is gone.
     async fn end_pod_for(
         &self,
         row: &RemoteInstance,
@@ -860,6 +989,9 @@ impl Ctx<'_> {
                 "the run's pod is not deleted now ({}); it is deleted when the cluster answers",
                 e.message
             );
+        }
+        if !matches!(self.remote.shown_gone(&row.id).await, Ok(true)) {
+            return RunStatus::Running;
         }
         match self.remote.records().get(&row.id).await {
             // A row closed by another reason (a stop beside this) says the
@@ -905,9 +1037,17 @@ impl Ctx<'_> {
     /// run that goes is not removed. The row stays until the closed rows
     /// are deleted; the run is removed once its directory is gone.
     pub async fn remove_run(&self, run: &RunRef) -> Result<()> {
+        // A later attempt of the run made `runs/<run>` anew: nothing of it
+        // is this attempt's to remove.
+        let theirs = self.dirs_are_another_attempts(run).await;
         let Some(row) = self.run_row(run).await? else {
-            // Nothing of this attempt: what an earlier attempt of the run
-            // left is the next start's to remove.
+            // No row: no pod of this attempt was ever asked for (the row
+            // is written first), and its directories, if any, are removed
+            // by the run's id.
+            if !theirs && self.run_dir_exists(run.run_id).await? {
+                self.remove_run_dirs(run.run_id, None).await?;
+            }
+            super::tasks::lock(&self.work.run_logs).remove(&run.run_id);
             return Ok(());
         };
         // A row whose `asked_at` is unset was never asked of the
@@ -927,6 +1067,14 @@ impl Ctx<'_> {
         let turn = self.work.space(row.space_id);
         let _shared = turn.gate.clone().read_owned().await;
         self.end(&row.id).await?;
+        if theirs {
+            // This attempt's own: the agent's log of its pod.
+            let logs = agent_log_dir(self.layout, &row.id);
+            if let Ok(volume) = self.volume() {
+                let _ = volume.remove_tree(&logs).await;
+            }
+            return Ok(());
+        }
         let uid = u32::try_from(row.uid).unwrap_or(0);
         self.remove_run_dirs(run.run_id, Some((&row, uid))).await?;
         super::tasks::lock(&self.work.run_logs).remove(&run.run_id);
@@ -940,7 +1088,7 @@ impl Ctx<'_> {
         let Some(row) = self.run_row(run).await? else {
             return Err(not_known(run));
         };
-        if !self.run_dir_there(run.run_id).await? {
+        if !self.run_dir_there(run).await? {
             return Err(not_known(run));
         }
         if let Some(stored) = self.stored_finish(&row).await {
@@ -1098,7 +1246,10 @@ impl Ctx<'_> {
                     .await
             };
             let listed = match said {
-                Said::Listed { files, bytes, list } => Some((files, bytes, list)),
+                Said::Listed { files, bytes, list } => {
+                    self.work.hook(true, &row.id, &output);
+                    Some((files, bytes, list))
+                }
                 Said::Refused(tree) => return Ok(tree),
                 Said::NoAnswer(why) => {
                     tracing::warn!(
@@ -1124,6 +1275,12 @@ impl Ctx<'_> {
                 .rename_in(&scratch, "output", LEFT)
                 .await
                 .map_err(io)?;
+            #[cfg(feature = "host-pod")]
+            if self.work.crashes_at(super::tasks::Crash::AfterOutputAside) {
+                return Err(unavailable(
+                    "a test's crash after the output was moved aside",
+                ));
+            }
             listed
         };
         let mut tries = 0;
@@ -1304,6 +1461,16 @@ impl Ctx<'_> {
             limits.max_depth.to_string(),
         ];
         let uid = u32::try_from(row.uid).map_err(|_| refused("the run's user id is not one"))?;
+        // The maintenance pod takes the run pod's place: the room the Hub
+        // holds for the run covers it (C37), and only once the run's pod
+        // is shown gone, so that the two never run, or mount the output,
+        // at once (C30).
+        if !matches!(self.remote.shown_gone(&row.id).await, Ok(true)) {
+            return Err(crate::error::busy(
+                "run",
+                "the run's pod is not shown gone; its output is finished once it is",
+            ));
+        }
         let done = self
             .maintain_held(
                 row.space_id,
@@ -1311,7 +1478,7 @@ impl Ctx<'_> {
                 Mount::run_output(&run, output),
                 &words,
                 None,
-                false,
+                true,
             )
             .await?;
         let status = done.status;
@@ -1392,6 +1559,86 @@ mod tests {
                 exit_code: None
             }
         );
+    }
+
+    fn closed(reason: &str, detail: &str) -> RemoteInstance {
+        RemoteInstance {
+            id: InstanceId::new(),
+            backend: "k8s".to_owned(),
+            member_id: "m".to_owned(),
+            owner_name: "hub-0".to_owned(),
+            owner_epoch: 1,
+            kind: RemoteKind::Run,
+            space_id: openseat_types::id::SpaceId::new(),
+            version_id: openseat_types::id::VersionId::new(),
+            spec_hash: purpose(RunId::new(), Duration::from_secs(60)),
+            run_id: Some(RunId::new()),
+            bound_user_id: None,
+            uid: 100_007,
+            nonce: "n".to_owned(),
+            state: RemoteState::Closed,
+            started_at: 1,
+            asked_at: Some(2),
+            pod_uid: Some("u".to_owned()),
+            address: None,
+            cert_fingerprint: None,
+            image_id: None,
+            trusted: Vec::new(),
+            authority: None,
+            exit_code: None,
+            exit_reason: None,
+            ended_at: Some(3),
+            finish: None,
+            reason: Some(reason.to_owned()),
+            reason_detail: Some(detail.to_owned()),
+            sent_pod: None,
+        }
+    }
+
+    /// L4: the row's own words are never shown as codes; the run that
+    /// timed out carries the registered code's word; an eviction for the
+    /// pod's own storage is a failure, not a memory kill (L1).
+    #[test]
+    fn a_closed_rows_end_says_its_reason_in_a_sentence() {
+        assert_eq!(why::TIMED_OUT, ErrorCode::RunTimedOut.as_str());
+        assert_eq!(
+            end_of_closed(&closed(why::TIMED_OUT, "")),
+            RunStatus::Ended {
+                end: RunEnd::TimedOut,
+                exit_code: None
+            }
+        );
+        assert_eq!(
+            end_of_closed(&closed(why::OVER_LIMIT, "Evicted: storage")),
+            RunStatus::Ended {
+                end: RunEnd::Failed,
+                exit_code: None
+            }
+        );
+        for internal in [why::START_TIMED_OUT, why::POD_FAILED, reason::IMAGE_MISSING] {
+            let RunStatus::SetupFailed { message } =
+                end_of_closed(&closed(internal, "ErrImagePull: no answer"))
+            else {
+                panic!("{internal}");
+            };
+            assert!(!message.contains("run."), "{internal}: {message}");
+            assert!(!message.contains("backend."), "{internal}: {message}");
+            assert!(message.contains("ErrImagePull: no answer"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_deadlines_kill_is_told_from_the_applications_own_end() {
+        let t = |code, reason: &str| Terminated {
+            code,
+            reason: reason.to_owned(),
+            finished_ms: 0,
+        };
+        assert!(deadline_killed(&t(137, "Error")));
+        assert!(deadline_killed(&t(143, "Error")));
+        assert!(!deadline_killed(&t(0, "Completed")));
+        assert!(!deadline_killed(&t(1, "Error")));
+        assert!(!deadline_killed(&t(137, "OOMKilled")));
     }
 
     #[test]

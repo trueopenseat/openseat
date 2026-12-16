@@ -288,6 +288,15 @@ impl HostPodCluster {
         }
     }
 
+    /// Shows a pod as one the cluster ended as a whole, for `failure`
+    /// (its deadline, an eviction), whatever its application did; its
+    /// processes are left as they are.
+    pub fn set_failure(&self, name: &str, failure: crate::remote::cluster::PodFailure) {
+        if let Some(e) = lock(&self.state).pods.get_mut(name) {
+            e.pod.failure = Some(failure);
+        }
+    }
+
     /// Removes a pod as the cluster does when its node is lost: nothing is
     /// asked of it.
     pub fn vanish(&self, name: &str) {

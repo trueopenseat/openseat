@@ -230,6 +230,9 @@ impl Drop for Removing {
 pub enum Crash {
     /// A build's user id is claimed, and its note is not written.
     AfterUidClaimed,
+    /// A run's output was finished and moved aside (`left`), and not yet
+    /// copied for the Hub.
+    AfterOutputAside,
 }
 
 /// What a test does at a point of the finishing, with the pod and the
