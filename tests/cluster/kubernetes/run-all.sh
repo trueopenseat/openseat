@@ -610,10 +610,11 @@ if has_stage runs && [ "$installed" = yes ]; then
         awk '$1 ~ /^pod\// { n++; if ($2 !~ /^[0-9]+$/ || $2 <= 180) bad++ } END { exit !(n > 0 && bad == 0) }' "$1"
     }
     # The directories of the runs that ended and were removed: neither
-    # `runs/<run>/` nor the agent's `logs/runs/<instance>` is left.
+    # `runs/<run>/` nor the agent's directory `logs/runs/<instance>` is
+    # left (the run's log, `logs/runs/<run>.log`, is the Hub's and stays).
     no_run_dirs() {
         [ -z "$(find "$volume/runs" -mindepth 1 -maxdepth 1 2>/dev/null)" ] &&
-            [ -z "$(find "$volume/logs/runs" -mindepth 1 -maxdepth 1 2>/dev/null)" ]
+            [ -z "$(find "$volume/logs/runs" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)" ]
     }
     job="${space}j"
     mkdir "$work/$job"
