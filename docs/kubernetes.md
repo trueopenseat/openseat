@@ -1497,7 +1497,8 @@ the member that holds it and the epoch the agent knows it by.
 
 *   The claims of build ids in `kubernetes-envs/` are shared by every
     replica (and by `check`) as equals. A claim is given back under a
-    lock of that directory (`claims.lock`) that each takes, so a
+    lock of that directory (`claims.lock`, made by a replica's
+    housekeeping) that each takes, so a
     claim taken again meanwhile is never removed. A check or an emptying
     (a maintenance pod that empties a tree as a build's id) names its
     replica, keeps its claim's time fresh every minute while it runs, and

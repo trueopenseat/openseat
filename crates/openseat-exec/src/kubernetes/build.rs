@@ -758,6 +758,11 @@ impl Ctx<'_> {
             tracing::debug!("no claim of a build's id is freed: {}", super::uids::FENCED);
             return;
         }
+        // The lock every process takes to give back (6.3-A, C71 (2)).
+        if let Err(e) = self.claims().make_lock().await {
+            tracing::warn!("the lock of the claims of builds' user ids could not be made: {e}");
+            return;
+        }
         let claims = match self.claims().claims().await {
             Ok(claims) => claims,
             Err(e) => {

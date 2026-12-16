@@ -136,14 +136,22 @@ fn process_of(holder: &str) -> Option<&str> {
 /// look and its unlink, and a refresh and a give of the same claim are
 /// one after the other. A lock of the file system: on NFS it is the
 /// server's (C71 of stage 5 refuses `nolock` and local locks).
+///
+/// The lock's file is made by a Hub's housekeeping
+/// ([`UidClaims::make_lock`]), never here: `openseat-hub check`, which
+/// writes nothing that stays, takes the lock only where a Hub made it.
+/// Until a Hub's first housekeeping has made it, a give or a refresh goes
+/// without it, as before 6.3-A.
 fn under_lock<T>(dir: &Path, f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
-    std::fs::create_dir_all(dir)?;
-    let lock = std::fs::OpenOptions::new()
+    let lock = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(LOCK_NAME))?;
+        .open(dir.join(LOCK_NAME))
+    {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return f(),
+        Err(e) => return Err(e),
+    };
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
     let out = f();
     // Closing the file lets the lock go.
@@ -326,6 +334,23 @@ impl UidClaims {
             fence: std::sync::OnceLock::new(),
             every: Mutex::new(KEEP_EVERY),
         }
+    }
+
+    /// Makes the file of the claims' lock when it is not there: a Hub's
+    /// housekeeping does, before it gives anything back (6.3-A, C71 (2)).
+    pub async fn make_lock(&self) -> io::Result<()> {
+        let dir = self.dir.clone();
+        files::call(move || {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join(LOCK_NAME))
+                .map(drop)
+        })
+        .await
     }
 
     /// How often a live claim of this process is kept fresh (tests
@@ -829,12 +854,16 @@ mod tests {
     async fn a_give_waits_for_the_claims_lock() {
         let dir = tempfile::tempdir().unwrap();
         let one = std::sync::Arc::new(UidClaims::new(dir.path(), (170_000, 170_001)));
+        // Where no Hub made the lock's file, a give makes none (`check`
+        // leaves nothing behind) and goes without it.
+        drop(one.take("key-b", &none()).await.unwrap().unwrap());
+        assert!(one.give(170_000, "key-b").await.unwrap());
+        assert!(!dir.path().join(LOCK_NAME).exists());
+        one.make_lock().await.unwrap();
         drop(one.take("key-a", &none()).await.unwrap().unwrap());
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
             .open(dir.path().join(LOCK_NAME))
             .unwrap();
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
