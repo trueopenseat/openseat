@@ -41,6 +41,12 @@ pub struct RemoteParts {
     /// it: a build's pod and a maintenance pod are counted there with
     /// the instances and runs (C37).
     pub rooms: crate::kubernetes::tasks::PodRooms,
+    /// Where the Hub puts the server of its Hub sockets, once it has one:
+    /// a unit's connections to the Hub socket, which its agent carries,
+    /// are served there with the instance their connection was made for
+    /// (C22, piece 6.2-B). Until then, and in a program that serves no
+    /// Hub socket, they are refused.
+    pub hub_sockets: crate::remote::hub_socket::HubSocketEntry,
     /// What examines a backend in the place of the cluster's own facts
     /// and probe pods. `None`: the cluster itself, as in every Hub. A
     /// test of `check` gives a stand-in, as with `api`.
@@ -368,7 +374,8 @@ fn kubernetes(
     let backend = match &parts.examine {
         Some(given) => backend.examined_with(given.facts.clone(), given.probes.clone()),
         None => backend,
-    };
+    }
+    .with_hub_sockets(parts.hub_sockets.clone());
     parts.gates.add(name, backend.remote());
     Ok(backend)
 }
@@ -715,6 +722,7 @@ mod tests {
             // range.
             api: Some(crate::kubernetes::ApiConfig::plain("192.0.2.1", 1, "")),
             rooms: crate::kubernetes::tasks::PodRooms::default(),
+            hub_sockets: crate::remote::hub_socket::HubSocketEntry::default(),
             examine: None,
         }
     }

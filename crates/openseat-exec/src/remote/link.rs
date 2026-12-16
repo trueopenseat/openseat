@@ -51,7 +51,7 @@ pub struct LinkParams {
     /// The wait for the agent's answer to `hello`.
     pub hello_timeout: Duration,
     /// The types of stream the agent may open on this connection (`proxy`
-    /// for a build, `hub_socket` from 6.2): what the instance's kind uses.
+    /// for a build, `hub_socket` for an instance): what the pod's kind uses.
     /// A stream of any other type is refused (§4 "Messages").
     pub stream_types: Vec<String>,
 }
@@ -279,6 +279,10 @@ struct Shared {
 /// its header and the raw bytes after it.
 pub struct Incoming {
     pub kind: String,
+    /// The instance the connection was made for: the one its agent's
+    /// certificate names and its row pins (§4). Never anything the stream
+    /// says.
+    pub instance: String,
     pub stream: BoxStream,
 }
 
@@ -286,6 +290,7 @@ impl std::fmt::Debug for Incoming {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Incoming")
             .field("kind", &self.kind)
+            .field("instance", &self.instance)
             .finish_non_exhaustive()
     }
 }
@@ -576,6 +581,7 @@ impl AgentLink {
                             Some(kind) => tx
                                 .try_send(Incoming {
                                     kind,
+                                    instance: instance.clone(),
                                     stream: boxed(Relay {
                                         inner: s,
                                         open: None,

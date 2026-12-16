@@ -572,6 +572,7 @@ impl PodRunner {
             // The pod's own writable directory.
             workdir: PathBuf::from("/tmp"),
             app_socket: self.layout.instance_socket(id),
+            hub_socket: None,
             run_dir: self.layout.instance_run_dir(id),
             log_dir: log.clone(),
             shape: PodShape {

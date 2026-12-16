@@ -886,6 +886,68 @@ fn a_plan_that_cannot_be_a_pod_is_refused_before_the_cluster_is_asked() {
     );
 }
 
+/// [6.2-B, C22] An instance's pod given a Hub socket: the agent offers it
+/// at a name of its own in the shared directory, which both containers
+/// mount; no other pod has one, and a name outside the shared directory
+/// or one of its other names is refused. A pod without it gives the agent
+/// no such argument.
+#[test]
+fn only_an_instances_agent_offers_a_hub_socket_in_the_shared_directory() {
+    let s = settings();
+    let agent_args = |pod: &Value| -> Vec<String> {
+        pod["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let plain = build(&s, &plan(PodKind::Service)).unwrap();
+    assert!(!agent_args(&plain).iter().any(|a| a == "--hub-socket"));
+    let mut given = plan(PodKind::Service);
+    given.hub_socket = Some("/run/openseat/hub.sock".into());
+    let pod = build(&s, &given).unwrap();
+    let args = agent_args(&pod);
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--hub-socket" && w[1] == "/run/openseat/hub.sock"),
+        "{args:?}"
+    );
+    for container in ["agent", "app"] {
+        assert!(
+            mounts_of(&pod, container)
+                .iter()
+                .any(|m| m["name"] == "shared" && m["mountPath"] == "/run/openseat"),
+            "{container} mounts the shared directory"
+        );
+    }
+    for kind in [PodKind::Build, PodKind::Run, PodKind::Check, PodKind::Maintenance] {
+        let mut other = plan(kind);
+        other.hub_socket = Some("/run/openseat/hub.sock".into());
+        assert!(
+            build(&s, &other)
+                .unwrap_err()
+                .0
+                .contains("only an instance's pod"),
+            "{kind:?}"
+        );
+    }
+    for wrong in [
+        "/elsewhere/hub.sock",
+        "/run/openseat/deeper/hub.sock",
+        "/run/openseat",
+        "/run/openseat/app.sock",
+        "/run/openseat/agent.sock",
+    ] {
+        let mut bad = plan(PodKind::Service);
+        bad.hub_socket = Some(wrong.into());
+        assert!(
+            build(&s, &bad).unwrap_err().0.contains("Hub socket"),
+            "{wrong}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------
 // The comparison (C28).
 

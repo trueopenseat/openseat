@@ -807,6 +807,7 @@ async fn remote_parts(
         gates: openseat_exec::remote::machine::SweepGates::default(),
         api: None,
         rooms: openseat_exec::kubernetes::tasks::PodRooms::default(),
+        hub_sockets: openseat_exec::remote::hub_socket::HubSocketEntry::default(),
         examine: None,
     }))
 }
@@ -1171,6 +1172,14 @@ async fn build_app(
                 ..crate::hub_socket::SocketLimits::default()
             },
         ));
+        // C22: the streams a `kubernetes` backend's agents carry for their
+        // units' Hub sockets are served here, each with the instance its
+        // connection was made for.
+        if let Some(parts) = &remote {
+            parts
+                .hub_sockets
+                .set(Arc::new(crate::hub_socket::Pinned::new(&hub_sockets)));
+        }
         let mut named = Vec::new();
         let mut socket_backends = Vec::new();
         for (entry, backend) in made {

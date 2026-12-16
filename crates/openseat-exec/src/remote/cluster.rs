@@ -153,6 +153,10 @@ pub struct PodPlan {
     /// the pod's runtime directory and the log's directory, where the pod
     /// has them.
     pub app_socket: PathBuf,
+    /// The Hub socket the agent offers the application, in the shared
+    /// directory (C22, piece 6.2-B): an instance's whose unit was given a
+    /// relayed place; `None` for every other pod.
+    pub hub_socket: Option<PathBuf>,
     pub run_dir: PathBuf,
     pub log_dir: PathBuf,
     pub shape: PodShape,

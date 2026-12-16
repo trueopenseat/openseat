@@ -533,6 +533,42 @@ impl HubSockets {
     }
 }
 
+/// The entry for a pinned stream as a remote kind's client is given it
+/// (C22, piece 6.2-B): each `hub_socket` stream its agents carry is served
+/// by [`HubSockets::serve_pinned`] with the instance its connection was
+/// made for. A refusal (no relayed socket for that instance, or no room)
+/// drops the stream unread.
+pub struct Pinned(Arc<HubSockets>);
+
+impl Pinned {
+    pub fn new(sockets: &Arc<HubSockets>) -> Self {
+        Self(Arc::clone(sockets))
+    }
+}
+
+impl openseat_exec::remote::hub_socket::PinnedHubSocket for Pinned {
+    fn serve(
+        &self,
+        pinned: InstanceId,
+        stream: openseat_exec::BoxStream,
+    ) -> openseat_exec::BoxFuture<'static, ()> {
+        let sockets = Arc::clone(&self.0);
+        Box::pin(async move {
+            match sockets.serve_pinned(&pinned, stream).await {
+                Ok(()) => {}
+                // As on a local socket: closed without an answer, and not
+                // logged, since the unit's own code decides how often.
+                Err(PinnedRefusal::Full) => {}
+                Err(PinnedRefusal::NotBound) => tracing::warn!(
+                    instance = %pinned,
+                    "a connection to a Hub socket, carried by the unit's agent, was refused: \
+                     the unit has no relayed Hub socket here"
+                ),
+            }
+        })
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }

@@ -847,6 +847,7 @@ impl Ctx<'_> {
             command: task.command.clone(),
             workdir: task.workdir.clone(),
             app_socket: self.layout.instance_socket(id),
+            hub_socket: None,
             run_dir: self.layout.instance_run_dir(id),
             log_dir: task.log_dir.clone().unwrap_or_default(),
             shape: PodShape {

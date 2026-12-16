@@ -543,8 +543,10 @@ struct Shared {
 }
 
 /// The types of streams the agent of a pod of `kind` may open by itself
-/// (§4 "Messages"): a build's connections to the package proxy, and
-/// nothing for any other pod.
+/// (§4 "Messages"): a build's connections to the package proxy, an
+/// instance's connections to its Hub socket (C22, piece 6.2-B), and
+/// nothing for any other pod: a run's, a maintenance pod's, and a check
+/// pod's, whose connection is made with no type at all.
 ///
 /// What the first cluster showed: no type was named for any pod, so the
 /// Hub refused every `proxy` stream of a build's agent, and the first
@@ -553,7 +555,8 @@ struct Shared {
 pub fn stream_types_of(kind: RemoteKind) -> Vec<String> {
     match kind {
         RemoteKind::Build => vec!["proxy".to_owned()],
-        RemoteKind::Instance | RemoteKind::Run | RemoteKind::Maintenance => Vec::new(),
+        RemoteKind::Instance => vec![super::hub_socket::HUB_SOCKET_STREAM.to_owned()],
+        RemoteKind::Run | RemoteKind::Maintenance => Vec::new(),
     }
 }
 
@@ -581,6 +584,7 @@ pub fn link_params(
 
 /// The streams the agents of a machine's pods open by themselves
 /// ([`Remote::streams`]).
+#[derive(Clone)]
 pub struct Streams {
     sh: Arc<Shared>,
 }
@@ -2815,6 +2819,27 @@ impl Remote {
             });
         }
         Ok(out)
+    }
+
+    /// The instances of this backend this process holds now: open rows of
+    /// instances, of its member and its epoch. Not a build's, a run's or a
+    /// maintenance pod's. For a relayed Hub socket after a restart of the
+    /// Hub: the instances [`Remote::list`] took again have one.
+    pub async fn held_instances(&self) -> Result<Vec<InstanceId>> {
+        let sh = &self.sh;
+        let epoch = sh.epoch().await?;
+        Ok(sh
+            .records
+            .list(Some(&sh.cfg.backend), true)
+            .await?
+            .into_iter()
+            .filter(|r| {
+                r.kind == RemoteKind::Instance
+                    && r.state != RemoteState::Closed
+                    && sh.is_mine(r, epoch)
+            })
+            .map(|r| r.id)
+            .collect())
     }
 
     pub async fn probe(&self, id: &InstanceId, check: &Check) -> ProbeResult {
