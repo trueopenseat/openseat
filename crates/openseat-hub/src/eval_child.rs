@@ -116,6 +116,9 @@ const MAX_OUTSIDE_DETECTS: usize = 2;
 /// (`ChildRequest::deadline_ms`): the parent stops it first where it may.
 const SELF_DEADLINE_GRACE: Duration = Duration::from_secs(2);
 
+/// The code a child exits with when it ends itself at its deadline.
+pub const DEADLINE_EXIT_CODE: i32 = 124;
+
 /// The most text of new files handed to one child at a reload; more is
 /// spread over several children.
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -291,8 +294,10 @@ fn lower_limits(request: &ChildRequest) {
 }
 
 /// Ends this process `after` from now, whatever it is doing: a thread
-/// that sleeps and then aborts it. A process may always signal itself,
-/// also where it may not signal its parent's other children.
+/// that sleeps and then exits with [`DEADLINE_EXIT_CODE`]. It exits rather
+/// than aborts: under the container runtime's AppArmor profile, where
+/// the Hub may not signal its child, the child may not signal itself
+/// either, and an `abort` then ends in a fault and a core dump.
 fn end_after(after: Duration) {
     let _ = std::thread::Builder::new()
         .name("deadline".to_owned())
@@ -301,7 +306,7 @@ fn end_after(after: Duration) {
             eprintln!(
                 "openseat-hub {COMMAND}: the hard time limit passed, and the process ends itself"
             );
-            std::process::abort();
+            std::process::exit(DEADLINE_EXIT_CODE);
         });
 }
 
@@ -535,7 +540,7 @@ fn died(status: std::process::ExitStatus, diagnostic: &str) -> ChildFailure {
         // Refused under the limit of its address space, or ended by the
         // kernel for lack of memory.
         ChildFailure::Memory
-    } else if status.signal() == Some(SIGXCPU) {
+    } else if status.signal() == Some(SIGXCPU) || status.code() == Some(DEADLINE_EXIT_CODE) {
         ChildFailure::TimedOut
     } else {
         ChildFailure::Broken(format!(
@@ -1437,6 +1442,18 @@ mod tests {
     /// L1 (review of 6.1-H): every child is told the parent's hard time
     /// limit, so that it ends itself where the parent may not stop it
     /// (the real child doing so is shown in `operator_types.rs`).
+    #[test]
+    fn a_child_that_ended_itself_at_its_deadline_ran_out_of_time() {
+        let status = std::process::ExitStatus::from_raw(i32::from(DEADLINE_EXIT_CODE as u8) << 8);
+        assert_eq!(
+            died(
+                status,
+                "openseat-hub eval-definition: the hard time limit passed, and the process ends itself"
+            ),
+            ChildFailure::TimedOut
+        );
+    }
+
     #[test]
     fn a_child_is_given_a_deadline_a_little_after_the_hard_time_limit() {
         let dir = tempfile::tempdir().unwrap();

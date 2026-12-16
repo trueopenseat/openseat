@@ -1019,6 +1019,14 @@ fn a_child_that_is_not_stopped_ends_itself_at_its_deadline() {
         panic!("the child ran on for 20 s past its deadline of 1.5 s");
     };
     assert!(!status.success(), "{status:?}");
+    // It exits, by a code: a signal to itself, as `abort` sends, is
+    // refused under the container runtime's AppArmor profile, and the
+    // process then dies of a fault (and dumps its core).
+    assert_eq!(
+        status.code(),
+        Some(openseat_hub::eval_child::DEADLINE_EXIT_CODE),
+        "{status:?}"
+    );
     let mut said = String::new();
     std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
     assert!(said.contains("hard time limit passed"), "{said}");
