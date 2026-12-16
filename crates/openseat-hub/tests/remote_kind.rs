@@ -1131,6 +1131,58 @@ async fn a_replaced_hub_pod_adopts_at_once_with_the_proof_on_postgres() {
     replaced_with_the_proof(&f, pg_reopen(&db), true).await;
 }
 
+/// [6.1-G, C33 (a), (b)] The runtime directory of a replaced pod is a new
+/// memory-backed emptyDir, and on one node the new one can have the very
+/// device and inode numbers of the former pod's lock file (the cluster
+/// showed it: a pod deleted gracefully was succeeded "from the earlier
+/// process of its node", by the lock, and the cluster was never asked).
+/// The lock proves a container restarted in the same pod only: a Hub of
+/// another pod UID asks the cluster for the former pod and succeeds by
+/// that proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_pod_whose_lock_has_the_former_numbers_succeeds_by_the_pod_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let reopen = sqlite_reopen(dir.path());
+    let cluster = Arc::new(ClusterPods::default());
+    cluster.runs("uid-a");
+    let store_a = reopen().await;
+    let a = hub_member(
+        &store_a,
+        dir.path(),
+        "run",
+        "uid-a",
+        &cluster,
+        Duration::ZERO,
+    )
+    .await
+    .expect("the first Hub joins");
+    let a_id = a.id();
+    drop(a);
+    store_a.close().await;
+    // The pod is replaced; its runtime directory has the same numbers.
+    cluster.runs("uid-b");
+    let asked = cluster.asked();
+    let store_b = reopen().await;
+    let b = hub_member(
+        &store_b,
+        dir.path(),
+        "run",
+        "uid-b",
+        &cluster,
+        Duration::ZERO,
+    )
+    .await
+    .expect("the replaced Hub joins");
+    assert_eq!(b.succeeded(), Some(a_id.clone()));
+    assert_eq!(ended_why(&store_b, &a_id).await, Some(EndedWhy::Succeeded));
+    assert_eq!(
+        cluster.asked(),
+        asked + 2,
+        "the cluster was asked for this Hub's own pod and for the former pod: the lock of \
+         another pod proved the succession"
+    );
+}
+
 /// On SQLite the lock on the database file is the proof (C33 (a), S5
 /// C76): a replaced Hub that opens the file is the only process on it, so
 /// it ends the former member at once without the cluster's answer. It is

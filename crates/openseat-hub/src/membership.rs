@@ -442,6 +442,22 @@ pub fn host_mark(lock: &RuntimeLock) -> HostMark {
     }
 }
 
+/// The mark of a Hub that runs as a pod: its boot identifier names the
+/// pod's UID too, so that the lock proves a container restarted in the
+/// same pod only (C33 (a)). A replaced pod's runtime directory is a new
+/// memory-backed emptyDir, which on one node can have the former lock
+/// file's device and inode numbers; the cluster showed such a pod taken
+/// for the former process by its lock. A pod of another UID is proven by
+/// the cluster's answer (C33 (b)).
+pub fn in_pod(mut mark: HostMark, pods: &PodFacts) -> HostMark {
+    if let Some(own) = &pods.own
+        && !mark.boot_id.is_empty()
+    {
+        mark.boot_id = format!("{} pod {}", mark.boot_id, own.uid);
+    }
+    mark
+}
+
 // ---------------------------------------------------------------------
 // The cases of a start.
 
@@ -907,7 +923,7 @@ impl Membership {
         config: &HubConfig,
         facts: Facts,
     ) -> Result<Arc<Membership>, String> {
-        let mark = host_mark(&facts.lock);
+        let mark = in_pod(host_mark(&facts.lock), &facts.pods);
         if let Some(warning) = suspended_warning() {
             tracing::warn!("{warning}");
         }
