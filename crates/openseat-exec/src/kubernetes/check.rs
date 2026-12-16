@@ -19,10 +19,11 @@
 //! did not answer is a problem, never "not probed": a check that learnt
 //! nothing must not read as one that found nothing.
 
+use super::client::Clock;
 use super::pod::{NODE_PROFILE_LOADED, NODE_PROFILE_PREFIX, RUNTIME_DEFAULT, Settings};
 use super::protect::{
-    Admission, DryRun, Examiner, NamespaceSeen, RightAnswer, Seen, not_askable, not_constrained,
-    same_profile,
+    Admission, DryRun, Examiner, NamespaceSeen, OutsideSeen, RightAnswer, Seen, not_askable,
+    not_constrained, same_profile, service_account,
 };
 use crate::backend::{KindReport, OperatorVolume, ReportSection, SeenMount};
 use crate::remote::machine::reason;
@@ -215,6 +216,192 @@ async fn rights(examiner: &Examiner, entry: &Entry<'_>) -> ReportSection {
         ));
     }
     s
+}
+
+/// The annotation of the content namespace that names the Hub's account,
+/// `system:serviceaccount:<namespace>:<name>`: what the chart's install
+/// for a Hub outside sets (piece 6.4-F), and `check` compares the token's
+/// account with (C84).
+pub const HUB_ACCOUNT_ANNOTATION: &str = "openseat.io/hub-account";
+
+/// The annotation Helm puts on what a release made: the release's
+/// namespace, where the chart makes the Hub's account.
+pub const RELEASE_NAMESPACE_ANNOTATION: &str = "meta.helm.sh/release-namespace";
+
+/// Below this a token's remaining life is a warning (C83).
+pub const TOKEN_WARN_SECS: i64 = 7 * 86_400;
+/// Below this it is a problem.
+pub const TOKEN_FAIL_SECS: i64 = 86_400;
+/// What the clock of a Hub outside may differ from the API's beyond the
+/// request's own time (C84): the `Date` header has a resolution of one
+/// second.
+pub const CLOCK_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn annotation<'a>(namespace: &'a NamespaceSeen, key: &str) -> Option<&'a str> {
+    match namespace {
+        NamespaceSeen::Read(object) => object
+            .pointer("/metadata/annotations")
+            .and_then(|a| a.get(key))
+            .and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+/// Who the token of a Hub outside is for, against the chart's account
+/// (C84): a service account, not in the content namespace, and the one
+/// the content namespace names; where it names none, in the release's
+/// namespace at least.
+pub fn judge_account(s: &mut ReportSection, user: &str, content: &str, namespace: &NamespaceSeen) {
+    let Some((own, _)) = service_account(user) else {
+        s.problem(format!(
+            "the token is for `{user}`, which is not a service account: an administrator's \
+             or a person's credential, not the chart's account for a Hub outside. Make a \
+             token of the chart's account (`kubectl create token ... --duration`) and put it \
+             in `api_token_file`"
+        ));
+        return;
+    };
+    if own == content {
+        s.problem(format!(
+            "the token is for `{user}`, an account of the content namespace, not the chart's \
+             account for the Hub, which is made in the release's namespace"
+        ));
+        return;
+    }
+    match (
+        annotation(namespace, HUB_ACCOUNT_ANNOTATION),
+        annotation(namespace, RELEASE_NAMESPACE_ANNOTATION),
+    ) {
+        (Some(expected), _) if expected == user => s.shown(format!(
+            "the token is for `{user}`, the chart's account for a Hub outside, as the content \
+             namespace names it (a `SelfSubjectReview`)"
+        )),
+        (Some(expected), _) => s.problem(format!(
+            "the token is for `{user}`, and the chart's account for the Hub is `{expected}`, \
+             as the content namespace names it: another account's token. Make a token of \
+             `{expected}`"
+        )),
+        (None, Some(release)) if release != own => s.problem(format!(
+            "the token is for `{user}`, an account of the namespace `{own}`, and the chart was \
+             installed in `{release}`: another account's token"
+        )),
+        (None, _) => s.warning(format!(
+            "the token is for `{user}` (a `SelfSubjectReview`); the content namespace does not \
+             name the Hub's account (the annotation `{HUB_ACCOUNT_ANNOTATION}`, which the \
+             chart's install for a Hub outside sets), so it was not compared with the chart's"
+        )),
+    }
+}
+
+/// The remaining life of the token of a Hub outside (C83), at `now`
+/// (seconds since the epoch).
+pub fn judge_token_life(s: &mut ReportSection, end: &Result<Option<i64>, String>, now: i64) {
+    match end {
+        Err(why) => s.problem(format!("the token could not be read: {why}")),
+        Ok(None) => s.warning(
+            "the token's end cannot be read from it (it is no JWT, or names no `exp`): the \
+             documentation makes a bounded token and renews it at half its life",
+        ),
+        Ok(Some(end)) => {
+            let left = end - now;
+            let at = super::client::utc_text(*end);
+            let said = if left <= 0 {
+                format!("the token ends at {at}: it has ended, and the API refuses it")
+            } else {
+                format!(
+                    "the token ends at {at}, in {} h ({} days)",
+                    left / 3600,
+                    left / 86_400
+                )
+            };
+            if left < TOKEN_FAIL_SECS {
+                s.problem(format!(
+                    "{said}: below one day. Renew it now; the documentation's timer renews \
+                     it at half its life"
+                ));
+            } else if left < TOKEN_WARN_SECS {
+                s.warning(format!("{said}: below seven days. Is its renewal running?"));
+            } else {
+                s.shown(said);
+            }
+        }
+    }
+}
+
+/// How far the API's `Date` is from the Hub's clock when the request was
+/// sent, and whether that is within the request's own time plus
+/// [`CLOCK_ALLOWANCE`] (C84). `Err` with the text of a problem.
+pub fn judge_clock(clock: &Clock) -> Result<String, String> {
+    let Some(date) = clock.date else {
+        return Err("the API's answer had no `Date` that could be read".to_owned());
+    };
+    let took = clock
+        .received
+        .duration_since(clock.sent)
+        .unwrap_or_default();
+    let allowed = took + CLOCK_ALLOWANCE;
+    let (off, way) = match date.duration_since(clock.sent) {
+        Ok(ahead) => (ahead, "ahead of"),
+        Err(behind) => (behind.duration(), "behind"),
+    };
+    let said = format!(
+        "the API's clock is {:.1} s {way} the Hub's (its `Date`, to the second, against the \
+         time the request was sent; the request took {:.1} s)",
+        off.as_secs_f64(),
+        took.as_secs_f64()
+    );
+    if off > allowed {
+        Err(format!(
+            "{said}: more than the {:.1} s allowed (the request's time and 2 s). The Hub's \
+             times of pods and certificates are its own clock's (C32): keep the host's \
+             clock synchronised",
+            allowed.as_secs_f64()
+        ))
+    } else {
+        Ok(format!(
+            "{said}: within the {:.1} s allowed",
+            allowed.as_secs_f64()
+        ))
+    }
+}
+
+/// What `check` says of a Hub outside the cluster beside what it says
+/// inside (C84): the account, the token's life and the clock. `None` for
+/// a Hub in the cluster.
+async fn outside(examiner: &Examiner, entry: &Entry<'_>) -> Option<ReportSection> {
+    let facts = examiner.protect.facts();
+    let seen: OutsideSeen = facts.outside().await?;
+    let mut s = ReportSection::new(
+        "the Hub outside the cluster (its account, its token and its clock, as the API \
+         answers them)",
+    );
+    let content = entry.settings.map_or("", |s| s.namespace.as_str());
+    match &seen.account {
+        Ok(user) => judge_account(&mut s, user, content, &facts.namespace().await),
+        Err(why) => s.problem(format!(
+            "who the token is for could not be asked (a `SelfSubjectReview`), so it is not \
+             known to be the chart's account: {why}"
+        )),
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    judge_token_life(&mut s, &seen.token_end, now);
+    match &seen.clock {
+        Ok(clock) => match judge_clock(clock) {
+            Ok(said) => s.shown(said),
+            Err(why) => s.problem(why),
+        },
+        Err(why) => s.problem(format!(
+            "the API's clock could not be compared with the Hub's: {why}"
+        )),
+    }
+    s.not_probed(
+        "the way to the agents, the Hub's own mount of the volume and the lock on it are \
+         examined from a later release (pieces 6.4-C to 6.4-E of stage 6); the operator's \
+         fencing of an earlier Hub host cannot be checked (C97)",
+    );
+    Some(s)
 }
 
 async fn admission(examiner: &Examiner, seen: &Seen, set_aside: &mut Vec<String>) -> ReportSection {
@@ -732,6 +919,9 @@ pub async fn report(examiner: &Examiner, entry: &Entry<'_>) -> KindReport {
     let attempts = examiner.protect.attempts().unwrap_or_default();
     out.sections.push(cluster(examiner, entry));
     out.sections.push(rights(examiner, entry).await);
+    if let Some(section) = outside(examiner, entry).await {
+        out.sections.push(section);
+    }
     out.sections
         .push(admission(examiner, &seen, &mut out.set_aside).await);
     out.sections.push(namespace(examiner, entry).await);
@@ -785,4 +975,102 @@ pub fn pod_rules(attempts: &[ProbeCheck]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::ReportLevel;
+    use std::time::{Duration, SystemTime};
+
+    fn clock(sent: u64, took_ms: u64, date: Option<u64>) -> Clock {
+        let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(s);
+        Clock {
+            sent: at(sent),
+            received: at(sent + took_ms),
+            date: date.map(at),
+        }
+    }
+
+    /// [6.4-B] The clock of a Hub outside (C84): the request's own time
+    /// and two seconds are allowed, either way; the `Date` is to the
+    /// second, so one second off is within it and five is not.
+    #[test]
+    fn the_clock_is_allowed_the_request_s_time_and_two_seconds() {
+        let sent = 1_000_000_500;
+        // The API's clock one second ahead, the `Date` cut to the second.
+        assert!(judge_clock(&clock(sent, 40, Some(1_000_001_000))).is_ok());
+        // One second behind: the `Date` is up to two seconds before.
+        assert!(judge_clock(&clock(sent, 40, Some(999_999_000))).is_ok());
+        assert!(judge_clock(&clock(1_000_000_999, 40, Some(999_999_000))).is_ok());
+        // Five seconds either way.
+        for date in [1_000_005_000, 999_995_000] {
+            let why = judge_clock(&clock(sent, 40, Some(date))).unwrap_err();
+            assert!(why.contains("more than the 2.0 s allowed"), "{why}");
+        }
+        // A slow request is allowed its own time.
+        assert!(judge_clock(&clock(sent, 4000, Some(1_000_005_000))).is_ok());
+        assert!(judge_clock(&clock(sent, 40, None)).is_err());
+    }
+
+    fn levels(s: &ReportSection) -> Vec<ReportLevel> {
+        s.lines.iter().map(|l| l.level).collect()
+    }
+
+    /// [6.4-B] The token's life (C83): below seven days a warning, below
+    /// one a problem; no end that can be read is a warning.
+    #[test]
+    fn a_token_near_its_end_is_a_warning_and_then_a_problem() {
+        let now = 1_800_000_000;
+        for (left, level) in [
+            (30 * 86_400, ReportLevel::Shown),
+            (6 * 86_400, ReportLevel::Warning),
+            (12 * 3600, ReportLevel::Problem),
+            (-60, ReportLevel::Problem),
+        ] {
+            let mut s = ReportSection::new("t");
+            judge_token_life(&mut s, &Ok(Some(now + left)), now);
+            assert_eq!(levels(&s), [level], "{left}");
+        }
+        let mut s = ReportSection::new("t");
+        judge_token_life(&mut s, &Ok(None), now);
+        assert_eq!(levels(&s), [ReportLevel::Warning]);
+        assert_eq!(
+            super::super::client::utc_text(1_800_000_000),
+            "2027-01-15 08:00:00 UTC"
+        );
+    }
+
+    /// [6.4-B] The account (C84): the chart's, as the content namespace
+    /// names it; another, a person or an administrator, or an account of
+    /// the content namespace, is a problem.
+    #[test]
+    fn only_the_chart_s_account_passes() {
+        let named = NamespaceSeen::Read(serde_json::json!({"metadata": {"annotations": {
+            HUB_ACCOUNT_ANNOTATION: "system:serviceaccount:openseat:openseat-hub",
+            RELEASE_NAMESPACE_ANNOTATION: "openseat"}}}));
+        let released = NamespaceSeen::Read(serde_json::json!({"metadata": {"annotations": {
+            RELEASE_NAMESPACE_ANNOTATION: "openseat"}}}));
+        let judged = |user: &str, namespace: &NamespaceSeen| {
+            let mut s = ReportSection::new("t");
+            judge_account(&mut s, user, "content", namespace);
+            levels(&s)
+        };
+        let hub = "system:serviceaccount:openseat:openseat-hub";
+        assert_eq!(judged(hub, &named), [ReportLevel::Shown]);
+        for user in [
+            "system:serviceaccount:openseat:other",
+            "system:serviceaccount:content:openseat-hub",
+            "kubernetes-admin",
+            "system:admin",
+        ] {
+            assert_eq!(judged(user, &named), [ReportLevel::Problem], "{user}");
+        }
+        assert_eq!(judged(hub, &released), [ReportLevel::Warning]);
+        assert_eq!(
+            judged("system:serviceaccount:elsewhere:openseat-hub", &released),
+            [ReportLevel::Problem]
+        );
+        assert_eq!(judged(hub, &NamespaceSeen::NoRight), [ReportLevel::Warning]);
+    }
 }
