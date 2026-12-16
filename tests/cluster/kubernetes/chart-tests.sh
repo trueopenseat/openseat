@@ -516,8 +516,13 @@ fi
 job_fields() {
     helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
         "$@" --show-only templates/hub-init-admin.yaml 2>&1 |
+        # The Job's document alone: kubectl prints one object as itself
+        # and several as a List, and the file may render a claim too.
+        awk 'function out() { if (job) printf "%s", doc; doc = ""; job = 0 }
+             /^---/ { out(); next } { doc = doc $0 "\n" } /^kind: Job$/ { job = 1 }
+             END { out() }' |
         kc create --dry-run=client -f - \
-            -o jsonpath='{range .items[?(@.kind=="Job")]}{.spec.backoffLimit}|{.spec.ttlSecondsAfterFinished}|{.spec.template.spec.restartPolicy}|{.spec.template.spec.automountServiceAccountToken}{"\n"}{end}' 2>&1
+            -o jsonpath='{.spec.backoffLimit}|{.spec.ttlSecondsAfterFinished}|{.spec.template.spec.restartPolicy}|{.spec.template.spec.automountServiceAccountToken}' 2>&1
 }
 jobs_got="init-admin=$(job_fields --set hub.initAdmin.enabled=true) backend=$(job_fields --set-json 'hub.command.args=["backend","sweep","k8s","--list"]') rotate-keys=$(job_fields --set-json 'hub.command.args=["rotate-keys"]')"
 jobs_want="init-admin=0|3600|Never|false backend=0|3600|Never|true rotate-keys=0|3600|Never|false"
