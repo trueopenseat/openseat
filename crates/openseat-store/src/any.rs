@@ -40,7 +40,7 @@ use crate::model::{
     NotifyEnqueued, NotifyFacts, NotifyRow, NotifySealed, NotifyTold, NotifyWait, PollMarked,
     SpaceHook, SpaceNotify,
 };
-use crate::model::{MemberPod, RemoteChange, RemoteInstance, RemoteSweep};
+use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -1159,10 +1159,11 @@ forward! {
     }
     RemoteRepo {
         fn insert_remote_instance(row: &RemoteInstance) -> StoreResult<bool>;
+        fn insert_counted_remote_instance(row: &RemoteInstance, room: &Room) -> StoreResult<Inserted>;
         fn remote_instance(id: &InstanceId) -> StoreResult<Option<RemoteInstance>>;
         fn remote_instances(backend: Option<&str>, open_only: bool) -> StoreResult<Vec<RemoteInstance>>;
         fn change_remote_instance(id: &InstanceId, member_id: &str, epoch: i64, change: &RemoteChange) -> StoreResult<bool>;
-        fn take_remote_instance(id: &InstanceId, member_id: &str, owner_name: &str, epoch: i64) -> StoreResult<Option<RemoteInstance>>;
+        fn take_remote_instance(id: &InstanceId, from: (&str, i64), member_id: &str, owner_name: &str, epoch: i64) -> StoreResult<Option<RemoteInstance>>;
         fn highest_remote_epoch() -> StoreResult<i64>;
         fn delete_ended_remote_instances(ended_before: Millis) -> StoreResult<u64>;
         fn set_member_pod(row: &MemberPod) -> StoreResult<()>;

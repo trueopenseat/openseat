@@ -852,3 +852,221 @@ async fn a_drain_waits_for_a_claim_that_read_the_member_as_active() {
     assert_ne!(store.claim_place(&claim).await.unwrap(), Claimed::Yes);
     no_deadlock(&[&store, &other]);
 }
+
+/// [6.3-A, C37, M7] A counted insert of a pod's row takes its locks in the
+/// one order: the space's row (shared), its placement row, and the
+/// backend's record last; a claim of a place takes the first two in that
+/// order and never the backend's record. So a claim and an insert, for one
+/// space or two, never wait on each other in a circle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_counted_insert_takes_the_space_then_its_placement_then_the_backend() {
+    use openseat_store::model::{Inserted, Room};
+    use openseat_store::repo::RemoteRepo;
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let member = a_member(&store).await;
+    let space = a_space(&store).await;
+    let version = VersionId::new();
+    store.record(true);
+    assert_eq!(
+        store
+            .claim_place(&asked(&member.id, space, version, 4))
+            .await
+            .unwrap(),
+        Claimed::Yes
+    );
+    let mut row = fx::remote::instance(member.id.as_str(), 1);
+    row.space_id = space;
+    let room = Room {
+        max_instances: 4,
+        max_memory: None,
+        memory: 0,
+    };
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&row, &room)
+            .await
+            .unwrap(),
+        Inserted::Stored
+    );
+    store.record(false);
+    // `recorded` forgets what it gives: taken once, for both methods.
+    let sent = store.recorded();
+    let of = |method: &str| -> Vec<String> {
+        sent.iter()
+            .filter(|s| s.method == method)
+            .map(|s| s.sql.clone())
+            .collect()
+    };
+    let claim = of("claim_place");
+    assert!(
+        claim.iter().all(|sql| !sql.contains("remote_capacity")),
+        "a claim takes no backend's record: {claim:?}"
+    );
+    let insert = of("insert_counted_remote_instance");
+    let at = |what: &dyn Fn(&str) -> bool| {
+        insert
+            .iter()
+            .position(|sql| what(sql))
+            .unwrap_or_else(|| panic!("{insert:?}"))
+    };
+    let space_row = at(&|sql| sql.contains("FROM spaces") && sql.contains("FOR SHARE"));
+    let placement = at(&|sql| sql.contains("FROM space_placement") && sql.contains("FOR UPDATE"));
+    let backend = at(&|sql| sql.contains("FROM remote_capacity") && sql.contains("FOR UPDATE"));
+    let count = at(&|sql| sql.contains("count(*)"));
+    let stored = at(&|sql| sql.trim_start().starts_with("INSERT INTO remote_instances"));
+    assert!(
+        space_row < placement && placement < backend && backend < count && count < stored,
+        "{insert:?}"
+    );
+    // No placement row is made for a space that has none.
+    let lone = a_space(&store).await;
+    let mut other = fx::remote::instance(member.id.as_str(), 1);
+    other.space_id = lone;
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&other, &room)
+            .await
+            .unwrap(),
+        Inserted::Stored
+    );
+    let mut admin = case.admin().await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM space_placement WHERE space_id = $1")
+        .bind(lone.to_string())
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// [6.3-A, C37] Two Hub processes (two stores on one database) that insert
+/// pods' rows of one backend at once never pass its `max_instances` or its
+/// `max_memory`: the count and the insert are one step under the backend's
+/// record, whichever process writes. A busy process is not refused while
+/// the other is idle: the limit is the backend's, not a share of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_processes_inserting_at_once_never_pass_the_backends_limits() {
+    use openseat_store::model::{Inserted, Room};
+    use openseat_store::repo::RemoteRepo;
+    let Some(case) = case().await else { return };
+    let (one, two) = (case.open().await, case.open().await);
+    for (limits, expected) in [
+        // By the count: three of twelve.
+        (
+            Room {
+                max_instances: 3,
+                max_memory: None,
+                memory: 100,
+            },
+            3,
+        ),
+        // By the memory: two of twelve (100 each, at most 250).
+        (
+            Room {
+                max_instances: 100,
+                max_memory: Some(250),
+                memory: 100,
+            },
+            2,
+        ),
+    ] {
+        let backend = format!("k{}", &random_hex()[..10]);
+        let mut tasks = Vec::new();
+        for i in 0..12 {
+            let store = if i % 2 == 0 { one.clone() } else { two.clone() };
+            let mut row = fx::remote::instance(if i % 2 == 0 { "hub-a" } else { "hub-b" }, 1);
+            row.backend = backend.clone();
+            row.space_id = SpaceId::new();
+            tasks.push(tokio::spawn(async move {
+                store
+                    .insert_counted_remote_instance(&row, &limits)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut stored = 0;
+        for task in tasks {
+            if task.await.unwrap() == Inserted::Stored {
+                stored += 1;
+            }
+        }
+        assert_eq!(stored, expected, "{limits:?}");
+        let open = one.remote_instances(Some(&backend), true).await.unwrap();
+        assert_eq!(open.len(), expected);
+        // One process alone may use the whole room the other leaves.
+        let mut more = fx::remote::instance("hub-a", 1);
+        more.backend = backend.clone();
+        assert_eq!(
+            one.insert_counted_remote_instance(&more, &limits)
+                .await
+                .unwrap(),
+            Inserted::Full
+        );
+    }
+}
+
+/// [6.3-A, C37, L2] Migration 37 on PostgreSQL backfills what each open
+/// row made before it takes, as on SQLite: a counted insert after it
+/// counts those rows' memory; a closed row counts none.
+#[tokio::test]
+async fn the_open_rows_before_migration_37_count_their_pods_memory() {
+    use openseat_store::model::{Inserted, RemoteState, Room};
+    use openseat_store::repo::RemoteRepo;
+    fn sent_with(limits: &[&str]) -> String {
+        let containers: Vec<serde_json::Value> = limits
+            .iter()
+            .map(|m| serde_json::json!({ "name": "c", "resources": { "limits": { "memory": m } } }))
+            .collect();
+        serde_json::json!({ "pod": { "kind": "Pod", "spec": { "containers": containers } } })
+            .to_string()
+    }
+
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let gib = 1u64 << 30;
+    let pod = gib + (64u64 << 20);
+    for (state, text) in [
+        (RemoteState::Ready, sent_with(&[&gib.to_string(), "64Mi"])),
+        (RemoteState::Creating, sent_with(&["1Gi", "65536Ki"])),
+        (RemoteState::Closed, sent_with(&["1Gi", "64Mi"])),
+    ] {
+        let mut row = fx::remote::instance("member-a", 1);
+        row.state = state;
+        row.sent_pod = Some(text);
+        assert!(store.insert_remote_instance(&row).await.unwrap());
+    }
+    store.close().await;
+    drop(store);
+    let mut admin = case.admin().await;
+    sqlx::raw_sql(
+        "DROP INDEX remote_instances_member; DROP TABLE remote_room; \
+         DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    drop(admin);
+    let store = case.open().await;
+    let room = |memory| Room {
+        max_instances: 100,
+        max_memory: Some(2 * pod + 100),
+        memory,
+    };
+    let mut row = fx::remote::instance("member-b", 1);
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&row, &room(100))
+            .await
+            .unwrap(),
+        Inserted::Stored
+    );
+    row.id = openseat_types::id::InstanceId::new();
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&row, &room(1))
+            .await
+            .unwrap(),
+        Inserted::Full,
+        "the rows made before the migration count no memory"
+    );
+}

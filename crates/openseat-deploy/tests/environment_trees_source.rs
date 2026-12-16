@@ -158,13 +158,14 @@ const WRAPPER_CALLERS: [(&str, &str); 2] = [
 ];
 
 /// The files that may touch the files of a tree: the builder (the
-/// environment builder and the Podman kind's build code), the retention
+/// environment builder and the Podman and Kubernetes kinds' build code), the retention
 /// pass and its rows of remains, the helper that
 /// does what the builder asks, and the types crate that names the paths.
 fn may_touch_files(file: &str) -> bool {
     [
         "openseat-exec/src/env/mod.rs",
         "openseat-exec/src/podman/build.rs",
+        "openseat-exec/src/kubernetes/build.rs",
         "openseat-exec/src/hub_dir.rs",
         "openseat-deploy/src/retention.rs",
         "openseat-deploy/src/remains.rs",

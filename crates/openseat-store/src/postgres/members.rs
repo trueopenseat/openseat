@@ -828,6 +828,14 @@ async fn activate_in(tx: &mut Tx<'_>, id: &str) -> TxResult<End<MemberActivated>
     Ok(End::Commit(MemberActivated::Yes))
 }
 
+/// The open rows of the pods of the member `$1` that are not runs' are
+/// the member `$2`'s, under its node's name (C34): a later member of that
+/// node takes them too, should the cleaner go before it took them.
+const REOWN_PODS: &str = "UPDATE remote_instances SET member_id = $2,
+        owner_name = COALESCE((SELECT name FROM nodes WHERE id = $2), owner_name)
+    WHERE member_id = $1 AND state <> 'closed' AND kind <> 'run'
+    RETURNING id";
+
 async fn clean_in(
     tx: &mut Tx<'_>,
     id: &str,
@@ -849,6 +857,16 @@ async fn clean_in(
     tx.execute(sql(SET_CLEANED).bind(id)).await?;
     // Its entries and the rows of its users' own instances go (5.2c1).
     let (places, bound) = super::placement::clean_member_in(tx, id).await?;
+    // Its pods are the cleaner's, each with the epoch it had: the cleaner
+    // takes it above that at its first use and keeps or stops it by the
+    // placement rules (piece 6.3-A, C34). A run's row passes with its
+    // run, not here.
+    let given = tx
+        .all(
+            sql(REOWN_PODS).bind(id).bind(lease.holder.as_str()),
+            |row| parsed(row, "id"),
+        )
+        .await?;
     // Its claims on environments' builds are let go: the next claimant
     // gets a number of its own. A cache's claim stays (C112(3)).
     tx.execute(sql(RELEASE_CLAIMS_OF).bind(id)).await?;
@@ -879,6 +897,7 @@ async fn clean_in(
         deployments,
         places,
         bound,
+        given,
     })))
 }
 

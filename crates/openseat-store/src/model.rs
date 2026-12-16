@@ -2182,6 +2182,10 @@ pub struct GoneReport {
     pub places: u32,
     /// The rows of users' own instances that were removed.
     pub bound: u32,
+    /// The open rows of the member's pods (not its runs') that the
+    /// cleaning gave to the cleaner (stage 6, piece 6.3-A, C34): the
+    /// cleaner adopts these, and no other.
+    pub given: Vec<InstanceId>,
 }
 
 /// A member that left as `stopped_running`, and the runs that were not
@@ -2518,5 +2522,5 @@ pub enum NotifySealed {
 // `openseat_types::remote`, which the backend crate shares.
 
 pub use openseat_types::remote::{
-    MemberPod, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep,
+    Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep, Room,
 };

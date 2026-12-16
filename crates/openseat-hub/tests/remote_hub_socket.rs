@@ -29,7 +29,11 @@ use openseat_exec::{DynBackend, InstanceRef, ProbeResult};
 use openseat_hub::hub_socket::SocketBackend;
 use openseat_hub::state::App;
 use openseat_hub::{listener, startup};
-use openseat_store::repo::{IntegrationRepo, UserRepo};
+use openseat_store::model::Run;
+use openseat_store::repo::{
+    BackendRepo, DeploymentRepo, IntegrationRepo, RunRepo, SpaceRepo, UserRepo,
+};
+use openseat_types::api::runs::{RunState, RunTrigger};
 use openseat_types::config::HubConfig;
 use openseat_types::id::{InstanceId, SpaceId, UserId};
 use openseat_types::paths::Layout;
@@ -69,7 +73,9 @@ struct Pods {
 impl Pods {
     fn kind(&self, entry: &HubSocketEntry) -> KubernetesBackend {
         let member = format!("member-{}", self.members.fetch_add(1, Ordering::Relaxed));
-        let mut cfg = RemoteConfig::new("hostpod", INSTALLATION, &member, &member);
+        // One node's Hub processes, each the successor of the ones
+        // before: their lasting name is the same (C32, C34).
+        let mut cfg = RemoteConfig::new("hostpod", INSTALLATION, &member, "hub-0");
         cfg.check_listeners = false;
         cfg.poll = Duration::from_millis(20);
         let creds = HubCredentials::new(
@@ -477,6 +483,98 @@ print("answer:", got.decode())
                 .unwrap();
             assert!(!app.hub_sockets.is_bound(id));
         }
+
+        // [6.3-A, C77 (5)] A run that another Hub process of this node
+        // started, which is gone now, is taken over while this Hub runs,
+        // not only at its start: as the janitor's hook does, the run's row
+        // moves to this member and its Hub socket is bound again on the
+        // Hub's own backend, which answers it as the run's own unit.
+        // The run's version, on `k`, as the deployer reads it.
+        let space_row = app.store.space(spaces[1]).await.unwrap().unwrap();
+        let bundle = openseat_store::conformance::bundle(&space_row, "a-run-taken-over");
+        app.store.insert_bundle(&bundle).await.unwrap();
+        let mut version = openseat_store::conformance::version(&bundle);
+        version.plan = openseat_store::conformance::runs::job_plan();
+        version.backend = Some("k".to_owned());
+        let version = app.store.insert_version(&version).await.unwrap();
+        let gone = SocketBackend::new(Arc::new(pods.kind(&entry)), app.hub_sockets.clone());
+        let mut left_spec = asking_run(6);
+        left_spec.version_id = version.id;
+        let left = gone.start_run(left_spec).await.expect("the run starts");
+        gone.close(&left.instance_id).await;
+        drop(gone);
+        assert!(!app.hub_sockets.is_bound(&left.instance_id));
+        match app.store.space_backend(spaces[1]).await.unwrap() {
+            Some(name) if name == "k" => {}
+            Some(name) => app
+                .store
+                .set_space_backend(spaces[1], &name, "k")
+                .await
+                .unwrap(),
+            None => {
+                app.store
+                    .record_space_backend(spaces[1], "k")
+                    .await
+                    .unwrap();
+            }
+        }
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let row = Run {
+            id: left.run_id,
+            created_at: now,
+            updated_at: now,
+            revision: 1,
+            space_id: spaces[1],
+            version_id: version.id,
+            version_number: version.number,
+            trigger: RunTrigger::Api,
+            retry_of: None,
+            attempt: 1,
+            requested_by: None,
+            state: RunState::Running,
+            not_before: None,
+            exit_code: None,
+            reason: None,
+            message: None,
+            started_at: Some(now),
+            finished_at: None,
+            instance_id: Some(left.instance_id.clone()),
+            time_limit: Some(60_000),
+            node_id: "a-gone-member".to_owned(),
+            scheduled_for: None,
+            params: None,
+            params_given: false,
+            variant: String::new(),
+            has_deadline: false,
+            hook_id: None,
+        };
+        app.store.insert_run(&row).await.unwrap();
+        let taken = startup::take_over_left_run(&app, &row, &["k"]).await;
+        assert!(
+            matches!(taken, openseat_deploy::TakeOver::Taken(_)),
+            "{taken:?}"
+        );
+        assert!(
+            app.hub_sockets.is_bound(&left.instance_id),
+            "a run taken over while the Hub runs has its socket bound again"
+        );
+        let own: Arc<SocketBackend> = app
+            .socket_backends
+            .iter()
+            .find(|(name, _)| name == "k")
+            .map(|(_, b)| Arc::clone(b))
+            .unwrap();
+        let log = answered(own.as_ref(), &pods.layout, &left).await;
+        assert!(
+            log.contains("\"name\":\"right\""),
+            "the run taken over is served as its own: {log}"
+        );
         app.dispatcher.shutdown();
         app.events.flush().await;
         app.store.close().await;

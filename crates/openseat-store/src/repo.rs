@@ -43,7 +43,7 @@ use crate::model::{
     SpaceNotify,
 };
 use crate::model::{DeploymentEnd, EndedDeployment};
-use crate::model::{MemberPod, RemoteChange, RemoteInstance, RemoteSweep};
+use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -2051,10 +2051,12 @@ pub trait RunRepo: Send + Sync {
 
     /// Moves a run from the member `from` to the member `to`, on the
     /// condition that its row names `from` and is `running` (C83), and
-    /// that `from` is not a member that lives: a member that is
-    /// `joining` or `active` keeps its runs, whoever asks (C90,
-    /// C129(2)). Returns whether it was moved; nothing is written
-    /// otherwise.
+    /// that `from` is not a member that lives: a member that is not
+    /// ended (`joining`, `active` or `draining`) keeps its runs, whoever
+    /// asks (C90, C129(2)). The open row of the run's pod that names
+    /// `from` passes to `to` in the same transaction, under `to`'s node
+    /// name (piece 6.3-A). Returns whether it was moved; nothing is
+    /// written otherwise.
     fn move_run(
         &self,
         run: RunId,
@@ -3391,6 +3393,24 @@ pub trait RemoteRepo: Send + Sync {
         &self,
         row: &RemoteInstance,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
+    /// As [`RemoteRepo::insert_remote_instance`], counted against the
+    /// backend's limits in the same transaction (stage 6, C37): the open
+    /// rows of `row.backend`, of every kind and every member, with the
+    /// memory each was inserted with, and `room.memory` for this one.
+    /// [`Inserted::Full`], and nothing stored, when the row would pass
+    /// `room.max_instances` or `room.max_memory`.
+    ///
+    /// On PostgreSQL the transaction takes its locks in the one order of
+    /// C37: the space's row (shared), then the space's placement row
+    /// (when there is one; none is made), then the backend's record last
+    /// (`remote_capacity`, made if absent). A claim of a place takes the
+    /// first two in the same order and never the third, so no two of
+    /// these wait on each other. SQLite has one writer.
+    fn insert_counted_remote_instance(
+        &self,
+        row: &RemoteInstance,
+        room: &Room,
+    ) -> impl Future<Output = StoreResult<Inserted>> + Send;
     fn remote_instance(
         &self,
         id: &InstanceId,
@@ -3417,11 +3437,15 @@ pub trait RemoteRepo: Send + Sync {
         change: &RemoteChange,
     ) -> impl Future<Output = StoreResult<bool>> + Send;
     /// Gives an instance to a new holder with a higher epoch, in one step
-    /// (C32): `Some` with the stored row when the stored epoch was lower,
-    /// `None` when it was not, or the row is gone or closed.
+    /// (C32): `Some` with the stored row when the row was still held by
+    /// `from` (its member and its epoch, as the taker read them) and the
+    /// stored epoch was lower; `None` when it was not, or the row is gone
+    /// or closed. A row another holder took since it was read is never
+    /// taken from that holder (C67 (7)), whatever the epochs.
     fn take_remote_instance(
         &self,
         id: &InstanceId,
+        from: (&str, i64),
         member_id: &str,
         owner_name: &str,
         epoch: i64,

@@ -499,6 +499,10 @@ impl KubernetesBackend {
         // The examiner's checks take claims too: they follow this
         // member's hold from the start (piece 6.1-G).
         examiner.claims().fence_by(holders.clone());
+        // A Hub's claims make their lock's file; `check`'s never do.
+        if !observe {
+            examiner.claims().keeps_lock();
+        }
         let remote = Remote::new(cfg, cluster, records, holders, creds, move |id| {
             log_dir(&for_logs, id).join(openseat_agent::logs::LOG_NAME)
         });
@@ -525,6 +529,9 @@ impl KubernetesBackend {
         if let Some(examiner) = &self.examiner {
             work.adopt_claims(examiner.claims().clone());
             examiner.claims().fence_by(self.remote.holders().clone());
+            if !self.observe {
+                examiner.claims().keeps_lock();
+            }
         }
         self.work = work;
         self
@@ -634,6 +641,9 @@ impl KubernetesBackend {
         );
         self.work.adopt_claims(examiner.claims().clone());
         examiner.claims().fence_by(self.remote.holders().clone());
+        if !self.observe {
+            examiner.claims().keeps_lock();
+        }
         self.examiner = Some(examiner);
         self
     }
@@ -645,6 +655,9 @@ impl KubernetesBackend {
     pub fn examined_by(mut self, examiner: super::protect::Examiner) -> Self {
         self.work.adopt_claims(examiner.claims().clone());
         examiner.claims().fence_by(self.remote.holders().clone());
+        if !self.observe {
+            examiner.claims().keeps_lock();
+        }
         self.examiner = Some(examiner);
         self
     }

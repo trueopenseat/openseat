@@ -1049,6 +1049,8 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("remote_instances_pkey", UniqueMeans::NameTaken),
     ("member_pods_pkey", UniqueMeans::NameTaken),
     ("remote_sweeps_pkey", UniqueMeans::NameTaken),
+    ("remote_capacity_pkey", UniqueMeans::NameTaken),
+    ("remote_room_pkey", UniqueMeans::NameTaken),
     ("spaces_pkey", UniqueMeans::NameTaken),
     ("spaces_name_key", UniqueMeans::NameTaken),
     ("spaces_external_id", UniqueMeans::NameTaken),

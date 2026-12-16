@@ -170,6 +170,40 @@ async fn gone_events(hub: &Hub) -> usize {
         .count()
 }
 
+/// [6.3-A, C34] A pass that cleans a member tells what was given to tell
+/// it (the Hub, which takes up the pods the cleaning gave this member),
+/// with the members it cleaned, once; a pass that cleans nobody tells
+/// nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_that_cleans_a_member_tells_whom_it_cleaned() {
+    let hub = Hub::new().await;
+    if !several_members(&hub, "a_pass_that_cleans_a_member_tells_whom_it_cleaned") {
+        return;
+    }
+    let store = &hub.store.inner;
+    join_member_as(store, "silent-1", "silent", false).await;
+    tokio::time::sleep(TIMEOUT + Duration::from_millis(200)).await;
+    let me = view();
+    let as_view: Arc<dyn MemberView> = me.clone();
+    let (_, clock) = own_clock();
+    type Told = Vec<(NodeId, Vec<openseat_types::id::InstanceId>)>;
+    let told: Arc<std::sync::Mutex<Vec<Told>>> = Arc::default();
+    let mut janitor = Janitor::with_clock(&hub.deployer, &as_view, times(), clock).after_clean({
+        let told = Arc::clone(&told);
+        Arc::new(move |cleaned: Told| told.lock().unwrap().push(cleaned))
+    });
+    let report = janitor.pass().await;
+    assert_eq!(report.cleaned.len(), 1, "{report:?}");
+    assert_eq!(
+        *told.lock().unwrap(),
+        vec![vec![(NodeId("silent-1".into()), Vec::new())]],
+        "with the rows it gave: none here"
+    );
+    let report = janitor.pass().await;
+    assert!(report.cleaned.is_empty(), "{report:?}");
+    assert_eq!(told.lock().unwrap().len(), 1, "told once");
+}
+
 /// [5.2a3, G-2, G-6] A pass end to end, with two other members and a
 /// short node timeout: no pass judges while the janitor's own heartbeats
 /// were late; then the silent member is declared and cleaned in the same
@@ -878,4 +912,125 @@ async fn the_space_a_gone_member_held_is_freed_when_the_wait_is_over_on_both_clo
         hub.store.hold_space(held, &fresh).await.unwrap(),
         Some(fresh)
     );
+}
+
+/// [6.3-A, C34, C75 (5)] Before a pass records lost a run that a member
+/// whose wait is over left going, it asks the Hub whether to take it over
+/// (a run whose pod outlives its member): a run taken over is not lost,
+/// nor one the Hub cannot say about now (a later pass asks again); only
+/// when the Hub says so is the run lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_left_run_is_offered_for_a_take_over_before_it_is_lost() {
+    use janitor::LeftRun;
+    use openseat_store::model::{TakeGate, Taken};
+    use openseat_store::repo::RunRepo;
+    use openseat_types::api::runs::RunState;
+    let hub = Hub::new().await;
+    if !several_members(
+        &hub,
+        "a_left_run_is_offered_for_a_take_over_before_it_is_lost",
+    ) {
+        return;
+    }
+    let store = &hub.store.inner;
+    join_member_as(store, "left-1", "left", false).await;
+    let left = NodeId("left-1".into());
+    store.activate_member(&left).await.unwrap();
+    // No runner: the run is taken by the left member, below.
+    let space = hub
+        .deployer
+        .ensure_space(
+            &"nightly".parse().unwrap(),
+            "script-bash",
+            None,
+            None,
+            hub.user,
+        )
+        .await
+        .unwrap()
+        .0;
+    let project = "schema_version = 1\n\n[space]\nname = \"nightly\"\ntype = \"script-bash\"\n";
+    hub.deploy(
+        space.id,
+        &[("openseat.toml", project), ("main.sh", "echo hello\n")],
+    )
+    .await;
+    let queued = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    let mut started = queued.clone();
+    started.state = RunState::Running;
+    started.started_at = Some(queued.created_at + 1);
+    started.instance_id = Some(openseat_types::id::InstanceId::new());
+    started.time_limit = Some(60_000);
+    let gate = TakeGate {
+        one: false,
+        per_space: None,
+        concurrency: openseat_types::settings::Concurrency::Allow,
+    };
+    let Taken::Yes(going) = store.take_run(&started, &left, gate, false).await.unwrap() else {
+        panic!("the left member takes the run");
+    };
+    // It leaves with the run going.
+    assert!(store.leave_member(&left, true).await.unwrap());
+
+    let answer = Arc::new(std::sync::Mutex::new(LeftRun::Later));
+    let asked = Arc::new(AtomicU64::new(0));
+    let me = view();
+    let as_view: Arc<dyn MemberView> = me.clone();
+    let (at, clock) = own_clock();
+    let mut janitor = Janitor::with_clock(&hub.deployer, &as_view, times(), clock).before_lose({
+        let (answer, asked) = (Arc::clone(&answer), Arc::clone(&asked));
+        Arc::new(move |run| {
+            assert_eq!(run.node_id, "left-1");
+            asked.fetch_add(1, Ordering::SeqCst);
+            let said = *answer.lock().unwrap();
+            Box::pin(async move { said })
+        })
+    });
+    // The wait is over on the janitor's own clock (moved a step at a
+    // time, as a renewal that comes late starts every count again), then
+    // on the database's.
+    let wait = times().wait();
+    let mut passed = Duration::ZERO;
+    while passed < wait + Duration::from_secs(20) {
+        at.fetch_add(10_000, Ordering::SeqCst);
+        passed += Duration::from_secs(10);
+        let report = janitor.pass().await;
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "{report:?}");
+    }
+    hub.on_the_database(
+        "UPDATE nodes SET last_beat_at = last_beat_at - 6000000 WHERE id = 'left-1'",
+    )
+    .await;
+    let state = async || store.run(going.id).await.unwrap().unwrap().state;
+    // The pass that cleans the member, and the one after it, look at
+    // the run.
+    for _ in 0..3 {
+        let report = janitor.pass().await;
+        assert!(report.lost.is_empty(), "{report:?}");
+        if asked.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        state().await,
+        RunState::Running,
+        "not known now: left as it is"
+    );
+
+    *answer.lock().unwrap() = LeftRun::TakenOver;
+    let report = janitor.pass().await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "asked again");
+    assert_eq!(report.taken_over, vec![going.id], "{report:?}");
+    assert!(report.lost.is_empty(), "{report:?}");
+    assert_eq!(state().await, RunState::Running);
+
+    *answer.lock().unwrap() = LeftRun::Lose;
+    let report = janitor.pass().await;
+    assert_eq!(report.lost, vec![going.id], "{report:?}");
+    assert_eq!(state().await, RunState::Lost);
 }

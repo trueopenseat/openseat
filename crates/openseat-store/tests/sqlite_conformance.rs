@@ -178,6 +178,57 @@ async fn a_cleaning_names_the_deployments_it_failed() {
     .await;
 }
 
+/// [6.3-A, C34] On SQLite too a cleaning leaves the member's pods to the
+/// cleaner, as [`a_cleaning_names_the_deployments_it_failed`] makes the
+/// cleaner not ended again by hand.
+#[tokio::test]
+async fn a_cleaned_member_s_pods_are_its_cleaners() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    conformance::members::a_cleaned_member_s_pods_are_its_cleaners_with(&store, async |id| {
+        let pool = one_connection(&path).await.unwrap();
+        sqlx::query(
+            "UPDATE nodes SET state = 'active', ended_at = NULL, ended_why = NULL, \
+                 last_beat_at = NULL, cleaned_at = NULL WHERE id = ?",
+        )
+        .bind(id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    })
+    .await;
+}
+
+/// [6.3-A, C34, C106] A Hub that joins on SQLite ends and cleans every
+/// other member: their pods are its own from then on, each with the epoch
+/// it had; a run's row stays with its run.
+#[tokio::test]
+async fn a_join_on_sqlite_takes_the_pods_of_the_members_it_cleans() {
+    use openseat_store::model::RemoteKind;
+    use openseat_store::repo::RemoteRepo;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let alpha = conformance::members::joined(&store, "alpha").await;
+    let mut instance = conformance::remote::instance(alpha.id.as_str(), 4);
+    instance.kind = RemoteKind::Instance;
+    let mut run = conformance::remote::instance(alpha.id.as_str(), 4);
+    run.kind = RemoteKind::Run;
+    for row in [&instance, &run] {
+        assert!(store.insert_remote_instance(row).await.unwrap());
+    }
+    let beta = conformance::members::joined(&store, "beta").await;
+    let stored = store.remote_instance(&instance.id).await.unwrap().unwrap();
+    assert_eq!(
+        (stored.member_id.as_str(), stored.owner_epoch),
+        (beta.id.as_str(), 4)
+    );
+    let stored = store.remote_instance(&run.id).await.unwrap().unwrap();
+    assert_eq!(stored.member_id.as_str(), alpha.id.as_str());
+}
+
 /// [C166] The spread of a minimum reads the active members and what
 /// they publish on SQLite too. A join here ends every other member, so
 /// four members are made active again by hand, through a connection of
@@ -349,7 +400,7 @@ async fn a_migration_is_recorded_with_the_release_that_added_it() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(recorded.len(), 36);
+    assert_eq!(recorded.len(), 37);
     // Every migration so far was added by a release of serial 1.
     assert!(
         recorded.iter().all(|(_, serial)| *serial == 1),
@@ -733,7 +784,11 @@ const UNDO_17: [&str; 12] = [
 /// goes. Then the twenty-first (5.2a1), which every database has after
 /// the twentieth: the members' tables go. Then the twentieth
 /// (5.1-C2): the installation's id goes.
-const UNDO_20: [&str; 51] = [
+const UNDO_20: [&str; 55] = [
+    "DROP INDEX remote_instances_member",
+    "DROP TABLE remote_room",
+    "DROP TABLE remote_capacity",
+    "DELETE FROM schema_migrations WHERE number = 37",
     "DROP TABLE remote_sweeps",
     "DELETE FROM schema_migrations WHERE number = 36",
     "DROP TABLE member_pods",
@@ -937,7 +992,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 36);
+    assert_eq!(SqliteStore::schema_version(), 37);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -1117,7 +1172,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
         applied,
         [
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
         ]
     );
     let broken = sqlx::query("PRAGMA foreign_key_check")
@@ -1512,7 +1567,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 36);
+    assert_eq!(SqliteStore::schema_version(), 37);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -1576,7 +1631,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 36);
+    assert_eq!(SqliteStore::schema_version(), 37);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -1882,7 +1937,7 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
     pool.close().await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 36);
+    assert_eq!(SqliteStore::schema_version(), 37);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     let kept = store.run(run).await.unwrap().expect("the run");
     assert_eq!(kept.variant, "");
@@ -1964,7 +2019,7 @@ async fn the_schema_is_described_and_compared() {
     // `notify_outbox`, of the thirty-first, hold none.)
     assert_eq!(
         schema.tables.len(),
-        71,
+        73,
         "the number of tables changed; update it here after a migration: {:?}",
         schema.tables.keys()
     );
@@ -2821,4 +2876,76 @@ async fn a_database_of_stage_3d_takes_backends_and_changes_nothing_until_assigne
     let after: Vec<String> = sqlx::query_scalar(ROWS).fetch_all(&pool).await.unwrap();
     assert_eq!(after, before);
     pool.close().await;
+}
+
+/// [6.3-A, C37, L2] Migration 37 backfills what each open row made before
+/// it takes, from the pod its row records: the sum of its containers'
+/// memory limits. After it, a counted insert counts those rows' memory
+/// as it counts a newer row's; a closed row and a row whose record is no
+/// JSON count none.
+#[tokio::test]
+async fn the_open_rows_before_migration_37_count_their_pods_memory() {
+    use openseat_store::model::{Inserted, RemoteState, Room};
+    use openseat_store::repo::RemoteRepo;
+    fn sent_with(limits: &[&str]) -> String {
+        let containers: Vec<serde_json::Value> = limits
+            .iter()
+            .map(|m| serde_json::json!({ "name": "c", "resources": { "limits": { "memory": m } } }))
+            .collect();
+        serde_json::json!({ "pod": { "kind": "Pod", "spec": { "containers": containers } } })
+            .to_string()
+    }
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let gib = 1u64 << 30;
+    let pod = gib + (64u64 << 20);
+    for (state, text) in [
+        (RemoteState::Ready, sent_with(&[&gib.to_string(), "64Mi"])),
+        (RemoteState::Creating, sent_with(&["1Gi", "65536Ki"])),
+        (RemoteState::Closed, sent_with(&["1Gi", "64Mi"])),
+        (RemoteState::Ready, "not json".to_owned()),
+    ] {
+        let mut row = conformance::remote::instance("member-a", 1);
+        row.state = state;
+        row.sent_pod = Some(text);
+        assert!(store.insert_remote_instance(&row).await.unwrap());
+    }
+    store.close().await;
+    drop(store);
+    // The database as the release before left it.
+    let pool = one_connection(&path).await.unwrap();
+    for statement in [
+        "DROP INDEX remote_instances_member",
+        "DROP TABLE remote_room",
+        "DROP TABLE remote_capacity",
+        "DELETE FROM schema_migrations WHERE number = 37",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    let room = |memory| Room {
+        max_instances: 100,
+        max_memory: Some(2 * pod + 100),
+        memory,
+    };
+    let mut row = conformance::remote::instance("member-b", 1);
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&row, &room(100))
+            .await
+            .unwrap(),
+        Inserted::Stored
+    );
+    row.id = openseat_types::id::InstanceId::new();
+    assert_eq!(
+        store
+            .insert_counted_remote_instance(&row, &room(1))
+            .await
+            .unwrap(),
+        Inserted::Full,
+        "the rows made before the migration count no memory"
+    );
 }

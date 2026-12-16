@@ -1750,6 +1750,23 @@ pub async fn a_living_member_s_run_is_not_moved<S: Store>(store: &S) {
         "a member that is active keeps its run"
     );
     assert_eq!(store.run(going.id).await.unwrap().unwrap(), going);
+    // Nor one that drains: it is not ended (C129(2)).
+    if !store.drain_member(&alive.id, None).await.unwrap() {
+        // The last active member is not drained: another one works.
+        let other = super::members::joined(store, "beta").await;
+        super::members::confirmed(store).await;
+        assert!(store.witness_member(&other.id, &alive.id).await.unwrap());
+        store.activate_member(&other.id).await.unwrap();
+        assert!(store.drain_member(&alive.id, None).await.unwrap());
+    }
+    assert!(
+        !store
+            .move_run(going.id, &alive.id, &node("node-2"))
+            .await
+            .unwrap(),
+        "a member that drains keeps its run"
+    );
+    assert_eq!(store.run(going.id).await.unwrap().unwrap(), going);
     assert!(store.leave_member(&alive.id, true).await.unwrap());
     assert!(
         store
@@ -1760,6 +1777,115 @@ pub async fn a_living_member_s_run_is_not_moved<S: Store>(store: &S) {
     assert_eq!(
         store.run(going.id).await.unwrap().unwrap().node_id,
         "node-2"
+    );
+}
+
+/// [6.3-A, C32, C75 (5)] A run passes between members with its pod's
+/// row: the move of the run gives the open row of its unit that names the
+/// member it moves from to the member it moves to, in the same step, with
+/// the epoch it had (the new holder takes it above that at its first use).
+/// A row that names another member, or is closed, is left as it is, and a
+/// move that is refused moves no row.
+pub async fn a_moved_run_takes_its_pods_row<S: Store>(store: &S) {
+    use crate::model::{RemoteChange, RemoteKind};
+    let w = world(store).await;
+    let pod_of = |run: &Run, member: &str| {
+        let mut row = super::remote::instance(member, 6);
+        row.id = run.instance_id.clone().expect("a running run has its unit");
+        row.kind = RemoteKind::Run;
+        row.run_id = Some(run.id);
+        row
+    };
+    let holder = async |run: &Run| {
+        let id = run.instance_id.clone().unwrap();
+        let row = store.remote_instance(&id).await.unwrap().unwrap();
+        (row.member_id, row.owner_epoch)
+    };
+    let going = taken(store, &w, "node-1").await;
+    assert!(
+        store
+            .insert_remote_instance(&pod_of(&going, "node-1"))
+            .await
+            .unwrap()
+    );
+    // Refused (from a member the run does not name): no row moves.
+    assert!(
+        !store
+            .move_run(going.id, &node("node-3"), &node("node-2"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(holder(&going).await, ("node-1".to_owned(), 6));
+    assert!(
+        store
+            .move_run(going.id, &node("node-1"), &node("node-2"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(holder(&going).await, ("node-2".to_owned(), 6));
+    // A row of another member stays.
+    let other = taken(store, &w, "node-1").await;
+    assert!(
+        store
+            .insert_remote_instance(&pod_of(&other, "node-9"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .move_run(other.id, &node("node-1"), &node("node-2"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(holder(&other).await, ("node-9".to_owned(), 6));
+    // A closed row stays.
+    let ended = taken(store, &w, "node-1").await;
+    let closed = pod_of(&ended, "node-1");
+    assert!(store.insert_remote_instance(&closed).await.unwrap());
+    let close = RemoteChange::Closed {
+        reason: "stopped".to_owned(),
+        detail: None,
+        at: T0 + 2,
+        exit_code: None,
+        exit_reason: None,
+    };
+    assert!(
+        store
+            .change_remote_instance(&closed.id, "node-1", 6, &close)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .move_run(ended.id, &node("node-1"), &node("node-2"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(holder(&ended).await, ("node-1".to_owned(), 6));
+    // To a member: under that member's node name, so that a later member
+    // of its node takes it should this one go before it took it.
+    let to = super::members::joined(store, "gamma").await;
+    let third = taken(store, &w, "node-1").await;
+    assert!(
+        store
+            .insert_remote_instance(&pod_of(&third, "node-1"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .move_run(third.id, &node("node-1"), &to.id)
+            .await
+            .unwrap()
+    );
+    let row = store
+        .remote_instance(third.instance_id.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.member_id.as_str(), row.owner_name.as_str()),
+        (to.id.as_str(), "gamma")
     );
 }
 

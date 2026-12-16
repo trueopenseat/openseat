@@ -208,6 +208,13 @@ const DEADLINE_OF: &str = "SELECT drain_deadline FROM nodes WHERE id = ?1";
 const UNCLEANED_NAME: &str = "SELECT name FROM nodes
     WHERE id = ?1 AND ended_at IS NOT NULL AND cleaned_at IS NULL";
 
+/// The open rows of the pods of the member `?1` that are not runs' are
+/// the member `?2`'s (C34).
+const REOWN_PODS: &str = "UPDATE remote_instances SET member_id = ?2,
+        owner_name = COALESCE((SELECT name FROM nodes WHERE id = ?2), owner_name)
+    WHERE member_id = ?1 AND state <> 'closed' AND kind <> 'run'
+    RETURNING id";
+
 const SET_CLEANED: &str = "UPDATE nodes SET cleaned_at = ?2
     WHERE id = ?1 AND cleaned_at IS NULL";
 
@@ -440,11 +447,13 @@ async fn end_deployments(
 }
 
 /// Cleans the ended member `id`, named `name`: its deployments are ended,
-/// `cleaned_at` is set, and the event `node.gone` is recorded.
+/// `cleaned_at` is set, its pods are the member `to`'s (C34), and the
+/// event `node.gone` is recorded.
 async fn clean_on(
     conn: &mut SqliteConnection,
     id: &str,
     name: &str,
+    to: &str,
     now: Millis,
 ) -> StoreResult<GoneReport> {
     let deployments = end_deployments(conn, id, now).await?;
@@ -452,6 +461,19 @@ async fn clean_on(
     execute(q(SET_CLEANED).bind(id.to_owned()).bind(now), &mut *conn).await?;
     // Its entries and the rows of its users' own instances go (5.2c1).
     let (places, bound) = super::placement::clean_member(conn, id).await?;
+    // Its pods are the cleaner's, each with the epoch it had: the cleaner
+    // takes it above that at its first use and keeps or stops it by the
+    // placement rules (piece 6.3-A, C34). A run's row passes with its
+    // run, not here.
+    let given = q(REOWN_PODS)
+        .bind(id.to_owned())
+        .bind(to.to_owned())
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(super::map_error)?
+        .iter()
+        .map(|row| super::parsed(row, "id"))
+        .collect::<StoreResult<Vec<_>>>()?;
     // Its claims on environments' builds are let go (5.2b2, C97).
     execute(
         q("DELETE FROM environment_builds WHERE claimed_by = ?1").bind(id.to_owned()),
@@ -476,6 +498,7 @@ async fn clean_on(
         deployments,
         places,
         bound,
+        given,
     })
 }
 
@@ -748,7 +771,7 @@ impl SqliteStore {
                 end_on(&mut tx, &id, None, SILENT, now).await?;
             }
             ended.extend(deployments_to_end(&mut tx, &id).await?);
-            clean_on(&mut tx, &id, &name, now).await?;
+            clean_on(&mut tx, &id, &name, new.id.as_str(), now).await?;
         }
         execute(
             q(DELETE_ENDED).bind(now.saturating_sub(ENDED_ROWS_KEPT)),
@@ -1038,7 +1061,7 @@ impl MemberRepo for SqliteStore {
         if !lease_held(&mut tx, lease, now).await? {
             return Err(lease_lost(&lease.name));
         }
-        let report = clean_on(&mut tx, id.as_str(), &name, now).await?;
+        let report = clean_on(&mut tx, id.as_str(), &name, lease.holder.as_str(), now).await?;
         tx.commit().await.map_err(map_error)?;
         Ok(Some(report))
     }
