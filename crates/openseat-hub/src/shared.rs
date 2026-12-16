@@ -731,6 +731,179 @@ pub fn sqlite_start(database: &Path) -> Result<(), String> {
     }
 }
 
+/// What a Hub on SQLite in a pod of a cluster stands on (stage 6, C33
+/// (e), C81): whether one pod alone can mount its database file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnePodAccess {
+    /// One pod alone: what keeps it so.
+    Good(String),
+    /// Another pod could, or it was not shown, and the configuration
+    /// accepts the risk: a warning at each start and in `check`.
+    Accepted(String),
+    /// Another pod could, or it was not shown: the Hub refuses to start.
+    Refused(String),
+}
+
+/// The risk a Hub pod on SQLite runs without one pod's access.
+const SHARED_VOLUME_RISK: &str = "two Hub pods could open one SQLite file: the epoch keeps \
+     the agents from a former Hub, not the file, and keeping a second Hub off the file is the \
+     operator's";
+
+/// The decision of C33 (e) for the volume of the database file.
+pub fn one_pod_rule(
+    access: &openseat_exec::remote::succession::StateAccess,
+    accept_risk: bool,
+) -> OnePodAccess {
+    use openseat_exec::remote::succession::StateAccess;
+    let why = match access {
+        StateAccess::OnePod(what) => return OnePodAccess::Good(what.clone()),
+        StateAccess::Shared(what) => what.clone(),
+        StateAccess::Unknown(why) => {
+            format!("one pod's access to the database is not shown: {why}")
+        }
+        StateAccess::Unreached(why) => format!(
+            "one pod's access to the database is not shown: the cluster's API was not \
+             reachable ({why})"
+        ),
+    };
+    if accept_risk {
+        OnePodAccess::Accepted(format!(
+            "{why}. `kubernetes.accept_shared_volume_risk = true` accepts that {SHARED_VOLUME_RISK}"
+        ))
+    } else {
+        OnePodAccess::Refused(format!(
+            "{why}. A Hub pod on SQLite starts only where one pod alone can mount its database \
+             (a claim of `ReadWriteOncePod`), or with `kubernetes.accept_shared_volume_risk = \
+             true`: {SHARED_VOLUME_RISK} ({})",
+            ErrorCode::StorageDatabaseUnsupported.as_str()
+        ))
+    }
+}
+
+/// Where this Hub runs, for the rule of C33 (e).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HubPlace {
+    /// On a host, or in a container outside a cluster: no rule.
+    NoPod,
+    /// The pod the variables of the downward API name.
+    Pod(openseat_exec::remote::succession::PodPlace),
+    /// In a cluster, but which pod is not known: why.
+    Unknown(String),
+}
+
+/// Where the Hub runs, from the variables of its pod (`place`) and the
+/// mark of a cluster that a pod carries whatever its manifest (`cluster`:
+/// the variable or the file that shows it, if any).
+pub fn hub_place(
+    place: Result<Option<openseat_exec::remote::succession::PodPlace>, String>,
+    cluster: Option<String>,
+) -> HubPlace {
+    use openseat_exec::remote::succession::{
+        POD_NAME_VARIABLE, POD_NAMESPACE_VARIABLE, POD_UID_VARIABLE,
+    };
+    match (place, cluster) {
+        (Ok(Some(own)), _) => HubPlace::Pod(own),
+        (Ok(None), None) => HubPlace::NoPod,
+        (Ok(None), Some(mark)) => HubPlace::Unknown(format!(
+            "this Hub runs in a pod of a Kubernetes cluster ({mark} is there), but \
+             {POD_NAMESPACE_VARIABLE}, {POD_NAME_VARIABLE} and {POD_UID_VARIABLE} are not set \
+             from the downward API, as the chart sets them: its pod and volume are not known"
+        )),
+        (Err(why), _) => HubPlace::Unknown(why),
+    }
+}
+
+/// The mark of a cluster on this process: its service's variable, or the
+/// token of a service account that the kubelet mounts.
+fn cluster_mark() -> Option<String> {
+    if std::env::var_os("KUBERNETES_SERVICE_HOST").is_some_and(|v| !v.is_empty()) {
+        return Some("KUBERNETES_SERVICE_HOST".to_owned());
+    }
+    service_account_token()
+        .exists()
+        .then(|| "the service account's token".to_owned())
+}
+
+/// The variable that puts the service account's token elsewhere, for the
+/// tests: a test runner that is itself a pod has the token, and the Hubs
+/// it starts must not take it for their own. Read only in builds for
+/// development and tests (`debug_assertions`, as `cargo test` builds the
+/// binary, or the feature `test-hooks`), never in a release build.
+pub const TOKEN_VARIABLE: &str = "OPENSEAT_TEST_SERVICE_ACCOUNT_TOKEN";
+
+/// Where the kubelet mounts a service account's token.
+fn service_account_token() -> std::path::PathBuf {
+    #[cfg(any(feature = "test-hooks", debug_assertions))]
+    if let Some(path) = std::env::var_os(TOKEN_VARIABLE) {
+        return path.into();
+    }
+    "/var/run/secrets/kubernetes.io/serviceaccount/token".into()
+}
+
+/// The database's path with its directory's symbolic links, `.` and `..`
+/// resolved, as the kernel opens it: what the mounts of the pod are
+/// matched against. The directory exists by the time a Hub opens it.
+pub fn canonical_database(database: &Path) -> Result<std::path::PathBuf, String> {
+    let (Some(dir), Some(name)) = (database.parent(), database.file_name()) else {
+        return Err(format!("{} names no file", database.display()));
+    };
+    let dir = dir.canonicalize().map_err(|e| {
+        format!(
+            "the directory of {} was not resolved: {e}",
+            database.display()
+        )
+    })?;
+    Ok(dir.join(name))
+}
+
+/// How the database file of this Hub, a pod of a cluster, is kept to its
+/// pod: `None` for a Hub that runs in no cluster. The cluster's API is
+/// asked again after each of `waits` while it does not answer.
+pub async fn one_pod_access(
+    database: &Path,
+    waits: &[Duration],
+) -> Option<openseat_exec::remote::succession::StateAccess> {
+    use openseat_exec::remote::succession::{
+        KubeHubPods, PodPlace, StateAccess, state_access_tried,
+    };
+    let own = match hub_place(PodPlace::from_environment(), cluster_mark()) {
+        HubPlace::NoPod => return None,
+        HubPlace::Pod(own) => own,
+        HubPlace::Unknown(why) => return Some(StateAccess::Unknown(why)),
+    };
+    let database = match canonical_database(database) {
+        Ok(path) => path,
+        Err(why) => return Some(StateAccess::Unknown(why)),
+    };
+    let Some(objects) = KubeHubPods::objects_in_cluster() else {
+        return Some(StateAccess::Unreached(
+            "no address or token of the API in this pod".to_owned(),
+        ));
+    };
+    Some(state_access_tried(objects.as_ref(), &own, &database, waits).await)
+}
+
+/// The start of a Hub on SQLite as a pod of a cluster (C33 (e)): refused
+/// where another pod could mount the database file, unless the
+/// configuration accepts the risk; a warning then.
+pub async fn sqlite_pod_start(database: &Path, accept_risk: bool) -> Result<(), String> {
+    let waits = openseat_exec::remote::succession::STATE_ACCESS_WAITS;
+    let Some(access) = one_pod_access(database, &waits).await else {
+        return Ok(());
+    };
+    match one_pod_rule(&access, accept_risk) {
+        OnePodAccess::Good(what) => {
+            tracing::info!("the database is kept to this pod: {what}");
+            Ok(())
+        }
+        OnePodAccess::Accepted(text) => {
+            tracing::warn!("{text}");
+            Ok(())
+        }
+        OnePodAccess::Refused(text) => Err(text),
+    }
+}
+
 // ---------------------------------------------------------------------
 // One Hub's use of the directory.
 
@@ -1799,6 +1972,110 @@ mod tests {
     use openseat_store::model::{HostMark, Release};
     use openseat_types::id::SpaceId;
     use std::collections::BTreeMap;
+
+    /// [C33 (e)] A Hub in a cluster without the variables of its pod is
+    /// not passed over: its volume is not known.
+    #[test]
+    fn a_hub_in_a_cluster_without_its_pods_variables_is_not_known() {
+        use openseat_exec::remote::succession::PodPlace;
+        let place = PodPlace {
+            namespace: "hub".into(),
+            name: "openseat-0".into(),
+            uid: "u1".into(),
+        };
+        // No pod, no cluster: a Hub on a host.
+        assert_eq!(hub_place(Ok(None), None), HubPlace::NoPod);
+        // The variables: the pod they name.
+        assert_eq!(
+            hub_place(
+                Ok(Some(place.clone())),
+                Some("KUBERNETES_SERVICE_HOST".into())
+            ),
+            HubPlace::Pod(place)
+        );
+        // A cluster's marks without the variables: a manifest outside the
+        // chart. Not known, and named.
+        for mark in ["KUBERNETES_SERVICE_HOST", "the service account's token"] {
+            let HubPlace::Unknown(why) = hub_place(Ok(None), Some(mark.into())) else {
+                panic!("{mark}: a Hub in a cluster is not passed over");
+            };
+            assert!(
+                why.contains(mark) && why.contains("OPENSEAT_POD_UID"),
+                "{why}"
+            );
+        }
+        // Variables set in part.
+        assert!(matches!(
+            hub_place(Err("OPENSEAT_POD_UID not set".into()), None),
+            HubPlace::Unknown(_)
+        ));
+    }
+
+    /// [C33 (e)] The database's path is judged as the kernel resolves it:
+    /// a symbolic link or `..` of its directory is resolved first.
+    #[test]
+    fn the_database_is_judged_by_its_canonical_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("state");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let want = real.join("hub.db");
+        assert_eq!(
+            canonical_database(&dir.path().join("link/hub.db")).unwrap(),
+            want
+        );
+        assert_eq!(
+            canonical_database(&dir.path().join("state/../state/hub.db")).unwrap(),
+            want
+        );
+        assert_eq!(
+            canonical_database(&dir.path().join("state/./hub.db")).unwrap(),
+            want
+        );
+        // A directory that is not there is not judged.
+        assert!(canonical_database(&dir.path().join("none/hub.db")).is_err());
+    }
+
+    /// [C33 (e), C81] A Hub pod on SQLite starts on a volume one pod
+    /// alone can mount; on any other, or one not shown, only with the
+    /// risk accepted, and the risk is named either way.
+    #[test]
+    fn a_hub_pod_on_sqlite_needs_one_pod_access_or_the_risk_accepted() {
+        use openseat_exec::remote::succession::StateAccess;
+        let one = StateAccess::OnePod("on a claim of `ReadWriteOncePod`".into());
+        for accept in [false, true] {
+            assert!(
+                matches!(one_pod_rule(&one, accept), OnePodAccess::Good(text) if text.contains("ReadWriteOncePod")),
+            );
+        }
+        for access in [
+            StateAccess::Shared("the claim `hub/state` of access `ReadWriteOnce`".into()),
+            StateAccess::Unknown("the claim `hub/state` was not read".into()),
+            StateAccess::Unreached("the claim `hub/state` was not read: timed out".into()),
+        ] {
+            let OnePodAccess::Refused(text) = one_pod_rule(&access, false) else {
+                panic!("{access:?} is refused without the flag");
+            };
+            assert!(text.contains("hub/state"), "{text}");
+            assert!(
+                text.contains("kubernetes.accept_shared_volume_risk = true"),
+                "{text}"
+            );
+            assert!(text.contains("two Hub pods"), "{text}");
+            assert!(text.contains("storage.database_unsupported"), "{text}");
+            if matches!(access, StateAccess::Unreached(_)) {
+                assert!(
+                    text.contains("the cluster's API was not reachable"),
+                    "{text}"
+                );
+            }
+            let OnePodAccess::Accepted(text) = one_pod_rule(&access, true) else {
+                panic!("{access:?} is accepted with the flag");
+            };
+            assert!(text.contains("hub/state"), "{text}");
+            assert!(text.contains("two Hub pods"), "{text}");
+        }
+    }
 
     /// [C144 L8] A part of the published value that does not parse is left
     /// out; the others are kept.

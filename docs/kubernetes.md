@@ -600,6 +600,139 @@ re-modes every file of every space. Content pods set no `fsGroup` at all.
 `hub.keys.existingSecret` names a secret. The shared volume holds no
 database.
 
+### The Hub's own volume
+
+The SQLite file's lock is the node's own: it keeps a second process of the
+same node from the file, and proves nothing about a pod on another node.
+What keeps a second Hub pod off the file is the access of the Hub's own
+claim (`state`). The chart asks for **`ReadWriteOncePod`** by default
+(`storage.state.accessMode`): the cluster lets one pod at a time mount the
+claim, on any node, so a replacement pod cannot start while the former one
+still holds the volume. Kubernetes enforces that access for CSI volumes,
+so it needs a CSI storage driver that supports it. What a storage that
+does not support it does varies: a driver that rejects the mode leaves
+the claim unbound and the Hub's pod `Pending`; another may bind it all
+the same. The Hub's own check at its start (below) reads the claim's
+access, not the driver's.
+
+Where the storage cannot give `ReadWriteOncePod`, choose `ReadWriteOnce`
+explicitly and accept the risk in the Hub's configuration:
+
+```yaml
+storage:
+  state:
+    accessMode: ReadWriteOnce
+hub:
+  extraConfig: |
+    [kubernetes]
+    accept_shared_volume_risk = true
+```
+
+`ReadWriteOnce` keeps a pod of another node off the volume, not a second
+pod of the same node: two Hub pods could then open one SQLite file. The
+epoch raised at every start keeps the agents from a former Hub, not the
+file, and keeping two Hubs off it is yours. The chart refuses to render
+`ReadWriteOnce` without `accept_shared_volume_risk = true` in the
+`[kubernetes]` table of `hub.extraConfig` (unless the `[database]` table
+there puts the database on PostgreSQL, where no SQLite file is on the
+volume), and refuses any other access.
+
+The Hub checks this itself at each start on SQLite, from its own
+container in its pod and the claim that holds the database (its path with
+symbolic links and `..` resolved), which the chart lets it read by name:
+it starts where one pod alone can mount the file (a claim of
+`ReadWriteOncePod`, the pod's own `emptyDir`, or the container's own file
+system); on any other volume, or where the claim could not be read, it
+refuses to start with
+[`storage.database_unsupported`](./troubleshooting.md#storagedatabase_unsupported)
+unless `accept_shared_volume_risk = true`, and then warns. `openseat-hub
+check` names the claim and its access, and the risk whether it is
+accepted or not (a problem when it is not). Several Hub replicas are for
+PostgreSQL. A Hub on PostgreSQL keeps no database on this volume and needs
+no flag for `ReadWriteOnce`.
+
+A Hub that finds the marks of a cluster (`KUBERNETES_SERVICE_HOST`, or a
+service account's token) without the variables of its pod
+(`OPENSEAT_POD_NAMESPACE`, `OPENSEAT_POD_NAME`, `OPENSEAT_POD_UID`, which
+the chart sets from the downward API) cannot know its volume, and is
+refused the same way: a manifest written outside the chart sets them, or
+accepts the risk. When the cluster's API does not answer, the start asks
+again for about 30 seconds before it refuses; `check` asks three times.
+
+#### Upgrading an installation whose claim is `ReadWriteOnce`
+
+A claim's access cannot be changed once it is made, nor the claim template
+of a StatefulSet. An installation made by an earlier chart, whose claim is
+`ReadWriteOnce`, is refused by `helm upgrade` with this chart's default,
+naming the access it was made with. That message needs the chart's look at
+the cluster: a client-side dry run (`helm template`, `helm upgrade
+--dry-run`, `helm diff`) and GitOps tools that render the chart without
+the cluster (Argo CD, Flux) do not see it, and the apply is then refused
+by the API with `updates to statefulset spec for fields other than ...
+are forbidden`. Either keep `ReadWriteOnce` with the risk accepted (on
+SQLite) as above, or move the database to a claim of `ReadWriteOncePod`.
+The move copies the volume twice; the old volume is kept until the Hub
+runs on the new one. `<ns>` is the Hub's namespace, `<fullname>` the
+chart's name for the release (the StatefulSet's name):
+
+1.  Stop the Hub, and wait for its pod to be gone:
+    `kubectl -n <ns> scale statefulset <fullname> --replicas=0`, then
+    `kubectl -n <ns> wait --for=delete pod/<fullname>-0 --timeout=5m`.
+2.  Keep the old volume whatever happens to its claim: find it with
+    `kubectl -n <ns> get pvc state-<fullname>-0 -o jsonpath='{.spec.volumeName}'`,
+    and set
+    `kubectl patch pv <volume> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'`.
+3.  Make a temporary claim `state-copy` of `ReadWriteOncePod` (the same
+    size and class), and copy the old claim into it with a pod that mounts
+    both and runs as the Hub's user, for example:
+
+    ```yaml
+    apiVersion: v1
+    kind: Pod
+    metadata: { name: state-copy }
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001        # hub.runAsUser
+        runAsGroup: 10001       # hub.runAsGroup
+        fsGroup: 99000          # content.volumeGroup
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: copy
+          image: <an image with sh and cp>
+          command: ["sh", "-c", "cp -a /from/. /to/ && ls -l /to"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: from, mountPath: /from, readOnly: true }
+            - { name: to, mountPath: /to }
+      volumes:
+        - name: from
+          persistentVolumeClaim: { claimName: state-<fullname>-0 }
+        - name: to
+          persistentVolumeClaim: { claimName: state-copy }
+    ```
+
+    Check its log (`hub.db` and, unless they are a secret, `keys/` are
+    there), then delete the pod.
+4.  Delete the StatefulSet and the old claim:
+    `kubectl -n <ns> delete statefulset <fullname>`, then
+    `kubectl -n <ns> delete pvc state-<fullname>-0` (its volume stays, by
+    step 2, as `Released`).
+5.  Make the claim `state-<fullname>-0` again, of `ReadWriteOncePod`,
+    with the labels the chart gives it
+    (`app.kubernetes.io/name`, `app.kubernetes.io/instance`,
+    `app.kubernetes.io/component: hub`), and copy `state-copy` into it
+    with the pod of step 3, its two claims swapped.
+6.  `helm upgrade` with this chart and `storage.state.accessMode` left at
+    `ReadWriteOncePod`: the StatefulSet is made again and its pod takes
+    the claim `state-<fullname>-0`. `openseat-hub check` then names the
+    claim's access `ReadWriteOncePod`.
+7.  Once the Hub serves as before, delete the claim `state-copy` and the
+    old volume of step 2.
+
 On the volume itself, files are group-writable by the volume's group
 (`content.volumeGroup`): what keeps spaces apart is that a pod has only its
 own directories mounted, and that the cluster refuses pods that mount more.
@@ -1507,9 +1640,9 @@ gone. Such a Hub is harmless, not stopped: its successor's epoch is higher,
 and from the successor's first contact on every agent refuses the earlier
 Hub and cuts the connections and relays it had open; on PostgreSQL its
 member is ended, so the database refuses its writes (on SQLite the
-file's lock keeps a second process on the same node from it; the
-chart's claim is `ReadWriteOnce`, which does not keep a pod on another
-node from it); and when it notices that it was
+file's lock keeps a second process on the same node from it, and the
+claim's access `ReadWriteOncePod` a second pod on any node; see
+[The Hub's own volume](#the-hubs-own-volume)); and when it notices that it was
 declared gone it tries to join again, finds the successor's pod there, and
 leaves. The claims of build user ids on the shared volume are the one
 thing the database's fence does not cover: a Hub changes them (takes,

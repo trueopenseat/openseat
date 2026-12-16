@@ -192,6 +192,13 @@ pub(crate) async fn open_as(
             // command is not refused: `db copy` must be able to leave.
             if settles {
                 crate::shared::sqlite_start(&layout.database())?;
+                // A Hub pod's file is kept to its pod by the cluster, or
+                // the configuration accepts the risk (stage 6, C33 (e)).
+                crate::shared::sqlite_pod_start(
+                    &layout.database(),
+                    config.kubernetes.accept_shared_volume_risk,
+                )
+                .await?;
             }
             refuse_moved(data_dir)?;
             let kept = read_kept(data_dir)?;

@@ -41,7 +41,7 @@ metadata:
   annotations:
     helm.sh/resource-policy: keep
 spec:
-  accessModes: ["ReadWriteOnce"]
+  accessModes: [{{ .Values.storage.state.accessMode | quote }}]
   {{- if .Values.storage.state.storageClassName }}
   storageClassName: {{ .Values.storage.state.storageClassName | quote }}
   {{- end }}

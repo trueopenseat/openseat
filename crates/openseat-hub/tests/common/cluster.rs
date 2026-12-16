@@ -1116,6 +1116,7 @@ impl Node {
     }
 
     fn with_env(&self, command: &mut Command) {
+        outside_a_cluster(command);
         // The harness has only the process backend, which has no moving
         // deadline: a space on one node would be refused on it (C141(1)).
         // The tests of the holder's logic allow it; a test of the refusal
@@ -1706,4 +1707,18 @@ fn signal_all(targets: &[Process], signal_to_send: Signal) {
     for process in targets {
         process.signal(signal_to_send);
     }
+}
+
+/// Keeps a Hub started by a test from taking the test runner's own pod,
+/// when the runner is one, for its own (stage 6, C33 (e)): without the
+/// cluster's variables, and with the service account's token pointed at
+/// a file that is not there. A test of that rule sets them again.
+pub(crate) fn outside_a_cluster(command: &mut Command) -> &mut Command {
+    command
+        .env_remove("KUBERNETES_SERVICE_HOST")
+        .env_remove("KUBERNETES_SERVICE_PORT")
+        .env(
+            "OPENSEAT_TEST_SERVICE_ACCOUNT_TOKEN",
+            "/nonexistent/openseat-test-service-account-token",
+        )
 }

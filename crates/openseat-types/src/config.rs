@@ -1576,6 +1576,24 @@ impl ClusterConfig {
     }
 }
 
+/// The `[kubernetes]` table (stage 6): the Hub as a pod of a cluster.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KubernetesConfig {
+    /// A Hub on SQLite in a pod whose database file is on a volume that
+    /// more than one pod could mount (a claim without `ReadWriteOncePod`)
+    /// starts only with this set (stage 6, C33 (e), C81): two Hub pods
+    /// could then open one SQLite file, and keeping them from it is the
+    /// operator's. No effect on PostgreSQL or outside a pod.
+    pub accept_shared_volume_risk: bool,
+}
+
+impl KubernetesConfig {
+    fn is_default(&self) -> bool {
+        *self == KubernetesConfig::default()
+    }
+}
+
 /// Refuses, in the file as written, any key of `[cluster]` with SQLite:
 /// an installation on SQLite has one node. A default cannot be told apart
 /// from an absent key once the file is read.
@@ -2549,6 +2567,10 @@ pub struct HubConfig {
     /// Only with PostgreSQL. Not written out at its defaults.
     #[serde(skip_serializing_if = "ClusterConfig::is_default")]
     pub cluster: ClusterConfig,
+    /// The Hub as a pod of a Kubernetes cluster (stage 6). Not written out
+    /// at its defaults.
+    #[serde(skip_serializing_if = "KubernetesConfig::is_default")]
+    pub kubernetes: KubernetesConfig,
 }
 
 fn node_is_unnamed(node: &NodeConfig) -> bool {
@@ -2587,6 +2609,7 @@ impl Default for HubConfig {
             database: DatabaseConfig::default(),
             node: NodeConfig::default(),
             cluster: ClusterConfig::default(),
+            kubernetes: KubernetesConfig::default(),
         }
     }
 }
@@ -8517,6 +8540,22 @@ mod database_tests {
         config.cluster.run_grace = Duration::from_secs(600);
         let message = config.validate().unwrap_err().message;
         assert!(message.contains("cluster.run_grace"), "{message}");
+    }
+
+    #[test]
+    fn the_kubernetes_table_takes_the_risk_of_a_shared_volume_only_when_asked() {
+        // Off without the table, and not written out at its default.
+        let config = HubConfig::parse(BASE).unwrap();
+        assert!(!config.kubernetes.accept_shared_volume_risk);
+        assert!(!toml::to_string(&config).unwrap().contains("[kubernetes]"));
+        let config = HubConfig::parse(&format!(
+            "{BASE}[kubernetes]\naccept_shared_volume_risk = true\n"
+        ))
+        .unwrap();
+        assert!(config.kubernetes.accept_shared_volume_risk);
+        // An unknown key of the table is refused, naming it.
+        let message = message(&format!("{BASE}[kubernetes]\naccept_risk = true\n"));
+        assert!(message.contains("accept_risk"), "{message}");
     }
 
     #[test]
