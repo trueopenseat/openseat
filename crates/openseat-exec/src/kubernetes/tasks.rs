@@ -749,10 +749,14 @@ impl Ctx<'_> {
     /// The claims of this backend's build ids.
     pub(super) fn claims(&self) -> &super::uids::UidClaims {
         let claims = self.work.claims.get_or_init(|| {
-            Arc::new(super::uids::UidClaims::new(
+            let claims = super::uids::UidClaims::new(
                 self.layout.data_dir().join(super::build::RECORDS_DIR),
                 self.work.build_uids,
-            ))
+            );
+            // Made here only for a backend without an examiner: the
+            // tests' host pods, a Hub's (6.3-A, C71 (2)).
+            claims.keeps_lock();
+            Arc::new(claims)
         });
         // Changes follow this member's hold (piece 6.1-G); set once.
         claims.fence_by(self.remote.holders().clone());
@@ -1307,8 +1311,9 @@ impl Ctx<'_> {
         for uid in writers {
             // A build's id that the caller does not hold is taken for
             // this pod, or left alone while another build holds it. It
-            // is held, and its claim kept fresh, until the pod is shown
-            // gone (6.3-A, C71 (2)): no process frees it meanwhile.
+            // is held, and its claim kept fresh, while the pod is made
+            // and run, up to the look below (6.3-A, C71 (2)): no process
+            // frees it meanwhile, also before the pod is listed.
             let claimed = Some(uid) != writer && self.claims_ids() && self.claims().contains(uid);
             let mut emptying = None;
             if claimed {
@@ -1364,7 +1369,11 @@ impl Ctx<'_> {
                 }
             }
             // Given back only when no pod runs as it; otherwise the
-            // housekeeping gives it back.
+            // housekeeping gives it back. The hold ends here either way,
+            // which is safe: every give, this process's housekeeping and
+            // another's alike, needs a complete list that shows no pod
+            // running as the id (C18), and another process's waits besides
+            // until the claim is 15 minutes old.
             if let Some(held) = emptying.take()
                 && matches!(self.uid_unused(uid).await, Ok(true))
             {
