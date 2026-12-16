@@ -189,6 +189,10 @@ pub struct Pod {
     pub agent_running: bool,
     /// The application container's end, once it has ended.
     pub terminated: Option<Terminated>,
+    /// When the application's container started, as the cluster reports
+    /// it (`startedAt` of its running or terminated state): a run's time
+    /// limit is counted from it on the Hub's clock (C31).
+    pub app_started_ms: Option<i64>,
     /// The pod as admitted.
     pub shape: PodShape,
     /// Why the cluster has not started it, if it says (a pending pod).

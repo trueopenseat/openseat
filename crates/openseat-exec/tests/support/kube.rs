@@ -139,6 +139,7 @@ pub fn plan(kind: PodKind) -> PodPlan {
             cpu_millis: 500,
             mounts,
             proxy_port: (kind == PodKind::Build).then_some(3128),
+            active_deadline_seconds: None,
         })),
     }
 }

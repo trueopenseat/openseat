@@ -10,9 +10,8 @@
 //! the answer of every method of the trait (§1, C24). None is left to a
 //! default.
 //!
-//! What later pieces build answers `Unsupported` here, with the piece in
-//! the message: environments as build pods and the spaces' directories
-//! (6.1-D3), runs (6.2-A). The probes of the protections and the images'
+//! Builds and the spaces' directories are `tasks` and `build` (6.1-D3),
+//! runs are `runs` (6.2-A). The probes of the protections and the images'
 //! check pods are in `protect`, `probes` and `images`: until `establish`
 //! has run every protection but `survives_hub_restart` is `Pending`. A
 //! pending protection does not stop a start (the set of backends refuses
@@ -126,13 +125,6 @@ fn refusal(why: &str, detail: impl std::fmt::Display) -> Error {
     mark_not_started(Error::new(
         crate::remote::machine::reason_code(why),
         format!("{why}: {detail}"),
-    ))
-}
-
-/// What a method of a later piece answers until that piece is built.
-fn not_yet(what: &str, piece: &str) -> Error {
-    unsupported_here(format!(
-        "the `kubernetes` kind does not {what} yet (piece {piece})"
     ))
 }
 
@@ -432,6 +424,7 @@ impl OnCluster {
             cpu_millis: ((spec.limits.cpu * 1000.0).ceil() as u64).max(1),
             mounts,
             proxy_port: None,
+            active_deadline_seconds: None,
         };
         Ok(PodPlan {
             name: String::new(),
@@ -808,17 +801,6 @@ impl KubernetesBackend {
     }
 }
 
-/// `$inner.$call` where the pods are host processes; the refusal of a
-/// later piece on a cluster.
-macro_rules! later {
-    ($self:ident, $what:literal, $piece:literal, |$inner:ident| $call:expr) => {{
-        if let Some($inner) = $self.stand_in() {
-            return $call;
-        }
-        Err(not_yet($what, $piece))
-    }};
-}
-
 impl Backend for KubernetesBackend {
     fn capabilities(&self) -> Capabilities {
         self.declared()
@@ -869,23 +851,22 @@ impl Backend for KubernetesBackend {
         self.tasks().remove_space(space).await
     }
     async fn start_run(&self, spec: RunSpec) -> Result<RunRef> {
-        later!(self, "start runs", "6.2-A", |inner| inner
-            .start_run(spec)
-            .await)
+        // A run runs content, as an instance does, and is refused while
+        // the protections are not established.
+        if let Some(refused) = self.not_established() {
+            return Err(refused);
+        }
+        self.tasks().start_run(spec).await
     }
     async fn run_status(&self, run: &RunRef) -> Result<RunStatus> {
-        later!(self, "have runs", "6.2-A", |inner| inner
-            .run_status(run)
-            .await)
+        self.tasks().run_status(run).await
     }
     async fn run_was_started(&self, run: &RunRef) -> Option<bool> {
-        if let Some(inner) = self.stand_in() {
-            return inner.run_was_started(run).await;
-        }
-        // No run is ever started here before piece 6.2-A.
-        Some(false)
+        self.tasks().run_was_started(run).await
     }
     fn start_record_lasts(&self) -> bool {
+        // The row lasts: it is written before the pod is asked for, and
+        // kept until the closed rows are deleted.
         true
     }
     fn runtime_refusal(&self) -> Option<String> {
@@ -898,20 +879,14 @@ impl Backend for KubernetesBackend {
         false
     }
     async fn stop_run(&self, run: &RunRef, grace: Duration) -> Result<()> {
-        later!(self, "have runs", "6.2-A", |inner| inner
-            .stop_run(run, grace)
-            .await)
+        self.tasks().stop_run(run, grace).await
     }
     async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
-        later!(self, "have runs", "6.2-A", |inner| inner
-            .finish_run(run, keep_output)
-            .await)
+        self.tasks().finish_run(run, keep_output).await
     }
     async fn remove_run(&self, run: &RunRef) -> Result<()> {
         self.relays.close(&run.instance_id);
-        later!(self, "have runs", "6.2-A", |inner| inner
-            .remove_run(run)
-            .await)
+        self.tasks().remove_run(run).await
     }
     async fn hub_socket_dir(
         &self,
@@ -1579,34 +1554,39 @@ mod tests {
         assert_eq!(backend.run_was_started(&run).await, Some(false));
     }
 
-    /// M1 (review of 6.1-H): `survives_hub_restart` is derived for runs
-    /// (and builds) only while this kind makes no pod for a run. Piece
-    /// 6.2-A, which makes run pods, fails here and must look again at
-    /// [`super::super::protect::RUNS_WOULD_BE`] and the column (C36).
+    /// M1 (review of 6.1-H), stated again by piece 6.2-A (C36, C73 (2)):
+    /// this kind makes a pod for each attempt of a run, and
+    /// `survives_hub_restart` stays derived for runs, from a sentence
+    /// that says what holds of a run's pod: a Hub that starts anew takes
+    /// the run over. Runs are answered from the rows, not refused.
     #[tokio::test]
-    async fn runs_are_derived_only_while_the_kind_makes_no_run_pod() {
+    async fn runs_are_derived_from_run_pods_that_a_new_hub_takes_over() {
         let dir = tempfile::tempdir().unwrap();
         let (backend, _cluster, _layout, _spec) = planned_on(dir.path());
         let run = RunRef {
             run_id: openseat_types::id::RunId::new(),
             instance_id: InstanceId::new(),
         };
-        let refused = backend.run_status(&run).await.unwrap_err();
-        assert!(
-            refused.message.contains("piece 6.2-A"),
-            "this kind has runs now: revisit the runs column of \
-             survives_hub_restart (protect::RUNS_WOULD_BE): {refused}"
+        assert_eq!(
+            backend.run_status(&run).await.unwrap(),
+            RunStatus::Lost,
+            "a run the rows do not know is lost, not refused"
         );
         assert_eq!(backend.run_was_started(&run).await, Some(false));
+        assert!(backend.start_record_lasts());
         let caps = backend.capabilities();
+        assert!(!caps.moving_deadline, "no moving deadline before 6.3-B");
         let report = caps
             .report(Protection::SurvivesHubRestart)
             .expect("the column");
         match &report.runs {
-            Established::Derived { from } => assert!(
-                from.contains("makes no pod for a run yet"),
-                "the sentence no longer says no run pod is made: {from}"
-            ),
+            Established::Derived { from } => {
+                assert!(
+                    from.contains("takes the run over") && from.contains("may_still_run"),
+                    "the sentence says what holds of a run's pod: {from}"
+                );
+                assert!(!from.contains("makes no pod"), "{from}");
+            }
             other => panic!("{other:?}"),
         }
     }

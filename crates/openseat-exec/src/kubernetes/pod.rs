@@ -314,6 +314,10 @@ pub struct Content {
     pub mounts: Vec<Mount>,
     /// A build's package proxy: the port the agent offers on loopback.
     pub proxy_port: Option<u16>,
+    /// A run's backstop (C31, C36, C59): `activeDeadlineSeconds`, which
+    /// the cluster counts from the kubelet's acceptance of the pod. The
+    /// Hub's own clock is the rule; this ends a run whose Hub is gone.
+    pub active_deadline_seconds: Option<u64>,
 }
 
 /// Where the programs are in the agent's image, and how the first
@@ -880,6 +884,9 @@ pub fn build(settings: &Settings, plan: &PodPlan) -> Result<Value, PlanError> {
     }
     spec.insert("nodeSelector".to_owned(), json!(selector));
     spec.insert("restartPolicy".to_owned(), json!("Never"));
+    if let Some(seconds) = content.active_deadline_seconds {
+        spec.insert("activeDeadlineSeconds".to_owned(), json!(seconds.max(1)));
+    }
     spec.insert("automountServiceAccountToken".to_owned(), json!(false));
     spec.insert("enableServiceLinks".to_owned(), json!(false));
     spec.insert(

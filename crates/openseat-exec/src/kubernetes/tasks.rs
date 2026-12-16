@@ -116,7 +116,7 @@ const WRITERS_MOST: usize = 4;
 /// How often a pod's end is looked for.
 const LOOK_EVERY: Duration = Duration::from_millis(200);
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -230,6 +230,9 @@ impl Drop for Removing {
 pub enum Crash {
     /// A build's user id is claimed, and its note is not written.
     AfterUidClaimed,
+    /// A run's output was finished and moved aside (`left`), and not yet
+    /// copied for the Hub.
+    AfterOutputAside,
 }
 
 /// What a test does at a point of the finishing, with the pod and the
@@ -269,6 +272,12 @@ pub struct Work {
     /// Where the pods are host processes: the agent's program, which is a
     /// maintenance pod's command.
     pub(super) host_agent: Option<PathBuf>,
+    /// The largest output a run hands over (`limits.output_size` and
+    /// `limits.output_files`; piece 6.2-A).
+    pub(super) output_limits: crate::runs::OutputLimits,
+    /// The runs whose log this process brings to the run's log file, one
+    /// copy at a time for each.
+    pub(super) run_logs: Mutex<HashMap<openseat_types::id::RunId, Arc<tokio::sync::Mutex<()>>>>,
     /// The tests' stand-in for a writer that took the group's rights
     /// away: a removal of one of these paths is answered as denied for as
     /// long as the directory holds anything.
@@ -312,6 +321,8 @@ impl Work {
             live: Mutex::default(),
             strays: Mutex::default(),
             host_agent: None,
+            output_limits: crate::runs::OutputLimits::default(),
+            run_logs: Mutex::default(),
             #[cfg(any(test, feature = "host-pod"))]
             deny_full: Mutex::default(),
             #[cfg(feature = "host-pod")]
@@ -338,6 +349,13 @@ impl Work {
     #[must_use]
     pub fn with_rooms(mut self, rooms: PodRooms) -> Work {
         self.rooms = rooms;
+        self
+    }
+
+    /// The same, handing over a run's output within `limits`.
+    #[must_use]
+    pub fn with_output_limits(mut self, limits: crate::runs::OutputLimits) -> Work {
+        self.output_limits = limits;
         self
     }
 
@@ -566,8 +584,25 @@ pub struct Task {
     pub memory_bytes: u64,
     pub cpu_millis: u64,
     pub proxy_port: Option<u16>,
+    /// What a run's pod has beside (piece 6.2-A); `None` for the pods of
+    /// builds and maintenance.
+    pub run: Option<RunPart>,
     /// What it is for, in its row and its annotation.
     pub purpose: String,
+}
+
+/// What a run's pod is beside a task: the attempt's run, its version,
+/// its network, and its backstop (C36, C59).
+#[derive(Clone, Debug)]
+pub struct RunPart {
+    pub run_id: openseat_types::id::RunId,
+    pub version: VersionId,
+    pub network_open: bool,
+    /// `activeDeadlineSeconds`: the run's time limit, the start timeout
+    /// and a minute.
+    pub active_deadline_seconds: u64,
+    /// The pod's runtime directory, where pods are host processes.
+    pub run_dir: PathBuf,
 }
 
 /// A pod of this piece that a call of this process started. While it is
@@ -752,6 +787,9 @@ impl Ctx<'_> {
             if let Some(dir) = &task.log_dir {
                 plan.log_dir.clone_from(dir);
             }
+            if let Some(run) = &task.run {
+                plan.run_dir.clone_from(&run.run_dir);
+            }
             if self.names_only(task.uid) {
                 plan.uid = task.uid;
                 plan.shape.uid = task.uid;
@@ -798,8 +836,12 @@ impl Ctx<'_> {
         let content = Content {
             kind: task.kind,
             space: task.space.to_string(),
-            version: String::new(),
-            network_open: false,
+            version: task
+                .run
+                .as_ref()
+                .map(|r| r.version.to_string())
+                .unwrap_or_default(),
+            network_open: task.run.as_ref().is_some_and(|r| r.network_open),
             spec_hash: task.purpose.clone(),
             image: if task.image.is_empty() {
                 settings.agent_image.clone()
@@ -810,6 +852,7 @@ impl Ctx<'_> {
             cpu_millis: task.cpu_millis.max(1),
             mounts: task.mounts.clone(),
             proxy_port: task.proxy_port,
+            active_deadline_seconds: task.run.as_ref().map(|r| r.active_deadline_seconds),
         };
         let mut expected = Expected {
             uid: Some(task.uid),
@@ -848,7 +891,10 @@ impl Ctx<'_> {
             workdir: task.workdir.clone(),
             app_socket: self.layout.instance_socket(id),
             hub_socket: None,
-            run_dir: self.layout.instance_run_dir(id),
+            run_dir: task
+                .run
+                .as_ref()
+                .map_or_else(|| self.layout.instance_run_dir(id), |r| r.run_dir.clone()),
             log_dir: task.log_dir.clone().unwrap_or_default(),
             shape: PodShape {
                 containers: Vec::new(),
@@ -881,6 +927,7 @@ impl Ctx<'_> {
         }
         let kind = match task.kind {
             PodKind::Build => RemoteKind::Build,
+            PodKind::Run => RemoteKind::Run,
             _ => RemoteKind::Maintenance,
         };
         let spec = spec_of(&id, task);
@@ -901,9 +948,15 @@ impl Ctx<'_> {
         {
             return Err(at_capacity(&format!("a {} pod", task.kind.label())));
         }
-        match self.remote.start_as(kind, &spec, plan).await {
+        let run_id = task.run.as_ref().map(|r| r.run_id);
+        match self.remote.start_with_run(kind, run_id, &spec, plan).await {
             Ok(()) => Ok(held),
             Err(mut error) => {
+                // A test's crash: the Hub is gone, and cleans nothing up.
+                #[cfg(feature = "host-pod")]
+                if self.remote.has_crashed() {
+                    return Err(error);
+                }
                 // Whatever the start left is the machine's to end.
                 let _ = self.remote.stop(&id, Duration::ZERO).await;
                 if matches!(self.remote.shown_gone(&id).await, Ok(true)) {
@@ -1142,6 +1195,7 @@ impl Ctx<'_> {
             memory_bytes: MAINTENANCE_MEMORY,
             cpu_millis: MAINTENANCE_CPU_MILLIS,
             proxy_port: None,
+            run: None,
             purpose: "maintenance".to_owned(),
         };
         let pod = match tokio::time::timeout_at(until, self.start_with(id.clone(), &task, covered))
@@ -1467,10 +1521,11 @@ impl Ctx<'_> {
 /// The machine's part of a task: who it is for, and what is pushed to
 /// it.
 fn spec_of(id: &InstanceId, task: &Task) -> InstanceSpec {
+    let version = task.run.as_ref().map_or_else(VersionId::new, |r| r.version);
     InstanceSpec {
         instance_id: id.clone(),
         space_id: task.space,
-        version_id: VersionId::new(),
+        version_id: version,
         command: task.command.clone(),
         env: task.env.clone(),
         workdir: task.workdir.clone(),
@@ -1483,11 +1538,15 @@ fn spec_of(id: &InstanceId, task: &Task) -> InstanceSpec {
             memory: ByteSize::from_bytes(task.memory_bytes),
             pids: 0,
         },
-        network: Network::Deny,
+        network: if task.run.as_ref().is_some_and(|r| r.network_open) {
+            Network::Allow
+        } else {
+            Network::Deny
+        },
         metadata: InstanceMetadata {
             instance_id: id.clone(),
             space_id: task.space,
-            version_id: VersionId::new(),
+            version_id: version,
             spec_hash: task.purpose.clone(),
             started_at: now_ms(),
             user_id: None,
@@ -1584,6 +1643,7 @@ pub(super) async fn check_planned_pods(
         memory_bytes: 1 << 30,
         cpu_millis: 500,
         proxy_port: Some(3128),
+        run: None,
         purpose: "build b".to_owned(),
     };
     let (pod, plan) = pod_of(&id, &build);
@@ -1628,6 +1688,7 @@ pub(super) async fn check_planned_pods(
         memory_bytes: MAINTENANCE_MEMORY,
         cpu_millis: MAINTENANCE_CPU_MILLIS,
         proxy_port: None,
+        run: None,
         purpose: "maintenance".to_owned(),
     };
     let id = InstanceId::new();

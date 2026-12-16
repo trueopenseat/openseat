@@ -182,12 +182,30 @@ pub fn chmod_entry(
     )
 }
 
+/// How far [`beneath`] goes: the limits' entries and levels, applied
+/// while it walks, so that a tree over them is refused before it is
+/// walked (or changed) further than they allow.
+struct Bound {
+    limits: Limits,
+    seen: u64,
+}
+
+impl Bound {
+    fn of(limits: Limits) -> Bound {
+        Bound { limits, seen: 0 }
+    }
+}
+
 /// Calls `each` for every entry beneath `dir` with the directory that
 /// holds it, its name and what `statat` saw of it, a directory before
 /// what it holds when `each` answers `true` for it. No link is followed.
+/// An entry deeper than the limits allow, or one more than they allow,
+/// is refused as the walk of [`walk::check`] refuses it, before `each`
+/// sees it.
 fn beneath(
     dir: BorrowedFd<'_>,
     depth: u32,
+    bound: &mut Bound,
     each: &mut dyn FnMut(BorrowedFd<'_>, &OsStr, &rustix::fs::Stat) -> Result<bool, Refusal>,
 ) -> Result<(), Refusal> {
     use std::os::unix::ffi::OsStrExt;
@@ -207,6 +225,24 @@ fn beneath(
             continue;
         }
         let name = OsStr::from_bytes(name);
+        let shown = || crate::names::show(crate::names::os(name));
+        if depth > bound.limits.depth() {
+            return Err(Refusal::new(
+                shown(),
+                format!("is deeper than the {} levels allowed", bound.limits.depth()),
+            ));
+        }
+        if bound.seen >= bound.limits.max_entries {
+            return Err(Refusal::new(
+                shown(),
+                format!(
+                    "is one entry more than the {} allowed",
+                    bound.limits.max_entries
+                ),
+            )
+            .of(RefusalKind::Limit));
+        }
+        bound.seen += 1;
         let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
             Err(rustix::io::Errno::NOENT) => continue,
@@ -226,7 +262,7 @@ fn beneath(
             Mode::empty(),
         )
         .map_err(|e| refused("cannot be opened", name, e))?;
-        beneath(child.as_fd(), depth + 1, each)?;
+        beneath(child.as_fd(), depth + 1, bound, each)?;
     }
     Ok(())
 }
@@ -274,7 +310,7 @@ pub fn finish_shared(
             .of(RefusalKind::Io)
         })?;
     }
-    beneath(tree, 1, &mut |dir, name, stat| {
+    beneath(tree, 1, &mut Bound::of(limits), &mut |dir, name, stat| {
         if !is_dir(stat) {
             return Ok(false);
         }
@@ -285,7 +321,7 @@ pub fn finish_shared(
         Ok(true)
     })?;
     let summary = walk::check(tree, limits)?;
-    beneath(tree, 1, &mut |dir, name, stat| {
+    beneath(tree, 1, &mut Bound::of(limits), &mut |dir, name, stat| {
         if is_dir(stat) {
             return Ok(true);
         }
@@ -306,6 +342,60 @@ pub fn finish_shared(
         summary,
         files: Vec::new(),
     })
+}
+
+/// Finishes a run's output on a shared volume (stage 6, §5, C30): the
+/// tree whose top is open as `tree`, the run's output directory, which
+/// the Hub made and this process, the run's user, has mounted.
+///
+/// As [`finish_shared`] does for an environment, the tree is made the
+/// group's to read and to remove, and nothing is given away: every
+/// directory beneath the top gets [`SHARED_DIR_MODE`] (no set-group-id
+/// bit, which the tree rules refuse), the tree is checked by stage 2a's
+/// rules and limits and its regular files are listed with their sizes
+/// ([`walk::list_files`]); a symbolic link in it is refused, as the
+/// Hub refuses one in its copy; and then every regular file loses its write
+/// bits and gains the group's read bit. The Hub copies the tree out
+/// itself and compares what it read with the list. A tree that is
+/// refused is left as it is; the Hub removes it.
+pub fn finish_run_shared(tree: BorrowedFd<'_>, limits: Limits) -> Result<Done, Refusal> {
+    beneath(tree, 1, &mut Bound::of(limits), &mut |dir, name, stat| {
+        // An output holds files and directories only: the Hub refuses a
+        // link in its copy, and it is refused here first, by its name.
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_symlink() {
+            return Err(Refusal::new(
+                crate::names::show(crate::names::os(name)),
+                "is a symbolic link, which an output may not hold",
+            ));
+        }
+        if !is_dir(stat) {
+            return Ok(false);
+        }
+        if stat.st_mode & 0o7777 != SHARED_DIR_MODE {
+            chmod_entry(dir, name, stat, SHARED_DIR_MODE)
+                .map_err(|e| refused("cannot be given the directory's mode", name, e))?;
+        }
+        Ok(true)
+    })?;
+    let (summary, files) = walk::list_files(tree, limits)?;
+    beneath(tree, 1, &mut Bound::of(limits), &mut |dir, name, stat| {
+        if is_dir(stat) {
+            return Ok(true);
+        }
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() {
+            let mode = if stat.st_mode & 0o100 == 0 {
+                0o440
+            } else {
+                0o550
+            };
+            if stat.st_mode & 0o7777 != mode {
+                chmod_entry(dir, name, stat, mode)
+                    .map_err(|e| refused("cannot be made read-only", name, e))?;
+            }
+        }
+        Ok(false)
+    })?;
+    Ok(Done { summary, files })
 }
 
 /// The word that tells what a refusal is, for the answer of `finish`
@@ -357,6 +447,148 @@ mod tests {
         std::fs::write(out.join("sub/deep/c"), b"").unwrap();
         symlink("a.txt", out.join("link")).unwrap();
         dir
+    }
+
+    /// How many directories beneath `top` have the shared directory
+    /// mode.
+    fn shared_dirs(top: &Path) -> usize {
+        let mut found = 0;
+        let mut todo = vec![top.to_path_buf()];
+        while let Some(dir) = todo.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+                if meta.is_dir() {
+                    if meta.permissions().mode() & 0o7777 == SHARED_DIR_MODE {
+                        found += 1;
+                    }
+                    todo.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    /// L2: the limits' entries and levels bound the walk that gives the
+    /// directories their mode, for a run's output and an environment
+    /// alike: a tree over them is refused, and what lies beyond the
+    /// bound is not changed.
+    #[test]
+    fn a_tree_over_the_bound_is_refused_before_it_is_changed_beyond_it() {
+        let wide = |dir: &Path| {
+            for n in 0..8 {
+                let d = dir.join(format!("d{n}"));
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        };
+        let deep = |dir: &Path| {
+            let mut d = dir.to_path_buf();
+            for n in 0..6 {
+                d = d.join(format!("l{n}"));
+                std::fs::create_dir(&d).unwrap();
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        };
+        let few = Limits {
+            max_bytes: 1 << 20,
+            max_entries: 3,
+            max_depth: 32,
+        };
+        let shallow = Limits {
+            max_bytes: 1 << 20,
+            max_entries: 1000,
+            max_depth: 2,
+        };
+        for env in [false, true] {
+            let finish = |top: &Path, limits: Limits| {
+                let fd = open_tree(top).unwrap();
+                if env {
+                    finish_shared(fd.as_fd(), &[], limits)
+                } else {
+                    finish_run_shared(fd.as_fd(), limits)
+                }
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let top = dir.path().join("wide");
+            std::fs::create_dir(&top).unwrap();
+            wide(&top);
+            let refusal = finish(&top, few).unwrap_err();
+            assert_eq!(refusal.kind, RefusalKind::Limit, "{refusal}");
+            assert!(shared_dirs(&top) <= 3, "env {env}: {}", shared_dirs(&top));
+            let top = dir.path().join("deep");
+            std::fs::create_dir(&top).unwrap();
+            deep(&top);
+            let refusal = finish(&top, shallow).unwrap_err();
+            assert!(refusal.to_string().contains("deeper"), "{refusal}");
+            assert!(shared_dirs(&top) <= 2, "env {env}: {}", shared_dirs(&top));
+        }
+    }
+
+    #[test]
+    fn a_link_in_a_shared_run_output_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("index.html"), b"<p>hi</p>\n").unwrap();
+        std::os::unix::fs::symlink("/", out.join("root")).unwrap();
+        let top = open_tree(&out).unwrap();
+        let refusal = finish_run_shared(top.as_fd(), LIMITS).unwrap_err();
+        assert_eq!(refusal.kind, RefusalKind::Content);
+        assert!(
+            refusal.reason.contains("symbolic link"),
+            "{}",
+            refusal.reason
+        );
+    }
+
+    /// A run's output on a shared volume: directories the group's to
+    /// enter and remove, files the group's to read and nobody's to
+    /// write, the files listed with their sizes; a link in it is refused
+    /// naming it, and nothing a link points to is changed.
+    #[test]
+    fn a_shared_run_output_is_listed_and_made_the_groups_to_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        std::fs::write(out.join("index.html"), b"<p>hi</p>\n").unwrap();
+        std::fs::write(out.join("sub/run.sh"), b"#!/bin/sh\n").unwrap();
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        mode(&out.join("sub/run.sh"), 0o700);
+        mode(&out.join("index.html"), 0o600);
+        mode(&out.join("sub"), 0o2700);
+        let top = open_tree(&out).unwrap();
+        let done = finish_run_shared(top.as_fd(), LIMITS).unwrap();
+        let mut files = done.files.clone();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            files,
+            vec![
+                FileEntry {
+                    path: "index.html".to_owned(),
+                    size: 10
+                },
+                FileEntry {
+                    path: "sub/run.sh".to_owned(),
+                    size: 10
+                },
+            ]
+        );
+        assert_eq!((done.summary.files, done.summary.bytes), (2, 20));
+        let got = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(got(&out.join("sub")), 0o770);
+        assert_eq!(got(&out.join("index.html")), 0o440);
+        assert_eq!(got(&out.join("sub/run.sh")), 0o550);
+
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"x").unwrap();
+        mode(&victim, 0o600);
+        symlink(&victim, out.join("qx-link")).unwrap();
+        let refusal = finish_run_shared(top.as_fd(), LIMITS).unwrap_err();
+        assert!(refusal.to_string().contains("qx-link"), "{refusal}");
+        assert_eq!(refusal.kind, RefusalKind::Content);
+        assert_eq!(got(&victim), 0o600, "what a link points to is not changed");
     }
 
     fn run(dir: &Path, limits: Limits) -> Result<Done, Refusal> {

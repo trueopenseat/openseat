@@ -2348,3 +2348,22 @@ exit 0
         assert!(!run(name).status.success(), "{name}");
     }
 }
+
+#[test]
+fn only_a_run_pod_with_a_backstop_has_an_active_deadline() {
+    let service = build(&settings(), &plan(PodKind::Service)).unwrap();
+    assert!(service["spec"].get("activeDeadlineSeconds").is_none());
+    let mut run = plan(PodKind::Run);
+    let none = build(&settings(), &run).unwrap();
+    assert!(none["spec"].get("activeDeadlineSeconds").is_none());
+    let mut content = (**run.content.as_ref().unwrap()).clone();
+    content.active_deadline_seconds = Some(3_720);
+    run.content = Some(Arc::new(content.clone()));
+    let pod = build(&settings(), &run).unwrap();
+    assert_eq!(pod["spec"]["activeDeadlineSeconds"], 3_720);
+    // A cluster refuses zero: the field must be positive.
+    content.active_deadline_seconds = Some(0);
+    run.content = Some(Arc::new(content));
+    let pod = build(&settings(), &run).unwrap();
+    assert_eq!(pod["spec"]["activeDeadlineSeconds"], 1);
+}

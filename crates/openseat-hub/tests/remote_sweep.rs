@@ -59,6 +59,7 @@ fn pod(name: &str, uid: &str) -> Pod {
         address: None,
         agent_running: true,
         terminated: None,
+        app_started_ms: None,
         shape: PodShape {
             containers: Vec::new(),
             volumes: Vec::new(),

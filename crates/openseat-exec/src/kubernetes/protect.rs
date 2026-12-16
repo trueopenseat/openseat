@@ -2522,24 +2522,24 @@ pub const BUILDS_ARE_THE_CLUSTERS: &str = "a build's pods are the cluster's, not
      anew ends the pods a build left and discards its tree, the deployment fails, and it can \
      be repeated";
 
-/// What `survives_hub_restart` is derived from for runs (C36, C34): a
-/// run's pod is the cluster's, so a Hub that stops does not end it.
-/// Before piece 6.3-B a run has no moving deadline: one whose holder is
-/// lost is `may_still_run`, is not retried by itself, and is taken over
-/// when its agent answers a new holder. That is the column's meaning on
-/// every kind (the workload outlives the Hub), so it is derived as for
-/// instances. Pending would also keep the Hub probing again for ever
-/// (what the first cluster showed).
-///
-/// **Piece 6.2-A**, which makes the first run pod, must look at this
-/// again: the sentence says no run pod is made, and the test
-/// `runs_are_derived_only_while_the_kind_makes_no_run_pod` (kind.rs)
-/// fails once `run_status` answers.
-pub const RUNS_WOULD_BE: &str = "a run's pod is the cluster's, not a child of the Hub, and a \
-     Hub that stops does not end it: with no moving deadline before piece 6.3-B, a run whose \
-     holder is lost is `may_still_run`, is not retried by itself, and is taken over when its \
-     agent answers a new holder (C36). This version makes no pod for a run yet, and the kind \
-     refuses one itself";
+/// What `survives_hub_restart` is derived from for runs (C36, C34,
+/// C73 (2)), stated again by piece 6.2-A, which makes a pod for each
+/// attempt of a run: the pod is the cluster's, not a child of the Hub, so
+/// a Hub that stops does not end it, and the run's row and its pod are
+/// what a Hub that starts anew takes the run over by (it follows the run
+/// to its end and finishes it). Before piece 6.3-B a run has no moving
+/// deadline: one whose holder is lost is `may_still_run`, is not retried
+/// by itself, and is taken over when its agent answers a new holder; the
+/// pod's `activeDeadlineSeconds` ends it if no Hub ever comes back. That
+/// is the column's meaning on every kind (the workload outlives the Hub),
+/// so it is derived as for instances, and not probed: pending would keep
+/// the Hub probing again for ever (what the first cluster showed).
+pub const RUNS_ARE_THE_CLUSTERS: &str = "a run's pod is the cluster's, not a child of the Hub, \
+     and a Hub that stops does not end it: a Hub that starts anew takes the run over from its \
+     row and its pod, follows it to its end and finishes it; with no moving deadline before \
+     piece 6.3-B, a run whose holder is lost is `may_still_run`, is not retried by itself, and \
+     is taken over when its agent answers a new holder (C36), and the pod's own time limit \
+     ends it if no Hub comes back";
 
 /// The protections that follow from what the probes found (§3), before
 /// the admission rules are looked at ([`with_admission`]).
@@ -2557,9 +2557,9 @@ pub fn protections(found: &PodFindings) -> Vec<ProtectionReport> {
                     // that a build goes on over a restart: on no kind
                     // does it. Here a Hub that starts anew ends the pods
                     // a build left and discards its tree (C71(3)); the
-                    // deployment failed and is made again. Runs are pods
-                    // of a later piece (6.2-A): the kind refuses one by
-                    // itself, and the column says what holds of a pod.
+                    // deployment failed and is made again. A run's pod
+                    // (piece 6.2-A) outlives the Hub and is taken over
+                    // by the next one (C36, C73 (2)).
                     // What the first cluster showed with the column
                     // pending for runs: the Hub, which probes again
                     // while a required protection has a pending column,
@@ -2574,7 +2574,7 @@ pub fn protections(found: &PodFindings) -> Vec<ProtectionReport> {
                             from: BUILDS_ARE_THE_CLUSTERS.to_owned(),
                         },
                         runs: Established::Derived {
-                            from: RUNS_WOULD_BE.to_owned(),
+                            from: RUNS_ARE_THE_CLUSTERS.to_owned(),
                         },
                     }
                 }
@@ -3614,6 +3614,7 @@ impl Facts for KubeFacts {
                     Mount::instance_log(id.as_str(), &log),
                 ],
                 proxy_port: None,
+                active_deadline_seconds: None,
             })),
         };
         super::pod::build(&self.settings, &plan).map_err(|e| e.0)
