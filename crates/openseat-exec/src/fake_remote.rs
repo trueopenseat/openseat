@@ -48,6 +48,8 @@ const PIPE: usize = 64 * 1024;
 pub struct FakeRemoteBackend {
     inner: ProcessBackend,
     relays: Arc<Mutex<BTreeSet<InstanceId>>>,
+    /// How often `hub_socket_dirs` was asked.
+    dirs_listed: std::sync::atomic::AtomicUsize,
 }
 
 impl FakeRemoteBackend {
@@ -55,7 +57,13 @@ impl FakeRemoteBackend {
         Self {
             inner: ProcessBackend::new(layout, builds),
             relays: Arc::default(),
+            dirs_listed: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// How often the units with a relayed place were listed.
+    pub fn dirs_listed(&self) -> usize {
+        self.dirs_listed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn relays(&self) -> std::sync::MutexGuard<'_, BTreeSet<InstanceId>> {
@@ -157,6 +165,8 @@ impl Backend for FakeRemoteBackend {
         Ok(())
     }
     async fn hub_socket_dirs(&self) -> Result<Vec<InstanceId>> {
+        self.dirs_listed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.relays().iter().cloned().collect())
     }
     async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {

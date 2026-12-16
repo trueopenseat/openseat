@@ -78,19 +78,34 @@ impl SocketBackend {
     /// without a socket. The state it was made from is not known any
     /// more, so it withholds the owner's token from its space (B13).
     pub async fn adopt(&self, space: SpaceId, id: &InstanceId, version: VersionId) {
-        if self.sockets.is_bound(id) {
+        self.adopt_all(&[(space, id.clone(), version)]).await;
+    }
+
+    /// [`SocketBackend::adopt`] for many units at once, with the backend's
+    /// directories listed once for all of them, not once for each (a
+    /// remote kind reads its rows to list them).
+    pub async fn adopt_all(&self, units: &[(SpaceId, InstanceId, VersionId)]) {
+        let todo: Vec<_> = units
+            .iter()
+            .filter(|(_, id, _)| !self.sockets.is_bound(id))
+            .collect();
+        if todo.is_empty() {
             return;
         }
-        match self.inner.hub_socket_dirs().await {
-            Ok(dirs) if dirs.contains(id) => {}
-            Ok(_) => return,
+        let dirs: std::collections::HashSet<InstanceId> = match self.inner.hub_socket_dirs().await {
+            Ok(dirs) => dirs.into_iter().collect(),
             Err(e) => {
                 tracing::warn!("the Hub socket directories cannot be listed: {}", e.message);
                 return;
             }
-        }
-        if let Err(e) = self.open(space, id, version, None).await {
-            tracing::warn!(instance = %id, "the unit's Hub socket was not bound again: {}", e.message);
+        };
+        for (space, id, version) in todo {
+            if !dirs.contains(id) {
+                continue;
+            }
+            if let Err(e) = self.open(*space, id, *version, None).await {
+                tracing::warn!(instance = %id, "the unit's Hub socket was not bound again: {}", e.message);
+            }
         }
     }
 
@@ -159,18 +174,18 @@ impl DynBackend for SocketBackend {
     fn list(&self) -> BoxFuture<'_, Result<Vec<ListedInstance>>> {
         Box::pin(async move {
             let listed = self.inner.list().await?;
-            for unit in &listed {
-                if let (Some(metadata), Status::Starting | Status::Running) =
-                    (&unit.metadata, &unit.status)
-                {
-                    self.adopt(
+            let units: Vec<_> = listed
+                .iter()
+                .filter_map(|unit| match (&unit.metadata, &unit.status) {
+                    (Some(metadata), Status::Starting | Status::Running) => Some((
                         metadata.space_id,
-                        &unit.instance.instance_id,
+                        unit.instance.instance_id.clone(),
                         metadata.version_id,
-                    )
-                    .await;
-                }
-            }
+                    )),
+                    _ => None,
+                })
+                .collect();
+            self.adopt_all(&units).await;
             Ok(listed)
         })
     }
@@ -553,6 +568,32 @@ mod tests {
         backend.close(&id).await;
         assert!(!sockets.is_bound(&id));
         assert!(remote.hub_socket_dirs().await.unwrap().is_empty());
+    }
+
+    /// [6.2-B, L2] Adopting many units lists the backend's directories
+    /// once, not once for each unit: a remote kind reads its rows for it.
+    #[tokio::test]
+    async fn adopting_many_units_lists_the_directories_once() {
+        use openseat_exec::fake_remote::FakeRemoteBackend;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = openseat_types::paths::Layout::new(dir.path().join("d"), dir.path().join("r"));
+        let remote = Arc::new(FakeRemoteBackend::new(layout, Default::default()));
+        let units: Vec<_> = (0..20)
+            .map(|_| (SpaceId::new(), InstanceId::new(), VersionId::new()))
+            .collect();
+        for (space, id, _) in &units {
+            remote.hub_socket_dir(*space, id).await.unwrap();
+        }
+        // A Hub started anew: nothing is bound yet.
+        let sockets = Arc::new(HubSockets::new());
+        let backend = SocketBackend::new(remote.clone(), Arc::clone(&sockets));
+        let before = remote.dirs_listed();
+        backend.adopt_all(&units).await;
+        assert_eq!(remote.dirs_listed() - before, 1);
+        assert_eq!(sockets.bound().len(), units.len());
+        // All bound: nothing is listed again.
+        backend.adopt_all(&units).await;
+        assert_eq!(remote.dirs_listed() - before, 1);
     }
 
     fn layout_has_socket_dir(root: &Path) -> bool {

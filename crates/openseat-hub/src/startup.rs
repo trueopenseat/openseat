@@ -24,7 +24,7 @@ use openseat_telemetry::{LineAttributes, LogTail, LogTailConfig, Metrics, StartA
 use openseat_types::config::{BackendConfig, HubConfig, Protection};
 use openseat_types::event::EventSink;
 use openseat_types::helper_protocol::HELPER_SOCKET;
-use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::id::{InstanceId, SpaceId, VersionId};
 use openseat_types::paths::{LAYOUT_VERSION, Layout};
 use openseat_types::ports::Signer;
 use std::collections::{HashMap, HashSet};
@@ -1912,6 +1912,10 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
             }
         }
     };
+    // The units to adopt, gathered per backend first: each backend lists
+    // its directories once for all of them (a remote kind reads its rows).
+    let mut per_backend: Vec<Vec<(SpaceId, InstanceId, VersionId)>> =
+        vec![Vec::new(); app.socket_backends.len()];
     for run in runs {
         if elsewhere.contains(&run.node_id) {
             continue;
@@ -1926,11 +1930,12 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
                 Ok(None) => app.store.space_backend(run.space_id).await,
                 other => other,
             };
+            let unit = (run.space_id, instance.clone(), run.version_id);
             let name = match recorded {
                 Ok(Some(name)) => name,
                 Ok(None) => {
-                    for (_, sockets) in &app.socket_backends {
-                        sockets.adopt(run.space_id, instance, run.version_id).await;
+                    for units in &mut per_backend {
+                        units.push(unit.clone());
                     }
                     unplaced.insert(instance.clone());
                     continue;
@@ -1941,8 +1946,8 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
                     continue;
                 }
             };
-            match app.socket_backends.iter().find(|(n, _)| *n == name) {
-                Some((_, sockets)) => sockets.adopt(run.space_id, instance, run.version_id).await,
+            match app.socket_backends.iter().position(|(n, _)| *n == name) {
+                Some(i) => per_backend[i].push(unit),
                 None => {
                     tracing::warn!(
                         run = %run.id,
@@ -1953,6 +1958,9 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
                 }
             }
         }
+    }
+    for ((_, sockets), units) in app.socket_backends.iter().zip(&per_backend) {
+        sockets.adopt_all(units).await;
     }
     unplaced
 }
