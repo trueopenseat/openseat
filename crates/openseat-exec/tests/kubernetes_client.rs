@@ -1413,3 +1413,46 @@ async fn a_former_hub_pod_is_gone_only_on_the_apis_answer() {
             .starts_with("/api/v1/namespaces/openseat-hub/pods/")
     }));
 }
+
+/// A delete is "deleted already" only on the API's own `Status` about
+/// that pod, as a `get` is "gone" (C18): a bare 404 (a proxy's page) or a
+/// `Status` about no kind or another pod says nothing of the pod, and the
+/// delete fails.
+#[tokio::test]
+async fn a_delete_counts_a_404_as_deleted_only_on_the_apis_word_about_the_pod() {
+    let api = Api::plain(|asked, _| {
+        let name = asked
+            .path()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        match name.as_str() {
+            "gone" => no_pod(asked.path()),
+            "proxy" => Reply::Json(404, "404 page not found".to_owned()),
+            "no-kind" => Reply::Json(
+                404,
+                json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                       "message": "the server could not find the requested resource",
+                       "reason": "NotFound", "details": {}, "code": 404})
+                .to_string(),
+            ),
+            "other" => no_pod("/api/v1/namespaces/openseat-content/pods/another"),
+            _ => Reply::Json(
+                200,
+                json!({"kind": "Status", "status": "Success"}).to_string(),
+            ),
+        }
+    })
+    .await;
+    let client = ApiClient::new(config(&api));
+    assert!(client.delete_pod("gone", None).await.is_ok());
+    assert!(client.delete_pod("there", Some("uid-1")).await.is_ok());
+    for name in ["proxy", "no-kind", "other"] {
+        assert!(
+            client.delete_pod(name, None).await.is_err(),
+            "a 404 that is not about `{name}` was taken as deleted"
+        );
+    }
+    assert!(api.asked().iter().all(|a| a.method == "DELETE"));
+}
