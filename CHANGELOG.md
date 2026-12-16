@@ -8,6 +8,40 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: one pod on the Hub's SQLite file (stage 6, C81)
+
+- **BREAKING (upgrade): the chart's claim for the Hub's own volume is
+  `ReadWriteOncePod`.** An installation made by an earlier chart has a
+  `ReadWriteOnce` claim, which cannot change: its `helm upgrade` is
+  refused until it sets `storage.state.accessMode: ReadWriteOnce` (and,
+  on SQLite, accepts the risk below) or moves the database to a new claim
+  (docs/kubernetes.md, "Upgrading an installation whose claim is
+  `ReadWriteOnce`").
+- **The access of the Hub's own claim.**
+  The cluster then lets one pod at a time mount the volume of the SQLite
+  file, on the same node too; `ReadWriteOnce` kept a second pod off it
+  only on another node. `storage.state.accessMode: ReadWriteOnce` is the
+  operator's explicit choice where the storage cannot give one pod's
+  access, and the chart refuses to render it unless `hub.extraConfig`
+  holds `accept_shared_volume_risk = true` in a `[kubernetes]` table (or
+  puts the database on PostgreSQL). Any other access is refused. An
+  installation whose StatefulSet was made with another access is told
+  so by name, since its claim template cannot change. The Hub's account
+  may now `get` each replica's own claim, by name.
+- **A Hub on SQLite in a pod refuses to start without one pod's access**
+  (C33 (e)). It reads its own pod and the claim that holds its database:
+  a claim of `ReadWriteOncePod`, or the pod's own `emptyDir`, lets it
+  start; any other volume, or one it could not read, is refused with
+  `storage.database_unsupported` unless the new `[kubernetes]` key
+  `accept_shared_volume_risk = true` accepts the risk, and the Hub then
+  warns at each start. `openseat-hub check` names the claim and its
+  access, and the risk whether or not it is accepted (a problem when it
+  is not). The database's path is resolved (symbolic links, `..`) before
+  it is matched against the mounts of the Hub's own container; a Hub
+  that finds the marks of a cluster without its pod's variables is
+  refused the same way; and an API that does not answer is asked again
+  for about 30 seconds before the start is refused.
+
 ### The `kubernetes` kind: Hub replicas as members (stage 6, piece 6.3-A, first part)
 
 - **A take of a pod's row names the holder it read.** A member takes a

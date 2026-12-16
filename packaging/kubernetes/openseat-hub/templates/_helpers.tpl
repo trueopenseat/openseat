@@ -171,6 +171,29 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{- if not (or $v.hub.image.digest $v.hub.image.tag) -}}
 {{- fail "hub.image.digest or hub.image.tag is required" -}}
 {{- end -}}
+{{- /* The access of the Hub's own claim (C33 (e), C81): `ReadWriteOncePod`
+lets the cluster keep a second Hub pod off the SQLite file, on the same node
+too. `ReadWriteOnce` keeps it off only on another node, and the Hub on
+SQLite then starts only with `kubernetes.accept_shared_volume_risk = true`:
+the chart refuses to render without it, as the Hub would refuse to start. */ -}}
+{{- $mode := $v.storage.state.accessMode -}}
+{{- if not (has $mode (list "ReadWriteOncePod" "ReadWriteOnce")) -}}
+{{- fail "storage.state.accessMode is ReadWriteOncePod (the default) or ReadWriteOnce" -}}
+{{- end -}}
+{{- /* A StatefulSet's claim template cannot change: an installation made
+with another access is told so, by name, rather than by the API's refusal
+of the update. `lookup` finds nothing without a cluster. */ -}}
+{{- $set := lookup "apps/v1" "StatefulSet" .Release.Namespace (include "openseat.fullname" .) -}}
+{{- if $set -}}
+{{- range $t := $set.spec.volumeClaimTemplates | default list -}}
+{{- if and (eq $t.metadata.name "state") (not (has $mode ($t.spec.accessModes | default list))) -}}
+{{- fail (printf "storage.state.accessMode is %s, but the Hub's StatefulSet was made with the access %s, and a StatefulSet's claims cannot change: set storage.state.accessMode to %s (with ReadWriteOnce on SQLite, also `accept_shared_volume_risk = true` in a `[kubernetes]` table of hub.extraConfig), or move the database to a new claim (docs/kubernetes.md, \"The Hub's own volume\")" $mode (join ", " $t.spec.accessModes) (first $t.spec.accessModes)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and (eq $mode "ReadWriteOnce") (not (include "openseat.onPostgres" .)) (not (include "openseat.acceptsSharedVolumeRisk" .)) -}}
+{{- fail "storage.state.accessMode ReadWriteOnce lets a second pod on the same node mount the Hub's SQLite file: set `accept_shared_volume_risk = true` in a `[kubernetes]` table of hub.extraConfig to take that risk (docs/kubernetes.md, \"The Hub's own volume\"), or keep ReadWriteOncePod" -}}
+{{- end -}}
 {{- /* The Hub's namespace must carry the Pod Security level `restricted`,
 which a chart cannot set on the namespace it is installed into. `lookup`
 returns nothing without a cluster (`helm template`, a client-side dry run)
@@ -189,6 +212,24 @@ check is then passed over. */ -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{/* The body of one table of hub.extraConfig, by its name: the text from
+its header to the next table's, or the end. Empty without the table. */}}
+{{- define "openseat.extraTable" -}}
+{{- $header := printf "(?ms)^[ \\t]*\\[%s\\][ \\t]*(#[^\\n]*)?$.*?(^[ \\t]*\\[|\\z)" (index . 1) -}}
+{{- regexFind $header ((index . 0).Values.hub.extraConfig | default "") -}}
+{{- end -}}
+
+{{/* "true" where hub.extraConfig accepts the risk of a shared volume. */}}
+{{- define "openseat.acceptsSharedVolumeRisk" -}}
+{{- if regexMatch "(?m)^[ \\t]*accept_shared_volume_risk[ \\t]*=[ \\t]*true[ \\t]*(#.*)?$" (include "openseat.extraTable" (list . "kubernetes")) -}}true{{- end -}}
+{{- end -}}
+
+{{/* "true" where hub.extraConfig puts the database on PostgreSQL: no
+SQLite file is on the Hub's own volume then. */}}
+{{- define "openseat.onPostgres" -}}
+{{- if regexMatch "(?m)^[ \\t]*kind[ \\t]*=[ \\t]*\"postgres\"" (include "openseat.extraTable" (list . "database")) -}}true{{- end -}}
 {{- end -}}
 
 {{/* `server.keys_dir`: a secret's mount, or a directory of the Hub's own volume. */}}
