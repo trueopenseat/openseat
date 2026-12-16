@@ -1328,12 +1328,19 @@ connection between the two is the agent's link, which the Hub opens. An
 application that speaks the Hub socket ([the Hub socket](hub-socket.md))
 needs no change all the same:
 
-*   **The socket.** The agent of an instance's pod binds `hub.sock` in
-    the pod's shared directory (mode 0600, the application's user) and
-    the instance gets its path as `OPENSEAT_HUB_SOCKET`, as an instance
-    on a host does; what the Hub answers on it depends on the space's
-    settings, as there. A build's pod, a maintenance pod and a check pod have no such
-    socket, and their agents offer none.
+*   **The socket.** Every instance has one, a run's included (as on a
+    host): when the Hub gave the unit its place, it asks the agent for the
+    socket with the environment, and the agent binds `hub.sock` in the
+    pod's shared directory (mode 0600, the application's user) before the
+    application starts; the unit gets its path as `OPENSEAT_HUB_SOCKET`.
+    What the Hub answers on it depends on the space's settings, as on a
+    host (for a run, its owner's token where the space allows it). A
+    build's pod, a maintenance pod and a check pod have no such socket.
+*   **An agent of an earlier release.** The agent says in its report that
+    it offers a Hub socket, and the Hub asks only an agent that does;
+    nothing of it is in the pod's arguments. A pod whose agent image is
+    older than the Hub runs without the socket, is not told of one, and
+    the Hub's log names the agent's version.
 *   **One stream for each connection.** Each connection the application
     makes becomes a stream of type `hub_socket` on the agent's link, its
     header naming the type and nothing else; the bytes pass through
@@ -1342,26 +1349,28 @@ needs no change all the same:
     connection for up to 10 seconds and then closes it, and its log says
     so.
 *   **Whose context.** The Hub serves the stream as a connection of the
-    instance whose row the link was verified for (the certificate's
-    name and the fingerprint pinned when the pod started), exactly as a
-    host's Hub serves a socket it bound for that instance. Nothing the
-    stream carries names an instance: a header such as
-    `X-OpenSeat-Instance`, or anything in the request, is not read for
-    it. The Hub refuses a `hub_socket` stream on the link of any pod that
-    is not an instance's: a build, maintenance, check or probe pod, or a
-    run's.
+    unit whose row the link was verified for (the certificate's name and
+    the fingerprint pinned when the pod started), exactly as a host's Hub
+    serves a socket it bound for that unit. Nothing the stream carries
+    names a unit: a header such as `X-OpenSeat-Instance`, or anything in
+    the request, is not read for it. The Hub refuses a `hub_socket`
+    stream on the link of any pod that is not an instance's or a run's:
+    a build, maintenance, check or probe pod. It serves a unit's streams
+    from the end of its start on (or from its adoption), and no longer
+    once the unit is gone.
 *   **Bounds.** The agent carries at most 8 connections at once (the
     9th is closed at once, and its log says so) and ends a connection
     after 60 seconds, the wait for the Hub included;
     the Hub keeps its own bounds of the socket on top (8 connections a
     unit, 40 a space, 10 seconds for a request).
 *   **A Hub restarted.** The new Hub takes the streams of each instance
-    it adopts and serves them in that instance's context again; the
+    and run it adopts and serves them in that unit's context again; the
     application's next connection works without a restart of the pod.
 
 The tests prove this on the stand-in whose pods are processes of one
 host, with the real agent; on a cluster it is the stage `hubsocket` of
-the harness, which has not run yet.
+the harness, which has not run yet. An agent of an earlier release is
+shown by the messages the Hub sends it, not with an older image.
 
 ### A Hub restarted, and a Hub pod replaced
 
@@ -1717,7 +1726,8 @@ its log through `k3s crictl` (`OPENSEAT_K3S_CRICTL`); not yet run on a
 cluster),
 `hubsocket` (a space of the Hub tests' `hub-socket` fixture gets its own
 space from `OPENSEAT_HUB_SOCKET`, finds it in the pod's shared directory,
-and its pod reaches no port of the Hub's pod; a space of the `per-user`
+and its pod reaches neither a port of the Hub's pod nor its Service, beside
+a control pod in `kube-system` that must reach both; a space of the `per-user`
 fixture starts an instance for the administrator and tells it so; both
 deleted again; not yet run on a cluster),
 `delete` (the space gone, with its pod, its directory and the builds'

@@ -112,7 +112,9 @@
 # makes carries the release's name. At the end, whatever happened, it
 # removes the release, both namespaces, the volumes, the admission rules,
 # the directory in the export, and the node's label and the profile if it
-# set them. The images stay.
+# set them; the stage `hubsocket` runs one pod in `kube-system` (the
+# ingress namespace the chart's rules allow), `<release>-probe`, and
+# removes it. The images stay.
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -208,6 +210,8 @@ cleanup() {
         exit $status
     fi
     kc delete pod --all -n "$ns" --wait=false >/dev/null 2>&1
+    # The stage `hubsocket`'s control pod, if a run ended within it.
+    kc -n kube-system delete pod "$rel-probe" --ignore-not-found --wait=false >/dev/null 2>&1
     helm uninstall "$rel" -n "$ns_hub" >/dev/null 2>&1
     # The chart keeps the content namespace and the claims: they are
     # removed here by name.
@@ -914,10 +918,28 @@ print("" if v is None else v)' "$1" "$2" 2>/dev/null
             printf '%b' "$3" >>"$work/$1/openseat.toml" &&
             (cd "$work/$1" && timeout 1200 "${cli[@]}" deploy >"$work/$1.deploy" 2>&1)
     }
+    # A read token of a space's directory, as `<id> <value>`; each is
+    # revoked again at the end of the stage.
+    made_tokens=()
     token_of() {
-        (cd "$work/$1" && "${cli[@]}" tokens create --label harness --scope read 2>/dev/null) |
-            awk '$1 == "token:" { print $2 }'
+        local pair
+        pair=$( (cd "$work/$1" && "${cli[@]}" tokens create --label harness --scope read 2>/dev/null) |
+            awk '$1 == "id:" { id = $2 } $1 == "token:" { value = $2 } END { if (id != "" && value != "") print id, value }')
+        [ -n "$pair" ] && made_tokens+=("${pair%% *}")
+        printf '%s' "${pair#* }"
     }
+    # Which of the addresses `host:port ...` a pod connects to, one
+    # `reached host:port` line each, then `done`.
+    probe_py='
+import socket, sys
+for target in sys.argv[1:]:
+    host, port = target.rsplit(":", 1)
+    try:
+        socket.create_connection((host, int(port)), timeout=5).close()
+        print("reached", target)
+    except OSError:
+        pass
+print("done")'
 
     hs_space="s$rand"
     pods_before=$(content_pods)
@@ -940,30 +962,51 @@ print("" if v is None else v)' "$1" "$2" 2>/dev/null
         *) bad "OPENSEAT_HUB_SOCKET names hub.sock in the pod's shared directory" "\`$place\`" ;;
         esac
         # Nothing in the pod opens a connection to the Hub: not to its
-        # pod's address, on the port of its API or of the agents' links.
+        # pod's address, on the port of its API or any other it declares,
+        # nor to its Service. A connection that fails counts only beside a
+        # control: the same probe from a pod the chart's rules let reach
+        # the Hub's port (one in `hub.networkPolicy.ingressNamespace`,
+        # `kube-system` by default) must reach the API port and the Service.
         hs_pod=$(comm -13 <(printf '%s\n' "$pods_before" | sort) <(content_pods | sort) | awk 'NR == 1 { print $1 }')
         hub_ip=$(kc -n "$ns_hub" get pod "$hub_pod" -o 'jsonpath={.status.podIP}' 2>/dev/null)
         hub_ports=$(kc -n "$ns_hub" get pod "$hub_pod" \
             -o 'jsonpath={range .spec.containers[*].ports[*]}{.containerPort} {end}' 2>/dev/null)
-        if [ -n "$hs_pod" ] && [ -n "$hub_ip" ] && [ -n "$hub_ports" ]; then
-            reached=$(kc -n "$ns" exec "$hs_pod" -c app -- python3 -c '
-import socket, sys
-for port in sys.argv[2:]:
-    try:
-        socket.create_connection((sys.argv[1], int(port)), timeout=5).close()
-        print("reached", port)
-    except OSError:
-        pass
-print("done")' "$hub_ip" $hub_ports 2>&1)
+        api_port=$(kc -n "$ns_hub" get pod "$hub_pod" \
+            -o 'jsonpath={.spec.containers[0].ports[?(@.name=="http")].containerPort}' 2>/dev/null)
+        svc=$(kc -n "$ns_hub" get service "$full" -o 'jsonpath={.spec.clusterIP}:{.spec.ports[0].port}' 2>/dev/null)
+        targets=
+        for p in $hub_ports; do targets="$targets $hub_ip:$p"; done
+        targets="$targets $svc"
+        control_ns=kube-system
+        control_pod="$rel-probe"
+        control=
+        if [ -n "$hub_ip" ] && [ -n "$api_port" ] && [ -n "${svc%:}" ] &&
+            kc -n "$control_ns" run "$control_pod" --image "$content_image" --image-pull-policy=Never \
+                --restart=Never --labels "app.kubernetes.io/instance=$rel" \
+                --command -- sleep 600 >/dev/null 2>&1; then
+            control_runs() { [ "$(kc -n "$control_ns" get pod "$control_pod" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ]; }
+            # shellcheck disable=SC2086 # the targets are words
+            wait_for 120 control_runs &&
+                control=$(kc -n "$control_ns" exec "$control_pod" -- python3 -c "$probe_py" $targets 2>&1)
+        fi
+        kc -n "$control_ns" delete pod "$control_pod" --wait=false >/dev/null 2>&1
+        if printf '%s\n' "$control" | grep -qx "reached $hub_ip:$api_port" &&
+            printf '%s\n' "$control" | grep -qx "reached $svc"; then
+            ok "the control: a pod the rules allow reaches the Hub's API port and its Service"
+            reached=
+            if [ -n "$hs_pod" ]; then
+                # shellcheck disable=SC2086 # the targets are words
+                reached=$(kc -n "$ns" exec "$hs_pod" -c app -- python3 -c "$probe_py" $targets 2>&1)
+            fi
             if [ "$reached" = "done" ]; then
-                ok "the instance's pod cannot open a connection to the Hub's pod (ports $hub_ports)"
+                ok "the instance's pod cannot open a connection to the Hub (${targets# })"
             else
-                bad "the instance's pod cannot open a connection to the Hub's pod (ports $hub_ports)" \
-                    "$(first_line "$reached")"
+                bad "the instance's pod cannot open a connection to the Hub (${targets# })" \
+                    "pod \`$hs_pod\`: $(first_line "${reached:-no answer}")"
             fi
         else
-            bad "the instance's pod cannot open a connection to the Hub's pod" \
-                "pod \`$hs_pod\`, Hub at \`$hub_ip\` ports \`$hub_ports\`"
+            skipped "the instance's pod cannot open a connection to the Hub" \
+                "without the control nothing is shown: from $control_ns: $(first_line "${control:-no probe ran}"), Hub at \`$hub_ip\` port \`$api_port\`, Service \`$svc\`"
         fi
     else
         bad "a bundle that speaks the Hub socket is deployed, with self-access on" \
@@ -993,6 +1036,9 @@ print("done")' "$hub_ip" $hub_ports 2>&1)
             "$(first_line "$(tail -n 6 "$work/$pu_space.deploy" 2>&1)")"
     fi
 
+    for id in "${made_tokens[@]}"; do
+        "${cli[@]}" tokens revoke "$id" >/dev/null 2>&1 || echo "INFO the token $id was not revoked"
+    done
     for s in "$hs_space" "$pu_space"; do
         [ -d "$work/$s" ] && (cd "$work/$s" && "${cli[@]}" delete --yes >/dev/null 2>&1)
     done
