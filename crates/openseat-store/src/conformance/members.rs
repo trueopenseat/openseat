@@ -276,7 +276,20 @@ pub async fn a_cleaned_member_s_pods_are_its_cleaners_with<S: Store>(
     let run = row(RemoteKind::Run, &beta.id, 7);
     let closed = row(RemoteKind::Instance, &beta.id, 7);
     let own = row(RemoteKind::Instance, &alpha.id, 9);
-    for r in [&instance, &build, &maintenance, &run, &closed, &own] {
+    // Two rows a later member of beta's node races the cleaning for: it
+    // takes the first before the cleaning, the second after.
+    let before = row(RemoteKind::Instance, &beta.id, 7);
+    let after = row(RemoteKind::Instance, &beta.id, 7);
+    for r in [
+        &instance,
+        &build,
+        &maintenance,
+        &run,
+        &closed,
+        &own,
+        &before,
+        &after,
+    ] {
         assert!(store.insert_remote_instance(r).await.unwrap());
     }
     let close = RemoteChange::Closed {
@@ -293,6 +306,21 @@ pub async fn a_cleaned_member_s_pods_are_its_cleaners_with<S: Store>(
             .unwrap()
     );
     assert!(store.leave_member(&beta.id, true).await.unwrap());
+    let successor = "beta-next";
+    let taken = store
+        .take_remote_instance(
+            &before.id,
+            (beta.id.as_str(), 7),
+            successor,
+            &before.owner_name,
+            8,
+        )
+        .await
+        .unwrap();
+    assert!(
+        taken.is_some(),
+        "the successor takes it before the cleaning"
+    );
     revive(&alpha.id).await;
     let janitor = lease(store, "janitor", &alpha.id).await;
     a_moment().await;
@@ -306,11 +334,28 @@ pub async fn a_cleaned_member_s_pods_are_its_cleaners_with<S: Store>(
         instance.id.clone(),
         build.id.clone(),
         maintenance.id.clone(),
+        after.id.clone(),
     ];
     given.sort();
     let mut told = report.given.clone();
     told.sort();
     assert_eq!(told, given);
+    // The successor's take after the cleaning names the holder it read,
+    // which is no longer the row's: nothing is taken.
+    assert!(
+        store
+            .take_remote_instance(
+                &after.id,
+                (beta.id.as_str(), 7),
+                successor,
+                &after.owner_name,
+                8
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "a take after the cleaning finds the row the cleaner's"
+    );
     let holder = async |r: &crate::model::RemoteInstance| {
         let stored = store.remote_instance(&r.id).await.unwrap().unwrap();
         (stored.member_id, stored.owner_name, stored.owner_epoch)
@@ -332,6 +377,15 @@ pub async fn a_cleaned_member_s_pods_are_its_cleaners_with<S: Store>(
     assert_eq!(holder(&run).await, kept(&run, &beta.id, 7));
     assert_eq!(holder(&closed).await, kept(&closed, &beta.id, 7));
     assert_eq!(holder(&own).await, kept(&own, &alpha.id, 9));
+    assert_eq!(
+        holder(&before).await,
+        (successor.to_owned(), before.owner_name.clone(), 8),
+        "the cleaning leaves what the successor took"
+    );
+    assert_eq!(
+        holder(&after).await,
+        (alpha.id.as_str().to_owned(), alpha.name.clone(), 7)
+    );
 }
 
 /// One member, from its join to its orderly stop.

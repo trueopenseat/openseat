@@ -262,6 +262,30 @@ async fn a_given_row_is_taken_even_at_the_new_holders_epoch_and_the_former_holde
     other.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
 
+/// [6.3-A, C34] Rows a cleaning gave to a member that ends before it takes
+/// them are not stranded: they carry its node name, so the next member of
+/// that node takes them as it takes its predecessor's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_given_to_a_member_that_ends_before_it_takes_them_go_to_the_next_member_of_its_node() {
+    let f = fixture!();
+    let gone = f.backend();
+    let i = started(&f, &gone).await;
+    let was = row_of(&f, &i.instance_id);
+    drop(gone);
+    // Given to the cleaner, which ends before its first use of the row.
+    assert_eq!(f.records.reown_pods(&was.member_id, "cleaner", "hub-1"), 1);
+    // The next member of the cleaner's node: every other member is gone
+    // to it (`OnlyMember`).
+    let next = f.backend_with(|c| c.owner_name = "hub-1".to_owned());
+    let listed = next.list().await.unwrap();
+    assert!(listed.iter().any(|l| l.instance == i), "{listed:?}");
+    let taken = row_of(&f, &i.instance_id);
+    assert_eq!(taken.member_id, next.remote().config().member_id);
+    assert!(taken.owner_epoch > was.owner_epoch);
+    wait_ready(&next, &i, READY).await;
+    next.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
 /// [6.1-G, C32] A successor (a new member with a higher epoch, its holder
 /// gone) takes every instance at its first list and reaches every agent at
 /// once; after that first contact every agent refuses the former Hub's
