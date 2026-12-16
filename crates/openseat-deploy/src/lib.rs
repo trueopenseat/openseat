@@ -60,7 +60,7 @@ pub use config::{
     StepTimeouts,
 };
 pub use deploy_log::{DeployLog, DeployLogs, LogFollower, LogRecord};
-pub use deployment::{EndedWork, RecoveryReport, StartupSpecs};
+pub use deployment::{EndedWork, RecoveryReport, RunsTakenUp, StartupSpecs};
 pub use follower::{FollowParts, FollowReport, HEAD_DEADLINE, MAX_FETCHES, MAX_TRIES};
 pub use notifier::{NotifyAddress, NotifyParts, NotifyReport};
 pub use outbox::{Compose, ComposeFollow, FOLLOW_FAILURES_PER_HOUR, MailParts, OutboxReport};

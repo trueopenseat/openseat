@@ -224,6 +224,7 @@ pub async fn parts(
         gates: openseat_exec::remote::machine::SweepGates::default(),
         api,
         rooms: openseat_exec::kubernetes::tasks::PodRooms::default(),
+        hub_sockets: openseat_exec::remote::hub_socket::HubSocketEntry::default(),
         examine,
     }))
 }

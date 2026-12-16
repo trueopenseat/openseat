@@ -1,5 +1,6 @@
 //! Starting the agent: the listener, the launcher socket, the report of
-//! listening sockets, and the package proxy's loopback port.
+//! listening sockets, the package proxy's loopback port, and the Hub
+//! socket offered to the application.
 
 use crate::config::AgentConfig;
 use crate::conn;
@@ -133,6 +134,12 @@ pub async fn start(cfg: AgentConfig) -> io::Result<RunningAgent> {
     let addr = tcp.local_addr()?;
     let own_inode = rustix::fs::fstat(&tcp).ok().map(|st| st.st_ino);
     let sock = launcher::bind(&cfg.launcher_socket)?;
+    // The application's Hub socket: a Unix socket of mode 0600 in the
+    // pod's shared directory, which only this pod's processes reach (C22).
+    let hub_socket = match &cfg.hub_socket {
+        Some(path) => Some(launcher::bind(path)?),
+        None => None,
+    };
 
     let (bus, _) = broadcast::channel(cfg.bus_capacity.max(2));
     let core = Arc::new(Core {
@@ -146,6 +153,7 @@ pub async fn start(cfg: AgentConfig) -> io::Result<RunningAgent> {
         log,
         own_inode,
         hub_gen: watch::channel(0).0,
+        hub_socket: Mutex::new(hub_socket.is_some()),
         shutdown: CancellationToken::new(),
     });
 
@@ -158,6 +166,9 @@ pub async fn start(cfg: AgentConfig) -> io::Result<RunningAgent> {
     if let Some(port) = cfg.proxy_port {
         let l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?;
         tasks.push(tokio::spawn(proxy_loop(core.clone(), l)));
+    }
+    if let Some(l) = hub_socket {
+        tasks.push(tokio::spawn(hub_socket_loop(core.clone(), l)));
     }
     Ok(RunningAgent { core, addr, tasks })
 }
@@ -266,7 +277,7 @@ async fn proxy_loop(core: Arc<Core>, l: TcpListener) {
             let _permit = permit;
             // With no connection of the Hub, the build's connection waits
             // for one, up to `proxy_hub_wait`.
-            let Some((control, token)) = wait_for_hub(&core).await else {
+            let Some((control, token)) = wait_for_hub(&core, core.cfg.proxy_hub_wait).await else {
                 eprintln!(
                     "openseat-agent: a connection to the package proxy was closed: no \
                      connection of the Hub came to carry it"
@@ -296,9 +307,107 @@ async fn proxy_loop(core: Arc<Core>, l: TcpListener) {
     }
 }
 
-async fn wait_for_hub(core: &Arc<Core>) -> Option<(crate::mux::Control, CancellationToken)> {
+/// The application's connections to its Hub socket (from 6.2; C8, C22):
+/// each becomes a `hub_socket` stream on the newest connection of the
+/// highest epoch, a connection the Hub opened. The agent opens no
+/// connection to the Hub: with none of the Hub's, the application's
+/// connection waits for one, up to `hub_socket_wait`, and is then closed.
+///
+/// The stream's header names its type and nothing else: what the
+/// application sends follows it as bytes, and the Hub takes the unit from
+/// the connection the stream came on, never from the stream.
+async fn hub_socket_loop(core: Arc<Core>, l: tokio::net::UnixListener) {
+    let slots = Arc::new(Semaphore::new(core.cfg.max_hub_socket_connections));
+    loop {
+        let s = tokio::select! {
+            _ = core.shutdown.cancelled() => return,
+            r = l.accept() => match r {
+                Ok((s, _)) => s,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            eprintln!(
+                "openseat-agent: a connection to the Hub socket was closed: {} are open, the \
+                 most at once",
+                core.cfg.max_hub_socket_connections
+            );
+            drop(s);
+            continue;
+        };
+        let core = core.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let life = core.cfg.hub_socket_life;
+            // The whole of it, the wait for the Hub included, within its
+            // life: a connection that idles is closed with the rest.
+            let _ = tokio::time::timeout(life, async {
+                let Some((control, token)) = wait_for_hub(&core, core.cfg.hub_socket_wait).await
+                else {
+                    eprintln!(
+                        "openseat-agent: a connection to the Hub socket was closed: no \
+                         connection of the Hub came to carry it"
+                    );
+                    return;
+                };
+                let mut stream = match control.open_stream().await {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        eprintln!(
+                            "openseat-agent: a connection to the Hub socket was closed: no \
+                             stream could be opened to the Hub: {e}"
+                        );
+                        return;
+                    }
+                };
+                let header = json!({"type": HUB_SOCKET_STREAM});
+                if let Err(e) = crate::proto::write_msg(&mut stream, &header).await {
+                    eprintln!(
+                        "openseat-agent: a connection to the Hub socket was closed: the Hub \
+                         did not take its stream: {e}"
+                    );
+                    return;
+                }
+                conn::copy(&token, stream, s).await;
+            })
+            .await;
+        });
+    }
+}
+
+/// The type of the streams that carry the application's connections to its
+/// Hub socket (§4 "Streams").
+pub const HUB_SOCKET_STREAM: &str = "hub_socket";
+
+/// The name of the application's Hub socket, beside the agent's own socket
+/// for the launcher in the pod's shared directory.
+pub const HUB_SOCKET_NAME: &str = "hub.sock";
+
+/// Offers the application its Hub socket, as the Hub asked with the
+/// environment: binds `hub.sock` beside the launcher's socket (mode 0600)
+/// and serves it from now on. Asked again, or with one bound from the
+/// start, it changes nothing.
+pub(crate) fn offer_hub_socket(core: &Arc<Core>) -> std::io::Result<()> {
+    let mut bound = core.hub_socket.lock().unwrap_or_else(|e| e.into_inner());
+    if *bound {
+        return Ok(());
+    }
+    let path = core.cfg.launcher_socket.with_file_name(HUB_SOCKET_NAME);
+    let l = launcher::bind(&path)?;
+    tokio::spawn(hub_socket_loop(core.clone(), l));
+    *bound = true;
+    Ok(())
+}
+
+async fn wait_for_hub(
+    core: &Arc<Core>,
+    wait: std::time::Duration,
+) -> Option<(crate::mux::Control, CancellationToken)> {
     let mut rx = core.hub_gen.subscribe();
-    let deadline = tokio::time::Instant::now() + core.cfg.proxy_hub_wait;
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
         if let Some(h) = core.newest_control() {
             return Some(h);

@@ -114,6 +114,7 @@ pub fn plan(kind: PodKind) -> PodPlan {
             at("bundles/7/b-12")
         },
         app_socket: PathBuf::from("/run/openseat/app.sock"),
+        hub_socket: None,
         run_dir: PathBuf::from("/run/openseat"),
         log_dir,
         shape: PodShape {

@@ -640,6 +640,9 @@ pub struct Ctx<'a> {
     /// The protections and the images (piece 6.1-D2), where they are
     /// established.
     pub(super) examiner: Option<&'a super::protect::Examiner>,
+    /// The units with a relayed Hub socket: a run's pod has one when the
+    /// Hub gave it a place (stage 2b §5).
+    pub(super) relays: Option<&'a crate::remote::hub_socket::HubSocketRelays>,
 }
 
 fn refused(message: impl Into<String>) -> Error {
@@ -890,6 +893,7 @@ impl Ctx<'_> {
             command: task.command.clone(),
             workdir: task.workdir.clone(),
             app_socket: shared_dir_and_socket(self.layout, id, task.run.as_ref()).1,
+            hub_socket: None,
             run_dir: shared_dir_and_socket(self.layout, id, task.run.as_ref()).0,
             log_dir: task.log_dir.clone().unwrap_or_default(),
             shape: PodShape {
@@ -926,8 +930,14 @@ impl Ctx<'_> {
             PodKind::Run => RemoteKind::Run,
             _ => RemoteKind::Maintenance,
         };
-        let spec = spec_of(&id, task);
-        let plan = self.plan(&spec, task)?;
+        let mut spec = spec_of(&id, task);
+        let mut plan = self.plan(&spec, task)?;
+        // A run's Hub socket, where the Hub gave the run a relayed place.
+        if task.kind == PodKind::Run
+            && let Some(relays) = self.relays
+        {
+            relays.give(&mut spec, &mut plan);
+        }
         let mounted = mounted_paths(&plan);
         let backend = self.remote.config().backend.clone();
         // Held before its room is taken: the sweep gives back the room
@@ -946,7 +956,14 @@ impl Ctx<'_> {
         }
         let run_id = task.run.as_ref().map(|r| r.run_id);
         match self.remote.start_with_run(kind, run_id, &spec, plan).await {
-            Ok(()) => Ok(held),
+            Ok(()) => {
+                if task.kind == PodKind::Run
+                    && let Some(relays) = self.relays
+                {
+                    relays.begin(&id);
+                }
+                Ok(held)
+            }
             Err(mut error) => {
                 // A test's crash: the Hub is gone, and cleans nothing up.
                 #[cfg(feature = "host-pod")]

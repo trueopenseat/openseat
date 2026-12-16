@@ -26,6 +26,7 @@ use crate::remote::cluster::{
     Cluster, ClusterError, LABEL_BACKEND, LABEL_INSTALLATION, Pod, PodList, PodPlan, PodShape,
     Terminated, Waiting,
 };
+use crate::remote::hub_socket::{HubSocketEntry, HubSocketRelays, relayed_units};
 use crate::remote::machine::{Remote, RemoteConfig};
 use crate::remote::records::{Holders, RemoteRecords};
 use openseat_types::error::{Error, Result};
@@ -34,7 +35,7 @@ use openseat_types::id::{BuildId, InstanceId, SpaceId};
 use openseat_types::paths::Layout;
 use openseat_types::plan::{EnvironmentPlan, PlanStep};
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -390,7 +391,8 @@ impl HostPodCluster {
             .arg("--log-dir")
             .arg(&plan.log_dir)
             .arg("--launcher-timeout")
-            .arg("30")
+            .arg("30");
+        agent
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -694,7 +696,7 @@ pub struct HostPodBackend {
     inner: ProcessBackend,
     remote: Remote,
     layout: Layout,
-    relays: Arc<Mutex<BTreeSet<InstanceId>>>,
+    relays: HubSocketRelays,
 }
 
 impl std::fmt::Debug for HostPodBackend {
@@ -725,9 +727,9 @@ impl HostPodBackend {
         });
         Self {
             inner: ProcessBackend::new(layout.clone(), builds),
+            relays: HubSocketRelays::new(remote.streams()),
             remote,
             layout,
-            relays: Arc::default(),
         }
     }
 
@@ -735,8 +737,12 @@ impl HostPodBackend {
         &self.remote
     }
 
-    fn relays(&self) -> std::sync::MutexGuard<'_, BTreeSet<InstanceId>> {
-        lock(&self.relays)
+    /// The same backend, whose units' Hub sockets are served by `entry`
+    /// (piece 6.2-B), as the Hub's are.
+    #[must_use]
+    pub fn with_hub_sockets(mut self, entry: HubSocketEntry) -> Self {
+        self.relays.serve_with(entry);
+        self
     }
 
     /// The pod this kind plans for an instance: what `start` gives the
@@ -761,6 +767,7 @@ pub fn pod_plan(layout: &Layout, spec: &InstanceSpec) -> PodPlan {
         command: spec.command.clone(),
         workdir: spec.workdir.clone(),
         app_socket: layout.instance_socket(id),
+        hub_socket: None,
         run_dir: layout.instance_run_dir(id),
         log_dir: log_dir(layout, id),
         shape: PodShape {
@@ -792,10 +799,12 @@ impl Backend for HostPodBackend {
     async fn prepare(&self, spec: EnvironmentSpec, log: LogSink) -> Result<EnvironmentRef> {
         self.inner.prepare(spec, log).await
     }
-    async fn start(&self, spec: InstanceSpec) -> Result<InstanceRef> {
-        let plan = self.pod_plan(&spec);
+    async fn start(&self, mut spec: InstanceSpec) -> Result<InstanceRef> {
+        let mut plan = self.pod_plan(&spec);
+        self.relays.give(&mut spec, &mut plan);
         let id = spec.instance_id.clone();
         self.remote.start(&spec, plan).await?;
+        self.relays.begin(&id);
         Ok(InstanceRef::new(id))
     }
     async fn stop(&self, instance: &InstanceRef, grace: Duration) -> Result<()> {
@@ -850,7 +859,7 @@ impl Backend for HostPodBackend {
         self.inner.finish_run(run, keep_output).await
     }
     async fn remove_run(&self, run: &RunRef) -> Result<()> {
-        self.relays().remove(&run.instance_id);
+        self.relays.close(&run.instance_id);
         self.inner.remove_run(run).await
     }
     async fn hub_socket_dir(
@@ -858,15 +867,22 @@ impl Backend for HostPodBackend {
         _space: SpaceId,
         instance: &InstanceId,
     ) -> Result<HubSocketPlace> {
-        self.relays().insert(instance.clone());
+        self.relays.open(instance);
+        // An adopted instance's row is held already (the listing took it),
+        // and its streams are served from now on; a run's are once what
+        // takes the run up took its row; a start's once the start
+        // returned.
+        if self.remote.holds(instance).await? {
+            self.relays.begin(instance);
+        }
         Ok(HubSocketPlace::Relayed)
     }
     async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
-        self.relays().remove(instance);
+        self.relays.close(instance);
         Ok(())
     }
     async fn hub_socket_dirs(&self) -> Result<Vec<InstanceId>> {
-        Ok(self.relays().iter().cloned().collect())
+        relayed_units(&self.relays, &self.remote).await
     }
     async fn space_data_empty(&self, space: SpaceId) -> Result<bool> {
         self.inner.space_data_empty(space).await

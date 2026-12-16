@@ -4,9 +4,10 @@
 # installs the chart with the Hub's own workload on a prepared one-node
 # cluster, lets the Hub establish its protections in real pods, publishes
 # a small application through the Hub's API, restarts the Hub, replaces its
-# pod while an instance runs (the succession of piece 6.1-G), deletes the
-# space, and runs the other cluster scripts of this directory against that
-# installation. One line for each case:
+# pod while an instance runs (the succession of piece 6.1-G), publishes an
+# application that speaks the Hub socket and a per-user one (piece 6.2-B),
+# deletes the space, and runs the other cluster scripts of this directory
+# against that installation. One line for each case:
 #
 #   PASS <case>
 #   FAIL <case>: <what was seen>
@@ -75,11 +76,13 @@
 #               hold "openseat". Passed on to chart-tests.sh.
 #   OPENSEAT_TEST_STAGES
 #               the stages to run, as words. Default "chart install
-#               status content runs protections restart succession delete
-#               check files command", which
+#               status content runs protections restart succession
+#               hubsocket delete check files command", which
 #               is also their order whatever the order of the words.
 #               `install` is needed by every later one, and `content` by
-#               `restart`, `succession` and `delete`. `chart` is chart-tests.sh, which
+#               `restart`, `succession` and `delete`. `hubsocket` publishes
+#               two spaces of its own (the `hub-socket` and `per-user`
+#               fixtures of the Hub's tests) and deletes them again. `chart` is chart-tests.sh, which
 #               installs a release of its own before this one.
 #   OPENSEAT_TEST_INTERVAL
 #               passed on to protections-tests.sh: the seconds it waits
@@ -109,7 +112,9 @@
 # makes carries the release's name. At the end, whatever happened, it
 # removes the release, both namespaces, the volumes, the admission rules,
 # the directory in the export, and the node's label and the profile if it
-# set them. The images stay.
+# set them; the stage `hubsocket` runs one pod in `kube-system` (the
+# ingress namespace the chart's rules allow), `<release>-probe`, and
+# removes it. The images stay.
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -163,7 +168,7 @@ python_path=${OPENSEAT_TEST_PYTHON_PATH:-/usr/local/bin/python3.13}
 uv_dir=${OPENSEAT_TEST_UV_DIR:-/opt/uv}
 port=${OPENSEAT_TEST_PORT:-18480}
 require=${OPENSEAT_TEST_REQUIRE:-default}
-stages=${OPENSEAT_TEST_STAGES:-chart install status content runs protections restart succession delete check files command}
+stages=${OPENSEAT_TEST_STAGES:-chart install status content runs protections restart succession hubsocket delete check files command}
 first_process=${OPENSEAT_TEST_FIRST_PROCESS:-hub}
 fixture=${OPENSEAT_TEST_FIXTURE:-$repo/crates/openseat-hub/tests/fixtures/fastapi}
 has_stage() { case " $stages " in *" $1 "*) return 0 ;; esac; return 1; }
@@ -210,6 +215,8 @@ cleanup() {
         exit $status
     fi
     kc delete pod --all -n "$ns" --wait=false >/dev/null 2>&1
+    # The stage `hubsocket`'s control pod, if a run ended within it.
+    kc -n kube-system delete pod "$rel-probe" --ignore-not-found --wait=false >/dev/null 2>&1
     helm uninstall "$rel" -n "$ns_hub" >/dev/null 2>&1
     # The chart keeps the content namespace and the claims: they are
     # removed here by name.
@@ -930,6 +937,188 @@ if has_stage succession && [ "$deployed" = yes ]; then
         fi
     else
         bad "a Hub pod deleted by force is replaced by a pod of another UID" "after 10 minutes: $(hub_log)"
+    fi
+fi
+
+# --- hubsocket: the Hub socket through the agent, and a per-user instance --------
+# Piece 6.2-B. A space of the `hub-socket` fixture of the Hub's tests asks
+# for its own space on OPENSEAT_HUB_SOCKET (the agent's socket in the pod's
+# shared directory, carried to the Hub over the agent's link); the pod
+# itself cannot open a connection to the Hub. A space of the `per-user`
+# fixture with `identity = "start"` starts an instance for the one user
+# who asks, and tells it whose it is. Both spaces are deleted again before
+# the stage `delete`, which expects no other pod of content.
+if has_stage hubsocket && [ "$installed" = yes ]; then
+    wait_for 600 hub_ready
+    curl --silent --fail --max-time 3 --output /dev/null "$hub_url/api/v1/meta" || forward
+    # What a space answers on a path, with a token of its own.
+    ask_space() {
+        curl --silent --fail --max-time 15 -H "Host: $1.$content_domain:$port" \
+            -H "Authorization: Bearer $2" "$hub_url$3"
+    }
+    field_of() {
+        python3 -c 'import json, sys
+v = json.loads(sys.argv[1])
+for k in sys.argv[2].split("."):
+    v = v.get(k) if isinstance(v, dict) else None
+print("" if v is None else v)' "$1" "$2" 2>/dev/null
+    }
+    publish() { # space fixture extra-config: deploys, says whether it did
+        mkdir "$work/$1" && cp -r "$repo/crates/openseat-hub/tests/fixtures/$2"/. "$work/$1/" &&
+            (cd "$work/$1" && "${cli[@]}" init --name "$1" >/dev/null 2>&1) &&
+            printf '%b' "$3" >>"$work/$1/openseat.toml" &&
+            (cd "$work/$1" && timeout 1200 "${cli[@]}" deploy >"$work/$1.deploy" 2>&1)
+    }
+    # Sets `token` to a new read token of a space's directory. It is
+    # called in this shell, not in `$(...)`, so that the token's id is kept
+    # in `made_tokens`, and each is revoked again at the end of the stage.
+    made_tokens=()
+    token_of() {
+        local pair
+        token=
+        pair=$( (cd "$work/$1" && "${cli[@]}" tokens create --label harness --scope read 2>/dev/null) |
+            awk '$1 == "id:" { id = $2 } $1 == "token:" { value = $2 } END { if (id != "" && value != "") print id, value }')
+        [ -n "$pair" ] || return 0
+        made_tokens+=("${pair%% *}")
+        token=${pair#* }
+    }
+    # Which of the addresses `host:port ...` a pod connects to, one
+    # `reached host:port` line each, then `done`.
+    probe_py='
+import socket, sys
+for target in sys.argv[1:]:
+    host, port = target.rsplit(":", 1)
+    try:
+        socket.create_connection((host, int(port)), timeout=5).close()
+        print("reached", target)
+    except OSError:
+        pass
+print("done")'
+
+    hs_space="s$rand"
+    pods_before=$(content_pods)
+    if publish "$hs_space" hub-socket "" &&
+        "${cli[@]}" settings -s "$hs_space" --self-access on >/dev/null 2>&1; then
+        ok "a bundle that speaks the Hub socket is deployed, with self-access on"
+        token_of "$hs_space"
+        hs_token=$token
+        own=
+        own_served() { own=$(ask_space "$hs_space" "$hs_token" /own) && [ -n "$(field_of "$own" body.name)" ]; }
+        if [ -n "$hs_token" ] && wait_for 120 own_served && [ "$(field_of "$own" status)" = 200 ] &&
+            [ "$(field_of "$own" body.name)" = "$hs_space" ]; then
+            ok "the instance gets its own space from OPENSEAT_HUB_SOCKET, through its agent"
+        else
+            bad "the instance gets its own space from OPENSEAT_HUB_SOCKET, through its agent" \
+                "$(first_line "${own:-no answer}")"
+        fi
+        place=$(field_of "$(ask_space "$hs_space" "$hs_token" /)" socket)
+        case "$place" in
+        */hub.sock) ok "OPENSEAT_HUB_SOCKET names hub.sock in the pod's shared directory" ;;
+        *) bad "OPENSEAT_HUB_SOCKET names hub.sock in the pod's shared directory" "\`$place\`" ;;
+        esac
+        # Nothing in the pod opens a connection to the Hub: not to its
+        # pod's address, on the port of its API or any other it declares,
+        # nor to its Service. A connection that fails counts only beside a
+        # control: the same probe from a pod the chart's rules let reach
+        # the Hub's port (one in `hub.networkPolicy.ingressNamespace`,
+        # `kube-system` by default) must reach the API port and the Service.
+        hs_pod=$(comm -13 <(printf '%s\n' "$pods_before" | sort) <(content_pods | sort) | awk 'NR == 1 { print $1 }')
+        hub_ip=$(kc -n "$ns_hub" get pod "$hub_pod" -o 'jsonpath={.status.podIP}' 2>/dev/null)
+        hub_ports=$(kc -n "$ns_hub" get pod "$hub_pod" \
+            -o 'jsonpath={range .spec.containers[*].ports[*]}{.containerPort} {end}' 2>/dev/null)
+        api_port=$(kc -n "$ns_hub" get pod "$hub_pod" \
+            -o 'jsonpath={.spec.containers[0].ports[?(@.name=="http")].containerPort}' 2>/dev/null)
+        svc=$(kc -n "$ns_hub" get service "$full" -o 'jsonpath={.spec.clusterIP}:{.spec.ports[0].port}' 2>/dev/null)
+        targets=
+        for p in $hub_ports; do targets="$targets $hub_ip:$p"; done
+        targets="$targets $svc"
+        control_ns=kube-system
+        control_pod="$rel-probe"
+        control=
+        control_made=
+        if [ -n "$hub_ip" ] && [ -n "$api_port" ] && [ -n "${svc%:}" ] &&
+            kc -n "$control_ns" run "$control_pod" --image "$content_image" --image-pull-policy=Never \
+                --restart=Never --labels "app.kubernetes.io/instance=$rel" \
+                --command -- sleep 600 >/dev/null 2>&1; then
+            control_made=yes
+            control_runs() { [ "$(kc -n "$control_ns" get pod "$control_pod" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ]; }
+            # shellcheck disable=SC2086 # the targets are words
+            wait_for 120 control_runs &&
+                control=$(kc -n "$control_ns" exec "$control_pod" -- python3 -c "$probe_py" $targets 2>&1)
+        fi
+        kc -n "$control_ns" delete pod "$control_pod" --wait=false >/dev/null 2>&1
+        if printf '%s\n' "$control" | grep -qx "reached $hub_ip:$api_port" &&
+            printf '%s\n' "$control" | grep -qx "reached $svc"; then
+            ok "the control: a pod the rules allow reaches the Hub's API port and its Service"
+            reached=
+            if [ -n "$hs_pod" ]; then
+                # shellcheck disable=SC2086 # the targets are words
+                reached=$(kc -n "$ns" exec "$hs_pod" -c app -- python3 -c "$probe_py" $targets 2>&1)
+            fi
+            if [ "$reached" = "done" ]; then
+                ok "the instance's pod cannot open a connection to the Hub (${targets# })"
+            else
+                bad "the instance's pod cannot open a connection to the Hub (${targets# })" \
+                    "pod \`$hs_pod\`: $(first_line "${reached:-no answer}")"
+            fi
+        elif [ -n "$control_made" ]; then
+            # The control ran and did not reach what the rules let it
+            # reach: the chart's rules or the Hub's addresses are wrong.
+            bad "the control: a pod the rules allow reaches the Hub's API port and its Service" \
+                "from $control_ns: $(first_line "${control:-no probe ran}"), Hub at \`$hub_ip\` port \`$api_port\`, Service \`$svc\`"
+        else
+            # Only when the control cannot be made at all: the Hub's
+            # addresses cannot be read, or no pod can be made from the
+            # content image in that namespace.
+            skipped "the instance's pod cannot open a connection to the Hub" \
+                "no control pod could be made in $control_ns from \`$content_image\`, or the Hub's addresses cannot be read: Hub at \`$hub_ip\` port \`$api_port\`, Service \`$svc\`"
+        fi
+    else
+        bad "a bundle that speaks the Hub socket is deployed, with self-access on" \
+            "$(first_line "$(tail -n 6 "$work/$hs_space.deploy" 2>&1)")"
+    fi
+
+    pu_space="u$rand"
+    if publish "$pu_space" per-user '\n[session]\nidentity = "start"\n\n[capacity]\nmax_instances = 2\n'; then
+        ok "a per-user bundle (identity = \"start\") is deployed"
+        token_of "$pu_space"
+        pu_token=$token
+        who=
+        who_served() { who=$(ask_space "$pu_space" "$pu_token" /) && [ -n "$(field_of "$who" instance)" ]; }
+        if [ -n "$pu_token" ] && wait_for 180 who_served && [ "$(field_of "$who" user)" = admin ]; then
+            ok "a per-user instance starts for the user who asks and is told whose it is"
+        else
+            bad "a per-user instance starts for the user who asks and is told whose it is" \
+                "$(first_line "${who:-no answer}")"
+        fi
+        again=$(ask_space "$pu_space" "$pu_token" /)
+        if [ -n "$who" ] && [ "$(field_of "$again" instance)" = "$(field_of "$who" instance)" ]; then
+            ok "the same user reaches the same per-user instance again"
+        else
+            bad "the same user reaches the same per-user instance again" "$(first_line "$again")"
+        fi
+    else
+        bad "a per-user bundle (identity = \"start\") is deployed" \
+            "$(first_line "$(tail -n 6 "$work/$pu_space.deploy" 2>&1)")"
+    fi
+
+    revoked=0
+    for id in "${made_tokens[@]}"; do
+        if "${cli[@]}" tokens revoke "$id" >/dev/null 2>&1; then
+            revoked=$((revoked + 1))
+        else
+            echo "INFO the token $id was not revoked"
+        fi
+    done
+    echo "INFO ${#made_tokens[@]} tokens made by the stage, $revoked revoked"
+    for s in "$hs_space" "$pu_space"; do
+        [ -d "$work/$s" ] && (cd "$work/$s" && "${cli[@]}" delete --yes >/dev/null 2>&1)
+    done
+    only_before() { [ "$(content_pods | awk '{ print $1 }' | sort)" = "$(printf '%s\n' "$pods_before" | awk 'NF { print $1 }' | sort)" ]; }
+    if wait_for 180 only_before; then
+        ok "the two spaces are deleted and their pods are gone"
+    else
+        bad "the two spaces are deleted and their pods are gone" "$(first_line "$(content_pods)")"
     fi
 fi
 
