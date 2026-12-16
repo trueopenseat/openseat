@@ -2278,6 +2278,18 @@ schedule. `openseat-hub backup` does not include outputs.
 
 ### Fixed
 
+- The memory probe of the `kubernetes` kind left `resource_limits` of the
+  instances pending ("the probe gave no answer") in about one
+  establishment in five on a one-node k3s (containerd, cgroup v2): with
+  `memory.oom.group` the kernel ends every process of the container, the
+  launcher too, and containerd reported 137 with `Error`, not
+  `OOMKilled`. Such an end is still not counted as the limit (C70); the
+  probe is now made again at once in a fresh pod, up to three in one
+  establishment, each only once the pod before is shown gone and its user
+  id given back (C71). A container cannot see its pod's or a sibling's
+  control group (`/sys/fs/cgroup` is its own), so no evidence beside the
+  launcher's word could count the kill. The release build no longer warns
+  of an unreachable `else` in the kind (without the `host-pod` feature).
 - On the `podman` backend a run that was stopped at its moving deadline
   was recorded as a failure with exit code 143 (`run.failed`), not as
   stopped at its deadline (`lost` with `"detail": "deadline"`): the
