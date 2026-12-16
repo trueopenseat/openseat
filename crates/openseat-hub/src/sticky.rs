@@ -1127,8 +1127,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines[1].starts_with("PROBLEM: replica `hub-1`")
-                && lines[1].contains("(to `hub-0`)"),
+            lines[1].starts_with("PROBLEM: replica `hub-1`") && lines[1].contains("(to `hub-0`)"),
             "{lines:?}"
         );
 
