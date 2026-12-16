@@ -2027,7 +2027,7 @@ space from `OPENSEAT_HUB_SOCKET`, finds it in the pod's shared directory,
 and its pod reaches neither a port of the Hub's pod nor its Service, beside
 a control pod in `kube-system` that must reach both; a space of the `per-user`
 fixture starts an instance for the administrator and tells it so; both
-deleted again; not yet run on a cluster),
+deleted again),
 `delete` (the space gone, with its pod, its directory and the builds'
 user ids), `check` (`openseat-hub check` in the Hub's pod, then
 check-tests.sh), `files` (files-tests.sh) and `command` (a Job of
@@ -2054,6 +2054,77 @@ The workflow `kubernetes` (`.github/workflows/kubernetes.yml`) runs the
 script on a hosted machine when it is started by hand and once a week,
 never on a push; it has not run yet. See the head of the script for
 every variable.
+
+A later run of every stage on the same cluster, `hubsocket` included,
+ended with `SUMMARY: 247 passed, 0 failed, 20 skipped` in 26 minutes and
+left nothing behind.
+
+### Several replicas on PostgreSQL behind Traefik
+
+`tests/cluster/kubernetes/replicas-tests.sh` shows what pieces 6.3-A,
+6.3-B and 6.3-C need a cluster for. It takes the variables of
+`run-all.sh` and runs alone, after it: each release's admission rule for
+NFS volumes refuses the volumes of another, so two releases of the chart
+cannot be installed at once. It makes, in namespaces of its own
+(`<prefix>-r-<random>-hub`, `-content`, `-db`, `-ing`): a CA and its
+certificates; a PostgreSQL pod that answers only TLS, with the Hub's
+role, database and schema; a Traefik v3 of its own, whose Ingress
+provider watches only the Hub's namespace and needs no resource of the
+whole cluster; and the chart on that database with
+`cluster.balancer_cookie_value = "traefik"`. What the chart has no value
+for is patched: the Hub's trust of the CA (`SSL_CERT_FILE`), and a
+second replica, since the chart refuses `hub.replicas` above 1 (the
+StatefulSet is scaled and the Role of the Hub's own pod names the second
+pod). Both replicas read their keys from one secret
+(`hub.keys.existingSecret`) made from the first replica's. The
+PostgreSQL pod runs with the AppArmor profile `Unconfined`: under a
+node's default profile that refuses signals between the processes of a
+container, PostgreSQL's I/O workers are never woken and a connection
+hangs in authentication. Its stages (`OPENSEAT_TEST_STAGES`) are
+`deadline` (6.3-B), `replicas` (6.3-A) and `ingress` (6.3-C); the head
+of the script says what each case does.
+
+On the cluster above (one node, k3s 1.37, kube-router, NFS 4.2, Traefik
+v3.8.2) its run ended with `SUMMARY: 51 passed, 0 failed, 0 skipped` in 17
+minutes and left nothing behind. What it showed:
+
+- **Deadlines (6.3-B).** With the database's container frozen through
+  its cgroup, the Hub could confirm no deadline, and the agents stopped
+  the three runs 112 s after the freeze (`run_grace` 2 minutes):
+  a run that dies of TERM ended with exit code 143, one that ignores TERM
+  was killed after the stop's 5 s with 137, one that exits 0 on TERM
+  with 0. The kubelet's `finishedAt`, in whole seconds, was 0.35 s
+  before the agent's mark for the first and the third, and 4.65 s after
+  it for the killed one: within the 1 s tolerance before the mark. Once
+  the database answered again, the first two were lost ("stopped at its
+  deadline") and tried again, and the third counted as a success, not
+  tried again.
+- **Replicas (6.3-A).** A second replica joins once the administrator
+  confirmed (`openseat admin nodes confirm --yes`); without it, it stays
+  `joining` and its startup probe restarts its container every five
+  minutes. Runs of five spaces asked of both replicas at once never had
+  more than `max_instances` (5) pods of content; the starts beyond it
+  ended `node.at_capacity` (a run so refused fails, it does not wait).
+  A space runs at most `runs_per_space` (2) runs at once across the
+  replicas. With the second replica stopped and then killed (its pod
+  deleted, no TERM handled), the first cleaned the gone member within
+  4 s, took the pod of its instance (the same pod) and its running run;
+  the instance's Hub socket answered through the first replica 26 s
+  after the kill, and the run's socket kept answering (72 of 73 asks
+  after the kill). A lock on `claims.lock` held from the NFS server's
+  side made a build's give back wait and be tried again until it was let
+  go (the wait was logged 48 s into the lock).
+- **Traefik (6.3-C).** Both replicas passed the test through the ingress
+  at start (the first try can find that Traefik does not know the new
+  pod yet; the next, 5 s later, passed). A value computed for a replica
+  reached it 5 times in 5 with no cookie set again, and a value that
+  names no replica got a new cookie. With the second replica draining,
+  Traefik sent half of the new browsers to it, and each was answered by
+  a 307 whose headers set Traefik's cookie twice, first the draining
+  replica's value (Traefik's) and then the active one's (the Hub's), so
+  the browser keeps the active one's and lands there. A browser with the
+  draining replica's own value stays; once that replica holds no instance
+  of the space it is answered `503 space.at_capacity`.
 
 ## Testing the chart on a cluster
 
