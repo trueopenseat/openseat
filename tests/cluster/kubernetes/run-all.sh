@@ -582,13 +582,28 @@ fi
 # left once they ended.
 if has_stage runs && [ "$installed" = yes ]; then
     run_pods() { kc -n "$ns" get pods -l openseat.io/kind=run -o name 2>/dev/null; }
-    # Notes every pod of a run it sees, for `$2` seconds, into `$1`.
+    # Notes every pod of a run it sees, for `$2` seconds, into `$1`, as
+    # `pod/<name> <activeDeadlineSeconds>` lines.
     watch_run_pods() {
         local until=$((SECONDS + $2))
         while [ "$SECONDS" -lt "$until" ]; do
-            run_pods >>"$1"
+            kc -n "$ns" get pods -l openseat.io/kind=run \
+                -o 'jsonpath={range .items[*]}pod/{.metadata.name} {.spec.activeDeadlineSeconds}{"\n"}{end}' \
+                >>"$1" 2>/dev/null
             sleep 1
         done
+    }
+    # The backstop (C36): every pod of a run has `activeDeadlineSeconds`,
+    # the run's time limit and `startup_timeout` and a minute, so more
+    # than the start timeout and the minute alone.
+    backstop_set() {
+        awk '$1 ~ /^pod\// { n++; if ($2 !~ /^[0-9]+$/ || $2 <= 180) bad++ } END { exit !(n > 0 && bad == 0) }' "$1"
+    }
+    # The directories of the runs that ended and were removed: neither
+    # `runs/<run>/` nor the agent's `logs/runs/<instance>` is left.
+    no_run_dirs() {
+        [ -z "$(find "$volume/runs" -mindepth 1 -maxdepth 1 2>/dev/null)" ] &&
+            [ -z "$(find "$volume/logs/runs" -mindepth 1 -maxdepth 1 2>/dev/null)" ]
     }
     job="${space}j"
     mkdir "$work/$job"
@@ -610,6 +625,11 @@ if has_stage runs && [ "$installed" = yes ]; then
         wait "$watcher" 2>/dev/null
         if grep -q '^pod/' "$seen"; then
             ok "the one-off run was a pod of kind run"
+            if backstop_set "$seen"; then
+                ok "the run's pod has its backstop, activeDeadlineSeconds $(awk '{ print $2; exit }' "$seen") s"
+            else
+                bad "the run's pod has its backstop (activeDeadlineSeconds above 180 s)" "$(first_line "$(sort -u "$seen")")"
+            fi
         else
             bad "the one-off run was a pod of kind run" "no pod with openseat.io/kind=run was seen"
         fi
@@ -636,6 +656,14 @@ if has_stage runs && [ "$installed" = yes ]; then
             jobs_cli schedule --clear >/dev/null 2>&1
         else
             bad "a run of the schedule is started as a pod and succeeds" "$(first_line "$out")"
+        fi
+        # Every run ended and was removed (`remove_run`): none of its
+        # directories is left.
+        if wait_for 120 no_run_dirs; then
+            ok "the directories of the ended runs are removed (runs/<run>, logs/runs/<instance>)"
+        else
+            bad "the directories of the ended runs are removed (runs/<run>, logs/runs/<instance>)" \
+                "$(first_line "$(ls "$volume/runs" "$volume/logs/runs" 2>&1)")"
         fi
         jobs_cli delete --yes >/dev/null 2>&1
     else
