@@ -11,11 +11,16 @@ See the status and the known limitations in the [README](./README.md).
 ### The `kubernetes` kind: a replaced Hub pod takes over at once (stage 6, piece 6.1-G)
 
 - **Each Hub records the pod it runs in** (`member_pods`: namespace, name
-  and UID, from the variables of the downward API the chart sets). A
+  and UID, from the variables of the downward API the chart sets), once
+  a `get` of its own pod answered that UID; a Hub whose variables the
+  cluster does not confirm (a manifest outside the chart, a pod deleted
+  while its container runs on, an API it cannot read) records nothing
+  and uses no other member's pod as a proof, and says why. A
   Hub that starts in a new pod of the same name, whose runtime directory
   is new and so proves nothing, asks the cluster for the pod the earlier
   member recorded. When the API answers that no pod has that name, or
-  that the pod of that name has another UID, the earlier pod is gone:
+  that the pod of that name has another UID, the earlier pod is gone
+  (only the API's own `NotFound` for that pod counts, not a bare `404`):
   the new Hub succeeds the earlier member at once, moves its runs,
   entries, claims and held spaces, and takes its instances with a higher
   epoch. The start log names the pod that was shown gone. Before, a
@@ -33,7 +38,12 @@ See the status and the known limitations in the [README](./README.md).
   its open relays, on PostgreSQL the database refuses its writes (its
   member is ended), and its attempt to join again is refused while the
   successor's pod is there. On SQLite the claim's one-pod access mode
-  stays the fence of the file (unchanged). Tests show
+  stays the fence of the file (unchanged). The claims of build user ids
+  on the shared volume, which the database does not fence, are changed
+  only while the Hub's member still holds by its own account; a former
+  Hub can still change one until its next heartbeat (at most five
+  seconds). The stage `succession` deletes the pod by force as well.
+  Tests show
   each of these with a stand-in for the cluster, on SQLite and on
   PostgreSQL; the cluster harness has a stage `succession` for a real
   cluster, which has not run yet.

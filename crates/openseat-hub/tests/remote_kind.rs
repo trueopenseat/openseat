@@ -11,13 +11,16 @@
 //! former pod gone, and not without that answer; the former Hub is then
 //! refused by every agent, its open relays are cut, and its database
 //! writes are refused; a container restarted in the same pod is still
-//! proven by the lock of S5 C93.
+//! proven by the lock of S5 C93. A Hub whose own pod the cluster does not
+//! show with its UID (a forged manifest, a pod deleted while its
+//! container runs on) records no pod and uses no pod proof.
 
 use openseat_exec::backend::BoxFuture;
 use openseat_exec::backend::{Backend, InstanceRef};
 use openseat_exec::conformance::{Harness, lifecycle, ready_check, wait_ready};
 use openseat_exec::env::BuildSettings;
 use openseat_exec::host_pod::{HostPodBackend, HostPodCluster};
+use openseat_exec::kubernetes::uids::UidClaims;
 use openseat_exec::remote::authority::HubCertSpec;
 use openseat_exec::remote::authority::{
     Authorities, AuthorityKey, AuthoritySet, DEFAULT_CERT_LIFE, HubCredentials,
@@ -29,12 +32,12 @@ use openseat_hub::membership::{Facts, LOCK_FILE, Membership, PodFacts, RuntimeLo
 use openseat_hub::remote_records::{StoreHolders, StoreRecords};
 use openseat_store::HubStore;
 use openseat_store::model::{EndedWhy, NodeId};
-use openseat_store::repo::{MemberRepo, RemoteRepo};
+use openseat_store::repo::{MemberRepo, RemoteRepo, RunRepo};
 use openseat_types::config::HubConfig;
-use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::id::{InstanceId, RunId, SpaceId};
 use openseat_types::paths::Layout;
-use openseat_types::remote::{RemoteChange, RemoteState};
-use std::collections::BTreeMap;
+use openseat_types::remote::{RemoteChange, RemoteState, RemoteSweep};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -90,7 +93,7 @@ impl Fixture {
             BuildSettings::default(),
             self.cluster.clone(),
             Arc::new(StoreRecords(records.clone())),
-            Arc::new(StoreHolders(store.clone())),
+            Arc::new(StoreHolders::new(store.clone())),
             HubCredentials::new(
                 self.authorities.clone(),
                 &member,
@@ -295,16 +298,23 @@ const HUB_POD: &str = "openseat-0";
 struct ClusterPods {
     uids: Mutex<BTreeMap<String, String>>,
     unreachable: AtomicBool,
+    /// Pods ("namespace/name") about which the API does not answer.
+    unanswered: Mutex<BTreeSet<String>>,
     asked: AtomicU32,
 }
 
 impl ClusterPods {
     /// The StatefulSet's pod is now the one of `uid`.
     fn runs(&self, uid: &str) {
+        self.runs_at(HUB_POD, uid);
+    }
+
+    /// The pod `pod` of the Hub's namespace is now the one of `uid`.
+    fn runs_at(&self, pod: &str, uid: &str) {
         self.uids
             .lock()
             .unwrap()
-            .insert(format!("{HUB_NAMESPACE}/{HUB_POD}"), uid.to_owned());
+            .insert(format!("{HUB_NAMESPACE}/{pod}"), uid.to_owned());
     }
 
     fn asked(&self) -> u32 {
@@ -319,15 +329,13 @@ impl HubPods for ClusterPods {
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>, String>> {
         self.asked.fetch_add(1, Ordering::SeqCst);
-        let answer = if self.unreachable.load(Ordering::SeqCst) {
+        let pod = format!("{namespace}/{name}");
+        let answer = if self.unreachable.load(Ordering::SeqCst)
+            || self.unanswered.lock().unwrap().contains(&pod)
+        {
             Err("the API does not answer".to_owned())
         } else {
-            Ok(self
-                .uids
-                .lock()
-                .unwrap()
-                .get(&format!("{namespace}/{name}"))
-                .cloned())
+            Ok(self.uids.lock().unwrap().get(&pod).cloned())
         };
         Box::pin(async move { answer })
     }
@@ -355,6 +363,19 @@ async fn hub_member(
     cluster: &Arc<ClusterPods>,
     wait: Duration,
 ) -> Result<Arc<Membership>, String> {
+    hub_member_in(store, dir, run, HUB_POD, uid, cluster, wait).await
+}
+
+/// [`hub_member`] as the process of the pod `pod`, by its variables.
+async fn hub_member_in(
+    store: &HubStore,
+    dir: &std::path::Path,
+    run: &str,
+    pod: &str,
+    uid: &str,
+    cluster: &Arc<ClusterPods>,
+    wait: Duration,
+) -> Result<Arc<Membership>, String> {
     let lock = RuntimeLock::take_at(&dir.join(run).join(LOCK_FILE)).map_err(|r| r.message())?;
     Membership::join(
         store,
@@ -368,7 +389,7 @@ async fn hub_member(
             pods: PodFacts {
                 own: Some(PodPlace {
                     namespace: HUB_NAMESPACE.to_owned(),
-                    name: HUB_POD.to_owned(),
+                    name: pod.to_owned(),
                     uid: uid.to_owned(),
                 }),
                 pods: Some(cluster.clone() as Arc<dyn HubPods>),
@@ -522,14 +543,17 @@ async fn replaced_without_the_proof(f: &Fixture, reopen: Reopen) {
         .owner_epoch;
     let store_b = reopen().await;
     // The API does not answer; then it answers that the former pod is
-    // still there (a pod of the former UID). Neither is a proof.
+    // still there (a pod of the former UID), to a Hub whose own pod it
+    // shows (`openseat-1`, of `uid-b`). Neither is a proof.
+    cluster.runs_at("openseat-1", "uid-b");
     for unreachable in [true, false] {
         cluster.unreachable.store(unreachable, Ordering::SeqCst);
         let asked = cluster.asked();
-        let refused = hub_member(
+        let refused = hub_member_in(
             &store_b,
             dir.path(),
             if unreachable { "run-b" } else { "run-c" },
+            if unreachable { HUB_POD } else { "openseat-1" },
             "uid-b",
             &cluster,
             Duration::from_secs(1),
@@ -624,10 +648,15 @@ async fn connect_as(
 }
 
 /// [6.1-G, C32] A former Hub that still runs (a pod deleted by force, or
-/// one the cluster cannot reach) once its successor has the proof: every
-/// agent refuses it after the successor's first contact, its relay open
-/// at the moment is cut, and its database writes are refused. Its own
-/// attempt to rejoin is refused too: the successor's pod is there.
+/// one the cluster cannot reach) once its successor has the proof. It is
+/// frozen (no heartbeat) while the successor takes over, and thawed after:
+/// every agent refuses it after the successor's first contact, its relay
+/// open at the moment is cut, and its database writes are refused (its
+/// pod's row, instances' rows new and old, the sweep's marks, its
+/// fingerprints, runs). Its own attempt to rejoin is refused too: the
+/// successor's pod is there. And once its heartbeat finds its member gone
+/// it changes no claim of a user id on the shared volume (C71 (2)): the
+/// successor's claim stays.
 async fn a_former_hub_is_fenced(f: &Fixture, reopen: Reopen) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = Arc::new(ClusterPods::default());
@@ -660,6 +689,24 @@ async fn a_former_hub_is_fenced(f: &Fixture, reopen: Reopen) {
         .unwrap()
         .unwrap()
         .owner_epoch;
+    // The claims of user ids of each Hub on the shared volume; the former
+    // Hub's follow its membership, as a running Hub's do.
+    let claims_dir = dir.path().join("claims");
+    let a_claims = UidClaims::new(claims_dir.clone(), (170_000, 170_009));
+    a_claims.fence_by(Arc::new(StoreHolders::new(store_a.clone()).while_current(
+        {
+            let a = Arc::clone(&a);
+            Arc::new(move || a.is_current())
+        },
+    )));
+    let b_claims = UidClaims::new(claims_dir.clone(), (170_000, 170_009));
+    let own = a_claims
+        .take("key-a", &BTreeSet::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let own_uid = own.uid();
+    drop(own);
     // A relay of the former Hub, open and idle.
     let mut relay = backend_a.connect(&refs[0]).await.expect("a relay");
     let mut byte = [0u8; 1];
@@ -670,7 +717,8 @@ async fn a_former_hub_is_fenced(f: &Fixture, reopen: Reopen) {
         "the relay is open before the successor comes"
     );
 
-    // The pod is replaced; the former process goes on.
+    // The former process freezes; its pod is replaced.
+    a.pause_heartbeats(true);
     cluster.runs("uid-b");
     let store_b = reopen().await;
     let b = hub_member(
@@ -684,6 +732,15 @@ async fn a_former_hub_is_fenced(f: &Fixture, reopen: Reopen) {
     .await
     .expect("the successor joins at once with the proof");
     assert_eq!(b.succeeded(), Some(a_id.clone()));
+    // The successor takes a claim; the former process is thawed.
+    let theirs = b_claims
+        .take("key-b", &BTreeSet::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let their_uid = theirs.uid();
+    drop(theirs);
+    a.pause_heartbeats(false);
     let backend_b = f.backend_as(&b.following(), &store_b, b.id().as_str());
     let listed = backend_b.list().await.unwrap();
     for i in &refs {
@@ -741,6 +798,71 @@ async fn a_former_hub_is_fenced(f: &Fixture, reopen: Reopen) {
         !matches!(change, Ok(true)),
         "a change of the former holder was taken: {change:?}"
     );
+    let mut row = store_b.remote_instance(&ids[0]).await.unwrap().unwrap();
+    row.id = InstanceId::new();
+    row.member_id = a_id.as_str().to_owned();
+    row.owner_epoch = a_epoch;
+    let refused = [
+        ("a change of an instance", change.map(|_| ()).err()),
+        (
+            "a new instance",
+            a_handle
+                .insert_remote_instance(&row)
+                .await
+                .map(|_| ())
+                .err(),
+        ),
+        (
+            "the sweep's marks",
+            a_handle
+                .set_remote_sweep(&RemoteSweep {
+                    backend: "hostpod".to_owned(),
+                    clean_stop: Some("a-mark".to_owned()),
+                    allowed: None,
+                    left: Vec::new(),
+                })
+                .await
+                .err(),
+        ),
+        (
+            "its fingerprints",
+            a_handle
+                .record_member_fingerprints(&a_id, &BTreeMap::new())
+                .await
+                .map(|_| ())
+                .err(),
+        ),
+        (
+            "a run's deadline",
+            a_handle
+                .set_run_deadline(RunId::new(), &a_id, true)
+                .await
+                .map(|_| ())
+                .err(),
+        ),
+        (
+            "a run moved to it",
+            a_handle
+                .move_run(RunId::new(), &b.id(), &a_id)
+                .await
+                .map(|_| ())
+                .err(),
+        ),
+    ];
+    for (what, refusal) in refused {
+        let refusal = refusal.unwrap_or_else(|| panic!("{what} of the former member was taken"));
+        assert!(
+            refusal.to_string().contains("is ended"),
+            "{what}: {refusal}"
+        );
+    }
+    assert!(
+        store_b
+            .remote_sweep("hostpod")
+            .await
+            .unwrap()
+            .is_none_or(|sweep| sweep.clean_stop.as_deref() != Some("a-mark"))
+    );
     // And a stop by the former Hub stops nothing of the successor's.
     let _ = backend_a.stop(&refs[1], Duration::from_secs(1)).await;
     assert!(backend_b.probe(&refs[1], &ready_check()).await.passed());
@@ -751,6 +873,21 @@ async fn a_former_hub_is_fenced(f: &Fixture, reopen: Reopen) {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(a.is_lost(), "the former Hub rejoined beside its successor");
+    // Its claims change no more: none taken, none given back, its own
+    // and the successor's alike.
+    assert!(!a.is_current());
+    let refused = a_claims.take("key-c", &BTreeSet::new()).await.err();
+    assert!(refused.is_some(), "the former Hub took a claim");
+    assert!(!a_claims.give(their_uid, "key-b").await.unwrap());
+    assert!(!a_claims.give(own_uid, "key-a").await.unwrap());
+    let held: Vec<u32> = b_claims
+        .claims()
+        .await
+        .unwrap()
+        .iter()
+        .map(|c| c.uid)
+        .collect();
+    assert_eq!(held, vec![own_uid, their_uid]);
     for i in &refs {
         backend_b.stop(i, Duration::from_secs(5)).await.unwrap();
     }
@@ -758,13 +895,12 @@ async fn a_former_hub_is_fenced(f: &Fixture, reopen: Reopen) {
 
 /// [6.1-G, C33 (a)] A Hub container restarted in the same pod: the same
 /// runtime directory and the same pod UID. The lock of S5 C93 proves the
-/// earlier process ended, as before; the cluster is not asked.
+/// earlier process ended, as before; the cluster is asked about this
+/// Hub's own pod (its check) and about no earlier member's.
 async fn restarted_in_the_same_pod(f: &Fixture, reopen: Reopen) {
     let dir = tempfile::tempdir().unwrap();
     let cluster = Arc::new(ClusterPods::default());
     cluster.runs("uid-a");
-    // The API would not answer: the lock alone must prove.
-    cluster.unreachable.store(true, Ordering::SeqCst);
     let store_a = reopen().await;
     let a = hub_member(
         &store_a,
@@ -801,9 +937,11 @@ async fn restarted_in_the_same_pod(f: &Fixture, reopen: Reopen) {
     assert_eq!(ended_why(&store_b, &a_id).await, Some(EndedWhy::Succeeded));
     assert_eq!(
         cluster.asked(),
-        asked,
-        "the cluster was asked for the pod of a restart"
+        asked + 1,
+        "the cluster was asked for more than the restarted Hub's own pod"
     );
+    let recorded = store_b.member_pod(b.id().as_str()).await.unwrap().unwrap();
+    assert_eq!(recorded.pod_uid, "uid-a");
     let backend_b = f.backend_as(&b.following(), &store_b, b.id().as_str());
     assert!(
         backend_b
@@ -815,6 +953,165 @@ async fn restarted_in_the_same_pod(f: &Fixture, reopen: Reopen) {
     );
     wait_ready(&backend_b, &i, Duration::from_secs(20)).await;
     backend_b.stop(&i, Duration::from_secs(5)).await.unwrap();
+}
+
+/// A fresh PostgreSQL database, or `None` when no server is named.
+async fn postgres() -> Option<(Arc<openseat_store::testing_postgres::TestDatabase>, Reopen)> {
+    let server = openseat_store::testing_postgres::server_or_skip("succession")?;
+    let db = Arc::new(server.fresh().await);
+    let reopen = pg_reopen(&db);
+    Some((db, reopen))
+}
+
+/// [6.1-G, M1] A Hub whose variables name a UID the cluster does not show
+/// for its pod (a manifest outside the chart) joins, but records no pod:
+/// a later Hub of the same name, in the real pod, does not take that for
+/// a replaced pod and does not take over the live member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_pod_uid_is_not_recorded_and_no_successor_takes_over_its_live_member() {
+    let Some((_db, reopen)) = postgres().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Arc::new(ClusterPods::default());
+    cluster.runs("uid-real");
+    let store_f = reopen().await;
+    let forged = hub_member(
+        &store_f,
+        dir.path(),
+        "run-f",
+        "uid-forged",
+        &cluster,
+        Duration::ZERO,
+    )
+    .await
+    .expect("a Hub with forged variables still joins");
+    assert!(
+        store_f
+            .member_pod(forged.id().as_str())
+            .await
+            .unwrap()
+            .is_none(),
+        "a pod the cluster does not show was recorded"
+    );
+    let store_g = reopen().await;
+    let refused = hub_member(
+        &store_g,
+        dir.path(),
+        "run-g",
+        "uid-real",
+        &cluster,
+        Duration::from_secs(1),
+    )
+    .await
+    .err()
+    .expect("a Hub took over a live member by a forged row");
+    assert!(refused.contains("node.name_taken"), "{refused}");
+    assert!(ended_why(&store_g, &forged.id()).await.is_none());
+    assert!(!forged.is_lost());
+}
+
+/// [6.1-G, M1] A process whose own pod is gone (deleted by force, its
+/// container still running) or cannot be checked uses no pod proof: the
+/// pod of the live member it would succeed being gone too does not let
+/// it in while that member's heartbeat is fresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_whose_own_pod_is_not_shown_succeeds_nobody_by_the_pod_proof() {
+    let Some((_db, reopen)) = postgres().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Arc::new(ClusterPods::default());
+    cluster.runs_at("openseat-1", "uid-a");
+    let store_a = reopen().await;
+    let a = hub_member_in(
+        &store_a,
+        dir.path(),
+        "run-a",
+        "openseat-1",
+        "uid-a",
+        &cluster,
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert!(store_a.member_pod(a.id().as_str()).await.unwrap().is_some());
+    // The live member's pod is being replaced: the cluster shows another.
+    cluster.runs_at("openseat-1", "uid-a2");
+    // The zombie: its own pod `openseat-0` is another's now; then the API
+    // does not answer about it.
+    cluster.runs("uid-new");
+    for (run, uid, unanswered) in [("run-z", "uid-z", false), ("run-y", "uid-new", true)] {
+        if unanswered {
+            cluster
+                .unanswered
+                .lock()
+                .unwrap()
+                .insert(format!("{HUB_NAMESPACE}/{HUB_POD}"));
+        }
+        let store_z = reopen().await;
+        let refused = hub_member(
+            &store_z,
+            dir.path(),
+            run,
+            uid,
+            &cluster,
+            Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .expect("a Hub whose own pod is not shown succeeded by the pod proof");
+        assert!(refused.contains("node.name_taken"), "{refused}");
+        assert!(ended_why(&store_z, &a.id()).await.is_none());
+    }
+    assert!(!a.is_lost());
+}
+
+/// [6.1-G, C33] Like a node that rebooted under a pod that kept its UID:
+/// the runtime directory is new, so the lock proves nothing, and the
+/// recorded pod is this very pod, so the cluster is not asked about it
+/// (only about this Hub's own pod, its check). While the earlier member's
+/// heartbeat is fresh the start is refused (`node.name_taken`); it is the
+/// slow path's to decide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_that_keeps_its_uid_but_not_its_runtime_directory_is_no_proof_on_postgres() {
+    let Some((_db, reopen)) = postgres().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Arc::new(ClusterPods::default());
+    cluster.runs("uid-a");
+    let store_a = reopen().await;
+    let a = hub_member(
+        &store_a,
+        dir.path(),
+        "run-a",
+        "uid-a",
+        &cluster,
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    let asked = cluster.asked();
+    let store_b = reopen().await;
+    let refused = hub_member(
+        &store_b,
+        dir.path(),
+        "run-b",
+        "uid-a",
+        &cluster,
+        Duration::from_secs(1),
+    )
+    .await
+    .err()
+    .expect("a start without the lock's proof took over a fresh member");
+    assert!(refused.contains("node.name_taken"), "{refused}");
+    assert_eq!(
+        cluster.asked(),
+        asked + 1,
+        "the cluster was asked about the earlier member's pod, which is this pod"
+    );
+    assert!(ended_why(&store_b, &a.id()).await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -876,6 +1173,11 @@ async fn without_the_proof_a_replaced_hub_on_sqlite_is_proven_by_the_file() {
     .unwrap();
     assert_eq!(b.succeeded(), None);
     assert_eq!(ended_why(&store_b, &a_id).await, Some(EndedWhy::Silent));
+    // [M1] Its own pod could not be checked: it is not recorded.
+    assert!(
+        store_b.member_pod(b.id().as_str()).await.unwrap().is_none(),
+        "a pod that was not checked was recorded"
+    );
     let backend_b = f.backend_as(&b.following(), &store_b, b.id().as_str());
     assert!(
         backend_b

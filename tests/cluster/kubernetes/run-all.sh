@@ -97,6 +97,11 @@
 #               content image by a tag, which the node then names the
 #               image by (C58); the instance must survive the restart with
 #               a warning. The tag and the namespace are removed again.
+#   OPENSEAT_K3S_CRICTL
+#               the command that reaches the node's container runtime as
+#               crictl (default `k3s crictl`). The stage `succession`
+#               reads with it whether the container of a Hub pod deleted
+#               by force still runs on the node, and that container's log.
 #   OPENSEAT_TEST_KEEP=1
 #               leave everything in place for a look, and say where.
 #
@@ -224,6 +229,7 @@ trap cleanup EXIT INT TERM
 ns_tag="$rel-tag"
 tagged="${content_image%@*}:harness-$rand"
 read -r -a k3s_ctr <<<"${OPENSEAT_K3S_CTR:-k3s ctr}"
+read -r -a k3s_crictl <<<"${OPENSEAT_K3S_CRICTL:-k3s crictl}"
 tagged_by_us=
 untag() {
     [ -n "$tagged_by_us" ] || return 0
@@ -663,7 +669,9 @@ fi
 # the earlier member recorded in `member_pods`, finds it gone (the name is
 # its own pod's, of another UID), says so in its log, and takes the
 # earlier member's instance over at once: the same content pod answers as
-# the same instance within a minute of the new Hub being ready.
+# the same instance within a minute of the new Hub being ready. Then the
+# same with the pod deleted by force, and the former process, where its
+# container runs on, fenced.
 if has_stage succession && [ "$deployed" = yes ]; then
     wait_for 120 served
     instance_before=$(instance_of "$(ask)")
@@ -675,11 +683,12 @@ if has_stage succession && [ "$deployed" = yes ]; then
         uid=$(kc -n "$ns_hub" get pod "$hub_pod" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
         [ -n "$uid" ] && [ "$uid" != "$old_uid" ] && hub_ready
     }
+    proof() { kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep 'the cluster shows gone' | grep -q "$old_uid"; }
+    same_instance() { [ -n "$instance_before" ] && [ "$(instance_of "$(ask)")" = "$instance_before" ]; }
     if [ -n "$old_uid" ] && wait_for 600 replaced && forward; then
         ready_at=$(date +%s)
         new_uid=$(kc -n "$ns_hub" get pod "$hub_pod" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
         ok "the Hub's pod is replaced by a pod of another UID ($old_uid, then $new_uid)"
-        proof() { kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep 'the cluster shows gone' | grep -q "$old_uid"; }
         if wait_for 60 proof; then
             ok "the new Hub took over from the earlier member by the proof that its pod is gone"
             echo "INFO $(kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep -m1 'the cluster shows gone' | cut -c1-240)"
@@ -687,7 +696,6 @@ if has_stage succession && [ "$deployed" = yes ]; then
             bad "the new Hub took over from the earlier member by the proof that its pod is gone" \
                 "$(first_line "$(kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep -E 'took over|joined as|earlier member' | head -n 3)")"
         fi
-        same_instance() { [ -n "$instance_before" ] && [ "$(instance_of "$(ask)")" = "$instance_before" ]; }
         if wait_for 60 same_instance; then
             ok "the same instance answers through the new Hub within $(( $(date +%s) - ready_at )) s of its readiness"
         else
@@ -702,6 +710,62 @@ if has_stage succession && [ "$deployed" = yes ]; then
         fi
     else
         bad "the Hub's pod is replaced by a pod of another UID" "after 10 minutes: $(hub_log)"
+    fi
+
+    # The same, deleted by force (`--grace-period=0 --force`): the API
+    # forgets the pod at once, while its container may still run on the
+    # node. The successor takes over by the same proof; the former
+    # process, if it runs on, is fenced: its member is ended, its writes
+    # are refused, the agents refuse its epoch, and its rejoin is refused
+    # beside the successor's pod (read from its own log on the node).
+    wait_for 120 served
+    instance_before=$(instance_of "$(ask)")
+    old_uid=$(kc -n "$ns_hub" get pod "$hub_pod" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+    old_container=$(kc -n "$ns_hub" get pod "$hub_pod" \
+        -o 'jsonpath={.status.containerStatuses[?(@.name=="hub")].containerID}' 2>/dev/null)
+    old_container=${old_container#*://}
+    kc -n "$ns_hub" delete pod "$hub_pod" --grace-period=0 --force >/dev/null 2>&1
+    if [ -n "$old_uid" ] && wait_for 600 replaced && forward; then
+        ready_at=$(date +%s)
+        ok "a Hub pod deleted by force is replaced by a pod of another UID"
+        if wait_for 60 proof; then
+            ok "after a deletion by force the new Hub took over by the proof that the former pod is gone"
+        else
+            bad "after a deletion by force the new Hub took over by the proof that the former pod is gone" \
+                "$(first_line "$(kc -n "$ns_hub" logs "$hub_pod" 2>/dev/null | grep -E 'took over|joined as|earlier member|not checked|does not show' | head -n 3)")"
+        fi
+        if wait_for 60 same_instance; then
+            ok "after a deletion by force the same instance answers within $(( $(date +%s) - ready_at )) s"
+        else
+            bad "after a deletion by force the same instance answers within a minute" \
+                "$(first_line "$(ask 2>&1 || echo no answer)")"
+        fi
+        former_log() { "${k3s_crictl[@]}" logs "$old_container" 2>&1; }
+        former_runs() {
+            "${k3s_crictl[@]}" inspect -o go-template --template '{{.status.state}}' \
+                "$old_container" 2>/dev/null | grep -q CONTAINER_RUNNING
+        }
+        fenced() {
+            former_log | grep -qE 'was declared gone|is ended, or its hold was given up|agent\.epoch_lower|could not rejoin and leaves'
+        }
+        if [ -z "$old_container" ] || ! "${k3s_crictl[@]}" version >/dev/null 2>&1; then
+            skipped "the former process of a pod deleted by force is fenced" \
+                "the node's container runtime cannot be read here (${k3s_crictl[*]}; OPENSEAT_K3S_CRICTL)"
+        elif ! former_runs && ! former_log >/dev/null 2>&1; then
+            skipped "the former process of a pod deleted by force is fenced" \
+                "its container ended with the pod and is gone from the node"
+        elif wait_for 60 fenced; then
+            ok "the former process of a pod deleted by force is fenced (its own log)"
+            echo "INFO $(former_log | grep -m1 -E 'was declared gone|is ended|epoch_lower|could not rejoin' | cut -c1-240)"
+        elif former_runs; then
+            bad "the former process of a pod deleted by force is fenced" \
+                "it still runs and its log says nothing of a fence: $(first_line "$(former_log | tail -n 3)")"
+        else
+            skipped "the former process of a pod deleted by force is fenced" \
+                "its container ended before the successor came: $(first_line "$(former_log | tail -n 1)")"
+        fi
+    else
+        bad "a Hub pod deleted by force is replaced by a pod of another UID" "after 10 minutes: $(hub_log)"
     fi
 fi
 

@@ -1262,18 +1262,28 @@ Two cases look alike from outside and are proven differently.
     directory is an `emptyDir` of the pod and survives the container, so
     the lock in it proves that the earlier process ended, as on a host:
     the new process takes over from the earlier member at once. The
-    cluster is not asked.
+    cluster is not asked about the earlier member's pod, which is this
+    pod. A pod that keeps its UID but not its runtime directory (a node
+    that rebooted under it) is no proof either way: the slow path below
+    decides.
 *   **The Hub's pod is replaced** (deleted, evicted, moved to another
     node): a new pod of the same name with a new UID and a new runtime
     directory. Each Hub records the pod it runs in (its namespace, name
     and UID, from the variables `OPENSEAT_POD_NAMESPACE`,
     `OPENSEAT_POD_NAME` and `OPENSEAT_POD_UID` the chart sets) in the
-    table `member_pods`. A starting Hub of the same name whose lock does
+    table `member_pods`, once a `get` of that pod answered that very UID.
+    A Hub whose variables name a pod the cluster does not show with its
+    UID (a manifest outside the chart, a pod deleted while its container
+    runs on), or whose own pod cannot be read, records nothing and asks
+    nothing about other members' pods: the lock and the slow path decide,
+    and its log says why. A starting Hub of the same name whose lock does
     not prove the earlier member asks the cluster for the pod that member
     recorded, by one `get` of its name (the chart's Role allows that on
     the Hub's own replicas and nothing else in its namespace). The pod is
-    **gone** when the API answers that there is no pod of that name, or
-    that the pod of that name has another UID. Then the new Hub takes
+    **gone** when the API answers that there is no pod of that name (its
+    own `Status` with the reason `NotFound` for that pod; a bare `404`,
+    as a proxy gives, is no answer), or that the pod of that name has
+    another UID. Then the new Hub takes
     over at once: the earlier member is ended as `succeeded`, its runs,
     entries, claims and held spaces are moved in the same transaction,
     and its instances are taken over with a higher epoch. The log says
@@ -1298,7 +1308,14 @@ Hub and cuts the connections and relays it had open; on PostgreSQL its
 member is ended, so the database refuses its writes (on SQLite the
 claim's one-pod access mode keeps a second pod from the file); and when it notices that it was
 declared gone it tries to join again, finds the successor's pod there, and
-leaves.
+leaves. The claims of build user ids on the shared volume are the one
+thing the database's fence does not cover: a Hub changes them (takes,
+gives back, frees, heals) only while its member still holds by its own
+account (not lost, not found gone, its last heartbeat younger than the
+fence's 20 seconds). A former Hub learns that its member is gone at its
+next heartbeat, at most five seconds later; until then it may still
+change a claim. Several live replicas sharing the claims are not covered
+by this and remain for a later release.
 
 ### The agent's authority while the Hub runs
 
@@ -1585,7 +1602,10 @@ the same pod of content and the same instance after it, the sweep open),
 `succession` (the Hub's pod replaced again while an instance runs: a pod
 of another UID, the log line of the proof that the earlier pod is gone,
 and the same instance answering within a minute of the new Hub's
-readiness; not yet run on a cluster),
+readiness; then the same with the pod deleted by force, and the former
+process, where its container still runs on the node, fenced, read from
+its log through `k3s crictl` (`OPENSEAT_K3S_CRICTL`); not yet run on a
+cluster),
 `delete` (the space gone, with its pod, its directory and the builds'
 user ids), `check` (`openseat-hub check` in the Hub's pod, then
 check-tests.sh) and `files` (files-tests.sh); `OPENSEAT_TEST_STAGES`

@@ -1935,6 +1935,17 @@ impl Holding {
         !self.is_lost() && self.age() <= STOP_WORK_AFTER
     }
 
+    /// Whether this process still holds what it holds: as
+    /// [`crate::membership::Membership::is_current`] for a member, and
+    /// otherwise its lease is not lost and was renewed within
+    /// [`STOP_WORK_AFTER`] (piece 6.1-G).
+    pub fn is_current(&self) -> bool {
+        if let Some(member) = &self.member {
+            return member.is_current();
+        }
+        !self.is_lost() && self.age() <= STOP_WORK_AFTER
+    }
+
     /// Whether the Hub may end what it runs: as [`Holding::can_work`], and
     /// also while the member drains (stage 5, piece 5.2e1).
     pub fn can_wind_down(&self) -> bool {

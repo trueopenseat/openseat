@@ -760,7 +760,7 @@ async fn remote_parts(
     config: &HubConfig,
     layout: &Layout,
     store: &HubStore,
-    holding: &crate::database::Holding,
+    holding: &Arc<crate::database::Holding>,
 ) -> Result<Option<kinds::RemoteParts>, String> {
     if !kinds::entries(config)
         .into_iter()
@@ -791,7 +791,14 @@ async fn remote_parts(
     };
     Ok(Some(kinds::RemoteParts {
         records: Arc::new(crate::remote_records::StoreRecords(store.clone())),
-        holders: Arc::new(crate::remote_records::StoreHolders(store.clone())),
+        // Claims of user ids are changed only while this process holds
+        // (piece 6.1-G): the gate does not keep the hold alive.
+        holders: Arc::new(
+            crate::remote_records::StoreHolders::new(store.clone()).while_current({
+                let gate = Arc::downgrade(holding);
+                Arc::new(move || gate.upgrade().is_some_and(|holding| holding.is_current()))
+            }),
+        ),
         authorities: openseat_exec::remote::authority::Authorities::new(set),
         installation,
         member_id,
