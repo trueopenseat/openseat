@@ -336,7 +336,13 @@ service:
   # same cookie in the Hub's `[cluster]` table, with
   # `balancer_cookie_value = "traefik"`, in `hub.extraConfig` (the Hub
   # then computes Traefik's value for a replica). Empty: no stickiness.
+  # A `balancer_cookie` in `hub.extraConfig` that names another cookie is
+  # refused. Only the Service's annotations are read: Traefik's
+  # Kubernetes Ingress provider, not an IngressRoute.
   traefikStickyCookie: ""
+  # Whether Traefik's cookie is sent over https only. Unset: yes, unless
+  # `hub.serverExtra` sets `allow_insecure_cookies = true` (plain http).
+  traefikStickyCookieSecure: null
 
 # The operator's ingress usually exists already; this makes a plain one.
 ingress:

@@ -24,10 +24,14 @@ See "Several replicas behind Traefik" in
   holder whose value is not known is answered with `503
   node.space_elsewhere`. The key is compared between nodes when it is set.
 - **Tested through the ingress before it is used.** A replica sets
-  computed cookies only once three requests through the ingress to the
-  new address `/.openseat-hub/node`, which answers the node's name, with
-  the value computed for it reached it and none was answered with a new
-  cookie of that name. Until then the Hub answers as without a cookie.
+  computed cookies only once a request through the ingress to the new
+  address `/.openseat-hub/node`, which answers the node's name, with a
+  value that names no replica was answered with a new cookie of that name
+  (Traefik keeps browsers by it), and three with the value computed for
+  it reached it and none was answered so. Until then the Hub answers as
+  without a cookie. The test is made again every ten minutes; a failure
+  puts the replica back to before it passed. It does not follow
+  `HTTPS_PROXY`.
   `check` makes the same test for every active replica (`ingress:`) and
   counts each one the cookie does not reach as a problem; its warning of
   spaces on one node says they are supported behind Traefik with it.
@@ -36,10 +40,15 @@ See "Several replicas behind Traefik" in
   new browsers. A draining replica keeps the browsers that carry its own
   value and sends a page request without it to an active replica, in
   turn, by a `307` with that replica's value; the loop cookie stops a
-  second move.
+  second move. A space on one node is not moved: the slot serves it or
+  sends the browser to its holder. The active replicas are read again at
+  most every five seconds.
 - **The chart.** `service.traefikStickyCookie` puts Traefik's sticky-cookie
   annotations on the Hub's `Service`; a name that cannot be a cookie's
-  stops the install.
+  stops the install, and so does a `balancer_cookie` in `hub.extraConfig`
+  that names another cookie, or `balancer_cookie_value = "traefik"`
+  without it. The cookie is `Secure` unless the Hub allows cookies over
+  plain http or `service.traefikStickyCookieSecure` is `false`.
 
 ### The `kubernetes` kind: the moving deadline held by the agent (stage 6, piece 6.3-B; C36)
 

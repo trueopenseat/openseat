@@ -204,16 +204,34 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "openseat.labels" . | nindent 4 }}
-  {{- with .Values.service.traefikStickyCookie }}
+  {{- /* The cookie Traefik keeps a browser by must be the one the Hub
+         computes (`[cluster]` in hub.extraConfig): a mismatch is refused. */}}
+  {{- $sticky := .Values.service.traefikStickyCookie }}
+  {{- $extra := .Values.hub.extraConfig | default "" }}
+  {{- $named := regexFind "(?m)^\\s*balancer_cookie\\s*=\\s*\"[^\"]*\"" $extra | regexFind "\"[^\"]*\"" | trimAll "\"" }}
+  {{- $computes := regexMatch "(?m)^\\s*balancer_cookie_value\\s*=\\s*\"traefik\"" $extra }}
+  {{- if and $computes (not $sticky) }}
+  {{- fail "hub.extraConfig sets balancer_cookie_value = \"traefik\": set service.traefikStickyCookie to the same name as balancer_cookie" }}
+  {{- end }}
+  {{- if and $sticky $named (ne $named $sticky) }}
+  {{- fail (printf "service.traefikStickyCookie (%s) is not the cookie hub.extraConfig names in balancer_cookie (%s): Traefik would keep browsers by another cookie than the one the Hub computes" $sticky $named) }}
+  {{- end }}
+  {{- with $sticky }}
   {{- if not (regexMatch "^[A-Za-z][A-Za-z0-9_-]{0,63}$" .) }}
   {{- fail "service.traefikStickyCookie is 1 to 64 letters, digits, `-` and `_`, and begins with a letter" }}
+  {{- end }}
+  {{- /* Secure unless set otherwise, or unless the Hub allows cookies
+         over plain http (`allow_insecure_cookies = true`). */}}
+  {{- $secure := $.Values.service.traefikStickyCookieSecure }}
+  {{- if kindIs "invalid" $secure }}
+  {{- $secure = not (regexMatch "(?m)^\\s*allow_insecure_cookies\\s*=\\s*true" ($.Values.hub.serverExtra | default "")) }}
   {{- end }}
   # Traefik keeps a browser on its replica by this cookie; the Hub
   # computes its value for a replica (piece 6.3-C, C63).
   annotations:
     traefik.ingress.kubernetes.io/service.sticky.cookie: "true"
     traefik.ingress.kubernetes.io/service.sticky.cookie.name: {{ . | quote }}
-    traefik.ingress.kubernetes.io/service.sticky.cookie.secure: "true"
+    traefik.ingress.kubernetes.io/service.sticky.cookie.secure: {{ $secure | toString | quote }}
     traefik.ingress.kubernetes.io/service.sticky.cookie.httponly: "true"
     traefik.ingress.kubernetes.io/service.sticky.cookie.samesite: "lax"
   {{- end }}
