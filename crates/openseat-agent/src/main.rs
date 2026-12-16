@@ -52,6 +52,9 @@ struct Args {
     /// The port of the package proxy to offer on loopback (builds).
     #[arg(long)]
     proxy_port: Option<u16>,
+    /// The Hub socket to offer the application (an instance's pod).
+    #[arg(long)]
+    hub_socket: Option<PathBuf>,
     /// Seconds to wait for the launcher when the environment arrives.
     #[arg(long, default_value_t = 60)]
     launcher_timeout: u64,
@@ -82,6 +85,7 @@ async fn main() -> ExitCode {
     cfg.log_dir = a.log_dir;
     cfg.log_limit = a.log_limit;
     cfg.proxy_port = a.proxy_port;
+    cfg.hub_socket = a.hub_socket;
     cfg.launcher_timeout = Duration::from_secs(a.launcher_timeout);
     let agent = match start(cfg).await {
         Ok(a) => a,
