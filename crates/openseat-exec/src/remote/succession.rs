@@ -177,6 +177,49 @@ impl HubPods for KubeHubPods {
     }
 }
 
+/// What reads the address of a recorded Hub pod: for the value of
+/// Traefik's sticky cookie of that replica (stage 6, piece 6.3-C; C63).
+pub trait HubPodAddresses: Send + Sync + 'static {
+    /// The address of the pod `recorded` now, by a fresh `get`: `Ok(None)`
+    /// when no pod of the name has the recorded UID (it was replaced or is
+    /// gone) or the pod has no address yet.
+    fn address_of<'a>(
+        &'a self,
+        recorded: &'a MemberPod,
+    ) -> BoxFuture<'a, Result<Option<std::net::IpAddr>, String>>;
+}
+
+impl KubeHubPods {
+    /// The addresses of the Hub's pods through the API as a pod reaches
+    /// it; `None` outside a cluster.
+    pub fn addresses_in_cluster() -> Option<Arc<dyn HubPodAddresses>> {
+        let api = crate::kubernetes::ApiConfig::in_cluster("default").ok()?;
+        Some(Arc::new(KubeHubPods::new(api)))
+    }
+}
+
+impl HubPodAddresses for KubeHubPods {
+    fn address_of<'a>(
+        &'a self,
+        recorded: &'a MemberPod,
+    ) -> BoxFuture<'a, Result<Option<std::net::IpAddr>, String>> {
+        Box::pin(async move {
+            let (namespace, name) = (&recorded.namespace, &recorded.pod_name);
+            let mut cfg = self.api.clone();
+            cfg.namespace.clone_from(namespace);
+            let client = crate::kubernetes::client::ApiClient::new(cfg);
+            match client.get_pod(name).await {
+                Ok(None) => Ok(None),
+                Ok(Some(pod)) => crate::kubernetes::traefik::pod_address(&pod, &recorded.pod_uid)
+                    .map_err(|e| format!("the pod `{namespace}/{name}`: {e}")),
+                Err(e) => Err(format!(
+                    "the pod `{namespace}/{name}` could not be read: {e}"
+                )),
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

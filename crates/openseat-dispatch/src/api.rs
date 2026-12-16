@@ -698,6 +698,18 @@ impl Dispatcher {
         found
     }
 
+    /// Whether the space's spec, as this node has it, keeps the space on
+    /// one node; `None` when this node has no spec of it. A draining node
+    /// sends no browser of such a space to another node itself: the
+    /// holder's redirect does (stage 6, piece 6.3-C).
+    pub fn on_one_node(&self, space: SpaceId) -> Option<bool> {
+        let shared = self.find(space)?;
+        let core = shared.lock();
+        core.current
+            .as_ref()
+            .map(|spec| spec.settings.nodes == openseat_types::settings::Nodes::One)
+    }
+
     /// The instances of this node that are not retired (one that crashed
     /// is there until its stop is confirmed), with whether the space's spec
     /// as this node has it says one node (C75, piece 5.2d3). What a node
