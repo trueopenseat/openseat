@@ -406,6 +406,10 @@ impl DynBackend for SocketBackend {
     ) {
         self.inner.deadline_before_start(instance, deadline, grace)
     }
+
+    fn arms_new_instances(&self) -> bool {
+        self.inner.arms_new_instances()
+    }
 }
 
 /// Environments are the wrapped backend's: nothing of a socket is in them.

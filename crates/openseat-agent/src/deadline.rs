@@ -19,7 +19,12 @@
 //! buffer, an agent that was frozen) is not added to it. The deadline is
 //! never later than the Hub's by more than the one-way delay of the
 //! connection's fastest stamped message: the `hello`'s at most, which the
-//! Hub waits for no longer than its `hello` time-out. A confirmation on a
+//! Hub waits for no longer than its `hello` time-out.
+//! Clocks that run at different rates: a node's clock that runs fast moves
+//! the deadline earlier (the baseline keeps the older, smaller sample), by
+//! about the difference in parts per million times the connection's age;
+//! one that runs slow is followed, and is later only by that difference
+//! times what was left. A confirmation on a
 //! connection whose `hello` carried no clock is refused. A confirmation
 //! never moves a deadline earlier: one that arrives after a later one is
 //! not a reason to stop a run sooner.
@@ -34,7 +39,10 @@
 //! stop the workload: `TERM`, then `KILL` after [`STOP_GRACE_MS`]. When the
 //! launcher answers that it sent a signal to a workload that was still
 //! going, the mark is made *stopped*; when it answers that the workload
-//! had ended already, the mark is removed: its end is its own. A stop that
+//! had ended already, the mark is removed: its end is its own; when the
+//! workload never started (the environment was not handed over), the mark
+//! is made *stopped* too: the deadline ended the run. The state is for
+//! information: the Hub looks only at whether the mark is there. A stop that
 //! finds no launcher yet, gets no answer or is refused is sent again until
 //! one answers or the launcher has gone (it is accepted once, and goes
 //! with the workload);
@@ -331,6 +339,16 @@ async fn came(core: &Arc<Core>) {
         }
         match core.launcher.stop_own(STOP_GRACE_MS).await {
             Ok(r) if r.term_sent || r.kill_sent => {
+                stopping.stopped = true;
+                mark(core, Some(stopping)).await;
+                return;
+            }
+            // Never started: the environment was not handed over, and the
+            // launcher ends without starting it (its exit is that of a
+            // `TERM`). The deadline ended it: the mark stays, stopped, so
+            // that the Hub reads the deadline's end and the run is tried
+            // again.
+            Ok(r) if r.ended && !core.launcher.env_handed() => {
                 stopping.stopped = true;
                 mark(core, Some(stopping)).await;
                 return;

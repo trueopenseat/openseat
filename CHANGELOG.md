@@ -33,8 +33,11 @@ as on `systemd` and `podman`. See "Runs" in
   in the run's log directory, where the application cannot write, and
   has the launcher stop the workload (`TERM`, then `KILL` after five
   seconds), sent again until the launcher answers; the mark becomes
-  `stopped`, or is removed when the workload had ended already. The
-  stop is the agent's own, not tied to a connection's epoch. From the
+  `stopped`, or is removed when the workload had ended already (its
+  state is for information; the Hub looks only at whether it is
+  there). A workload stopped before it started keeps the mark, so its
+  run ends `deadline` and is tried again. The stop is the agent's own,
+  not tied to a connection's epoch. From the
   deadline on the environment is refused (`agent.deadline_came`), and a
   launcher that connects later is told to stop first.
 - **The end** is `deadline` only when the mark is there and the
@@ -42,18 +45,21 @@ as on `systemd` and `podman`. See "Runs" in
   memory) no earlier than a second before the time the mark names; any
   other end is the workload's own (one that exits 0 on the stop's `TERM`
   succeeded). A mark that cannot be read leaves the run's status an
-  error, not a failure. A Hub that was out of contact reads the same end
+  error, not a failure; when the agent's directory is gone the run is
+  `lost`. A Hub that was out of contact reads the same end
   when it comes back.
 - **Instances** of a space kept on one node have their deadline held the
   same way (`confirm_instance`, with the mark and the stop), so the kind
   declares `moving_deadline`, the likeness of the nodes shows it as
   setting a deadline, and the sentence of `survives_hub_restart` for
   runs says so.
-- **An agent older than the Hub** does not know the confirmations: its
-  runs keep only the backstop. When a pod the Hub process asked for
-  answers so, the backend stops declaring `moving_deadline` until the
-  Hub restarts, with a warning, so spaces on one node are refused rather
-  than started and stopped at once.
+- **An agent older than the Hub** does not know the confirmations: only
+  its pod holds no deadline (its runs keep only the backstop), and every
+  other agent is still confirmed. When a pod the Hub process asked for
+  answers so, the backend says (`Backend::arms_new_instances`) that a
+  new instance cannot be given a deadline until the Hub restarts, with a
+  warning, so spaces on one node are refused rather than started and
+  stopped at once.
 - Shown with stand-ins only (the agent in tests, and pods that are
   processes of the host); not yet run on a cluster.
 

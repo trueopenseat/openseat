@@ -267,8 +267,9 @@ async fn a_confirmation_without_the_hubs_clock_in_the_hello_is_refused() {
 /// [C36] With no launcher at the deadline, the stop waits for one: a
 /// launcher that connects later is told to stop before anything else, and
 /// the environment is refused from the deadline on, so nothing starts.
-/// The launcher answers that there was nothing to signal, and the mark
-/// goes: the end is not the deadline's.
+/// The launcher answers that there was nothing to signal; as the workload
+/// never started, the mark stays, stopped: the end is the deadline's, and
+/// the run is tried again.
 #[tokio::test]
 async fn with_no_launcher_at_the_deadline_the_stop_is_sent_when_one_connects() {
     let rig = Rig::with(|c| c.launcher_timeout = Duration::from_secs(8)).await;
@@ -312,7 +313,13 @@ async fn with_no_launcher_at_the_deadline_the_stop_is_sent_when_one_connects() {
         }),
     )
     .await;
-    assert!(wait_for_mark(&rig, |m| m.is_none()).await, "the mark goes");
+    // Never started: the deadline ended the run, and the mark says so.
+    assert!(
+        wait_for_mark(&rig, |m| m.is_some_and(|m| m.stopped)).await,
+        "the mark stays, stopped"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(mark_path(&rig).exists());
     assert_eq!(next_frame(&mut l, Duration::from_millis(500)).await, None);
 }
 
@@ -363,6 +370,15 @@ async fn a_workload_that_ended_as_the_deadline_came_has_no_mark() {
     let rig = Rig::new().await;
     let (mut hub, _) = rig.hub(MEMBER, 1).await;
     let mut l = rig.launcher().await;
+    let r = hub
+        .request(json!({"type": "env", "entries": []}))
+        .await
+        .unwrap();
+    assert_eq!(msg_type(&r), "ok", "{r:?}");
+    assert_eq!(
+        next_frame(&mut l, WAIT).await,
+        Some(Frame::Env { entries: vec![] })
+    );
     write_frame(&mut l, &Frame::Started { pid: 42 }).await;
     let r = hub
         .request(json!({"type": "confirm_run", "run_id": RUN, "epoch": 1, "grace_ms": 200, "hub_sent_ms": boot_ms()}))

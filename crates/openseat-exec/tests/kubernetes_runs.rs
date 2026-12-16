@@ -1189,8 +1189,8 @@ async fn a_run_that_succeeded_as_its_deadline_came_is_a_success() {
     no_pod_left(&f).await;
 }
 
-/// [6.3-B, C36, L2] An end by the stop's signal whose mark cannot be told
-/// (the agent's directory is gone) is not concluded: the status is an
+/// [6.3-B, C36, L2] An end by the stop's signal whose mark cannot be read
+/// (here the mark is not a file) is not concluded: the status is an
 /// error, not a failure, until the mark can be read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_end_whose_mark_cannot_be_read_is_not_concluded() {
@@ -1201,15 +1201,15 @@ async fn an_end_whose_mark_cannot_be_read_is_not_concluded() {
         .await
         .unwrap();
     let dir = openseat_exec::kubernetes::runs::agent_log_dir(&f.layout, &run.instance_id);
-    let kept = dir.with_extension("kept");
-    std::fs::rename(&dir, &kept).unwrap();
+    let mark = dir.join(openseat_agent::deadline::MARK_NAME);
+    std::fs::create_dir(&mark).unwrap();
     app_ended(&f, &run.instance_id).await;
     for _ in 0..3 {
         let status = backend.run_status(&run).await;
         assert!(status.is_err(), "not concluded: {status:?}");
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    std::fs::rename(&kept, &dir).unwrap();
+    std::fs::remove_dir(&mark).unwrap();
     let status = wait_ended(&backend, &run, LIMIT).await;
     assert_eq!(
         status,
@@ -1218,6 +1218,180 @@ async fn an_end_whose_mark_cannot_be_read_is_not_concluded() {
             exit_code: Some(143)
         },
         "no mark: the signal was not the agent's stop"
+    );
+    backend.finish_run(&run, false).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// [6.3-B, C36, L-c] An end by the stop's signal whose agent directory is
+/// gone can never be told: the run is `Lost` at once (the runner then goes
+/// by whether a deadline was armed), not an error for ever, and not a
+/// failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_whose_agent_directory_is_gone_is_lost() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let run = backend
+        .start_run(f.harness.run_spec("sleep 2; kill -TERM $$"))
+        .await
+        .unwrap();
+    let dir = openseat_exec::kubernetes::runs::agent_log_dir(&f.layout, &run.instance_id);
+    let kept = dir.with_extension("kept");
+    std::fs::rename(&dir, &kept).unwrap();
+    app_ended(&f, &run.instance_id).await;
+    let until = Instant::now() + LIMIT;
+    let status = loop {
+        match backend.run_status(&run).await {
+            Ok(RunStatus::Running) => {}
+            other => break other,
+        }
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(status.unwrap(), RunStatus::Lost);
+    std::fs::rename(&kept, &dir).unwrap();
+    backend
+        .stop_run(&run, Duration::from_secs(1))
+        .await
+        .unwrap();
+    backend.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// [6.3-B, C36, H1] A pod whose agent is older than the Hub holds no
+/// deadline, and only it: the kind still says it moves deadlines, every
+/// other pod's agent is still confirmed and keeps its workload past the
+/// grace while the confirmations go on, and only the start of an instance
+/// of a space on one node is refused from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_agent_in_one_pod_leaves_the_others_confirmed() {
+    use openseat_exec::backend::Backend;
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let old = a_run_that_goes_on(&f, &backend).await;
+    let kept = a_run_that_goes_on(&f, &backend).await;
+    let grace = Duration::from_secs(3);
+    assert_eq!(
+        backend
+            .move_run_deadline(&kept, boot_now() + grace, grace)
+            .await
+            .unwrap(),
+        DeadlineSet::Armed
+    );
+    // The first pod's agent answers as one of an earlier release.
+    let unknown = serde_json::json!({
+        "type": "error", "re": 1, "code": "agent.bad_message",
+        "message": "unknown message type `confirm_run`",
+    });
+    assert!(
+        backend
+            .agent_answered(&old.instance_id, unknown.as_object().unwrap().clone())
+            .await
+            .is_err()
+    );
+    assert!(backend.capabilities().moving_deadline);
+    assert!(!backend.arms_new_instances());
+    // The old pod is not asked again; the other is, past its grace.
+    let began = Instant::now();
+    while began.elapsed() < grace * 3 {
+        assert!(
+            backend
+                .move_run_deadline(&old, boot_now() + grace, grace)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend
+                .move_run_deadline(&kept, boot_now() + grace, grace)
+                .await
+                .unwrap(),
+            DeadlineSet::Armed
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(backend.run_status(&kept).await.unwrap(), RunStatus::Running);
+    assert_eq!(backend.run_status(&old).await.unwrap(), RunStatus::Running);
+    stop_and_remove(&backend, &old).await;
+    stop_and_remove(&backend, &kept).await;
+    no_pod_left(&f).await;
+}
+
+/// [6.3-B, C36, M-a] The Hub's end of a run stopped at its deadline
+/// before it started: the agent keeps its mark, stopped, and the
+/// launcher exits as a `TERM` would (143). The end is the deadline's, so
+/// that the run is tried again; not a failure of exit 143. (The agent's
+/// side is `deadline::with_no_launcher_at_the_deadline_the_stop_is_sent_
+/// when_one_connects`; here the launcher's exit is the workload's, as no
+/// stand-in starts a launcher without its environment.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_stopped_before_it_started_ends_at_its_deadline() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let run = backend
+        .start_run(f.harness.run_spec("sleep 2; exit 143"))
+        .await
+        .unwrap();
+    let dir = openseat_exec::kubernetes::runs::agent_log_dir(&f.layout, &run.instance_id);
+    let mark = openseat_agent::deadline::Mark {
+        wall_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64,
+        boot_ms: 1,
+        stopped: true,
+    };
+    std::fs::write(dir.join(openseat_agent::deadline::MARK_NAME), mark.text()).unwrap();
+    let status = wait_ended(&backend, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Deadline,
+            exit_code: None
+        }
+    );
+    backend.finish_run(&run, false).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
+/// [6.3-B, C36, L-a] An end by a signal more than a second before the
+/// mark's time is not the deadline's, also once the exit is stored in the
+/// row (the machine stores it when the agent says the workload ended):
+/// the time of the end is the pod's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_end_before_the_marks_time_is_its_own() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let run = backend
+        .start_run(f.harness.run_spec("sleep 1; kill -TERM $$"))
+        .await
+        .unwrap();
+    app_ended(&f, &run.instance_id).await;
+    // The exit is stored before the mark is looked at.
+    let until = Instant::now() + LIMIT;
+    while row_of(&f, &run.instance_id).exit_code.is_none() {
+        assert!(Instant::now() < until, "the exit is stored");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let dir = openseat_exec::kubernetes::runs::agent_log_dir(&f.layout, &run.instance_id);
+    let mark = openseat_agent::deadline::Mark {
+        wall_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + 10_000,
+        boot_ms: 1,
+        stopped: true,
+    };
+    std::fs::write(dir.join(openseat_agent::deadline::MARK_NAME), mark.text()).unwrap();
+    let status = wait_ended(&backend, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Failed,
+            exit_code: Some(143)
+        }
     );
     backend.finish_run(&run, false).await.unwrap();
     backend.remove_run(&run).await.unwrap();

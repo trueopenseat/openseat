@@ -879,31 +879,39 @@ impl Ctx<'_> {
     /// mark (the machine stores it when the agent says the workload
     /// ended): an end by the stop's signal (143 or 137, not a memory
     /// kill) with the mark in place is the deadline's (C36); any other is
-    /// the workload's own. The agent removes its mark when the workload
-    /// had ended before its stop. A mark that cannot be read leaves the
-    /// end unknown: an error, and nothing is concluded.
+    /// the workload's own. A mark that cannot be read leaves the end
+    /// unknown: an error, and nothing is concluded. One that can never be
+    /// read (the agent's directory is gone) leaves the run `Lost`: the
+    /// runner then goes by whether a deadline was armed for it.
     async fn stored_exit_end(&self, row: &RemoteInstance) -> Result<RunStatus> {
         let code = row.exit_code.unwrap_or(0);
         let reason = row.exit_reason.as_deref().unwrap_or("");
-        if reason != why::DEADLINE_EXIT && self.stored_by_deadline(row, code, reason).await? {
-            return Ok(end_of_exit(code, why::DEADLINE_EXIT));
+        if reason == why::DEADLINE_EXIT {
+            return Ok(end_of_exit(code, reason));
         }
-        Ok(end_of_exit(code, reason))
+        Ok(match self.stored_by_deadline(row, code, reason).await? {
+            Some(true) => end_of_exit(code, why::DEADLINE_EXIT),
+            Some(false) => end_of_exit(code, reason),
+            None => RunStatus::Lost,
+        })
     }
 
     /// The exit reason to store for the application's end `t`: the
     /// cluster's, or [`why::DEADLINE_EXIT`] when the agent's mark says the
-    /// moving deadline ended it (C36). An error when that cannot be told.
-    async fn exit_reason<'t>(&self, row: &RemoteInstance, t: &'t Terminated) -> Result<&'t str> {
-        if !super::deadline::stop_exit(t.code, &t.reason) {
-            return Ok(&t.reason);
-        }
-        let mark = self.deadline_mark(row).await?;
-        Ok(if super::deadline::ended_by_deadline(mark.as_ref(), t) {
-            why::DEADLINE_EXIT
-        } else {
-            &t.reason
-        })
+    /// moving deadline ended it (C36). An error when that cannot be told
+    /// now; `None` when it never can be (the agent's directory is gone).
+    async fn exit_reason<'t>(
+        &self,
+        row: &RemoteInstance,
+        t: &'t Terminated,
+    ) -> Result<Option<&'t str>> {
+        Ok(self.ended_by_mark(row, t).await?.map(|by| {
+            if by {
+                why::DEADLINE_EXIT
+            } else {
+                t.reason.as_str()
+            }
+        }))
     }
 
     /// `run_status`: from the row and the pod, by the Hub's clock.
@@ -985,7 +993,10 @@ impl Ctx<'_> {
             && !deadline.as_ref().is_some_and(|_| deadline_killed(t))
         {
             // C31: stored before anything else is done with the pod.
-            let reason = self.exit_reason(&row, t).await?;
+            let Some(reason) = self.exit_reason(&row, t).await? else {
+                // Whether the deadline ended it can never be told.
+                return Ok(RunStatus::Lost);
+            };
             self.remote.record_exit(&row.id, t.code, reason).await?;
             self.sync_run_log(run.run_id, &row.id).await;
             return Ok(end_of_exit(t.code, reason));
@@ -1116,7 +1127,7 @@ impl Ctx<'_> {
             && let Some(t) = &pod.terminated
         {
             // An end that cannot be told yet is stored by a later look.
-            if let Ok(reason) = self.exit_reason(&row, t).await {
+            if let Ok(Some(reason)) = self.exit_reason(&row, t).await {
                 let _ = self.remote.record_exit(&row.id, t.code, reason).await;
             }
             return Ok(());

@@ -172,6 +172,7 @@ impl LauncherState {
         let committed = core.if_current(epoch, token, || {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let w = i.writer.clone()?;
+            i.stops.retain(|s| !s.is_closed());
             i.stops.push(tx);
             Some(w)
         });
@@ -202,27 +203,36 @@ impl LauncherState {
     /// whatever connection comes or goes, tied to no epoch.
     pub async fn stop_own(&self, grace_ms: u64) -> Result<StopResult, StopError> {
         let (tx, rx) = oneshot::channel();
+        let bytes = Frame::Stop { grace_ms }
+            .encode()
+            .map_err(|_| StopError::LauncherMissing)?;
         let w = {
             let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(w) = i.writer.clone() else {
                 return Err(StopError::LauncherMissing);
             };
+            // Those whose waiter gave up are answered by no one.
+            i.stops.retain(|s| !s.is_closed());
             i.stops.push(tx);
             w
         };
-        let bytes = Frame::Stop { grace_ms }
-            .encode()
-            .map_err(|_| StopError::LauncherMissing)?;
-        w.lock()
-            .await
-            .write_all(&bytes)
-            .await
-            .map_err(|_| StopError::LauncherMissing)?;
+        if w.lock().await.write_all(&bytes).await.is_err() {
+            // The stop was not sent: its waiter goes with it.
+            drop(rx);
+            self.prune_stops();
+            return Err(StopError::LauncherMissing);
+        }
         let wait = Duration::from_millis(grace_ms) + Duration::from_secs(8);
         match tokio::time::timeout(wait, rx).await {
             Ok(Ok(r)) => Ok(r),
             _ => Err(StopError::NoAnswer),
         }
+    }
+
+    /// Drops the waiters of stops that nobody waits for any more.
+    fn prune_stops(&self) {
+        let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        i.stops.retain(|s| !s.is_closed());
     }
 
     /// Whether the launcher connected once and has gone: there is no other

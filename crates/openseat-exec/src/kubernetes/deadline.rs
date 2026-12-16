@@ -29,13 +29,17 @@
 //!     or an agent that says the deadline came already (it is stopping
 //!     the workload).
 //! *   **An agent older than the Hub** does not know the confirmations
-//!     (it answers that the message is unknown). When the pod was asked
-//!     for by this process, the configured agent image is the old one:
-//!     the kind then says, from that moment until the Hub restarts, that
-//!     it does not hold a moving deadline ([`Holding`]), with a warning,
-//!     so that spaces on one node are refused rather than started and
-//!     stopped at once. A pod of an older agent asked for before (an
-//!     upgrade) armed nothing: the answer is an error.
+//!     (it answers that the message is unknown). That pod is recorded as
+//!     one with no deadline ([`Holding`]): it is not asked again, the
+//!     answer is an error, so a run in it is not armed and an instance of
+//!     a space on one node in it is stopped. Every other pod's agent is
+//!     still confirmed. When the pod was asked for by this process, the
+//!     agent image it makes pods with (or a node's copy of it) is the old
+//!     one: from then until the Hub restarts, the kind says that it cannot
+//!     give a new instance a deadline (`Backend::arms_new_instances`), so
+//!     spaces on one node are refused rather than started and stopped at
+//!     once. A run still starts, with no deadline (`may_still_run` if its
+//!     Hub is lost), as on a backend that has none.
 //! *   **The end** (`runs.rs`): a run whose application ended by `TERM`
 //!     or `KILL` (143 or 137, not a memory kill) with the mark in place,
 //!     not before the time of day the mark names (the node's clock, which
@@ -50,8 +54,11 @@ use crate::backend::{DeadlineSet, InstanceRef, RunRef};
 use crate::remote::cluster::Terminated;
 use crate::remote::link::error_code;
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::InstanceId;
 use openseat_types::remote::{RemoteInstance, RemoteKind, RemoteState};
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -99,10 +106,15 @@ pub fn ended_by_deadline(mark: Option<&openseat_agent::deadline::Mark>, t: &Term
         && (t.finished_ms <= 0 || t.finished_ms + MARK_TOLERANCE_MS >= mark.wall_ms)
 }
 
-/// Whether the agents of this kind's pods hold the moving deadline: until
-/// a pod this process asked for answers as an agent older than the Hub.
+/// What the kind knows of agents older than the Hub (piece 6.3-B): the
+/// pods whose agent answered so, each of which holds no deadline, and
+/// whether the agent image the kind makes pods with now is such an agent.
 pub struct Holding {
-    agents_hold: AtomicBool,
+    /// The pods whose agent does not know the confirmations.
+    old_pods: Mutex<HashSet<InstanceId>>,
+    /// A pod this process asked for answered so: the workloads made now
+    /// cannot hold a deadline, and a space on one node is not started.
+    stale_image: AtomicBool,
     /// When this process began, on the wall clock in milliseconds: a row
     /// asked for since was asked with the configured agent image.
     since_ms: i64,
@@ -111,7 +123,8 @@ pub struct Holding {
 impl Default for Holding {
     fn default() -> Self {
         Holding {
-            agents_hold: AtomicBool::new(true),
+            old_pods: Mutex::new(HashSet::new()),
+            stale_image: AtomicBool::new(false),
             since_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -120,19 +133,58 @@ impl Default for Holding {
     }
 }
 
+/// What the kind learnt from one answer of an older agent.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Learnt {
+    /// The pod was not known to be old before.
+    new_pod: bool,
+    /// The image the kind makes pods with was not known to be old before.
+    new_stale: bool,
+}
+
 impl Holding {
-    /// Whether the kind says that it holds a moving deadline.
-    pub fn agents_hold(&self) -> bool {
-        self.agents_hold.load(Ordering::Relaxed)
+    /// Whether an instance started now can be given a deadline: no pod
+    /// this process asked for has answered as an older agent.
+    pub fn arms_new(&self) -> bool {
+        !self.stale_image.load(Ordering::Relaxed)
     }
 
-    /// The agent of a pod asked for at `asked_at` is older than the Hub.
-    /// Gives whether the kind stops saying that it holds a moving deadline
-    /// now.
-    fn older_agent(&self, asked_at: Option<i64>) -> bool {
-        let ours = asked_at.is_some_and(|at| at >= self.since_ms);
-        ours && self.agents_hold.swap(false, Ordering::Relaxed)
+    /// Whether the agent of `pod` is known to be older than the Hub.
+    fn is_old(&self, pod: &InstanceId) -> bool {
+        self.old_pods
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(pod)
     }
+
+    /// The agent of `pod`, asked for at `asked_at`, is older than the Hub.
+    fn older_agent(&self, pod: &InstanceId, asked_at: Option<i64>) -> Learnt {
+        let new_pod = self
+            .old_pods
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pod.clone());
+        let ours = asked_at.is_some_and(|at| at >= self.since_ms);
+        Learnt {
+            new_pod,
+            new_stale: ours && !self.stale_image.swap(true, Ordering::Relaxed),
+        }
+    }
+
+    /// Forgets a pod that holds nothing any more.
+    fn forget(&self, pod: &InstanceId) {
+        self.old_pods
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(pod);
+    }
+}
+
+fn older_agent_error() -> Error {
+    Error::new(
+        ErrorCode::BackendRuntimeUnavailable,
+        "the agent of the pod is older than the Hub and does not hold a moving deadline",
+    )
 }
 
 /// Whether an answer is that of an agent older than the Hub, which does
@@ -201,6 +253,11 @@ impl Ctx<'_> {
         deadline: Duration,
     ) -> Result<DeadlineSet> {
         let held = self.remote.hold(&row.id).await?;
+        // A pod whose agent is older than the Hub holds no deadline: it is
+        // not asked again, and only it is without one.
+        if self.holding.is_old(&held.id) {
+            return Err(older_agent_error());
+        }
         ask["epoch"] = json!(held.owner_epoch);
         // What is left, and when: the agent does not add what the message
         // waits for from here on.
@@ -208,46 +265,58 @@ impl Ctx<'_> {
         ask["grace_ms"] = json!(left_ms(deadline, now));
         ask["hub_sent_ms"] = json!(u64::try_from(now.as_millis()).unwrap_or(u64::MAX));
         let answer = self.remote.request(&held.id, ask, CONFIRM_WAIT).await?;
+        self.judge(&held, &answer)
+    }
+
+    /// What the agent's answer to a confirmation of `held`'s pod means.
+    pub(super) fn judge(
+        &self,
+        held: &RemoteInstance,
+        answer: &crate::remote::link::Msg,
+    ) -> Result<DeadlineSet> {
         match answer.get("type").and_then(Value::as_str) {
             Some("ok") => Ok(DeadlineSet::Armed),
-            _ if error_code(&answer) == Some(openseat_agent::deadline::ERR_DEADLINE_CAME) => {
+            _ if error_code(answer) == Some(openseat_agent::deadline::ERR_DEADLINE_CAME) => {
+                self.holding.forget(&held.id);
                 Ok(DeadlineSet::NotGoing)
             }
-            _ if unknown_message(&answer) => {
-                if self.holding.older_agent(held.asked_at) {
+            _ if unknown_message(answer) => {
+                let learnt = self.holding.older_agent(&held.id, held.asked_at);
+                if learnt.new_pod {
                     tracing::warn!(
                         instance = %held.id.as_str(),
-                        "the agent of a pod this Hub asked for is older than the Hub and does \
-                         not hold a moving deadline: the configured agent image is out of date. \
-                         Until the Hub restarts with an agent of its version, this backend says \
-                         that it holds no moving deadline, so spaces on one node are refused \
-                         and runs have no deadline"
+                        "the agent of the pod is older than the Hub and does not hold a moving \
+                         deadline: the pod has none (a run in it is `may_still_run` if its Hub \
+                         is lost; an instance of a space on one node in it is stopped)"
                     );
                 }
-                Err(Error::new(
-                    ErrorCode::BackendRuntimeUnavailable,
-                    "the agent of the pod is older than the Hub and does not hold a moving \
-                     deadline",
-                ))
+                if learnt.new_stale {
+                    tracing::warn!(
+                        instance = %held.id.as_str(),
+                        "a pod this Hub asked for has an agent older than the Hub: the agent \
+                         image (or the copy of it on a node) is out of date. Until the Hub \
+                         restarts, no instance of a space on one node is started on this \
+                         backend; the deadlines the other pods' agents hold are still moved on"
+                    );
+                }
+                Err(older_agent_error())
             }
             _ => Err(Error::new(
                 ErrorCode::BackendRuntimeUnavailable,
                 format!(
                     "the agent did not take the deadline: {}",
-                    crate::remote::link::brief(crate::remote::link::error_message(&answer), 300)
+                    crate::remote::link::brief(crate::remote::link::error_message(answer), 300)
                 ),
             )),
         }
     }
 
-    /// The agent's mark of the run's pod `row`: `None` when there is none.
-    /// An error when it cannot be told: the volume cannot be read, the
-    /// agent's directory is gone, or the mark cannot be read (C36: an end
-    /// that may be the deadline's is not concluded on what is not known).
-    pub(super) async fn deadline_mark(
-        &self,
-        row: &RemoteInstance,
-    ) -> Result<Option<openseat_agent::deadline::Mark>> {
+    /// The agent's mark of the run's pod `row`. An error when it cannot be
+    /// told now: the volume cannot be read, or the mark cannot be read (C36:
+    /// an end that may be the deadline's is not concluded on what is not
+    /// known). [`Marked::Gone`] when it never can be: the agent's directory
+    /// was removed.
+    pub(super) async fn deadline_mark(&self, row: &RemoteInstance) -> Result<Marked> {
         let unknown = |why: String| {
             Error::new(
                 ErrorCode::BackendRuntimeUnavailable,
@@ -270,30 +339,72 @@ impl Ctx<'_> {
                 .is_there(&dir)
                 .await
                 .map_err(|e| unknown(format!("the agent's directory cannot be looked at: {e}")))?;
-            return if there {
-                Ok(None)
-            } else {
-                Err(unknown("the agent's directory is gone".into()))
-            };
+            return Ok(if there { Marked::No } else { Marked::Gone });
         };
         openseat_agent::deadline::read_mark(&String::from_utf8_lossy(&bytes))
-            .map(Some)
+            .map(Marked::Yes)
             .ok_or_else(|| unknown("the agent's mark is not one".into()))
     }
 
-    /// Whether the end `code`, `reason` of `row`'s run is the deadline's:
-    /// only an end by the stop's signal needs the mark looked at.
+    /// Whether the end `t` of `row`'s run is the deadline's
+    /// ([`ended_by_deadline`]); `None` when that can never be told (the
+    /// agent's directory is gone). Only an end by the stop's signal needs
+    /// the mark looked at.
+    pub(super) async fn ended_by_mark(
+        &self,
+        row: &RemoteInstance,
+        t: &Terminated,
+    ) -> Result<Option<bool>> {
+        if !stop_exit(t.code, &t.reason) {
+            return Ok(Some(false));
+        }
+        Ok(match self.deadline_mark(row).await? {
+            Marked::Gone => None,
+            Marked::No => Some(false),
+            Marked::Yes(mark) => Some(ended_by_deadline(Some(&mark), t)),
+        })
+    }
+
+    /// The same for an exit stored in the row, which keeps no time of its
+    /// end: the time is the pod's, while the cluster still shows its end;
+    /// without it, an end by the stop's signal with the mark in place is
+    /// the deadline's (the agent removes its mark when the workload ended
+    /// before its stop).
     pub(super) async fn stored_by_deadline(
         &self,
         row: &RemoteInstance,
         code: i64,
         reason: &str,
-    ) -> Result<bool> {
-        if !stop_exit(code, reason) {
-            return Ok(false);
-        }
-        Ok(self.deadline_mark(row).await?.is_some())
+    ) -> Result<Option<bool>> {
+        let finished_ms = match self
+            .remote
+            .cluster()
+            .get(&crate::remote::cluster::pod_name(row.id.as_str()))
+            .await
+        {
+            Ok(Some(pod)) => pod
+                .terminated
+                .filter(|t| t.code == code)
+                .map_or(0, |t| t.finished_ms),
+            _ => 0,
+        };
+        let t = Terminated {
+            code,
+            reason: reason.to_owned(),
+            finished_ms,
+        };
+        self.ended_by_mark(row, &t).await
     }
+}
+
+/// What the agent's directory holds of the mark.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Marked {
+    No,
+    Yes(openseat_agent::deadline::Mark),
+    /// The agent's directory is gone: whether there was a mark can never
+    /// be told.
+    Gone,
 }
 
 #[cfg(test)]
@@ -391,14 +502,30 @@ mod tests {
     }
 
     #[test]
-    fn an_older_agent_turns_the_holding_off_only_for_a_pod_asked_since() {
+    fn an_older_agent_is_recorded_for_its_pod_and_stales_the_image_only_if_asked_since() {
         let h = Holding::default();
-        assert!(!h.older_agent(Some(h.since_ms - 1)));
-        assert!(!h.older_agent(None));
-        assert!(h.agents_hold());
-        assert!(h.older_agent(Some(h.since_ms)));
-        assert!(!h.agents_hold());
+        let (a, b, c) = (InstanceId::new(), InstanceId::new(), InstanceId::new());
+        assert_eq!(
+            h.older_agent(&a, Some(h.since_ms - 1)),
+            Learnt {
+                new_pod: true,
+                new_stale: false
+            }
+        );
+        assert!(h.is_old(&a) && !h.is_old(&b));
+        assert!(h.arms_new(), "a pod of before this process: not the image");
+        assert_eq!(
+            h.older_agent(&b, Some(h.since_ms)),
+            Learnt {
+                new_pod: true,
+                new_stale: true
+            }
+        );
+        assert!(!h.arms_new());
+        assert!(!h.is_old(&c), "other pods are still confirmed");
         // Said once.
-        assert!(!h.older_agent(Some(h.since_ms + 5)));
+        assert_eq!(h.older_agent(&b, Some(h.since_ms)), Learnt::default());
+        h.forget(&a);
+        assert!(!h.is_old(&a));
     }
 }

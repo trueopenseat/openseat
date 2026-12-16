@@ -552,6 +552,19 @@ impl KubernetesBackend {
         }
     }
 
+    /// For the tests: the agent of `instance`'s pod answered a
+    /// confirmation with `answer`, taken as the kind takes such an answer.
+    #[cfg(feature = "host-pod")]
+    #[doc(hidden)]
+    pub async fn agent_answered(
+        &self,
+        instance: &InstanceId,
+        answer: crate::remote::link::Msg,
+    ) -> Result<DeadlineSet> {
+        let held = self.remote.hold(instance).await?;
+        self.tasks().judge(&held, &answer)
+    }
+
     /// The kind over the tests' cluster of host processes: the machine,
     /// the answers and the sweep are this kind's own; a pod is planned as
     /// the host-pod kind plans it.
@@ -800,9 +813,9 @@ impl KubernetesBackend {
             file_work: FileWork::Workload,
             capacity: Capacity::Own,
             // The agent of each pod holds it on its own clock (C36,
-            // piece 6.3-B), until a pod this process asked for answers as
-            // an agent older than the Hub.
-            moving_deadline: self.holding.agents_hold(),
+            // piece 6.3-B). A pod whose agent is older than the Hub holds
+            // none; only it is without one (`arms_new_instances`).
+            moving_deadline: true,
             platforms,
             instance_memory,
             testing_only: false,
@@ -915,6 +928,9 @@ impl Backend for KubernetesBackend {
         self.tasks()
             .move_instance_deadline(instance, deadline)
             .await
+    }
+    fn arms_new_instances(&self) -> bool {
+        self.holding.arms_new()
     }
     async fn finish_run(&self, run: &RunRef, keep_output: bool) -> Result<RunFinished> {
         self.tasks().finish_run(run, keep_output).await
