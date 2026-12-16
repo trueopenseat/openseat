@@ -965,9 +965,11 @@ pub async fn build_with_clocks(
         auth_clock,
         checker,
         clock,
-        Vec::new(),
+        Given {
+            given: Vec::new(),
+            served: Vec::new(),
+        },
         Opening::Hub,
-        Vec::new(),
     )
     .await
 }
@@ -984,9 +986,11 @@ pub async fn build_for_command(config: HubConfig) -> Result<Arc<App>, String> {
         Arc::new(openseat_auth::SystemClock),
         crate::eval_child::Checker::of_this_program(),
         Arc::new(SystemClock::new()),
-        Vec::new(),
+        Given {
+            given: Vec::new(),
+            served: Vec::new(),
+        },
         Opening::Command,
-        Vec::new(),
     )
     .await
 }
@@ -1008,9 +1012,11 @@ pub async fn build_with_backends(
         auth_clock,
         checker,
         clock,
-        given,
+        Given {
+            given,
+            served: Vec::new(),
+        },
         Opening::Hub,
-        Vec::new(),
     )
     .await
 }
@@ -1034,9 +1040,8 @@ pub async fn build_with_relayed_backends(
         auth_clock,
         checker,
         clock,
-        given,
+        Given { given, served },
         Opening::Hub,
-        served,
     )
     .await
 }
@@ -1087,6 +1092,13 @@ async fn pods_pass(app: &App, names: &HashSet<String>) {
     }
 }
 
+/// What a test gives a Hub it builds: backends for entries of the `test`
+/// kind, and the late-bound servers those backends' Hub sockets wait for.
+struct Given {
+    given: Vec<(String, Arc<dyn KindBackend>)>,
+    served: Vec<openseat_exec::remote::hub_socket::HubSocketEntry>,
+}
+
 /// What every `build*` comes to: the refusals of a start come first, so
 /// that no way of building a Hub passes them by.
 async fn build_app(
@@ -1095,9 +1107,8 @@ async fn build_app(
     auth_clock: Arc<dyn openseat_auth::Clock>,
     checker: crate::eval_child::Checker,
     clock: Arc<dyn Clock>,
-    given: Vec<(String, Arc<dyn KindBackend>)>,
+    Given { given, served }: Given,
     opening: Opening,
-    served: Vec<openseat_exec::remote::hub_socket::HubSocketEntry>,
 ) -> Result<Arc<App>, String> {
     refuse_testing_backend(&config, privileges(), present)?;
     crate::environment::before_opening(&config)?;
