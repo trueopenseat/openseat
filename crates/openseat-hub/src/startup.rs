@@ -1905,7 +1905,10 @@ async fn start_janitor(app: &App) {
                 node_timeout: app.config.cluster.node_timeout.as_std(),
                 run_grace: app.config.cluster.run_grace.as_std(),
             },
-            given.as_ref().map(|given| GivenPods::after_clean(given)),
+            Some(match &given {
+                Some(given) => GivenPods::after_clean(given),
+                None => given_to_none(),
+            }),
             given.as_ref().map(|given| GivenPods::before_lose(given)),
         );
         // The deployer keeps this closure, and the membership keeps the
@@ -1982,7 +1985,30 @@ fn given_pods_over(app: &App, backends: Vec<String>) -> Arc<GivenPods> {
         pending: std::sync::Mutex::new(HashSet::new()),
         alone: tokio::sync::Mutex::new(()),
         retrying: std::sync::atomic::AtomicBool::new(false),
+        warned: std::sync::Mutex::new(HashSet::new()),
     })
+}
+
+/// What the janitor tells after a cleaning where no backend runs its
+/// instances elsewhere: nothing can be adopted, so pods a cleaning gave
+/// (rows of a remote backend this Hub does not configure) are told of
+/// loudly, not dropped without a word (6.3-A, L3).
+fn given_to_none() -> openseat_deploy::janitor::AfterClean {
+    Arc::new(
+        |cleaned: Vec<(openseat_store::model::NodeId, Vec<InstanceId>)>| {
+            for (member, given) in cleaned {
+                if !given.is_empty() {
+                    tracing::error!(
+                        member = %member,
+                        pods = given.len(),
+                        "a cleaning gave this member pods of a backend it does not configure: \
+                         they run on and no Hub of this configuration looks after them; \
+                         configure their backend here, or end them"
+                    );
+                }
+            }
+        },
+    )
 }
 
 /// How long [`GivenPods`] waits before it tries again to take up what a
@@ -2010,6 +2036,9 @@ struct GivenPods {
     alone: tokio::sync::Mutex<()>,
     /// Whether a task tries again later.
     retrying: std::sync::atomic::AtomicBool,
+    /// The given rows of a backend this Hub does not configure that were
+    /// told of once.
+    warned: std::sync::Mutex<HashSet<InstanceId>>,
 }
 
 impl GivenPods {
@@ -2141,10 +2170,16 @@ impl GivenPods {
         if !this.take_up().await || this.retrying.swap(true, Ordering::SeqCst) {
             return;
         }
-        let this = Arc::clone(this);
+        // The task holds no strong hold: it ends with the Hub, or once
+        // its dispatcher is shut down, whatever is left.
+        let weak = Arc::downgrade(this);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(GIVEN_AGAIN).await;
+                let Some(this) = weak.upgrade() else { return };
+                if this.dispatcher.is_shut_down() {
+                    return;
+                }
                 if this.take_up().await {
                     continue;
                 }
@@ -2196,21 +2231,60 @@ impl GivenPods {
                 "the pods given by a cleaning cannot be listed, and are adopted later: {why}"
             );
         }
-        let done: HashSet<InstanceId> = if report.held.is_empty() {
-            // Every backend listed: what it did not list is not this
-            // member's to adopt (closed, or another's).
-            ids.clone()
-        } else {
-            report
-                .ready
-                .iter()
-                .chain(&report.starting)
-                .chain(&report.draining)
-                .chain(report.stopped.iter().map(|(id, _)| id))
-                .chain(&report.kept)
-                .cloned()
-                .collect()
-        };
+        // Taken up: adopted, or known to the dispatcher already. Any
+        // other id stays pending until the store shows its row closed,
+        // gone or another member's: one of a backend that could not list,
+        // one whose stop failed at adoption, one of a backend this Hub
+        // does not configure (6.3-A, L3).
+        let mut done: HashSet<InstanceId> = report
+            .ready
+            .iter()
+            .chain(&report.starting)
+            .chain(&report.draining)
+            .chain(&report.kept)
+            .cloned()
+            .collect();
+        let me = self.deployer.node_id();
+        for id in ids
+            .iter()
+            .filter(|id| !done.contains(*id))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            match openseat_store::repo::RemoteRepo::remote_instance(&self.store, &id).await {
+                Ok(None) => {
+                    done.insert(id);
+                }
+                Ok(Some(row))
+                    if row.state == openseat_types::remote::RemoteState::Closed
+                        || row.member_id != me =>
+                {
+                    done.insert(id);
+                }
+                Ok(Some(row)) => {
+                    if !self.backends.contains(&row.backend)
+                        && self
+                            .warned
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id.clone())
+                    {
+                        tracing::error!(
+                            instance = %id,
+                            backend = %row.backend,
+                            "a cleaning gave this member the pod of a backend it does not \
+                             configure: the pod runs on and no Hub of this configuration \
+                             looks after it; configure the backend `{}` here, or end the pod",
+                            row.backend
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(
+                    instance = %id,
+                    "the row of a pod a cleaning gave cannot be read; it is tried again: {e}"
+                ),
+            }
+        }
         let left = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.retain(|id| !done.contains(id));
