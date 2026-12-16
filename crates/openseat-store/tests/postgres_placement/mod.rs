@@ -1038,14 +1038,13 @@ async fn the_open_rows_before_migration_37_count_their_pods_memory() {
     store.close().await;
     drop(store);
     let mut admin = case.admin().await;
-    for statement in [
-        "DROP INDEX remote_instances_member",
-        "DROP TABLE remote_room",
-        "DROP TABLE remote_capacity",
-        "DELETE FROM schema_migrations WHERE number = 37",
-    ] {
-        sqlx::query(statement).execute(&mut admin).await.unwrap();
-    }
+    sqlx::raw_sql(
+        "DROP INDEX remote_instances_member; DROP TABLE remote_room; \
+         DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
     drop(admin);
     let store = case.open().await;
     let room = |memory| Room {
