@@ -1937,7 +1937,32 @@ fn given_pods(app: &App) -> Option<Arc<GivenPods>> {
     if backends.is_empty() {
         return None;
     }
-    Some(Arc::new(GivenPods {
+    Some(given_pods_over(app, backends))
+}
+
+/// What the janitor's hook does with a run a gone member left going
+/// ([`GivenPods::before_lose`]) while this Hub runs, over the backends
+/// `elsewhere` (whose instances run elsewhere): the run is moved to this
+/// member, its Hub socket bound again on its backend and its end watched
+/// here (C77 (5)). The Hub's janitor names its configured `kubernetes`
+/// entries; a test names a backend it gave the Hub. A run of another
+/// backend is [`openseat_deploy::TakeOver::No`]; a backend the store did
+/// not tell is `Unknown`.
+pub async fn take_over_left_run(
+    app: &App,
+    run: &openseat_store::model::Run,
+    elsewhere: &[&str],
+) -> openseat_deploy::TakeOver {
+    let given = given_pods_over(app, elsewhere.iter().map(|n| (*n).to_owned()).collect());
+    match given.backend_of(run).await {
+        Ok(Some(name)) => given.take_over(run, &name).await,
+        Ok(None) => openseat_deploy::TakeOver::No,
+        Err(()) => openseat_deploy::TakeOver::Unknown,
+    }
+}
+
+fn given_pods_over(app: &App, backends: Vec<String>) -> Arc<GivenPods> {
+    Arc::new(GivenPods {
         dispatcher: app.dispatcher.clone(),
         deployer: app.deployer.clone(),
         store: app.store.clone(),
@@ -1952,7 +1977,7 @@ fn given_pods(app: &App) -> Option<Arc<GivenPods>> {
         pending: std::sync::Mutex::new(HashSet::new()),
         alone: tokio::sync::Mutex::new(()),
         retrying: std::sync::atomic::AtomicBool::new(false),
-    }))
+    })
 }
 
 /// How long [`GivenPods`] waits before it tries again to take up what a
