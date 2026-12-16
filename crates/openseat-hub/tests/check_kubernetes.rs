@@ -167,9 +167,17 @@ async fn cluster(
                 .to_string(),
             );
         }
-        // One pod by its name: there is none.
+        // One pod by its name: there is none, as the API says it: its own
+        // Status about that pod (a bare 404 is no answer about a pod).
         if path.starts_with(&format!("{pods}/")) && path.matches('/').count() == 6 {
-            return status(404, "NotFound", "pods not found");
+            let name = path.rsplit('/').next().unwrap_or_default();
+            return Reply::Json(
+                404,
+                json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                    "reason": "NotFound", "message": format!("pods \"{name}\" not found"),
+                    "details": {"name": name, "kind": "pods"}, "code": 404})
+                .to_string(),
+            );
         }
         let given = asked.method == "GET"
             && (path == pods

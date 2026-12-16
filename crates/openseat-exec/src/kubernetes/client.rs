@@ -319,6 +319,27 @@ impl std::error::Error for ApiError {}
 /// Whether a `404`'s body is the API's `Status` saying that the pod
 /// `name` is not found: the reason `NotFound`, the kind `pods`, and the
 /// name where the body names one.
+/// A refusal as `NotFound` that is not the API's word about the pod is
+/// another refusal: it says nothing of whether the pod is there.
+fn not_the_pods_word(error: ApiError) -> ApiError {
+    match error {
+        ApiError::Refused {
+            refusal: Refusal::NotFound,
+            status,
+            reason,
+            message,
+        } => ApiError::Refused {
+            refusal: Refusal::Other,
+            status,
+            reason,
+            message: format!(
+                "a 404 that is not the API's word that the pod is not there: {message}"
+            ),
+        },
+        other => other,
+    }
+}
+
 fn pod_not_found(body: &[u8], name: &str) -> bool {
     let Ok(status) = serde_json::from_slice::<Value>(body) else {
         return false;
@@ -700,26 +721,10 @@ impl ApiClient {
                     .map_err(|e| transport("the answer is not an object", e))?,
             ));
         }
-        let error = ApiError::of_status(status, &bytes);
         if status == 404 && pod_not_found(&bytes, name) {
             return Ok(None);
         }
-        Err(match error {
-            ApiError::Refused {
-                refusal: Refusal::NotFound,
-                status,
-                reason,
-                message,
-            } => ApiError::Refused {
-                refusal: Refusal::Other,
-                status,
-                reason,
-                message: format!(
-                    "a 404 that is not the API's word that the pod is not there: {message}"
-                ),
-            },
-            other => other,
-        })
+        Err(not_the_pods_word(ApiError::of_status(status, &bytes)))
     }
 
     /// Deletes the pod if its UID is `uid`. A pod that is not there is
@@ -731,14 +736,16 @@ impl ApiClient {
         if let Some(uid) = uid {
             options["preconditions"] = json!({ "uid": uid });
         }
-        match self.object(Method::DELETE, &target, Some(&options)).await {
-            Ok(_)
-            | Err(ApiError::Refused {
-                refusal: Refusal::NotFound,
-                ..
-            }) => Ok(()),
-            Err(e) => Err(e),
+        // As for `get_pod`: only the API's own Status about this pod says
+        // it is not there; another 404 (a proxy's page, a Status about
+        // something else) is no answer, and the pod is not deleted.
+        let (status, bytes) = self
+            .send(Method::DELETE, &target, Some(&options), self.cfg.max_object)
+            .await?;
+        if (200..300).contains(&status) || (status == 404 && pod_not_found(&bytes, name)) {
+            return Ok(());
         }
+        Err(not_the_pods_word(ApiError::of_status(status, &bytes)))
     }
 
     /// A list, page by page. `Err` when the first page failed; a later

@@ -394,10 +394,14 @@ impl Ctx<'_> {
             }
             _ => return Err(outside("the space's data", &spec.space_data_path)),
         }
+        // A run has a working copy and outputs only where its plan asks
+        // for them (a script read in place has neither); where it has
+        // them, they are where the layout puts them. The pod mounts both
+        // directories either way: the Hub makes them for every run.
         let work = layout.run_work(spec.run_id);
         let output = layout.run_output(spec.run_id);
-        if spec.work_path.as_deref() != Some(work.as_path())
-            || spec.output_path.as_deref() != Some(output.as_path())
+        if spec.work_path.as_deref().is_some_and(|p| p != work)
+            || spec.output_path.as_deref().is_some_and(|p| p != output)
         {
             return Err(
                 "a run of this kind has its working copy and its output where the Hub's \
@@ -542,6 +546,14 @@ impl Ctx<'_> {
                 "the run's command is empty",
             )));
         }
+        // As on the other kinds (`runs::prepare_scratch`): values for a
+        // file of parameters need a working copy to be put in.
+        if spec.work_path.is_none() && spec.params_file.is_some() {
+            return Err(mark_not_started(Error::new(
+                ErrorCode::RunFailed,
+                "the run has values for a file of parameters but no working copy to put it in",
+            )));
+        }
         let turn = self.work.space(spec.space_id);
         if turn.is_being_removed() {
             return Err(mark_not_started(crate::error::busy(
@@ -604,7 +616,39 @@ impl Ctx<'_> {
         // here.
         match self.start_with(spec.instance_id.clone(), &task, true).await {
             Ok(_held) => Ok(run),
-            Err(error) => Err(self.run_start_error(&spec.instance_id, error).await),
+            Err(error) => {
+                let error = self.run_start_error(&spec.instance_id, error).await;
+                // Answered as having made nothing: the runner removes
+                // nothing after it, so the directories made above go now,
+                // once no pod of the attempt can be there (C18): no row,
+                // a row whose pod was never asked for, or a pod the row
+                // never took (the cluster refused it, or admitted it
+                // changed) that a fresh `get` does not find. A pod that
+                // was admitted changed and deleted may still be there and
+                // mount them; they stay, and the sweep of `runs/` removes
+                // them later. An error of the `get` is never "gone". A pod
+                // the row took (a pull that hung) keeps them for
+                // `run_status` and `remove_run`.
+                let no_pod = match self.remote.records().get(&spec.instance_id).await {
+                    Ok(None) => true,
+                    Ok(Some(row)) if row.asked_at.is_none() => true,
+                    Ok(Some(row)) if row.pod_uid.is_some() => false,
+                    Ok(Some(row)) => matches!(
+                        self.remote.cluster().get(&pod_name(row.id.as_str())).await,
+                        Ok(None)
+                    ),
+                    Err(_) => false,
+                };
+                if crate::error::refused_before_start(&error) && no_pod {
+                    let _ = self.remove_run_dirs(spec.run_id, None).await;
+                    if let Ok(volume) = self.volume() {
+                        let _ = volume
+                            .remove_tree(&agent_log_dir(self.layout, &spec.instance_id))
+                            .await;
+                    }
+                }
+                Err(error)
+            }
         }
     }
 
@@ -671,8 +715,9 @@ impl Ctx<'_> {
     }
 
     /// Makes the run's directories as the Hub makes every directory a pod
-    /// mounts (C55): `runs/<run>`, its working copy with the bundle and
-    /// the parameters, its output, and the agent's log directory.
+    /// mounts (C55): `runs/<run>`, its working copy (with the bundle and
+    /// the parameters where the run has a copy), its output, and the
+    /// agent's log directory.
     async fn make_run_dirs(&self, spec: &RunSpec) -> Result<()> {
         let volume = self.volume()?;
         let wrong =
@@ -689,10 +734,14 @@ impl Ctx<'_> {
             .await
             .map_err(wrong)?;
         self.make_dir(&work).await?;
-        volume
-            .copy_bundle(&spec.bundle_path, &work, spec.params_file.clone())
-            .await
-            .map_err(wrong)?;
+        // The copy of the bundle, for a run whose plan asks for one; else
+        // the directory stays empty and the run reads the bundle in place.
+        if spec.work_path.is_some() {
+            volume
+                .copy_bundle(&spec.bundle_path, &work, spec.params_file.clone())
+                .await
+                .map_err(wrong)?;
+        }
         self.make_dir(&self.layout.run_output(spec.run_id)).await?;
         self.make_dir(&agent_log_dir(self.layout, &spec.instance_id))
             .await?;

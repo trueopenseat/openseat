@@ -772,8 +772,13 @@ impl PodRunner {
                     ClusterError::Quota(_) => reason::NO_CAPACITY,
                     _ => reason::RUNTIME_UNAVAILABLE,
                 };
-                // An answer that was lost may have left a pod.
-                self.abandon(&name, None, &dirs).await;
+                match &e {
+                    // The API refused the pod: it made none, and the
+                    // directories go at once.
+                    ClusterError::Refused(_) | ClusterError::Quota(_) => self.remove_dirs(&dirs),
+                    // An answer that was lost may have left a pod.
+                    _ => self.abandon(&name, None, &dirs).await,
+                }
                 return Err(ProbeFault::new(why, e.to_string()));
             }
         };

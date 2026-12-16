@@ -130,6 +130,11 @@ ok() { printf 'PASS %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf 'FAIL %s: %s\n' "$1" "$2"; fail=$((fail + 1)); }
 skipped() { printf 'SKIP %s: %s\n' "$1" "$2"; skip=$((skip + 1)); }
 first_line() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+# What a failed command of the client said: its `error:` line, which a
+# deployment's log tail would hide, else its last lines.
+error_of() {
+    printf '%s\n' "$1" | grep -m1 '^error:' || printf '%s\n' "$1" | tail -n 6
+}
 summary() { echo "SUMMARY: $pass passed, $fail failed, $skip skipped"; }
 
 # --- What it was given ------------------------------------------------------
@@ -388,6 +393,11 @@ hub:
     pids = 256
     network = "allow"
 
+    # The stage runs schedules a run every minute, which the
+    # default (288 a day) refuses.
+    [limits]
+    schedule_firings_per_day = 1440
+
     [builds]
     concurrent = 2
     cpu = 2
@@ -543,7 +553,7 @@ if has_stage content && [ "$installed" = yes ]; then
         deployed=yes
     else
         bad "a bundle with a uv.lock is deployed: its environment is built in build pods and an instance starts" \
-            "$(first_line "$(printf '%s\n' "$out" | tail -n 6)")"
+            "$(first_line "$(error_of "$out")")"
     fi
 fi
 if [ "$deployed" = yes ]; then
@@ -589,13 +599,37 @@ fi
 # left once they ended.
 if has_stage runs && [ "$installed" = yes ]; then
     run_pods() { kc -n "$ns" get pods -l openseat.io/kind=run -o name 2>/dev/null; }
-    # Notes every pod of a run it sees, for `$2` seconds, into `$1`.
+    # Notes every pod of a run it sees, for `$2` seconds, into `$1`, as
+    # `pod/<name> <activeDeadlineSeconds>` lines.
     watch_run_pods() {
         local until=$((SECONDS + $2))
         while [ "$SECONDS" -lt "$until" ]; do
-            run_pods >>"$1"
+            kc -n "$ns" get pods -l openseat.io/kind=run \
+                -o 'jsonpath={range .items[*]}pod/{.metadata.name} {.spec.activeDeadlineSeconds}{"\n"}{end}' \
+                >>"$1" 2>/dev/null
             sleep 1
         done
+    }
+    # The backstop (C36): every pod of a run has `activeDeadlineSeconds`,
+    # the run's time limit and `startup_timeout` and a minute, so more
+    # than the start timeout and the minute alone.
+    backstop_set() {
+        awk '$1 ~ /^pod\// { n++; if ($2 !~ /^[0-9]+$/ || $2 <= 180) bad++ } END { exit !(n > 0 && bad == 0) }' "$1"
+    }
+    # The directories of the runs that ended and were removed: neither
+    # `runs/<run>/` nor the agent's directory `logs/runs/<instance>` is
+    # left (the run's log, `logs/runs/<run>.log`, is the Hub's and stays).
+    # Both directories must be there and readable, and `find` must not
+    # fail: a path that is wrong or cannot be read is no answer.
+    no_run_dirs() {
+        local dir left
+        for dir in "$volume/runs" "$volume/logs/runs"; do
+            [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ] || return 1
+        done
+        left=$(find "$volume/runs" -mindepth 1 -maxdepth 1 2>&1) || return 1
+        [ -z "$left" ] || return 1
+        left=$(find "$volume/logs/runs" -mindepth 1 -maxdepth 1 -type d 2>&1) || return 1
+        [ -z "$left" ]
     }
     job="${space}j"
     mkdir "$work/$job"
@@ -617,6 +651,11 @@ if has_stage runs && [ "$installed" = yes ]; then
         wait "$watcher" 2>/dev/null
         if grep -q '^pod/' "$seen"; then
             ok "the one-off run was a pod of kind run"
+            if backstop_set "$seen"; then
+                ok "the run's pod has its backstop, activeDeadlineSeconds $(awk '{ print $2; exit }' "$seen") s"
+            else
+                bad "the run's pod has its backstop (activeDeadlineSeconds above 180 s)" "$(first_line "$(sort -u "$seen")")"
+            fi
         else
             bad "the one-off run was a pod of kind run" "no pod with openseat.io/kind=run was seen"
         fi
@@ -644,9 +683,18 @@ if has_stage runs && [ "$installed" = yes ]; then
         else
             bad "a run of the schedule is started as a pod and succeeds" "$(first_line "$out")"
         fi
+        # Every run ended and was removed (`remove_run`): none of its
+        # directories is left.
+        if wait_for 120 no_run_dirs; then
+            ok "the directories of the ended runs are removed (runs/<run>, logs/runs/<instance>)"
+        else
+            bad "the directories of the ended runs are removed (runs/<run>, logs/runs/<instance>)" \
+                "$(first_line "$(ls "$volume/runs" "$volume/logs/runs" 2>&1)")"
+        fi
         jobs_cli delete --yes >/dev/null 2>&1
     else
-        bad "a bash script is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | tail -n 6)")"
+        bad "a bash script is deployed on the kind" "$(first_line "$(error_of "$out")")"
+        jobs_cli delete --yes >/dev/null 2>&1
         skipped "a one-off run prints its line and exits 0" "the script is not deployed"
     fi
 
@@ -690,7 +738,10 @@ if has_stage runs && [ "$installed" = yes ]; then
     else
         kill "$watcher" 2>/dev/null
         wait "$watcher" 2>/dev/null
-        bad "a space of finished files is deployed on the kind" "$(first_line "$(printf '%s\n' "$out" | tail -n 6)")"
+        bad "a space of finished files is deployed on the kind" "$(first_line "$(error_of "$out")")"
+        # Made by `init` all the same: the stage `delete` finds no space
+        # left on the volume.
+        page_cli delete --yes >/dev/null 2>&1
     fi
 fi
 
