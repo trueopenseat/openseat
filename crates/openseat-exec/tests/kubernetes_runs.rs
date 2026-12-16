@@ -134,6 +134,37 @@ async fn a_time_limit_ends_the_run_by_the_hubs_clock_and_the_row_says_so() {
     no_pod_left(&f).await;
 }
 
+/// A run without a working copy and without outputs (a script type whose
+/// plan reads the bundle in place and keeps nothing): the Hub's spec has
+/// neither path, and the kind starts it all the same. The cluster showed
+/// every such run refused as `backend.volume_mismatch` ("a run of this
+/// kind has its working copy and its output where the Hub's layout puts
+/// them"), a bash script's one-off run among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_without_a_working_copy_or_outputs_is_started() {
+    let f = fixture!();
+    let backend = f.kind_with(|_| {});
+    let mut spec = f.harness.run_spec("echo in place");
+    spec.workdir = spec.bundle_path.clone();
+    spec.work_path = None;
+    spec.output_path = None;
+    let run = backend
+        .start_run(spec)
+        .await
+        .expect("a run without a copy or outputs starts");
+    let status = wait_ended(&backend, &run, LIMIT).await;
+    assert_eq!(
+        status,
+        RunStatus::Ended {
+            end: RunEnd::Success,
+            exit_code: Some(0)
+        }
+    );
+    backend.finish_run(&run, false).await.unwrap();
+    backend.remove_run(&run).await.unwrap();
+    no_pod_left(&f).await;
+}
+
 /// `run_was_started` is the row's (§7): `Some(false)` while `asked_at`
 /// is unset, so that a run whose Hub died before it asked the cluster is
 /// queued again (the runner removes it and starts it again, with the

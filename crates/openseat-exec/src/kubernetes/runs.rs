@@ -394,10 +394,14 @@ impl Ctx<'_> {
             }
             _ => return Err(outside("the space's data", &spec.space_data_path)),
         }
+        // A run has a working copy and outputs only where its plan asks
+        // for them (a script read in place has neither); where it has
+        // them, they are where the layout puts them. The pod mounts both
+        // directories either way: the Hub makes them for every run.
         let work = layout.run_work(spec.run_id);
         let output = layout.run_output(spec.run_id);
-        if spec.work_path.as_deref() != Some(work.as_path())
-            || spec.output_path.as_deref() != Some(output.as_path())
+        if spec.work_path.as_deref().is_some_and(|p| p != work)
+            || spec.output_path.as_deref().is_some_and(|p| p != output)
         {
             return Err(
                 "a run of this kind has its working copy and its output where the Hub's \
@@ -671,8 +675,9 @@ impl Ctx<'_> {
     }
 
     /// Makes the run's directories as the Hub makes every directory a pod
-    /// mounts (C55): `runs/<run>`, its working copy with the bundle and
-    /// the parameters, its output, and the agent's log directory.
+    /// mounts (C55): `runs/<run>`, its working copy (with the bundle and
+    /// the parameters where the run has a copy), its output, and the
+    /// agent's log directory.
     async fn make_run_dirs(&self, spec: &RunSpec) -> Result<()> {
         let volume = self.volume()?;
         let wrong =
@@ -689,10 +694,14 @@ impl Ctx<'_> {
             .await
             .map_err(wrong)?;
         self.make_dir(&work).await?;
-        volume
-            .copy_bundle(&spec.bundle_path, &work, spec.params_file.clone())
-            .await
-            .map_err(wrong)?;
+        // The copy of the bundle, for a run whose plan asks for one; else
+        // the directory stays empty and the run reads the bundle in place.
+        if spec.work_path.is_some() {
+            volume
+                .copy_bundle(&spec.bundle_path, &work, spec.params_file.clone())
+                .await
+                .map_err(wrong)?;
+        }
         self.make_dir(&self.layout.run_output(spec.run_id)).await?;
         self.make_dir(&agent_log_dir(self.layout, &spec.instance_id))
             .await?;

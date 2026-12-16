@@ -381,6 +381,11 @@ hub:
     pids = 256
     network = "allow"
 
+    # The stage runs schedules a run every minute, which the
+    # default (288 a day) refuses.
+    [limits]
+    schedule_firings_per_day = 1440
+
     [builds]
     concurrent = 2
     cpu = 2
