@@ -923,6 +923,12 @@ fn cannot_hold_alone(ctx: &Ctx, spec: &crate::api::WantedSpec) -> Option<opensea
              one node in a cluster",
         ));
     }
+    if !ctx.backend.arms_new_instances(&spec.backend) {
+        return Some(refuse(
+            "the backend cannot give a new instance a deadline now (its agent image is older \
+             than the Hub), so it cannot start a space on one node",
+        ));
+    }
     if ctx
         .deadline_source
         .get()

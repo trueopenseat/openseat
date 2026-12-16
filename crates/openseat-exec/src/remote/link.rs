@@ -578,10 +578,13 @@ impl AgentLink {
             .await
             .map_err(|e| LinkError::Refused(e.to_string()))?;
         let (mut rd, mut wr) = tokio::io::split(ctl);
-        // `hello` first, with an id of 1.
+        // `hello` first, with an id of 1. `hub_boot_ms` is the Hub's clock
+        // from boot, from which the agent times the confirmations of a
+        // moving deadline (C36).
         let hello = json!({
             "type": "hello", "id": 1, "version": proto::VERSION, "instance": p.instance,
             "epoch": p.epoch, "member_id": p.identity.member, "hub_time_ms": unix_ms(),
+            "hub_boot_ms": openseat_agent::deadline::boot_ms(),
         });
         write_frame(&mut wr, &hello, proto::MAX_FRAME)
             .await

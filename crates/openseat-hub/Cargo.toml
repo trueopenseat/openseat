@@ -47,6 +47,9 @@ openseat-deploy.workspace = true
 openseat-integrations.workspace = true
 openseat-mail.workspace = true
 openseat-ext-connect = { workspace = true, features = ["server"], optional = true }
+# The request through the ingress that tests Traefik's computed cookie
+# (piece 6.3-C).
+reqwest.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -85,7 +88,6 @@ jsonwebtoken.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 rcgen.workspace = true
-reqwest.workspace = true
 # For the stand-in mail server of the tests.
 rustls.workspace = true
 # For a database taken back to an older migration, as an upgrade finds it

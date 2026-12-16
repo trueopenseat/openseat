@@ -922,16 +922,16 @@ impl BackendKind {
 
     /// Whether the kind can set a deadline for a run (stage 5, §4): the
     /// helper arms a timer for a unit of the service manager, `podman`
-    /// reads a deadline file in the container, and a plain process of the
-    /// Hub's own user cannot. The likeness of the nodes shows it, and
-    /// does not enforce it (C136(4)).
+    /// reads a deadline file in the container, the agent of a pod holds
+    /// it on its own clock (stage 6, C36, piece 6.3-B), and a plain
+    /// process of the Hub's own user cannot. The likeness of the nodes
+    /// shows it, and does not enforce it (C136(4)).
     pub const fn can_set_deadline(self) -> bool {
         match self {
-            BackendKind::Systemd | BackendKind::Podman => true,
+            BackendKind::Systemd | BackendKind::Podman | BackendKind::Kubernetes => true,
             #[cfg(any(test, feature = "test-kind"))]
             BackendKind::Test => false,
-            // Until piece 6.3-B: the agent holds the deadline then.
-            BackendKind::Process | BackendKind::Kubernetes => false,
+            BackendKind::Process => false,
         }
     }
 
@@ -1524,6 +1524,38 @@ pub struct ClusterConfig {
     /// answered with `503` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub balancer_cookie: Option<String>,
+    /// What the balancer's cookie holds: the node's name (C98), or, behind
+    /// Traefik on a cluster, the value Traefik computes for the replica's
+    /// pod address and port, which the Hub computes the same way (stage 6,
+    /// piece 6.3-C; C63). Needs `balancer_cookie`.
+    #[serde(skip_serializing_if = "BalancerCookieValue::is_node")]
+    pub balancer_cookie_value: BalancerCookieValue,
+}
+
+/// What the balancer's cookie holds (`cluster.balancer_cookie_value`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BalancerCookieValue {
+    /// The name of the node that holds the space (C98).
+    #[default]
+    Node,
+    /// Traefik's own value for a Hub replica: the first 16 hexadecimal
+    /// digits of `sha256("http://<pod address>:<port>")` (C63). Only for
+    /// a Hub that runs as a pod of a cluster.
+    Traefik,
+}
+
+impl BalancerCookieValue {
+    fn is_node(&self) -> bool {
+        *self == BalancerCookieValue::Node
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BalancerCookieValue::Node => "node",
+            BalancerCookieValue::Traefik => "traefik",
+        }
+    }
 }
 
 impl Default for ClusterConfig {
@@ -1533,6 +1565,7 @@ impl Default for ClusterConfig {
             run_grace: Duration::from_secs(300),
             poll_interval: Duration::from_secs(2),
             balancer_cookie: None,
+            balancer_cookie_value: BalancerCookieValue::Node,
         }
     }
 }
@@ -2880,6 +2913,10 @@ impl HubConfig {
                 ("run_grace", c.run_grace != default.run_grace),
                 ("poll_interval", c.poll_interval != default.poll_interval),
                 ("balancer_cookie", c.balancer_cookie.is_some()),
+                (
+                    "balancer_cookie_value",
+                    c.balancer_cookie_value != default.balancer_cookie_value,
+                ),
             ];
             if let Some((key, _)) = differs.iter().find(|(_, differs)| *differs) {
                 return Err(fail(
@@ -2914,6 +2951,11 @@ impl HubConfig {
                 "must be 1 to 64 letters, digits, `-` and `_`, and begin with a letter",
             )?;
         }
+        ensure(
+            c.balancer_cookie_value == BalancerCookieValue::Node || c.balancer_cookie.is_some(),
+            "cluster.balancer_cookie_value",
+            "needs cluster.balancer_cookie: the name of the cookie whose value the Hub computes",
+        )?;
         Ok(())
     }
 
@@ -7322,7 +7364,9 @@ path = "/usr/bin/python3.12"
         assert_eq!(entry.kind.as_str(), "kubernetes");
         assert!(!entry.kind.testing_only() && !entry.kind.is_test());
         assert!(!entry.kind.uses_helper() && !entry.kind.ran_earlier_stages());
-        assert!(!entry.kind.uses_host_limits() && !entry.kind.can_set_deadline());
+        assert!(!entry.kind.uses_host_limits());
+        // The agent of each pod holds a run's deadline (piece 6.3-B).
+        assert!(entry.kind.can_set_deadline());
         assert_eq!(entry.namespace.as_deref(), Some("openseat-content"));
         assert_eq!(entry.volume_claim.as_deref(), Some("openseat-data"));
         assert_eq!(entry.architecture.as_deref(), Some("amd64"));
@@ -8407,6 +8451,47 @@ mod database_tests {
             assert!(message.contains(key), "{line}: {message}");
         }
         assert!(HubConfig::parse(&cluster("unknown = 1")).is_err());
+    }
+
+    #[test]
+    fn the_balancer_cookie_holds_a_node_s_name_unless_traefik_s_value_is_asked_for() {
+        let cluster = |lines: &str| format!("{}[cluster]\n{lines}\n", postgres(""));
+        let named = HubConfig::parse(&cluster("balancer_cookie = \"openseat_lb\"")).unwrap();
+        assert_eq!(
+            named.cluster.balancer_cookie_value,
+            BalancerCookieValue::Node
+        );
+        let traefik = HubConfig::parse(&cluster(
+            "balancer_cookie = \"openseat_lb\"\nbalancer_cookie_value = \"traefik\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            traefik.cluster.balancer_cookie_value,
+            BalancerCookieValue::Traefik
+        );
+        // Written back, it is read the same.
+        let written = toml::to_string(&traefik).unwrap();
+        assert!(
+            written.contains("balancer_cookie_value = \"traefik\""),
+            "{written}"
+        );
+        // Without a cookie's name there is nothing to set.
+        let alone = message(&cluster("balancer_cookie_value = \"traefik\""));
+        assert!(alone.contains("cluster.balancer_cookie_value"), "{alone}");
+        assert!(
+            HubConfig::parse(&cluster(
+                "balancer_cookie = \"a\"\nbalancer_cookie_value = \"nginx\""
+            ))
+            .is_err()
+        );
+        // Not on SQLite, which has one node.
+        let message = message(&format!(
+            "{BASE}[cluster]\nbalancer_cookie_value = \"traefik\"\n"
+        ));
+        assert!(
+            message.contains("cluster.balancer_cookie_value"),
+            "{message}"
+        );
     }
 
     #[test]

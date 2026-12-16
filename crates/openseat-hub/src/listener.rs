@@ -136,6 +136,10 @@ pub struct Health {
     /// Also needed for `/serving`: that the Hub is an active or a
     /// draining member (piece 5.2e1).
     serving_gate: std::sync::Mutex<Option<ServingGate>>,
+    /// The node's name, which `/.openseat-hub/node` answers: what a
+    /// request through the ingress reached (piece 6.3-C). Unset: the
+    /// address is not answered.
+    node: std::sync::OnceLock<String>,
 }
 
 /// What the Hub's membership says of `/ready`. It reads memory only.
@@ -161,6 +165,7 @@ impl Health {
             pinger: std::sync::Mutex::new(None),
             gate: std::sync::Mutex::new(None),
             serving_gate: std::sync::Mutex::new(None),
+            node: std::sync::OnceLock::new(),
         });
         // Outside a runtime (a test that builds the server by itself)
         // nothing pings, and `/ready` turns false after `max_stale`.
@@ -215,6 +220,12 @@ impl Health {
         self
     }
 
+    /// Makes `/.openseat-hub/node` answer `name`. The first call counts.
+    pub fn with_node(self: Arc<Self>, name: impl Into<String>) -> Arc<Self> {
+        let _ = self.node.set(name.into());
+        self
+    }
+
     /// Whether `/serving` answers `200`: the last successful ping is at
     /// most `access.max_stale` old, and the serving gate, if any, says
     /// yes. Not `404`: the address knows only up and down (C80).
@@ -252,21 +263,27 @@ impl Health {
     fn answer<B>(&self, request: &Request<B>) -> Option<Response<Body>> {
         let path = request.uri().path();
         let (status, text) = if path == LIVE_PATH {
-            (StatusCode::OK, "live\n")
+            (StatusCode::OK, "live\n".to_owned())
         } else if path == READY_PATH {
             match self.ready() {
-                Ready::Yes => (StatusCode::OK, "ready\n"),
+                Ready::Yes => (StatusCode::OK, "ready\n".to_owned()),
                 // The answer that keeps a node's browsers and brings it
                 // no new ones.
-                Ready::KeepOnly => (StatusCode::NOT_FOUND, "no new sessions\n"),
-                Ready::No => (StatusCode::SERVICE_UNAVAILABLE, "not ready\n"),
+                Ready::KeepOnly => (StatusCode::NOT_FOUND, "no new sessions\n".to_owned()),
+                Ready::No => (StatusCode::SERVICE_UNAVAILABLE, "not ready\n".to_owned()),
             }
         } else if path == SERVING_PATH {
             if self.is_serving() {
-                (StatusCode::OK, "serving\n")
+                (StatusCode::OK, "serving\n".to_owned())
             } else {
-                (StatusCode::SERVICE_UNAVAILABLE, "not serving\n")
+                (StatusCode::SERVICE_UNAVAILABLE, "not serving\n".to_owned())
             }
+        } else if path == crate::sticky::NODE_PATH
+            && let Some(name) = self.node.get()
+        {
+            // The name is no secret: a `503` of a space held elsewhere
+            // names its holder too (C98).
+            (StatusCode::OK, format!("{name}\n"))
         } else {
             return None;
         };
@@ -275,7 +292,7 @@ impl Health {
             if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
                 (status, text)
             } else {
-                (StatusCode::METHOD_NOT_ALLOWED, "")
+                (StatusCode::METHOD_NOT_ALLOWED, String::new())
             };
         let mut response = Response::new(Body::from(text));
         *response.status_mut() = status;
@@ -313,7 +330,7 @@ pub fn health_of(app: &App) -> Arc<Health> {
     let store = app.store.background();
     let holding = Arc::clone(&app.holding);
     let serving = Arc::clone(&app.holding);
-    Health::start(
+    let health = Health::start(
         move || {
             let store = store.clone();
             async move { store.ping().await }
@@ -330,7 +347,13 @@ pub fn health_of(app: &App) -> Arc<Health> {
         None if holding.serves() => Ready::Yes,
         None => Ready::No,
     }))
-    .with_serving_gate(Arc::new(move || serving.serving()))
+    .with_serving_gate(Arc::new(move || serving.serving()));
+    // The node's name, for the test of Traefik's cookie through the
+    // ingress (piece 6.3-C). A command holds no membership.
+    match app.holding.member() {
+        Some(member) => health.with_node(member.name()),
+        None => health,
+    }
 }
 
 /// Chooses the certificate by the server name the client asks for: the
@@ -1232,6 +1255,37 @@ mod tests {
         // When their clients close, the places are given back.
         drop(lingering);
         wait_for("the places were given back", || PLACES.open() == 0).await;
+    }
+
+    /// Piece 6.3-C: `/.openseat-hub/node` answers the node's name, which
+    /// a request through the ingress reads to know which replica it
+    /// reached; without a name the address is not one of the health
+    /// addresses.
+    #[tokio::test]
+    async fn the_node_address_answers_the_node_s_name() {
+        use http_body_util::BodyExt;
+        let plain = Health::start(|| async { true }, Duration::from_secs(60));
+        let request = || {
+            Request::builder()
+                .uri(crate::sticky::NODE_PATH)
+                .body(())
+                .unwrap()
+        };
+        assert!(plain.answer(&request()).is_none());
+        let named = Health::start(|| async { true }, Duration::from_secs(60)).with_node("hub-1");
+        let answer = named.answer(&request()).unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"hub-1\n");
+        let post = Request::builder()
+            .method("POST")
+            .uri(crate::sticky::NODE_PATH)
+            .body(())
+            .unwrap();
+        assert_eq!(
+            named.answer(&post).unwrap().status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
     }
 
     /// C103: `/ready` answers `200`, `404` or `503` as the gate says, and

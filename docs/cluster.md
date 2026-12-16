@@ -455,7 +455,9 @@ drains.
     visitors go to the other nodes and each visitor the node had is moved
     to another node at its next request, once, with no failed request; a
     WebSocket that is open stays open until its instance stops or the node
-    stops.
+    stops. Hub replicas on Kubernetes have no such file: there a draining
+    replica sends new browsers to an active one itself (see [Several
+    replicas behind Traefik](./kubernetes.md#several-replicas-behind-traefik)).
 
 ## Looking at the members
 
@@ -954,9 +956,11 @@ holds the run moves it on while the node is well: the new deadline is
 the time of the last good heartbeat plus `cluster.run_grace`, on the
 boot clock of the host (a clock that does not follow changes of the wall
 clock). The Hub does not keep the deadline: the helper arms a timer of
-systemd bound to the run's unit, and a podman run's supervisor reads a
-file. The host stops the run at the deadline also when the Hub is dead,
-stopped or cut off from the database.
+systemd bound to the run's unit, a podman run's supervisor reads a
+file, and on `kubernetes` the agent in the run's pod is sent what is
+left and counts it on its node's boot clock. The host stops the run at
+the deadline also when the Hub is dead, stopped or cut off from the
+database.
 
 *   The helper reads the boot clock itself and arms the timer for what is
     left, so a difference between the Hub's clock and the helper's does
@@ -1146,9 +1150,13 @@ balancer only. It is **not supported behind AWS Elastic Load Balancing or
 Traefik**, whose cookies are their own: use `capacity.nodes = "any"`, and put
 work that must happen once for the cluster in a scheduled job (see [Sticky
 sessions and scheduled jobs](#sticky-sessions-and-scheduled-jobs)).
-`openseat-hub check` warns of such a space in a cluster. HAProxy and nginx
-are not tested: a balancer set up for the cookie should be tried before a
-space depends on it.
+`openseat-hub check` warns of such a space in a cluster. The one exception
+is Hub replicas on Kubernetes behind Traefik with
+`cluster.balancer_cookie_value = "traefik"`: there the Hub computes the
+value of Traefik's cookie for the holder's replica (see [Several replicas
+behind Traefik](./kubernetes.md#several-replicas-behind-traefik)).
+HAProxy and nginx are not tested: a balancer set up for the cookie should
+be tried before a space depends on it.
 
 ### The confirmation of a second node
 

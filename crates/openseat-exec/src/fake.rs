@@ -260,6 +260,8 @@ pub type PrepareWith = Arc<
 
 struct Inner {
     capabilities: Capabilities,
+    /// What [`Backend::arms_new_instances`] answers.
+    no_new_deadlines: bool,
     /// Set: `establish` fails with it, leaving every protection pending.
     establish_error: Option<Error>,
     /// A refusal of the runtime that stands until a test start is seen
@@ -470,6 +472,7 @@ impl FakeBackend {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 capabilities,
+                no_new_deadlines: false,
                 default_behaviour: Behaviour::ReadyAfterProbes(0),
                 queued: VecDeque::new(),
                 instances: BTreeMap::new(),
@@ -1055,6 +1058,12 @@ impl FakeBackend {
 
     pub fn set_capabilities(&self, capabilities: Capabilities) {
         self.lock().capabilities = capabilities;
+    }
+
+    /// Whether an instance started now can be given a deadline
+    /// ([`Backend::arms_new_instances`]).
+    pub fn set_arms_new_instances(&self, arms: bool) {
+        self.lock().no_new_deadlines = !arms;
     }
 
     /// Makes `prepare` fail with this error until cleared with `None`.
@@ -2068,6 +2077,10 @@ impl Backend for FakeBackend {
         } else {
             DeadlineSet::NotGoing
         })
+    }
+
+    fn arms_new_instances(&self) -> bool {
+        !self.lock().no_new_deadlines
     }
 
     async fn move_instance_deadline(

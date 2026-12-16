@@ -54,6 +54,103 @@ See the status and the known limitations in the [README](./README.md).
   still counted by the replica that runs them; and none of this has run
   on a cluster of several nodes.
 
+### The `kubernetes` kind: ingress and draining with several replicas behind Traefik (stage 6, piece 6.3-C; C38, C63)
+
+What several Hub replicas behind Traefik need from the Hub. The chart
+still refuses more than one replica; this is tested with stand-ins only.
+See "Several replicas behind Traefik" in
+[kubernetes.md](./docs/kubernetes.md#several-replicas-behind-traefik).
+
+- **The Hub computes Traefik's cookie.** With `cluster.balancer_cookie_value
+  = "traefik"` (and `cluster.balancer_cookie` naming the cookie) the value
+  the Hub sets for a replica is Traefik's own: the first 16 hexadecimal
+  digits of `sha256("http://<pod address>:<port>")`, from the pod the
+  replica's member recorded and a fresh `get` of it, kept per pod. The
+  redirect of a space on one node sets it for the holder's replica; a
+  holder whose value is not known is answered with `503
+  node.space_elsewhere`. The key is compared between nodes when it is set.
+- **Tested through the ingress before it is used.** A replica sets
+  computed cookies only once a request through the ingress to the new
+  address `/.openseat-hub/node`, which answers the node's name, with a
+  value that names no replica was answered with a new cookie of that name
+  (Traefik keeps browsers by it), and three with the value computed for
+  it reached it and none was answered so. Until then the Hub answers as
+  without a cookie. The test is made again every ten minutes; a failure
+  puts the replica back to before it passed. It does not follow
+  `HTTPS_PROXY`.
+  `check` makes the same test for every active replica (`ingress:`) and
+  counts each one the cookie does not reach as a problem; its warning of
+  spaces on one node says they are supported behind Traefik with it.
+- **A draining replica sends new browsers away.** Traefik keeps a draining
+  replica in the endpoints (its probe reads `/serving`) and still sends it
+  new browsers. A draining replica keeps the browsers that carry its own
+  value and sends a page request without it to an active replica, in
+  turn, by a `307` with that replica's value; the loop cookie stops a
+  second move. A space on one node is not moved: the slot serves it or
+  sends the browser to its holder. The active replicas are read again at
+  most every five seconds.
+- **The chart.** `service.traefikStickyCookie` puts Traefik's sticky-cookie
+  annotations on the Hub's `Service`; a name that cannot be a cookie's
+  stops the install, and so does a `balancer_cookie` in `hub.extraConfig`
+  that names another cookie, or `balancer_cookie_value = "traefik"`
+  without it. The cookie is `Secure` unless the Hub allows cookies over
+  plain http or `service.traefikStickyCookieSecure` is `false`.
+
+### The `kubernetes` kind: the moving deadline held by the agent (stage 6, piece 6.3-B; C36)
+
+On PostgreSQL a run on a `kubernetes` backend now has a moving deadline,
+as on `systemd` and `podman`. See "Runs" in
+[kubernetes.md](./docs/kubernetes.md#runs).
+
+- **The agent holds it on its own clock.** After each heartbeat that
+  succeeded the Hub sends the run's agent what is left of the deadline
+  and when it sent it on its clock from boot (`confirm_run`: the run's
+  id, the row's epoch, `grace_ms`, `hub_sent_ms`; the `hello` carries
+  `hub_boot_ms`). The agent takes the smallest difference of the clocks
+  seen on the connection, so a confirmation that comes late never sets
+  its deadline later than the Hub's by more than the fastest message's
+  delay; a deadline is never moved earlier. A confirmation of another
+  epoch or another run, or on a connection whose `hello` had no clock,
+  is refused.
+- **`Armed` only on the agent's acknowledgement.** The run's record says
+  it has a deadline only once an agent answered `ok`. An agent that does
+  not answer within five seconds, cannot be reached, or refuses, armed
+  nothing; the round is tried again after five seconds. A run that never
+  had one acknowledged is `may_still_run` once its Hub is lost.
+- **At the deadline** the agent writes the mark `deadline` (`stopping`)
+  in the run's log directory, where the application cannot write, and
+  has the launcher stop the workload (`TERM`, then `KILL` after five
+  seconds), sent again until the launcher answers; the mark becomes
+  `stopped`, or is removed when the workload had ended already (its
+  state is for information; the Hub looks only at whether it is
+  there). A workload stopped before it started keeps the mark, so its
+  run ends `deadline` and is tried again. The stop is the agent's own,
+  not tied to a connection's epoch. From the
+  deadline on the environment is refused (`agent.deadline_came`), and a
+  launcher that connects later is told to stop first.
+- **The end** is `deadline` only when the mark is there and the
+  application was ended by `TERM` or `KILL` (143 or 137, not for its
+  memory) no earlier than a second before the time the mark names; any
+  other end is the workload's own (one that exits 0 on the stop's `TERM`
+  succeeded). A mark that cannot be read leaves the run's status an
+  error, not a failure; when the agent's directory is gone the run is
+  `lost`. A Hub that was out of contact reads the same end
+  when it comes back.
+- **Instances** of a space kept on one node have their deadline held the
+  same way (`confirm_instance`, with the mark and the stop), so the kind
+  declares `moving_deadline`, the likeness of the nodes shows it as
+  setting a deadline, and the sentence of `survives_hub_restart` for
+  runs says so.
+- **An agent older than the Hub** does not know the confirmations: only
+  its pod holds no deadline (its runs keep only the backstop), and every
+  other agent is still confirmed. When a pod the Hub process asked for
+  answers so, the backend says (`Backend::arms_new_instances`) that a
+  new instance cannot be given a deadline until the Hub restarts, with a
+  warning, so spaces on one node are refused rather than started and
+  stopped at once.
+- Shown with stand-ins only (the agent in tests, and pods that are
+  processes of the host); not yet run on a cluster.
+
 ### The `kubernetes` kind: the Hub socket through the agent, and per-user instances (stage 6, piece 6.2-B)
 
 - **Every instance's pod has its Hub socket, a run's included.** The Hub

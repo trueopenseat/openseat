@@ -81,6 +81,10 @@ pub mod why {
     pub const TIMED_OUT: &str = ErrorCode::RunTimedOut.as_str();
     /// The pod did not start the run within `startup_timeout` (C59).
     pub const START_TIMED_OUT: &str = "run.start_timed_out";
+    /// Stored as the application's exit reason, in place of the
+    /// cluster's, when the agent's mark says the moving deadline ended it
+    /// (C36, piece 6.3-B).
+    pub const DEADLINE_EXIT: &str = "openseat.deadline";
     /// The cluster evicted the pod for passing its own (storage) limits.
     pub const OVER_LIMIT: &str = "run.over_limit";
     /// The cluster ended the pod as a whole for another reason.
@@ -171,6 +175,12 @@ fn not_known(run: &RunRef) -> Error {
 
 /// The end an exit code and the cluster's reason give (C31).
 pub fn end_of_exit(code: i64, reason: &str) -> RunStatus {
+    if reason == why::DEADLINE_EXIT {
+        return RunStatus::Ended {
+            end: RunEnd::Deadline,
+            exit_code: None,
+        };
+    }
     if reason == "OOMKilled" {
         return RunStatus::Ended {
             end: RunEnd::OomKilled,
@@ -842,7 +852,7 @@ impl Ctx<'_> {
     /// The end of a run whose row is closed, once its pod is shown gone
     /// (C35): a pod that was deleted and is still there is deleted
     /// again, and the run is `Running` until a look shows it gone.
-    async fn closed_end(&self, row: &RemoteInstance) -> RunStatus {
+    async fn closed_end(&self, row: &RemoteInstance) -> Result<RunStatus> {
         if row.asked_at.is_some() && !matches!(self.remote.shown_gone(&row.id).await, Ok(true)) {
             let name = pod_name(row.id.as_str());
             if let Ok(Some(pod)) = self.remote.cluster().get(&name).await
@@ -851,9 +861,57 @@ impl Ctx<'_> {
                 let uid = row.pod_uid.clone().unwrap_or(pod.uid);
                 let _ = self.remote.cluster().delete(&name, Some(&uid)).await;
             }
-            return RunStatus::Running;
+            return Ok(RunStatus::Running);
         }
-        end_of_closed(row)
+        let closed = end_of_closed(row);
+        // An end read from the stored exit, which the agent's mark may
+        // say was the deadline's.
+        match row.exit_code {
+            Some(code) if closed == end_of_exit(code, row.exit_reason.as_deref().unwrap_or("")) => {
+                self.stored_exit_end(row).await
+            }
+            _ => Ok(closed),
+        }
+    }
+
+    /// The end the row's stored exit gives. The exit may have been stored
+    /// with the cluster's reason before anything looked at the agent's
+    /// mark (the machine stores it when the agent says the workload
+    /// ended): an end by the stop's signal (143 or 137, not a memory
+    /// kill) with the mark in place is the deadline's (C36); any other is
+    /// the workload's own. A mark that cannot be read leaves the end
+    /// unknown: an error, and nothing is concluded. One that can never be
+    /// read (the agent's directory is gone) leaves the run `Lost`: the
+    /// runner then goes by whether a deadline was armed for it.
+    async fn stored_exit_end(&self, row: &RemoteInstance) -> Result<RunStatus> {
+        let code = row.exit_code.unwrap_or(0);
+        let reason = row.exit_reason.as_deref().unwrap_or("");
+        if reason == why::DEADLINE_EXIT {
+            return Ok(end_of_exit(code, reason));
+        }
+        Ok(match self.stored_by_deadline(row, code, reason).await? {
+            Some(true) => end_of_exit(code, why::DEADLINE_EXIT),
+            Some(false) => end_of_exit(code, reason),
+            None => RunStatus::Lost,
+        })
+    }
+
+    /// The exit reason to store for the application's end `t`: the
+    /// cluster's, or [`why::DEADLINE_EXIT`] when the agent's mark says the
+    /// moving deadline ended it (C36). An error when that cannot be told
+    /// now; `None` when it never can be (the agent's directory is gone).
+    async fn exit_reason<'t>(
+        &self,
+        row: &RemoteInstance,
+        t: &'t Terminated,
+    ) -> Result<Option<&'t str>> {
+        Ok(self.ended_by_mark(row, t).await?.map(|by| {
+            if by {
+                why::DEADLINE_EXIT
+            } else {
+                t.reason.as_str()
+            }
+        }))
     }
 
     /// `run_status`: from the row and the pod, by the Hub's clock.
@@ -869,7 +927,7 @@ impl Ctx<'_> {
             return Ok(stored.status);
         }
         if row.state == RemoteState::Closed {
-            return Ok(self.closed_end(&row).await);
+            return self.closed_end(&row).await;
         }
         // Taken over by this process where another held it (C36).
         let row = match self.remote.hold(&row.id).await {
@@ -877,9 +935,7 @@ impl Ctx<'_> {
             Err(e) if e.code == ErrorCode::InstanceLost => {
                 // Closed meanwhile, or another holder's.
                 return match self.run_row(run).await? {
-                    Some(row) if row.state == RemoteState::Closed => {
-                        Ok(self.closed_end(&row).await)
-                    }
+                    Some(row) if row.state == RemoteState::Closed => self.closed_end(&row).await,
                     _ => Err(unavailable(format!(
                         "the run is held by another Hub process: {}",
                         e.message
@@ -893,12 +949,12 @@ impl Ctx<'_> {
         if row.state == RemoteState::Stopping && row.reason.is_some() {
             let _ = self.remote.stop(&row.id, Duration::ZERO).await;
             return match self.run_row(run).await? {
-                Some(now) if now.state == RemoteState::Closed => Ok(self.closed_end(&now).await),
+                Some(now) if now.state == RemoteState::Closed => self.closed_end(&now).await,
                 _ => Ok(RunStatus::Running),
             };
         }
-        if let Some(code) = row.exit_code {
-            return Ok(end_of_exit(code, row.exit_reason.as_deref().unwrap_or("")));
+        if row.exit_code.is_some() {
+            return self.stored_exit_end(&row).await;
         }
         let pod = self
             .remote
@@ -937,9 +993,13 @@ impl Ctx<'_> {
             && !deadline.as_ref().is_some_and(|_| deadline_killed(t))
         {
             // C31: stored before anything else is done with the pod.
-            self.remote.record_exit(&row.id, t.code, &t.reason).await?;
+            let Some(reason) = self.exit_reason(&row, t).await? else {
+                // Whether the deadline ended it can never be told.
+                return Ok(RunStatus::Lost);
+            };
+            self.remote.record_exit(&row.id, t.code, reason).await?;
             self.sync_run_log(run.run_id, &row.id).await;
-            return Ok(end_of_exit(t.code, &t.reason));
+            return Ok(end_of_exit(t.code, reason));
         }
         if let Some(detail) = &deadline {
             // The backstop ended it: its time limit is past.
@@ -1066,7 +1126,10 @@ impl Ctx<'_> {
         if let Ok(Some(pod)) = self.remote.cluster().get(&pod_name(row.id.as_str())).await
             && let Some(t) = &pod.terminated
         {
-            let _ = self.remote.record_exit(&row.id, t.code, &t.reason).await;
+            // An end that cannot be told yet is stored by a later look.
+            if let Ok(Some(reason)) = self.exit_reason(&row, t).await {
+                let _ = self.remote.record_exit(&row.id, t.code, reason).await;
+            }
             return Ok(());
         }
         self.remote.stop(&row.id, grace).await

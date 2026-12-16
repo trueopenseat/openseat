@@ -655,6 +655,15 @@ impl Backends {
             .is_some_and(|n| n.backend.capabilities().moving_deadline)
     }
 
+    /// Whether an instance started now on the backend `name` can be given
+    /// a moving deadline (C75): the backend moves deadlines and the
+    /// workloads it makes now can hold one (piece 6.3-B).
+    pub fn arms_new_instances(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|n| {
+            n.backend.capabilities().moving_deadline && n.backend.arms_new_instances()
+        })
+    }
+
     /// Moves one run's deadline on the backend `name` (C91). A backend
     /// this Hub does not have is skipped.
     pub async fn move_run_deadline(

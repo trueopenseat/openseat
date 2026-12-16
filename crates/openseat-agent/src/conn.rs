@@ -8,6 +8,7 @@
 //! expiry (C51), and ends the connection when any of them says so.
 
 use crate::core::{AdmitError, ConnEntry, Core, PreauthGuard, TrustError};
+use crate::deadline::{Baseline, ConfirmError, ERR_DEADLINE_CAME, Target, boot_ms, deadline_of};
 use crate::launcher::{EnvError, StopError, stop_result_json};
 use crate::mux::{self, MuxStream};
 use crate::pki::{CertInfo, DropOutcome, URI_MEMBER, cert_info, until};
@@ -43,6 +44,9 @@ struct Ctx {
     token: CancellationToken,
     out: mpsc::UnboundedSender<Value>,
     next_id: AtomicU64,
+    /// The agent's clock minus the Hub's, as this connection has seen it
+    /// (C36: a late confirmation is not added to).
+    clock: Baseline,
 }
 
 impl Ctx {
@@ -139,6 +143,11 @@ pub async fn serve(
         m = tokio::time::timeout(cfg.hello_timeout, proto::read_msg(&mut rd)) => match m { Ok(Ok(m)) => m, _ => return },
     };
     let hello_id = u64_of(&hello, "id").unwrap_or(0);
+    // The first sample of the clocks' difference, taken at the arrival.
+    let clock = Baseline::default();
+    if let Some(hub) = u64_of(&hello, "hub_boot_ms") {
+        clock.sample(hub, boot_ms());
+    }
 
     // A lower epoch is told the highest one seen, so that a Hub that still
     // holds the row can tell how far it is behind (C32).
@@ -192,6 +201,7 @@ pub async fn serve(
         token: token.clone(),
         out: out_tx,
         next_id: AtomicU64::new(1),
+        clock,
     });
     let mut report_msg = report_msg;
     report_msg["re"] = json!(hello_id);
@@ -538,17 +548,85 @@ async fn handle(ctx: Arc<Ctx>, mut m: Msg) {
             },
             None => ctx.err(ERR_BAD_MESSAGE, "`grace_ms` is an unsigned integer", id),
         },
-        // From a later piece: a run's deadline (6.3-B).
-        "confirm_run" => ctx.err(
-            ERR_NOT_READY,
-            "`confirm_run` is not supported by this agent",
-            id,
-        ),
+        // The moving deadline of the workload (C36).
+        "confirm_run" => match str_of(&m, "run_id") {
+            Some(run) if !run.is_empty() && run.len() <= 64 => {
+                confirm(&ctx, id, &m, Target::Run(run.to_owned()));
+            }
+            _ => ctx.err(ERR_BAD_MESSAGE, "`run_id` is a run's id", id),
+        },
+        "confirm_instance" => confirm(&ctx, id, &m, Target::Instance),
         // The finishing checks of C30, for an environment (§5).
         "finish" => handle_finish(&ctx, id, &m).await,
         other => ctx.err(
             ERR_BAD_MESSAGE,
             &format!("unknown message type `{other}`"),
+            id,
+        ),
+    }
+}
+
+/// `confirm_run` and `confirm_instance` (C36): the deadline of the pod's
+/// workload is `hub_sent_ms` plus `grace_ms`, carried to the agent's clock
+/// from boot by the connection's baseline (`crate::deadline`), so that
+/// what the message waited for is not added. The confirmation names the
+/// connection's own epoch; it is applied under the registry's lock, so
+/// that a connection a higher epoch replaced moves nothing.
+///
+/// ```text
+/// confirm_run      { run_id, epoch, grace_ms, hub_sent_ms }
+/// confirm_instance { epoch, grace_ms, hub_sent_ms }
+/// ok               { re, deadline_ms }
+/// error            { re, code: "agent.bad_message" | "agent.deadline_came", message }
+/// ```
+fn confirm(ctx: &Arc<Ctx>, id: u64, m: &Msg, target: Target) {
+    let arrived = boot_ms();
+    let (Some(epoch), Some(left), Some(sent)) = (
+        u64_of(m, "epoch"),
+        u64_of(m, "grace_ms"),
+        u64_of(m, "hub_sent_ms"),
+    ) else {
+        return ctx.err(
+            ERR_BAD_MESSAGE,
+            "`epoch`, `grace_ms` and `hub_sent_ms` are unsigned integers",
+            id,
+        );
+    };
+    if !ctx.clock.is_set() {
+        return ctx.err(
+            ERR_BAD_MESSAGE,
+            "the connection's `hello` carried no `hub_boot_ms`: a confirmation cannot be timed",
+            id,
+        );
+    }
+    if epoch != ctx.epoch {
+        return ctx.err(
+            ERR_BAD_MESSAGE,
+            "a confirmation names the epoch of its own connection",
+            id,
+        );
+    }
+    // What the message waited for after the Hub stamped it is not added.
+    let at = deadline_of(sent, left, ctx.clock.sample(sent, arrived));
+    let core = ctx.core.clone();
+    match ctx
+        .core
+        .if_current(ctx.epoch, &ctx.token, || core.deadline.confirm(target, at))
+    {
+        None => ctx.token.cancel(),
+        Some(Ok(at)) => {
+            let mut v = proto::ok_msg(id);
+            v["deadline_ms"] = json!(at);
+            ctx.send(v);
+        }
+        Some(Err(ConfirmError::Other)) => ctx.err(
+            ERR_BAD_MESSAGE,
+            "this agent holds the deadline of another workload",
+            id,
+        ),
+        Some(Err(ConfirmError::Came)) => ctx.err(
+            ERR_DEADLINE_CAME,
+            "the deadline came with no confirmation; the workload is being stopped",
             id,
         ),
     }
@@ -757,6 +835,11 @@ async fn handle_env(ctx: &Arc<Ctx>, id: u64, m: &Msg) {
         Err(EnvError::Refused(why)) => ctx.err(ERR_BAD_MESSAGE, &why, id),
         // The connection was cut or replaced: nothing was handed over for it.
         Err(EnvError::Cancelled) => {}
+        Err(EnvError::DeadlineCame) => ctx.err(
+            ERR_DEADLINE_CAME,
+            "the workload's deadline came: it is not started",
+            id,
+        ),
     }
 }
 
