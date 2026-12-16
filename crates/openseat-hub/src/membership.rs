@@ -24,18 +24,31 @@
 //! It cancels the work of the earlier member, joins as a new member,
 //! takes back what it may keep, and is `active` again. Until its new row
 //! is decided it answers its readiness as it did before.
+//!
+//! **A replaced Hub pod** (stage 6, piece 6.1-G; C33 (b), (c)). A Hub
+//! container restarted in the same pod keeps its runtime directory, and
+//! the lock proves as above. A pod that is replaced has a new runtime
+//! directory, so the lock never proves it: the Hub records its own pod in
+//! `member_pods` once it joins ([`PodFacts`]), and a later Hub of the same
+//! name whose lock does not prove an earlier row asks the cluster for the
+//! pod that row recorded. When a fresh `get` shows that pod gone (no pod
+//! of that name, or one of another UID), the row is proven as by the
+//! lock: the Hub succeeds it at once, or takes back from it (C100).
+//! Without that answer the row is unknown, and the Hub takes the slow path
+//! of C106: it waits for the row's heartbeat to go stale.
 
+use openseat_exec::remote::succession::{HubPods, MemberPod, PodPlace, PodSeen};
 use openseat_store::model::EndedDeployment;
 use openseat_store::model::{
     Beat, Beaten, EndedWhy, HostMark, JoinRefused, JoinRule, Member, MemberActivated, MemberState,
     Millis, NewMember, NodeId, Release,
 };
-use openseat_store::repo::{MemberRepo, StoreError};
+use openseat_store::repo::{MemberRepo, RemoteRepo, StoreError};
 use openseat_store::{DatabaseKind, Follow, HeldMember, HubStore, MemberHold, lease_clock};
 use openseat_types::ErrorCode;
 use openseat_types::config::HubConfig;
 use openseat_types::paths::Layout;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -468,6 +481,22 @@ pub fn case_of(
     wait: Duration,
     now: Millis,
 ) -> StartCase {
+    case_with(rows, mark, &BTreeSet::new(), wait, now)
+}
+
+/// [`case_of`], where the rows `pod_gone` names are proven too: the pod
+/// each recorded in `member_pods` was shown gone by the cluster (C33
+/// (b)). A replaced Hub pod has a new runtime directory, so the lock of
+/// C93 cannot prove such a row; the cluster's answer stands in for it.
+pub fn case_with(
+    rows: &[(Member, Option<Beat>)],
+    mark: &HostMark,
+    pod_gone: &BTreeSet<NodeId>,
+    wait: Duration,
+    now: Millis,
+) -> StartCase {
+    let proven =
+        |member: &Member, mark: &HostMark| proven(member, mark) || pod_gone.contains(&member.id);
     let wait = Millis::try_from(wait.as_millis()).unwrap_or(Millis::MAX);
     // A row that can be succeeded: not ended, or left with work running
     // and not yet cleaned. The index allows one row that is not ended.
@@ -523,6 +552,137 @@ pub struct Facts {
     /// The Hub's directories: the member's file is written below the
     /// data directory (C104).
     pub layout: Layout,
+    /// Where the Hub runs as a pod, and what reads the Hub's pods (C33
+    /// (b)): [`PodFacts::default`] for a Hub that is no pod.
+    pub pods: PodFacts,
+}
+
+/// Where this Hub runs as a pod, and what reads the Hub's pods: for the
+/// proof of a succession of a replaced Hub pod (C33 (b), piece 6.1-G).
+/// With `own` the Hub records its pod in `member_pods` once it joins;
+/// with `pods` it asks the cluster for the pod an earlier row of its name
+/// recorded. Neither: only the lock proves (C93).
+#[derive(Clone, Default)]
+pub struct PodFacts {
+    pub own: Option<PodPlace>,
+    pub pods: Option<Arc<dyn HubPods>>,
+}
+
+impl PodFacts {
+    /// From the variables of the downward API that the chart sets, and the
+    /// cluster's API as a pod reaches it. A Hub that is no pod has
+    /// neither; variables that are set only in part are a warning, and
+    /// nothing is recorded or asked.
+    pub fn from_environment() -> PodFacts {
+        let own = match PodPlace::from_environment() {
+            Ok(own) => own,
+            Err(why) => {
+                tracing::warn!("{why}");
+                None
+            }
+        };
+        let pods = own
+            .as_ref()
+            .and_then(|_| openseat_exec::remote::succession::KubeHubPods::in_cluster());
+        PodFacts { own, pods }
+    }
+
+    /// Whether `recorded` is this very pod: a container restarted in the
+    /// same pod, which only the lock proves (C33 (a)).
+    fn is_own(&self, recorded: &MemberPod) -> bool {
+        self.own.as_ref().is_some_and(|own| {
+            own.uid == recorded.pod_uid
+                && own.name == recorded.pod_name
+                && own.namespace == recorded.namespace
+        })
+    }
+
+    /// Records this member's pod. A row that cannot be written leaves the
+    /// next Hub without the proof, on the slow path: a warning.
+    async fn record(&self, store: &HubStore, id: &NodeId) {
+        let Some(own) = &self.own else {
+            return;
+        };
+        if let Err(e) = store.set_member_pod(&own.row(id.as_str())).await {
+            tracing::warn!(
+                "the pod of this member could not be recorded ({e}): a Hub that replaces this \
+                 pod will wait for its heartbeat to go stale before it takes over"
+            );
+        }
+    }
+}
+
+/// The rows of `rows` whose recorded pod a fresh `get` shows gone (C33
+/// (b), C71 (1)), with what each recorded. Asked only for rows the lock
+/// does not prove and that a start could act on: not ended, or ended
+/// within the wait. A row with no recorded pod, a pod that is this one,
+/// and every answer that is not "gone" prove nothing.
+async fn pods_gone(
+    store: &HubStore,
+    rows: &[(Member, Option<Beat>)],
+    mark: &HostMark,
+    pods: &PodFacts,
+    wait: Duration,
+    now: Millis,
+) -> BTreeMap<NodeId, MemberPod> {
+    let mut gone = BTreeMap::new();
+    let Some(lookup) = pods.pods.as_deref() else {
+        return gone;
+    };
+    let wait = Millis::try_from(wait.as_millis()).unwrap_or(Millis::MAX);
+    for (member, _) in rows {
+        let since = member.last_beat_at.or(member.ended_at).unwrap_or(0);
+        let may_act = !member.state.is_ended() || now.saturating_sub(since) <= wait;
+        if proven(member, mark) || !may_act {
+            continue;
+        }
+        let recorded = match store.member_pod(member.id.as_str()).await {
+            Ok(Some(recorded)) => recorded,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    member = %member.id,
+                    "the pod of the earlier member could not be read from the database ({e}): \
+                     not shown gone"
+                );
+                continue;
+            }
+        };
+        if pods.is_own(&recorded) {
+            continue;
+        }
+        match openseat_exec::remote::succession::seen(lookup, &recorded).await {
+            PodSeen::Gone => {
+                tracing::info!(
+                    member = %member.id,
+                    "the pod `{}/{}` (uid {}) of the earlier member is gone",
+                    recorded.namespace,
+                    recorded.pod_name,
+                    recorded.pod_uid
+                );
+                gone.insert(member.id.clone(), recorded);
+            }
+            PodSeen::Present => {
+                tracing::info!(
+                    member = %member.id,
+                    "the pod `{}/{}` (uid {}) of the earlier member is still there",
+                    recorded.namespace,
+                    recorded.pod_name,
+                    recorded.pod_uid
+                );
+            }
+            PodSeen::Unknown(why) => {
+                tracing::warn!(
+                    member = %member.id,
+                    "the pod `{}/{}` of the earlier member was not shown gone: {why}. Its \
+                     ownership is unknown: this Hub waits for its heartbeat to go stale",
+                    recorded.namespace,
+                    recorded.pod_name
+                );
+            }
+        }
+    }
+    gone
 }
 
 /// The name this node goes by (C85).
@@ -596,6 +756,8 @@ pub struct Membership {
     wait: Duration,
     lock: RuntimeLock,
     mark: HostMark,
+    /// The pod this Hub runs in, and what reads the Hub's pods (C33).
+    pods: PodFacts,
     hold: tokio::sync::Mutex<Option<MemberHold>>,
     id: Mutex<NodeId>,
     /// The member's state as the database last said it.
@@ -654,7 +816,7 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// What one try of the joining transaction came to.
 enum Tried {
-    Held(Box<MemberHold>, StartCase),
+    Held(Box<MemberHold>, StartCase, BTreeMap<NodeId, MemberPod>),
     /// Refused for now, for this reason: asked again until the wait of
     /// its kind is over.
     Wait(Waiting, Refusal),
@@ -708,12 +870,13 @@ impl Membership {
         // keys; the next start writes what the join ended. The keys for
         // the fingerprint are read after the join.
         let none = BTreeMap::new();
-        let (hold, case) = join_as(
+        let (hold, case, by_pod) = join_as(
             store,
             Own {
                 name: &facts.name,
                 platform: &facts.platform,
                 fingerprints: &none,
+                pods: &facts.pods,
             },
             &mark,
             node_timeout,
@@ -739,6 +902,8 @@ impl Membership {
                 return Err(refusal.text());
             }
         };
+        // Where this member runs, for the Hub that replaces its pod (C33).
+        facts.pods.record(&hold.store(), hold.id()).await;
         facts.lock.note(Some(hold.id()));
         // A Hub whose store is closed has stopped: a Hub built after it
         // in this process may take the lock over.
@@ -759,6 +924,7 @@ impl Membership {
             wait,
             lock: facts.lock,
             mark,
+            pods: facts.pods,
             id: Mutex::new(hold.id().clone()),
             state: watch::channel(MemberState::Joining).0,
             shown: watch::channel(MemberState::Joining).0,
@@ -789,7 +955,7 @@ impl Membership {
         membership
             .shared
             .set_helper(crate::shared::helper_socket(config));
-        *locked(&membership.joined_as) = Some(membership.note_case(&case));
+        *locked(&membership.joined_as) = Some(membership.note_case(&case, &by_pod));
         // On SQLite no heartbeat is written and nobody judges the one
         // member: nothing runs every five seconds.
         if membership.kind == DatabaseKind::Postgres {
@@ -819,20 +985,34 @@ impl Membership {
     /// line is not written here: [`Membership::announce`] writes it once
     /// the warnings of the start are out, so that a start log still
     /// begins with them.
-    fn note_case(&self, case: &StartCase) -> String {
+    fn note_case(&self, case: &StartCase, by_pod: &BTreeMap<NodeId, MemberPod>) -> String {
         match case {
             StartCase::Succeed(earlier) => {
                 *locked(&self.succeeded) = Some(earlier.clone());
-                format!(
-                    "this Hub took over from the earlier process of its node (member {earlier})"
-                )
+                match by_pod.get(earlier) {
+                    Some(pod) => format!(
+                        "this Hub took over from the earlier member of its node (member \
+                         {earlier}), whose pod `{}/{}` (uid {}) the cluster shows gone",
+                        pod.namespace, pod.pod_name, pod.pod_uid
+                    ),
+                    None => format!(
+                        "this Hub took over from the earlier process of its node (member \
+                         {earlier})"
+                    ),
+                }
             }
             StartCase::TakeBack(rows) => {
                 locked(&self.takes_back).extend(rows.iter().cloned());
+                let pods = rows.iter().filter(|row| by_pod.contains_key(row)).count();
                 format!(
                     "this Hub joined as a new member; {} earlier row(s) of its node ended while \
-                     the host lived, and what they still run is taken back",
-                    rows.len()
+                     the host lived{}, and what they still run is taken back",
+                    rows.len(),
+                    if pods > 0 {
+                        format!(" or their pod is gone ({pods})")
+                    } else {
+                        String::new()
+                    }
                 )
             }
             StartCase::New | StartCase::WaitThenJoin(_) => {
@@ -1635,6 +1815,7 @@ impl Membership {
                 name: &self.name,
                 platform: &self.platform,
                 fingerprints: &mine,
+                pods: &self.pods,
             },
             &self.mark,
             self.node_timeout,
@@ -1642,7 +1823,7 @@ impl Membership {
             None,
         )
         .await;
-        let (hold, case) = match joined {
+        let (hold, case, _) = match joined {
             Ok(joined) => joined,
             Err(refusal) => {
                 // Step 4's refusal: the node stops what it runs and
@@ -1664,6 +1845,7 @@ impl Membership {
             .store(ms(hold.beat_sent_at()), Ordering::SeqCst);
         locked(&self.beats).clear();
         let handle = hold.store();
+        self.pods.record(&handle, &now).await;
         if let Some(steps) = self.steps.get() {
             (steps.member)(&now);
         }
@@ -1988,7 +2170,12 @@ struct Own<'a> {
     name: &'a str,
     platform: &'a str,
     fingerprints: &'a BTreeMap<String, String>,
+    pods: &'a PodFacts,
 }
+
+/// A join that was held: the hold, its case, and the rows proven by their
+/// pod being gone.
+type Held = (Box<MemberHold>, StartCase, BTreeMap<NodeId, MemberPod>);
 
 async fn join_as(
     store: &HubStore,
@@ -1997,11 +2184,12 @@ async fn join_as(
     node_timeout: Duration,
     wait: Duration,
     start_wait: Option<Duration>,
-) -> Result<(Box<MemberHold>, StartCase), Refusal> {
+) -> Result<Held, Refusal> {
     let Own {
         name,
         platform,
         fingerprints,
+        pods,
     } = own;
     let rejoin = start_wait.is_none();
     let start_wait = start_wait.unwrap_or(COMMAND_WAIT);
@@ -2013,13 +2201,14 @@ async fn join_as(
             name,
             platform,
             fingerprints,
+            pods,
             mark,
             node_timeout,
             wait,
         )
         .await
         {
-            Tried::Held(hold, case) => return Ok((hold, case)),
+            Tried::Held(hold, case, by_pod) => return Ok((hold, case, by_pod)),
             Tried::Refused(refusal) => return Err(refusal),
             Tried::Wait(waiting, refusal) => (waiting, refusal),
         };
@@ -2051,11 +2240,13 @@ async fn join_as(
 }
 
 /// One try: the rows of the name, the case, and the joining transaction.
+#[allow(clippy::too_many_arguments)]
 async fn try_join(
     store: &HubStore,
     name: &str,
     platform: &str,
     fingerprints: &BTreeMap<String, String>,
+    pods: &PodFacts,
     mark: &HostMark,
     node_timeout: Duration,
     wait: Duration,
@@ -2086,7 +2277,9 @@ async fn try_join(
         Ok(now) => now,
         Err(e) => return unavailable(&e),
     };
-    let case = case_of(&rows, mark, wait, now);
+    let by_pod = pods_gone(store, &rows, mark, pods, wait, now).await;
+    let gone: BTreeSet<NodeId> = by_pod.keys().cloned().collect();
+    let case = case_with(&rows, mark, &gone, wait, now);
     let rule = JoinRule {
         node_timeout,
         succeeds: match &case {
@@ -2107,7 +2300,7 @@ async fn try_join(
         proof: random_proof(),
     };
     let refused = match store.hold_member(&member, &rule).await {
-        Ok(HeldMember::Held(hold)) => return Tried::Held(hold, case),
+        Ok(HeldMember::Held(hold)) => return Tried::Held(hold, case, by_pod),
         Ok(HeldMember::Refused(refused)) => refused,
         Err(e) => return unavailable(&e),
     };
@@ -2308,6 +2501,7 @@ mod tests {
                 lock,
                 wait: Duration::ZERO,
                 layout: Layout::new(dir.path(), dir.path().join("run")),
+                pods: PodFacts::default(),
             },
         )
         .await

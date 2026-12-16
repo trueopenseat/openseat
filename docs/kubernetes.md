@@ -1254,6 +1254,52 @@ taken after the command does not carry it to a later restore, and the
 word never opens the sweep while a pod without a row is there: the pods
 started since a backup are not deleted when the backup is restored.
 
+### A Hub restarted, and a Hub pod replaced
+
+Two cases look alike from outside and are proven differently.
+
+*   **The Hub's container restarts in the same pod.** The runtime
+    directory is an `emptyDir` of the pod and survives the container, so
+    the lock in it proves that the earlier process ended, as on a host:
+    the new process takes over from the earlier member at once. The
+    cluster is not asked.
+*   **The Hub's pod is replaced** (deleted, evicted, moved to another
+    node): a new pod of the same name with a new UID and a new runtime
+    directory. Each Hub records the pod it runs in (its namespace, name
+    and UID, from the variables `OPENSEAT_POD_NAMESPACE`,
+    `OPENSEAT_POD_NAME` and `OPENSEAT_POD_UID` the chart sets) in the
+    table `member_pods`. A starting Hub of the same name whose lock does
+    not prove the earlier member asks the cluster for the pod that member
+    recorded, by one `get` of its name (the chart's Role allows that on
+    the Hub's own replicas and nothing else in its namespace). The pod is
+    **gone** when the API answers that there is no pod of that name, or
+    that the pod of that name has another UID. Then the new Hub takes
+    over at once: the earlier member is ended as `succeeded`, its runs,
+    entries, claims and held spaces are moved in the same transaction,
+    and its instances are taken over with a higher epoch. The log says
+    `this Hub took over from the earlier member of its node (member …),
+    whose pod `<namespace>/<name>` (uid …) the cluster shows gone`.
+*   **Without that answer** (the API does not answer, refuses, or answers
+    a pod of the recorded UID) the earlier member's ownership is unknown.
+    Nothing of it is adopted, replaced or stopped. On PostgreSQL the new
+    Hub waits until the earlier member's heartbeat is older than
+    `cluster.node_timeout` and then declares it gone (its start is
+    refused with `node.name_taken` after 45 seconds if the heartbeat is
+    still fresh; the pod is started again by its StatefulSet); runs then
+    follow the janitor's rules. On SQLite the lock on the database file is
+    the proof: one process opens it, and the earlier member is ended at
+    once as `silent`.
+
+The proof is weaker than the lock: a pod deleted with `--force`, or a pod
+on a node the cluster cannot reach, may still run after its object is
+gone. Such a Hub is harmless, not stopped: its successor's epoch is higher,
+and from the successor's first contact on every agent refuses the earlier
+Hub and cuts the connections and relays it had open; on PostgreSQL its
+member is ended, so the database refuses its writes (on SQLite the
+claim's one-pod access mode keeps a second pod from the file); and when it notices that it was
+declared gone it tries to join again, finds the successor's pod there, and
+leaves.
+
 ### The agent's authority while the Hub runs
 
 `openseat-hub rotate-keys --agent-authority` still runs with the Hub
@@ -1536,6 +1582,10 @@ as above, the image usable, no check pod left), `content` (a FastAPI
 bundle with a `uv.lock` deployed and fetched through the Hub, its log),
 `protections` (protections-tests.sh), `restart` (the Hub's pod replaced,
 the same pod of content and the same instance after it, the sweep open),
+`succession` (the Hub's pod replaced again while an instance runs: a pod
+of another UID, the log line of the proof that the earlier pod is gone,
+and the same instance answering within a minute of the new Hub's
+readiness; not yet run on a cluster),
 `delete` (the space gone, with its pod, its directory and the builds'
 user ids), `check` (`openseat-hub check` in the Hub's pod, then
 check-tests.sh) and `files` (files-tests.sh); `OPENSEAT_TEST_STAGES`

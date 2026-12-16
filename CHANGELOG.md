@@ -8,6 +8,36 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: a replaced Hub pod takes over at once (stage 6, piece 6.1-G)
+
+- **Each Hub records the pod it runs in** (`member_pods`: namespace, name
+  and UID, from the variables of the downward API the chart sets). A
+  Hub that starts in a new pod of the same name, whose runtime directory
+  is new and so proves nothing, asks the cluster for the pod the earlier
+  member recorded. When the API answers that no pod has that name, or
+  that the pod of that name has another UID, the earlier pod is gone:
+  the new Hub succeeds the earlier member at once, moves its runs,
+  entries, claims and held spaces, and takes its instances with a higher
+  epoch. The start log names the pod that was shown gone. Before, a
+  replaced Hub on PostgreSQL waited for the earlier member's heartbeat to
+  go stale and did not take its runs back, and one on SQLite ended the
+  earlier member as `silent`.
+- **Without that answer nothing is taken early.** An API that does not
+  answer, refuses, or answers a pod of the recorded UID proves nothing:
+  on PostgreSQL the new Hub waits for the earlier member's heartbeat to
+  be older than `cluster.node_timeout`, as before. A container restarted
+  in the same pod is still proven by the lock in its runtime directory,
+  and the cluster is not asked.
+- **A former Hub that still runs** (a pod deleted by force) is fenced:
+  every agent refuses it from the successor's first contact on and cuts
+  its open relays, on PostgreSQL the database refuses its writes (its
+  member is ended), and its attempt to join again is refused while the
+  successor's pod is there. On SQLite the claim's one-pod access mode
+  stays the fence of the file (unchanged). Tests show
+  each of these with a stand-in for the cluster, on SQLite and on
+  PostgreSQL; the cluster harness has a stage `succession` for a real
+  cluster, which has not run yet.
+
 ### The `kubernetes` kind: the Hub in a real cluster for the first time (stage 6, piece 6.1-H)
 
 The Hub ran in a one-node k3s 1.37 from the chart and both images, and

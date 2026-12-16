@@ -1297,3 +1297,86 @@ async fn a_watch_that_fails_otherwise_is_opened_again_and_after_three_in_a_row_t
         .collect();
     assert_eq!(versions, ["100", "100", "100", "101", "101", "200"]);
 }
+
+// ---------------------------------------------------------------------
+// The proof that a former Hub pod is gone (piece 6.1-G; C33 (b), C71 (1)).
+
+/// The successor asks for the pod a former member recorded, by its name in
+/// the Hub's namespace: it is gone when the API answers "not found" or a
+/// pod of that name with another UID (a StatefulSet's replacement); a pod
+/// of the recorded UID is there, also while it is being deleted; a refusal
+/// or a failure of the API is no answer, never gone.
+#[tokio::test]
+async fn a_former_hub_pod_is_gone_only_on_the_apis_answer() {
+    use openseat_exec::remote::succession::{KubeHubPods, MemberPod, PodSeen, seen};
+    let api = Api::plain(|asked, _| match asked.path() {
+        "/api/v1/namespaces/openseat-hub/pods/openseat-0" => {
+            let mut pod = fixture("pod-running.json");
+            pod["metadata"]["name"] = json!("openseat-0");
+            pod["metadata"]["namespace"] = json!("openseat-hub");
+            pod["metadata"]["uid"] = json!("uid-new");
+            Reply::Json(200, pod.to_string())
+        }
+        "/api/v1/namespaces/openseat-hub/pods/openseat-1" => {
+            let mut pod = fixture("pod-running.json");
+            pod["metadata"]["uid"] = json!("uid-1");
+            pod["metadata"]["deletionTimestamp"] = json!("2026-11-03T10:30:30Z");
+            Reply::Json(200, pod.to_string())
+        }
+        "/api/v1/namespaces/openseat-hub/pods/openseat-2" => {
+            refusal("the Hub's account has no right to create pods there")
+        }
+        "/api/v1/namespaces/openseat-hub/pods/openseat-3" => Reply::Hangup,
+        "/api/v1/namespaces/openseat-hub/pods/openseat-4" => {
+            let mut pod = fixture("pod-running.json");
+            pod["metadata"].as_object_mut().unwrap().remove("uid");
+            Reply::Json(200, pod.to_string())
+        }
+        _ => refusal("no such pod, or no such namespace"),
+    })
+    .await;
+    let pods = KubeHubPods::new(config(&api));
+    let recorded = |name: &str, uid: &str| MemberPod {
+        member_id: "m-1".to_owned(),
+        namespace: "openseat-hub".to_owned(),
+        pod_name: name.to_owned(),
+        pod_uid: uid.to_owned(),
+    };
+    // Replaced: the name is another pod's.
+    assert_eq!(
+        seen(&pods, &recorded("openseat-0", "uid-old")).await,
+        PodSeen::Gone
+    );
+    // The same pod: there.
+    assert_eq!(
+        seen(&pods, &recorded("openseat-0", "uid-new")).await,
+        PodSeen::Present
+    );
+    // Being deleted is not gone.
+    assert_eq!(
+        seen(&pods, &recorded("openseat-1", "uid-1")).await,
+        PodSeen::Present
+    );
+    // No pod of the name.
+    assert_eq!(
+        seen(&pods, &recorded("openseat-9", "uid-9")).await,
+        PodSeen::Gone
+    );
+    // A refusal, a connection cut, an answer without a UID: unknown.
+    for name in ["openseat-2", "openseat-3", "openseat-4"] {
+        assert!(
+            matches!(
+                seen(&pods, &recorded(name, "uid-x")).await,
+                PodSeen::Unknown(_)
+            ),
+            "{name}"
+        );
+    }
+    // Each was one `get` of the pod, in the row's namespace.
+    let asked = api.asked();
+    assert!(asked.iter().all(|a| a.method == "GET"));
+    assert!(asked.iter().all(|a| {
+        a.path()
+            .starts_with("/api/v1/namespaces/openseat-hub/pods/")
+    }));
+}
