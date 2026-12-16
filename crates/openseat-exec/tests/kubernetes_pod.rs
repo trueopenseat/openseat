@@ -921,7 +921,12 @@ fn only_an_instances_agent_offers_a_hub_socket_in_the_shared_directory() {
             "{container} mounts the shared directory"
         );
     }
-    for kind in [PodKind::Build, PodKind::Run, PodKind::Check, PodKind::Maintenance] {
+    for kind in [
+        PodKind::Build,
+        PodKind::Run,
+        PodKind::Check,
+        PodKind::Maintenance,
+    ] {
         let mut other = plan(kind);
         other.hub_socket = Some("/run/openseat/hub.sock".into());
         assert!(

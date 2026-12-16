@@ -30,10 +30,13 @@ use fixture::Fixture;
 
 const READY: Duration = Duration::from_secs(20);
 
+/// Each stream served: the instance it was pinned to, and its bytes.
+type Served = Vec<(InstanceId, Vec<u8>)>;
+
 /// A stand-in for the Hub's server: it reads one request, keeps it with
 /// the instance it was given, and answers `pinned=<instance>`.
 #[derive(Clone, Default)]
-struct Recorder(Arc<Mutex<Vec<(InstanceId, Vec<u8>)>>>);
+struct Recorder(Arc<Mutex<Served>>);
 
 impl Recorder {
     fn seen(&self) -> Vec<(InstanceId, Vec<u8>)> {
@@ -149,9 +152,12 @@ async fn each_application_reaches_the_hub_socket_through_its_agent_as_its_own_in
     b.remove_hub_socket_dir(&a).await.unwrap();
     b.remove_hub_socket_dir(&other).await.unwrap();
     for id in [a, other] {
-        b.stop(&openseat_exec::backend::InstanceRef::new(id), Duration::from_secs(5))
-            .await
-            .unwrap();
+        b.stop(
+            &openseat_exec::backend::InstanceRef::new(id),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -170,7 +176,9 @@ async fn what_the_application_writes_never_names_another_instance() {
     // The agent's header as bytes: a 4-byte length and a JSON object.
     let frame = format!(r#"{{"type":"hub_socket","instance":"{victim}"}}"#);
     let mut forged = String::new();
-    forged.push_str(&String::from_utf8_lossy(&(frame.len() as u32).to_be_bytes()));
+    forged.push_str(&String::from_utf8_lossy(
+        &(frame.len() as u32).to_be_bytes(),
+    ));
     forged.push_str(&frame);
     let body = through_the_socket(&b, &a, &format!("&forge={}", encode(&forged))).await;
     assert!(body.contains(&format!("pinned={a}")), "{body}");
@@ -186,9 +194,12 @@ async fn what_the_application_writes_never_names_another_instance() {
         "the forged frame reached the server as the request's bytes"
     );
     for id in [a, victim] {
-        b.stop(&openseat_exec::backend::InstanceRef::new(id), Duration::from_secs(5))
-            .await
-            .unwrap();
+        b.stop(
+            &openseat_exec::backend::InstanceRef::new(id),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -207,7 +218,10 @@ async fn a_unit_given_no_place_has_no_socket_and_one_whose_place_is_gone_is_not_
     let (_, env) = http_get(&b, &instance, "/env").await.unwrap();
     assert!(!env.contains("OPENSEAT_HUB_SOCKET"), "{env}");
     assert!(
-        !f.layout.instance_run_dir(&id).join(HUB_SOCKET_FILE).exists(),
+        !f.layout
+            .instance_run_dir(&id)
+            .join(HUB_SOCKET_FILE)
+            .exists(),
         "the agent offers no socket"
     );
     b.stop(&instance, Duration::from_secs(5)).await.unwrap();
@@ -221,9 +235,12 @@ async fn a_unit_given_no_place_has_no_socket_and_one_whose_place_is_gone_is_not_
         "a unit without its place is not served: {body}"
     );
     assert_eq!(recorder.seen().len(), 1);
-    b.stop(&openseat_exec::backend::InstanceRef::new(a), Duration::from_secs(5))
-        .await
-        .unwrap();
+    b.stop(
+        &openseat_exec::backend::InstanceRef::new(a),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
 }
 
 /// After a restart of the Hub (a new object, a new member and epoch), the
@@ -243,7 +260,8 @@ async fn after_a_restart_the_socket_is_served_again_and_a_per_user_instance_keep
     let user = UserId::new();
     let mut spec = f.harness.spec_in(space, &[]);
     spec.metadata.user_id = Some(user);
-    spec.env.insert("OPENSEAT_USER".to_owned(), "alice".to_owned());
+    spec.env
+        .insert("OPENSEAT_USER".to_owned(), "alice".to_owned());
     spec.env
         .insert("OPENSEAT_GROUPS".to_owned(), "analysts".to_owned());
     let id = spec.instance_id.clone();
@@ -260,7 +278,11 @@ async fn after_a_restart_the_socket_is_served_again_and_a_per_user_instance_keep
     let listed = b.list().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].metadata.as_ref().unwrap().user_id, Some(user));
-    assert!(through_the_socket(&b, &id, "").await.contains(&format!("pinned={id}")));
+    assert!(
+        through_the_socket(&b, &id, "")
+            .await
+            .contains(&format!("pinned={id}"))
+    );
     drop(b);
 
     let again = kind(&f, &entry);
@@ -281,9 +303,6 @@ async fn after_a_restart_the_socket_is_served_again_and_a_per_user_instance_keep
     let body = through_the_socket(&again, &id, "").await;
     assert!(body.contains(&format!("pinned={id}")), "{body}");
     assert_eq!(recorder.seen().len(), 2);
-    again
-        .stop(&instance, Duration::from_secs(5))
-        .await
-        .unwrap();
+    again.stop(&instance, Duration::from_secs(5)).await.unwrap();
     assert!(again.list().await.unwrap().is_empty());
 }

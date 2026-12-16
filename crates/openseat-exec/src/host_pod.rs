@@ -22,11 +22,11 @@ use crate::env::{BuildSettings, ResolveRequest, Resolved};
 use crate::logs::LogStream;
 use crate::process::ProcessBackend;
 use crate::remote::authority::HubCredentials;
-use crate::remote::hub_socket::{HubSocketEntry, HubSocketRelays, relayed_units};
 use crate::remote::cluster::{
     Cluster, ClusterError, LABEL_BACKEND, LABEL_INSTALLATION, Pod, PodList, PodPlan, PodShape,
     Terminated, Waiting,
 };
+use crate::remote::hub_socket::{HubSocketEntry, HubSocketRelays, relayed_units};
 use crate::remote::machine::{Remote, RemoteConfig};
 use crate::remote::records::{Holders, RemoteRecords};
 use openseat_types::error::{Error, Result};

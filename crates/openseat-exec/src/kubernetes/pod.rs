@@ -692,9 +692,7 @@ pub fn build(settings: &Settings, plan: &PodPlan) -> Result<Value, PlanError> {
             ];
             let direct = Path::new(&path).parent() == Some(Path::new(&shared));
             if !direct || taken.contains(&path) {
-                return refuse(
-                    "the Hub socket is not a name of its own in the shared directory",
-                );
+                return refuse("the Hub socket is not a name of its own in the shared directory");
             }
             if content.kind != PodKind::Service {
                 return refuse("only an instance's pod has a Hub socket");

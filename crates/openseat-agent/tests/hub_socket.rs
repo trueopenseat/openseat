@@ -24,7 +24,8 @@ async fn closed_with_nothing(c: &mut UnixStream, within: Duration) -> bool {
 
 #[tokio::test]
 async fn each_connection_is_a_hub_socket_stream_whose_header_names_its_type_only() {
-    let rig = Rig::with(|c| c.hub_socket = Some(c.launcher_socket.with_file_name("hub.sock"))).await;
+    let rig =
+        Rig::with(|c| c.hub_socket = Some(c.launcher_socket.with_file_name("hub.sock"))).await;
     let path = rig.cfg.hub_socket.clone().unwrap();
     let meta = std::fs::symlink_metadata(&path).unwrap();
     assert!(meta.file_type().is_socket());
@@ -129,7 +130,9 @@ async fn connections_beyond_the_bound_are_closed_and_each_lives_its_time_only() 
     }
     let mut again = UnixStream::connect(&path).await.unwrap();
     again.write_all(b"x").await.unwrap();
-    let s = tokio::time::timeout(WAIT, hub.inbound.recv()).await.unwrap();
+    let s = tokio::time::timeout(WAIT, hub.inbound.recv())
+        .await
+        .unwrap();
     assert!(s.is_some(), "a place is free again");
 }
 
@@ -150,13 +153,13 @@ async fn an_agent_given_no_hub_socket_offers_none() {
 /// tables.
 fn connected_tcp(pid: u32) -> Vec<(u64, String)> {
     let mut inodes = Vec::new();
-    for fd in std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap().flatten() {
+    for fd in std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .flatten()
+    {
         if let Ok(target) = std::fs::read_link(fd.path()) {
             let t = target.to_string_lossy().into_owned();
-            if let Some(n) = t
-                .strip_prefix("socket:[")
-                .and_then(|r| r.strip_suffix(']'))
-            {
+            if let Some(n) = t.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
                 inodes.push(n.parse::<u64>().unwrap());
             }
         }
