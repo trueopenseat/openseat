@@ -84,6 +84,24 @@ impl Fixture {
     /// A backend of the member `member`: its rows written through
     /// `records` (a member's own handle), the holders judged from `store`.
     fn backend_as(&self, records: &HubStore, store: &HubStore, member: &str) -> HostPodBackend {
+        self.backend_judging(records, Arc::new(StoreHolders::new(store.clone())), member)
+    }
+
+    /// A backend of a new member that judges no other member gone: a Hub
+    /// whose successor is live, as the membership of a running successor
+    /// shows (the bare members of [`Fixture::backend`] have no row, so
+    /// [`StoreHolders`] would judge them gone).
+    fn backend_seeing_all_live(&self, store: &HubStore) -> HostPodBackend {
+        let member = format!("member-{}", self.members.fetch_add(1, Ordering::Relaxed));
+        self.backend_judging(store, Arc::new(NoneGone), &member)
+    }
+
+    fn backend_judging(
+        &self,
+        records: &HubStore,
+        holders: Arc<dyn openseat_exec::remote::records::Holders>,
+        member: &str,
+    ) -> HostPodBackend {
         let member = member.to_owned();
         // Every member here is a Hub of one node, the successor of the
         // ones before: their lasting name is the same (C32, C34).
@@ -95,7 +113,7 @@ impl Fixture {
             BuildSettings::default(),
             self.cluster.clone(),
             Arc::new(StoreRecords(records.clone())),
-            Arc::new(StoreHolders::new(store.clone())),
+            holders,
             HubCredentials::new(
                 self.authorities.clone(),
                 &member,
@@ -104,6 +122,15 @@ impl Fixture {
             ),
             cfg,
         )
+    }
+}
+
+/// Holders that judge no member gone.
+struct NoneGone;
+
+impl openseat_exec::remote::records::Holders for NoneGone {
+    fn is_gone<'a>(&'a self, _member_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
     }
 }
 
@@ -172,7 +199,9 @@ async fn adoption(f: &Fixture, store: &HubStore) {
 
     // And with the epochs seen: the second object's is higher, and the
     // first's client is refused afterwards.
-    let a = f.backend(store);
+    // The first object judges no member gone: its successor is live, and
+    // a live member's rows are not taken back (C32, C34).
+    let a = f.backend_seeing_all_live(store);
     let i: InstanceRef = a.start(f.harness.spec(&[])).await.unwrap();
     wait_ready(&a, &i, Duration::from_secs(20)).await;
     let a_epoch = store
