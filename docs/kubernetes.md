@@ -600,6 +600,61 @@ re-modes every file of every space. Content pods set no `fsGroup` at all.
 `hub.keys.existingSecret` names a secret. The shared volume holds no
 database.
 
+### The Hub's own volume
+
+The SQLite file's lock is the node's own: it keeps a second process of the
+same node from the file, and proves nothing about a pod on another node.
+What keeps a second Hub pod off the file is the access of the Hub's own
+claim (`state`). The chart asks for **`ReadWriteOncePod`** by default
+(`storage.state.accessMode`): the cluster lets one pod at a time mount the
+claim, on any node, so a replacement pod cannot start while the former one
+still holds the volume. It needs a CSI storage driver that supports that
+access; with one that does not, the claim is never bound and the Hub's pod
+stays `Pending`.
+
+Where the storage cannot give `ReadWriteOncePod`, choose `ReadWriteOnce`
+explicitly and accept the risk in the Hub's configuration:
+
+```yaml
+storage:
+  state:
+    accessMode: ReadWriteOnce
+hub:
+  extraConfig: |
+    [kubernetes]
+    accept_shared_volume_risk = true
+```
+
+`ReadWriteOnce` keeps a pod of another node off the volume, not a second
+pod of the same node: two Hub pods could then open one SQLite file. The
+epoch raised at every start keeps the agents from a former Hub, not the
+file, and keeping two Hubs off it is yours. The chart refuses to render
+`ReadWriteOnce` without `accept_shared_volume_risk = true` in the
+`[kubernetes]` table of `hub.extraConfig` (unless the `[database]` table
+there puts the database on PostgreSQL, where no SQLite file is on the
+volume), and refuses any other access.
+
+The Hub checks this itself at each start on SQLite, from its own pod and
+its claim, which the chart lets it read by name: it starts where one pod
+alone can mount the file (a claim of `ReadWriteOncePod`, or the pod's own
+`emptyDir`); on any other volume, or where the claim could not be read, it
+refuses to start with
+[`storage.database_unsupported`](./troubleshooting.md#storagedatabase_unsupported)
+unless `accept_shared_volume_risk = true`, and then warns. `openseat-hub
+check` names the claim and its access, and the risk whether it is
+accepted or not (a problem when it is not). Several Hub replicas are for
+PostgreSQL.
+
+A claim's access cannot be changed once it is made, nor the claim template
+of a StatefulSet. An installation made by an earlier chart, whose claim is
+`ReadWriteOnce`, is refused by `helm upgrade` with this chart's default,
+naming the access it was made with: keep `ReadWriteOnce` with the risk
+accepted as above, or move the files of the state directory (the
+database, and the keys unless they are a secret) to a new claim of
+`ReadWriteOncePod` under the name the StatefulSet gives its claim,
+`state-<fullname>-0`, with the Hub stopped and its StatefulSet deleted.
+The chart does not make that move.
+
 On the volume itself, files are group-writable by the volume's group
 (`content.volumeGroup`): what keeps spaces apart is that a pod has only its
 own directories mounted, and that the cluster refuses pods that mount more.
@@ -1507,9 +1562,9 @@ gone. Such a Hub is harmless, not stopped: its successor's epoch is higher,
 and from the successor's first contact on every agent refuses the earlier
 Hub and cuts the connections and relays it had open; on PostgreSQL its
 member is ended, so the database refuses its writes (on SQLite the
-file's lock keeps a second process on the same node from it; the
-chart's claim is `ReadWriteOnce`, which does not keep a pod on another
-node from it); and when it notices that it was
+file's lock keeps a second process on the same node from it, and the
+claim's access `ReadWriteOncePod` a second pod on any node; see
+[The Hub's own volume](#the-hubs-own-volume)); and when it notices that it was
 declared gone it tries to join again, finds the successor's pod there, and
 leaves. The claims of build user ids on the shared volume are the one
 thing the database's fence does not cover: a Hub changes them (takes,

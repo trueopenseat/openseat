@@ -220,10 +220,224 @@ impl HubPodAddresses for KubeHubPods {
     }
 }
 
+/// How a Hub on SQLite in a pod is kept the only pod on its database
+/// file (C33 (e), C81). The file's lock is the node's own and proves
+/// nothing about a pod on another node, and `ReadWriteOnce` keeps a
+/// second pod off the volume only on another node (C76 (6)): one pod's
+/// access is a claim of `ReadWriteOncePod`, or a volume that is the pod's
+/// own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StateAccess {
+    /// Only this pod can mount it: what keeps it so.
+    OnePod(String),
+    /// Another pod could mount it: the volume, and how.
+    Shared(String),
+    /// Neither was shown: why.
+    Unknown(String),
+}
+
+/// The access mode that lets one pod mount a claim.
+pub const ONE_POD_ACCESS: &str = "ReadWriteOncePod";
+
+/// What reads one object of the cluster by its path: `Ok(None)` when the
+/// API answers that there is no such object.
+pub trait HubObjects: Send + Sync + 'static {
+    fn object<'a>(
+        &'a self,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<Option<serde_json::Value>, String>>;
+}
+
+/// The volume of `pod` that holds `path`: the volume of the deepest mount
+/// of a container at `path` or above it. `None` where no mount holds it
+/// (the container's own file system).
+fn volume_holding<'a>(pod: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    use serde_json::Value;
+    let mut best: Option<(usize, &str)> = None;
+    for container in pod
+        .pointer("/spec/containers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for mount in container
+            .get("volumeMounts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(at), Some(name)) = (
+                mount.get("mountPath").and_then(Value::as_str),
+                mount.get("name").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let at = at.trim_end_matches('/');
+            let below = path == at
+                || path
+                    .strip_prefix(at)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if below && best.is_none_or(|(len, _)| at.len() > len) {
+                best = Some((at.len(), name));
+            }
+        }
+    }
+    let (_, name) = best?;
+    pod.pointer("/spec/volumes")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|v| v.get("name").and_then(Value::as_str) == Some(name))
+}
+
+/// The kinds of volume that are the pod's own: no other pod mounts them.
+const OWN_VOLUMES: &[&str] = &["emptyDir"];
+
+/// How the file at `path` of the Hub's own pod `own` is kept to that pod
+/// (C33 (e)): by a fresh `get` of the pod, and of the claim that holds
+/// the file.
+pub async fn state_access(
+    objects: &dyn HubObjects,
+    own: &PodPlace,
+    path: &std::path::Path,
+) -> StateAccess {
+    use serde_json::Value;
+    let namespace = &own.namespace;
+    let pod_named = format!("`{namespace}/{}`", own.name);
+    let pod = match objects
+        .object(&format!("/api/v1/namespaces/{namespace}/pods/{}", own.name))
+        .await
+    {
+        Ok(Some(pod)) => pod,
+        Ok(None) => {
+            return StateAccess::Unknown(format!(
+                "the cluster's API shows no pod {pod_named}, which the Hub's variables name"
+            ));
+        }
+        Err(e) => {
+            return StateAccess::Unknown(format!("the Hub's pod {pod_named} was not read: {e}"));
+        }
+    };
+    if pod.pointer("/metadata/uid").and_then(Value::as_str) != Some(own.uid.as_str()) {
+        return StateAccess::Unknown(format!(
+            "the pod {pod_named} that the cluster's API shows is not this Hub's (uid {})",
+            own.uid
+        ));
+    }
+    let path = path.to_string_lossy();
+    let Some(volume) = volume_holding(&pod, path.trim_end_matches('/')) else {
+        return StateAccess::OnePod(format!(
+            "{path} is on the container's own file system, which no other pod mounts"
+        ));
+    };
+    let name = volume.get("name").and_then(Value::as_str).unwrap_or("");
+    let claim = if let Some(claim) = volume
+        .pointer("/persistentVolumeClaim/claimName")
+        .and_then(Value::as_str)
+    {
+        claim.to_owned()
+    } else if volume.get("ephemeral").is_some() {
+        // The claim of a generic ephemeral volume is named after its pod.
+        format!("{}-{name}", own.name)
+    } else {
+        let kind = volume
+            .as_object()
+            .and_then(|o| o.keys().find(|k| k.as_str() != "name").cloned())
+            .unwrap_or_else(|| "unknown".to_owned());
+        if OWN_VOLUMES.contains(&kind.as_str()) {
+            return StateAccess::OnePod(format!(
+                "{path} is on the volume `{name}` (`{kind}`) of the pod, which no other pod mounts"
+            ));
+        }
+        return StateAccess::Shared(format!(
+            "{path} is on the volume `{name}` of kind `{kind}`, which is no claim: other pods \
+             can mount what it names"
+        ));
+    };
+    let named = format!("`{namespace}/{claim}`");
+    let object = match objects
+        .object(&format!(
+            "/api/v1/namespaces/{namespace}/persistentvolumeclaims/{claim}"
+        ))
+        .await
+    {
+        Ok(Some(object)) => object,
+        Ok(None) => {
+            return StateAccess::Unknown(format!(
+                "the cluster's API shows no claim {named}, which holds {path}"
+            ));
+        }
+        Err(e) => {
+            return StateAccess::Unknown(format!(
+                "the claim {named}, which holds {path}, was not read: {e}"
+            ));
+        }
+    };
+    let modes: Vec<&str> = object
+        .pointer("/spec/accessModes")
+        .and_then(Value::as_array)
+        .map(|all| all.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if modes.is_empty() {
+        return StateAccess::Unknown(format!("the claim {named} names no access mode"));
+    }
+    if modes.contains(&ONE_POD_ACCESS) {
+        return StateAccess::OnePod(format!(
+            "{path} is on the claim {named}, of access `{ONE_POD_ACCESS}`: the cluster lets \
+             one pod at a time mount it"
+        ));
+    }
+    let modes = modes
+        .iter()
+        .map(|m| format!("`{m}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    StateAccess::Shared(format!(
+        "{path} is on the claim {named}, of access {modes}, not `{ONE_POD_ACCESS}`: a second \
+         pod can mount it (on the same node, with `ReadWriteOnce`)"
+    ))
+}
+
+impl KubeHubPods {
+    /// The objects of the Hub's namespace through the API as a pod
+    /// reaches it; `None` outside a cluster.
+    pub fn objects_in_cluster() -> Option<Arc<dyn HubObjects>> {
+        let api = crate::kubernetes::ApiConfig::in_cluster("default").ok()?;
+        Some(Arc::new(KubeHubPods::new(api)))
+    }
+}
+
+impl HubObjects for KubeHubPods {
+    fn object<'a>(
+        &'a self,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<Option<serde_json::Value>, String>> {
+        Box::pin(async move {
+            use crate::kubernetes::client::{ApiError, Refusal};
+            let client = crate::kubernetes::client::ApiClient::new(self.api.clone());
+            match client.get_object(target).await {
+                Ok(object) => Ok(Some(object)),
+                Err(ApiError::Refused {
+                    refusal: Refusal::NotFound,
+                    ..
+                }) => Ok(None),
+                Err(ApiError::Refused {
+                    refusal: Refusal::Forbidden,
+                    ..
+                }) => Err(format!(
+                    "the Hub's account may not read `{target}`: the chart gives `get` on the \
+                     Hub's pods and their claims of the state directory, by name"
+                )),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::path::Path;
     use std::sync::Mutex;
 
     struct Pods(Mutex<BTreeMap<String, Result<Option<String>, String>>>);
@@ -323,5 +537,190 @@ mod tests {
         ])
         .unwrap_err();
         assert!(empty.contains(POD_UID_VARIABLE), "{empty}");
+    }
+
+    /// The objects of a stand-in API, by their path.
+    struct Objects(BTreeMap<String, Result<Option<Value>, String>>);
+
+    impl HubObjects for Objects {
+        fn object<'a>(&'a self, target: &'a str) -> BoxFuture<'a, Result<Option<Value>, String>> {
+            let answer = self.0.get(target).cloned().unwrap_or(Ok(None));
+            Box::pin(async move { answer })
+        }
+    }
+
+    use serde_json::{Value, json};
+
+    const POD: &str = "/api/v1/namespaces/hub/pods/openseat-0";
+    const CLAIM: &str = "/api/v1/namespaces/hub/persistentvolumeclaims/state-openseat-0";
+
+    fn place() -> PodPlace {
+        PodPlace {
+            namespace: "hub".into(),
+            name: "openseat-0".into(),
+            uid: "u1".into(),
+        }
+    }
+
+    /// The Hub's pod as the chart makes it: the state directory on the
+    /// claim of the StatefulSet, the runtime directory in memory.
+    fn pod(state: Value) -> Value {
+        json!({
+            "metadata": { "uid": "u1" },
+            "spec": {
+                "containers": [{
+                    "name": "hub",
+                    "volumeMounts": [
+                        { "name": "shared", "mountPath": "/var/lib/openseat" },
+                        { "name": "state", "mountPath": "/var/lib/openseat-state" },
+                        { "name": "run", "mountPath": "/run/openseat" },
+                    ],
+                }],
+                "volumes": [
+                    { "name": "shared", "persistentVolumeClaim": { "claimName": "openseat-shared" } },
+                    state,
+                    { "name": "run", "emptyDir": { "medium": "Memory" } },
+                ],
+            },
+        })
+    }
+
+    fn claim(modes: &[&str]) -> Value {
+        json!({ "spec": { "accessModes": modes } })
+    }
+
+    fn world(pod: Value, claim: Option<Value>) -> Objects {
+        let mut objects = BTreeMap::new();
+        objects.insert(POD.to_owned(), Ok(Some(pod)));
+        if let Some(claim) = claim {
+            objects.insert(CLAIM.to_owned(), Ok(Some(claim)));
+        }
+        Objects(objects)
+    }
+
+    const DATABASE: &str = "/var/lib/openseat-state/hub.db";
+
+    fn on_claim() -> Value {
+        json!({ "name": "state", "persistentVolumeClaim": { "claimName": "state-openseat-0" } })
+    }
+
+    #[tokio::test]
+    async fn one_pod_access_is_a_claim_of_read_write_once_pod_only() {
+        let access = |pod, claim| async move {
+            state_access(&world(pod, claim), &place(), Path::new(DATABASE)).await
+        };
+        let one = access(on_claim_pod(), Some(claim(&["ReadWriteOncePod"]))).await;
+        assert!(
+            matches!(&one, StateAccess::OnePod(what) if what.contains("hub/state-openseat-0")),
+            "{one:?}"
+        );
+        // `ReadWriteOnce` keeps a pod of another node off it, not a second
+        // pod of the same node (C76 (6)).
+        let shared = access(on_claim_pod(), Some(claim(&["ReadWriteOnce"]))).await;
+        assert!(
+            matches!(&shared, StateAccess::Shared(what)
+                if what.contains("ReadWriteOnce") && what.contains("hub/state-openseat-0")),
+            "{shared:?}"
+        );
+        let many = access(on_claim_pod(), Some(claim(&["ReadWriteMany"]))).await;
+        assert!(matches!(many, StateAccess::Shared(_)), "{many:?}");
+        // A claim without modes, or none at all, is not known.
+        let modeless = access(on_claim_pod(), Some(json!({ "spec": {} }))).await;
+        assert!(matches!(modeless, StateAccess::Unknown(_)), "{modeless:?}");
+        let missing = access(on_claim_pod(), None).await;
+        assert!(
+            matches!(&missing, StateAccess::Unknown(why) if why.contains("state-openseat-0")),
+            "{missing:?}"
+        );
+    }
+
+    fn on_claim_pod() -> Value {
+        pod(on_claim())
+    }
+
+    #[tokio::test]
+    async fn a_volume_that_is_no_claim_is_one_pods_only_when_it_is_the_pods_own() {
+        let access = |state: Value| async move {
+            state_access(&world(pod(state), None), &place(), Path::new(DATABASE)).await
+        };
+        // An `emptyDir` is the pod's own.
+        let own = access(json!({ "name": "state", "emptyDir": {} })).await;
+        assert!(matches!(own, StateAccess::OnePod(_)), "{own:?}");
+        // A directory of the node, or a share, is not.
+        let node = access(json!({ "name": "state", "hostPath": { "path": "/srv/hub" } })).await;
+        assert!(
+            matches!(&node, StateAccess::Shared(what) if what.contains("hostPath")),
+            "{node:?}"
+        );
+        let share = access(json!({ "name": "state", "nfs": { "server": "s", "path": "/" } })).await;
+        assert!(matches!(share, StateAccess::Shared(_)), "{share:?}");
+        // A generic ephemeral volume is a claim named after the pod.
+        let objects = {
+            let mut world = world(
+                pod(json!({ "name": "state", "ephemeral": { "volumeClaimTemplate": {} } })),
+                None,
+            );
+            world.0.insert(
+                "/api/v1/namespaces/hub/persistentvolumeclaims/openseat-0-state".to_owned(),
+                Ok(Some(claim(&["ReadWriteOncePod"]))),
+            );
+            world
+        };
+        let ephemeral = state_access(&objects, &place(), Path::new(DATABASE)).await;
+        assert!(matches!(ephemeral, StateAccess::OnePod(_)), "{ephemeral:?}");
+    }
+
+    #[tokio::test]
+    async fn the_mount_that_holds_the_file_is_the_deepest_one() {
+        // The data directory's claim is a parent of nothing here; a file
+        // below the state directory is on the state claim, whatever is
+        // mounted above it.
+        let mut deep = pod(on_claim());
+        deep["spec"]["containers"][0]["volumeMounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "name": "shared", "mountPath": "/var/lib" }));
+        let world = world(deep, Some(claim(&["ReadWriteOncePod"])));
+        let one = state_access(&world, &place(), Path::new(DATABASE)).await;
+        assert!(matches!(one, StateAccess::OnePod(_)), "{one:?}");
+        // `/var/lib/openseat-statefile` is not below `/var/lib/openseat-state`.
+        let mut objects = world;
+        objects.0.insert(
+            "/api/v1/namespaces/hub/persistentvolumeclaims/openseat-shared".to_owned(),
+            Ok(Some(claim(&["ReadWriteMany"]))),
+        );
+        let beside = state_access(
+            &objects,
+            &place(),
+            Path::new("/var/lib/openseat-statefile/hub.db"),
+        )
+        .await;
+        assert!(
+            matches!(&beside, StateAccess::Shared(what) if what.contains("openseat-shared")),
+            "{beside:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_own_pod_must_be_found_with_its_uid() {
+        let gone = Objects(BTreeMap::new());
+        let why = state_access(&gone, &place(), Path::new(DATABASE)).await;
+        assert!(matches!(why, StateAccess::Unknown(_)), "{why:?}");
+        let mut other = pod(on_claim());
+        other["metadata"]["uid"] = json!("u2");
+        let other = state_access(
+            &world(other, Some(claim(&["ReadWriteOncePod"]))),
+            &place(),
+            Path::new(DATABASE),
+        )
+        .await;
+        assert!(matches!(other, StateAccess::Unknown(_)), "{other:?}");
+        let mut refused = BTreeMap::new();
+        refused.insert(POD.to_owned(), Err("forbidden".to_owned()));
+        let refused = state_access(&Objects(refused), &place(), Path::new(DATABASE)).await;
+        assert!(
+            matches!(&refused, StateAccess::Unknown(why) if why.contains("forbidden")),
+            "{refused:?}"
+        );
     }
 }

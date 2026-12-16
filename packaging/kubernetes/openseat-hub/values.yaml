@@ -293,6 +293,17 @@ storage:
   state:
     size: 10Gi
     storageClassName: ""
+    # `ReadWriteOncePod`: the cluster lets one pod at a time mount the
+    # claim, so a second Hub pod can never open the SQLite file, on the
+    # same node either. It needs a CSI storage driver that supports it.
+    # Where the storage cannot give it, `ReadWriteOnce`, which keeps a
+    # second pod off only on another node: the chart then refuses to
+    # render, and a Hub on SQLite to start, unless hub.extraConfig holds
+    #   [kubernetes]
+    #   accept_shared_volume_risk = true
+    # (docs/kubernetes.md, "The Hub's own volume"). A claim's access
+    # cannot be changed once it is made.
+    accessMode: ReadWriteOncePod
 
 # --- The cluster-wide rule against NFS (C54) -----------------------------
 nfsGuard:

@@ -1665,6 +1665,20 @@ database. Keep the data directory on a local disk, mount it with
 working locks, or use PostgreSQL. On any other network mount the Hub
 starts and warns; `openseat-hub check` reports both as a problem.
 
+The same code refuses a Hub on SQLite in a pod of a Kubernetes cluster
+whose database file is on a volume that another pod could mount: a claim
+whose access is not `ReadWriteOncePod` (with `ReadWriteOnce` a second pod
+on the same node can mount it), a volume of another kind than a claim or
+the pod's own `emptyDir`, or a volume the Hub could not read from the
+cluster's API (the message says why). Two Hub pods could then open one
+SQLite file: the epoch keeps the agents from a former Hub, not the file.
+Give the Hub's own claim the access `ReadWriteOncePod` (the chart's
+default, `storage.state.accessMode`), or, where the storage cannot give
+it, accept the risk with `accept_shared_volume_risk = true` in the
+`[kubernetes]` table; the Hub then starts and warns, and `openseat-hub
+check` names the risk either way. See
+[kubernetes.md](./kubernetes.md#the-hubs-own-volume).
+
 ## Integrations and Git sources
 
 ### `integration.not_found`

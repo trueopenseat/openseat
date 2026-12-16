@@ -731,6 +731,91 @@ pub fn sqlite_start(database: &Path) -> Result<(), String> {
     }
 }
 
+/// What a Hub on SQLite in a pod of a cluster stands on (stage 6, C33
+/// (e), C81): whether one pod alone can mount its database file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnePodAccess {
+    /// One pod alone: what keeps it so.
+    Good(String),
+    /// Another pod could, or it was not shown, and the configuration
+    /// accepts the risk: a warning at each start and in `check`.
+    Accepted(String),
+    /// Another pod could, or it was not shown: the Hub refuses to start.
+    Refused(String),
+}
+
+/// The risk a Hub pod on SQLite runs without one pod's access.
+const SHARED_VOLUME_RISK: &str = "two Hub pods could open one SQLite file: the epoch keeps \
+     the agents from a former Hub, not the file, and keeping a second Hub off the file is the \
+     operator's";
+
+/// The decision of C33 (e) for the volume of the database file.
+pub fn one_pod_rule(
+    access: &openseat_exec::remote::succession::StateAccess,
+    accept_risk: bool,
+) -> OnePodAccess {
+    use openseat_exec::remote::succession::StateAccess;
+    let why = match access {
+        StateAccess::OnePod(what) => return OnePodAccess::Good(what.clone()),
+        StateAccess::Shared(what) => what.clone(),
+        StateAccess::Unknown(why) => {
+            format!("one pod's access to the database is not shown: {why}")
+        }
+    };
+    if accept_risk {
+        OnePodAccess::Accepted(format!(
+            "{why}. `kubernetes.accept_shared_volume_risk = true` accepts that {SHARED_VOLUME_RISK}"
+        ))
+    } else {
+        OnePodAccess::Refused(format!(
+            "{why}. A Hub pod on SQLite starts only where one pod alone can mount its database \
+             (a claim of `ReadWriteOncePod`), or with `kubernetes.accept_shared_volume_risk = \
+             true`: {SHARED_VOLUME_RISK} ({})",
+            ErrorCode::StorageDatabaseUnsupported.as_str()
+        ))
+    }
+}
+
+/// How the database file of this Hub, a pod of a cluster, is kept to its
+/// pod: `None` for a Hub that is no pod (the variables of the downward
+/// API are not set), or that cannot reach the cluster's API (`Unknown`).
+pub async fn one_pod_access(
+    database: &Path,
+) -> Option<openseat_exec::remote::succession::StateAccess> {
+    use openseat_exec::remote::succession::{KubeHubPods, PodPlace, StateAccess, state_access};
+    let own = match PodPlace::from_environment() {
+        Ok(Some(own)) => own,
+        Ok(None) => return None,
+        Err(why) => return Some(StateAccess::Unknown(why)),
+    };
+    let Some(objects) = KubeHubPods::objects_in_cluster() else {
+        return Some(StateAccess::Unknown(
+            "the cluster's API is not reachable from this process".to_owned(),
+        ));
+    };
+    Some(state_access(objects.as_ref(), &own, database).await)
+}
+
+/// The start of a Hub on SQLite as a pod of a cluster (C33 (e)): refused
+/// where another pod could mount the database file, unless the
+/// configuration accepts the risk; a warning then.
+pub async fn sqlite_pod_start(database: &Path, accept_risk: bool) -> Result<(), String> {
+    let Some(access) = one_pod_access(database).await else {
+        return Ok(());
+    };
+    match one_pod_rule(&access, accept_risk) {
+        OnePodAccess::Good(what) => {
+            tracing::info!("the database is kept to this pod: {what}");
+            Ok(())
+        }
+        OnePodAccess::Accepted(text) => {
+            tracing::warn!("{text}");
+            Ok(())
+        }
+        OnePodAccess::Refused(text) => Err(text),
+    }
+}
+
 // ---------------------------------------------------------------------
 // One Hub's use of the directory.
 
@@ -1799,6 +1884,40 @@ mod tests {
     use openseat_store::model::{HostMark, Release};
     use openseat_types::id::SpaceId;
     use std::collections::BTreeMap;
+
+    /// [C33 (e), C81] A Hub pod on SQLite starts on a volume one pod
+    /// alone can mount; on any other, or one not shown, only with the
+    /// risk accepted, and the risk is named either way.
+    #[test]
+    fn a_hub_pod_on_sqlite_needs_one_pod_access_or_the_risk_accepted() {
+        use openseat_exec::remote::succession::StateAccess;
+        let one = StateAccess::OnePod("on a claim of `ReadWriteOncePod`".into());
+        for accept in [false, true] {
+            assert!(
+                matches!(one_pod_rule(&one, accept), OnePodAccess::Good(text) if text.contains("ReadWriteOncePod")),
+            );
+        }
+        for access in [
+            StateAccess::Shared("the claim `hub/state` of access `ReadWriteOnce`".into()),
+            StateAccess::Unknown("the claim `hub/state` was not read".into()),
+        ] {
+            let OnePodAccess::Refused(text) = one_pod_rule(&access, false) else {
+                panic!("{access:?} is refused without the flag");
+            };
+            assert!(text.contains("hub/state"), "{text}");
+            assert!(
+                text.contains("kubernetes.accept_shared_volume_risk = true"),
+                "{text}"
+            );
+            assert!(text.contains("two Hub pods"), "{text}");
+            assert!(text.contains("storage.database_unsupported"), "{text}");
+            let OnePodAccess::Accepted(text) = one_pod_rule(&access, true) else {
+                panic!("{access:?} is accepted with the flag");
+            };
+            assert!(text.contains("hub/state"), "{text}");
+            assert!(text.contains("two Hub pods"), "{text}");
+        }
+    }
 
     /// [C144 L8] A part of the published value that does not parse is left
     /// out; the others are kept.

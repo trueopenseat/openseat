@@ -181,6 +181,16 @@ On SQLite, with one node, only `node_timeout` has an effect: a Hub that
 starts with a name whose row was written in another boot of the host
 waits until that row's heartbeat is this old.
 
+## `[kubernetes]`
+
+The Hub as a pod of a Kubernetes cluster (see
+[kubernetes.md](./kubernetes.md)). It has an effect only on a Hub on SQLite
+whose pod the variables of the downward API name, as the chart sets them.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `accept_shared_volume_risk` | `false` | `true` lets a Hub on SQLite start in a pod whose database file is on a volume that another pod could mount: a claim whose access is not `ReadWriteOncePod`, or a volume the Hub could not read from the cluster's API. Two Hub pods could then open one SQLite file, and keeping a second Hub off it is the operator's. The Hub warns at each start, and `openseat-hub check` names the risk. Without it such a start is refused with [`storage.database_unsupported`](./troubleshooting.md#storagedatabase_unsupported). See [The Hub's own volume](./kubernetes.md#the-hubs-own-volume). |
+
 ## `[content]`
 
 | Key | Type | Default | Meaning |
