@@ -462,7 +462,11 @@ pub fn check_declarations(kind: BackendKind, caps: &Capabilities) -> Result<(), 
     let volume = caps.storage == Storage::Volume;
     // An entry of kind `test` stands for the kind a test gives it, a remote
     // one included, and is held to that kind's rules.
-    if kind == BackendKind::Kubernetes || (kind == BackendKind::Test && remote) {
+    #[cfg(feature = "test-kind")]
+    let held_as_cluster = kind == BackendKind::Kubernetes || (kind == BackendKind::Test && remote);
+    #[cfg(not(feature = "test-kind"))]
+    let held_as_cluster = kind == BackendKind::Kubernetes;
+    if held_as_cluster {
         if remote {
             if !volume {
                 refused.push("`location = remote` needs `storage = volume`");
