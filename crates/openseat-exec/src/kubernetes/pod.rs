@@ -683,6 +683,21 @@ pub fn build(settings: &Settings, plan: &PodPlan) -> Result<Value, PlanError> {
     if !beneath(&app_socket, &shared) || app_socket == shared {
         return refuse("the application's socket is not in the shared directory");
     }
+    // The application's Hub socket, which the agent offers when the Hub
+    // asks for it with the environment (C22): `hub.sock` beside the
+    // agent's own socket in the shared directory, and only for an
+    // instance or a run. Nothing of it is in the pod's arguments, so that
+    // an agent of an earlier release runs the pod without one.
+    if let Some(path) = &plan.hub_socket {
+        let path = text(path, "the Hub socket")?;
+        let place = format!("{shared}/{}", crate::remote::hub_socket::HUB_SOCKET_FILE);
+        if path != place || app_socket == place {
+            return refuse("the Hub socket is not `hub.sock` in the shared directory");
+        }
+        if !matches!(content.kind, PodKind::Service | PodKind::Run) {
+            return refuse("only the pod of an instance or a run has a Hub socket");
+        }
+    }
     let workdir = text(&plan.workdir, "the working directory")?;
     checked_mounts(settings, content, &shared)?;
     let log_dir = if content

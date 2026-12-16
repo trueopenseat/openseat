@@ -20,6 +20,11 @@ process's file mode mask, in octal; /exec?path=<program> what the
 program prints; /spin?n=<n>&ms=<ms> the CPU time, in seconds, that n
 child processes spinning for ms milliseconds of wall time got, and the
 wall time, as "<cpu> <wall>".
+
+GET /hub?path=<path> makes one request on the unit's Hub socket, as an
+application does (the socket `OPENSEAT_HUB_SOCKET` names), and answers what
+the Hub socket answered, whole; with &forge=<text> those bytes go first,
+and with &header=<line> that line is one more header of the request.
 """
 
 import http.server
@@ -179,6 +184,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 mask = os.umask(0)
                 os.umask(mask)
                 self.answer(200, "%04o" % mask)
+            elif url.path == "/hub":
+                head = "GET %s HTTP/1.1\r\nHost: hub\r\nConnection: close\r\n" % query.get(
+                    "path", "/v1/space"
+                )
+                if "header" in query:
+                    head += query["header"] + "\r\n"
+                data = query.get("forge", "").encode() + (head + "\r\n").encode()
+                got = b""
+                with socket.socket(socket.AF_UNIX) as s:
+                    s.settimeout(20)
+                    s.connect(os.environ["OPENSEAT_HUB_SOCKET"])
+                    s.sendall(data)
+                    while True:
+                        part = s.recv(65536)
+                        if not part:
+                            break
+                        got += part
+                self.answer(200, got.decode("utf-8", "replace"))
             elif url.path == "/stderr":
                 say("a line on standard error", fd=2)
                 self.answer(200, "printed")

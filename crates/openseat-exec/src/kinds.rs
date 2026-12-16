@@ -41,6 +41,12 @@ pub struct RemoteParts {
     /// it: a build's pod and a maintenance pod are counted there with
     /// the instances and runs (C37).
     pub rooms: crate::kubernetes::tasks::PodRooms,
+    /// Where the Hub puts the server of its Hub sockets, once it has one:
+    /// a unit's connections to the Hub socket, which its agent carries,
+    /// are served there with the instance their connection was made for
+    /// (C22, piece 6.2-B). Until then, and in a program that serves no
+    /// Hub socket, they are refused.
+    pub hub_sockets: crate::remote::hub_socket::HubSocketEntry,
     /// What examines a backend in the place of the cluster's own facts
     /// and probe pods. `None`: the cluster itself, as in every Hub. A
     /// test of `check` gives a stand-in, as with `api`.
@@ -372,7 +378,8 @@ fn kubernetes(
     let backend = match &parts.examine {
         Some(given) => backend.examined_with(given.facts.clone(), given.probes.clone()),
         None => backend,
-    };
+    }
+    .with_hub_sockets(parts.hub_sockets.clone());
     parts.gates.add(name, backend.remote());
     Ok(backend)
 }
@@ -431,7 +438,8 @@ pub fn podman_settings(
 /// alone, and only together: `location = remote` needs `storage = volume`,
 /// `capacity = own`, `file_work = workload` and `listen_modes` with `tcp`
 /// (to the agent), and `listen = tcp` and `storage = volume` need
-/// `location = remote`. Every other kind is refused all three, by name.
+/// `location = remote`. Every other kind is refused all three, by name,
+/// but `test`, which may stand for a remote kind under the same rules.
 pub fn check_declarations(kind: BackendKind, caps: &Capabilities) -> Result<(), String> {
     let mut refused: Vec<&str> = Vec::new();
     let left_out: Vec<&str> = Protection::ALL
@@ -452,7 +460,13 @@ pub fn check_declarations(kind: BackendKind, caps: &Capabilities) -> Result<(), 
     let remote = caps.location == Location::Remote;
     let tcp = caps.listen_modes.contains(&ListenMode::Tcp);
     let volume = caps.storage == Storage::Volume;
-    if kind == BackendKind::Kubernetes {
+    // An entry of kind `test` stands for the kind a test gives it, a remote
+    // one included, and is held to that kind's rules.
+    #[cfg(feature = "test-kind")]
+    let held_as_cluster = kind == BackendKind::Kubernetes || (kind == BackendKind::Test && remote);
+    #[cfg(not(feature = "test-kind"))]
+    let held_as_cluster = kind == BackendKind::Kubernetes;
+    if held_as_cluster {
         if remote {
             if !volume {
                 refused.push("`location = remote` needs `storage = volume`");
@@ -719,6 +733,7 @@ mod tests {
             // range.
             api: Some(crate::kubernetes::ApiConfig::plain("192.0.2.1", 1, "")),
             rooms: crate::kubernetes::tasks::PodRooms::default(),
+            hub_sockets: crate::remote::hub_socket::HubSocketEntry::default(),
             examine: None,
         }
     }

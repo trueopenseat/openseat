@@ -34,6 +34,7 @@ use crate::error::{mark_not_started, mark_start_no_crash, unsupported_here};
 use crate::logs::LogStream;
 use crate::remote::authority::HubCredentials;
 use crate::remote::cluster::{Cluster, Expected, ExpectedMount, PodPlan, PodShape};
+use crate::remote::hub_socket::{HubSocketEntry, HubSocketRelays, relayed_units};
 pub use crate::remote::machine::without_volume_paths;
 use crate::remote::machine::{Remote, RemoteConfig, reason, reason_of};
 use crate::remote::records::{Holders, RemoteRecords};
@@ -47,7 +48,7 @@ use openseat_types::plan::{EnvironmentPlan, PlanStep};
 use openseat_types::remote::RemoteState;
 use openseat_types::settings::Network;
 use openseat_types::spec::{InstanceSpec, RunFinished, RunSpec, RunStatus};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -95,7 +96,8 @@ pub struct KubernetesBackend {
     mode: Mode,
     /// `openseat-hub check` looks and removes nothing (S4 C134(4)).
     observe: bool,
-    relays: Mutex<BTreeSet<InstanceId>>,
+    /// The units given a relayed Hub socket, each served (piece 6.2-B).
+    relays: HubSocketRelays,
     /// The cluster's version, once it was read.
     version: Mutex<Option<String>>,
     /// Builds and the work on the volume (piece 6.1-D3).
@@ -435,6 +437,7 @@ impl OnCluster {
             command: spec.command.clone(),
             workdir: spec.workdir.clone(),
             app_socket: layout.instance_socket(id),
+            hub_socket: None,
             run_dir: layout.instance_run_dir(id),
             log_dir: logs,
             // The cluster compares the object that was sent (C28); this
@@ -498,11 +501,11 @@ impl KubernetesBackend {
             log_dir(&for_logs, id).join(openseat_agent::logs::LOG_NAME)
         });
         Self {
+            relays: HubSocketRelays::new(remote.streams()),
             remote,
             layout,
             mode: Mode::Cluster(on),
             observe,
-            relays: Mutex::default(),
             version: Mutex::default(),
             work,
             examiner: Some(examiner),
@@ -541,6 +544,7 @@ impl KubernetesBackend {
                 Mode::HostPods(_) => None,
             },
             examiner: self.examiner.as_ref(),
+            relays: Some(&self.relays),
         }
     }
 
@@ -571,6 +575,7 @@ impl KubernetesBackend {
         });
         Self {
             work,
+            relays: HubSocketRelays::new(remote.streams()),
             remote,
             mode: Mode::HostPods(Box::new(crate::process::ProcessBackend::new(
                 layout.clone(),
@@ -578,7 +583,6 @@ impl KubernetesBackend {
             ))),
             layout,
             observe: false,
-            relays: Mutex::default(),
             version: Mutex::default(),
             examiner: None,
         }
@@ -637,8 +641,17 @@ impl KubernetesBackend {
         &self.remote
     }
 
-    fn relays(&self) -> std::sync::MutexGuard<'_, BTreeSet<InstanceId>> {
-        self.relays.lock().unwrap_or_else(|e| e.into_inner())
+    /// The units of this backend with a relayed Hub socket.
+    pub fn hub_socket_relays(&self) -> &HubSocketRelays {
+        &self.relays
+    }
+
+    /// The same backend, whose units' Hub sockets are served by `entry`:
+    /// the Hub's server, given once the Hub has made it (piece 6.2-B).
+    #[must_use]
+    pub fn with_hub_sockets(mut self, entry: HubSocketEntry) -> Self {
+        self.relays.serve_with(entry);
+        self
     }
 
     /// The stand-in for what later pieces build as pods, where the pods
@@ -664,11 +677,20 @@ impl KubernetesBackend {
     /// `start` with the plan given: a test plans what the pod will not
     /// be. The Hub starts content through [`Backend::start`] only, which
     /// refuses it while the protections are not established.
-    pub async fn start_planned(&self, spec: InstanceSpec, plan: PodPlan) -> Result<InstanceRef> {
+    pub async fn start_planned(
+        &self,
+        mut spec: InstanceSpec,
+        mut plan: PodPlan,
+    ) -> Result<InstanceRef> {
+        // The Hub socket, where the unit was given a relayed place (C22).
+        self.relays.give(&mut spec, &mut plan);
         let id = spec.instance_id.clone();
         let mounted = super::tasks::mounted_paths(&plan);
         match self.remote.start(&spec, plan).await {
-            Ok(()) => Ok(InstanceRef::new(id)),
+            Ok(()) => {
+                self.relays.begin(&id);
+                Ok(InstanceRef::new(id))
+            }
             Err(error) => {
                 // C55: a directory the node made for a pod that is now
                 // deleted.
@@ -892,7 +914,7 @@ impl Backend for KubernetesBackend {
         self.tasks().finish_run(run, keep_output).await
     }
     async fn remove_run(&self, run: &RunRef) -> Result<()> {
-        self.relays().remove(&run.instance_id);
+        self.relays.close(&run.instance_id);
         self.tasks().remove_run(run).await
     }
     async fn hub_socket_dir(
@@ -900,15 +922,22 @@ impl Backend for KubernetesBackend {
         _space: SpaceId,
         instance: &InstanceId,
     ) -> Result<HubSocketPlace> {
-        self.relays().insert(instance.clone());
+        self.relays.open(instance);
+        // An adopted instance's row is held already (the listing took it),
+        // and its streams are served from now on; a run's are once what
+        // takes the run up took its row; a start's once the start
+        // returned.
+        if self.remote.holds(instance).await? {
+            self.relays.begin(instance);
+        }
         Ok(HubSocketPlace::Relayed)
     }
     async fn remove_hub_socket_dir(&self, instance: &InstanceId) -> Result<()> {
-        self.relays().remove(instance);
+        self.relays.close(instance);
         Ok(())
     }
     async fn hub_socket_dirs(&self) -> Result<Vec<InstanceId>> {
-        Ok(self.relays().iter().cloned().collect())
+        relayed_units(&self.relays, &self.remote).await
     }
     // C39: no move, in either direction. Every backend of the kind uses
     // the one shared volume, so nothing would be moved.

@@ -174,6 +174,10 @@ pub struct Core {
     /// Raised each time a connection is admitted; a build's proxy
     /// connection waits on it for a Hub.
     pub hub_gen: watch::Sender<u64>,
+    /// Whether the application's Hub socket is bound and served: from the
+    /// start (`--hub-socket`), or once the Hub asked for it with the
+    /// environment.
+    pub hub_socket: Mutex<bool>,
     pub shutdown: CancellationToken,
 }
 
@@ -373,6 +377,7 @@ mod tests {
             log: None,
             own_inode: None,
             hub_gen: watch::channel(0).0,
+            hub_socket: Mutex::new(false),
             shutdown: CancellationToken::new(),
         }
     }

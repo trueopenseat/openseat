@@ -51,7 +51,7 @@ pub struct LinkParams {
     /// The wait for the agent's answer to `hello`.
     pub hello_timeout: Duration,
     /// The types of stream the agent may open on this connection (`proxy`
-    /// for a build, `hub_socket` from 6.2): what the instance's kind uses.
+    /// for a build, `hub_socket` for an instance): what the pod's kind uses.
     /// A stream of any other type is refused (§4 "Messages").
     pub stream_types: Vec<String>,
 }
@@ -272,7 +272,7 @@ struct Shared {
     /// Requests that wait for their answer.
     asking: AtomicUsize,
     refused_streams: AtomicU64,
-    incoming: Mutex<Option<mpsc::Receiver<Incoming>>>,
+    incoming: IncomingSlot,
 }
 
 /// A stream the agent opened, of a type the connection takes: the type of
@@ -287,6 +287,118 @@ impl std::fmt::Debug for Incoming {
         f.debug_struct("Incoming")
             .field("kind", &self.kind)
             .finish_non_exhaustive()
+    }
+}
+
+/// Where the streams of one connection wait for their taker.
+struct SlotState {
+    /// The queue's receiving end while no taker holds it.
+    rx: Option<mpsc::Receiver<Incoming>>,
+    /// Set while the streams were let go by their taker and not taken
+    /// again: a stream that comes then is refused, not kept for nobody.
+    /// Under the one lock with `rx`, so that a stream is either queued
+    /// before a taker lets go (and closed with what waits) or refused.
+    released: bool,
+}
+
+#[derive(Clone)]
+struct IncomingSlot {
+    state: Arc<Mutex<SlotState>>,
+    tx: mpsc::Sender<Incoming>,
+    /// The connection's: once it is cancelled, no stream comes any more.
+    closed: CancellationToken,
+}
+
+impl IncomingSlot {
+    fn new(capacity: usize, closed: CancellationToken) -> IncomingSlot {
+        let (tx, rx) = mpsc::channel(capacity);
+        IncomingSlot {
+            state: Arc::new(Mutex::new(SlotState {
+                rx: Some(rx),
+                released: false,
+            })),
+            tx,
+            closed,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take(&self) -> Option<IncomingStreams> {
+        let mut state = self.lock();
+        let rx = state.rx.take()?;
+        state.released = false;
+        Some(IncomingStreams {
+            rx: Some(rx),
+            slot: self.clone(),
+        })
+    }
+
+    /// Queues a stream for the taker, or says why it is refused.
+    fn offer(&self, incoming: Incoming) -> Result<(), &'static str> {
+        self.offer_between(incoming, || {})
+    }
+
+    /// [`IncomingSlot::offer`], with `between` run after the stream was
+    /// found wanted and before it is queued (for a test of that moment).
+    fn offer_between(
+        &self,
+        incoming: Incoming,
+        between: impl FnOnce(),
+    ) -> Result<(), &'static str> {
+        let state = self.lock();
+        if state.released {
+            return Err("nothing takes this connection's streams now");
+        }
+        between();
+        let queued = self.tx.try_send(incoming);
+        drop(state);
+        queued.map_err(|_| "nothing takes this connection's streams")
+    }
+}
+
+/// The streams of one connection, as one taker holds them: given back to
+/// the connection when dropped.
+pub struct IncomingStreams {
+    rx: Option<mpsc::Receiver<Incoming>>,
+    slot: IncomingSlot,
+}
+
+impl IncomingStreams {
+    /// The next stream; `None` once the connection is closed.
+    pub async fn recv(&mut self) -> Option<Incoming> {
+        let rx = self.rx.as_mut()?;
+        tokio::select! {
+            biased;
+            got = rx.recv() => got,
+            _ = self.slot.closed.cancelled() => None,
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<Incoming, mpsc::error::TryRecvError> {
+        use mpsc::error::TryRecvError;
+        match self.rx.as_mut().map(|rx| rx.try_recv()) {
+            Some(Err(TryRecvError::Empty)) if self.slot.closed.is_cancelled() => {
+                Err(TryRecvError::Disconnected)
+            }
+            Some(got) => got,
+            None => Err(TryRecvError::Disconnected),
+        }
+    }
+}
+
+impl Drop for IncomingStreams {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.rx.take() {
+            let mut state = self.slot.lock();
+            // Refused from now on, and what waits is closed: nobody serves
+            // it until the streams are taken again.
+            state.released = true;
+            while rx.try_recv().is_ok() {}
+            state.rx = Some(rx);
+        }
     }
 }
 
@@ -524,7 +636,6 @@ impl AgentLink {
         while inbound.try_recv().is_ok() {
             early += 1;
         }
-        let (in_tx, in_rx) = mpsc::channel(INCOMING_QUEUE);
         // Made before the reader starts: nothing the agent sends after its
         // `report` is lost, whenever its readers subscribe.
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
@@ -541,7 +652,7 @@ impl AgentLink {
             open: Arc::new(AtomicUsize::new(0)),
             asking: AtomicUsize::new(0),
             refused_streams: AtomicU64::new(early),
-            incoming: Mutex::new(Some(in_rx)),
+            incoming: IncomingSlot::new(INCOMING_QUEUE, token.clone()),
         });
         // The agent's own streams: one header frame names the type. A type
         // the instance's kind does not use is refused, and so is a stream
@@ -556,8 +667,13 @@ impl AgentLink {
                         _ = shared.token.cancelled() => break,
                         s = inbound.recv() => s,
                     };
-                    let Some(mut s) = s else { break };
-                    let (shared, types, tx) = (shared.clone(), types.clone(), in_tx.clone());
+                    let Some(mut s) = s else {
+                        // The multiplexer ended: so does the connection, and
+                        // with it every taker's wait for a stream.
+                        shared.token.cancel();
+                        break;
+                    };
+                    let (shared, types) = (shared.clone(), types.clone());
                     let instance = instance.clone();
                     tokio::spawn(async move {
                         let header = tokio::time::timeout(HEADER_WAIT, proto::read_msg(&mut s));
@@ -573,8 +689,9 @@ impl AgentLink {
                                 "streams of the type `{}` are not taken from this pod",
                                 brief(&kind, 32)
                             )),
-                            Some(kind) => tx
-                                .try_send(Incoming {
+                            Some(kind) => shared
+                                .incoming
+                                .offer(Incoming {
                                     kind,
                                     stream: boxed(Relay {
                                         inner: s,
@@ -582,7 +699,7 @@ impl AgentLink {
                                     }),
                                 })
                                 .err()
-                                .map(|_| "nothing takes this connection's streams".to_owned()),
+                                .map(str::to_owned),
                         };
                         if let Some(why) = why {
                             let refused = shared.refused_streams.fetch_add(1, Ordering::Relaxed);
@@ -720,14 +837,13 @@ impl AgentLink {
     }
 
     /// The streams the agent opens, of the types the connection was made
-    /// for. Given once; until it is taken, and when it is full, such a
-    /// stream is refused.
-    pub fn take_incoming(&self) -> Option<mpsc::Receiver<Incoming>> {
-        self.shared
-            .incoming
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+    /// for. Given to one taker at a time: while it is held it is not given
+    /// again, and once the taker drops it, it can be taken again on the
+    /// same connection (a unit served again after it was let go). Streams
+    /// wait for a taker in a bounded queue; when it is full, such a stream
+    /// is refused.
+    pub fn take_incoming(&self) -> Option<IncomingStreams> {
+        self.shared.incoming.take()
     }
 
     /// Closes the connection and every stream on it.
@@ -921,4 +1037,86 @@ pub fn unix_ms() -> u64 {
 pub fn backoff(base: Duration, max: Duration, refusals: u32) -> Duration {
     let n = refusals.saturating_sub(1).min(16);
     base.saturating_mul(1u32 << n).min(max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a_stream() -> Incoming {
+        let (near, _far) = tokio::io::duplex(64);
+        Incoming {
+            kind: "hub_socket".to_owned(),
+            stream: boxed(near),
+        }
+    }
+
+    /// [6.2-B, second review L-3] A taker that lets go of the streams
+    /// while a stream is being queued: the stream is closed with what
+    /// waits, or refused; it is never left in the queue for a taker that
+    /// comes later.
+    #[test]
+    fn a_stream_queued_as_its_taker_lets_go_is_not_left_for_the_next_taker() {
+        let slot = IncomingSlot::new(4, CancellationToken::new());
+        let taker = slot.take().expect("taken");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let offered = slot.offer_between(a_stream(), move || {
+            // The taker lets go in another thread, at this very moment.
+            std::thread::spawn(move || {
+                drop(taker);
+                let _ = done_tx.send(());
+            });
+            // A letting go that waits for the stream to be queued does
+            // not end here; one that does not wait ends quickly.
+            let _ = done_rx.recv_timeout(Duration::from_millis(300));
+        });
+        // Whatever the letting go did, it ends.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut again = loop {
+            if let Some(again) = slot.take() {
+                break again;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the streams come back"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            again.try_recv().is_err(),
+            "a stream offered as its taker let go was left for the next taker (offer: {offered:?})"
+        );
+    }
+
+    /// Once let go, a stream is refused until the streams are taken again,
+    /// and queued once they are.
+    #[test]
+    fn a_stream_after_the_taker_let_go_is_refused_and_queued_once_taken_again() {
+        let slot = IncomingSlot::new(4, CancellationToken::new());
+        assert!(slot.offer(a_stream()).is_ok(), "queued before any taker");
+        drop(slot.take());
+        assert!(slot.offer(a_stream()).is_err(), "refused once let go");
+        let mut again = slot.take().expect("taken again");
+        assert!(again.try_recv().is_err(), "what waited was closed");
+        assert!(slot.offer(a_stream()).is_ok());
+        assert!(again.try_recv().is_ok());
+    }
+
+    /// The taker's wait ends when the connection is closed, though the
+    /// queue's sending end lives as long as the link does.
+    #[tokio::test]
+    async fn the_takers_wait_ends_when_the_connection_is_closed() {
+        let closed = CancellationToken::new();
+        let slot = IncomingSlot::new(4, closed.clone());
+        let mut taker = slot.take().expect("taken");
+        closed.cancel();
+        let got = tokio::time::timeout(Duration::from_secs(5), taker.recv())
+            .await
+            .expect("the wait ends");
+        assert!(got.is_none());
+        assert!(matches!(
+            taker.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
 }

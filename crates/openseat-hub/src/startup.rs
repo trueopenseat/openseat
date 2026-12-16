@@ -24,7 +24,7 @@ use openseat_telemetry::{LineAttributes, LogTail, LogTailConfig, Metrics, StartA
 use openseat_types::config::{BackendConfig, HubConfig, Protection};
 use openseat_types::event::EventSink;
 use openseat_types::helper_protocol::HELPER_SOCKET;
-use openseat_types::id::{InstanceId, SpaceId};
+use openseat_types::id::{InstanceId, SpaceId, VersionId};
 use openseat_types::paths::{LAYOUT_VERSION, Layout};
 use openseat_types::ports::Signer;
 use std::collections::{HashMap, HashSet};
@@ -807,6 +807,7 @@ async fn remote_parts(
         gates: openseat_exec::remote::machine::SweepGates::default(),
         api: None,
         rooms: openseat_exec::kubernetes::tasks::PodRooms::default(),
+        hub_sockets: openseat_exec::remote::hub_socket::HubSocketEntry::default(),
         examine: None,
     }))
 }
@@ -964,7 +965,10 @@ pub async fn build_with_clocks(
         auth_clock,
         checker,
         clock,
-        Vec::new(),
+        Given {
+            given: Vec::new(),
+            served: Vec::new(),
+        },
         Opening::Hub,
     )
     .await
@@ -982,7 +986,10 @@ pub async fn build_for_command(config: HubConfig) -> Result<Arc<App>, String> {
         Arc::new(openseat_auth::SystemClock),
         crate::eval_child::Checker::of_this_program(),
         Arc::new(SystemClock::new()),
-        Vec::new(),
+        Given {
+            given: Vec::new(),
+            served: Vec::new(),
+        },
         Opening::Command,
     )
     .await
@@ -1005,7 +1012,35 @@ pub async fn build_with_backends(
         auth_clock,
         checker,
         clock,
-        given,
+        Given {
+            given,
+            served: Vec::new(),
+        },
+        Opening::Hub,
+    )
+    .await
+}
+
+/// As [`build_with_backends`], where some backends a test gives carry the
+/// streams of their units' Hub sockets to the Hub (a remote kind over the
+/// tests' host pods): the Hub gives each of `served` its server of pinned
+/// streams, as it gives the one a configured `kubernetes` entry has.
+pub async fn build_with_relayed_backends(
+    config: HubConfig,
+    metrics: Option<Metrics>,
+    auth_clock: Arc<dyn openseat_auth::Clock>,
+    checker: crate::eval_child::Checker,
+    clock: Arc<dyn Clock>,
+    given: Vec<(String, Arc<dyn KindBackend>)>,
+    served: Vec<openseat_exec::remote::hub_socket::HubSocketEntry>,
+) -> Result<Arc<App>, String> {
+    build_app(
+        config,
+        metrics,
+        auth_clock,
+        checker,
+        clock,
+        Given { given, served },
         Opening::Hub,
     )
     .await
@@ -1057,6 +1092,13 @@ async fn pods_pass(app: &App, names: &HashSet<String>) {
     }
 }
 
+/// What a test gives a Hub it builds: backends for entries of the `test`
+/// kind, and the late-bound servers those backends' Hub sockets wait for.
+struct Given {
+    given: Vec<(String, Arc<dyn KindBackend>)>,
+    served: Vec<openseat_exec::remote::hub_socket::HubSocketEntry>,
+}
+
 /// What every `build*` comes to: the refusals of a start come first, so
 /// that no way of building a Hub passes them by.
 async fn build_app(
@@ -1065,7 +1107,7 @@ async fn build_app(
     auth_clock: Arc<dyn openseat_auth::Clock>,
     checker: crate::eval_child::Checker,
     clock: Arc<dyn Clock>,
-    given: Vec<(String, Arc<dyn KindBackend>)>,
+    Given { given, served }: Given,
     opening: Opening,
 ) -> Result<Arc<App>, String> {
     refuse_testing_backend(&config, privileges(), present)?;
@@ -1171,6 +1213,14 @@ async fn build_app(
                 ..crate::hub_socket::SocketLimits::default()
             },
         ));
+        // C22: the streams a `kubernetes` backend's agents carry for their
+        // units' Hub sockets are served here, each with the instance its
+        // connection was made for.
+        let pinned: Arc<dyn openseat_exec::remote::hub_socket::PinnedHubSocket> =
+            Arc::new(crate::hub_socket::Pinned::new(&hub_sockets));
+        for entry in remote.iter().map(|parts| &parts.hub_sockets).chain(&served) {
+            entry.set(Arc::clone(&pinned));
+        }
         let mut named = Vec::new();
         let mut socket_backends = Vec::new();
         for (entry, backend) in made {
@@ -1868,10 +1918,11 @@ async fn start_janitor(app: &App) {
     }
 }
 
-/// Binds the Hub socket of every run the store says is running, other
-/// than those of another member that lives. Returns
-/// the units of runs that could not be placed on a configured backend:
-/// their directories are kept by the sweeps, as the runs may still go.
+/// Binds the Hub socket of every run the store says is running that this
+/// start takes up (as [`openseat_deploy::Deployer::resume_runs`] does).
+/// Returns the units of runs that could not be placed on a configured
+/// backend, and those of runs another member takes up: their directories
+/// are kept by the sweeps, as the runs may still go.
 ///
 /// A run whose version is recorded on no backend (a row of an upgraded
 /// installation that is not assigned yet) is bound on the backend that
@@ -1887,24 +1938,28 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
         }
     };
     // Among several members the socket of a run is bound by the member
-    // its row names: the run is on that node (C124). The runs of ended
-    // members are looked at as before: this node may take them back.
-    let elsewhere: HashSet<String> = {
-        let me = app.holding.member().map(|member| member.id());
-        match openseat_store::repo::MemberRepo::members(&app.store).await {
-            Ok(members) => members
-                .into_iter()
-                .filter(|(member, _)| !member.state.is_ended() && Some(&member.id) != me.as_ref())
-                .map(|(member, _)| member.id.as_str().to_owned())
-                .collect(),
-            Err(e) => {
-                tracing::warn!("the members cannot be read, so no run's Hub socket is bound: {e}");
-                return unplaced;
-            }
+    // that takes the run up, by the rule `resume_runs` takes it up by:
+    // the runs of this member and of the earlier members of this node,
+    // never those of another live member or of another node's ended one
+    // (C74, C75). The run's holder and its socket's are then one.
+    let taken_up = match app.deployer.runs_taken_up().await {
+        Ok(taken_up) => taken_up,
+        Err(e) => {
+            tracing::warn!("the members cannot be read, so no run's Hub socket is bound: {e}");
+            return unplaced;
         }
     };
+    // The units to adopt, gathered per backend first: each backend lists
+    // its directories once for all of them (a remote kind reads its rows).
+    let mut per_backend: Vec<Vec<(SpaceId, InstanceId, VersionId)>> =
+        vec![Vec::new(); app.socket_backends.len()];
     for run in runs {
-        if elsewhere.contains(&run.node_id) {
+        if !taken_up.takes(&run.node_id) {
+            // Another member's run: its place is not this start's to
+            // remove either.
+            if let Some(instance) = &run.instance_id {
+                unplaced.insert(instance.clone());
+            }
             continue;
         }
         if run.state == openseat_types::api::runs::RunState::Running
@@ -1917,11 +1972,12 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
                 Ok(None) => app.store.space_backend(run.space_id).await,
                 other => other,
             };
+            let unit = (run.space_id, instance.clone(), run.version_id);
             let name = match recorded {
                 Ok(Some(name)) => name,
                 Ok(None) => {
-                    for (_, sockets) in &app.socket_backends {
-                        sockets.adopt(run.space_id, instance, run.version_id).await;
+                    for units in &mut per_backend {
+                        units.push(unit.clone());
                     }
                     unplaced.insert(instance.clone());
                     continue;
@@ -1932,8 +1988,8 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
                     continue;
                 }
             };
-            match app.socket_backends.iter().find(|(n, _)| *n == name) {
-                Some((_, sockets)) => sockets.adopt(run.space_id, instance, run.version_id).await,
+            match app.socket_backends.iter().position(|(n, _)| *n == name) {
+                Some(i) => per_backend[i].push(unit),
                 None => {
                     tracing::warn!(
                         run = %run.id,
@@ -1944,6 +2000,9 @@ async fn bind_running_runs(app: &App) -> HashSet<InstanceId> {
                 }
             }
         }
+    }
+    for ((_, sockets), units) in app.socket_backends.iter().zip(&per_backend) {
+        sockets.adopt_all(units).await;
     }
     unplaced
 }
