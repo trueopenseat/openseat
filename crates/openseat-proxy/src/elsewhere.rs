@@ -163,10 +163,12 @@ pub trait BalancerRoute: Send + Sync + 'static {
     fn value_for<'a>(&'a self, holder: &'a str) -> PortFuture<'a, Option<String>>;
 
     /// While this node drains: this node's own value and an active
-    /// node's, so that a page request without this node's own value is
-    /// sent to the active node. `None` while the node does not drain, or
-    /// no value is known.
-    fn moving_new(&self) -> PortFuture<'_, Option<Moving>>;
+    /// node's, so that a page request for `space` without this node's own
+    /// value is sent to the active node. `None` while the node does not
+    /// drain, for a space kept on one node (its holder's redirect sends
+    /// the browser, and a move first would end in the loop cookie's
+    /// `503`), or when no value is known.
+    fn moving_new(&self, space: openseat_types::id::SpaceId) -> PortFuture<'_, Option<Moving>>;
 }
 
 #[cfg(test)]

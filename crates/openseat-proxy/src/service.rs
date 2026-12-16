@@ -889,12 +889,13 @@ impl ProxyService {
         // down keeps the browsers that carry its own cookie and sends a
         // new one, by its page request, to an active node (C80 mapped
         // onto Traefik, piece 6.3-C). Only where the space has a host of
-        // its own, and once: the loop cookie stops a second move.
+        // its own, never for a space kept on one node (the route says),
+        // and once: the loop cookie stops a second move.
         if page_request
             && shared_host.is_none()
-            && let (Some(route), Some(name)) =
+            && let (Some(balancer), Some(name)) =
                 (inner.route.get(), inner.config.balancer_cookie.as_deref())
-            && let Some(moving) = route.moving_new().await
+            && let Some(moving) = balancer.moving_new(route.space_id).await
             && elsewhere::cookie_value(request.headers(), name).as_deref()
                 != Some(moving.own.as_str())
         {

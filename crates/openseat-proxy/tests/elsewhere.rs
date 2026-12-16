@@ -183,6 +183,10 @@ async fn an_application_cannot_set_the_balancer_cookie() {
 struct Computed {
     values: Vec<(&'static str, &'static str)>,
     moving: std::sync::Mutex<Option<openseat_proxy::elsewhere::Moving>>,
+    /// The spaces the route was asked about; a space kept on one node
+    /// (`one`) is never moved.
+    asked: std::sync::Mutex<Vec<openseat_types::id::SpaceId>>,
+    one: std::sync::Mutex<Option<openseat_types::id::SpaceId>>,
 }
 
 impl Computed {
@@ -195,6 +199,8 @@ impl Computed {
                     to: to.to_owned(),
                 }
             })),
+            asked: std::sync::Mutex::new(Vec::new()),
+            one: std::sync::Mutex::new(None),
         })
     }
 }
@@ -214,8 +220,14 @@ impl openseat_proxy::elsewhere::BalancerRoute for Computed {
 
     fn moving_new(
         &self,
+        space: openseat_types::id::SpaceId,
     ) -> openseat_types::ports::PortFuture<'_, Option<openseat_proxy::elsewhere::Moving>> {
-        let moving = self.moving.lock().unwrap().clone();
+        self.asked.lock().unwrap().push(space);
+        let moving = if *self.one.lock().unwrap() == Some(space) {
+            None
+        } else {
+            self.moving.lock().unwrap().clone()
+        };
         Box::pin(async move { moving })
     }
 }
@@ -251,14 +263,22 @@ async fn a_holder_whose_value_is_not_known_is_refused_with_its_name() {
 }
 
 async fn served_hub(moving: Option<(&str, &str)>) -> (Hub, Upstream) {
+    let (hub, upstream, _) = served_hub_with(moving).await;
+    (hub, upstream)
+}
+
+async fn served_hub_with(
+    moving: Option<(&str, &str)>,
+) -> (Hub, Upstream, std::sync::Arc<Computed>) {
     let dir = tempfile::tempdir().unwrap();
     let upstream = Upstream::start(dir.path(), "a");
     let slots = StubSlots::always(&upstream.socket);
     let hub = serve(slots, named(), true, dir).await;
     let space = hub.resolver.add("sales");
     hub.access.public.lock().unwrap().insert(space);
-    hub.proxy.route_with(Computed::new(moving));
-    (hub, upstream)
+    let route = Computed::new(moving);
+    hub.proxy.route_with(route.clone());
+    (hub, upstream, route)
 }
 
 #[tokio::test]
@@ -314,4 +334,25 @@ async fn a_node_that_does_not_drain_moves_no_browser() {
     let reply = get(HOST, "/").browser().send(hub.addr).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
     assert!(reply.set_cookie(COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn a_draining_node_asks_about_the_space_and_moves_none_kept_on_one_node() {
+    let (hub, _upstream, route) =
+        served_hub_with(Some(("aaaa000000000001", "bbbb000000000002"))).await;
+    let space = hub.resolver.add("held");
+    hub.access.public.lock().unwrap().insert(space);
+    *route.one.lock().unwrap() = Some(space);
+    // A space kept on one node: the request goes on to the slot, where the
+    // holder serves it (this node) or redirects to the holder.
+    let reply = get("held.apps.example.com", "/")
+        .browser()
+        .send(hub.addr)
+        .await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert!(reply.set_cookie(COOKIE).is_none());
+    assert_eq!(route.asked.lock().unwrap().as_slice(), &[space]);
+    // Another space is moved.
+    let other = get(HOST, "/").browser().send(hub.addr).await;
+    assert_eq!(other.status, 307, "{}", other.text());
 }

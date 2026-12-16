@@ -23,9 +23,10 @@
 //!
 //! The value is Traefik's internal format, not a promise. So the route
 //! answers no value until a request through the ingress with the value
-//! computed for this replica reached this replica ([`verify_at_start`]):
+//! computed for this replica reached this replica ([`keep_verified`]):
 //! a Traefik whose format changed is caught before routing depends on it,
-//! and until then the Hub answers as it does without a cookie. `check`
+//! and until then the Hub answers as it does without a cookie. The test is
+//! made again every ten minutes, and a failure goes back to that. `check`
 //! makes the same test for every active replica ([`check_lines`]).
 //!
 //! What a replica is comes from the members' rows and the pods they
@@ -36,13 +37,14 @@ use openseat_exec::backend::BoxFuture;
 use openseat_exec::kubernetes::traefik;
 use openseat_exec::remote::succession::HubPodAddresses;
 use openseat_proxy::elsewhere::{BalancerRoute, Moving};
+use openseat_types::id::SpaceId;
 use openseat_types::ports::PortFuture;
 use openseat_types::remote::MemberPod;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The address that answers the name of the node that answered it, on
 /// any host: what a request through the ingress reached.
@@ -51,6 +53,9 @@ pub const NODE_PATH: &str = "/.openseat-hub/node";
 /// How often the test through the ingress is made again at start, until
 /// it passes.
 pub const VERIFY_EVERY: Duration = Duration::from_secs(5);
+
+/// How often a test that passed is made again.
+pub const VERIFY_AGAIN: Duration = Duration::from_secs(600);
 
 /// How often a test that keeps failing is logged again.
 const WARN_EVERY: u32 = 12;
@@ -166,7 +171,25 @@ pub struct TraefikRoute {
     values: Mutex<HashMap<(String, String), String>>,
     /// Which active replica gets the next browser a draining node sends.
     turn: AtomicUsize,
+    /// Whether a space is kept on one node, as this node's spec of it
+    /// says; `None` when it has none. Only a space known to be on any
+    /// node is moved by a draining node.
+    one_node: Arc<dyn Fn(SpaceId) -> Option<bool> + Send + Sync>,
+    /// What a draining node moves to, read at most every
+    /// [`TARGETS_FOR`]: its own value and the active replicas' values, so
+    /// that a page request asks the database nothing.
+    targets: Mutex<Option<(Instant, Targets)>>,
 }
+
+/// A draining node's own value and the values of the active replicas.
+#[derive(Clone, Debug, Default)]
+struct Targets {
+    own: Option<String>,
+    others: Vec<String>,
+}
+
+/// How long a draining node keeps what it moves to.
+const TARGETS_FOR: Duration = Duration::from_secs(5);
 
 impl TraefikRoute {
     pub fn new(
@@ -174,6 +197,7 @@ impl TraefikRoute {
         port: u16,
         own: impl Into<String>,
         draining: Arc<dyn Fn() -> bool + Send + Sync>,
+        one_node: Arc<dyn Fn(SpaceId) -> Option<bool> + Send + Sync>,
     ) -> TraefikRoute {
         TraefikRoute {
             replicas,
@@ -183,6 +207,8 @@ impl TraefikRoute {
             verified: AtomicBool::new(false),
             values: Mutex::new(HashMap::new()),
             turn: AtomicUsize::new(0),
+            one_node,
+            targets: Mutex::new(None),
         }
     }
 
@@ -193,6 +219,14 @@ impl TraefikRoute {
 
     fn set_verified(&self) {
         self.verified.store(true, Ordering::SeqCst);
+    }
+
+    /// Back to before the test passed: no value is used (fail-closed).
+    fn clear_verified(&self) {
+        self.verified.store(false, Ordering::SeqCst);
+        if let Ok(mut targets) = self.targets.lock() {
+            *targets = None;
+        }
     }
 
     /// The value for the pod `pod`. `Ok(None)` when it has no address now.
@@ -223,33 +257,47 @@ impl TraefikRoute {
         }
     }
 
-    async fn moving(&self) -> Option<Moving> {
-        if !self.is_verified() || !(self.draining)() {
+    /// What a draining node moves to: kept for [`TARGETS_FOR`].
+    async fn targets(&self) -> Targets {
+        if let Ok(held) = self.targets.lock()
+            && let Some((at, targets)) = held.as_ref()
+            && at.elapsed() < TARGETS_FOR
+        {
+            return targets.clone();
+        }
+        let own = self.value_of(&self.own).await.ok().flatten();
+        let mut others = Vec::new();
+        if let Ok(active) = self.replicas.active().await {
+            for (name, pod) in active {
+                if name == self.own {
+                    continue;
+                }
+                if let Ok(Some(value)) = self.value_of_pod(&pod).await
+                    && Some(&value) != own.as_ref()
+                {
+                    others.push(value);
+                }
+            }
+        }
+        let targets = Targets { own, others };
+        if let Ok(mut held) = self.targets.lock() {
+            *held = Some((Instant::now(), targets.clone()));
+        }
+        targets
+    }
+
+    async fn moving(&self, space: SpaceId) -> Option<Moving> {
+        if !self.is_verified() || !(self.draining)() || (self.one_node)(space) != Some(false) {
             return None;
         }
-        let own = self.value_of(&self.own).await.ok().flatten()?;
-        let others: Vec<MemberPod> = self
-            .replicas
-            .active()
-            .await
-            .ok()?
-            .into_iter()
-            .filter(|(name, _)| *name != self.own)
-            .map(|(_, pod)| pod)
-            .collect();
+        let Targets { own, others } = self.targets().await;
+        let own = own?;
         if others.is_empty() {
             return None;
         }
-        let first = self.turn.fetch_add(1, Ordering::Relaxed);
-        for step in 0..others.len() {
-            let pod = &others[(first + step) % others.len()];
-            if let Ok(Some(to)) = self.value_of_pod(pod).await
-                && to != own
-            {
-                return Some(Moving { own, to });
-            }
-        }
-        None
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+        let to = others[turn % others.len()].clone();
+        Some(Moving { own, to })
     }
 }
 
@@ -273,8 +321,8 @@ impl BalancerRoute for TraefikRoute {
         })
     }
 
-    fn moving_new(&self) -> PortFuture<'_, Option<Moving>> {
-        Box::pin(self.moving())
+    fn moving_new(&self, space: SpaceId) -> PortFuture<'_, Option<Moving>> {
+        Box::pin(self.moving(space))
     }
 }
 
@@ -314,6 +362,10 @@ impl HttpIngress {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(PROBE_TIMEOUT)
+            // Straight to the ingress, as a browser in the cluster would
+            // reach it: an outbound proxy is for services outside, and one
+            // that answered from elsewhere would test nothing.
+            .no_proxy()
             .user_agent(concat!("openseat-hub/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("the HTTP client could not be set up: {e}"));
@@ -365,14 +417,34 @@ impl Ingress for HttpIngress {
     }
 }
 
+/// A value of Traefik's cookie that names no replica: it is not
+/// hexadecimal, so no computed value is ever equal to it.
+pub const NO_REPLICA: &str = "openseat-no-replica";
+
 /// Whether the value computed for the node `name` reaches it through the
 /// ingress: `Ok` with the value when it does.
+///
+/// First a request with [`NO_REPLICA`] must be answered with a new cookie
+/// of that name: Traefik reads that cookie, and sets it when the value
+/// names no replica. Without that, an ingress that ignores the cookie
+/// (stickiness off, or another cookie's name in its annotations) would
+/// reach the replica named by chance. Then [`TRIES`] requests with the
+/// computed value must each reach `name` and set no new cookie.
 pub async fn reaches(
     route: &TraefikRoute,
     ingress: &dyn Ingress,
     cookie: &str,
     name: &str,
 ) -> Result<String, String> {
+    let control = ingress.reached(cookie, NO_REPLICA).await?;
+    if !control.reassigned {
+        return Err(format!(
+            "a request with a value of `{cookie}` that names no replica was answered without a \
+             new cookie `{cookie}`: the ingress does not keep browsers by that cookie \
+             (stickiness is off, the cookie in its annotations has another name than \
+             cluster.balancer_cookie, or it is no Traefik)"
+        ));
+    }
     let value = route
         .value_of(name)
         .await?
@@ -381,10 +453,11 @@ pub async fn reaches(
         let reached = ingress.reached(cookie, &value).await?;
         if reached.reassigned {
             return Err(format!(
-                "the cookie computed for `{name}` ({value}) was set again by the ingress, which \
-                 balanced the request as without a cookie (it reached `{}`): Traefik's cookie is \
-                 not what the Hub computes (another Traefik version, or another ingress \
-                 controller), or the cookie's name is not `{cookie}`",
+                "the cookie computed for `{name}` ({value}) names no replica Traefik knows: it \
+                 set its cookie again and balanced the request as without one (to `{}`). \
+                 Traefik's value is not what the Hub computes: another Traefik version, a \
+                 service whose servers Traefik reaches by another scheme, port or address \
+                 (https, the service's own address), or another ingress controller",
                 reached.node
             ));
         }
@@ -400,49 +473,67 @@ pub async fn reaches(
     Ok(value)
 }
 
-/// Tests the value computed for this replica through the ingress until a
-/// request reaches it, then lets the route answer values. Tests only while
-/// `serving` says the replica is in the endpoints, every `every`; says
-/// why it fails at the first failure and then every minute or so. Ends
-/// when the test passed or the route is gone.
-pub async fn verify_at_start(
+/// Keeps the route's test through the ingress: until it passes, every
+/// `every`; once it has passed, again every `again`, and a failure then
+/// clears it, so that the Hub goes back to setting no computed cookie
+/// (an upgrade of Traefik that changed its format is caught so). Tests
+/// only while `serving` says the replica is in the endpoints; says why it
+/// fails at the first failure and then every minute or so. Ends when the
+/// route is gone.
+pub async fn keep_verified(
     route: std::sync::Weak<TraefikRoute>,
     ingress: Arc<dyn Ingress>,
     cookie: String,
     serving: Arc<dyn Fn() -> bool + Send + Sync>,
     every: Duration,
+    again: Duration,
 ) {
     let mut failures: u32 = 0;
     loop {
         let Some(held) = route.upgrade() else {
             return;
         };
+        let mut wait = every;
         if serving() {
             match reaches(&held, ingress.as_ref(), &cookie, &held.own).await {
                 Ok(value) => {
-                    held.set_verified();
-                    tracing::info!(
-                        value = value.as_str(),
-                        "a request through the ingress with Traefik's cookie computed for this \
-                         replica reached it: the Hub now sets that cookie"
-                    );
-                    return;
-                }
-                Err(why) => {
-                    if failures.is_multiple_of(WARN_EVERY) {
-                        tracing::warn!(
-                            "Traefik's cookie computed for this replica did not reach it through \
-                             the ingress ({why}). Until it does, the Hub sets no such cookie: a \
-                             space on one node is answered with 503 at another replica, and a \
-                             draining replica sends no browser elsewhere"
+                    if !held.is_verified() {
+                        tracing::info!(
+                            value = value.as_str(),
+                            "a request through the ingress with Traefik's cookie computed for \
+                             this replica reached it: the Hub now sets that cookie"
                         );
                     }
-                    failures = failures.saturating_add(1);
+                    held.set_verified();
+                    failures = 0;
+                    wait = again;
+                }
+                Err(why) => {
+                    if held.is_verified() {
+                        held.clear_verified();
+                        tracing::warn!(
+                            "Traefik's cookie computed for this replica no longer reaches it \
+                             through the ingress ({why}). The Hub sets no such cookie until it \
+                             does again"
+                        );
+                        failures = 1;
+                    } else {
+                        if failures.is_multiple_of(WARN_EVERY) {
+                            tracing::warn!(
+                                "Traefik's cookie computed for this replica did not reach it \
+                                 through the ingress ({why}). Until it does, the Hub sets no \
+                                 such cookie: a space on one node is answered with 503 at \
+                                 another replica, and a draining replica sends no browser \
+                                 elsewhere"
+                            );
+                        }
+                        failures = failures.saturating_add(1);
+                    }
                 }
             }
         }
         drop(held);
-        tokio::time::sleep(every).await;
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -472,7 +563,7 @@ pub async fn check_lines(
         );
         return (lines, 1);
     }
-    let route = TraefikRoute::new(replicas, port, "", Arc::new(|| false));
+    let route = TraefikRoute::new(replicas, port, "", Arc::new(|| false), Arc::new(|_| None));
     for (name, _) in &active {
         match reaches(&route, ingress, cookie, name).await {
             Ok(value) => lines.push(format!(
@@ -515,23 +606,28 @@ pub fn start(app: &Arc<crate::state::App>) -> Option<Arc<TraefikRoute>> {
     let holding = Arc::clone(&app.holding);
     let draining: Arc<dyn Fn() -> bool + Send + Sync> =
         Arc::new(move || holding.member().is_some_and(|m| m.is_draining()));
+    let dispatcher = app.dispatcher.clone();
+    let one_node: Arc<dyn Fn(SpaceId) -> Option<bool> + Send + Sync> =
+        Arc::new(move |space| dispatcher.on_one_node(space));
     let route = Arc::new(TraefikRoute::new(
         replicas,
         config.server.listen.port(),
         own,
         draining,
+        one_node,
     ));
     let holding = Arc::clone(&app.holding);
     let serving: Arc<dyn Fn() -> bool + Send + Sync> =
         Arc::new(move || holding.member().is_some_and(|m| m.serving()));
     let ingress: Arc<dyn Ingress> = Arc::new(HttpIngress::new(crate::config::hub_origin(config)));
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        runtime.spawn(verify_at_start(
+        runtime.spawn(keep_verified(
             Arc::downgrade(&route),
             ingress,
             cookie,
             serving,
             VERIFY_EVERY,
+            VERIFY_AGAIN,
         ));
     }
     Some(route)
@@ -548,6 +644,8 @@ mod tests {
         pods: Mutex<Vec<(String, MemberPod, bool)>>,
         addresses: Mutex<HashMap<String, IpAddr>>,
         gets: AtomicUsize,
+        /// How often the members' rows were read.
+        reads: AtomicUsize,
     }
 
     fn pod(member: &str, uid: &str) -> MemberPod {
@@ -580,6 +678,7 @@ mod tests {
 
     impl Replicas for Stand {
         fn named<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Option<MemberPod>, String>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             let found = self
                 .pods
                 .lock()
@@ -592,6 +691,7 @@ mod tests {
         }
 
         fn active(&self) -> BoxFuture<'_, Result<Vec<(String, MemberPod)>, String>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             let found = self
                 .pods
                 .lock()
@@ -615,13 +715,16 @@ mod tests {
 
     /// Traefik as U-E10 saw it: a cookie whose value is the one computed
     /// for a replica's address reaches that replica; any other value is
-    /// balanced as no cookie, here to `fallback`. `format_changed` is a
-    /// Traefik whose format is not the one the Hub computes.
+    /// balanced as no cookie, here to `fallback`, and Traefik sets its
+    /// cookie. `format_changed` is a Traefik whose format is not the one
+    /// the Hub computes; `ignores` one that does not read the cookie at
+    /// all (stickiness off, or another cookie's name): it sets none.
     struct Traefik {
         replicas: Vec<(String, IpAddr)>,
         port: u16,
         fallback: String,
-        format_changed: bool,
+        format_changed: AtomicBool,
+        ignores: bool,
         asked: AtomicUsize,
     }
 
@@ -634,7 +737,8 @@ mod tests {
                     .collect(),
                 port: 8080,
                 fallback: fallback.to_owned(),
-                format_changed: false,
+                format_changed: AtomicBool::new(false),
+                ignores: false,
                 asked: AtomicUsize::new(0),
             }
         }
@@ -648,11 +752,19 @@ mod tests {
         ) -> BoxFuture<'a, Result<Reached, String>> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             assert_eq!(cookie, "openseat_lb");
+            if self.ignores {
+                let found = Reached {
+                    node: self.fallback.clone(),
+                    reassigned: false,
+                };
+                return Box::pin(async move { Ok(found) });
+            }
+            let changed = self.format_changed.load(Ordering::SeqCst);
             let matched = self
                 .replicas
                 .iter()
                 .find(|(_, address)| {
-                    let theirs = if self.format_changed {
+                    let theirs = if changed {
                         traefik::cookie_value(*address, self.port + 1)
                     } else {
                         traefik::cookie_value(*address, self.port)
@@ -677,12 +789,48 @@ mod tests {
     }
 
     fn route(stand: &Arc<Stand>, own: &str, draining: bool) -> Arc<TraefikRoute> {
+        route_with(stand, own, draining, Arc::new(|_| Some(false)))
+    }
+
+    fn route_with(
+        stand: &Arc<Stand>,
+        own: &str,
+        draining: bool,
+        one_node: Arc<dyn Fn(SpaceId) -> Option<bool> + Send + Sync>,
+    ) -> Arc<TraefikRoute> {
         Arc::new(TraefikRoute::new(
             stand.clone(),
             8080,
             own,
             Arc::new(move || draining),
+            one_node,
         ))
+    }
+
+    fn keep(
+        route: &Arc<TraefikRoute>,
+        traefik: Arc<Traefik>,
+        serving: bool,
+        again: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(keep_verified(
+            Arc::downgrade(route),
+            traefik,
+            "openseat_lb".to_owned(),
+            Arc::new(move || serving),
+            Duration::from_millis(1),
+            again,
+        ))
+    }
+
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
     }
 
     fn value(address: &str) -> String {
@@ -690,14 +838,9 @@ mod tests {
     }
 
     async fn verified(route: &Arc<TraefikRoute>, traefik: Arc<Traefik>) {
-        verify_at_start(
-            Arc::downgrade(route),
-            traefik,
-            "openseat_lb".to_owned(),
-            Arc::new(|| true),
-            Duration::from_millis(1),
-        )
-        .await;
+        let task = keep(route, traefik, true, Duration::from_secs(3600));
+        until("the test passes", || route.is_verified()).await;
+        task.abort();
     }
 
     #[tokio::test]
@@ -765,16 +908,10 @@ mod tests {
         // A Traefik whose format is not the Hub's: every computed cookie
         // is balanced as none, to hub-1. The test never passes, and no
         // value is used.
-        let mut changed = Traefik::new(&[("hub-0", "192.0.2.10")], "hub-1");
-        changed.format_changed = true;
+        let changed = Traefik::new(&[("hub-0", "192.0.2.10")], "hub-1");
+        changed.format_changed.store(true, Ordering::SeqCst);
         let changed = Arc::new(changed);
-        let task = tokio::spawn(verify_at_start(
-            Arc::downgrade(&route),
-            changed.clone(),
-            "openseat_lb".to_owned(),
-            Arc::new(|| true),
-            Duration::from_millis(1),
-        ));
+        let task = keep(&route, changed.clone(), true, Duration::from_secs(3600));
         tokio::time::timeout(Duration::from_secs(30), async {
             while changed.asked.load(Ordering::SeqCst) < 5 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -788,13 +925,7 @@ mod tests {
 
         // A replica that is not in the endpoints yet is not tested.
         let quiet = Arc::new(Traefik::new(&[("hub-0", "192.0.2.10")], "hub-1"));
-        let task = tokio::spawn(verify_at_start(
-            Arc::downgrade(&route),
-            quiet.clone(),
-            "openseat_lb".to_owned(),
-            Arc::new(|| false),
-            Duration::from_millis(1),
-        ));
+        let task = keep(&route, quiet.clone(), false, Duration::from_secs(3600));
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(quiet.asked.load(Ordering::SeqCst), 0);
         task.abort();
@@ -809,14 +940,16 @@ mod tests {
         let route = route(&stand, "hub-0", false);
         // Traefik's format changed, and it happens to balance the request
         // to hub-0: the answer names hub-0, and sets the cookie again.
-        let mut lucky = Traefik::new(&[("hub-0", "192.0.2.10")], "hub-0");
-        lucky.format_changed = true;
+        let lucky = Traefik::new(&[("hub-0", "192.0.2.10")], "hub-0");
+        lucky.format_changed.store(true, Ordering::SeqCst);
         let why = reaches(&route, &lucky, "openseat_lb", "hub-0")
             .await
             .unwrap_err();
-        assert!(why.contains("set again"), "{why}");
+        assert!(why.contains("set its cookie again"), "{why}");
 
-        /// An ingress that answers one replica, then another: balanced.
+        /// An ingress that reads the cookie (its control request is
+        /// answered with a new cookie), then answers one replica, then
+        /// another: balanced.
         struct Alternate(AtomicUsize);
         impl Ingress for Alternate {
             fn reached<'a>(
@@ -825,11 +958,11 @@ mod tests {
                 _: &'a str,
             ) -> BoxFuture<'a, Result<Reached, String>> {
                 let n = self.0.fetch_add(1, Ordering::SeqCst);
-                let node = if n == 0 { "hub-0" } else { "hub-1" }.to_owned();
+                let node = if n <= 1 { "hub-0" } else { "hub-1" }.to_owned();
                 Box::pin(async move {
                     Ok(Reached {
                         node,
-                        reassigned: false,
+                        reassigned: n == 0,
                     })
                 })
             }
@@ -839,14 +972,65 @@ mod tests {
             .await
             .unwrap_err();
         assert!(why.contains("reached `hub-1`"), "{why}");
-        assert_eq!(alternate.0.load(Ordering::SeqCst), 2);
+        assert_eq!(alternate.0.load(Ordering::SeqCst), 3);
 
         // Each of the requests of one test must reach the replica.
         let good = Traefik::new(&[("hub-0", "192.0.2.10")], "hub-1");
         reaches(&route, &good, "openseat_lb", "hub-0")
             .await
             .unwrap();
-        assert_eq!(good.asked.load(Ordering::SeqCst), TRIES);
+        // The control request, then each try.
+        assert_eq!(good.asked.load(Ordering::SeqCst), TRIES + 1);
+    }
+
+    #[tokio::test]
+    async fn an_ingress_that_ignores_the_cookie_never_passes_though_every_request_reaches_the_replica()
+     {
+        let stand = Stand::with(&[
+            ("hub-0", "u0", "192.0.2.10", true),
+            ("hub-1", "u1", "192.0.2.11", true),
+        ]);
+        let route = route(&stand, "hub-0", false);
+        // Stickiness off: every request is balanced, and this time each
+        // one reaches hub-0, and no cookie is set.
+        let mut ignoring = Traefik::new(&[("hub-0", "192.0.2.10")], "hub-0");
+        ignoring.ignores = true;
+        let why = reaches(&route, &ignoring, "openseat_lb", "hub-0")
+            .await
+            .unwrap_err();
+        assert!(
+            why.contains("names no replica") && why.contains("stickiness"),
+            "{why}"
+        );
+        // Only the control request was sent.
+        assert_eq!(ignoring.asked.load(Ordering::SeqCst), 1);
+        let (lines, problems) = check_lines(stand, 8080, &ignoring, "openseat_lb").await;
+        assert_eq!(problems, 2, "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn the_test_is_made_again_and_a_failure_goes_back_to_no_value() {
+        let stand = Stand::with(&[
+            ("hub-0", "u0", "192.0.2.10", true),
+            ("hub-1", "u1", "192.0.2.11", true),
+        ]);
+        let route = route(&stand, "hub-0", false);
+        let traefik = Arc::new(Traefik::new(
+            &[("hub-0", "192.0.2.10"), ("hub-1", "192.0.2.11")],
+            "hub-1",
+        ));
+        let task = keep(&route, traefik.clone(), true, Duration::from_millis(5));
+        until("the test passes", || route.is_verified()).await;
+        assert!(route.value_for("hub-1").await.is_some());
+        // Traefik is upgraded and its format changes: the next test fails,
+        // and no value is used any more.
+        traefik.format_changed.store(true, Ordering::SeqCst);
+        until("the failed test clears the route", || !route.is_verified()).await;
+        assert_eq!(route.value_for("hub-1").await, None);
+        // It passes again once the format is back.
+        traefik.format_changed.store(false, Ordering::SeqCst);
+        until("the test passes again", || route.is_verified()).await;
+        task.abort();
     }
 
     #[tokio::test]
@@ -866,17 +1050,24 @@ mod tests {
                 "hub-1",
             ))
         };
+        let space = SpaceId::new();
         let active = route(&stand, "hub-0", false);
         verified(&active, traefik()).await;
         // A replica that does not drain moves nothing.
-        assert_eq!(active.moving_new().await, None);
+        assert_eq!(active.moving_new(space).await, None);
 
         let draining = route(&stand, "hub-0", true);
         // Not before the test through the ingress.
-        assert_eq!(draining.moving_new().await, None);
+        assert_eq!(draining.moving_new(space).await, None);
         verified(&draining, traefik()).await;
-        let first = draining.moving_new().await.unwrap();
-        let second = draining.moving_new().await.unwrap();
+        let reads = stand.reads.load(Ordering::SeqCst);
+        let first = draining.moving_new(space).await.unwrap();
+        let second = draining.moving_new(space).await.unwrap();
+        // Many page requests read the members' rows once.
+        for _ in 0..20 {
+            draining.moving_new(space).await.unwrap();
+        }
+        assert_eq!(stand.reads.load(Ordering::SeqCst), reads + 2);
         assert_eq!(first.own, value("192.0.2.10"));
         let mut to = vec![first.to, second.to];
         to.sort();
@@ -892,7 +1083,24 @@ mod tests {
             Arc::new(Traefik::new(&[("hub-0", "192.0.2.10")], "hub-0")),
         )
         .await;
-        assert_eq!(route.moving_new().await, None);
+        assert_eq!(route.moving_new(space).await, None);
+
+        // A space kept on one node, or one this node has no spec of, is
+        // left to the slot: the holder serves it or sends the browser to
+        // itself.
+        let one = SpaceId::new();
+        let draining = route_with(
+            &stand,
+            "hub-0",
+            true,
+            Arc::new(move |asked| (asked != one).then_some(false).or(Some(true))),
+        );
+        verified(&draining, traefik()).await;
+        assert_eq!(draining.moving_new(one).await, None);
+        assert!(draining.moving_new(space).await.is_some());
+        let unknown = route_with(&stand, "hub-0", true, Arc::new(|_| None));
+        verified(&unknown, traefik()).await;
+        assert_eq!(unknown.moving_new(space).await, None);
     }
 
     #[tokio::test]
@@ -910,8 +1118,8 @@ mod tests {
         // A Traefik whose format is not the Hub's balances every computed
         // cookie as none, here to hub-0, and sets its own: both fail, also
         // hub-0, which the request reached by chance.
-        let mut changed = Traefik::new(&[("hub-0", "192.0.2.10")], "hub-0");
-        changed.format_changed = true;
+        let changed = Traefik::new(&[("hub-0", "192.0.2.10")], "hub-0");
+        changed.format_changed.store(true, Ordering::SeqCst);
         let (lines, problems) = check_lines(stand.clone(), 8080, &changed, "openseat_lb").await;
         assert_eq!(problems, 2, "{lines:?}");
         assert!(
@@ -920,7 +1128,7 @@ mod tests {
         );
         assert!(
             lines[1].starts_with("PROBLEM: replica `hub-1`")
-                && lines[1].contains("reached `hub-0`"),
+                && lines[1].contains("(to `hub-0`)"),
             "{lines:?}"
         );
 
