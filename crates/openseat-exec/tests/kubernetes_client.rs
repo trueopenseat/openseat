@@ -53,6 +53,16 @@ fn refusal(name: &str) -> Reply {
     )
 }
 
+/// The API's 404 for a pod of the name: the fixture's body, naming the
+/// pod that was asked for, as the real API does.
+fn no_pod(path: &str) -> Reply {
+    let name = path.rsplit('/').next().unwrap();
+    let Reply::Json(code, body) = refusal("no such pod, or no such namespace") else {
+        unreachable!()
+    };
+    Reply::Json(code, body.replace("openseat-pod-i-0001", name))
+}
+
 fn event(kind: &str, object: &Value) -> String {
     json!({"type": kind, "object": object}).to_string()
 }
@@ -289,7 +299,7 @@ async fn the_modelled_answers_go_through_the_cluster() {
         ("DELETE", "/api/v1/namespaces/openseat-content/pods/openseat-pod-i-0002") => {
             refusal("a delete whose UID is not the pod's")
         }
-        _ => refusal("no such pod, or no such namespace"),
+        (_, path) => no_pod(path),
     })
     .await;
     let cluster = cluster(&api);
@@ -1332,7 +1342,20 @@ async fn a_former_hub_pod_is_gone_only_on_the_apis_answer() {
             pod["metadata"].as_object_mut().unwrap().remove("uid");
             Reply::Json(200, pod.to_string())
         }
-        _ => refusal("no such pod, or no such namespace"),
+        // [L1] 404s that are not the API's word on the pod: a proxy's
+        // page, a Status about another kind, a Status about another pod.
+        "/api/v1/namespaces/openseat-hub/pods/openseat-5" => {
+            Reply::Json(404, "404 page not found".to_owned())
+        }
+        "/api/v1/namespaces/openseat-hub/pods/openseat-6" => Reply::Json(
+            404,
+            json!({"kind": "Status", "apiVersion": "v1", "status": "Failure",
+                   "message": "the server could not find the requested resource",
+                   "reason": "NotFound", "details": {}, "code": 404})
+            .to_string(),
+        ),
+        "/api/v1/namespaces/openseat-hub/pods/openseat-7" => no_pod("openseat-8"),
+        path => no_pod(path),
     })
     .await;
     let pods = KubeHubPods::new(config(&api));
@@ -1363,7 +1386,17 @@ async fn a_former_hub_pod_is_gone_only_on_the_apis_answer() {
         PodSeen::Gone
     );
     // A refusal, a connection cut, an answer without a UID: unknown.
-    for name in ["openseat-2", "openseat-3", "openseat-4"] {
+    // [L1] And a 404 is "gone" only as the API's `Status` that names
+    // this pod (reason `NotFound`, details of kind `pods`): a bare 404
+    // (a proxy's), one about no kind, one naming another pod: unknown.
+    for name in [
+        "openseat-2",
+        "openseat-3",
+        "openseat-4",
+        "openseat-5",
+        "openseat-6",
+        "openseat-7",
+    ] {
         assert!(
             matches!(
                 seen(&pods, &recorded(name, "uid-x")).await,
