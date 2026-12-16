@@ -16,8 +16,8 @@ See the status and the known limitations in the [README](./README.md).
   host. Each connection becomes a `hub_socket` stream on the agent's
   link, which the Hub opened; the agent opens no connection of its own
   and closes the application's after 10 seconds when no Hub carries it.
-  It carries at most 8 connections at once and ends each after 60
-  seconds; the Hub's own bounds of the socket apply on top.
+  It carries at most 8 connections at once (it closes a 9th) and ends
+  each after 60 seconds; the Hub's own bounds of the socket apply on top.
 - **The context is the link's, never the stream's.** The Hub serves the
   stream as the instance whose row the link was verified for; a header
   or anything else in the stream that names another instance changes

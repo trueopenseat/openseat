@@ -1290,7 +1290,8 @@ needs no change all the same:
     is not an instance's: a build, maintenance, check or probe pod, or a
     run's.
 *   **Bounds.** The agent carries at most 8 connections at once (the
-    9th waits for one to end) and ends a connection after 60 seconds;
+    9th is closed at once, and its log says so) and ends a connection
+    after 60 seconds, the wait for the Hub included;
     the Hub keeps its own bounds of the socket on top (8 connections a
     unit, 40 a space, 10 seconds for a request).
 *   **A Hub restarted.** The new Hub takes the streams of each instance
