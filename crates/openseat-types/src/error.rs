@@ -256,6 +256,7 @@ codes! {
     BackendStartInterrupted => "backend.start_interrupted", Some(503), Operator;
     BackendAuthorityRotated => "backend.authority_rotated", Some(503), Operator;
     BackendEpochAhead => "backend.epoch_ahead", Some(503), Operator;
+    BackendAgentUnbound => "backend.agent_unbound", Some(503), Operator;
     // A route of this API that a later piece builds (C125(8)).
     RequestNotBuilt => "request.not_built", Some(501), Hub;
     // Stage 5, milestone 5.2: the nodes of a cluster. The first three are
@@ -416,7 +417,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 183);
+        assert_eq!(seen.len(), 184);
     }
 
     #[test]
@@ -525,6 +526,7 @@ mod tests {
             (BackendStartInterrupted, Some(503)),
             (BackendAuthorityRotated, Some(503)),
             (BackendEpochAhead, Some(503)),
+            (BackendAgentUnbound, Some(503)),
         ] {
             assert_eq!(code.http_status(), status, "{code}");
             assert_eq!(code.fault(), Fault::Operator, "{code}");

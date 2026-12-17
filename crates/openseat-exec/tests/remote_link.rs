@@ -515,3 +515,213 @@ fn an_agents_text_is_cut_at_a_character_and_loses_its_control_characters() {
     }
     assert_eq!(brief("abc", 3), "abc");
 }
+
+// ----- the binding of first contact (C86, piece 6.4-C) ----------------------
+
+/// A party that answers at the agent's address with a certificate of its
+/// own (a relay or a routed network on the path, or an older agent): it
+/// completes a TLS 1.3 handshake as a server with `identity`, and counts
+/// the handshakes that completed and the bytes it read after them.
+struct Party {
+    addr: std::net::SocketAddr,
+    completed: Arc<std::sync::atomic::AtomicUsize>,
+    read: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn party(identity: openseat_agent::pki::AgentIdentity) -> Party {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let tls = rustls::ServerConfig::builder_with_provider(openseat_agent::pki::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![identity.cert.clone()], identity.private_key())
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let completed = Arc::new(AtomicUsize::new(0));
+    let read = Arc::new(AtomicUsize::new(0));
+    let (c, r) = (completed.clone(), read.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (acceptor, c, r) = (acceptor.clone(), c.clone(), r.clone());
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                while let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_secs(2), tls.read(&mut buf)).await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                    r.fetch_add(n, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    Party {
+        addr,
+        completed,
+        read,
+    }
+}
+
+impl Party {
+    /// Whether no handshake completed and nothing reached it: the Hub
+    /// abandoned the handshake before it sent anything.
+    fn got_nothing(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.completed.load(Ordering::SeqCst) == 0 && self.read.load(Ordering::SeqCst) == 0
+    }
+}
+
+fn first_contact(addr: std::net::SocketAddr, key: &AuthorityKey) -> LinkParams {
+    let identity = key
+        .issue(&HubCertSpec {
+            member: MEMBER.to_owned(),
+            installation: INSTALLATION.to_owned(),
+            life: Duration::from_secs(3600),
+        })
+        .unwrap();
+    let mut p = LinkParams::new(addr, Arc::new(identity), INSTANCE, 7);
+    p.nonce = Some(NONCE.to_owned());
+    p
+}
+
+/// [6.4-C] C86: a party on the path that shows the instance's name and
+/// the real agent's binding (which it saw in the agent's certificate) with
+/// a key of its own is refused in the certificate check: the binding is
+/// of another key. So is one that binds a value it guessed to its own key.
+/// Neither completes the handshake, so nothing, `env` least of all, is
+/// sent to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_party_on_the_path_without_the_agents_key_and_value_is_refused_before_anything_is_sent() {
+    use openseat_agent::pki::{
+        AgentIdentity, URI_BINDING, ValueName, binding, cert_info, value_name,
+    };
+    let authority = AuthorityKey::generate("test authority").unwrap();
+    let real = AgentIdentity::generate(INSTANCE, NONCE).unwrap();
+    let info = cert_info(real.cert.as_ref()).unwrap();
+    let ValueName::Binding(seen) = value_name(&info) else {
+        panic!("the agent binds")
+    };
+    let seen = seen.to_owned();
+    let copied =
+        AgentIdentity::generate_with(INSTANCE, |_| vec![format!("{URI_BINDING}{seen}")]).unwrap();
+    let guessed = AgentIdentity::generate_with(INSTANCE, |spki| {
+        vec![format!(
+            "{URI_BINDING}{}",
+            binding("a-guess", INSTANCE, spki)
+        )]
+    })
+    .unwrap();
+    let other_instance = AgentIdentity::generate_with(INSTANCE, |spki| {
+        vec![format!("{URI_BINDING}{}", binding(NONCE, "another", spki))]
+    })
+    .unwrap();
+    let none = AgentIdentity::generate_with(INSTANCE, |_| Vec::new()).unwrap();
+    for (name, identity) in [
+        ("the agent's binding on another key", copied),
+        ("a guessed value bound to its own key", guessed),
+        ("a binding for another instance", other_instance),
+        ("no binding at all", none),
+    ] {
+        let p = party(identity).await;
+        match AgentLink::connect(first_contact(p.addr, &authority)).await {
+            Err(LinkError::Identity(m)) => {
+                assert!(!m.contains(NONCE) && !m.contains(&seen), "{name}: {m}");
+            }
+            other => panic!("{name}: not refused as another agent: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(p.got_nothing(), "{name}");
+    }
+    // The real agent's own certificate is accepted in the check: the
+    // handshake completes (this party then says nothing, so no `report`).
+    let p = party(real).await;
+    let mut params = first_contact(p.addr, &authority);
+    params.hello_timeout = Duration::from_millis(500);
+    if let Err(LinkError::Identity(m) | LinkError::Unbound(m)) = AgentLink::connect(params).await {
+        panic!("refused: {m}");
+    }
+    until("the handshake completed", || {
+        p.completed.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+}
+
+/// [6.4-C] C86: an agent built before 6.4-C shows the one-time value
+/// itself and no binding. Where the connection does not accept one (a Hub
+/// outside the cluster, or a pod made since the binding) it is named as
+/// such, `Unbound`, in the certificate check, before anything is sent, and
+/// also when its fingerprint is pinned. Where it is accepted (inside, a
+/// pod made before), the value is compared as before, and another value is
+/// another agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_agent_is_named_in_the_certificate_check_and_accepted_only_where_allowed() {
+    use openseat_agent::pki::{AgentIdentity, URI_NONCE, fingerprint};
+    let authority = AuthorityKey::generate("test authority").unwrap();
+    let older =
+        || AgentIdentity::generate_with(INSTANCE, |_| vec![format!("{URI_NONCE}{NONCE}")]).unwrap();
+    // Refused, first contact.
+    let p = party(older()).await;
+    match AgentLink::connect(first_contact(p.addr, &authority)).await {
+        Err(LinkError::Unbound(m)) => {
+            assert!(m.contains("6.4-C") && !m.contains(NONCE), "{m}")
+        }
+        other => panic!("not named as an older agent: {other:?}"),
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(p.got_nothing());
+    // Refused, pinned.
+    let identity = older();
+    let pin = fingerprint(identity.cert.as_ref());
+    let p = party(identity).await;
+    let mut params = first_contact(p.addr, &authority);
+    params.nonce = None;
+    params.pin = Some(pin.clone());
+    assert!(matches!(
+        AgentLink::connect(params).await,
+        Err(LinkError::Unbound(_))
+    ));
+    assert!(p.got_nothing());
+    // Accepted where allowed, first contact and pinned: the handshake
+    // completes.
+    for pinned in [false, true] {
+        let identity = older();
+        let pin = fingerprint(identity.cert.as_ref());
+        let p = party(identity).await;
+        let mut params = first_contact(p.addr, &authority);
+        params.accept_unbound = true;
+        params.hello_timeout = Duration::from_millis(500);
+        if pinned {
+            params.nonce = None;
+            params.pin = Some(pin);
+        }
+        if let Err(LinkError::Identity(m) | LinkError::Unbound(m)) =
+            AgentLink::connect(params).await
+        {
+            panic!("refused: {m}");
+        }
+        until("the handshake completed", || {
+            p.completed.load(std::sync::atomic::Ordering::SeqCst) == 1
+        })
+        .await;
+    }
+    // Where allowed, another value is another agent.
+    let p = party(older()).await;
+    let mut params = first_contact(p.addr, &authority);
+    params.accept_unbound = true;
+    params.nonce = Some("another-value".to_owned());
+    assert!(matches!(
+        AgentLink::connect(params).await,
+        Err(LinkError::Identity(_))
+    ));
+    assert!(p.got_nothing());
+}

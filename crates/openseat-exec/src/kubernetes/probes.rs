@@ -879,6 +879,12 @@ impl PodRunner {
                         LinkError::Identity(m) => {
                             Some((reason::POD_MUTATED, format!("the agent: {m}")))
                         }
+                        // C86: the agent's image is older than the
+                        // binding, which every new pod needs; `check`
+                        // names it.
+                        LinkError::Unbound(m) => {
+                            Some((reason::AGENT_UNBOUND, format!("the agent: {m}")))
+                        }
                         LinkError::Agent { code, message, .. } => Some((
                             reason::RUNTIME_UNAVAILABLE,
                             format!("the agent answered {code}: {message}"),

@@ -61,6 +61,11 @@ pub mod reason {
     /// its row's holder has, and the Hub cannot go above it (C32). Whoever
     /// showed it that epoch was not a holder the database knows.
     pub const EPOCH_AHEAD: &str = "backend.epoch_ahead";
+    /// Not in the table of §6: the agent's certificate carries its
+    /// one-time value and no binding (an agent built before 6.4-C), where
+    /// none may (C86): from outside the cluster, or for a pod made since
+    /// the binding. The pod is deleted before anything secret is sent.
+    pub const AGENT_UNBOUND: &str = "backend.agent_unbound";
     /// A stop that was asked and done.
     pub const STOPPED: &str = "stopped";
 
@@ -217,6 +222,11 @@ pub struct RemoteConfig {
     /// a start's error name no path beneath it (C39): the path is in the
     /// Hub's log. `None` for a kind without a volume.
     pub volume_root: Option<PathBuf>,
+    /// Whether this Hub runs outside the cluster (C82): it then accepts
+    /// no agent built before 6.4-C, whose certificate carries its one-time
+    /// value and no binding, whatever its pod's age (C86). Set from the
+    /// entry's `api_server` (piece 6.4-B).
+    pub outside: bool,
 }
 
 /// What a start knows of the sweep of pods without a row before it has
@@ -362,6 +372,7 @@ impl RemoteConfig {
             sweep_orphans: false,
             sweep_start: SweepStart::default(),
             volume_root: None,
+            outside: false,
         }
     }
 }
@@ -501,6 +512,7 @@ pub fn reason_code(why: &str) -> ErrorCode {
         reason::START_INTERRUPTED => ErrorCode::BackendStartInterrupted,
         reason::AUTHORITY_ROTATED => ErrorCode::BackendAuthorityRotated,
         reason::EPOCH_AHEAD => ErrorCode::BackendEpochAhead,
+        reason::AGENT_UNBOUND => ErrorCode::BackendAgentUnbound,
         _ => ErrorCode::BackendRuntimeUnavailable,
     }
 }
@@ -523,6 +535,7 @@ pub fn reason_of(code: ErrorCode) -> Option<&'static str> {
         ErrorCode::BackendStartInterrupted => reason::START_INTERRUPTED,
         ErrorCode::BackendAuthorityRotated => reason::AUTHORITY_ROTATED,
         ErrorCode::BackendEpochAhead => reason::EPOCH_AHEAD,
+        ErrorCode::BackendAgentUnbound => reason::AGENT_UNBOUND,
         _ => return None,
     })
 }
@@ -627,10 +640,33 @@ pub fn offers_hub_socket(report: &Msg) -> bool {
     report.get("hub_socket").and_then(Value::as_bool) == Some(true)
 }
 
+/// Whether the agent of `row`'s pod may be one built before 6.4-C, whose
+/// certificate carries its one-time value and no binding (C86): only for a
+/// Hub inside the cluster (`outside` false), and only for a pod whose
+/// record says it was made before the binding ([`Sent::binds`] absent).
+/// A row whose record cannot be read is held to the binding: it is not
+/// accepted either way (C68 (1)).
+pub fn accepts_unbound(outside: bool, row: &RemoteInstance) -> bool {
+    /// The one field read; the rest of the record is skipped.
+    #[derive(serde::Deserialize)]
+    struct Binds {
+        #[serde(default)]
+        binds: bool,
+    }
+    if outside {
+        return false;
+    }
+    match row.sent_pod.as_deref().map(serde_json::from_str::<Binds>) {
+        Some(Ok(record)) => !record.binds,
+        Some(Err(_)) | None => false,
+    }
+}
+
 /// What a connection to the agent of `row`'s pod is made with, shown
 /// `identity`: the pod's address, the fingerprint it is pinned to or the
 /// one-time value of its first connection, the holder's epoch, and the
-/// types of streams its agent may open ([`stream_types_of`]).
+/// types of streams its agent may open ([`stream_types_of`]). An agent
+/// without a binding is not accepted; [`accepts_unbound`] says where it is.
 pub fn link_params(
     row: &RemoteInstance,
     identity: Arc<super::authority::HubIdentity>,
@@ -1319,7 +1355,9 @@ impl Shared {
             .creds
             .issue()
             .map_err(|e| LinkError::Protocol(e.to_string()))?;
-        link_params(row, identity)
+        let mut p = link_params(row, identity)?;
+        p.accept_unbound = accepts_unbound(self.cfg.outside, row);
+        Ok(p)
     }
 
     /// One attempt to connect, with what follows an accepted connection.
@@ -1472,6 +1510,13 @@ impl Shared {
                 }
             }
             Err(e) => match &e {
+                // C86: an agent built before 6.4-C where none may be: the
+                // pod is deleted, and nothing was sent to it.
+                LinkError::Unbound(_) => {
+                    self.fail(row, &why(reason::AGENT_UNBOUND, e.to_string()))
+                        .await;
+                    Err(Stop::Fatal)
+                }
                 LinkError::Identity(_) if row.cert_fingerprint.is_some() => {
                     // The pinned fingerprint is not the one shown: the pod
                     // is not the one the Hub began with (C65 (9)).
@@ -2559,9 +2604,12 @@ impl Remote {
         // whatever happens after the create call, this Hub and any other
         // compare the pod with what was sent and not with a pod planned
         // again (C28).
+        // Its agent binds its one-time value to its key (C86): an agent
+        // built before 6.4-C is refused for it, inside the cluster too.
         let planned = sh.cluster.planned(&plan).map(|pod| Sent {
             pod,
             expected: plan.expected.clone(),
+            binds: true,
         });
         // What the row keeps of it. A record that cannot be written, or
         // is larger than a row holds, ends the start here: nothing is
@@ -2819,6 +2867,9 @@ impl Remote {
                     return Err(sh
                         .abort(&row, reason::POD_MUTATED, &format!("the agent: {m}"))
                         .await);
+                }
+                Err(e @ LinkError::Unbound(_)) => {
+                    return Err(sh.abort(&row, reason::AGENT_UNBOUND, &e.to_string()).await);
                 }
                 Err(LinkError::Agent { code, message, .. }) => {
                     let detail = format!("the agent answered {code}: {message}");

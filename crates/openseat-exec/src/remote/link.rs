@@ -10,7 +10,10 @@
 use super::authority::HubIdentity;
 use crate::backend::{BoxStream, boxed};
 use openseat_agent::mux::{self, Control, MuxStream};
-use openseat_agent::pki::{URI_INSTANCE, URI_NONCE, cert_info, fingerprint, provider};
+use openseat_agent::pki::{
+    URI_INSTANCE, ValueName, binding_holds, cert_info, fingerprint, provider, same_value,
+    value_name,
+};
 use openseat_agent::proto::{self, ProtoError};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -40,9 +43,18 @@ pub struct LinkParams {
     pub addr: SocketAddr,
     pub identity: Arc<HubIdentity>,
     pub instance: String,
-    /// The one-time value the agent's certificate must carry: given until
-    /// the fingerprint is recorded.
+    /// The one-time value the agent's certificate must be bound to (C86):
+    /// given until the fingerprint is recorded. The certificate carries
+    /// the binding of this value to its own key, never the value; the
+    /// Hub has the value from its own record of the pod and checks the
+    /// binding against the key presented ([`openseat_agent::pki::binding`]).
     pub nonce: Option<String>,
+    /// Whether an agent built before 6.4-C, whose certificate carries the
+    /// value itself and no binding, is accepted (C86): only by a Hub
+    /// inside the cluster, for a pod made before the binding. `false`
+    /// refuses it in the certificate check with [`LinkError::Unbound`],
+    /// before anything is sent.
+    pub accept_unbound: bool,
     /// The fingerprint recorded at first contact; the only certificate
     /// accepted after it (§4).
     pub pin: Option<String>,
@@ -68,6 +80,7 @@ impl LinkParams {
             identity,
             instance: instance.to_owned(),
             nonce: None,
+            accept_unbound: false,
             pin: None,
             epoch,
             connect_timeout: Duration::from_secs(5),
@@ -97,6 +110,10 @@ pub enum LinkError {
     /// instance, another one-time value, or not the pinned fingerprint. A
     /// changed fingerprint is fatal (C65 (9)).
     Identity(String),
+    /// The agent's certificate carries the one-time value and no binding:
+    /// an agent built before 6.4-C, where the connection does not accept
+    /// one (C86, `backend.agent_unbound`). Nothing was sent to it.
+    Unbound(String),
     /// The agent spoke out of turn or out of the protocol.
     Protocol(String),
     /// The connection ended.
@@ -114,6 +131,7 @@ impl std::fmt::Display for LinkError {
                 write!(f, "the agent answered {code}: {message}")
             }
             LinkError::Identity(m) => write!(f, "the agent is not the one expected: {m}"),
+            LinkError::Unbound(m) => write!(f, "the agent is older than this Hub allows: {m}"),
             LinkError::Protocol(m) => write!(f, "the agent broke the protocol: {m}"),
             LinkError::Closed => f.write_str("the connection to the agent ended"),
             LinkError::Timeout => f.write_str("the agent did not answer in time"),
@@ -127,16 +145,28 @@ impl std::error::Error for LinkError {}
 struct AgentVerifier {
     instance: String,
     nonce: Option<String>,
+    accept_unbound: bool,
     pin: Option<String>,
     seen: Mutex<Option<String>>,
-    rejected: Mutex<Option<String>>,
+    rejected: Mutex<Option<LinkError>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
+/// What an older agent is told it lacks: the release that binds.
+const UNBOUND: &str = "its certificate carries the one-time value and no binding: an agent \
+                       built before 6.4-C; set an `agent_image` of 6.4-C or later";
+
 impl AgentVerifier {
+    /// Refuses the certificate. `why` names what was wrong and never a
+    /// value: neither the one-time value nor a binding is in it.
     fn reject(&self, why: &str) -> Result<ServerCertVerified, rustls::Error> {
-        *self.rejected.lock().unwrap_or_else(|e| e.into_inner()) = Some(why.to_owned());
-        Err(rustls::Error::General(why.to_owned()))
+        self.refuse(LinkError::Identity(why.to_owned()))
+    }
+
+    fn refuse(&self, e: LinkError) -> Result<ServerCertVerified, rustls::Error> {
+        let text = e.to_string();
+        *self.rejected.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+        Err(rustls::Error::General(text))
     }
 }
 
@@ -156,16 +186,37 @@ impl ServerCertVerifier for AgentVerifier {
         if info.one(URI_INSTANCE) != Some(self.instance.as_str()) {
             return self.reject("the certificate names another instance");
         }
-        if let Some(n) = &self.nonce
-            && info.one(URI_NONCE) != Some(n.as_str())
-        {
-            return self.reject("the certificate carries another one-time value");
-        }
         let fp = fingerprint(end_entity.as_ref());
         if let Some(p) = &self.pin
             && *p != fp
         {
             return self.reject("the certificate is not the pinned one");
+        }
+        // C86. An older agent is recognised here, before anything is
+        // sent, also when its fingerprint is pinned: one that may not be
+        // accepted is refused whatever else it shows.
+        match value_name(&info) {
+            ValueName::Older(_) if !self.accept_unbound => {
+                return self.refuse(LinkError::Unbound(UNBOUND.to_owned()));
+            }
+            ValueName::Ambiguous => {
+                return self.reject("the certificate names its one-time value more than once");
+            }
+            _ => {}
+        }
+        // At first contact: the binding of the value to the key presented,
+        // compared in constant time. A party on the path sees only the
+        // binding of the real agent's key, and cannot make one for its own
+        // key without the value.
+        if let Some(n) = &self.nonce {
+            let holds = match value_name(&info) {
+                ValueName::Binding(b) => binding_holds(n, &self.instance, &info.spki, b),
+                ValueName::Older(v) => same_value(n, v),
+                ValueName::Missing | ValueName::Ambiguous => false,
+            };
+            if !holds {
+                return self.reject("the certificate does not bind the one-time value to its key");
+            }
         }
         *self.seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(fp);
         Ok(ServerCertVerified::assertion())
@@ -530,6 +581,7 @@ impl AgentLink {
         let verifier = Arc::new(AgentVerifier {
             instance: p.instance.clone(),
             nonce: p.nonce.clone(),
+            accept_unbound: p.accept_unbound,
             pin: p.pin.clone(),
             seen: Mutex::new(None),
             rejected: Mutex::new(None),
@@ -559,7 +611,7 @@ impl AgentLink {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
                 return Err(match rejected(&verifier) {
-                    Some(why) => LinkError::Identity(why),
+                    Some(why) => why,
                     None => LinkError::Refused(e.to_string()),
                 });
             }
@@ -594,7 +646,7 @@ impl AgentLink {
             Err(_) => return Err(LinkError::Timeout),
             Ok(Err(ProtoError::Eof)) => {
                 return Err(match rejected(&verifier) {
-                    Some(why) => LinkError::Identity(why),
+                    Some(why) => why,
                     None => LinkError::Refused("the agent closed the connection".into()),
                 });
             }
