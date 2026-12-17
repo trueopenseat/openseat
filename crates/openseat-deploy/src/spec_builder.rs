@@ -575,6 +575,9 @@ pub fn install_runtime_scripts(content_type: &str, env_dir: &Path) -> Result<()>
     if scripts.iter().all(up_to_date) {
         return Ok(());
     }
+    // The gate of `hub.lock` (C89): nothing is written into an
+    // environment while it is shut.
+    openseat_types::shared::files::gate().map_err(failed)?;
     fs::create_dir_all(env_dir).map_err(failed)?;
     let env_mode = mode_of(env_dir).map_err(failed)?;
     fs::set_permissions(env_dir, fs::Permissions::from_mode(env_mode | 0o200)).map_err(failed)?;

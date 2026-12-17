@@ -488,7 +488,25 @@ impl KubernetesBackend {
         cfg.volume_root = Some(layout.data_dir().to_owned());
         let for_logs = layout.clone();
         let cluster: Arc<dyn Cluster> = on.cluster.clone();
-        let examiner = super::protect::Examiner::on_cluster(&on, &layout, &creds, &cfg);
+        let examiner_cfg = cfg.clone();
+        let remote = Remote::new(
+            cfg,
+            cluster,
+            records,
+            holders.clone(),
+            creds.clone(),
+            move |id| log_dir(&for_logs, id).join(openseat_agent::logs::LOG_NAME),
+        );
+        // The probe and check pods are made and deleted through the machine's
+        // cluster, which stands down with it (C96 (2)): every create and
+        // delete on this backend is covered, not only an instance's.
+        let examiner = super::protect::Examiner::on_cluster(
+            &on,
+            remote.cluster().clone(),
+            &layout,
+            &creds,
+            &examiner_cfg,
+        );
         // One store of the claims of `build_uids` for builds and checks.
         let mut work = super::tasks::Work::new(
             crate::env::BuildSettings::default(),
@@ -503,9 +521,6 @@ impl KubernetesBackend {
         if !observe {
             examiner.claims().keeps_lock();
         }
-        let remote = Remote::new(cfg, cluster, records, holders, creds, move |id| {
-            log_dir(&for_logs, id).join(openseat_agent::logs::LOG_NAME)
-        });
         Self {
             relays: HubSocketRelays::new(remote.streams()),
             remote,

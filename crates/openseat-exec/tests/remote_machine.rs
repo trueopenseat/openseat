@@ -3020,3 +3020,205 @@ async fn a_reconnection_to_a_pod_that_never_names_its_image_ends() {
     );
     assert!(f.cluster.pods().is_empty(), "the pod is deleted");
 }
+
+// ----- standing down where copies of the database can exist (6.4-D, C96) -----
+
+/// `agent.epoch_lower` for a row this Hub holds, on a Hub outside the
+/// cluster or one whose `hub.lock` is exclusive: another copy of the
+/// database may have shown the agent its epoch. The Hub stands down: it
+/// raises no epoch, ends nothing and deletes nothing, the instance is
+/// unknown to it, it makes and deletes no pod on the backend any more,
+/// and says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_saw_a_higher_epoch_makes_a_hub_that_may_have_a_copy_stand_down() {
+    let f = fixture!();
+    let b = f.backend_with(|c| {
+        c.backoff_base = Duration::from_millis(50);
+        c.backoff_max = Duration::from_millis(200);
+        c.reconcile_every = Duration::from_millis(100);
+        c.stand_down = true;
+    });
+    let i = started(&f, &b).await;
+    let id = i.instance_id.clone();
+    let before = row_of(&f, &id);
+    assert_eq!(b.remote().stood_down(), None);
+    // Another copy's Hub shows the agent an epoch a minute ahead: the
+    // agent drops this Hub's connection and refuses its epoch.
+    let row = row_of(&f, &id);
+    let identity = Arc::new(
+        f.authorities
+            .get()
+            .signing()
+            .issue(&HubCertSpec {
+                member: "another-copy".to_owned(),
+                installation: INSTALLATION.to_owned(),
+                life: Duration::from_secs(3600),
+            })
+            .unwrap(),
+    );
+    let mut p = LinkParams::new(
+        row.address.as_deref().unwrap().parse().unwrap(),
+        identity,
+        id.as_str(),
+        before.owner_epoch as u64 + 60_000,
+    );
+    p.pin = row.cert_fingerprint.clone();
+    let other = AgentLink::connect(p).await.expect("accepted");
+    until(Duration::from_secs(10), "stood down", || async {
+        b.remote().stood_down().is_some()
+    })
+    .await;
+    // Some time for anything it would still do.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let after = row_of(&f, &id);
+    assert_eq!(after.owner_epoch, before.owner_epoch, "no epoch was raised");
+    assert_eq!(after.member_id, before.member_id);
+    assert_eq!(after.state, before.state, "nothing was ended: {after:?}");
+    assert_eq!(after.reason, None);
+    assert_eq!(f.cluster.pods().len(), 1, "the pod was not deleted");
+    let st = b.remote().link_status(&id).unwrap();
+    assert!(st.superseded && !st.connected, "{st:?}");
+    let why = b.remote().stood_down().unwrap();
+    assert!(
+        why.contains("another Hub has spoken to pods of this installation with a higher epoch"),
+        "{why}"
+    );
+    // Creates and deletes on the backend stop: a new instance is refused
+    // before any row is written, and a stop deletes no pod.
+    let rows = f.records.rows().len();
+    let refused = b.start(f.harness.spec(&[])).await.unwrap_err();
+    assert!(refused.message.contains("stood down"), "{refused:?}");
+    assert_eq!(f.records.rows().len(), rows);
+    assert_eq!(f.cluster.pods().len(), 1);
+    let _ = b.stop(&i, Duration::from_millis(100)).await;
+    assert_eq!(
+        f.cluster.pods().len(),
+        1,
+        "the pod is left to the other Hub"
+    );
+    drop(other);
+    f.cluster.vanish(&pod_name(id.as_str()));
+}
+
+/// The gate of `hub.lock` (C89) before `env` and `stop`: once the last
+/// confirmation that succeeded was issued 20 s ago, no environment is
+/// handed over and no stop is asked. A start then ends without its
+/// environment; a stop does nothing and is asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_environment_and_no_stop_go_to_an_agent_while_the_gate_is_shut() {
+    let at = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let read = Arc::clone(&at);
+    let fence = openseat_types::fence::Fence::new(
+        "hub.lock",
+        Arc::new(move || Duration::from_millis(read.load(Ordering::SeqCst))),
+    );
+    fence.confirmed(fence.now());
+    let f = fixture!();
+    let gate = fence.clone();
+    let b = f.backend_with(move |c| c.fence = Some(gate));
+    let i = started(&f, &b).await;
+    let id = i.instance_id.clone();
+    // The gate shuts.
+    at.fetch_add(20_000, Ordering::SeqCst);
+    let refused = b.stop(&i, Duration::from_secs(1)).await.unwrap_err();
+    assert!(refused.message.contains("hub.lock"), "{refused:?}");
+    assert_eq!(f.cluster.pods().len(), 1, "nothing of the stop was done");
+    assert!(
+        b.probe(&i, &ready_check()).await.passed(),
+        "the workload runs"
+    );
+    let refused = b.start(f.harness.spec(&[])).await.unwrap_err();
+    assert!(refused.message.contains("hub.lock"), "{refused:?}");
+    let second = f
+        .records
+        .rows()
+        .into_iter()
+        .find(|r| r.id != id)
+        .expect("the second start's row");
+    assert_eq!(second.state, RemoteState::Closed);
+    assert_eq!(second.reason.as_deref(), Some(reason::RUNTIME_UNAVAILABLE));
+    // Confirmed again: the stop is asked and done.
+    fence.confirmed(fence.now());
+    b.stop(&i, Duration::from_secs(1)).await.unwrap();
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// C89: the gate is asked again right before the `stop` is written, after
+/// the wait for the connection that the machine makes before it. Here the
+/// gate is open when the stop begins and shut when its bytes would be
+/// written: the stop is not sent, and is asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_is_not_written_when_the_gate_shut_while_it_waited_for_the_connection() {
+    use std::sync::atomic::AtomicI64;
+    // Reads of the clock that still say the gate is open.
+    let open_reads = Arc::new(AtomicI64::new(i64::MAX / 2));
+    let reads = Arc::clone(&open_reads);
+    let fence = openseat_types::fence::Fence::new(
+        "hub.lock",
+        Arc::new(move || {
+            let left = reads.fetch_sub(1, Ordering::SeqCst);
+            Duration::from_millis(if left > 0 { 1_000_000 } else { 1_020_000 })
+        }),
+    );
+    fence.confirmed(fence.now());
+    let f = fixture!();
+    let gate = fence.clone();
+    let b = f.backend_with(move |c| c.fence = Some(gate));
+    let i = started(&f, &b).await;
+    // One more read says open (the check at the start of the stop); the
+    // next, right before the write, says shut.
+    open_reads.store(1, Ordering::SeqCst);
+    let refused = b.stop(&i, Duration::from_secs(1)).await.unwrap_err();
+    assert!(
+        refused.message.contains("nothing was sent to the agent"),
+        "{refused:?}"
+    );
+    assert_eq!(f.cluster.pods().len(), 1, "nothing of the stop was done");
+    assert!(
+        b.probe(&i, &ready_check()).await.passed(),
+        "the workload runs: the agent was not asked to stop it"
+    );
+    open_reads.store(i64::MAX / 2, Ordering::SeqCst);
+    b.stop(&i, Duration::from_secs(1)).await.unwrap();
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// C89: no authority is given to an agent (`trust_add`), and none taken
+/// from it, while the gate of `hub.lock` is shut: the first step of a
+/// rotation answers that the agent did not answer, and the row says what
+/// the agent still trusts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_authority_is_given_to_an_agent_while_the_gate_is_shut() {
+    let at = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let read = Arc::clone(&at);
+    let fence = openseat_types::fence::Fence::new(
+        "hub.lock",
+        Arc::new(move || Duration::from_millis(read.load(Ordering::SeqCst))),
+    );
+    fence.confirmed(fence.now());
+    let f = fixture!();
+    let gate = fence.clone();
+    let b = f.backend_with(move |c| {
+        c.request_timeout = Duration::from_millis(500);
+        c.reconcile_every = Duration::from_millis(100);
+        c.fence = Some(gate);
+    });
+    let i = started(&f, &b).await;
+    let before = row_of(&f, &i.instance_id).trusted;
+    let store = MemStore::default();
+    let rot = Rotation {
+        remote: b.remote(),
+        store: &store,
+        wait: Duration::from_millis(500),
+    };
+    at.fetch_add(20_000, Ordering::SeqCst);
+    let shut = rot.step1().await.expect("step 1 answers");
+    assert!(shut.confirmed.is_empty(), "{shut:?}");
+    assert_eq!(shut.unanswered, vec![i.instance_id.clone()], "{shut:?}");
+    assert_eq!(row_of(&f, &i.instance_id).trusted, before);
+    // Confirmed again, the same step reaches the agent.
+    fence.confirmed(fence.now());
+    let done = rot.step1().await.expect("step 1");
+    assert_eq!(done.confirmed, vec![i.instance_id.clone()], "{done:?}");
+    assert_eq!(row_of(&f, &i.instance_id).trusted.len(), before.len() + 1);
+}

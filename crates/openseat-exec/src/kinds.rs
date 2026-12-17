@@ -51,6 +51,14 @@ pub struct RemoteParts {
     /// and probe pods. `None`: the cluster itself, as in every Hub. A
     /// test of `check` gives a stand-in, as with `api`.
     pub examine: Option<Examine>,
+    /// The gate of the Hub's `hub.lock` (stage 6, C89): the cluster's API
+    /// asks it before every request that changes something, and the
+    /// machine before `env` and `stop`. `None` in a program that holds
+    /// no lock (`check`, the commands).
+    pub fence: Option<openseat_types::fence::Fence>,
+    /// Whether the machine stands down on `agent.epoch_lower` for a row
+    /// it holds (C96 (2)): where the Hub's `hub.lock` is exclusive.
+    pub stand_down: bool,
 }
 
 /// A stand-in for what examines a backend of pods: the facts beside the
@@ -210,7 +218,7 @@ pub fn remote_cluster(
         return Ok(None);
     }
     let cluster: Arc<dyn crate::remote::cluster::Cluster> =
-        kube_cluster(entry, layout, keys_dir, api)?;
+        kube_cluster(entry, layout, keys_dir, api, None)?;
     Ok(Some(cluster))
 }
 
@@ -226,6 +234,7 @@ fn kube_cluster(
     layout: &Layout,
     keys_dir: &std::path::Path,
     api: Option<&crate::kubernetes::ApiConfig>,
+    fence: Option<openseat_types::fence::Fence>,
 ) -> Result<Arc<crate::kubernetes::KubeCluster>, String> {
     use crate::kubernetes::{ApiClient, ApiConfig, KubeCluster, kind};
     let name = &entry.name;
@@ -256,7 +265,7 @@ fn kube_cluster(
             .map_err(|why| format!("the backend `{name}`: {why}"))?;
     }
     Ok(Arc::new(KubeCluster::new(
-        Arc::new(ApiClient::new(api)),
+        Arc::new(ApiClient::new(api).with_fence(fence)),
         settings,
     )))
 }
@@ -393,7 +402,13 @@ fn kubernetes(
              needs the Hub's database and its agent authority"
         ));
     };
-    let cluster = kube_cluster(entry, layout, &config.server.keys_dir, parts.api.as_ref())?;
+    let cluster = kube_cluster(
+        entry,
+        layout,
+        &config.server.keys_dir,
+        parts.api.as_ref(),
+        parts.fence.clone(),
+    )?;
     let mut cfg = RemoteConfig::new(
         name,
         &parts.installation,
@@ -413,6 +428,8 @@ fn kubernetes(
             .as_millis(),
     );
     cfg.sweep_start = parts.sweeps.get(name).cloned().unwrap_or_default();
+    cfg.fence = parts.fence.clone();
+    cfg.stand_down = parts.stand_down;
     // Counted from the rows of every Hub process (C37). A `kubernetes`
     // entry requires both limits; one without them counts here nothing,
     // as its own budget does not either.
@@ -824,6 +841,8 @@ mod tests {
             rooms: crate::kubernetes::tasks::PodRooms::default(),
             hub_sockets: crate::remote::hub_socket::HubSocketEntry::default(),
             examine: None,
+            fence: None,
+            stand_down: false,
         }
     }
 
@@ -958,7 +977,7 @@ mod tests {
         // Wherever the test runs, in a pod or not: the entry's API is used.
         let backend = make_with(&parts).unwrap();
         assert_eq!(backend.capabilities().kind, "kubernetes");
-        let cluster = kube_cluster(&entry, &layout, &keys, None).unwrap();
+        let cluster = kube_cluster(&entry, &layout, &keys, None, None).unwrap();
         let api = cluster.client().config();
         assert!(api.outside);
         assert_eq!((api.host.as_str(), api.port), ("192.0.2.20", 6443));
@@ -1037,7 +1056,7 @@ mod tests {
         };
         let backend = make_with(&entry).unwrap();
         assert_eq!(backend.capabilities().kind, "kubernetes");
-        let cluster = kube_cluster(&entry, &layout, &keys, None).unwrap();
+        let cluster = kube_cluster(&entry, &layout, &keys, None, None).unwrap();
         let api = cluster.client().config();
         assert!(api.outside);
         assert_eq!((api.host.as_str(), api.port), ("192.0.2.20", 6443));

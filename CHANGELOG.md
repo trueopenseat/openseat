@@ -49,6 +49,55 @@ See the status and the known limitations in the [README](./README.md).
   `tests/cluster/kubernetes/chart-outside-tests.sh` (renders, needs `helm`
   only), and a release of the mode in `chart-tests.sh` (a cluster).
 
+### The `kubernetes` kind: the lock, the gate and the stand-down (stage 6, 6.4-D; in progress)
+
+- **`hub.lock`** (C89). A Hub that serves a `kubernetes` entry takes
+  `hub.lock` at the root of the data directory at the start: exclusive
+  for a Hub outside the cluster and for a Hub on SQLite, shared among the
+  members of a PostgreSQL installation inside it. A second Hub on the same
+  volume, or a second member outside, is refused and told what the holder
+  wrote in the file.
+- **The lock is confirmed every 5 s** by a write and an fsync on its
+  descriptor, timed from the moment each is issued on the boot clock. A
+  failed confirmation (EIO once an NFS lease is lost) ends the Hub with
+  exit status 75; a confirmation that hangs shuts the gate.
+- **The 20 s gate.** Nothing that changes something begins later than
+  20 s after the issue of the last confirmation that succeeded, and it is
+  asked again when the work starts (a job that waited in the pool's queue).
+  It covers the requests to the Kubernetes API that change something
+  (probe and check pods included), the `env`, `stop`, `finish`, trust
+  changes and the `hello` sent to an agent (each asked right before its
+  bytes are written), and every call that makes, changes or removes
+  something on the data directory, the `kubernetes` kind's tree
+  operations, run logs and probe-pod directories among them. A request that
+  changes something is cut at 10 s, or sooner at the end of the window; a
+  read keeps 30 s. The connection of a request that timed out is dropped
+  and not kept, and `TCP_USER_TIMEOUT` is set on it; requests already in
+  flight are closed only by fencing the host.
+- **The stand-down** (C96, C97). When an agent has seen a higher epoch, a
+  Hub that holds the lock exclusively raises no epoch, ends no instance,
+  deletes no pod and makes none on that backend, the probe and check pods
+  included; the admin status says why.
+- **Migration 38** (C94). The database records that its Hubs take the
+  lock. A Hub outside refuses a database without it before it migrates
+  anything, and a binary from
+  before this piece refuses a database with it, so both sides of a move
+  between the modes take the lock. The table is not copied by `db copy`.
+  On PostgreSQL, older members that are running keep running but cannot
+  restart once a member has migrated: a rolling upgrade cannot be undone.
+- **`backend sweep --stop-unknown`** run offline takes `hub.lock`
+  exclusively without waiting, and is refused with the holder's text.
+- **Letting the lock go** shuts the gate first; a lost lock ends the Hub
+  after flushing its log (exit status 75).
+- **`check`** reads `recover_lost_locks` (it must be 0), names each fault
+  of the Hub's own mount (NFS 4.2, `hard`, `nosuid`, `nodev`, no local
+  locks), shows its `sec=` and its export, states that the Hub outside must
+  mount the same export root as the content volume, warns when the data
+  directory is not the mount's root, and says that the lease (at least 90 s) and the
+  fencing of an old host cannot be verified from here.
+- **A Hub outside serves `kubernetes` entries only**: an entry of another
+  kind is refused when the configuration is read.
+
 ### The `kubernetes` kind: a Hub outside the cluster by a kubeconfig (stage 6, 6.4-I, C98; in progress)
 
 - **Two keys of a `kubernetes` entry: `api_kubeconfig` and

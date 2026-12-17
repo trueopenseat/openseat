@@ -1039,7 +1039,8 @@ async fn the_open_rows_before_migration_37_count_their_pods_memory() {
     drop(store);
     let mut admin = case.admin().await;
     sqlx::raw_sql(
-        "DROP INDEX remote_instances_member; DROP TABLE remote_room; \
+        "DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; \
+         DROP INDEX remote_instances_member; DROP TABLE remote_room; \
          DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37",
     )
     .execute(&mut admin)

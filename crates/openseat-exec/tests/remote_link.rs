@@ -808,3 +808,86 @@ async fn the_agents_certificate_replayed_without_its_key_fails_the_handshake() {
     })
     .await;
 }
+
+/// A gate over a clock that moves only when told to, confirmed now.
+fn gate() -> (
+    openseat_types::fence::Fence,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
+    let at = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let read = Arc::clone(&at);
+    let fence = openseat_types::fence::Fence::new(
+        "hub.lock",
+        Arc::new(move || Duration::from_millis(read.load(std::sync::atomic::Ordering::SeqCst))),
+    );
+    fence.confirmed(fence.now());
+    (fence, at)
+}
+
+/// [6.4-D, C89] The `hello` of a connection raises the agent's highest
+/// epoch: it is not sent while the gate of `hub.lock` is shut, and no
+/// connection is made for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hello_is_not_sent_while_the_gate_is_shut() {
+    let r = rig().await;
+    let (fence, at) = gate();
+    let mut p = params(&r, &r.authority);
+    p.fence = Some(fence.clone());
+    p.epoch = 40;
+    at.fetch_add(20_000, std::sync::atomic::Ordering::SeqCst);
+    match AgentLink::connect(p.clone()).await {
+        Err(LinkError::Shut(why)) => assert!(why.contains("hub.lock"), "{why}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    // The agent saw nothing: a connection of a lower epoch is still taken.
+    let low = params(&r, &r.authority);
+    let link = AgentLink::connect(low)
+        .await
+        .expect("epoch 7 is not behind");
+    assert_eq!(
+        link.report().get("highest_epoch").and_then(|e| e.as_u64()),
+        Some(7)
+    );
+    drop(link);
+    // Confirmed again, the same connection is made.
+    fence.confirmed(fence.now());
+    AgentLink::connect(p).await.expect("opens again");
+    r.agent.stop().await;
+}
+
+/// [6.4-D, C89] A request that changes something in the pod is asked of
+/// the gate right before its bytes are written, also when the connection
+/// was made while it was open: `trust_add`, `trust_drop`, `env`, `stop`.
+/// What only asks is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_is_not_written_to_an_open_connection_once_the_gate_shut() {
+    let r = rig().await;
+    let (fence, at) = gate();
+    let mut p = params(&r, &r.authority);
+    p.fence = Some(fence.clone());
+    let link = AgentLink::connect(p).await.unwrap();
+    at.fetch_add(20_000, std::sync::atomic::Ordering::SeqCst);
+    for message in [
+        json!({"type": "trust_add", "certificate": r.authority.pem()}),
+        json!({"type": "trust_drop", "fingerprint": "00"}),
+        json!({"type": "env", "entries": []}),
+        json!({"type": "stop", "grace_ms": 10}),
+    ] {
+        let kind = message["type"].as_str().unwrap().to_owned();
+        match link.request(message, Duration::from_secs(2)).await {
+            Err(LinkError::Shut(why)) => assert!(why.contains("hub.lock"), "{kind}: {why}"),
+            other => panic!("{kind}: {other:?}"),
+        }
+    }
+    // Nothing reached the agent: it still trusts one authority.
+    fence.confirmed(fence.now());
+    let held = link
+        .request(
+            json!({"type": "trust_add", "certificate": r.authority.pem()}),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(error_code(&held), None, "{held:?}");
+    r.agent.stop().await;
+}

@@ -444,6 +444,8 @@ mod tests {
             fs_type: "nfs4".into(),
             nfs_major: major,
             options: options.iter().map(|o| (*o).to_owned()).collect(),
+            source: None,
+            root: None,
         }
     }
 

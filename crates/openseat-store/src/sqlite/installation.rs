@@ -14,6 +14,9 @@ const TABLES: &str = "SELECT count(*) FROM sqlite_master WHERE type = 'table'";
 const HAS_INSTALLATION: &str =
     "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'installation'";
 
+const HAS_RECORD: &str =
+    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'";
+
 /// Gives the installation the id its data directory holds, in the
 /// transaction of the migration that makes it (C56).
 const ADOPT: &str = "UPDATE installation SET id = ?";
@@ -38,6 +41,16 @@ impl SqliteStore {
         id.ok_or_else(|| StoreError::Unavailable("the database has no installation id".to_owned()))
     }
 
+    /// Whether the database records that the installation's Hubs take
+    /// `hub.lock` (migration 38; stage 6, C94).
+    pub async fn hub_lock_recorded(&self) -> StoreResult<bool> {
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM hub_lock WHERE id = 1")
+            .fetch_one(&self.readers)
+            .await
+            .map_err(map_error)?;
+        Ok(rows == 1)
+    }
+
     /// What the database at `path` says of its installation, read before
     /// anything is migrated (C56): no table and no id when there is no
     /// file. It only reads.
@@ -46,6 +59,7 @@ impl SqliteStore {
             return Ok(crate::model::InstallationPeek {
                 tables: false,
                 id: None,
+                schema: None,
             });
         }
         let options = SqliteConnectOptions::new()
@@ -74,9 +88,22 @@ impl SqliteStore {
             } else {
                 None
             };
+            let has_record: i64 = sqlx::query_scalar(HAS_RECORD)
+                .fetch_one(&pool)
+                .await
+                .map_err(map_error)?;
+            let schema = if has_record > 0 {
+                sqlx::query_scalar("SELECT MAX(number) FROM schema_migrations")
+                    .fetch_one(&pool)
+                    .await
+                    .map_err(map_error)?
+            } else {
+                None
+            };
             Ok(crate::model::InstallationPeek {
                 tables: tables > 0,
                 id,
+                schema,
             })
         }
         .await;

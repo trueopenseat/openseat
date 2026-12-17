@@ -29,6 +29,8 @@ pub fn run_log(layout: &Layout, run: RunId) -> PathBuf {
 /// one, and its output directory if it has one. Fails if the directory
 /// exists: a run is started once.
 pub fn prepare_scratch(layout: &Layout, spec: &RunSpec) -> io::Result<()> {
+    // The gate of `hub.lock` (C89): nothing is made while it is shut.
+    openseat_types::shared::files::gate()?;
     let scratch = layout.run_scratch(spec.run_id);
     if let Some(parent) = scratch.parent() {
         std::fs::create_dir_all(parent)?;
@@ -204,6 +206,8 @@ pub fn remove_scratch(layout: &Layout, run: RunId) -> io::Result<()> {
 /// tree is changed.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
     use rustix::fs::{Mode, OFlags};
+    // The gate of `hub.lock` (C89): nothing is removed while it is shut.
+    openseat_types::shared::files::gate()?;
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

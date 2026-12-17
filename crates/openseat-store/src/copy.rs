@@ -104,11 +104,13 @@ impl TableSpec {
 /// behind (6.1-D1): the mark of a clean stop and the operator's word are
 /// about the source's rows. And what a remote backend counts against its
 /// limits (6.3-A, C37): its record and each row's memory go with the rows
-/// they count.
-pub const NOT_COPIED: [&str; 14] = [
+/// they count. The record that the Hubs take `hub.lock` (6.4-D, C94) is
+/// made by the target's own migration.
+pub const NOT_COPIED: [&str; 15] = [
     "bound_instances",
     "cache_claims",
     "environment_builds",
+    "hub_lock",
     "leases",
     "member_pods",
     "node_beats",

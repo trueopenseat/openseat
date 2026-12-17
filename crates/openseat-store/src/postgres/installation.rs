@@ -14,6 +14,18 @@ impl PgStore {
             .await
     }
 
+    /// Whether the database records that the installation's Hubs take
+    /// `hub.lock` (migration 38; stage 6, C94).
+    pub async fn hub_lock_recorded(&self) -> StoreResult<bool> {
+        let rows: i64 = self
+            .fetch_one(
+                sql("SELECT count(*) AS n FROM hub_lock WHERE id = 1"),
+                |row| get(row, "n"),
+            )
+            .await?;
+        Ok(rows == 1)
+    }
+
     /// What the schema says of its installation, read before anything is
     /// migrated (C56).
     pub async fn peek_installation(&self) -> StoreResult<InstallationPeek> {
@@ -23,7 +35,8 @@ impl PgStore {
         tokio::time::timeout(limit, async {
             let tables = !migrate::is_empty(&mut conn, schema).await?;
             let id = migrate::installation_id(&mut conn).await?;
-            Ok(InstallationPeek { tables, id })
+            let schema = migrate::applied(&mut conn).await?;
+            Ok(InstallationPeek { tables, id, schema })
         })
         .await
         .map_err(|_| {

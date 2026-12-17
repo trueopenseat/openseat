@@ -198,6 +198,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "c781dec79dff95f0b10f4a8c14a55a3293075cfa31c5eec33869e85dc4ebef60",
     ),
     (
+        "migrations/sqlite/0038_hub_lock.sql",
+        0,
+        "0f8026591ab1665c1201418f1fdbe30f18ae5891ff42872762966fc8a806ed6b",
+    ),
+    (
         "src/sqlite/accounts.rs",
         62,
         "423280099cb628f3035affc99b5d1275274177eba36bd9ddfcb55d93db1e6906",
@@ -264,8 +269,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/installation.rs",
-        4,
-        "edb17f3663b88676d1a752f24348f0de2ee36a95559e3c565d4ee785603b4574",
+        5,
+        "ebde89aa1b298276e94f7fb344317298068b4db4c61b4e195f6ee0f39a65f08f",
     ),
     (
         "src/sqlite/integrations.rs",

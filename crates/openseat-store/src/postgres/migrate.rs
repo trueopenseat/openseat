@@ -96,6 +96,10 @@ pub(crate) const MIGRATIONS: &[(i64, &str)] = &[
         37,
         include_str!("../../migrations/postgres/0037_remote_capacity.sql"),
     ),
+    (
+        38,
+        include_str!("../../migrations/postgres/0038_hub_lock.sql"),
+    ),
 ];
 
 /// The number of the newest migration.
@@ -276,7 +280,7 @@ pub(crate) async fn migrate(
             sql(RECORD_RELEASE)
                 .bind(number)
                 .bind(now)
-                .bind(i64::from(crate::releases::release_of(number)))
+                .bind(i64::from(crate::releases::recorded_serial(number)))
                 .execute(&mut *tx)
                 .await
                 .map_err(map_error)?;

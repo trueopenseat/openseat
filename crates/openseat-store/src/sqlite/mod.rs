@@ -184,6 +184,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         37,
         include_str!("../../migrations/sqlite/0037_remote_capacity.sql"),
     ),
+    (
+        38,
+        include_str!("../../migrations/sqlite/0038_hub_lock.sql"),
+    ),
 ];
 
 /// A store over one SQLite file.
@@ -765,7 +769,7 @@ async fn apply(
         )
         .bind(number)
         .bind(now)
-        .bind(i64::from(crate::releases::release_of(number)))
+        .bind(i64::from(crate::releases::recorded_serial(number)))
         .execute(&mut *tx)
         .await
         .map_err(map_error)?;

@@ -927,6 +927,55 @@ async fn backend_sweep_reaches_the_cluster_from_outside() {
     );
 }
 
+/// [6.4-D, C89] `backend sweep --stop-unknown` and `--leave-unknown` change
+/// what the cluster or the installation holds: they take `hub.lock`
+/// exclusive, without waiting, and are refused with the holder's words
+/// while another Hub holds it. `--list` only reads and takes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_sweep_that_changes_things_is_refused_while_another_hub_holds_hub_lock() {
+    use openseat_hub::hub_lock::{HubLock, Mode, Scope};
+    use openseat_hub::remote_sweep::{Unknown, sweep_offline};
+    let dir = tempfile::tempdir().unwrap();
+    let (authority, api) = outside_cluster(Outside::default()).await;
+    let config = outside_config(dir.path(), &authority, &api, MONTH);
+    database(&config).await;
+    let layout = openseat_hub::config::layout(&config);
+    let held = HubLock::take(
+        layout.data_dir(),
+        &Scope::Installation,
+        Mode::Exclusive,
+        "member hub-a",
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    for unknown in [Unknown::Stop, Unknown::Leave] {
+        let refused = sweep_offline(&config, "k8s", unknown).await.unwrap_err();
+        assert!(
+            refused.contains("hub.lock is held by another Hub"),
+            "{refused}"
+        );
+        assert!(refused.contains("member hub-a"), "{refused}");
+    }
+    assert!(
+        api.asked().iter().all(|a| a.method == "GET"),
+        "nothing was changed: {:?}",
+        api.asked()
+    );
+    // A list takes no lock.
+    sweep_offline(&config, "k8s", Unknown::List).await.unwrap();
+    drop(held);
+    // Once the other Hub is gone the sweep runs, and lets the lock go.
+    sweep_offline(&config, "k8s", Unknown::Stop).await.unwrap();
+    HubLock::take(
+        layout.data_dir(),
+        &Scope::Installation,
+        Mode::Exclusive,
+        "next",
+        Box::new(|_| {}),
+    )
+    .expect("the sweep let go of hub.lock");
+}
+
 /// With every rule in force the probe pods come next. Here the account
 /// may not make a pod: the check says that the protections were not
 /// probed, fails, and still stores nothing.

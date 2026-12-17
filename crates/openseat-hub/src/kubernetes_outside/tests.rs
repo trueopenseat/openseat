@@ -5,15 +5,14 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// A configuration with the default entry and one `kubernetes` entry, with
+/// A configuration with one `kubernetes` entry, the default, with
 /// `more` lines in it.
 fn config_text(more: &str) -> String {
     format!(
         "[server]\nhub_host = \"hub.example.com\"\n\n\
          [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n\n\
          [[interpreters.python]]\nversion = \"3.12\"\npath = \"/usr/bin/python3.12\"\n\n\
-         [[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\n\n\
-         [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\nnamespace = \"openseat-content\"\n\
+         [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\nnamespace = \"openseat-content\"\n\
          volume_claim = \"openseat-data\"\n\
          agent_image = \"registry.example.com/openseat/agent@sha256:{DIGEST}\"\n\
          architecture = \"amd64\"\nmax_instances = 200\nmax_memory = \"512GiB\"\n{more}\n"
