@@ -27,7 +27,11 @@ pub const RECORDED_FROM: i64 = 34;
 /// records that the installation's Hubs take `hub.lock` (stage 6, 6.4-D,
 /// C94): a Hub that does not know it takes no lock, and would be a second
 /// Hub beside one that does.
-pub const MUST_KNOW: &[i64] = &[38];
+pub const MUST_KNOW: &[i64] = &[HUB_LOCK_MIGRATION];
+
+/// The migration that records that the installation's Hubs take `hub.lock`
+/// (stage 6, 6.4-D, C94).
+pub const HUB_LOCK_MIGRATION: i64 = 38;
 
 /// The serial such a migration is recorded with: above any binary's own,
 /// so that every binary that does not know it refuses the database by the

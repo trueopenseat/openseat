@@ -307,6 +307,10 @@ impl HubLock {
 
 impl Drop for HubLock {
     fn drop(&mut self) {
+        // The gate shuts first, for good: the unlock below lets another
+        // Hub take the lock, and this one must not go on changing things
+        // for the rest of its window (C89).
+        self.fence.lose("the lock was released");
         self.stop.set();
         if let Some(file) = &self.file {
             let _ = rustix::fs::flock(&**file, rustix::fs::FlockOperation::Unlock);
@@ -455,6 +459,26 @@ mod tests {
             none(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn letting_the_lock_go_shuts_the_gate_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = HubLock::take(
+            dir.path(),
+            &Scope::Installation,
+            Mode::Exclusive,
+            "member hub-a",
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        let gate = lock.fence().clone();
+        assert!(gate.check().is_ok());
+        drop(lock);
+        // Within the 20 s of the last confirmation, yet nothing begins.
+        let shut = gate.check().unwrap_err();
+        assert!(shut.0.contains("released"), "{shut}");
+        assert_eq!(gate.lost().as_deref(), Some("the lock was released"));
     }
 
     #[test]

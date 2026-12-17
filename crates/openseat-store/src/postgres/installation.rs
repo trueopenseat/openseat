@@ -35,7 +35,8 @@ impl PgStore {
         tokio::time::timeout(limit, async {
             let tables = !migrate::is_empty(&mut conn, schema).await?;
             let id = migrate::installation_id(&mut conn).await?;
-            Ok(InstallationPeek { tables, id })
+            let schema = migrate::applied(&mut conn).await?;
+            Ok(InstallationPeek { tables, id, schema })
         })
         .await
         .map_err(|_| {

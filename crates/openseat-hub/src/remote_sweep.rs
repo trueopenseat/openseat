@@ -429,6 +429,25 @@ pub async fn sweep_offline(
             entry.kind.as_str()
         ));
     };
+    // C89: a sweep that can change something (stop pods, or write the word
+    // that leaves them) is done by no process beside a Hub: it takes
+    // `hub.lock` exclusive, without waiting, and is refused with the
+    // holder's words while another Hub holds it. `--list` only reads.
+    let lock = match unknown {
+        Unknown::List => None,
+        Unknown::Stop | Unknown::Leave => {
+            let lock = crate::hub_lock::HubLock::take(
+                layout.data_dir(),
+                &crate::hub_lock::Scope::Installation,
+                crate::hub_lock::Mode::Exclusive,
+                &crate::database::holder(&command),
+                crate::startup::end_on_lost_lock(),
+            )
+            .map_err(|why| format!("{command} changes things and is refused: {why}"))?;
+            openseat_types::fence::install(lock.fence());
+            Some(lock)
+        }
+    };
     let held = crate::backend_records::open_store(config, &command).await?;
     let done = match held.store.installation_id().await {
         Ok(installation) => {
@@ -445,5 +464,6 @@ pub async fn sweep_offline(
         Err(e) => Err(format!("the installation's id cannot be read: {e}")),
     };
     held.finish().await;
+    drop(lock);
     done
 }

@@ -859,6 +859,11 @@ pub fn end_on_lost_lock() -> crate::hub_lock::OnLost {
     Box::new(|why| {
         tracing::error!("{why}. The Hub ends now (C89)");
         eprintln!("openseat-hub: {why}. The Hub ends now (C89)");
+        // What was written is flushed, then the process ends from this
+        // thread at once: no other thread of it goes on changing anything.
+        // (`_exit` itself is unsafe, which the workspace forbids.)
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
         std::process::exit(EXIT_LOCK_LOST);
     })
 }

@@ -1553,8 +1553,9 @@ fn check_hub_lock(out: &mut String, config: &HubConfig, problems: &mut u32) {
 /// cannot see it (C89, C97).
 pub const NOT_VERIFIED_OUTSIDE: [&str; 2] = [
     "not verified: the NFS server's lease time, which this host cannot read. It must be at \
-     least 90 s (on a Linux server, `/proc/fs/nfsd/nfsv4leasetime`), so that \
-     anything the Hub sent within 20 s of a confirmation lands inside the lease (C89)",
+     least 90 s (on a Linux server, `/proc/fs/nfsd/nfsv4leasetime`), so that the lease \
+     outlasts the 20 s after a confirmation in which this Hub still begins things; a request \
+     already sent when the host is cut off is closed only by fencing the host (C89, C97)",
     "not verified: that no other host runs a Hub with a copy of this state. Before a Hub \
      starts on another host with a copy of the state, the first is stopped or fenced: powered \
      off, its export entry removed, or its token revoked (C97)",
@@ -1646,6 +1647,39 @@ pub fn outside_mount_lines(
     if let Some(option) = facts.keeps_locks_locally() {
         faults.push(format!(
             "`{option}`: locks kept on this host alone, so `hub.lock` would fence nothing"
+        ));
+    }
+    // C89: `hub.lock` is the file at the root of the data directory; it
+    // fences only if the Hub inside the cluster and this Hub reach the same
+    // file, which is so when this host mounts the same export root that the
+    // content volume mounts.
+    let export = match (&facts.source, &facts.root) {
+        (Some(source), Some(root)) if root != "/" => {
+            format!("`{source}` (the part `{root}` of its file system)")
+        }
+        (Some(source), _) => format!("`{source}`"),
+        _ => "(not shown by the mount table)".to_owned(),
+    };
+    lines.push((
+        format!(
+            "the data directory is on the export {export}, mounted at {}. The content \
+             volume's own export root must be the same: the Hub outside mounts the root the \
+             content PVC mounts, so that hub.lock is the same file for both (C89)",
+            facts.point.display()
+        ),
+        false,
+    ));
+    if facts.point != data {
+        lines.push((
+            format!(
+                "warning: the data directory {} is not the root of its mount ({}): hub.lock \
+                 is at {}, which must be the file the content volume's root holds as \
+                 hub.lock (C89)",
+                data.display(),
+                facts.point.display(),
+                data.join(crate::hub_lock::LOCK_NAME).display()
+            ),
+            false,
         ));
     }
     if faults.is_empty() {
@@ -3378,6 +3412,51 @@ mod tests {
         assert!(
             none[0].1 && none[0].0.contains("cannot be read"),
             "{none:?}"
+        );
+    }
+
+    /// [6.4-D, C89] The export the data directory's mount comes from is
+    /// shown, with the requirement that the Hub outside mounts the root the
+    /// content volume mounts; a data directory that is not the root of its
+    /// mount is warned about, naming where `hub.lock` is.
+    #[test]
+    fn the_export_of_the_data_directory_s_mount_is_shown_and_a_data_directory_below_its_root_warns()
+    {
+        let table = "36 25 0:32 / /srv/openseat rw,nosuid,nodev shared:1 - nfs4 \
+                     files.example:/export/openseat rw,vers=4.2,hard,sec=krb5p,local_lock=none\n";
+        let facts = crate::mounts::of_in(table.as_bytes(), Path::new("/srv/openseat/data"))
+            .expect("a mount");
+        assert_eq!(
+            facts.source.as_deref(),
+            Some("files.example:/export/openseat")
+        );
+        assert_eq!(facts.root.as_deref(), Some("/"));
+        let at_root = outside_mount_lines(Path::new("/srv/openseat"), Some(&facts));
+        let shown = at_root
+            .iter()
+            .find(|(t, _)| t.contains("files.example:/export/openseat"))
+            .expect("the export is shown");
+        assert!(!shown.1);
+        assert!(shown.0.contains("mounted at /srv/openseat"), "{shown:?}");
+        assert!(
+            shown.0.contains("mounts the root the content PVC mounts"),
+            "{shown:?}"
+        );
+        assert!(
+            at_root
+                .iter()
+                .all(|(t, p)| !p && !t.contains("not the root")),
+            "{at_root:?}"
+        );
+        let below = outside_mount_lines(Path::new("/srv/openseat/data"), Some(&facts));
+        let warned = below
+            .iter()
+            .find(|(t, _)| t.contains("is not the root of its mount"))
+            .expect("a warning");
+        assert!(!warned.1, "a warning, no problem");
+        assert!(
+            warned.0.contains("/srv/openseat/data/hub.lock"),
+            "{warned:?}"
         );
     }
 

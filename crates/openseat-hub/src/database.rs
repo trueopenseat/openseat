@@ -158,9 +158,30 @@ pub async fn refuse_without_hub_lock(store: &HubStore) -> Result<(), String> {
 /// What a Hub outside the cluster says of a database without the record
 /// of `hub.lock`.
 pub const HUB_LOCK_MISSING: &str = "the database does not record that the installation's Hubs \
-     take hub.lock (migration 38): a Hub outside the cluster does not start on it. Every Hub \
-     of the installation must be of release 6.4-D or later before a move between the modes \
-     (C94)";
+     take hub.lock (migration 38): a Hub outside the cluster does not migrate it and does not \
+     start on it. Move the installation between the modes by the documented procedure: every \
+     Hub of the installation must be of release 6.4-D or later, and the Hub inside the cluster \
+     makes the migration (C94)";
+
+/// Refuses, before anything is migrated, a database that has tables and
+/// has not the migration that records `hub.lock` (38), for a Hub outside
+/// the cluster (C94): migrating it from outside would have the Hubs of the
+/// installation take a lock that the Hub inside the cluster, which is
+/// still running, does not know of. A new database is migrated as always.
+fn refuse_before_hub_lock(config: &HubConfig, peek: &InstallationPeek) -> Result<(), String> {
+    let recorded = peek
+        .schema
+        .is_some_and(|newest| newest >= openseat_store::releases::HUB_LOCK_MIGRATION);
+    if config.kubernetes_outside() && peek.tables && !recorded {
+        let at = peek
+            .schema
+            .map_or("without a record of migrations".to_owned(), |n| {
+                format!("at schema {n}")
+            });
+        return Err(format!("the database is {at}: {HUB_LOCK_MISSING}"));
+    }
+    Ok(())
+}
 
 /// Opens the database `config` names, as one process may: on SQLite with
 /// the lock on its file, on PostgreSQL in the order of C44 with the `hub`
@@ -227,6 +248,8 @@ pub(crate) async fn open_as(
                 .await
                 .map_err(|e| store_refusal(&e))?;
             let adopt = compare_installation(kept.as_deref(), &peek, data_dir)?;
+            // C94: read before anything is migrated.
+            refuse_before_hub_lock(config, &peek)?;
             // The store's composed cause, not SQLite's own words (C61(9)).
             let store = SqliteStore::open_adopting(&path, now, adopt.as_deref())
                 .await
@@ -436,6 +459,8 @@ async fn open_postgres(
                     return Err(why);
                 }
             }
+            // C94: read before anything is migrated.
+            refuse_before_hub_lock(config, &peek)?;
         } else {
             // A new schema is migrated before the lease, which lives in it.
             compare_installation(kept.as_deref(), &peek, data_dir)?;
@@ -2116,6 +2141,87 @@ mod tests {
 
     use std::path::PathBuf;
 
+    /// What a database file holds of migration 38: the record, and the
+    /// lock's table.
+    async fn has_migration_38(config: &HubConfig) -> (i64, i64) {
+        let database = crate::config::layout(config).database();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&database)
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
+        let recorded: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM schema_migrations WHERE number = 38")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let table: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'hub_lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        openseat_store::sqlite::close_test_pool(&pool).await;
+        (recorded, table)
+    }
+
+    /// C94: a Hub outside the cluster that finds a database below
+    /// migration 38 refuses it before it migrates anything, and says to
+    /// move by the documented procedure; the database stays as it was. A
+    /// Hub that is not outside migrates it as before.
+    #[tokio::test]
+    async fn a_hub_outside_refuses_a_database_below_migration_38_before_it_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        opened(&config).await.unwrap().finish().await;
+        let database = crate::config::layout(&config).database();
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&database))
+            .await
+            .unwrap();
+        for undo in [
+            "DROP TABLE hub_lock",
+            "DELETE FROM schema_migrations WHERE number = 38",
+        ] {
+            sqlx::query(undo).execute(&pool).await.unwrap();
+        }
+        openseat_store::sqlite::close_test_pool(&pool).await;
+        assert_eq!(has_migration_38(&config).await, (0, 0));
+
+        let entry = config.backends.first_mut().unwrap();
+        entry.kind = openseat_types::config::BackendKind::Kubernetes;
+        entry.api_server = Some("https://127.0.0.1:1".to_owned());
+        assert!(config.kubernetes_outside());
+        let refused = opened(&config).await.err().expect("refused");
+        assert!(refused.contains("at schema 37"), "{refused}");
+        assert!(refused.contains("documented procedure"), "{refused}");
+        assert_eq!(
+            has_migration_38(&config).await,
+            (0, 0),
+            "nothing was migrated"
+        );
+        // Again: still refused, still untouched.
+        assert!(opened(&config).await.is_err());
+        assert_eq!(has_migration_38(&config).await, (0, 0));
+
+        // Not outside: migrated as before.
+        let entry = config.backends.first_mut().unwrap();
+        entry.kind = openseat_types::config::BackendKind::Process;
+        entry.api_server = None;
+        opened(&config).await.unwrap().finish().await;
+        assert_eq!(has_migration_38(&config).await, (1, 1));
+        // And a Hub outside takes a database that has it.
+        let entry = config.backends.first_mut().unwrap();
+        entry.kind = openseat_types::config::BackendKind::Kubernetes;
+        entry.api_server = Some("https://127.0.0.1:1".to_owned());
+        opened(&config).await.unwrap().finish().await;
+    }
+
     /// With `server.state_dir` the SQLite database is not in the data
     /// directory: a PostgreSQL configuration is refused for the file in
     /// its own place, wherever that is.
@@ -2146,6 +2252,7 @@ mod tests {
         let peek = |tables, id: Option<&str>| InstallationPeek {
             tables,
             id: id.map(str::to_owned),
+            schema: None,
         };
         assert!(compare_installation(Some("a"), &peek(true, Some("b")), dir).is_err());
         assert!(compare_installation(Some("a"), &peek(false, None), dir).is_err());
