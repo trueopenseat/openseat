@@ -632,6 +632,83 @@ async fn check_from_outside_names_the_account_the_token_s_life_and_the_clock() {
     assert!(own > 0, "the Hub's own namespace is the account's");
 }
 
+/// [6.4-I] `check` on a Hub outside that reaches the API by a kubeconfig
+/// (C98) names the context, the server and the credential's kind, and the
+/// end of a plug-in's credential; the plug-in runs once for all of the
+/// check's requests, and its token is what each carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_by_a_kubeconfig_names_the_context_the_server_and_the_credential() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (authority, api) = outside_cluster(Outside::default()).await;
+    let keys = dir.path().join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let end = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let at = openseat_exec::kubernetes::client::utc_text(i64::try_from(end).unwrap());
+    let stamp = format!("{}T{}Z", &at[..10], &at[11..19]);
+    let plugin = keys.join("get-token.sh");
+    std::fs::write(
+        &plugin,
+        format!(
+            "#!/bin/sh\necho run >> '{runs}'\n\
+             echo '{{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\
+             \"status\":{{\"token\":\"plugin-token\",\"expirationTimestamp\":\"{stamp}\"}}}}'\n",
+            runs = keys.join("runs").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ca = base64::engine::general_purpose::STANDARD.encode(&authority);
+    let server = format!("https://127.0.0.1:{}", api.addr.port());
+    let kubeconfig = format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: lab\n  cluster:\n    server: {server}\n    \
+         certificate-authority-data: {ca}\ncontexts:\n- name: hub-outside\n  context:\n    \
+         cluster: lab\n    user: hub\ncurrent-context: hub-outside\nusers:\n- name: hub\n  user:\n    \
+         exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: ./get-token.sh\n      \
+         interactiveMode: Never\n"
+    );
+    let file = keys.join("kubeconfig");
+    std::fs::write(&file, kubeconfig).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config = config(dir.path());
+    let entry = config.backends.first_mut().unwrap();
+    entry.api_kubeconfig = Some("kubeconfig".into());
+    database(&config).await;
+    let (text, _) = openseat_hub::check::report(&config).await;
+    let lines = section(&text, OUTSIDE);
+    let line = lines
+        .iter()
+        .find(|l| l.contains("the context `hub-outside`"))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    assert!(
+        line.contains(&server)
+            && line.contains("credential plug-in")
+            && line.contains("./get-token.sh")
+            && line.contains(&at),
+        "{line}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(HUB_ACCOUNT) && l.contains("the chart's account")),
+        "{lines:#?}"
+    );
+    let asked = api.asked();
+    assert!(!asked.is_empty());
+    assert!(
+        asked
+            .iter()
+            .all(|a| a.headers["authorization"] == "Bearer plugin-token")
+    );
+    let runs = std::fs::read_to_string(keys.join("runs")).unwrap();
+    assert_eq!(runs.lines().count(), 1, "the plug-in ran once");
+}
+
 /// [6.4-B] A clock five seconds off either way fails `check`; one second
 /// off passes (the case above).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

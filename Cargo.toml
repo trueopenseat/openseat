@@ -109,6 +109,10 @@ yamux = "0.13"
 tokio-util = { version = "0.7", features = ["compat"] }
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 time = { version = "0.3", default-features = false, features = ["std"] }
+# A kubeconfig of a Hub outside the cluster (stage 6, C98, piece 6.4-I) is
+# YAML: `yaml-rust2`, pure Rust, without its encoding feature (the file is
+# UTF-8). Only `openseat-exec` reads one.
+yaml-rust2 = { version = "0.13", default-features = false }
 # Host-account sign-in (S3C-11): PAM through `nonstick`, pinned exactly.
 # It links the host's libpam, so building `openseat-pam` needs its
 # development files (`libpam0g-dev`, `pam-devel` on Rocky). Only

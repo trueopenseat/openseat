@@ -1081,6 +1081,26 @@ pub struct BackendConfig {
     /// and owner checked. Required with it, refused without.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token_file: Option<PathBuf>,
+    /// A Hub outside the cluster that reaches the API by a kubeconfig
+    /// (stage 6, C98, piece 6.4-I), in place of the three keys above: a
+    /// file under `server.keys_dir`, of the Hub's user and mode 0600 or
+    /// narrower, read again when it changes and judged at each read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_kubeconfig: Option<PathBuf>,
+    /// With `api_kubeconfig`: the context to use. Unset: the file's
+    /// `current-context`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_context: Option<String>,
+}
+
+/// How a Hub outside the cluster reaches the API of a `kubernetes` entry
+/// by a kubeconfig (stage 6, C98, piece 6.4-I): the file, with the keys
+/// directory before it, and the context named, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KubernetesKubeconfig {
+    pub file: PathBuf,
+    /// `None`: the file's `current-context`.
+    pub context: Option<String>,
 }
 
 /// How a Hub outside the cluster reaches the API of a `kubernetes` entry
@@ -1202,7 +1222,25 @@ impl BackendConfig {
             api_server: None,
             api_ca_file: None,
             api_token_file: None,
+            api_kubeconfig: None,
+            api_context: None,
         }
+    }
+
+    /// Whether this entry is reached from outside the cluster (stage 6,
+    /// §10, C82): it names `api_server` or `api_kubeconfig`.
+    pub fn api_outside(&self) -> bool {
+        self.api_server.is_some() || self.api_kubeconfig.is_some()
+    }
+
+    /// The kubeconfig a Hub outside the cluster reaches the API of this
+    /// entry by (C98), under `keys_dir`; `None` for an entry without
+    /// `api_kubeconfig`.
+    pub fn kubernetes_kubeconfig(&self, keys_dir: &Path) -> Option<KubernetesKubeconfig> {
+        Some(KubernetesKubeconfig {
+            file: keys_dir.join(self.api_kubeconfig.as_ref()?),
+            context: self.api_context.clone(),
+        })
     }
 
     /// How a Hub outside the cluster reaches the API of this entry, the
@@ -1257,6 +1295,8 @@ impl BackendConfig {
             ("api_server", self.api_server.is_some()),
             ("api_ca_file", self.api_ca_file.is_some()),
             ("api_token_file", self.api_token_file.is_some()),
+            ("api_kubeconfig", self.api_kubeconfig.is_some()),
+            ("api_context", self.api_context.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, given)| given.then_some(key))
@@ -4469,11 +4509,11 @@ impl HubConfig {
             Self::validate_kubernetes_api(backend, &key)?;
             // A Hub is inside its cluster or outside it (§10): every
             // `kubernetes` entry is reached from the same place.
-            let outside = backend.api_server.is_some();
+            let outside = backend.api_outside();
             ensure(
                 *api_outside.get_or_insert(outside) == outside,
                 &format!("{key}.api_server"),
-                "must be set on every `kubernetes` backend of this Hub or on none: a Hub runs inside the cluster or outside it",
+                "must be set (or `api_kubeconfig`) on every `kubernetes` backend of this Hub or on none: a Hub runs inside the cluster or outside it",
             )?;
         }
         Ok(())
@@ -4483,6 +4523,14 @@ impl HubConfig {
     /// files only with `api_server`, both required with it, under the keys
     /// directory.
     fn validate_kubernetes_api(backend: &BackendConfig, key: &str) -> Check {
+        if let Some(kubeconfig) = &backend.api_kubeconfig {
+            return Self::validate_kubernetes_kubeconfig(backend, key, kubeconfig);
+        }
+        ensure(
+            backend.api_context.is_none(),
+            &format!("{key}.api_context"),
+            "is only with `api_kubeconfig`, whose context it names; remove it, or set `api_kubeconfig`",
+        )?;
         let files = [
             ("api_ca_file", backend.api_ca_file.as_deref()),
             ("api_token_file", backend.api_token_file.as_deref()),
@@ -4520,13 +4568,46 @@ impl HubConfig {
         Ok(())
     }
 
+    /// A Hub outside the cluster by a kubeconfig (stage 6, C98, piece
+    /// 6.4-I): the file under the keys directory, the three keys of the
+    /// token file not beside it, and a context that is a name.
+    fn validate_kubernetes_kubeconfig(backend: &BackendConfig, key: &str, file: &Path) -> Check {
+        for (field, given) in [
+            ("api_server", backend.api_server.is_some()),
+            ("api_ca_file", backend.api_ca_file.is_some()),
+            ("api_token_file", backend.api_token_file.is_some()),
+        ] {
+            ensure(
+                !given,
+                &format!("{key}.{field}"),
+                "is not taken with `api_kubeconfig`, which names the server, its authority and the credential: use one or the other",
+            )?;
+        }
+        ensure(
+            under_keys_dir(file),
+            &format!("{key}.api_kubeconfig"),
+            &format!(
+                "`{}` must be a file under the keys directory (`server.keys_dir`), named relative to it and without `..`",
+                file.display()
+            ),
+        )?;
+        if let Some(context) = &backend.api_context {
+            ensure(
+                !context.trim().is_empty() && !context.chars().any(char::is_control),
+                &format!("{key}.api_context"),
+                "must name a context of the kubeconfig: not empty, and without control characters",
+            )?;
+        }
+        Ok(())
+    }
+
     /// Whether this Hub runs outside the cluster of its `kubernetes`
-    /// entries (stage 6, §10, C82): one of them names `api_server` (the
-    /// check above makes it all of them).
+    /// entries (stage 6, §10, C82): one of them names `api_server` or
+    /// `api_kubeconfig` (the check above makes it all of them).
     pub fn kubernetes_outside(&self) -> bool {
         self.backends
             .iter()
-            .any(|b| b.kind == BackendKind::Kubernetes && b.api_server.is_some())
+            .any(|b| b.kind == BackendKind::Kubernetes && b.api_outside())
     }
 
     /// The `podman` entries (stage 4.3, C76, C81, C87, C100, C116(3)): at
@@ -5049,6 +5130,8 @@ static FALLBACK_BACKEND: BackendConfig = BackendConfig {
     api_server: None,
     api_ca_file: None,
     api_token_file: None,
+    api_kubeconfig: None,
+    api_context: None,
 };
 
 impl From<&HubConfig> for OperatorLimits {
@@ -7733,6 +7816,115 @@ path = "/usr/bin/python3.12"
             "every `kubernetes` backend",
         );
         HubConfig::parse(&format!("{second}{outside}\n")).unwrap();
+    }
+
+    /// [6.4-I] A Hub outside may name a kubeconfig in place of the three
+    /// keys (C98): a file under the keys directory and, optionally, the
+    /// context. It is not taken beside any of the three, the context is
+    /// not taken without it, and either form makes the Hub outside.
+    #[test]
+    fn a_hub_outside_may_name_a_kubeconfig_in_place_of_the_three_keys() {
+        let by_file = "api_kubeconfig = \"kubeconfig\"";
+        let config = HubConfig::parse(&kubernetes(by_file)).unwrap();
+        let entry = config.backend("k8s").unwrap();
+        assert!(entry.api_outside());
+        assert!(config.kubernetes_outside());
+        assert_eq!(entry.kubernetes_api(Path::new("/k")), None);
+        assert_eq!(
+            entry.kubernetes_kubeconfig(Path::new("/etc/openseat/keys")),
+            Some(KubernetesKubeconfig {
+                file: Path::new("/etc/openseat/keys/kubeconfig").to_owned(),
+                context: None,
+            })
+        );
+        let named = HubConfig::parse(&kubernetes(&format!(
+            "{by_file}\napi_context = \"hub-outside\""
+        )))
+        .unwrap();
+        assert_eq!(
+            named
+                .backend("k8s")
+                .unwrap()
+                .kubernetes_kubeconfig(Path::new("/k"))
+                .unwrap()
+                .context
+                .as_deref(),
+            Some("hub-outside")
+        );
+        let text = toml::to_string(&named).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), named);
+        let inside = HubConfig::parse(&kubernetes("")).unwrap();
+        assert_eq!(
+            inside
+                .backend("k8s")
+                .unwrap()
+                .kubernetes_kubeconfig(Path::new("/k")),
+            None
+        );
+
+        for (beside, key) in [
+            ("api_server = \"https://192.0.2.20:6443\"", "api_server"),
+            ("api_ca_file = \"ca.crt\"", "api_ca_file"),
+            ("api_token_file = \"token\"", "api_token_file"),
+        ] {
+            refused(
+                &kubernetes(&format!("{by_file}\n{beside}")),
+                &format!("backends[k8s].{key}"),
+                "one or the other",
+            );
+        }
+        refused(
+            &kubernetes("api_context = \"hub-outside\""),
+            "backends[k8s].api_context",
+            "api_kubeconfig",
+        );
+        refused(
+            &kubernetes(
+                "api_server = \"https://192.0.2.20:6443\"\napi_ca_file = \"ca\"\n\
+                 api_token_file = \"t\"\napi_context = \"c\"",
+            ),
+            "backends[k8s].api_context",
+            "api_kubeconfig",
+        );
+        for bad in ["/etc/kubeconfig", "../kubeconfig", "a/../../kubeconfig", ""] {
+            refused(
+                &kubernetes(&format!("api_kubeconfig = \"{bad}\"")),
+                "backends[k8s].api_kubeconfig",
+                "keys directory",
+            );
+        }
+        refused(
+            &kubernetes(&format!("{by_file}\napi_context = \" \"")),
+            "backends[k8s].api_context",
+            "must name a context",
+        );
+        // On another kind, refused as every key of the kind is.
+        refused(
+            &format!(
+                "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = \
+                 true\napi_kubeconfig = \"kubeconfig\"\n"
+            ),
+            "backends[default].api_kubeconfig",
+            "only for a backend of kind `kubernetes`",
+        );
+        // One entry by a kubeconfig and one by the three keys are both
+        // outside; one inside beside one by a kubeconfig is refused.
+        let second = format!(
+            "{}\n[[backends]]\nname = \"k8s-two\"\nkind = \"kubernetes\"\nnamespace = \"two\"\n\
+             volume_claim = \"two\"\nagent_image = \"registry.example.com/a@sha256:{DIGEST}\"\n\
+             architecture = \"arm64\"\nmax_instances = 5\nmax_memory = \"1GiB\"\n",
+            kubernetes(by_file)
+        );
+        refused(
+            &second,
+            "backends[k8s-two].api_server",
+            "every `kubernetes` backend",
+        );
+        HubConfig::parse(&format!(
+            "{second}api_server = \"https://192.0.2.20:6443\"\napi_ca_file = \"ca\"\n\
+             api_token_file = \"t\"\n"
+        ))
+        .unwrap();
     }
 
     #[test]
