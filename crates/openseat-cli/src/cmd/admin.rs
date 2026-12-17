@@ -928,7 +928,8 @@ fn print_status_backends(backends: &[BackendInfo]) {
 }
 
 /// The token of a Hub outside the cluster (stage 6, C83): its end, with
-/// the level `check` gives it.
+/// the level `check` gives it. For a kubeconfig (C98) its text names the
+/// context, the server and the credential's kind.
 fn token_line(token: &backends::ApiTokenInfo) -> String {
     use backends::TokenLevel;
     let level = match token.level {
@@ -936,7 +937,12 @@ fn token_line(token: &backends::ApiTokenInfo) -> String {
         TokenLevel::Warning | TokenLevel::Unknown => "warning: ",
         TokenLevel::Problem => "PROBLEM: ",
     };
-    format!("API token: {level}{}", output::clean(&token.text))
+    let what = if token.context.is_some() || token.credential.is_some() {
+        "API credential (kubeconfig)"
+    } else {
+        "API token"
+    };
+    format!("{what}: {level}{}", output::clean(&token.text))
 }
 
 /// The sweep of pods without a row on a backend of pods (stage 6, C35):

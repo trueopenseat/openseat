@@ -327,25 +327,32 @@ pub enum TokenLife {
 /// The remaining life of the token of a Hub outside (C83), at `now`
 /// (seconds since the epoch), with its text.
 pub fn token_life(end: &Result<Option<i64>, String>, now: i64) -> (TokenLife, String) {
+    life_of("token", end, now)
+}
+
+/// The same for a credential that is `what` (`token`, `client
+/// certificate`).
+fn life_of(what: &str, end: &Result<Option<i64>, String>, now: i64) -> (TokenLife, String) {
     match end {
         Err(why) => (
             TokenLife::Problem,
-            format!("the token could not be read: {why}"),
+            format!("the {what} could not be read: {why}"),
         ),
         Ok(None) => (
             TokenLife::Warning,
-            "the token's end cannot be read from it (it is no JWT, or names no `exp`): the \
-             documentation makes a bounded token and renews it at half its life"
-                .to_owned(),
+            format!(
+                "the {what}'s end cannot be read from it (it is no JWT, or names no `exp`): the \
+                 documentation makes a bounded token and renews it at half its life"
+            ),
         ),
         Ok(Some(end)) => {
             let left = end - now;
             let at = super::client::utc_text(*end);
             let said = if left <= 0 {
-                format!("the token ends at {at}: it has ended, and the API refuses it")
+                format!("the {what} ends at {at}: it has ended, and the API refuses it")
             } else {
                 format!(
-                    "the token ends at {at}, in {} h ({} days)",
+                    "the {what} ends at {at}, in {} h ({} days)",
                     left / 3600,
                     left / 86_400
                 )
@@ -368,6 +375,51 @@ pub fn token_life(end: &Result<Option<i64>, String>, now: i64) -> (TokenLife, St
             }
         }
     }
+}
+
+/// What `check` and `admin status` say of the credential of a kubeconfig
+/// (C98) at `now`: its context, server and kind, and its life. A token
+/// and a client certificate the operator renews are judged by the
+/// thresholds of a token file (C83); a plug-in's credential is renewed by
+/// the Hub, which runs the plug-in again before its end, so its end is
+/// shown and not judged.
+pub fn credential_life(
+    seen: &Result<super::kubeconfig::CredentialSeen, String>,
+    now: i64,
+) -> (TokenLife, String) {
+    let seen = match seen {
+        Ok(seen) => seen,
+        Err(why) => return (TokenLife::Problem, format!("the kubeconfig: {why}")),
+    };
+    let head = format!(
+        "the context `{}`, the server `{}`, {}",
+        seen.context, seen.server, seen.kind
+    );
+    let (life, said) = match (seen.exec_ran, &seen.end) {
+        (Some(false), _) => (
+            TokenLife::Good,
+            "the plug-in has not run in this process yet: its credential's end is known once \
+             it has"
+                .to_owned(),
+        ),
+        (Some(true), Ok(None)) => (
+            TokenLife::Good,
+            "the plug-in named no end (`expirationTimestamp`): its credential is kept until \
+             the API answers 401, and the plug-in is then run again"
+                .to_owned(),
+        ),
+        (Some(true), Ok(Some(end))) => (
+            TokenLife::Good,
+            format!(
+                "the plug-in's credential ends at {}; the plug-in is run again {} s before",
+                super::client::utc_text(*end),
+                super::kubeconfig::EXPIRY_MARGIN
+            ),
+        ),
+        _ if seen.kind == "a client certificate" => life_of("client certificate", &seen.end, now),
+        _ => life_of("token", &seen.end, now),
+    };
+    (life, format!("{head}: {said}"))
 }
 
 /// The remaining life of the token of a Hub outside (C83), at `now`
@@ -459,7 +511,15 @@ async fn outside(examiner: &Examiner, entry: &Entry<'_>) -> Option<ReportSection
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    judge_token_life(&mut s, &seen.token_end, now);
+    match &seen.credential {
+        // A kubeconfig (C98): its context, server, credential and end.
+        Some(credential) => match credential_life(credential, now) {
+            (TokenLife::Good, said) => s.shown(said),
+            (TokenLife::Warning, said) => s.warning(said),
+            (TokenLife::Problem, said) => s.problem(said),
+        },
+        None => judge_token_life(&mut s, &seen.token_end, now),
+    }
     match &seen.clock {
         Ok(clock) => match judge_clock(clock) {
             ClockVerdict::Within(said) => s.shown(said),
@@ -1140,6 +1200,60 @@ mod tests {
             super::super::client::utc_text(1_800_000_000),
             "2027-01-15 08:00:00 UTC"
         );
+    }
+
+    /// [6.4-I] A kubeconfig's credential (C98): its context, server and
+    /// kind are named; a token or a client certificate the operator
+    /// renews is judged by the thresholds of C83; a plug-in's credential,
+    /// which the Hub renews by running the plug-in, has its end shown and
+    /// not judged; a kubeconfig that cannot be used is a problem.
+    #[test]
+    fn a_kubeconfig_credential_names_its_context_and_is_judged_by_its_kind() {
+        use super::super::kubeconfig::CredentialSeen;
+        let now = 1_800_000_000;
+        let seen = |kind: &str, end, exec_ran| {
+            Ok(CredentialSeen {
+                context: "hub-outside".into(),
+                server: "https://192.0.2.20:6443".into(),
+                kind: kind.into(),
+                end: Ok(end),
+                exec_ran,
+            })
+        };
+        for (left, level) in [
+            (30 * 86_400, TokenLife::Good),
+            (6 * 86_400, TokenLife::Warning),
+            (12 * 3600, TokenLife::Problem),
+        ] {
+            let (life, said) =
+                credential_life(&seen("a client certificate", Some(now + left), None), now);
+            assert_eq!(life, level, "{said}");
+            assert!(
+                said.starts_with("the context `hub-outside`, the server `https://192.0.2.20:6443`, a client certificate: the client certificate ends at"),
+                "{said}"
+            );
+            let (life, _) = credential_life(
+                &seen("a token in the kubeconfig", Some(now + left), None),
+                now,
+            );
+            assert_eq!(life, level);
+        }
+        let plugin = "a credential plug-in (`exec`: `get-token`, client.authentication.k8s.io/v1)";
+        let (life, said) = credential_life(&seen(plugin, Some(now + 600), Some(true)), now);
+        assert_eq!(life, TokenLife::Good);
+        assert!(
+            said.contains("2027-01-15 08:10:00 UTC") && said.contains(plugin),
+            "{said}"
+        );
+        let (life, said) = credential_life(&seen(plugin, None, Some(true)), now);
+        assert_eq!(life, TokenLife::Good);
+        assert!(said.contains("401"), "{said}");
+        let (life, said) = credential_life(&seen(plugin, None, Some(false)), now);
+        assert_eq!(life, TokenLife::Good);
+        assert!(said.contains("not run"), "{said}");
+        let (life, said) = credential_life(&Err("the kubeconfig k is not used".into()), now);
+        assert_eq!(life, TokenLife::Problem);
+        assert!(said.contains("not used"), "{said}");
     }
 
     /// [6.4-B] The account (C84): the chart's, as the content namespace

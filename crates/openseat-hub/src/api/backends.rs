@@ -214,12 +214,34 @@ pub fn api_token_info(
     keys_dir: &std::path::Path,
     now: i64,
 ) -> Option<openseat_types::api::backends::ApiTokenInfo> {
-    use openseat_exec::kubernetes::check::{TokenLife, token_life};
+    use openseat_exec::kubernetes::check::{TokenLife, credential_life, token_life};
     use openseat_types::api::backends::{ApiTokenInfo, TokenLevel};
-    let api = entry.kubernetes_api(keys_dir)?;
-    let end = openseat_exec::kubernetes::client::token_file_end(&api.token_file);
-    let (life, text) = token_life(&end, now);
+    let (end, (life, text), seen) = match entry.kubernetes_api(keys_dir) {
+        Some(api) => {
+            let end = openseat_exec::kubernetes::client::token_file_end(&api.token_file);
+            let judged = token_life(&end, now);
+            (end, judged, None)
+        }
+        // A kubeconfig (C98): read and judged now; a plug-in is not run,
+        // and its credential's end is the one it last gave this Hub.
+        None => {
+            let kubeconfig = entry.kubernetes_kubeconfig(keys_dir)?;
+            let seen = openseat_exec::kubernetes::kubeconfig::seen_in_file(
+                &kubeconfig.file,
+                kubeconfig.context.as_deref(),
+            );
+            let judged = credential_life(&seen, now);
+            let end = match &seen {
+                Ok(seen) => seen.end.clone(),
+                Err(why) => Err(why.clone()),
+            };
+            (end, judged, seen.ok())
+        }
+    };
     Some(ApiTokenInfo {
+        context: seen.as_ref().map(|s| s.context.clone()),
+        server: seen.as_ref().map(|s| s.server.clone()),
+        credential: seen.as_ref().map(|s| s.kind.clone()),
         level: match life {
             TokenLife::Good => TokenLevel::Good,
             TokenLife::Warning => TokenLevel::Warning,
@@ -465,6 +487,63 @@ mod tests {
         let inside: openseat_types::config::BackendConfig =
             toml::from_str("name = \"k8s\"\nkind = \"kubernetes\"").unwrap();
         assert_eq!(api_token_info(&inside, keys.path(), now), None);
+    }
+
+    /// [6.4-I] `admin status` shows the credential of a kubeconfig (C98):
+    /// the context, the server and the credential's kind, and its end with
+    /// the thresholds of `check`; a file it would not use is a problem.
+    #[test]
+    fn the_credential_of_a_kubeconfig_is_shown_with_its_context_and_server() {
+        use openseat_types::api::backends::TokenLevel;
+        use std::os::unix::fs::PermissionsExt;
+        let keys = tempfile::tempdir().unwrap();
+        let file = keys.path().join("kubeconfig");
+        let entry: openseat_types::config::BackendConfig = toml::from_str(
+            "name = \"k8s\"\nkind = \"kubernetes\"\napi_kubeconfig = \"kubeconfig\"\n\
+             api_context = \"hub-outside\"",
+        )
+        .unwrap();
+        let now = 1_800_000_000;
+        let write = |token: &str, mode: u32| {
+            std::fs::write(
+                &file,
+                format!(
+                    "clusters:\n- name: c\n  cluster:\n    server: https://192.0.2.20:6443\n    \
+                     certificate-authority-data: Y2E=\ncontexts:\n- name: hub-outside\n  \
+                     context: {{cluster: c, user: u}}\nusers:\n- name: u\n  user: {{token: \"{token}\"}}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (left, level) in [
+            (30 * 86_400, TokenLevel::Good),
+            (6 * 86_400, TokenLevel::Warning),
+            (12 * 3600, TokenLevel::Problem),
+        ] {
+            write(&token_ending(Some(now + left)), 0o600);
+            let shown = api_token_info(&entry, keys.path(), now).unwrap();
+            assert_eq!(shown.level, level, "{left}: {shown:?}");
+            assert_eq!(shown.context.as_deref(), Some("hub-outside"));
+            assert_eq!(shown.server.as_deref(), Some("https://192.0.2.20:6443"));
+            assert_eq!(
+                shown.credential.as_deref(),
+                Some("a token in the kubeconfig")
+            );
+            assert_eq!(
+                shown.ends_at,
+                Some(Timestamp::from_millis((now + left) * 1000))
+            );
+            assert!(
+                shown.text.contains("the context `hub-outside`"),
+                "{shown:?}"
+            );
+        }
+        write(&token_ending(Some(now + 30 * 86_400)), 0o644);
+        let shown = api_token_info(&entry, keys.path(), now).unwrap();
+        assert_eq!(shown.level, TokenLevel::Problem, "{shown:?}");
+        assert!(shown.text.contains("0600"), "{shown:?}");
+        assert_eq!(shown.context, None);
     }
 
     /// Stage 6, C35 (review M4): the gate of the sweep is shown as it is:

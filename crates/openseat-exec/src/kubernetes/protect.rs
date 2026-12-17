@@ -482,6 +482,9 @@ pub struct OutsideSeen {
     pub token_end: Result<Option<i64>, String>,
     /// The API's clock against the Hub's.
     pub clock: Result<super::client::Clock, String>,
+    /// For a kubeconfig (C98): its context, server, credential and end;
+    /// `None` for the token file of C83.
+    pub credential: Option<Result<super::kubeconfig::CredentialSeen, String>>,
 }
 
 /// The content namespace's own object, as far as the Hub may read it.
@@ -3861,10 +3864,12 @@ impl Facts for KubeFacts {
                 Err(e) => Err(e.to_string()),
             };
             let clock = self.client.clock().await.map_err(|e| e.to_string());
+            let credential = self.client.credential_seen().await;
             Some(OutsideSeen {
                 account,
                 token_end,
                 clock,
+                credential,
             })
         })
     }
