@@ -1146,8 +1146,12 @@ pub fn parse_name_service(text: &str) -> Result<std::net::IpAddr, String> {
         std::net::IpAddr::V4(a) => {
             a.is_unspecified() || a.is_loopback() || a.is_broadcast() || a.is_multicast()
         }
-        std::net::IpAddr::V6(a) => a.is_unspecified() || a.is_loopback() || a.is_multicast()
-            || a.to_ipv4_mapped().is_some(),
+        std::net::IpAddr::V6(a) => {
+            a.is_unspecified()
+                || a.is_loopback()
+                || a.is_multicast()
+                || a.to_ipv4_mapped().is_some()
+        }
     };
     if unreachable {
         return Err(format!(
@@ -4602,7 +4606,10 @@ impl HubConfig {
                 "is only for a Hub outside the cluster (`api_server` or `api_kubeconfig`): a Hub \
                  inside reads the name service from its own pod's `resolv.conf`; remove it",
             )?;
-            rule(&format!("{key}.name_service"), parse_name_service(service).map(drop))?;
+            rule(
+                &format!("{key}.name_service"),
+                parse_name_service(service).map(drop),
+            )?;
         }
         if let Some(kubeconfig) = &backend.api_kubeconfig {
             return Self::validate_kubernetes_kubeconfig(backend, key, kubeconfig);
