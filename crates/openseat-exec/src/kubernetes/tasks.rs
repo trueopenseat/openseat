@@ -142,7 +142,14 @@ pub struct Waits {
     /// is taken to be of a live call: `None` is the longest such a call
     /// lasts ([`Ctx::other_note_life`](super::tasks::Ctx)).
     pub other_note_life: Option<Duration>,
+    /// [`NOTE_REFRESH`]: how often a build under way writes its note
+    /// again, so that it stays younger than another process's limit.
+    pub note_refresh: Duration,
 }
+
+/// How often a build under way writes its note again: its time on the
+/// volume is the lease another Hub process reads (6.3-A).
+pub const NOTE_REFRESH: Duration = Duration::from_secs(60);
 
 impl Default for Waits {
     fn default() -> Self {
@@ -154,6 +161,7 @@ impl Default for Waits {
             claim_settle: CLAIM_SETTLE,
             check_life: super::probes::CHECK_POD_LIFE,
             other_note_life: None,
+            note_refresh: NOTE_REFRESH,
         }
     }
 }
@@ -240,6 +248,12 @@ pub enum Crash {
     AfterOutputAside,
 }
 
+/// For tests: where a build stands still, as a process that is not
+/// scheduled or a volume that stalls. The build adds a permit to the
+/// first semaphore when it gets there and waits for one of the second.
+#[cfg(feature = "host-pod")]
+pub type Pause = Arc<(tokio::sync::Semaphore, tokio::sync::Semaphore)>;
+
 /// What a test does at a point of the finishing, with the pod and the
 /// tree.
 #[cfg(feature = "host-pod")]
@@ -301,6 +315,9 @@ pub struct Work {
     /// Called before the agent is asked to finish, and after it did.
     #[cfg(feature = "host-pod")]
     hooks: Mutex<(Option<Hook>, Option<Hook>)>,
+    /// Where a build stands still before its record, once.
+    #[cfg(feature = "host-pod")]
+    pause_before_record: Mutex<Option<Pause>>,
 }
 
 impl std::fmt::Debug for Work {
@@ -338,6 +355,8 @@ impl Work {
             crash: Mutex::default(),
             #[cfg(feature = "host-pod")]
             hooks: Mutex::default(),
+            #[cfg(feature = "host-pod")]
+            pause_before_record: Mutex::default(),
         }
     }
 
@@ -406,6 +425,24 @@ impl Work {
 
     /// For tests: `hook` is called with the build's last pod and the
     /// tree before its agent is asked to finish.
+    /// For tests: the next build stands still at `pause` before it
+    /// writes its record.
+    #[cfg(feature = "host-pod")]
+    pub fn pause_before_record(&self, pause: Option<Pause>) {
+        *lock(&self.pause_before_record) = pause;
+    }
+
+    #[cfg(feature = "host-pod")]
+    pub(super) async fn paused_before_record(&self) {
+        let pause = lock(&self.pause_before_record).take();
+        if let Some(pause) = pause {
+            pause.0.add_permits(1);
+            if let Ok(permit) = pause.1.acquire().await {
+                permit.forget();
+            }
+        }
+    }
+
     #[cfg(feature = "host-pod")]
     pub fn before_finish(&self, hook: Option<Hook>) {
         lock(&self.hooks).0 = hook;

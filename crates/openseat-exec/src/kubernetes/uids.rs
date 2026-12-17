@@ -556,6 +556,21 @@ impl UidClaims {
         io::Error::new(io::ErrorKind::PermissionDenied, FENCED)
     }
 
+    /// Runs `f` under the claims' lock, which every Hub process takes to
+    /// give a claim back or refresh one: the builds' notes, which are in
+    /// the same directory, are taken over, renewed and checked under it
+    /// as well (6.3-A), so a note healed by another process is never
+    /// followed by its writer's record. Waits for the lock as a give
+    /// does, and fails with `WouldBlock` when it stayed another's.
+    pub async fn under_lock<T, F>(&self, f: F) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: Fn() -> io::Result<T> + Clone + Send + 'static,
+    {
+        let wait = *lock(&self.lock_wait);
+        with_lock(self.dir.clone(), self.makes(), wait, None, f).await
+    }
+
     /// The word of this handle: of this Hub process.
     pub fn process(&self) -> &str {
         &self.process

@@ -27,9 +27,18 @@ See the status and the known limitations in the [README](./README.md).
   call of its own held, so it took another replica's build under way for
   one that was cut off: the cluster run saw an environment removed just
   after it was built, and the instance's start failed (`bin/uvicorn`:
-  ENOENT). A note now names the Hub process that wrote it and when; the
-  note of another process is put right only once it is older than a
-  build, its finishing and a maintenance pod may last.
+  ENOENT). A note now names the Hub process that wrote it, its member,
+  and when. The note of another process is put right at once when its
+  member is gone (a restarted Hub's earlier process), and otherwise only
+  once it is older, by the volume's clock (the note file's time), than a
+  build, its finishing and a maintenance pod may last; a build under way
+  writes its note again every minute. Another process takes a note over,
+  under the claims' lock, before it puts it right, and a build records
+  its environment only while its note is still its own, under the same
+  lock: a build that stood still while another process put it right
+  records nothing. A call that finds the record beside a live process's
+  note uses the environment. A note of an earlier release is put right
+  at once, as before.
 
 ### The `kubernetes` kind: one pod on the Hub's SQLite file (stage 6, C81)
 
