@@ -528,8 +528,11 @@ async fn a_token_file_that_is_a_fifo_is_refused_without_waiting() {
     assert!(why.contains("not a plain file"), "{why}");
 
     let client = ApiClient::new(cfg);
-    let answer =
-        tokio::time::timeout(Duration::from_secs(3), client.get_pod("openseat-pod-i-0001")).await;
+    let answer = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.get_pod("openseat-pod-i-0001"),
+    )
+    .await;
     if answer.is_err() {
         unblock(token.clone()).join().unwrap();
     }

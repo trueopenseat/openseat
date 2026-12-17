@@ -429,6 +429,8 @@ struct Outside {
     clock: i64,
     /// Whether the account is allowed everything it asks.
     admin: bool,
+    /// What the content namespace's `openseat.io/hub-account` names.
+    annotated: &'static str,
 }
 
 impl Default for Outside {
@@ -437,6 +439,7 @@ impl Default for Outside {
             account: HUB_ACCOUNT,
             clock: 0,
             admin: false,
+            annotated: HUB_ACCOUNT,
         }
     }
 }
@@ -482,7 +485,7 @@ async fn outside_cluster(outside: Outside) -> (String, Api) {
                 200,
                 json!({"kind": "Namespace", "metadata": {"name": NAMESPACE,
                     "labels": chart_labels(),
-                    "annotations": {"openseat.io/hub-account": HUB_ACCOUNT,
+                    "annotations": {"openseat.io/hub-account": outside.annotated,
                         "meta.helm.sh/release-namespace": "openseat"}}})
                 .to_string(),
             );
@@ -714,6 +717,79 @@ async fn check_from_outside_fails_another_account_and_an_administrator() {
             "{right}: {text}"
         );
     }
+}
+
+/// [6.4-B] Without `api_server` no path of a Hub outside runs (C82): the
+/// configuration is not outside, `check` adds no section for it, asks no
+/// `SelfSubjectReview` and reads no token's life or clock, and the rights
+/// are asked as of a Hub pod; with the cluster out of reach as well, no
+/// token file of the keys directory is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_api_server_no_outside_path_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    assert!(!config.kubernetes_outside());
+    assert!(
+        config
+            .backends
+            .iter()
+            .all(|b| b.kubernetes_api(&config.server.keys_dir).is_none())
+    );
+    database(&config).await;
+    let api = cluster(|_| false, Some(chart_labels())).await;
+    let (text, _) = openseat_hub::check::report_with_cluster(&config, reached(&api)).await;
+    assert!(text.contains("backend `k8s` (Kubernetes)"), "{text}");
+    assert!(
+        !text.contains(&format!("backend `k8s`: {OUTSIDE}")),
+        "{text}"
+    );
+    for outside in ["SelfSubjectReview", "the token ends", "the API's clock"] {
+        assert!(!text.contains(outside), "{outside}: {text}");
+    }
+    assert!(
+        !api.asked()
+            .iter()
+            .any(|a| a.path() == "/apis/authentication.k8s.io/v1/selfsubjectreviews"),
+        "{:?}",
+        api.asked()
+    );
+    // Reached as a pod, where this test is none: no token file is read.
+    let (text, _) = openseat_hub::check::report(&config).await;
+    assert!(
+        !text.contains(&format!("backend `k8s`: {OUTSIDE}")),
+        "{text}"
+    );
+    assert!(!text.contains("token file"), "{text}");
+}
+
+/// [6.4-B] An annotation `openseat.io/hub-account` that names no service
+/// account is a warning (C84): the own-pod right is then asked of the
+/// token's own account, never left unasked in silence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_warns_of_an_annotation_that_names_no_service_account() {
+    let (text, _, _) = checked_outside(
+        Outside {
+            annotated: "kubernetes-admin",
+            ..Outside::default()
+        },
+        MONTH,
+    )
+    .await;
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        lines.iter().any(|l| l.contains("warning")
+            && l.contains("`kubernetes-admin`")
+            && l.contains("not a service account")),
+        "{lines:#?}"
+    );
+    let refused = text
+        .lines()
+        .find(|l| l.contains("refused, as they must be ("))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        refused.contains("get pods `openseat-hub-0` in the Hub's own namespace"),
+        "{refused}"
+    );
 }
 
 /// [6.4-B] The token's life: below seven days a warning, below one day a

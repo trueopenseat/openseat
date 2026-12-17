@@ -22,14 +22,27 @@ See the status and the known limitations in the [README](./README.md).
   request), and its mode (at most 0600), owner (the Hub's user) and kind
   (a plain file) are checked each time: otherwise nothing is sent and the
   backend answers `backend.runtime_unavailable`; at the start the Hub
-  refuses. A `401` closes nothing.
+  refuses. The file is opened without following a symbolic link and
+  without waiting on a FIFO: a link and a FIFO are refused; a token is
+  replaced by renaming a new file into place. A `401` closes nothing.
 - **`check` and `backend sweep` from outside.** `check` no longer refuses
   a Hub outside as "not in a cluster": it examines the backend by the
   entry's keys and adds the account (a `SelfSubjectReview`, compared with
   the content namespace's `openseat.io/hub-account`), the rights with the
   own-pod right among those refused, the token's life (warning below seven
   days, problem below one) and the clock against the API's `Date` (the
-  request's time plus 2 s allowed).
+  request's time plus 2 s allowed; a request slower than a second is not
+  conclusive, a warning). An annotation `openseat.io/hub-account` that
+  names no service account is a warning, and the own-pod right is asked
+  of the token's own account. `SelfSubjectReview` needs Kubernetes 1.28 or
+  later.
+- **`admin status` and `admin backends` show the token's end** of a
+  `kubernetes` entry with `api_server`, with the thresholds of `check`
+  (the new `api_token` of a backend); `admin status` lists a token below
+  seven days, or one that cannot be read, among its warnings.
+- **The one-pod rule of a Hub on SQLite (C33 (e), C81) does not apply to a
+  Hub outside** (C89), at the start or in `check`, whatever pod variables
+  its environment holds.
 - A Hub outside records no pod and reads none of the Hub's pods, as a
   stated case.
 - Not yet: the binding of first contact, the lock, the relay and the

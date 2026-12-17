@@ -286,7 +286,9 @@ impl TokenFileError {
     pub fn text(&self, file: &Path, sent: &str) -> String {
         let named = file.display();
         match self {
-            TokenFileError::Unreadable(e) => format!("the token file {named} cannot be read{sent}: {e}"),
+            TokenFileError::Unreadable(e) => {
+                format!("the token file {named} cannot be read{sent}: {e}")
+            }
             TokenFileError::NotUsed(fault) => format!(
                 "the token file {named} is not used{sent}: {fault}. It must be a plain file of \
                  the Hub's user, of mode 0600 or narrower"
@@ -299,7 +301,9 @@ impl TokenFileError {
 /// The token file of a Hub outside the cluster as the Hub's start judges
 /// it (C83), by [`read_token_file`]. Each request judges it again.
 pub fn check_token_file(file: &Path) -> Result<(), String> {
-    read_token_file(file).map(drop).map_err(|e| e.text(file, ""))
+    read_token_file(file)
+        .map(drop)
+        .map_err(|e| e.text(file, ""))
 }
 
 /// The end of the token a file of a Hub outside holds now (C83), for

@@ -3752,12 +3752,15 @@ impl Facts for KubeFacts {
                 // The Hub's account as the content namespace names it,
                 // else the token's own (§10.1): so that a token of
                 // another user, an administrator's, is asked the own-pod
-                // right of the Hub's account too.
+                // right of the Hub's account too. An annotation that
+                // names no service account is not taken (`check` warns of
+                // it): the token's own account is asked.
                 let named = match self.namespace().await {
                     NamespaceSeen::Read(object) => object
                         .pointer("/metadata/annotations")
                         .and_then(|a| a.get(super::check::HUB_ACCOUNT_ANNOTATION))
                         .and_then(Value::as_str)
+                        .filter(|named| service_account(named).is_some())
                         .map(str::to_owned),
                     _ => None,
                 };

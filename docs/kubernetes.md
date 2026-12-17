@@ -1774,7 +1774,13 @@ api_token_file = "kubernetes-token"      # under server.keys_dir
   keep running.
 - **A Hub outside is no pod.** It records no pod of its own, proves no
   succession by a pod, and computes no Traefik value of a replica; pod
-  variables set in its environment are said in the log and not used.
+  variables set in its environment are said in the log and not used. On
+  SQLite, the rule that only one pod may mount the database's volume
+  (`accept_shared_volume_risk`) does not apply to it, at its start or in
+  `check`.
+- **Kubernetes 1.28 or later**, as for the chart (which needs 1.30):
+  `check` from outside asks who the token is for by a
+  `SelfSubjectReview`, which older clusters do not serve.
 
 ### What `check` adds from outside
 
@@ -1782,17 +1788,26 @@ api_token_file = "kubernetes-token"      # under server.keys_dir
 wherever it runs. It examines what it examines inside, and adds a section
 "the Hub outside the cluster":
 
-- **Who the token is for**, by a `SelfSubjectReview`: a service account,
-  not of the content namespace, and the one the content namespace names
-  in its annotation `openseat.io/hub-account`. Where the namespace names
-  none (a chart before 6.4-F), the account is shown with a warning. A
-  person's or an administrator's credential fails.
+- **Who the token is for**, by a `SelfSubjectReview`
+  (`authentication.k8s.io/v1`, which needs Kubernetes 1.28 or later; the
+  chart's own minimum, 1.30, has it): a service account, not of the
+  content namespace, and the one the content namespace names in its
+  annotation `openseat.io/hub-account`. Where the namespace names none (a
+  chart before 6.4-F), the account is shown with a warning. Where the
+  annotation names something that is no service account, `check` warns,
+  does not compare the token with it, and asks the own-pod right below of
+  the token's own account. A person's or an administrator's credential
+  fails.
 - **The rights**, as inside, with the Hub's own namespace taken from that
   account and the right to `get` the Hub's first replica by name (the
   own-pod Role of a Hub inside) among those that must be refused. An
   administrator's token is allowed what must be refused, and fails.
 - **The token's life**, read from its claims without judging its
   signature: a warning below seven days, a problem below one.
+  `openseat admin status` and `openseat admin backends` show the same end
+  with the same levels on the backend's `API token:` line, and `admin
+  status` lists a token below seven days, or one whose file cannot be
+  read, among its warnings.
 - **The clock**: the Hub's clock against the API's `Date` header. The
   header is to the second, so `check` allows the request's own time plus
   two seconds, and fails beyond it. A request that took more than a

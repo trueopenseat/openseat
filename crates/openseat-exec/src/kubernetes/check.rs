@@ -271,10 +271,25 @@ pub fn judge_account(s: &mut ReportSection, user: &str, content: &str, namespace
         ));
         return;
     }
-    match (
-        annotation(namespace, HUB_ACCOUNT_ANNOTATION),
-        annotation(namespace, RELEASE_NAMESPACE_ANNOTATION),
-    ) {
+    // An annotation that names no service account names no account of
+    // the chart's: it is said, and the token's own account is taken, for
+    // the own-pod right too.
+    let mut said = false;
+    let named = match annotation(namespace, HUB_ACCOUNT_ANNOTATION) {
+        Some(named) if service_account(named).is_none() => {
+            said = true;
+            s.warning(format!(
+                "the content namespace's annotation `{HUB_ACCOUNT_ANNOTATION}` names \
+                 `{named}`, which is not a service account: the token is not compared with \
+                 it, and the right to `get` the Hub's own pod is asked of the token's own \
+                 account (`{user}`). The chart's install for a Hub outside names its account \
+                 there"
+            ));
+            None
+        }
+        named => named,
+    };
+    match (named, annotation(namespace, RELEASE_NAMESPACE_ANNOTATION)) {
         (Some(expected), _) if expected == user => s.shown(format!(
             "the token is for `{user}`, the chart's account for a Hub outside, as the content \
              namespace names it (a `SelfSubjectReview`)"
@@ -288,6 +303,10 @@ pub fn judge_account(s: &mut ReportSection, user: &str, content: &str, namespace
             "the token is for `{user}`, an account of the namespace `{own}`, and the chart was \
              installed in `{release}`: another account's token"
         )),
+        (None, _) if said => s.shown(format!(
+            "the token is for `{user}` (a `SelfSubjectReview`), a service account outside \
+             the content namespace"
+        )),
         (None, _) => s.warning(format!(
             "the token is for `{user}` (a `SelfSubjectReview`); the content namespace does not \
              name the Hub's account (the annotation `{HUB_ACCOUNT_ANNOTATION}`, which the \
@@ -296,14 +315,28 @@ pub fn judge_account(s: &mut ReportSection, user: &str, content: &str, namespace
     }
 }
 
+/// How near its end a token is (C83), by [`TOKEN_WARN_SECS`] and
+/// [`TOKEN_FAIL_SECS`]: what `check` and `admin status` both say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenLife {
+    Good,
+    Warning,
+    Problem,
+}
+
 /// The remaining life of the token of a Hub outside (C83), at `now`
-/// (seconds since the epoch).
-pub fn judge_token_life(s: &mut ReportSection, end: &Result<Option<i64>, String>, now: i64) {
+/// (seconds since the epoch), with its text.
+pub fn token_life(end: &Result<Option<i64>, String>, now: i64) -> (TokenLife, String) {
     match end {
-        Err(why) => s.problem(format!("the token could not be read: {why}")),
-        Ok(None) => s.warning(
+        Err(why) => (
+            TokenLife::Problem,
+            format!("the token could not be read: {why}"),
+        ),
+        Ok(None) => (
+            TokenLife::Warning,
             "the token's end cannot be read from it (it is no JWT, or names no `exp`): the \
-             documentation makes a bounded token and renews it at half its life",
+             documentation makes a bounded token and renews it at half its life"
+                .to_owned(),
         ),
         Ok(Some(end)) => {
             let left = end - now;
@@ -318,16 +351,32 @@ pub fn judge_token_life(s: &mut ReportSection, end: &Result<Option<i64>, String>
                 )
             };
             if left < TOKEN_FAIL_SECS {
-                s.problem(format!(
-                    "{said}: below one day. Renew it now; the documentation's timer renews \
-                     it at half its life"
-                ));
+                (
+                    TokenLife::Problem,
+                    format!(
+                        "{said}: below one day. Renew it now; the documentation's timer \
+                         renews it at half its life"
+                    ),
+                )
             } else if left < TOKEN_WARN_SECS {
-                s.warning(format!("{said}: below seven days. Is its renewal running?"));
+                (
+                    TokenLife::Warning,
+                    format!("{said}: below seven days. Is its renewal running?"),
+                )
             } else {
-                s.shown(said);
+                (TokenLife::Good, said)
             }
         }
+    }
+}
+
+/// The remaining life of the token of a Hub outside (C83), at `now`
+/// (seconds since the epoch), as a line of `check`.
+pub fn judge_token_life(s: &mut ReportSection, end: &Result<Option<i64>, String>, now: i64) {
+    match token_life(end, now) {
+        (TokenLife::Good, said) => s.shown(said),
+        (TokenLife::Warning, said) => s.warning(said),
+        (TokenLife::Problem, said) => s.problem(said),
     }
 }
 
@@ -1124,5 +1173,31 @@ mod tests {
             [ReportLevel::Problem]
         );
         assert_eq!(judged(hub, &NamespaceSeen::NoRight), [ReportLevel::Warning]);
+    }
+
+    /// [6.4-B] An annotation `openseat.io/hub-account` that names no
+    /// service account is said with a warning (C84): it is not compared,
+    /// and the own-pod right is asked of the token's own account, not left
+    /// unasked in silence.
+    #[test]
+    fn an_annotation_that_names_no_service_account_is_a_warning() {
+        let hub = "system:serviceaccount:openseat:openseat-hub";
+        for named in ["kubernetes-admin", "system:serviceaccount:openseat", ""] {
+            let namespace = NamespaceSeen::Read(serde_json::json!({"metadata": {"annotations": {
+                HUB_ACCOUNT_ANNOTATION: named,
+                RELEASE_NAMESPACE_ANNOTATION: "openseat"}}}));
+            let mut s = ReportSection::new("t");
+            judge_account(&mut s, hub, "content", &namespace);
+            assert_eq!(
+                levels(&s),
+                [ReportLevel::Warning, ReportLevel::Shown],
+                "{named}"
+            );
+            let text = &s.lines[0].text;
+            assert!(
+                text.contains("not a service account") && text.contains("own pod"),
+                "{text}"
+            );
+        }
     }
 }
