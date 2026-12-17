@@ -270,6 +270,57 @@ async fn an_incomplete_list_closes_nothing() {
     b.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
 
+/// [6.4-B] A token that ended or was revoked: every call is answered
+/// `401` (C83), for longer than any time the machine waits on a pod. An
+/// API that answers so is one that cannot be used now: a running
+/// instance is never taken for lost, ended or stopped, its row stays
+/// open, its pod is not deleted, and it serves throughout. With a token
+/// accepted again, nothing was done to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_run_of_unauthorized_answers_marks_no_running_instance_lost_or_stopped() {
+    let f = fixture!();
+    let b = f.kind_with(|c| {
+        c.no_pod_grace = Duration::ZERO;
+        c.orphan_age = Duration::ZERO;
+        c.orphan_gap = Duration::from_millis(20);
+        c.sweep_start.clean_stop = true;
+    });
+    let i = started(&f, &b).await;
+    b.housekeeping().await.unwrap();
+    assert_eq!(b.remote().sweep_gate(), SweepGate::Open);
+    f.cluster.set_faults(Faults {
+        unauthorized: true,
+        ..Default::default()
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    let mut rounds = 0;
+    while std::time::Instant::now() < until {
+        b.housekeeping().await.ok();
+        let status = b.status(&i).await;
+        assert!(
+            !matches!(status, Ok(Status::Exited { .. })),
+            "round {rounds}: {status:?}"
+        );
+        let row = row_of(&f, &i.instance_id);
+        assert_eq!(row.state, RemoteState::Ready, "round {rounds}: {row:?}");
+        assert_eq!(
+            f.cluster.pods().len(),
+            1,
+            "round {rounds}: no pod is deleted"
+        );
+        rounds += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(rounds > 20, "{rounds}");
+    f.cluster.set_faults(Default::default());
+    b.housekeeping().await.unwrap();
+    wait_ready(&b, &i, READY).await;
+    assert_eq!(b.status(&i).await.unwrap(), Status::Running);
+    assert_eq!(row_of(&f, &i.instance_id).state, RemoteState::Ready);
+    b.stop(&i, Duration::from_secs(5)).await.unwrap();
+    assert!(f.cluster.pods().is_empty());
+}
+
 /// C35, the gate: a Hub that starts on a database that lacks rows (a
 /// restore, a move, a copied file) finds running pods it has no row for.
 /// They are somebody's instances and are not deleted, whether or not the
