@@ -1745,12 +1745,18 @@ stopped. A running Hub reads the authority once, at its start.
 
 **Status: in progress, until piece 6.4-G of stage 6 has run it on a
 cluster.** This section grows with the pieces of §10 of the design. What
-is built so far (piece 6.4-B) is the Hub's way to the API from an ordinary
-host, `check` from there, and `backend sweep` from there. Not built yet:
-the binding of an agent's certificate to its one-time value (6.4-C), the
-lock on the shared volume and its checks of the Hub's own mount (6.4-D),
-the relay (6.4-E) and the chart's install without a Hub (6.4-F). Until
-they are, a Hub outside is not a supported installation.
+is built so far is the Hub's way to the API from an ordinary host, `check`
+from there, and `backend sweep` from there (piece 6.4-B), and the lock on
+the shared volume with its gate, the stand-down of a Hub that may hold a
+copy of the state, and `check`'s lines for the Hub's own mount (6.4-D). Not
+built yet: the binding of an agent's certificate to its one-time value
+(6.4-C), the relay (6.4-E) and the chart's install without a Hub (6.4-F).
+Until they are, a Hub outside is not a supported installation.
+
+A Hub outside serves `kubernetes` entries only: a configuration with
+`api_server` and an entry of another kind is refused at load, naming the
+entry. The helper of the host kinds runs as root on the data directory,
+which the root-squashed export for the Hub's host refuses.
 
 ### How the Hub reaches the API
 
@@ -1832,8 +1838,125 @@ wherever it runs. It examines what it examines inside, and adds a section
   second compares nothing: `check` says the comparison is not
   conclusive, with a warning, and does not widen the allowance.
 
-The way to the agents, the Hub's own mount and the lock come with their
-pieces; `check` says so.
+It also adds the lines of `hub.lock` and of the Hub's own mount (below).
+The way to the agents comes with its piece; `check` says so.
+
+### The Hub's own mount of the shared volume
+
+The Hub's host mounts **the same NFS export** that the content namespace's
+persistent volume names, **at the same path** as `server.data_dir`. The
+layout of the volume and its sub-paths are unchanged; the Hub is one more
+client, as a second node is.
+
+- **Mount options**: `vers=4.2,hard,nosuid,nodev`, as the persistent
+  volume's, with the locks on the server (no `nolock`, `local_lock=none`).
+- **The export for the Hub's host**: `secure` and `root_squash`. With
+  `AUTH_SYS` (`sec=sys`), **root on the Hub's host can read and write every
+  space's files**: it can become any user id, and root squashing does not
+  stop that. The host is as trusted as a node and as the Hub itself. Where
+  the network between the host and the server is not your own, mount with
+  Kerberos (`sec=krb5i` or `sec=krb5p`), or through a tunnel.
+- **The Hub's user** is in neither `space_uids` nor `build_uids`, and is a
+  member of the volume's group with that group's number on the host. The
+  host has no account in either range.
+- **The NFS client**: `recover_lost_locks` must be 0, which is the default
+  (`/sys/module/nfs/parameters/recover_lost_locks`; set
+  `options nfs recover_lost_locks=0` if it is not). With 1 the client
+  takes a lost lock back silently after the server's lease ran out, while
+  another Hub may have held it.
+- **The NFS server's lease** must be at least **90 s** (on a Linux server,
+  `/proc/fs/nfsd/nfsv4leasetime`; 90 is the default).
+
+`check` reads the Hub's own mount table and says, each on its own line:
+an NFS mount that is not `vers=4.2`, not `hard` (or `soft`, `softerr`),
+without `nosuid`, without `nodev`, or with locks kept on the host
+(`nolock`, `local_lock=` other than `none`) is a problem; `sec=` is shown,
+and `sec=sys` is a warning; `recover_lost_locks` other than 0, or not
+readable, is a problem. The lease and the other host are said each time as
+not verified: `check` cannot read either. `secure`, `root_squash` and who
+has root on the host are preconditions, not verified.
+
+### `hub.lock`: one Hub per installation's state
+
+A Hub with a `kubernetes` backend takes **`hub.lock`** at the root of its
+data directory (the shared volume) before it opens its database, and holds
+it for its life. A Hub outside takes it **exclusive**. So does a Hub inside
+the cluster on SQLite (one replica); the replicas of a Hub inside on
+PostgreSQL take it **shared**. A Hub that cannot take it refuses to start,
+names the file and what its holder wrote there (its member and its
+process), and says to stop the other Hub first. So two Hubs outside, or a
+Hub outside and a Hub inside, never run at once on one volume.
+
+The lock is the fence between **copies of the Hub's state**: a second
+host started from a backup or a copied state directory while the first
+still runs. Epochs do not fence two copies: each copy takes an epoch above
+its own rows and the clock, and they would overtake each other at every
+pod; the cluster's API is not fenced by epochs at all. The lock is not
+the fence between the members of one database, which the database fences.
+
+An NFS 4 lock is leased: a host cut off from the server loses it after the
+server's lease time, and another Hub may then take it. So:
+
+- **The Hub confirms the lock every 5 s**: a write of a few bytes and a
+  sync on the lock's own descriptor. Once the NFS client has lost the
+  lock, that write fails (`EIO`). A confirmation counts from the moment it
+  was **issued**, on the machine's clock since boot (`CLOCK_BOOTTIME`), not
+  from when it completed.
+- **The gate.** Every action that changes the installation begins only
+  while the last confirmation that succeeded was issued less than **20 s**
+  ago, and ends inside those 20 s: every create, delete and other change
+  asked of the cluster's API (each with a **10 s** deadline, cut further to
+  end inside the window; reads keep their 30 s), `env` and `stop` to an
+  agent, and every call on the data directory (checked when it is issued,
+  through the guarded calls every volume operation already goes through).
+  A hard mount that stops answering makes the confirmations wait, so the
+  last success ages and the gate shuts by itself. While it is shut,
+  `admin status` says so among its warnings.
+- **A lock found lost ends the Hub** (exit status 75): it is never taken
+  back, by the Hub or by the client. The service manager may start it
+  again, and the new start takes the lock or is refused.
+- With a lease of at least 90 s, anything the Hub sent lands within 20 s of
+  a confirmation the server accepted, well inside a lease that cannot have
+  run out before.
+- **What the gate does not close**: a call on the volume that began inside
+  the window and then stalled on a hard mount can still reach the server
+  after it. The operator's fencing of the old host closes that (below).
+
+### When an agent has seen a higher epoch: the Hub stands down
+
+An agent that answers `agent.epoch_lower` for an instance this Hub holds
+has been shown a higher epoch by another Hub. Where a second copy of the
+state can exist (a Hub outside, or any Hub whose `hub.lock` is exclusive)
+this Hub **stands down**: it does not take the instance again above that
+epoch, ends nothing and deletes nothing. The instance is unknown to it,
+it makes and deletes no pod on that backend any more, and `admin status`
+says "another Hub has spoken to pods of this installation with a higher
+epoch", naming the backend and the instance. The operator decides: stop
+the Hub that should not run (or fence its host), then restart this one.
+The replicas of a PostgreSQL database inside the cluster keep taking the
+row again, as before: the database fences them.
+
+### Fencing the old host
+
+Before a Hub starts on another host with a copy of the state (a move, a
+restore, a replacement host), **stop the first Hub, or fence its host**:
+power it off, remove its entry from the export, or revoke its token. The
+lock's lease and the gate bound what a cut-off Hub can still send, but a
+volume operation already in flight on a stalled mount, and a host whose
+clock or lease is wrong, are stopped only by stopping that host. `check`
+cannot see the other host, and says so each time.
+
+### Moving between the modes, and the lock's migration
+
+Migration 38 records that the installation's Hubs take `hub.lock`. It is
+recorded as one that no binary may run beside without knowing it: a Hub
+of an earlier build, which takes no lock, refuses the database once it is
+there ("a database is served only by a release at most one ahead", naming
+migration 38), and a Hub outside refuses a database without the record.
+So **both sides of a move run 6.4-D or later**: start the Hub inside once
+on the new release before a move, and keep the Hub outside on it too. A
+Hub started in one mode while the other still runs is refused by
+`hub.lock`.
 
 ## Several replicas behind Traefik
 
