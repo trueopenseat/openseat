@@ -421,6 +421,14 @@ fn kubernetes(
     // C82) accepts no agent without the binding of its first certificate,
     // whatever its pod's age (C86).
     cfg.outside = cluster.client().config().outside;
+    // `agent_route = "relay"` (C85, C87): every link to an agent goes
+    // through the relay named, and the Hub never dials a pod's address.
+    cfg.route = entry.kubernetes_relay().map(|relay| {
+        crate::remote::relay::RelayRoute::new(
+            relay.address,
+            std::time::Duration::from_millis(relay.connect_timeout.as_millis()),
+        )
+    });
     // The time a pod has to be pulled and to answer is the least a space
     // may ask for on this backend.
     cfg.startup_timeout = std::time::Duration::from_millis(

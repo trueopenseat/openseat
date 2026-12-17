@@ -163,6 +163,9 @@ pub struct AuthorityArgs {
     pub replace: bool,
     pub now: bool,
     pub compromised: bool,
+    /// Step 2 goes on though the relay does not list the new authority
+    /// (C87).
+    pub force: bool,
 }
 
 /// What a step needs the cluster for, when this build has none to give.
@@ -171,6 +174,64 @@ fn no_cluster(what: &str) -> String {
         "{what} The Hub of this release has no cluster client, so `--replace` cannot restart \
          them; stop them first, or run the step again when they have confirmed."
     )
+}
+
+/// Step 2 and the relay (C87): for each `kubernetes` entry that reaches its
+/// agents through a relay, asks the relay to open one of the entry's open
+/// instances and reads the authorities it says it holds. Refused unless the
+/// new one is among them, or `--force`. Nothing is asked of an entry on the
+/// direct route or with no instance to open.
+async fn relay_gate(
+    config: &HubConfig,
+    store: &HubStore,
+    set: &openseat_exec::remote::authority::AuthoritySet,
+    rows: &[openseat_types::remote::RemoteInstance],
+    new: &str,
+    args: AuthorityArgs,
+) -> Result<Option<String>, String> {
+    use openseat_exec::remote::authority::{Authorities, DEFAULT_CERT_LIFE, HubCredentials};
+    use openseat_exec::remote::relay::{RelayRoute, authorities_of};
+    use openseat_exec::remote::rotation::{Options, judge_relay_list};
+    let mut notes = Vec::new();
+    for entry in config.kubernetes_entries() {
+        let Some(relay) = entry.kubernetes_relay() else {
+            continue;
+        };
+        let Some(pod) = rows
+            .iter()
+            .filter(|r| {
+                r.backend == entry.name && r.state != openseat_types::remote::RemoteState::Closed
+            })
+            .find_map(|r| r.address.as_deref().and_then(|a| a.parse().ok()))
+        else {
+            continue;
+        };
+        let installation = store
+            .installation_id()
+            .await
+            .map_err(|e| format!("the installation's id cannot be read: {e}"))?;
+        let creds = HubCredentials::new(
+            Authorities::new(set.clone()),
+            "rotate-keys",
+            &installation,
+            DEFAULT_CERT_LIFE,
+        );
+        let route = RelayRoute::new(
+            relay.address,
+            std::time::Duration::from_millis(relay.connect_timeout.as_millis()),
+        );
+        let listed = authorities_of(&creds, &route, pod).await;
+        let opts = Options {
+            force: args.force,
+            ..Options::default()
+        };
+        match judge_relay_list(listed, new, opts) {
+            Ok(Some(note)) => notes.push(format!("The relay of `{}`: {note}.", entry.name)),
+            Ok(None) => {}
+            Err(e) => return Err(format!("backend `{}`: {e}", entry.name)),
+        }
+    }
+    Ok((!notes.is_empty()).then(|| notes.join("\n")))
 }
 
 /// Rotates the authority of the agents, with the Hub stopped.
@@ -255,6 +316,13 @@ async fn authority_steps(
                     } else {
                         format!("{what} Start the Hub so that it reaches them, or give --replace.")
                     });
+                }
+                // C87: with a relay in the way, the relay must carry the
+                // connections of certificates issued under the new
+                // authority. The list is the relay's own word, so this is
+                // advisory: `--force` goes on.
+                if let Some(note) = relay_gate(config, store, &set, &rows, &new, args).await? {
+                    out.push_str(&format!("{note}\n"));
                 }
                 set = set
                     .signing_with(&new)

@@ -373,6 +373,12 @@ pub struct Settings {
     /// (piece 6.4-G): the entry's `name_service`. A Hub inside reads its
     /// own pod's `resolv.conf` and has none here.
     pub name_service: Option<std::net::SocketAddr>,
+    /// The relay a Hub outside dials the agents through (piece 6.4-E,
+    /// C87): the entry's `relay_address`, with `agent_route = "relay"`.
+    /// `None`: the direct route. The route is a setting of the entry that
+    /// can change an answer of the probes, so it is part of their record
+    /// (C46) and `check` names it.
+    pub relay: Option<std::net::SocketAddr>,
     /// Seconds the launcher waits for the agent, and the agent for the
     /// launcher.
     pub launcher_wait: u32,
@@ -405,6 +411,7 @@ impl Settings {
             layout: ImageLayout::default(),
             agent_port: openseat_agent::AGENT_PORT,
             name_service: entry.kubernetes_name_service(),
+            relay: entry.kubernetes_relay().map(|r| r.address),
             launcher_wait: 60,
         })
     }

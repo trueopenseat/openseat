@@ -48,6 +48,11 @@ pub struct Options {
     /// The old key is compromised: the three steps at once, with `replace`
     /// and `now`.
     pub compromised: bool,
+    /// Step 2 goes on though the relay does not list the new authority
+    /// (C87): that list is the relay's own word, which the Hub does not
+    /// authenticate, so the gate on it only saves a Hub that can reach no
+    /// agent, and `--force` passes it.
+    pub force: bool,
 }
 
 /// Where the set of authorities is kept: with the Hub's other keys.
@@ -76,6 +81,15 @@ pub enum RotationError {
     },
     /// A step that has nothing to act on: the set says which.
     NotAllowed(String),
+    /// Through the relay (C87): the relay does not list the new authority
+    /// (or could not be asked), so the Hub would reach no agent after
+    /// step 2. Advisory: the list is the relay's own word, and `--force`
+    /// goes on. Add the authority to the chart's `outside.relay.hubAuthorities`
+    /// and upgrade, then run step 2 again.
+    RelayLags {
+        new: String,
+        why: String,
+    },
     Authority(AuthorityError),
     Store(String),
     Records(Error),
@@ -121,6 +135,15 @@ impl std::fmt::Display for RotationError {
                 "{n} exchange(s) on connections of the old authority would end; give --now to end them"
             ),
             RotationError::NotAllowed(m) => f.write_str(m),
+            RotationError::RelayLags { new, why } => write!(
+                f,
+                "step 2 is refused: {why}. Add the new authority ({new}) to the chart's \
+                 `outside.relay.hubAuthorities` and upgrade the release so that the relay \
+                 carries connections of certificates issued under it, then run step 2 \
+                 again. The relay's list is its own word, which the Hub does not \
+                 authenticate: this check only saves a Hub that could reach no agent, and \
+                 --force goes on without it"
+            ),
             RotationError::Authority(e) => write!(f, "{e}"),
             RotationError::Store(m) => write!(f, "the authorities could not be kept: {m}"),
             RotationError::Records(e) => write!(f, "{e}"),
@@ -193,6 +216,36 @@ pub struct Report {
     pub replaced: Vec<InstanceId>,
     /// Exchanges that were ended (step 3).
     pub ended_exchanges: usize,
+    /// What step 2 saw of the relay's list of authorities when it went on
+    /// in spite of it (`--force`), or could not read (C87).
+    pub relay_note: Option<String>,
+}
+
+/// What step 2 makes of the relay's list of authorities (C87): `new` among
+/// them lets it go on silently; anything else (a list without it, or no
+/// list for the relay refused or could not be asked) refuses the step
+/// unless `opts.force` (or a compromise) goes on, naming what was seen.
+pub fn judge_relay_list(
+    listed: Result<Vec<String>, String>,
+    new: &str,
+    opts: Options,
+) -> Result<Option<String>, RotationError> {
+    let why = match listed {
+        Ok(list) if list.iter().any(|f| f == new) => return Ok(None),
+        Ok(list) => format!(
+            "the relay holds {} authorit{} and the new one is not among them",
+            list.len(),
+            if list.len() == 1 { "y" } else { "ies" }
+        ),
+        Err(e) => format!("the relay could not be asked what it holds: {e}"),
+    };
+    if opts.force || opts.compromised {
+        return Ok(Some(format!("went on with --force: {why}")));
+    }
+    Err(RotationError::RelayLags {
+        new: new.to_owned(),
+        why,
+    })
 }
 
 /// The steps on a running machine.
@@ -343,6 +396,9 @@ impl Rotation<'_> {
                 });
             }
         }
+        // C87: through the relay, the relay must carry connections of the
+        // certificates the new authority issues. Advisory.
+        let relay_note = self.relay_lists(&new, &rows, opts).await?;
         let next = set.signing_with(&new).ok_or_else(|| {
             RotationError::NotAllowed("the new authority is not in the set".into())
         })?;
@@ -351,8 +407,34 @@ impl Rotation<'_> {
         Ok(Report {
             authority: new,
             replaced,
+            relay_note,
             ..Report::default()
         })
+    }
+
+    /// With `agent_route = "relay"` (C87): asks the relay to open one of
+    /// this backend's agents and reads the authorities it says it holds.
+    /// Refused unless `new` is among them or `opts.force`. The list is the
+    /// relay's own word and proves nothing: a connection it admits under an
+    /// old authority still meets an agent that refuses it after step 3. A
+    /// direct route, or no instance to open, asks nothing.
+    async fn relay_lists(
+        &self,
+        new: &str,
+        rows: &[RemoteInstance],
+        opts: Options,
+    ) -> Result<Option<String>, RotationError> {
+        let Some(pod) = rows
+            .iter()
+            .filter(|r| r.state != RemoteState::Closed && self.mine(r))
+            .find_map(|r| r.address.as_deref().and_then(|a| a.parse().ok()))
+        else {
+            return Ok(None);
+        };
+        match self.remote.relay_authorities(pod).await {
+            None => Ok(None),
+            Some(listed) => judge_relay_list(listed, new, opts),
+        }
     }
 
     /// Step 3: the old authority is dropped from the Hub's set and from
@@ -472,6 +554,9 @@ impl Rotation<'_> {
             replace: true,
             now: true,
             compromised: true,
+            // After a compromise the relay is no guard of anything: the
+            // step is not held back by what a relay says it lists.
+            force: true,
         };
         let key = new_authority()?;
         let new = key.fingerprint().to_owned();
@@ -516,4 +601,53 @@ fn unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [6.4-E] C87: step 2 goes on when the relay lists the new authority;
+    /// it is refused when the relay lists others only or cannot be asked,
+    /// and `--force` (or a compromise) goes on, saying what it passed.
+    #[test]
+    fn step_2_is_held_by_the_relays_list_and_force_goes_on() {
+        let opts = Options::default();
+        let forced = Options {
+            force: true,
+            ..Options::default()
+        };
+        let listed = |l: &[&str]| Ok(l.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>());
+        assert!(matches!(
+            judge_relay_list(listed(&["aa", "bb"]), "bb", opts),
+            Ok(None)
+        ));
+        for seen in [listed(&["aa"]), listed(&[]), Err("it refused".to_owned())] {
+            match judge_relay_list(seen.clone(), "bb", opts) {
+                Err(RotationError::RelayLags { new, why }) => {
+                    assert_eq!(new, "bb");
+                    assert!(!why.is_empty());
+                }
+                other => panic!("{other:?}"),
+            }
+            let note = judge_relay_list(seen, "bb", forced).unwrap().unwrap();
+            assert!(note.starts_with("went on with --force: "), "{note}");
+        }
+        let compromised = Options {
+            compromised: true,
+            ..Options::default()
+        };
+        assert!(
+            judge_relay_list(listed(&["aa"]), "bb", compromised)
+                .unwrap()
+                .is_some()
+        );
+        let text = judge_relay_list(listed(&["aa"]), "bb", opts)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("outside.relay.hubAuthorities") && text.contains("--force"),
+            "{text}"
+        );
+    }
 }

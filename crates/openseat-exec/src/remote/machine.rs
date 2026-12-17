@@ -239,6 +239,11 @@ pub struct RemoteConfig {
     /// value and no binding, whatever its pod's age (C86). Set from the
     /// entry's `api_server` (piece 6.4-B).
     pub outside: bool,
+    /// The relay a Hub outside the cluster dials the agents through
+    /// (`agent_route = "relay"`, C85, C87); `None`: it dials the pods'
+    /// addresses itself. Every connection to an agent of this backend goes
+    /// through it, the probes' included.
+    pub route: Option<super::relay::RelayRoute>,
 }
 
 /// What a start knows of the sweep of pods without a row before it has
@@ -414,6 +419,7 @@ impl RemoteConfig {
             fence: None,
             stand_down: false,
             outside: false,
+            route: None,
         }
     }
 }
@@ -896,6 +902,18 @@ impl Remote {
 
     pub fn records(&self) -> &Arc<dyn RemoteRecords> {
         &self.sh.records
+    }
+
+    /// With `agent_route = "relay"` (C87): the fingerprints of the
+    /// authorities the relay says it holds, asked by an `open` of `pod`,
+    /// the connection ended at once. `None` for the direct route. The list
+    /// is the relay's own word, which the Hub does not authenticate.
+    pub async fn relay_authorities(
+        &self,
+        pod: SocketAddr,
+    ) -> Option<std::result::Result<Vec<String>, String>> {
+        let route = self.sh.cfg.route.clone()?;
+        Some(super::relay::authorities_of(&self.sh.creds, &route, pod).await)
     }
 
     /// Who judges the holders, this process's own member among them.
@@ -1492,6 +1510,8 @@ impl Shared {
         let mut p = link_params(row, identity)?;
         p.accept_unbound = accepts_unbound(self.cfg.outside, row);
         p.fence = self.cfg.fence.clone();
+        // C87: through the relay where the entry says so.
+        p.via = self.cfg.route.clone();
         Ok(p)
     }
 

@@ -553,7 +553,11 @@ pub fn judge_clock(clock: &Clock) -> ClockVerdict {
 /// What `check` says of a Hub outside the cluster beside what it says
 /// inside (C84): the account, the token's life and the clock. `None` for
 /// a Hub in the cluster.
-async fn outside(examiner: &Examiner, entry: &Entry<'_>) -> Option<ReportSection> {
+async fn outside(
+    examiner: &Examiner,
+    entry: &Entry<'_>,
+    seen_pods: &Seen,
+) -> Option<ReportSection> {
     let facts = examiner.protect.facts();
     let seen: OutsideSeen = facts.outside().await?;
     let mut s = ReportSection::new(
@@ -602,11 +606,105 @@ async fn outside(examiner: &Examiner, entry: &Entry<'_>) -> Option<ReportSection
              the cluster's name service (`kubectl -n kube-system get service kube-dns`)",
         ),
     }
-    s.not_probed(
-        "the way to the agents is the direct route; the relay is not built (piece 6.4-E of \
-         stage 6). The operator's fencing of an earlier Hub host cannot be checked (C97)",
-    );
+    route(&mut s, examiner, entry, seen_pods).await;
+    s.not_probed("the operator's fencing of an earlier Hub host cannot be checked (C97)");
     Some(s)
+}
+
+/// How many of the relay's asks `check` makes of what it must refuse.
+const RELAY_REFUSALS: [&str; 3] = [
+    "loopback",
+    "the cluster's API",
+    "the cluster's name service",
+];
+
+/// What `check` says of the way to the agents (C85, C87): the direct
+/// route's words, or the relay: it is asked to open addresses it must
+/// refuse and must refuse each, and the probe pods' agents are reached
+/// through it.
+async fn route(s: &mut ReportSection, examiner: &Examiner, entry: &Entry<'_>, seen: &Seen) {
+    let facts = examiner.protect.facts();
+    let Some(relay) = facts.relay() else {
+        s.shown(
+            "the way to the agents is the direct route (`agent_route = \"direct\"`): the Hub \
+             dials the pods' addresses, which the operator's network routes to its host. The \
+             chart's base rule admits `outside.hubAddresses` on the agent's port by `ipBlock`; \
+             where a node masquerades the route the rule does not select the Hub, and the \
+             agent's certificate is what protects the port (C62, C85)",
+        );
+        return;
+    };
+    let port = entry.settings.map_or(7443, |s| s.agent_port);
+    s.shown(format!(
+        "the way to the agents is the relay (`agent_route = \"relay\"`) at {}: the Hub dials \
+         the relay and never a pod's address; the TLS to each agent, its certificate bound to \
+         the one-time value, its pin and its epoch are judged by the Hub and the agent \
+         end to end, over the bytes the relay copies (C85, C87)",
+        relay.route().addr
+    ));
+    // What the relay must refuse (C87): the way a service or node address,
+    // loopback and the like are kept out of its reach does not depend on
+    // its network rule, which may be absent or not enforced.
+    let mut asked: Vec<(&str, String)> = vec![(RELAY_REFUSALS[0], format!("127.0.0.1:{port}"))];
+    if let Some(api) = facts.api_server() {
+        asked.push((RELAY_REFUSALS[1], format!("{}:{port}", ip_text(api))));
+    } else {
+        s.not_probed(
+            "the relay was not asked to open the cluster's API: the entry names it by a name, \
+             and the relay opens no name",
+        );
+    }
+    if let Some(dns) = facts.name_service() {
+        asked.push((RELAY_REFUSALS[2], format!("{}:{port}", ip_text(dns))));
+    }
+    for (what, to) in asked {
+        match relay.ask(&to, "check").await {
+            Ok(super::super::remote::relay::Asked::Refused { code, .. }) => s.shown(format!(
+                "asked to open {what} ({to}), the relay refused with `{code}`, as it must"
+            )),
+            Ok(super::super::remote::relay::Asked::Opened(_)) => s.problem(format!(
+                "asked to open {what} ({to}), the relay OPENED it: it is a door into the \
+                 cluster's network. Its pod ranges, service ranges or node ranges are wrong \
+                 (`outside.podRanges`, `outside.serviceRanges`, `outside.nodeRanges`), or it \
+                 is not the relay of this release"
+            )),
+            Err(e) => s.problem(format!(
+                "the relay could not be asked to open {what} ({to}): {e}"
+            )),
+        }
+    }
+    if seen.from_record {
+        s.not_probed(
+            "that the relay opens a probe pod's agent: the protections were taken from the \
+             Hub's record, and no probe pod ran",
+        );
+    } else if seen.pods.is_empty() {
+        s.problem(
+            "no probe pod's agent was reached through the relay, so what it opens is not \
+             shown: either the relay does not carry the Hub's connections or the probe pods \
+             did not start (the sections below say which)",
+        );
+    } else {
+        s.shown(format!(
+            "the relay opened the connections to the agents of {}",
+            count(seen.pods.len(), "probe pod", "probe pods")
+        ));
+    }
+    s.not_probed(
+        "that the Hub's own address reaches the relay's pod unchanged (`externalTrafficPolicy: \
+         Local`): the relay's network rule admits `outside.hubAddresses` only then. A load \
+         balancer in proxy mode opens its own connection to the node and breaks the rule; the \
+         rule is widened to the balancer's addresses there, and the client certificate is the \
+         only guard",
+    );
+}
+
+/// The address of a socket address as the relay is asked for it.
+fn ip_text(a: std::net::SocketAddr) -> String {
+    match a.ip() {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    }
 }
 
 async fn admission(examiner: &Examiner, seen: &Seen, set_aside: &mut Vec<String>) -> ReportSection {
@@ -1124,7 +1222,7 @@ pub async fn report(examiner: &Examiner, entry: &Entry<'_>) -> KindReport {
     let attempts = examiner.protect.attempts().unwrap_or_default();
     out.sections.push(cluster(examiner, entry));
     out.sections.push(rights(examiner, entry).await);
-    if let Some(section) = outside(examiner, entry).await {
+    if let Some(section) = outside(examiner, entry, &seen).await {
         out.sections.push(section);
     }
     out.sections

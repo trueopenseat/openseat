@@ -45,6 +45,11 @@ struct RotateArgs {
     /// `--replace` and `--now`.
     #[arg(long, conflicts_with = "agent_authority")]
     compromised: bool,
+    /// With `--agent-authority 2` and a relay in the way: go on though the
+    /// relay does not list the new authority. What the relay lists is its
+    /// own word, so the check only saves a Hub that could reach no agent.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Subcommand)]
@@ -363,13 +368,15 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                             replace: args.replace,
                             now: args.now,
                             compromised: args.compromised,
+                            force: args.force,
                         },
                     )
                     .await?
                 );
-            } else if args.replace || args.now {
+            } else if args.replace || args.now || args.force {
                 return Err(
-                    "--replace and --now go with --agent-authority STEP or --compromised".into(),
+                    "--replace, --now and --force go with --agent-authority STEP or --compromised"
+                        .into(),
                 );
             } else {
                 print!("{}", rotate_keys::run(&config).await?);

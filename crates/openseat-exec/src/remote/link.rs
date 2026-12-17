@@ -72,6 +72,13 @@ pub struct LinkParams {
     /// open, and it is asked again right before they are written. `None`
     /// in a command, which holds no lock.
     pub fence: Option<openseat_types::fence::Fence>,
+    /// The relay the connection goes through (`agent_route = "relay"`,
+    /// C87): the Hub connects to it, completes the outer handshake, asks it
+    /// to open `addr`, and runs the handshake with the agent over the
+    /// same bytes. `None`: the connection goes to `addr` itself. The
+    /// agent's certificate, its pin and its epoch are judged the same
+    /// either way.
+    pub via: Option<super::relay::RelayRoute>,
 }
 
 /// Whether a request of the Hub changes something in the agent's pod: the
@@ -103,6 +110,7 @@ impl LinkParams {
             hello_timeout: Duration::from_secs(15),
             stream_types: Vec::new(),
             fence: None,
+            via: None,
         }
     }
 }
@@ -623,13 +631,39 @@ impl AgentLink {
         if let Some(Err(shut)) = p.fence.as_ref().map(|f| f.check()) {
             return Err(LinkError::Shut(shut.to_string()));
         }
-        let tcp = match tokio::time::timeout(p.connect_timeout, TcpStream::connect(p.addr)).await {
-            Ok(Ok(t)) => t,
-            Ok(Err(e)) => return Err(LinkError::Unreachable(e.to_string())),
-            Err(_) => return Err(LinkError::Unreachable("no answer to the connection".into())),
+        let tcp = match &p.via {
+            None => {
+                let tcp = match tokio::time::timeout(p.connect_timeout, TcpStream::connect(p.addr))
+                    .await
+                {
+                    Ok(Ok(t)) => t,
+                    Ok(Err(e)) => return Err(LinkError::Unreachable(e.to_string())),
+                    Err(_) => {
+                        return Err(LinkError::Unreachable("no answer to the connection".into()));
+                    }
+                };
+                let _ = tcp.set_nodelay(true);
+                let _ = mux::keep_alive(&tcp);
+                super::relay::Channel::Direct(tcp)
+            }
+            // C87: one connection to the relay for this link, which names
+            // the pod's address; what follows is the agent's TLS.
+            Some(route) => {
+                match super::relay::open_through(
+                    route,
+                    &p.identity,
+                    p.addr,
+                    &p.instance,
+                    p.connect_timeout,
+                )
+                .await
+                {
+                    Ok((channel, _authorities)) => channel,
+                    Err(super::relay::RelayFault::Timeout) => return Err(LinkError::Timeout),
+                    Err(fault) => return Err(LinkError::Unreachable(fault.to_string())),
+                }
+            }
         };
-        let _ = tcp.set_nodelay(true);
-        let _ = mux::keep_alive(&tcp);
         let name = ServerName::try_from("openseat-agent.invalid")
             .map_err(|e| LinkError::Protocol(e.to_string()))?;
         let handshake = TlsConnector::from(Arc::new(cfg)).connect(name, tcp);
