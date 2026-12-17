@@ -232,10 +232,10 @@ SQLite file is on the Hub's own volume then. */}}
 {{- if regexMatch "(?m)^[ \\t]*kind[ \\t]*=[ \\t]*\"postgres\"" (include "openseat.extraTable" (list . "database")) -}}true{{- end -}}
 {{- end -}}
 
-{{/* `server.keys_dir`: a secret's mount, or a directory of the Hub's own volume. */}}
+{{/* `server.keys_dir`: the copy of a secret's keys, or a directory of the Hub's own volume. */}}
 {{- define "openseat.keysDir" -}}
 {{- if .Values.hub.keys.existingSecret -}}
-/etc/openseat/keys
+/etc/openseat/keys/copy
 {{- else -}}
 {{- printf "%s/keys" .Values.hub.stateDir -}}
 {{- end -}}
@@ -249,4 +249,66 @@ list, and the NFS server's own address when it is an address. */}}
 {{- $l = append $l (printf "%s/32" .Values.storage.nfs.server) -}}
 {{- end -}}
 {{- toJson (uniq $l) -}}
+{{- end -}}
+
+{{/*
+Keys from a secret (`hub.keys.existingSecret`). The kubelet mounts a secret
+as a directory of mode 3777 under `fsGroup`, whose files are symbolic links
+of mode 0440: the Hub trusts no key there (a keys directory that others can
+write to, a key file that is a link or that its group can read). An init
+container, as the Hub's user, copies the keys into `copy` on an emptyDir in
+memory, a directory of mode 0700 with files of mode 0400, which is
+`server.keys_dir`. The Hub's container mounts the copy read-only and never
+the secret: `rotate-keys` is refused there as it was on the secret's mount,
+since keys written into the copy would be lost with the pod.
+*/}}
+{{- define "openseat.keysInitContainer" -}}
+{{- if .Values.hub.keys.existingSecret }}
+initContainers:
+  - name: keys
+    image: {{ include "openseat.hubImage" . | quote }}
+    imagePullPolicy: {{ .Values.hub.image.pullPolicy }}
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        umask 077
+        # Again after a restart of the pod's sandbox, which keeps the emptyDir.
+        rm -rf /etc/openseat/keys/copy
+        mkdir /etc/openseat/keys/copy
+        for f in /etc/openseat/keys-secret/*; do
+          [ -f "$f" ] || continue
+          cp "$f" "/etc/openseat/keys/copy/${f##*/}"
+          chmod 0400 "/etc/openseat/keys/copy/${f##*/}"
+        done
+        chmod 0700 /etc/openseat/keys/copy
+    resources:
+      requests: {cpu: 10m, memory: 16Mi}
+      limits: {cpu: 100m, memory: 32Mi}
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    volumeMounts:
+      - name: keys-secret
+        mountPath: /etc/openseat/keys-secret
+        readOnly: true
+      - name: keys
+        mountPath: /etc/openseat/keys
+{{- end }}
+{{- end -}}
+
+{{- define "openseat.keysVolumes" -}}
+{{- if .Values.hub.keys.existingSecret }}
+- name: keys-secret
+  secret:
+    secretName: {{ .Values.hub.keys.existingSecret }}
+    defaultMode: 0440
+- name: keys
+  emptyDir:
+    medium: Memory
+    sizeLimit: 1Mi
+{{- end }}
 {{- end -}}

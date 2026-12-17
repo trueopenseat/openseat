@@ -34,7 +34,7 @@ where the chart mounts something:
 | Path | The chart's value | What |
 | --- | --- | --- |
 | `/etc/openseat/hub.toml` | | The configuration, read-only |
-| `/etc/openseat/keys` | `hub.keys.existingSecret` | The keys, where a secret holds them |
+| `/etc/openseat/keys` | `hub.keys.existingSecret` | Where a secret holds the keys: an init container copies them into `copy` (mode 0700, files 0400), read-only to the Hub |
 | `/var/lib/openseat` | `hub.dataDir` | The shared volume |
 | `/var/lib/openseat-state` | `hub.stateDir` | The Hub's own volume: the database, and the keys it makes |
 | `/run/openseat` | `hub.runtimeDir` | The lock file, in memory |

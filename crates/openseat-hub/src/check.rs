@@ -1263,8 +1263,9 @@ pub fn filesystem(
     layout: &Layout,
     seen: &Seen,
     other_member: Option<&str>,
+    sockets_at: crate::shared::SocketsAt,
 ) -> Vec<FilesystemFinding> {
-    crate::shared::findings(layout, seen, other_member)
+    crate::shared::findings_with(layout, seen, other_member, sockets_at)
 }
 
 /// The `filesystem:` lines (stage 5, piece 5.2b1): the checks of the
@@ -1284,10 +1285,13 @@ async fn check_filesystem(
         )],
     >,
     name: &str,
-    helper: Option<&Path>,
+    config: &openseat_types::config::HubConfig,
     problems: &mut u32,
 ) {
     use crate::shared::{self, CALL_LIMIT, SqliteMount};
+    let helper = shared::helper_socket(config);
+    let helper = helper.as_deref();
+    let sockets_at = shared::SocketsAt::of(config);
     let sqlite = matches!(db, DbRead::Sqlite(_));
     let data = layout.data_dir().to_owned();
     let seen = {
@@ -1319,7 +1323,7 @@ async fn check_filesystem(
             .find(|member| !member.state.is_ended() && member.name != name)
             .map(|member| member.name.as_str())
     });
-    for finding in filesystem(layout, &seen, other) {
+    for finding in filesystem(layout, &seen, other, sockets_at) {
         match (finding.outcome, sqlite) {
             (FilesystemOutcome::Refused, false) => {
                 *problems += 1;
@@ -1515,7 +1519,6 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
     if let Some(text) = namespace_line(config) {
         let _ = writeln!(out, "  {text}");
     }
-    let helper = crate::shared::helper_socket(config);
     let run = layout.lock_dir();
     let shared = matches!(db, DbRead::Postgres(_));
     let _ = writeln!(out, "  runtime directory: {}", run.display());
@@ -1581,7 +1584,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
     }
     check_one_pod(out, config, db, problems).await;
     let Ok(store) = db.store() else {
-        check_filesystem(out, &layout, db, None, &name, helper.as_deref(), problems).await;
+        check_filesystem(out, &layout, db, None, &name, config, problems).await;
         return;
     };
     use openseat_store::repo::MemberRepo;
@@ -1590,7 +1593,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
             out,
             "  members: none stored: the database is of an earlier release, or cannot be read"
         );
-        check_filesystem(out, &layout, db, None, &name, helper.as_deref(), problems).await;
+        check_filesystem(out, &layout, db, None, &name, config, problems).await;
         return;
     };
     let local = crate::state::now_ms();
@@ -1663,16 +1666,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
             }
         }
     }
-    check_filesystem(
-        out,
-        &layout,
-        db,
-        Some(&rows),
-        &name,
-        helper.as_deref(),
-        problems,
-    )
-    .await;
+    check_filesystem(out, &layout, db, Some(&rows), &name, config, problems).await;
 }
 
 /// Traefik's cookie as the Hub computes it (piece 6.3-C, C63): for each

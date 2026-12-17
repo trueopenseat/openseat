@@ -483,10 +483,47 @@ pub fn look(layout: &Layout) -> Seen {
     }
 }
 
+/// Where the instances' sockets of the runtime directory are made and
+/// used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketsAt {
+    /// By this Hub's own backends, on the Hub's machine: such a socket
+    /// cannot be on a network file system (C117(2)).
+    Hub,
+    /// Only inside pods, each by the processes of one pod (every backend
+    /// is of the kind `kubernetes`): the check `sockets` does not apply.
+    Pods,
+}
+
+impl SocketsAt {
+    /// Where the backends of `config` make their sockets.
+    pub fn of(config: &openseat_types::config::HubConfig) -> SocketsAt {
+        if openseat_exec::kinds::sockets_only_in_pods(
+            config.backends.iter().map(|backend| backend.kind),
+        ) {
+            SocketsAt::Pods
+        } else {
+            SocketsAt::Hub
+        }
+    }
+}
+
 /// The findings that need no trial (the table of §3, and C117(2) and
 /// (3)): the mount's options, the sockets, and the runtime directory.
 /// `other_member` names a member of another name that is not ended.
+/// The sockets as a Hub's own backends make them: [`findings_with`].
 pub fn findings(layout: &Layout, seen: &Seen, other_member: Option<&str>) -> Vec<Finding> {
+    findings_with(layout, seen, other_member, SocketsAt::Hub)
+}
+
+/// [`findings`], with the sockets where `sockets_at` says they are made: a
+/// Hub whose sockets are made only inside pods has no finding `sockets`.
+pub fn findings_with(
+    layout: &Layout,
+    seen: &Seen,
+    other_member: Option<&str>,
+    sockets_at: SocketsAt,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     let Some(data) = &seen.data else {
         out.push(Finding::warned(
@@ -505,8 +542,10 @@ pub fn findings(layout: &Layout, seen: &Seen, other_member: Option<&str>) -> Vec
         out.push(Finding::warned(checks::MOUNT_OPTIONS, text));
     }
     // Sockets on the shared file system: refused only where that file
-    // system is a network one (C117(2)).
-    if let Some(sockets) = &seen.sockets
+    // system is a network one (C117(2)), and where the Hub's own backends
+    // make them.
+    if sockets_at == SocketsAt::Hub
+        && let Some(sockets) = &seen.sockets
         && sockets.is_network()
         && (sockets.point == data.point || seen.same_device)
     {
@@ -946,6 +985,7 @@ pub struct Shared {
     unreadable: Mutex<std::collections::HashSet<String>>,
     /// How the trial as root is made (C68).
     helper: Mutex<Option<std::path::PathBuf>>,
+    sockets_at: Mutex<SocketsAt>,
     tasks: Mutex<Vec<(&'static str, tokio::task::AbortHandle)>>,
 }
 
@@ -1000,6 +1040,7 @@ impl Shared {
             unanswered: AtomicBool::new(false),
             unreadable: Mutex::new(std::collections::HashSet::new()),
             helper: Mutex::new(None),
+            sockets_at: Mutex::new(SocketsAt::Hub),
             tasks: Mutex::new(Vec::new()),
         })
     }
@@ -1029,6 +1070,12 @@ impl Shared {
     /// (C68). Without it the trial is left out (C117(8)).
     pub fn set_helper(&self, socket: Option<std::path::PathBuf>) {
         *locked(&self.helper) = socket;
+    }
+
+    /// Where the backends make the instances' sockets: the check
+    /// `sockets` applies only to those the Hub's own backends make.
+    pub fn set_sockets_at(&self, at: SocketsAt) {
+        *locked(&self.sockets_at) = at;
     }
 
     /// The socket of the helper, if the trial as root is made.
@@ -1164,7 +1211,10 @@ impl Drop for Shared {
 /// What a second node says while nobody has confirmed (C98).
 pub fn unconfirmed_text() -> String {
     format!(
-        "this node is the second of the installation and stays `joining`: an administrator has          not yet confirmed that its spaces may run on several nodes. Run `openseat admin nodes          confirm` on a node that serves, read the spaces it lists, and run it again with `--yes`          ({})",
+        "this node is the second of the installation and stays `joining`: an administrator has \
+         not yet confirmed that its spaces may run on several nodes. Run `openseat admin nodes \
+         confirm` on a node that serves, read the spaces it lists, and run it again with `--yes` \
+         ({})",
         ErrorCode::NodeUnconfirmed.as_str()
     )
 }
@@ -1370,7 +1420,8 @@ pub async fn before_active(
             .await
             .map_err(|_| unanswered(checks::MOUNT_OPTIONS, "the directories were not looked at"))?
     };
-    let mut found = findings(&shared.layout, &seen, other.as_deref());
+    let sockets_at = *locked(&shared.sockets_at);
+    let mut found = findings_with(&shared.layout, &seen, other.as_deref(), sockets_at);
     let helper = shared.helper();
     match root_trial(&shared.layer, helper.as_deref()).await {
         Trial::Passed => {}
@@ -2091,6 +2142,18 @@ mod tests {
 
     /// [C144 L8] A part of the published value that does not parse is left
     /// out; the others are kept.
+    /// The log line of a second node that waits for the confirmation is
+    /// one sentence with single spaces, as the cluster run read it.
+    #[test]
+    fn the_unconfirmed_text_has_single_spaces() {
+        let text = unconfirmed_text();
+        assert!(!text.contains("  "), "{text}");
+        assert!(
+            text.contains("an administrator has not yet confirmed"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn a_part_that_does_not_parse_does_not_take_the_others_with_it() {
         let space = openseat_types::id::SpaceId::new();
@@ -2395,6 +2458,39 @@ mod tests {
             same_device: false,
         };
         assert!(findings(&layout, &inside, None).is_empty());
+    }
+
+    /// The cluster run of 6.3-A: a Hub whose backends make the instances'
+    /// sockets only inside pods (the kind `kubernetes`: an application's
+    /// socket is in its pod's shared directory, made and used in that
+    /// pod) is not refused for them on a network file system, as the
+    /// chart's Hub on PostgreSQL was.
+    #[test]
+    fn sockets_made_only_inside_pods_are_not_refused_on_a_network_file_system() {
+        let layout = Layout::new("/srv/data", "/srv/data/run").with_lock_dir("/run/own");
+        let on_nfs = Seen {
+            data: Some(nfs("/srv/data", "rw,hard")),
+            sockets: Some(nfs("/srv/data", "rw,hard")),
+            same_device: true,
+        };
+        let found = findings_with(&layout, &on_nfs, None, SocketsAt::Pods);
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(
+            names(
+                &findings_with(&layout, &on_nfs, None, SocketsAt::Hub),
+                Outcome::Refused
+            ),
+            [checks::SOCKETS]
+        );
+        // The other checks still hold for such a Hub.
+        let inside = Layout::new("/srv/data", "/srv/data/run");
+        assert_eq!(
+            names(
+                &findings_with(&inside, &on_nfs, None, SocketsAt::Pods),
+                Outcome::Refused
+            ),
+            [checks::RUNTIME_DIR]
+        );
     }
 
     /// C116(3), C117(3): the lock's directory inside a data directory

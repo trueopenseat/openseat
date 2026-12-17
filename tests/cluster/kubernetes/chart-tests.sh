@@ -659,6 +659,50 @@ else
     bad "the Job of a command runs once, goes an hour after it ends, and has the account's token only for backend" "$(first_line "$jobs_got")"
 fi
 
+# Keys from a secret (`hub.keys.existingSecret`): the kubelet mounts a
+# secret as a directory of mode 3777 under `fsGroup`, whose files are
+# symbolic links of mode 0440, and the Hub trusts none of that. An init
+# container copies the keys into a directory of the Hub's user, of mode
+# 0700 with files of mode 0400, which is `server.keys_dir`, mounted
+# read-only in the Hub's container; the Hub and the Job of a command never
+# mount the secret itself.
+keys_of() { # TEMPLATE: the pod's mounts, init container and keys_dir
+    helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
+        --set hub.keys.existingSecret=openseat-keys --set-json 'hub.command.args=["rotate-keys"]' \
+        --show-only "templates/$1" 2>&1 |
+        awk 'function out() { if (want) printf "%s", doc; doc = ""; want = 0 }
+             /^---/ { out(); next } { doc = doc $0 "\n" } /^kind: (Job|StatefulSet)$/ { want = 1 }
+             END { out() }' |
+        kc create --dry-run=client -f - \
+            -o jsonpath='{range .spec.template.spec.initContainers[*]}{.name}={range .volumeMounts[*]}{.name}:{.mountPath}:{.readOnly},{end};{end}|{range .spec.template.spec.containers[*]}{range .volumeMounts[*]}{.name}:{.mountPath}:{.readOnly},{end}{end}|{range .spec.template.spec.volumes[*]}{.name}:{.secret.secretName}{.emptyDir.medium},{end}' 2>&1
+}
+keys_config=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
+    --set hub.keys.existingSecret=openseat-keys --show-only templates/hub-config.yaml 2>&1 | grep -F 'keys_dir')
+keys_bad=
+for t in hub-statefulset.yaml hub-init-admin.yaml; do
+    got=$(keys_of "$t")
+    case "$got" in
+    *"keys=keys-secret:/etc/openseat/keys-secret:true,keys:/etc/openseat/keys:,"*) ;;
+    *) keys_bad="$keys_bad [$t: no init container that copies the keys: $(first_line "$got")]" ;;
+    esac
+    main=$(printf '%s' "$got" | cut -d'|' -f2)
+    case "$main" in
+    *"keys:/etc/openseat/keys:true,"*) ;;
+    *) keys_bad="$keys_bad [$t: the copy is not mounted read-only: $(first_line "$main")]" ;;
+    esac
+    case "$main" in *keys-secret*) keys_bad="$keys_bad [$t: the secret is mounted in the Hub's container]" ;; esac
+    case "$(printf '%s' "$got" | cut -d'|' -f3)" in
+    *"keys-secret:openseat-keys,"*"keys:Memory,"* | *"keys:Memory,"*"keys-secret:openseat-keys,"*) ;;
+    *) keys_bad="$keys_bad [$t: volumes: $(first_line "$got")]" ;;
+    esac
+done
+case "$keys_config" in *'"/etc/openseat/keys/copy"'*) ;; *) keys_bad="$keys_bad [keys_dir: $keys_config]" ;; esac
+if [ -z "$keys_bad" ]; then
+    ok "keys from a secret are copied by an init container into a directory of the Hub's user, which is keys_dir"
+else
+    bad "keys from a secret are copied by an init container into a directory of the Hub's user, which is keys_dir" "$keys_bad"
+fi
+
 # --- The Hub's rights (C42) ------------------------------------------------------
 wrong=
 can() { # WANT VERB RESOURCE[/SUBRESOURCE] NAMESPACE

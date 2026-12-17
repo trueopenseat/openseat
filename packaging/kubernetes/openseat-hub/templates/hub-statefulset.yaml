@@ -56,6 +56,7 @@ spec:
         supplementalGroups: [{{ .Values.content.volumeGroup }}]
         seccompProfile:
           type: RuntimeDefault
+      {{- include "openseat.keysInitContainer" . | nindent 6 }}
       containers:
         - name: hub
           image: {{ include "openseat.hubImage" . | quote }}
@@ -138,12 +139,7 @@ spec:
         - name: config
           configMap:
             name: {{ $full }}-config
-        {{- if $h.keys.existingSecret }}
-        - name: keys
-          secret:
-            secretName: {{ $h.keys.existingSecret }}
-            defaultMode: 0440
-        {{- end }}
+        {{- include "openseat.keysVolumes" . | nindent 8 }}
         - name: shared
           persistentVolumeClaim:
             claimName: {{ include "openseat.hubClaim" . }}
