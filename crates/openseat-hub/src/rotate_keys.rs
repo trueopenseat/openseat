@@ -503,11 +503,11 @@ mod tests {
             .unwrap();
         assert!(note.contains("--force") && note.contains("`k8s`"), "{note}");
         // The direct route asks nothing.
-        let direct = HubConfig::parse(
-            "[server]\nhub_host = \"hub.example.com\"\n\n\
-             [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n",
-        )
-        .unwrap();
+        let mut direct = relay_config("127.0.0.1:1");
+        let entry = direct.backends.first_mut().unwrap();
+        entry.agent_route = None;
+        entry.relay_address = None;
+        entry.relay_connect_timeout = None;
         assert_eq!(
             relay_gate(&direct, "inst", &set, &new, args).await,
             Ok(None)

@@ -651,7 +651,9 @@ pub fn judge_refusal(
             ))
         }
         Ok(Asked::Refused { code, .. }) => Verdict::Problem(format!(
-            "asked to open {what} ({to}), the relay refused with `{code}`, which is not one of              its own target checks (the address, the ranges or the port): it did not judge the              address, so it is not shown that it would refuse it"
+            "asked to open {what} ({to}), the relay refused with `{code}`, which is not one of \
+             its own target checks (the address, the ranges or the port): it did not judge the \
+             address, so it is not shown that it would refuse it"
         )),
         Ok(Asked::Opened(_)) => Verdict::Problem(format!(
             "asked to open {what} ({to}), the relay OPENED it: it is a door into the \
