@@ -16,6 +16,14 @@ claim in any namespace that names the volume would bind to it, and an update
 could point it at one. `allowedVolumes` admits by name alone and is for
 volumes on other servers only. The Hub cannot read this rule (it has no
 cluster-scoped right), so `check` shows it as a precondition, not verified.
+
+The Hub's clause stays with `outside.enabled`, although that mode makes no
+Hub volume. It names only the chart's own volume and claim, and a move
+between the modes needs it: moving inside, Helm makes the Hub's volume
+before it updates this rule, and the old rule would refuse it; moving
+outside, Helm deletes the Hub's volume but keeps its claim, so the volume
+stays `Terminating` until the claim is deleted, and the cluster's update that
+removes its protection finalizer would be refused by a rule without it.
 */ -}}
 {{- if .Values.nfsGuard.enabled }}
 {{- $full := include "openseat.fullname" . }}

@@ -677,7 +677,7 @@ impl PodFacts {
         let place = format!("`{}/{}` (uid {})", own.namespace, own.name, own.uid);
         let Some(lookup) = self.pods.as_deref() else {
             tracing::warn!(
-                "this Hub's pod {place} cannot be checked: the cluster's API is not reachable                  from this process. Its pod is not recorded; a Hub that replaces it waits for                  its heartbeat to go stale"
+                "this Hub's pod {place} cannot be checked: the cluster's API is not reachable from this process. Its pod is not recorded; a Hub that replaces it waits for its heartbeat to go stale"
             );
             return PodFacts::default();
         };
@@ -685,13 +685,13 @@ impl PodFacts {
             PodSeen::Present => self.clone(),
             PodSeen::Gone => {
                 tracing::warn!(
-                    "the variables of this Hub name the pod {place}, which the cluster's API                      does not show (no pod of the name, or one of another uid): a manifest                      outside the chart, or a pod deleted while its container runs on. Its pod                      is not recorded and the pods of earlier members prove nothing: only the                      lock, or a stale heartbeat, lets this Hub succeed"
+                    "the variables of this Hub name the pod {place}, which the cluster's API does not show (no pod of the name, or one of another uid): a manifest outside the chart, or a pod deleted while its container runs on. Its pod is not recorded and the pods of earlier members prove nothing: only the lock, or a stale heartbeat, lets this Hub succeed"
                 );
                 PodFacts::default()
             }
             PodSeen::Unknown(why) => {
                 tracing::warn!(
-                    "this Hub's pod {place} could not be checked ({why}): its pod is not                      recorded and the pods of earlier members prove nothing: only the lock, or                      a stale heartbeat, lets this Hub succeed"
+                    "this Hub's pod {place} could not be checked ({why}): its pod is not recorded and the pods of earlier members prove nothing: only the lock, or a stale heartbeat, lets this Hub succeed"
                 );
                 PodFacts::default()
             }

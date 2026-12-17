@@ -673,7 +673,7 @@ pub fn plan_on_image(
         (EnvironmentPlan::PythonUv { .. }, None) => {
             return Err(Error::new(
                 ErrorCode::BackendImageUnusable,
-                "the image has no tool `uv`, which builds its Python environments; add                  `tools = { uv = \"<directory of uv>\" }` to its `[[images]]` entry",
+                "the image has no tool `uv`, which builds its Python environments; add `tools = { uv = \"<directory of uv>\" }` to its `[[images]]` entry",
             ));
         }
         (_, Some(dir)) => {

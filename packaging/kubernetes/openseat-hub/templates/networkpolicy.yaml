@@ -7,7 +7,8 @@
 # pods on the host network to a content pod, on any port. The agent's
 # certificate protects the agent's port; see docs/kubernetes.md.
 #
-# Every pod: in only from the Hub's pods, to the agent's port; out nothing.
+# Every pod: in only from the Hub's pods (a Hub outside the cluster: from
+# `outside.hubAddresses`), to the agent's port; out nothing.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -19,6 +20,21 @@ spec:
   podSelector: {}
   policyTypes: ["Ingress", "Egress"]
   ingress:
+    {{- if .Values.outside.enabled }}
+    # A Hub outside the cluster (C93, `outside.route: direct`): its own
+    # addresses, by `ipBlock`, and nothing else. Where a node masquerades
+    # the route, the source this rule sees is the node's and the rule does
+    # not select the Hub: the agent's certificate is what protects the port
+    # (C62, docs/kubernetes.md).
+    - from:
+        {{- range (concat (include "openseat.hubAddressesV4" . | fromJsonArray) (include "openseat.hubAddressesV6" . | fromJsonArray)) }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.network.agentPort }}
+    {{- else }}
     - from:
         - namespaceSelector:
             matchLabels:
@@ -29,6 +45,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.network.agentPort }}
+    {{- end }}
   egress: []
 ---
 # Pods labelled `open`: the cluster's name service, and every address
@@ -66,7 +83,7 @@ spec:
     - to:
         - ipBlock:
             cidr: ::/0
-            except: {{ toJson (uniq (concat .Values.network.excludedRangesV6 .Values.network.clusterRangesV6)) }}
+            except: {{ include "openseat.excludedV6" . }}
     {{- end }}
 {{- if and .Values.hub.enabled .Values.hub.networkPolicy.enabled }}
 ---

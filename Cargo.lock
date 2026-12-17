@@ -2909,6 +2909,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "yaml-rust2",
  "zeroize",
 ]
 

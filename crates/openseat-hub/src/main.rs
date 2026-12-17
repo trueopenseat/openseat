@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand};
 use openseat_hub::{
     backend_records, backup, check, config, containers, db_copy, environment, interpreters,
-    rotate_keys, startup,
+    kubernetes_outside, rotate_keys, startup,
 };
 use openseat_types::api::Timestamp;
 use openseat_types::paths::DEFAULT_CONFIG_FILE;
@@ -116,6 +116,12 @@ enum Command {
         #[command(subcommand)]
         command: ContainersCommand,
     },
+    /// Print what the chart's content-only install needs from this Hub, for
+    /// a Hub that runs outside the cluster. Nothing is changed.
+    Kubernetes {
+        #[command(subcommand)]
+        command: KubernetesCommand,
+    },
     /// Evaluate one content type definition from standard input. The Hub
     /// runs this itself, as a child process, for a check.
     #[command(name = openseat_hub::eval_child::COMMAND, hide = true)]
@@ -188,6 +194,33 @@ enum DbCommand {
         /// Hub uses from now on.
         #[arg(long, value_name = "FILE")]
         to: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum KubernetesCommand {
+    /// The values of the chart `openseat-hub` for a Hub outside the cluster
+    /// (`outside.enabled`, `outside.route: direct`), from the `kubernetes`
+    /// entry of this configuration and the addresses the pods see the Hub
+    /// at, as a values file for `helm -f`.
+    OutsideValues {
+        #[command(flatten)]
+        config: ConfigArg,
+        /// The `kubernetes` entry, by name: needed when the configuration
+        /// has more than one.
+        #[arg(long, value_name = "NAME")]
+        backend: Option<String>,
+        /// An address of the Hub's host as the cluster's pods see it (the
+        /// source of its connections to them), or a CIDR of such
+        /// addresses: the agent's port admits it and open pods cannot
+        /// reach it. Repeat it, or separate several with commas.
+        #[arg(
+            long = "hub-address",
+            value_name = "ADDRESS",
+            required = true,
+            value_delimiter = ','
+        )]
+        hub_address: Vec<String>,
     },
 }
 
@@ -428,6 +461,21 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         Command::Containers {
             command: ContainersCommand::CheckRunRoot,
         } => print!("{}", containers::check_run_root_now()?),
+        Command::Kubernetes {
+            command:
+                KubernetesCommand::OutsideValues {
+                    config,
+                    backend,
+                    hub_address,
+                },
+        } => print!(
+            "{}",
+            kubernetes_outside::print_outside_values(
+                &config.config,
+                backend.as_deref(),
+                &hub_address
+            )?
+        ),
         // Handled in `main`, before any thread is started.
         Command::EvalDefinition { probe } => return Ok(openseat_hub::eval_child::run(probe)),
     }

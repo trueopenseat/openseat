@@ -915,6 +915,13 @@ impl BackendKind {
         }
     }
 
+    /// Whether a build of the kind runs on a machine or in a container
+    /// of its own, where a path of the Hub's machine names nothing (a build
+    /// pod on Kubernetes).
+    pub const fn builds_away_from_the_hub(self) -> bool {
+        matches!(self, BackendKind::Kubernetes)
+    }
+
     /// Whether the kind offers no protection and exists for tests.
     pub const fn testing_only(self) -> bool {
         matches!(self, BackendKind::Process)
@@ -4619,6 +4626,14 @@ impl HubConfig {
             )?;
         }
         Ok(())
+    }
+
+    /// The `[[backends]]` entries of kind `kubernetes`, in file order.
+    pub fn kubernetes_entries(&self) -> Vec<&BackendConfig> {
+        self.backends
+            .iter()
+            .filter(|b| b.kind == BackendKind::Kubernetes)
+            .collect()
     }
 
     /// Whether this Hub runs outside the cluster of its `kubernetes`

@@ -223,6 +223,35 @@ content:
   # not starting with `.` or `-`); nothing else in the pattern is replaced.
   subPathPattern: '^(bundles/{name}/{name}|envs/{name}|spaces/{name}/data|logs/(instances|builds|runs)/{name}|runs/{name}/(work|output))$'
 
+# --- A Hub outside the cluster (stage 6, §10, C93; piece 6.4-F) ----------
+# A content-only install: the Hub runs on an ordinary server and the
+# cluster holds the content namespace, its rules and its rights. It needs
+# `hub.enabled: false`. The Hub's own StatefulSet, Service, claims,
+# configuration, keys, Jobs and network rule are not made, nor the Role on
+# the Hub's own pod, nor the claim of the Hub's volume. What is made for it
+# is an account, `<fullname>-hub-outside`, with the content namespace's
+# Role only and no token mounted (make its token with `kubectl create
+# token`, docs/kubernetes.md, "A Hub outside the cluster"). Print the
+# values from the Hub's own configuration with `openseat-hub kubernetes
+# outside-values`.
+outside:
+  enabled: false
+  # How the Hub reaches the agents. `direct`: the Hub dials the pod's
+  # address, which the operator's network routes to the Hub's host. `relay`
+  # (a relay in the cluster) comes with piece 6.4-E and is refused for now.
+  route: direct
+  # The Hub's addresses as the pods' network sees them (required): each an
+  # address or a CIDR, IPv4 or IPv6, for example `192.0.2.20` or
+  # `198.51.100.0/28`. The agent's port admits them, by `ipBlock`, and
+  # nothing else; they are added to the ranges that pods with the network
+  # `open` may not reach, so that nothing in a pod can open a connection to
+  # the Hub's host (C92). Where the route is masqueraded by a node, give the
+  # address the rule will see, which is then the node's, and read
+  # docs/kubernetes.md on what protects the agent's port there. Each is
+  # an address or a network (no host bits set; no IPv4-mapped IPv6, no
+  # leading zeros); set without `enabled` it is refused.
+  hubAddresses: []
+
 # --- Network rules (C14, C15, C47, C62) ---------------------------------
 network:
   # The agent's port (container port `agent`), where only the Hub's pods

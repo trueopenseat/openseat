@@ -8,6 +8,47 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Fixes
+
+- Error messages that were written with a long run of spaces where a line
+  continuation was meant (the image without `uv`, a tool the server no
+  longer lists, the agent's epoch, a Hub's pod that cannot be checked, an
+  attachment's `state`, a Podman run's state) read as one sentence again,
+  and a test keeps it so. A build pod on Kubernetes no longer gets the Hub's
+  own `SSL_CERT_FILE`, a path on the Hub's machine.
+
+### The `kubernetes` kind: the chart's content-only install for a Hub outside the cluster (stage 6, 6.4-F, C92, C93; in progress)
+
+- **`outside.enabled` with `outside.route: direct`** installs the content
+  namespace's side of the kind and no Hub: the namespace, its admission and
+  network rules and the AppArmor profile's file, as with `hub.enabled:
+  false`, and nothing of the Hub's workload. The chart refuses to render
+  unless `hub.enabled` is `false` and `outside.hubAddresses` (addresses or
+  CIDRs, IPv4 or IPv6; never the whole address space, an IPv4-mapped IPv6
+  address or a network with host bits set) is not empty, and refuses
+  `outside.hubAddresses` without `outside.enabled`;
+  `outside.route: relay` is refused until the relay (6.4-E) is built.
+- **The Hub's account** `<fullname>-hub-outside` has the content Role
+  unchanged and no Role on a Hub's own pod or claim, and no token mounted;
+  the content namespace's annotation `openseat.io/hub-account` names it, for
+  `check`. **The base rule** admits the agent's port from
+  `outside.hubAddresses` by `ipBlock` and from nothing else, and
+  **`outside.hubAddresses` are added to the ranges open pods may not reach**
+  (IPv4 and IPv6 lists). **Only the content volume** is made: no volume or
+  claim for the Hub; the NFS rule still admits the chart's own Hub volume
+  and claim, so that a move between the modes is not refused.
+- **`openseat-hub kubernetes outside-values --hub-address ADDRESS...`**
+  prints the chart's values for this mode from the `kubernetes` entry of the
+  Hub's configuration (`--backend NAME` where there are several), and says in
+  comments what the entry cannot know.
+- **Documented** in docs/kubernetes.md: the mode, the token's renewal and
+  the kubeconfig as the alternative, the export for the Hub's host
+  (`secure`, `root_squash`, Kerberos or a tunnel), the lease (at least 90
+  seconds) and `recover_lost_locks = 0` as piece 6.4-D will need them, and
+  the move between the modes with the fencing of the old host. Tests:
+  `tests/cluster/kubernetes/chart-outside-tests.sh` (renders, needs `helm`
+  only), and a release of the mode in `chart-tests.sh` (a cluster).
+
 ### The `kubernetes` kind: the lock, the gate and the stand-down (stage 6, 6.4-D; in progress)
 
 - **`hub.lock`** (C89). A Hub that serves a `kubernetes` entry takes

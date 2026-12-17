@@ -131,7 +131,7 @@ cleanup() {
     status=$?
     trap - EXIT INT TERM
     if [ "${OPENSEAT_TEST_KEEP:-}" = 1 ]; then
-        echo "INFO kept: release $rel, namespaces $ns_hub $ns_content $ns_other (work $work)"
+        echo "INFO kept: release $rel, namespaces $ns_hub $ns_content $ns_other $rel-out-hub $rel-out-content $rel-out-probe (work $work)"
     else
         kubectl delete pod --all -n "$ns_content" --wait=false >/dev/null 2>&1
         if [ -n "$node" ] && [ "$node_touched" = yes ]; then
@@ -144,7 +144,9 @@ cleanup() {
         fi
         [ "$loaded_by_us" = yes ] && "$loader" --unload "$profile_file" >/dev/null 2>&1
         helm uninstall "$rel" -n "$ns_hub" >/dev/null 2>&1
-        kubectl delete namespace "$ns_hub" "$ns_content" "$ns_other" --wait=true --timeout=120s >/dev/null 2>&1
+        helm uninstall "$rel-out" -n "$rel-out-hub" >/dev/null 2>&1
+        kubectl delete namespace "$ns_hub" "$ns_content" "$ns_other" "$rel-out-hub" "$rel-out-content" "$rel-out-probe" --wait=true --timeout=120s >/dev/null 2>&1
+        kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy -l "app.kubernetes.io/instance=$rel-out" >/dev/null 2>&1
         # PVs and policies belong to the release; remove any left over.
         kubectl delete pv -l "app.kubernetes.io/instance=$rel" --wait=false >/dev/null 2>&1
         kubectl delete pv "$rel-shared-pv" --wait=false >/dev/null 2>&1
@@ -1176,6 +1178,255 @@ if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'is in nfsGuard.allowedVolume
 else
     bad "the chart refuses a volume listed in both nfsGuard.sharedVolumes and nfsGuard.allowedVolumes" "$(first_line "$out")"
 fi
+
+# --- A Hub outside the cluster: the content-only install (C92, C93, 6.4-F) ---------------
+# A second release in a pair of namespaces of its own, with `outside.enabled`
+# and no Hub: it installs, its account has the content Role and nothing on a
+# Hub's own pod, and the API server stores the rules as the render says.
+# Its volume is the operator's (`storage.mode: existing`) and its NFS rule
+# off, so that it makes no cluster-wide object that could refuse the other
+# release's volumes. What the chart renders and refuses is also shown, with
+# no cluster, by chart-outside-tests.sh.
+out_rel="$rel-out"
+out_hub="$out_rel-hub"
+out_content="$out_rel-content"
+out_probe="$out_rel-probe"
+out_sa="system:serviceaccount:$out_hub:$out_rel-hub-outside"
+out_port=7443
+# Two listeners in a namespace of their own, on the agent's port, to stand
+# for the Hub's host: `probe-a`, whose address is one of outside.hubAddresses,
+# and `probe-b`, whose address is not. Each answers its own name. Their
+# addresses are the pods' own, and are known before the install; where the
+# cluster makes no listener, or gives an IPv6 address, the traffic cases are
+# skipped and the install is of the documentation addresses only.
+# The cases need a network plug-in that matches a pod's own address in an
+# ipBlock (Calico and kube-router do; Cilium by default does not, and there
+# they fail rather than pass).
+out_probe_pod() { # NAME : a pod that answers its name on the agent's port
+    kc apply -f - >/dev/null 2>&1 <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $1
+  namespace: $out_probe
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: nc
+    image: $image
+    command: ["sh", "-c", "while true; do echo $1 | nc -l -p $out_port; done"]
+EOF
+}
+out_pod_ip() { # NAME NAMESPACE : the pod's address once it is ready
+    kc wait --for=condition=Ready "pod/$1" -n "$2" --timeout=120s >/dev/null 2>&1 || return 1
+    kc get pod "$1" -n "$2" -o jsonpath='{.status.podIP}' 2>/dev/null
+}
+out_ask() { # NAMESPACE POD ADDRESS PORT : what the address answers; nothing when no connection opens
+    kc exec -n "$1" "$2" -- sh -c "nc -w 3 $3 $4 </dev/null 2>/dev/null" 2>/dev/null | head -c 64
+}
+a_ip=
+b_ip=
+if kc create namespace "$out_probe" >/dev/null 2>&1 && out_probe_pod probe-a && out_probe_pod probe-b; then
+    a_ip=$(out_pod_ip probe-a "$out_probe")
+    b_ip=$(out_pod_ip probe-b "$out_probe")
+fi
+case "$a_ip,$b_ip" in
+,* | *, | *:*) a_ip=; b_ip= ;;
+esac
+out_addrs='"192.0.2.20", "198.51.100.0/28"'
+out_from='192.0.2.20/32|;198.51.100.0/28|;'
+if [ -n "$a_ip" ]; then
+    out_addrs="$out_addrs, \"$a_ip\""
+    out_from="${out_from}${a_ip}/32|;"
+fi
+# The open rule excludes only the link-local range here, so that the
+# listeners' addresses (the pods' own, in the cluster's private range) are
+# the open pods' to reach but for the Hub's: with the default ranges every
+# address of the cluster is excluded and the case would show nothing. The
+# runtime-default AppArmor profile spares the cases the node's label.
+cat >"$work/outside-values.yaml" <<EOF
+hub:
+  enabled: false
+content:
+  namespace: $out_content
+  agentImage: "$image"
+  maxInstances: 10
+  maxMemory: 64GiB
+  volumeGroup: $group
+  apparmorProfile: runtime-default
+storage:
+  mode: existing
+nfsGuard:
+  enabled: false
+network:
+  excludedRanges: ["169.254.0.0/16"]
+outside:
+  enabled: true
+  route: direct
+  hubAddresses: [$out_addrs]
+EOF
+kc create namespace "$out_hub" >/dev/null 2>&1
+kc label namespace "$out_hub" pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null 2>&1
+if out=$(helm install "$out_rel" "$chart" -n "$out_hub" -f "$work/outside-values.yaml" 2>&1); then
+    ok "helm install of the content-only install for a Hub outside the cluster"
+    out_installed=yes
+else
+    bad "helm install of the content-only install for a Hub outside the cluster" "$(first_line "$out")"
+    out_installed=no
+fi
+if [ "$out_installed" = yes ]; then
+    got=$(kc get networkpolicy "$out_rel-base" -n "$out_content" \
+        -o jsonpath='{range .spec.ingress[*]}{range .from[*]}{.ipBlock.cidr}{"|"}{.podSelector}{.namespaceSelector}{";"}{end}{.ports[*].port}{end}/{.spec.egress}' 2>&1)
+    if [ "$got" = "${out_from}7443/" ]; then
+        ok "the API server stores the base rule: the Hub's addresses on the agent's port, no pod or namespace, nothing out"
+    else
+        bad "the API server stores the base rule: the Hub's addresses on the agent's port, no pod or namespace, nothing out" "$(first_line "$got")"
+    fi
+    got=$(kc get networkpolicy "$out_rel-open" -n "$out_content" -o jsonpath='{.spec.egress[1].to[0].ipBlock.except}' 2>&1)
+    case "$got" in
+    *'"192.0.2.20/32"'*'"198.51.100.0/28"'*) ok "the API server stores the open rule with the Hub's addresses excluded" ;;
+    *) bad "the API server stores the open rule with the Hub's addresses excluded" "$(first_line "$got")" ;;
+    esac
+    got=$(kc get namespace "$out_content" -o jsonpath='{.metadata.annotations.openseat\.io/hub-account}' 2>&1)
+    if [ "$got" = "$out_sa" ]; then
+        ok "the content namespace names the Hub's account"
+    else
+        bad "the content namespace names the Hub's account" "$(first_line "$got")"
+    fi
+    got=$(kc get serviceaccount "$out_rel-hub-outside" -n "$out_hub" -o jsonpath='{.automountServiceAccountToken}' 2>&1)
+    if [ "$got" = false ]; then
+        ok "the Hub's account has no token mounted"
+    else
+        bad "the Hub's account has no token mounted" "$(first_line "$got")"
+    fi
+    got=$(kc get statefulset,deployment,pod,service,pvc,networkpolicy,role -n "$out_hub" -o name 2>&1 | tr '\n' ' ')
+    case "$got" in
+    "" | "No resources found"*) ok "nothing of a Hub is in the Hub's namespace: no workload, claim, network rule or Role" ;;
+    *) bad "nothing of a Hub is in the Hub's namespace: no workload, claim, network rule or Role" "$(first_line "$got")" ;;
+    esac
+    out_wrong=
+    can_out() { # WANT VERB RESOURCE NAMESPACE
+        local got
+        got=$(kc auth can-i "$2" "$3" -n "$4" --as="$out_sa" 2>/dev/null | head -n 1)
+        [ "$got" = "$1" ] || out_wrong="$out_wrong [$1 expected: $2 $3 in $4, got ${got:-nothing}]"
+    }
+    for verb in create get list watch delete; do can_out yes "$verb" pods "$out_content"; done
+    # The review names the object, as the Role's resourceNames do: a question
+    # without a name is not what the grant answers.
+    can_out yes get "namespace/$out_content" "$out_content"
+    can_out no get "pod/$out_rel-0" "$out_hub"
+    can_out no get "persistentvolumeclaim/$out_rel-shared" "$out_hub"
+    can_out no get "persistentvolumeclaim/state-$out_rel-0" "$out_hub"
+    can_out no get secrets "$out_content"
+    can_out no create pods/exec "$out_content"
+    can_out no create networkpolicies.networking.k8s.io "$out_content"
+    if [ -z "$out_wrong" ]; then
+        ok "the Hub's account has the content Role and no right on a Hub's own pod or claim"
+    else
+        bad "the Hub's account has the content Role and no right on a Hub's own pod or claim" "$out_wrong"
+    fi
+    # Traffic (C92, C93): the base rule admits the Hub's addresses on the
+    # agent's port and nothing else, and an open pod cannot reach the Hub's
+    # addresses. Needs a network plug-in that enforces NetworkPolicy and
+    # `nc` in the test image; each case has its control, and a case whose
+    # control fails is skipped, not passed. Listeners are pods standing for
+    # the Hub's host: a pod's address is its source on the pod network.
+    if [ -z "$a_ip" ]; then
+        for c in "an open pod cannot connect to an address of the Hub" \
+            "a pod at an address of the Hub reaches a content pod's agent port" \
+            "a pod at another address does not reach a content pod's agent port" \
+            "an address of the Hub reaches nothing but the agent's port"; do
+            skipped "$c" "no IPv4 listener could be made in a namespace of its own"
+        done
+    else
+        agent_manifest=$( (P_NAME=out-agent P_NS=$out_content P_NODESEL='' P_APPARMOR=$(printf '    appArmorProfile:\n      type: RuntimeDefault'); emit_pod) |
+            sed 's#command: \["sleep", "3600"\]#command: ["sh", "-c", "(while true; do echo agent | nc -l -p 7443; done) \& while true; do echo other | nc -l -p 7444; done"]#')
+        open_manifest=$( (P_NAME=out-open P_NS=$out_content P_NODESEL='' P_APPARMOR=$(printf '    appArmorProfile:\n      type: RuntimeDefault'); emit_pod) |
+            sed 's#openseat.io/network: deny#openseat.io/network: open#')
+        if out=$(printf '%s\n---\n%s\n' "$agent_manifest" "$open_manifest" | kc apply -f - 2>&1); then
+            agent_ip=$(out_pod_ip out-agent "$out_content")
+            out_pod_ip out-open "$out_content" >/dev/null
+        else
+            agent_ip=
+        fi
+        if [ -z "$agent_ip" ]; then
+            for c in "an open pod cannot connect to an address of the Hub" \
+                "a pod at an address of the Hub reaches a content pod's agent port" \
+                "a pod at another address does not reach a content pod's agent port" \
+                "an address of the Hub reaches nothing but the agent's port"; do
+                skipped "$c" "the content pods were not made or did not start: $(first_line "$out")"
+            done
+        else
+            # An open pod and the listeners: a control first, that the open
+            # pod reaches an address that is not the Hub's.
+            got_b=
+            for i in $(seq 1 20); do
+                got_b=$(out_ask "$out_content" out-open "$b_ip" "$out_port")
+                case "$got_b" in *probe-b*) break ;; esac
+                sleep 2
+            done
+            case "$got_b" in
+            *probe-b*)
+                ok "an open pod reaches a listener that is not an address of the Hub (control)"
+                got=$(out_ask "$out_content" out-open "$a_ip" "$out_port")
+                case "$got" in
+                *probe-a*) bad "an open pod cannot connect to an address of the Hub" "it was answered: $(first_line "$got")" ;;
+                *) ok "an open pod cannot connect to an address of the Hub" ;;
+                esac
+                ;;
+            *)
+                skipped "an open pod cannot connect to an address of the Hub" "the control failed: an open pod did not reach another listener ($(first_line "$got_b"))"
+                ;;
+            esac
+            # The Hub's address reaches the agent's port; the policy may take a
+            # moment to be in force, so the case waits for the answer, and the
+            # refusals are asked after it.
+            got_a=
+            for i in $(seq 1 20); do
+                got_a=$(out_ask "$out_probe" probe-a "$agent_ip" "$out_port")
+                case "$got_a" in *agent*) break ;; esac
+                sleep 2
+            done
+            case "$got_a" in
+            *agent*) ok "a pod at an address of the Hub reaches a content pod's agent port" ;;
+            *) bad "a pod at an address of the Hub reaches a content pod's agent port" "no answer: $(first_line "$got_a")" ;;
+            esac
+            got_c=$(out_ask "$out_probe" probe-b "$a_ip" "$out_port")
+            case "$got_c" in
+            *probe-a*)
+                got=$(out_ask "$out_probe" probe-b "$agent_ip" "$out_port")
+                case "$got" in
+                *agent*) bad "a pod at another address does not reach a content pod's agent port" "it was answered: $(first_line "$got")" ;;
+                *) ok "a pod at another address does not reach a content pod's agent port" ;;
+                esac
+                ;;
+            *)
+                skipped "a pod at another address does not reach a content pod's agent port" "the control failed: the other listener's pod did not reach a listener ($(first_line "$got_c"))"
+                ;;
+            esac
+            case "$got_a" in
+            *agent*)
+                got=$(out_ask "$out_probe" probe-a "$agent_ip" 7444)
+                case "$got" in
+                *other*) bad "an address of the Hub reaches nothing but the agent's port" "port 7444 answered: $(first_line "$got")" ;;
+                *) ok "an address of the Hub reaches nothing but the agent's port" ;;
+                esac
+                ;;
+            *) skipped "an address of the Hub reaches nothing but the agent's port" "the agent's port was not reached" ;;
+            esac
+        fi
+    fi
+    # The Hub's workload beside the mode is refused for the same release.
+    out=$(helm upgrade "$out_rel" "$chart" -n "$out_hub" -f "$work/outside-values.yaml" -f "$work/hub-values.yaml" --dry-run=server 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'outside.enabled needs hub.enabled: false'; then
+        ok "an upgrade with the Hub's workload on beside outside.enabled is refused"
+    else
+        bad "an upgrade with the Hub's workload on beside outside.enabled is refused" "$(first_line "$out")"
+    fi
+    helm uninstall "$out_rel" -n "$out_hub" >/dev/null 2>&1
+fi
+kc delete namespace "$out_hub" "$out_content" "$out_probe" --wait=true --timeout=120s >/dev/null 2>&1
 
 # --- AppArmor: the profile loaded and the node labelled (C49, Q110) --------------------
 nodes=$(kc get nodes -o name 2>/dev/null | sed 's|^node/||')
