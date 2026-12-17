@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
 
 pub const INSTANCE: &str = "inst-7";
-pub const NONCE: &str = "once-9f3a";
+pub const NONCE: &str = "9f3a0123456789abcdef0123456789ab";
 pub const INSTALLATION: &str = "install-1";
 pub const MEMBER: &str = "member-a";
 pub const WAIT: Duration = Duration::from_secs(10);

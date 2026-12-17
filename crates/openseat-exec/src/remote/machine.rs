@@ -61,6 +61,11 @@ pub mod reason {
     /// its row's holder has, and the Hub cannot go above it (C32). Whoever
     /// showed it that epoch was not a holder the database knows.
     pub const EPOCH_AHEAD: &str = "backend.epoch_ahead";
+    /// Not in the table of §6: the agent's certificate carries its
+    /// one-time value and no binding (an agent built before 6.4-C), where
+    /// none may (C86): from outside the cluster, or for a pod made since
+    /// the binding. The pod is deleted before anything secret is sent.
+    pub const AGENT_UNBOUND: &str = "backend.agent_unbound";
     /// A stop that was asked and done.
     pub const STOPPED: &str = "stopped";
 
@@ -217,6 +222,11 @@ pub struct RemoteConfig {
     /// a start's error name no path beneath it (C39): the path is in the
     /// Hub's log. `None` for a kind without a volume.
     pub volume_root: Option<PathBuf>,
+    /// Whether this Hub runs outside the cluster (C82): it then accepts
+    /// no agent built before 6.4-C, whose certificate carries its one-time
+    /// value and no binding, whatever its pod's age (C86). Set from the
+    /// entry's `api_server` (piece 6.4-B).
+    pub outside: bool,
 }
 
 /// What a start knows of the sweep of pods without a row before it has
@@ -362,6 +372,7 @@ impl RemoteConfig {
             sweep_orphans: false,
             sweep_start: SweepStart::default(),
             volume_root: None,
+            outside: false,
         }
     }
 }
@@ -501,6 +512,7 @@ pub fn reason_code(why: &str) -> ErrorCode {
         reason::START_INTERRUPTED => ErrorCode::BackendStartInterrupted,
         reason::AUTHORITY_ROTATED => ErrorCode::BackendAuthorityRotated,
         reason::EPOCH_AHEAD => ErrorCode::BackendEpochAhead,
+        reason::AGENT_UNBOUND => ErrorCode::BackendAgentUnbound,
         _ => ErrorCode::BackendRuntimeUnavailable,
     }
 }
@@ -523,6 +535,7 @@ pub fn reason_of(code: ErrorCode) -> Option<&'static str> {
         ErrorCode::BackendStartInterrupted => reason::START_INTERRUPTED,
         ErrorCode::BackendAuthorityRotated => reason::AUTHORITY_ROTATED,
         ErrorCode::BackendEpochAhead => reason::EPOCH_AHEAD,
+        ErrorCode::BackendAgentUnbound => reason::AGENT_UNBOUND,
         _ => return None,
     })
 }
@@ -627,10 +640,33 @@ pub fn offers_hub_socket(report: &Msg) -> bool {
     report.get("hub_socket").and_then(Value::as_bool) == Some(true)
 }
 
+/// Whether the agent of `row`'s pod may be one built before 6.4-C, whose
+/// certificate carries its one-time value and no binding (C86): only for a
+/// Hub inside the cluster (`outside` false), and only for a pod whose
+/// record says it was made before the binding ([`Sent::binds`] absent).
+/// A row whose record cannot be read is held to the binding: it is not
+/// accepted either way (C68 (1)).
+pub fn accepts_unbound(outside: bool, row: &RemoteInstance) -> bool {
+    /// The one field read; the rest of the record is skipped.
+    #[derive(serde::Deserialize)]
+    struct Binds {
+        #[serde(default)]
+        binds: bool,
+    }
+    if outside {
+        return false;
+    }
+    match row.sent_pod.as_deref().map(serde_json::from_str::<Binds>) {
+        Some(Ok(record)) => !record.binds,
+        Some(Err(_)) | None => false,
+    }
+}
+
 /// What a connection to the agent of `row`'s pod is made with, shown
 /// `identity`: the pod's address, the fingerprint it is pinned to or the
 /// one-time value of its first connection, the holder's epoch, and the
-/// types of streams its agent may open ([`stream_types_of`]).
+/// types of streams its agent may open ([`stream_types_of`]). An agent
+/// without a binding is not accepted; [`accepts_unbound`] says where it is.
 pub fn link_params(
     row: &RemoteInstance,
     identity: Arc<super::authority::HubIdentity>,
@@ -1319,7 +1355,9 @@ impl Shared {
             .creds
             .issue()
             .map_err(|e| LinkError::Protocol(e.to_string()))?;
-        link_params(row, identity)
+        let mut p = link_params(row, identity)?;
+        p.accept_unbound = accepts_unbound(self.cfg.outside, row);
+        Ok(p)
     }
 
     /// One attempt to connect, with what follows an accepted connection.
@@ -1472,6 +1510,13 @@ impl Shared {
                 }
             }
             Err(e) => match &e {
+                // C86: an agent built before 6.4-C where none may be: the
+                // pod is deleted, and nothing was sent to it.
+                LinkError::Unbound(_) => {
+                    self.fail(row, &why(reason::AGENT_UNBOUND, e.to_string()))
+                        .await;
+                    Err(Stop::Fatal)
+                }
                 LinkError::Identity(_) if row.cert_fingerprint.is_some() => {
                     // The pinned fingerprint is not the one shown: the pod
                     // is not the one the Hub began with (C65 (9)).
@@ -2426,10 +2471,40 @@ pub fn exec_failure(errno: &str) -> Option<&'static str> {
     }
 }
 
-fn random_hex() -> String {
-    let mut b = [0u8; 16];
-    let _ = rustix::rand::getrandom(&mut b, rustix::rand::GetRandomFlags::empty());
-    b.iter().map(|x| format!("{x:02x}")).collect()
+/// A pod's one-time value (C86): 128 random bits from the kernel, as 32
+/// hexadecimal digits. `Err` when the kernel gives none: no pod is made
+/// then, never one with a value of zeros or of a part of the bits.
+pub(crate) fn one_time_value() -> std::io::Result<String> {
+    one_time_value_from(|buf| {
+        rustix::rand::getrandom(buf, rustix::rand::GetRandomFlags::empty())
+            .map_err(std::io::Error::from)
+    })
+}
+
+/// [`one_time_value`] from `fill`, which fills a part of the buffer it is
+/// given and says how much. A read that is cut short is read on; an
+/// interruption is asked again; any other fault, or a read that gives
+/// nothing, is `Err`.
+pub(crate) fn one_time_value_from(
+    mut fill: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+) -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        let rest = bytes.get_mut(filled..).unwrap_or(&mut []);
+        match fill(rest) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the kernel gave no random bytes",
+                ));
+            }
+            Ok(n) => filled += n.min(rest.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn exit_status(t: &super::cluster::Terminated, stopping: bool) -> Status {
@@ -2546,7 +2621,12 @@ impl Remote {
         let epoch = sh.epoch().await?;
         let id = spec.instance_id.clone();
         let name = super::cluster::pod_name(id.as_str());
-        let nonce = random_hex();
+        let nonce = one_time_value().map_err(|e| {
+            reason_error(
+                reason::RUNTIME_UNAVAILABLE,
+                &format!("no one-time value could be made for the pod's agent: {e}"),
+            )
+        })?;
         plan.name.clone_from(&name);
         plan.instance_id = id.to_string();
         plan.labels = sh.labels(&id);
@@ -2559,9 +2639,12 @@ impl Remote {
         // whatever happens after the create call, this Hub and any other
         // compare the pod with what was sent and not with a pod planned
         // again (C28).
+        // Its agent binds its one-time value to its key (C86): an agent
+        // built before 6.4-C is refused for it, inside the cluster too.
         let planned = sh.cluster.planned(&plan).map(|pod| Sent {
             pod,
             expected: plan.expected.clone(),
+            binds: true,
         });
         // What the row keeps of it. A record that cannot be written, or
         // is larger than a row holds, ends the start here: nothing is
@@ -2819,6 +2902,9 @@ impl Remote {
                     return Err(sh
                         .abort(&row, reason::POD_MUTATED, &format!("the agent: {m}"))
                         .await);
+                }
+                Err(e @ LinkError::Unbound(_)) => {
+                    return Err(sh.abort(&row, reason::AGENT_UNBOUND, &e.to_string()).await);
                 }
                 Err(LinkError::Agent { code, message, .. }) => {
                     let detail = format!("the agent answered {code}: {message}");
@@ -3881,5 +3967,48 @@ mod tests {
         ] {
             assert!(!reason::counts_as_crash(r), "{r}");
         }
+    }
+
+    /// From the review of 6.4-C: a pod's one-time value is never one of
+    /// zeros or of a part of the bits. A fault of the kernel's source, or
+    /// a read that gives nothing, is refused; reads cut short are read on
+    /// to the end, and an interruption is asked again.
+    #[test]
+    fn a_one_time_value_is_refused_when_the_kernel_gives_too_few_random_bytes() {
+        use std::io::{Error, ErrorKind};
+        let refused = one_time_value_from(|_| Err(Error::other("no entropy"))).unwrap_err();
+        assert!(refused.to_string().contains("no entropy"), "{refused}");
+        let mut calls = 0;
+        let refused = one_time_value_from(|buf| {
+            calls += 1;
+            if calls == 1 {
+                buf.get_mut(..5).unwrap().fill(0xab);
+                Ok(5)
+            } else {
+                Ok(0)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::UnexpectedEof);
+
+        let mut next = 0u8;
+        let mut interrupted = false;
+        let value = one_time_value_from(|buf| {
+            if !interrupted {
+                interrupted = true;
+                return Err(Error::from(ErrorKind::Interrupted));
+            }
+            let n = buf.len().min(3);
+            for b in buf.iter_mut().take(n) {
+                next += 1;
+                *b = next;
+            }
+            Ok(n)
+        })
+        .unwrap();
+        assert_eq!(value, "0102030405060708090a0b0c0d0e0f10");
+        let made = one_time_value().unwrap();
+        assert_eq!(made.len(), 32);
+        assert_ne!(made, "0".repeat(32));
     }
 }

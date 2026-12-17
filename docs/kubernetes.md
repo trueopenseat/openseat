@@ -1504,8 +1504,8 @@ Each reason has an error code of its own, described in
 `backend.image_wrong_platform`, `backend.image_changed`,
 `backend.volume_mismatch`, `backend.listener_exposed`,
 `backend.pod_evicted`, `backend.pod_gone`, `backend.start_interrupted`,
-`backend.authority_rotated` and `backend.epoch_ahead`, beside
-`backend.runtime_unavailable` for a cluster whose API cannot be reached,
+`backend.authority_rotated`, `backend.epoch_ahead` and
+`backend.agent_unbound`, beside `backend.runtime_unavailable` for a cluster whose API cannot be reached,
 a pod that did not answer in its time and a node that cannot run the pod
 (its AppArmor profile is not loaded). A start that failed for one of
 them is not counted as a crash of the application and does not make the
@@ -1736,6 +1736,61 @@ Not yet covered: none of this has been tried on a cluster of several
 nodes. Until it
 has, run one Hub replica.
 
+### The agent's first certificate, bound to its one-time value
+
+The Hub gives each pod's agent a one-time value in its start arguments
+(`--nonce`) and keeps the same value in the instance's row. The agent
+makes a key at each start and a certificate that names the instance and
+carries a **binding** of the value to that key, never the value itself
+(the URI name `openseat:binding:<hex>`). Any party on the path between
+the Hub and the agent (the cluster's network, a routed network for a Hub
+outside the cluster, later a relay) sees the certificate during the
+handshake; it learns the binding of the real agent's key, which is of no
+use with a key of its own, and cannot make a binding for its own key
+without the value.
+
+At first contact the Hub checks the binding against the key the agent
+presented, compared in constant time, with the value from its own record
+of the pod (which is the value in the pod's start arguments: the pod is
+compared with that record before anything secret is sent). A certificate
+with another key, another value, another instance or no binding is
+refused in the handshake: nothing reaches it. The Hub then pins the
+certificate's fingerprint as before, and later connections are checked
+against the pin.
+
+The binding is HMAC-SHA-256, keyed with the value's bytes as given in
+`--nonce`, over these bytes, written in lower-case hexadecimal. The Hub
+makes each value of 32 hexadecimal digits (128 random bits, read whole
+from the kernel, or no pod is made); a value that is empty, shorter or
+not hexadecimal is never accepted as bound or as an earlier agent's:
+
+| Part | Bytes |
+| --- | --- |
+| The label `openseat-agent-binding-v1` | 25, ASCII |
+| A zero byte | 1 |
+| The instance's id's length | 4, unsigned, big-endian |
+| The instance's id | UTF-8 |
+| The length of the key's SubjectPublicKeyInfo | 4, unsigned, big-endian |
+| The certificate's SubjectPublicKeyInfo | DER |
+
+**Agents of an earlier release.** An agent built before this release
+carries the value itself (`openseat:nonce:<value>`) and no binding. The
+Hub recognises one in the certificate check, before it sends anything,
+and:
+
+*   **from outside the cluster** (an entry with `api_server`) refuses it,
+    whatever its pod's age, also once its fingerprint is pinned: the pod
+    is deleted and the instance ends with `backend.agent_unbound`;
+*   **inside the cluster** accepts it only for a pod made by a Hub of an
+    earlier release, so that pods that run across the Hub's upgrade are
+    adopted. Each pod this release makes is recorded as one whose agent
+    must bind (`binds` in the row's record of what was sent); an agent
+    without the binding is refused for it with `backend.agent_unbound`,
+    and so is a probe pod of `check`, which names the code.
+
+Set `agent_image` to an image of this release or later before the Hub
+makes new pods; pods made before keep running until they end.
+
 ### The agent's authority while the Hub runs
 
 `openseat-hub rotate-keys --agent-authority` still runs with the Hub
@@ -1746,11 +1801,13 @@ stopped. A running Hub reads the authority once, at its start.
 **Status: in progress, until piece 6.4-G of stage 6 has run it on a
 cluster.** This section grows with the pieces of §10 of the design. What
 is built so far (piece 6.4-B) is the Hub's way to the API from an ordinary
-host, `check` from there, and `backend sweep` from there. Not built yet:
-the binding of an agent's certificate to its one-time value (6.4-C), the
-lock on the shared volume and its checks of the Hub's own mount (6.4-D),
-the relay (6.4-E) and the chart's install without a Hub (6.4-F). Until
-they are, a Hub outside is not a supported installation.
+host, `check` from there, and `backend sweep` from there; piece 6.4-C
+binds an agent's certificate to its one-time value, and a Hub outside
+refuses an agent without the binding
+([above](#the-agents-first-certificate-bound-to-its-one-time-value)). Not
+built yet: the lock on the shared volume and its checks of the Hub's own
+mount (6.4-D), the relay (6.4-E) and the chart's install without a Hub
+(6.4-F). Until they are, a Hub outside is not a supported installation.
 
 ### How the Hub reaches the API
 

@@ -1362,6 +1362,50 @@ fn the_agents_authority_arguments_are_compared_like_every_other() {
     assert_eq!(fields(&full, &swapped), ["spec.containers[agent].args"]);
 }
 
+/// From the review of 6.4-C: the one-time value is in the agent's
+/// arguments, and a difference's text goes to the row's reason and to the
+/// log. No difference shows it, whether the arguments differ, the value
+/// was changed, or the whole container is gone or another.
+#[test]
+fn no_difference_shows_the_one_time_value() {
+    let planned = build(&settings(), &plan(PodKind::Service)).unwrap();
+    let value = plan(PodKind::Service).nonce;
+    let admitted = fixture("pod-admitted.json");
+    let changed = "ffffffffffffffffffffffffffffffff";
+    let mut cases = Vec::new();
+    let mut added = admitted.clone();
+    added["spec"]["containers"][0]["args"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("--debug"));
+    cases.push(added);
+    let mut other_value = admitted.clone();
+    let args = other_value["spec"]["containers"][0]["args"]
+        .as_array_mut()
+        .unwrap();
+    let at = args.iter().position(|a| a == "--nonce").unwrap();
+    args[at + 1] = json!(changed);
+    args.insert(at + 2, json!(format!("--nonce={changed}")));
+    cases.push(other_value);
+    let mut gone = admitted.clone();
+    gone["spec"]["containers"].as_array_mut().unwrap().remove(0);
+    cases.push(gone);
+    let mut renamed = admitted.clone();
+    renamed["spec"]["containers"][0]["name"] = json!("agent-2");
+    cases.push(renamed);
+    for (n, case) in cases.iter().enumerate() {
+        let found = differences(&planned, case);
+        assert!(!found.is_empty(), "{n}");
+        for d in &found {
+            let text = d.to_string();
+            assert!(
+                !text.contains(&value) && !text.contains(changed),
+                "{n}: {text}"
+            );
+        }
+    }
+}
+
 #[test]
 fn arguments_added_to_another_container_are_a_difference() {
     // The application's container has no arguments in the plan: any that

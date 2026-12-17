@@ -119,9 +119,49 @@ fn nothing(value: Option<&Value>) -> bool {
     }
 }
 
+/// What a difference shows in place of the agent's one-time value.
+pub const VALUE_NOT_SHOWN: &str = "<one-time value, not shown>";
+
+/// `value` with every one-time value left out (C86): the argument after
+/// `--nonce` in a list of arguments, and the part after `--nonce=`, at any
+/// depth. A difference's text goes to the instance's row and to the log,
+/// where the value never is.
+fn without_value(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => {
+            let mut after_flag = false;
+            Value::Array(
+                items
+                    .iter()
+                    .map(|item| {
+                        let shown = match item {
+                            _ if after_flag => Value::String(VALUE_NOT_SHOWN.to_owned()),
+                            Value::String(s) if s.starts_with("--nonce=") => {
+                                Value::String(format!("--nonce={VALUE_NOT_SHOWN}"))
+                            }
+                            other => without_value(other),
+                        };
+                        after_flag = item.as_str() == Some("--nonce");
+                        shown
+                    })
+                    .collect(),
+            )
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), without_value(v)))
+                .collect(),
+        ),
+        Value::String(s) if s.starts_with("--nonce=") => {
+            Value::String(format!("--nonce={VALUE_NOT_SHOWN}"))
+        }
+        other => other.clone(),
+    }
+}
+
 fn show(value: &Value) -> String {
-    let text = match value {
-        Value::String(s) => s.clone(),
+    let text = match without_value(value) {
+        Value::String(s) => s,
         other => other.to_string(),
     };
     if text.chars().count() > 120 {

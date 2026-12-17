@@ -14,7 +14,8 @@ pub const AGENT_PORT: u16 = 7443;
 pub struct AgentConfig {
     /// The instance's id; the Hub's first message must name it.
     pub instance: String,
-    /// The one-time value that goes into the agent's certificate.
+    /// The one-time value the agent's certificate binds to its key (C86):
+    /// the certificate carries the binding, never the value.
     pub nonce: String,
     /// The installation's id; a Hub certificate must name it.
     pub installation: String,
