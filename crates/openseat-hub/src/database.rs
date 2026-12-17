@@ -193,8 +193,10 @@ pub(crate) async fn open_as(
             if settles {
                 crate::shared::sqlite_start(&layout.database())?;
                 // A Hub pod's file is kept to its pod by the cluster, or
-                // the configuration accepts the risk (stage 6, C33 (e)).
+                // the configuration accepts the risk (stage 6, C33 (e));
+                // a Hub outside the cluster is no pod (C89).
                 crate::shared::sqlite_pod_start(
+                    config.kubernetes_outside(),
                     &layout.database(),
                     config.kubernetes.accept_shared_volume_risk,
                 )
@@ -307,8 +309,9 @@ impl Joining {
                 wait: self.wait,
                 layout: self.layout,
                 // A Hub in a pod records its pod and proves a replaced
-                // one gone by the cluster (C33 (b)).
-                pods: crate::membership::PodFacts::from_environment(),
+                // one gone by the cluster (C33 (b)); a Hub outside the
+                // cluster is no pod (C82).
+                pods: crate::membership::PodFacts::for_hub(config),
             },
         )
         .await

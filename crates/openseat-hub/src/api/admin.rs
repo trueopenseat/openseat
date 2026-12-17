@@ -167,6 +167,8 @@ pub async fn status_of(app: &App) -> AdminStatus {
             warnings.extend(app.backends.unreadable_notes().await);
             // C35: a sweep that is shut waits for the operator.
             warnings.extend(super::backends::sweep_warnings(&backends));
+            // C83: the token of a Hub outside near its end.
+            warnings.extend(super::backends::token_warnings(&backends));
             warnings
         },
         backends,

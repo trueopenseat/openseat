@@ -350,6 +350,82 @@ fn a_hub_on_sqlite_in_a_cluster_without_its_pod_refuses_unless_the_risk_is_accep
     );
 }
 
+/// Stage 6, C89: a Hub outside the cluster (a `kubernetes` entry with
+/// `api_server`) is no pod, so the one-pod rule of its SQLite file (C33
+/// (e), C81) does not apply: with the variables of a pod and of a cluster
+/// in its environment, and without the risk accepted, it starts.
+#[test]
+fn a_hub_outside_the_cluster_on_sqlite_starts_whatever_pod_variables_it_has() {
+    let dir = scratch();
+    let config = dir.path().join("hub.toml");
+    let log = dir.path().join("hub.log");
+    let port = free_port();
+    let keys = dir.path().join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::write(keys.join("kubernetes-ca.crt"), "not read at the start").unwrap();
+    let token = keys.join("kubernetes-token");
+    std::fs::write(&token, "token-one\n").unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let account_token = dir.path().join("account-token");
+    std::fs::write(&account_token, "not a token").unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:{port}\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
+             [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\n\
+             namespace = \"content\"\nvolume_claim = \"data\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{1}\"\n\
+             architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"\n\
+             api_server = \"https://192.0.2.20:6443\"\n\
+             api_ca_file = \"kubernetes-ca.crt\"\napi_token_file = \"kubernetes-token\"\n\
+             [[images]]\nname = \"py\"\nreference = \"registry.example.com/py@sha256:{2}\"\n",
+            dir.path().display(),
+            "0".repeat(64),
+            "1".repeat(64)
+        ),
+    )
+    .unwrap();
+    let pod = [
+        ("KUBERNETES_SERVICE_HOST", "127.0.0.1"),
+        ("KUBERNETES_SERVICE_PORT", "1"),
+        ("OPENSEAT_POD_NAMESPACE", "openseat"),
+        ("OPENSEAT_POD_NAME", "openseat-hub-0"),
+        ("OPENSEAT_POD_UID", "0b8a3c1e-4b5f-4f43-9d2f-7f7e2a1c9b10"),
+        (
+            "OPENSEAT_TEST_SERVICE_ACCOUNT_TOKEN",
+            account_token.to_str().unwrap(),
+        ),
+    ];
+    let mut child = serve(&config, &log, &pod);
+    let hub_host = format!("localhost:{port}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+            && http(port, "GET", &hub_host, "/api/v1/meta", &[], None).status == 200
+        {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "the Hub ended at start ({status}): {}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+        }
+        assert!(Instant::now() < deadline, "the Hub did not answer");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let _ = child.wait();
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(!output.contains("storage.database_unsupported"), "{output}");
+    assert!(!output.contains("accept_shared_volume_risk"), "{output}");
+}
+
 /// The answers need no database: with the store closed, `/live` and
 /// `/ready` answer as before, until the last ping is older than
 /// `access.max_stale`.

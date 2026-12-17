@@ -169,36 +169,56 @@ pub fn runs_elsewhere(entry: &BackendConfig) -> bool {
 /// The cluster of an entry whose backend runs elsewhere, as the kind
 /// itself reaches it; `None` for any other kind. For the operator's
 /// commands that look at a cluster's pods while the Hub is stopped
-/// (`openseat-hub backend sweep`, C35). `api` is as in [`RemoteParts`].
+/// (`openseat-hub backend sweep`, C35). `keys_dir` and `api` are as in
+/// [`kube_cluster`].
 pub fn remote_cluster(
     entry: &BackendConfig,
     layout: &Layout,
+    keys_dir: &std::path::Path,
     api: Option<&crate::kubernetes::ApiConfig>,
 ) -> Result<Option<Arc<dyn crate::remote::cluster::Cluster>>, String> {
     if !runs_elsewhere(entry) {
         return Ok(None);
     }
-    let cluster: Arc<dyn crate::remote::cluster::Cluster> = kube_cluster(entry, layout, api)?;
+    let cluster: Arc<dyn crate::remote::cluster::Cluster> =
+        kube_cluster(entry, layout, keys_dir, api)?;
     Ok(Some(cluster))
 }
 
+/// The cluster of a `kubernetes` entry. Its API is `api` where a test
+/// gives one; else the entry's own, under `keys_dir`, where it names
+/// `api_server` (a Hub outside the cluster, C82, C83); else as a pod of
+/// the cluster reaches it, which outside a cluster is refused. A Hub
+/// outside judges its token file here too, so that a file it would not
+/// send refuses the start rather than every request after it.
 fn kube_cluster(
     entry: &BackendConfig,
     layout: &Layout,
+    keys_dir: &std::path::Path,
     api: Option<&crate::kubernetes::ApiConfig>,
 ) -> Result<Arc<crate::kubernetes::KubeCluster>, String> {
     use crate::kubernetes::{ApiClient, ApiConfig, KubeCluster, kind};
     let name = &entry.name;
     let settings =
         kind::settings_of(entry, layout).map_err(|why| format!("the backend `{name}`: {why}"))?;
-    let api = match api {
-        Some(api) => ApiConfig {
+    let api = match (api, entry.kubernetes_api(keys_dir)) {
+        (Some(api), _) => ApiConfig {
             namespace: settings.namespace.clone(),
             ..api.clone()
         },
-        None => ApiConfig::in_cluster(&settings.namespace)
+        (None, Some(outside)) => ApiConfig::outside(&outside, &settings.namespace),
+        (None, None) => ApiConfig::in_cluster(&settings.namespace)
             .map_err(|e| format!("the backend `{name}`: {e}"))?,
     };
+    if api.outside
+        && let crate::kubernetes::Access::Tls {
+            token_file: Some(file),
+            ..
+        } = &api.access
+    {
+        crate::kubernetes::client::check_token_file(file)
+            .map_err(|why| format!("the backend `{name}`: {why}"))?;
+    }
     Ok(Arc::new(KubeCluster::new(
         Arc::new(ApiClient::new(api)),
         settings,
@@ -337,7 +357,7 @@ fn kubernetes(
              needs the Hub's database and its agent authority"
         ));
     };
-    let cluster = kube_cluster(entry, layout, parts.api.as_ref())?;
+    let cluster = kube_cluster(entry, layout, &config.server.keys_dir, parts.api.as_ref())?;
     let mut cfg = RemoteConfig::new(
         name,
         &parts.installation,
@@ -832,6 +852,85 @@ mod tests {
         }
         assert!(!runs_as_hub_user(&entry) && !given_by_test(&entry));
         assert!(!served_by_helper(entry.kind));
+    }
+
+    /// [6.4-B] An entry that names `api_server` is made outside a cluster
+    /// with the API of its keys (C82, C83), in place of the service
+    /// account's; its token file is judged at the start, and a file wider
+    /// than 0600 or missing refuses the start, naming it. The sweep's
+    /// cluster is made the same way.
+    #[tokio::test]
+    async fn an_entry_with_api_server_is_made_outside_a_cluster_with_its_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let keys = dir.path().join("keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("ca.crt"), "not read at the start").unwrap();
+        let token = keys.join("token");
+        std::fs::write(&token, "token-one\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = HubConfig::default();
+        config.server.keys_dir = keys.clone();
+        let entry: BackendConfig = toml::from_str(&format!(
+            "{KUBERNETES}\napi_server = \"https://192.0.2.20:6443\"\n\
+             api_ca_file = \"ca.crt\"\napi_token_file = \"token\""
+        ))
+        .unwrap();
+        let parts = RemoteParts {
+            api: None,
+            ..remote_parts()
+        };
+        let make_with = |remote: &RemoteParts| {
+            make(
+                &config,
+                &entry,
+                &layout,
+                BuildSettings::default(),
+                &BuildSlots::new(2),
+                records(),
+                false,
+                openseat_types::spec::RUN_LOG_LIMIT,
+                Some(remote),
+            )
+        };
+        // Wherever the test runs, in a pod or not: the entry's API is used.
+        let backend = make_with(&parts).unwrap();
+        assert_eq!(backend.capabilities().kind, "kubernetes");
+        let cluster = kube_cluster(&entry, &layout, &keys, None).unwrap();
+        let api = cluster.client().config();
+        assert!(api.outside);
+        assert_eq!((api.host.as_str(), api.port), ("192.0.2.20", 6443));
+        assert_eq!(api.namespace, "content");
+        assert_eq!(
+            api.access,
+            crate::kubernetes::Access::Tls {
+                ca_file: keys.join("ca.crt"),
+                token_file: Some(token.clone()),
+            }
+        );
+        assert!(
+            remote_cluster(&entry, &layout, &keys, None)
+                .unwrap()
+                .is_some()
+        );
+
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for refused in [
+            make_with(&parts).err().unwrap(),
+            remote_cluster(&entry, &layout, &keys, None).err().unwrap(),
+        ] {
+            assert!(
+                refused.contains("`here`")
+                    && refused.contains(&token.display().to_string())
+                    && refused.contains("0644"),
+                "{refused}"
+            );
+        }
+        std::fs::remove_file(&token).unwrap();
+        let refused = make_with(&parts).err().unwrap();
+        assert!(refused.contains(&token.display().to_string()), "{refused}");
     }
 
     #[test]

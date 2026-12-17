@@ -921,7 +921,22 @@ fn print_status_backends(backends: &[BackendInfo]) {
                 println!("  {line}");
             }
         }
+        if let Some(token) = &b.api_token {
+            println!("  {}", token_line(token));
+        }
     }
+}
+
+/// The token of a Hub outside the cluster (stage 6, C83): its end, with
+/// the level `check` gives it.
+fn token_line(token: &backends::ApiTokenInfo) -> String {
+    use backends::TokenLevel;
+    let level = match token.level {
+        TokenLevel::Good => "",
+        TokenLevel::Warning | TokenLevel::Unknown => "warning: ",
+        TokenLevel::Problem => "PROBLEM: ",
+    };
+    format!("API token: {level}{}", output::clean(&token.text))
 }
 
 /// The sweep of pods without a row on a backend of pods (stage 6, C35):
@@ -1505,6 +1520,9 @@ fn print_backends(list: &[BackendInfo]) {
             for line in sweep_lines(sweep) {
                 println!("{}: {line}", output::clean(&b.name));
             }
+        }
+        if let Some(token) = &b.api_token {
+            println!("{}: {}", output::clean(&b.name), token_line(token));
         }
     }
 }

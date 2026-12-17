@@ -58,6 +58,10 @@ pub struct Faults {
     pub lose_next_create_answer: bool,
     /// Every call fails as an API that cannot be reached.
     pub unavailable: bool,
+    /// Every call is answered `401 Unauthorized`, as for a token that
+    /// ended or was revoked: each fails as the `kubernetes` kind's client
+    /// maps that answer (C83).
+    pub unauthorized: bool,
     /// Every `get` of a pod by its name fails as an API that cannot be
     /// reached, while the lists are answered.
     pub fail_get: bool,
@@ -556,6 +560,16 @@ fn destroy(e: &Entry) {
     }
 }
 
+/// The API's answer to a token it does not accept, as the client reads it.
+fn unauthorized() -> crate::kubernetes::client::ApiError {
+    crate::kubernetes::client::ApiError::Refused {
+        refusal: crate::kubernetes::client::Refusal::Unauthorized,
+        status: 401,
+        reason: "Unauthorized".to_owned(),
+        message: "Unauthorized".to_owned(),
+    }
+}
+
 impl Cluster for HostPodCluster {
     fn create<'a>(
         &'a self,
@@ -566,6 +580,9 @@ impl Cluster for HostPodCluster {
             let faults = self.faults();
             if faults.unavailable {
                 return Err(ClusterError::Unavailable("the API does not answer".into()));
+            }
+            if faults.unauthorized {
+                return Err(crate::kubernetes::mapping::create_error(unauthorized()));
             }
             if let Some(m) = faults.refuse_creates {
                 return Err(ClusterError::Refused(m));
@@ -594,6 +611,9 @@ impl Cluster for HostPodCluster {
             if s.faults.unavailable || s.faults.fail_get {
                 return Err(ClusterError::Unavailable("the API does not answer".into()));
             }
+            if s.faults.unauthorized {
+                return Err(crate::kubernetes::mapping::call_error(unauthorized()));
+            }
             if s.faults.hide_pods {
                 return Ok(None);
             }
@@ -616,6 +636,9 @@ impl Cluster for HostPodCluster {
             let s = lock(&self.state);
             if s.faults.unavailable {
                 return Err(ClusterError::Unavailable("the API does not answer".into()));
+            }
+            if s.faults.unauthorized {
+                return Err(crate::kubernetes::mapping::call_error(unauthorized()));
             }
             let pods = s
                 .pods
@@ -644,6 +667,9 @@ impl Cluster for HostPodCluster {
                 let mut s = lock(&self.state);
                 if s.faults.unavailable || s.faults.fail_delete {
                     return Err(ClusterError::Unavailable("the API does not answer".into()));
+                }
+                if s.faults.unauthorized {
+                    return Err(crate::kubernetes::mapping::call_error(unauthorized()));
                 }
                 match s.pods.get(name) {
                     None => return Ok(()),

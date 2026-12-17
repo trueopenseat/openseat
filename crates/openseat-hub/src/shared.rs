@@ -857,15 +857,22 @@ pub fn canonical_database(database: &Path) -> Result<std::path::PathBuf, String>
 }
 
 /// How the database file of this Hub, a pod of a cluster, is kept to its
-/// pod: `None` for a Hub that runs in no cluster. The cluster's API is
-/// asked again after each of `waits` while it does not answer.
+/// pod: `None` for a Hub that runs in no cluster, and for a Hub outside
+/// the cluster of its `kubernetes` entries (`outside`, C89): it is no pod,
+/// whatever variables of a pod its environment holds, and C33 (e) and C81
+/// do not apply. The cluster's API is asked again after each of `waits`
+/// while it does not answer.
 pub async fn one_pod_access(
+    outside: bool,
     database: &Path,
     waits: &[Duration],
 ) -> Option<openseat_exec::remote::succession::StateAccess> {
     use openseat_exec::remote::succession::{
         KubeHubPods, PodPlace, StateAccess, state_access_tried,
     };
+    if outside {
+        return None;
+    }
     let own = match hub_place(PodPlace::from_environment(), cluster_mark()) {
         HubPlace::NoPod => return None,
         HubPlace::Pod(own) => own,
@@ -885,10 +892,15 @@ pub async fn one_pod_access(
 
 /// The start of a Hub on SQLite as a pod of a cluster (C33 (e)): refused
 /// where another pod could mount the database file, unless the
-/// configuration accepts the risk; a warning then.
-pub async fn sqlite_pod_start(database: &Path, accept_risk: bool) -> Result<(), String> {
+/// configuration accepts the risk; a warning then. Nothing for a Hub
+/// outside the cluster (`outside`, C89).
+pub async fn sqlite_pod_start(
+    outside: bool,
+    database: &Path,
+    accept_risk: bool,
+) -> Result<(), String> {
     let waits = openseat_exec::remote::succession::STATE_ACCESS_WAITS;
-    let Some(access) = one_pod_access(database, &waits).await else {
+    let Some(access) = one_pod_access(outside, database, &waits).await else {
         return Ok(());
     };
     match one_pod_rule(&access, accept_risk) {

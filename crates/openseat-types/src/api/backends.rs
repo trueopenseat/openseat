@@ -194,6 +194,33 @@ pub struct SweepInfo {
     pub to_open: Option<String>,
 }
 
+/// How near its end the token of a Hub outside the cluster is (stage 6,
+/// C83), by the thresholds of `check`: a warning below seven days, a
+/// problem below one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenLevel {
+    Good,
+    Warning,
+    Problem,
+    /// A value this program does not know, from a newer Hub.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The token a `kubernetes` entry with `api_server` reaches its API with
+/// (stage 6, C83), as its file holds it now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiTokenInfo {
+    pub level: TokenLevel,
+    /// Its end, as its claims name it; left out where it names none or the
+    /// file could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<Timestamp>,
+    /// What `check` says of it.
+    pub text: String,
+}
+
 /// One backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendInfo {
@@ -229,6 +256,10 @@ pub struct BackendInfo {
     /// pods; left out for any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep: Option<SweepInfo>,
+    /// The token of a `kubernetes` entry with `api_server` (a Hub outside
+    /// the cluster); left out for any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token: Option<ApiTokenInfo>,
 }
 
 #[cfg(test)]
@@ -279,6 +310,7 @@ mod tests {
                 instances: 2,
                 publishers: vec![],
                 sweep: None,
+                api_token: None,
             },
             json!({
                 "name": "default", "kind": "systemd", "state": "open", "default": true,
@@ -356,6 +388,32 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(info.sweep.unwrap().state, SweepState::Unknown);
+    }
+
+    /// Stage 6, C83: the token of a Hub outside round-trips, its end left
+    /// out when unknown, and a level of a newer Hub is read as unknown.
+    #[test]
+    fn the_token_of_a_hub_outside_round_trips() {
+        round_trip(
+            &ApiTokenInfo {
+                level: TokenLevel::Warning,
+                ends_at: Some(ts("2027-01-15T08:00:00Z")),
+                text: "below seven days".into(),
+            },
+            json!({"level": "warning", "ends_at": "2027-01-15T08:00:00.000Z",
+                "text": "below seven days"}),
+        );
+        round_trip(
+            &ApiTokenInfo {
+                level: TokenLevel::Problem,
+                ends_at: None,
+                text: "cannot be read".into(),
+            },
+            json!({"level": "problem", "text": "cannot be read"}),
+        );
+        let info: ApiTokenInfo =
+            serde_json::from_value(json!({"level": "dire", "text": "x"})).unwrap();
+        assert_eq!(info.level, TokenLevel::Unknown);
     }
 
     #[test]

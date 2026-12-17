@@ -612,6 +612,30 @@ impl PodFacts {
     /// cluster's API as a pod reaches it. A Hub that is no pod has
     /// neither; variables that are set only in part are a warning, and
     /// nothing is recorded or asked.
+    /// As this Hub runs: outside the cluster ([`PodFacts::outside`]) when
+    /// its `kubernetes` entries name `api_server`, else from the
+    /// environment.
+    pub fn for_hub(config: &HubConfig) -> PodFacts {
+        if config.kubernetes_outside() {
+            return PodFacts::outside(PodPlace::from_environment());
+        }
+        PodFacts::from_environment()
+    }
+
+    /// A Hub outside the cluster is no pod (stage 6, §10, C82): no pod of
+    /// its own, nothing read of the Hub's pods, whatever variables of a
+    /// pod the process has (`place`), which are said and not used. Only
+    /// the lock, or a stale heartbeat, lets it succeed (C93).
+    pub fn outside(place: Result<Option<PodPlace>, String>) -> PodFacts {
+        if !matches!(place, Ok(None)) {
+            tracing::warn!(
+                "variables of a pod are set, and they are not used: {}",
+                openseat_exec::remote::succession::NO_POD_OUTSIDE
+            );
+        }
+        PodFacts::default()
+    }
+
     pub fn from_environment() -> PodFacts {
         let own = match PodPlace::from_environment() {
             Ok(own) => own,
@@ -2483,6 +2507,33 @@ fn random_proof() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [6.4-B] A Hub outside the cluster has no pod (C82): its facts are
+    /// none, also where variables of a pod are set, and nothing is asked
+    /// of the cluster; a Hub in the cluster reads them as before.
+    #[test]
+    fn a_hub_outside_has_no_pod_whatever_its_variables_say() {
+        let place = PodPlace {
+            namespace: "openseat".to_owned(),
+            name: "openseat-hub-0".to_owned(),
+            uid: "0b8a3c1e-4b5f-4f43-9d2f-7f7e2a1c9b10".to_owned(),
+        };
+        for given in [Ok(Some(place)), Ok(None), Err("half set".to_owned())] {
+            let facts = PodFacts::outside(given);
+            assert!(facts.own.is_none() && facts.pods.is_none());
+        }
+        let mut config = HubConfig::default();
+        assert!(!config.kubernetes_outside());
+        config.backends = vec![openseat_types::config::BackendConfig {
+            name: "k8s".to_owned(),
+            kind: openseat_types::config::BackendKind::Kubernetes,
+            api_server: Some("https://192.0.2.20:6443".to_owned()),
+            ..openseat_types::config::BackendConfig::unset()
+        }];
+        assert!(config.kubernetes_outside());
+        let facts = PodFacts::for_hub(&config);
+        assert!(facts.own.is_none() && facts.pods.is_none());
+    }
 
     /// [C142(2)] A write of the fingerprints that the store does not
     /// take is asked again within the join's own time, and then the
