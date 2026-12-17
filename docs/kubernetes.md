@@ -1504,8 +1504,8 @@ Each reason has an error code of its own, described in
 `backend.image_wrong_platform`, `backend.image_changed`,
 `backend.volume_mismatch`, `backend.listener_exposed`,
 `backend.pod_evicted`, `backend.pod_gone`, `backend.start_interrupted`,
-`backend.authority_rotated` and `backend.epoch_ahead`, beside
-`backend.runtime_unavailable` for a cluster whose API cannot be reached,
+`backend.authority_rotated`, `backend.epoch_ahead` and
+`backend.agent_unbound`, beside `backend.runtime_unavailable` for a cluster whose API cannot be reached,
 a pod that did not answer in its time and a node that cannot run the pod
 (its AppArmor profile is not loaded). A start that failed for one of
 them is not counted as a crash of the application and does not make the
@@ -1736,6 +1736,61 @@ Not yet covered: none of this has been tried on a cluster of several
 nodes. Until it
 has, run one Hub replica.
 
+### The agent's first certificate, bound to its one-time value
+
+The Hub gives each pod's agent a one-time value in its start arguments
+(`--nonce`) and keeps the same value in the instance's row. The agent
+makes a key at each start and a certificate that names the instance and
+carries a **binding** of the value to that key, never the value itself
+(the URI name `openseat:binding:<hex>`). Any party on the path between
+the Hub and the agent (the cluster's network, a routed network for a Hub
+outside the cluster, later a relay) sees the certificate during the
+handshake; it learns the binding of the real agent's key, which is of no
+use with a key of its own, and cannot make a binding for its own key
+without the value.
+
+At first contact the Hub checks the binding against the key the agent
+presented, compared in constant time, with the value from its own record
+of the pod (which is the value in the pod's start arguments: the pod is
+compared with that record before anything secret is sent). A certificate
+with another key, another value, another instance or no binding is
+refused in the handshake: nothing reaches it. The Hub then pins the
+certificate's fingerprint as before, and later connections are checked
+against the pin.
+
+The binding is HMAC-SHA-256, keyed with the value's bytes as given in
+`--nonce`, over these bytes, written in lower-case hexadecimal. The Hub
+makes each value of 32 hexadecimal digits (128 random bits, read whole
+from the kernel, or no pod is made); a value that is empty, shorter or
+not hexadecimal is never accepted as bound or as an earlier agent's:
+
+| Part | Bytes |
+| --- | --- |
+| The label `openseat-agent-binding-v1` | 25, ASCII |
+| A zero byte | 1 |
+| The instance's id's length | 4, unsigned, big-endian |
+| The instance's id | UTF-8 |
+| The length of the key's SubjectPublicKeyInfo | 4, unsigned, big-endian |
+| The certificate's SubjectPublicKeyInfo | DER |
+
+**Agents of an earlier release.** An agent built before this release
+carries the value itself (`openseat:nonce:<value>`) and no binding. The
+Hub recognises one in the certificate check, before it sends anything,
+and:
+
+*   **from outside the cluster** (an entry with `api_server`) refuses it,
+    whatever its pod's age, also once its fingerprint is pinned: the pod
+    is deleted and the instance ends with `backend.agent_unbound`;
+*   **inside the cluster** accepts it only for a pod made by a Hub of an
+    earlier release, so that pods that run across the Hub's upgrade are
+    adopted. Each pod this release makes is recorded as one whose agent
+    must bind (`binds` in the row's record of what was sent); an agent
+    without the binding is refused for it with `backend.agent_unbound`,
+    and so is a probe pod of `check`, which names the code.
+
+Set `agent_image` to an image of this release or later before the Hub
+makes new pods; pods made before keep running until they end.
+
 ### The agent's authority while the Hub runs
 
 `openseat-hub rotate-keys --agent-authority` still runs with the Hub
@@ -1745,18 +1800,23 @@ stopped. A running Hub reads the authority once, at its start.
 
 **Status: in progress, until piece 6.4-G of stage 6 has run it on a
 cluster.** This section grows with the pieces of §10 of the design. What
-is built so far is the Hub's way to the API from an ordinary host, `check`
-from there, and `backend sweep` from there (piece 6.4-B), and the lock on
-the shared volume with its gate, the stand-down of a Hub that may hold a
-copy of the state, and `check`'s lines for the Hub's own mount (6.4-D). Not
-built yet: the binding of an agent's certificate to its one-time value
-(6.4-C), the relay (6.4-E) and the chart's install without a Hub (6.4-F).
-Until they are, a Hub outside is not a supported installation.
+is built so far (piece 6.4-B) is the Hub's way to the API from an ordinary
+host, `check` from there, and `backend sweep` from there, by three keys or
+by a kubeconfig (piece 6.4-I); piece 6.4-C
+binds an agent's certificate to its one-time value, and a Hub outside
+refuses an agent without the binding
+([above](#the-agents-first-certificate-bound-to-its-one-time-value)); and
+the lock on the shared volume with its gate, the stand-down of a Hub that
+may hold a copy of the state, and `check`'s lines for the Hub's own mount
+(6.4-D). Not built yet: the relay (6.4-E) and the chart's install without
+a Hub (6.4-F). Until they are, a Hub outside is not a supported
+installation.
 
-A Hub outside serves `kubernetes` entries only: a configuration with
-`api_server` and an entry of another kind is refused at load, naming the
-entry. The helper of the host kinds runs as root on the data directory,
-which the root-squashed export for the Hub's host refuses.
+A Hub outside (by `api_server` or by `api_kubeconfig`) serves `kubernetes`
+entries only: a configuration with either and an entry of another kind is
+refused at load, naming the entry. The helper of the host kinds runs as
+root on the data directory, which the root-squashed export for the Hub's
+host refuses.
 
 ### How the Hub reaches the API
 
@@ -1771,10 +1831,10 @@ api_ca_file = "kubernetes-ca.crt"        # under server.keys_dir
 api_token_file = "kubernetes-token"      # under server.keys_dir
 ```
 
-- **No kubeconfig.** The Hub knows one credential: a token over TLS
-  checked against the authority in `api_ca_file`, for the name or address
-  in `api_server`. It runs no program for a credential. Take the address
-  and the authority out of a kubeconfig once.
+- **One credential.** With these keys the Hub knows one credential: a
+  token over TLS checked against the authority in `api_ca_file`, for the
+  name or address in `api_server`. It runs no program for a credential.
+  To use a kubeconfig instead, see [below](#by-a-kubeconfig).
 - **The token** is of the chart's account for a Hub outside (made by the
   chart's content-only install, piece 6.4-F), which has the content
   namespace's Role and not the Role on the Hub's own pods. Make a bounded
@@ -1806,12 +1866,78 @@ api_token_file = "kubernetes-token"      # under server.keys_dir
   `check` from outside asks who the token is for by a
   `SelfSubjectReview`, which older clusters do not serve.
 
+### By a kubeconfig
+
+In place of the three keys, an entry may name a kubeconfig (piece 6.4-I,
+C98); the three keys are refused beside it:
+
+```toml
+api_kubeconfig = "kubeconfig"   # under server.keys_dir
+api_context = "openseat-hub"    # optional: the file's current-context
+```
+
+- **The file** is the Hub's user's, of mode 0600 or narrower, and no
+  symbolic link, as `api_token_file` is. It is judged at every request
+  (otherwise nothing is sent: `backend.runtime_unavailable`, naming the
+  file) and read again when it changed (its inode, size or times), so a
+  kubeconfig renamed into place, or a switch of its `current-context`, is
+  followed from the next request. At the start a file the Hub would not
+  use refuses the start, with the reason.
+- **What is used**: the context named by `api_context`, else the file's
+  `current-context`; its cluster's `server` (`https://<host>:<port>`, with
+  no path, as `api_server`), `certificate-authority` or
+  `certificate-authority-data` (one is required: the API is checked
+  against a named authority, never the host's) and `tls-server-name`; its
+  user's `token`, `tokenFile`, `client-certificate(-data)` with
+  `client-key(-data)`, or `exec`. Exactly one credential. Paths are
+  relative to the kubeconfig's directory, as kubectl takes them. A token
+  file and a client key file are judged as `api_token_file` is. The
+  context's `namespace` is not used: the entry's `namespace` is.
+- **What is refused**, each with its reason: `auth-provider` (deprecated
+  and removed from kubectl: use the provider's `exec` plug-in),
+  `insecure-skip-tls-verify: true`, `proxy-url`, a user name and password,
+  impersonation (`as`, `as-groups`, ...), and any field of the chosen
+  context, its cluster, its user or its plug-in that the Hub does not
+  know: an unknown field may change what is trusted. A proxy is refused
+  because the Hub talks to the API directly and a proxy would be a party
+  between them trusted with the credential: route the Hub's host to the
+  API instead. YAML aliases and more than one document are refused too;
+  kubectl writes neither.
+- **A credential plug-in** (`exec`, `client.authentication.k8s.io/v1`, or
+  `v1beta1`, which answers in the same form) runs as the Hub's user, with
+  its input closed, with at most 30 seconds before it is stopped (its
+  whole process group), and with an environment of `PATH` and `HOME`,
+  the plug-in's own `env` list and `KUBERNETES_EXEC_INFO` (which says the
+  run is not interactive, and holds the cluster's server and authority
+  with `provideClusterInfo: true`). A command with a `/` is relative to
+  the kubeconfig's directory; a bare name is found on `PATH`.
+  `interactiveMode: Always` is refused: nobody is there to answer it.
+  Log in once where the plug-in keeps its own session, as the Hub's user.
+- **Its answer** is a token or a client certificate. It is kept until its
+  `expirationTimestamp` less 60 seconds, or, without one, until the API
+  answers `401`; after a `401` the plug-in runs again for the next
+  request. A credential that has already ended is not used. A plug-in that
+  failed is not run again for five seconds. Its standard output is never
+  logged nor quoted; its standard error is quoted in the error only, at
+  most 512 characters on one line, with every word that may be a secret
+  replaced by `[redacted]`.
+- **`check` and `admin status`** name the context, the server and the
+  credential's kind (on `admin`'s `API credential (kubeconfig):` line),
+  and its end: a token's `exp`, a client certificate's `notAfter`, or the
+  plug-in's `expirationTimestamp`. A token or a client certificate the
+  operator renews has the thresholds of a token file (a warning below
+  seven days, a problem below one); a plug-in's credential is renewed by
+  the Hub, so its end is shown and not judged. `admin status` runs no
+  plug-in: it shows the end the plug-in last gave this Hub.
+
 ### What `check` adds from outside
 
 `openseat-hub check` reaches the API as the Hub does, by the entry's keys,
 wherever it runs. It examines what it examines inside, and adds a section
 "the Hub outside the cluster":
 
+- **The kubeconfig**, for an entry with `api_kubeconfig`: its context,
+  its server, its credential's kind and end ([above](#by-a-kubeconfig)).
 - **Who the token is for**, by a `SelfSubjectReview`
   (`authentication.k8s.io/v1`, which needs Kubernetes 1.28 or later; the
   chart's own minimum, 1.30, has it): a service account, not of the

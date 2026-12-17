@@ -164,7 +164,7 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
             instances: read(strict, 0, instances_on(app, &name)).await?,
             publishers: entry.publishers.clone(),
             sweep: sweep_info(app, &name),
-            api_token: api_token_info(entry, &app.config.server.keys_dir, now_secs()),
+            api_token: api_token_info_async(entry, &app.config.server.keys_dir).await,
             name,
         });
     }
@@ -206,6 +206,20 @@ fn now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// [`api_token_info`] off the runtime's workers: it opens and reads the
+/// token file or the kubeconfig, which a worker does not wait for while the
+/// admin status is answered.
+pub async fn api_token_info_async(
+    entry: &openseat_types::config::BackendConfig,
+    keys_dir: &std::path::Path,
+) -> Option<openseat_types::api::backends::ApiTokenInfo> {
+    let (entry, keys_dir) = (entry.clone(), keys_dir.to_owned());
+    tokio::task::spawn_blocking(move || api_token_info(&entry, &keys_dir, now_secs()))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The token of a `kubernetes` entry with `api_server` (stage 6, C83), as
 /// its file holds it at `now` (seconds since the epoch), judged by the
 /// thresholds of `check`; `None` for any other entry.
@@ -214,12 +228,34 @@ pub fn api_token_info(
     keys_dir: &std::path::Path,
     now: i64,
 ) -> Option<openseat_types::api::backends::ApiTokenInfo> {
-    use openseat_exec::kubernetes::check::{TokenLife, token_life};
+    use openseat_exec::kubernetes::check::{TokenLife, credential_life, token_life};
     use openseat_types::api::backends::{ApiTokenInfo, TokenLevel};
-    let api = entry.kubernetes_api(keys_dir)?;
-    let end = openseat_exec::kubernetes::client::token_file_end(&api.token_file);
-    let (life, text) = token_life(&end, now);
+    let (end, (life, text), seen) = match entry.kubernetes_api(keys_dir) {
+        Some(api) => {
+            let end = openseat_exec::kubernetes::client::token_file_end(&api.token_file);
+            let judged = token_life(&end, now);
+            (end, judged, None)
+        }
+        // A kubeconfig (C98): read and judged now; a plug-in is not run,
+        // and its credential's end is the one it last gave this Hub.
+        None => {
+            let kubeconfig = entry.kubernetes_kubeconfig(keys_dir)?;
+            let seen = openseat_exec::kubernetes::kubeconfig::seen_in_file(
+                &kubeconfig.file,
+                kubeconfig.context.as_deref(),
+            );
+            let judged = credential_life(&seen, now);
+            let end = match &seen {
+                Ok(seen) => seen.end.clone(),
+                Err(why) => Err(why.clone()),
+            };
+            (end, judged, seen.ok())
+        }
+    };
     Some(ApiTokenInfo {
+        context: seen.as_ref().map(|s| s.context.clone()),
+        server: seen.as_ref().map(|s| s.server.clone()),
+        credential: seen.as_ref().map(|s| s.kind.clone()),
         level: match life {
             TokenLife::Good => TokenLevel::Good,
             TokenLife::Warning => TokenLevel::Warning,
@@ -408,6 +444,44 @@ mod tests {
         )
     }
 
+    /// The status handler reads the token's file or the kubeconfig off
+    /// the runtime's workers ([`api_token_info_async`]): on a runtime of
+    /// one thread it answers as the plain call does, and a file that is a
+    /// FIFO with no writer is refused and not waited for.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_status_reads_the_token_off_the_workers_and_does_not_wait_on_a_fifo() {
+        use std::os::unix::fs::PermissionsExt;
+        let keys = tempfile::tempdir().unwrap();
+        let entry: openseat_types::config::BackendConfig = toml::from_str(
+            "name = \"k8s\"\nkind = \"kubernetes\"\n\
+             api_server = \"https://192.0.2.20:6443\"\n\
+             api_ca_file = \"kubernetes-ca.crt\"\napi_token_file = \"kubernetes-token\"",
+        )
+        .unwrap();
+        let token = keys.path().join("kubernetes-token");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&token)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let shown = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            api_token_info_async(&entry, keys.path()),
+        )
+        .await
+        .expect("a FIFO was waited on")
+        .unwrap();
+        assert_eq!(
+            shown.level,
+            openseat_types::api::backends::TokenLevel::Problem
+        );
+        std::fs::remove_file(&token).unwrap();
+        std::fs::write(&token, token_ending(Some(now_secs() + 30 * 86_400))).unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let shown = api_token_info_async(&entry, keys.path()).await.unwrap();
+        assert_eq!(shown.level, openseat_types::api::backends::TokenLevel::Good);
+    }
+
     /// Stage 6, C83: `admin status` shows the end of the token of a Hub
     /// outside with the thresholds of `check`: a warning below seven days,
     /// a problem below one, and a file that cannot be read a problem.
@@ -465,6 +539,63 @@ mod tests {
         let inside: openseat_types::config::BackendConfig =
             toml::from_str("name = \"k8s\"\nkind = \"kubernetes\"").unwrap();
         assert_eq!(api_token_info(&inside, keys.path(), now), None);
+    }
+
+    /// [6.4-I] `admin status` shows the credential of a kubeconfig (C98):
+    /// the context, the server and the credential's kind, and its end with
+    /// the thresholds of `check`; a file it would not use is a problem.
+    #[test]
+    fn the_credential_of_a_kubeconfig_is_shown_with_its_context_and_server() {
+        use openseat_types::api::backends::TokenLevel;
+        use std::os::unix::fs::PermissionsExt;
+        let keys = tempfile::tempdir().unwrap();
+        let file = keys.path().join("kubeconfig");
+        let entry: openseat_types::config::BackendConfig = toml::from_str(
+            "name = \"k8s\"\nkind = \"kubernetes\"\napi_kubeconfig = \"kubeconfig\"\n\
+             api_context = \"hub-outside\"",
+        )
+        .unwrap();
+        let now = 1_800_000_000;
+        let write = |token: &str, mode: u32| {
+            std::fs::write(
+                &file,
+                format!(
+                    "clusters:\n- name: c\n  cluster:\n    server: https://192.0.2.20:6443\n    \
+                     certificate-authority-data: Y2E=\ncontexts:\n- name: hub-outside\n  \
+                     context: {{cluster: c, user: u}}\nusers:\n- name: u\n  user: {{token: \"{token}\"}}\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (left, level) in [
+            (30 * 86_400, TokenLevel::Good),
+            (6 * 86_400, TokenLevel::Warning),
+            (12 * 3600, TokenLevel::Problem),
+        ] {
+            write(&token_ending(Some(now + left)), 0o600);
+            let shown = api_token_info(&entry, keys.path(), now).unwrap();
+            assert_eq!(shown.level, level, "{left}: {shown:?}");
+            assert_eq!(shown.context.as_deref(), Some("hub-outside"));
+            assert_eq!(shown.server.as_deref(), Some("https://192.0.2.20:6443"));
+            assert_eq!(
+                shown.credential.as_deref(),
+                Some("a token in the kubeconfig")
+            );
+            assert_eq!(
+                shown.ends_at,
+                Some(Timestamp::from_millis((now + left) * 1000))
+            );
+            assert!(
+                shown.text.contains("the context `hub-outside`"),
+                "{shown:?}"
+            );
+        }
+        write(&token_ending(Some(now + 30 * 86_400)), 0o644);
+        let shown = api_token_info(&entry, keys.path(), now).unwrap();
+        assert_eq!(shown.level, TokenLevel::Problem, "{shown:?}");
+        assert!(shown.text.contains("0600"), "{shown:?}");
+        assert_eq!(shown.context, None);
     }
 
     /// Stage 6, C35 (review M4): the gate of the sweep is shown as it is:

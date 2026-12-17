@@ -969,7 +969,7 @@ pub async fn report_with_cluster(
     report_on(
         config,
         Vec::new(),
-        crate::check_cluster::Reach::At(api, None),
+        crate::check_cluster::Reach::At(Box::new(api), None),
     )
     .await
 }
@@ -986,7 +986,7 @@ pub async fn report_with_cluster_examined(
     report_on(
         config,
         Vec::new(),
-        crate::check_cluster::Reach::At(api, Some(examine)),
+        crate::check_cluster::Reach::At(Box::new(api), Some(examine)),
     )
     .await
 }

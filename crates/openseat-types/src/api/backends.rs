@@ -209,16 +209,26 @@ pub enum TokenLevel {
 }
 
 /// The token a `kubernetes` entry with `api_server` reaches its API with
-/// (stage 6, C83), as its file holds it now.
+/// (stage 6, C83), as its file holds it now; or the credential of its
+/// `api_kubeconfig` (C98), with the context, the server and its kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiTokenInfo {
     pub level: TokenLevel,
-    /// Its end, as its claims name it; left out where it names none or the
-    /// file could not be read.
+    /// Its end, as its claims, its certificate or its plug-in name it; left
+    /// out where none is known or the file could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_at: Option<Timestamp>,
     /// What `check` says of it.
     pub text: String,
+    /// For a kubeconfig: the context used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// For a kubeconfig: the context's server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// For a kubeconfig: the credential's kind, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
 }
 
 /// One backend.
@@ -399,6 +409,9 @@ mod tests {
                 level: TokenLevel::Warning,
                 ends_at: Some(ts("2027-01-15T08:00:00Z")),
                 text: "below seven days".into(),
+                context: None,
+                server: None,
+                credential: None,
             },
             json!({"level": "warning", "ends_at": "2027-01-15T08:00:00.000Z",
                 "text": "below seven days"}),
@@ -408,8 +421,26 @@ mod tests {
                 level: TokenLevel::Problem,
                 ends_at: None,
                 text: "cannot be read".into(),
+                context: None,
+                server: None,
+                credential: None,
             },
             json!({"level": "problem", "text": "cannot be read"}),
+        );
+        // [6.4-I] A kubeconfig's credential names its context, server and
+        // kind.
+        round_trip(
+            &ApiTokenInfo {
+                level: TokenLevel::Good,
+                ends_at: Some(ts("2027-01-15T08:00:00Z")),
+                text: "the client certificate ends".into(),
+                context: Some("hub-outside".into()),
+                server: Some("https://192.0.2.20:6443".into()),
+                credential: Some("a client certificate".into()),
+            },
+            json!({"level": "good", "ends_at": "2027-01-15T08:00:00.000Z",
+                "text": "the client certificate ends", "context": "hub-outside",
+                "server": "https://192.0.2.20:6443", "credential": "a client certificate"}),
         );
         let info: ApiTokenInfo =
             serde_json::from_value(json!({"level": "dire", "text": "x"})).unwrap();

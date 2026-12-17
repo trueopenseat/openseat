@@ -16,7 +16,12 @@
 //!   than the Hub's user, or that is no plain file, and nothing is sent.
 //!   The file is opened without following a symbolic link and without
 //!   waiting on a FIFO: a token is replaced by renaming a new file into
-//!   place ([`read_token_file`]). No kubeconfig is read and no program is run for a credential.
+//!   place ([`read_token_file`]).
+//!   Or, in their place, a kubeconfig named by the entry (C98, piece
+//!   6.4-I): its context's server, authority and credential, a token, a
+//!   token file, a client certificate or a credential plug-in, read again
+//!   when the file changes and judged at every request as the token file
+//!   is ([`super::kubeconfig`]).
 //! * **Lists** are read in pages of 250 until the continuation ends. A
 //!   list whose page failed, or whose continuation the API refused as
 //!   expired, is *unknown*: it is answered as incomplete, never as the
@@ -104,6 +109,14 @@ pub enum Access {
         /// The file with the account's token, read again at each request
         /// and sent only on this checked connection.
         token_file: Option<PathBuf>,
+    },
+    /// A kubeconfig of a Hub outside the cluster (C98): the server, its
+    /// authority and the credential are the named context's, as the file
+    /// holds them at each request ([`super::kubeconfig::Live`]).
+    Kubeconfig {
+        file: PathBuf,
+        /// `None`: the file's `current-context`.
+        context: Option<String>,
     },
     /// Plain HTTP and no token: a local proxy of the API, and tests.
     Plain,
@@ -200,6 +213,26 @@ impl ApiConfig {
         }
     }
 
+    /// The API as a Hub outside the cluster reaches it by a kubeconfig
+    /// (C98), for the pods of `namespace`. The file is read and judged now,
+    /// so that one the Hub would not use refuses the start; the address
+    /// here is the one it names now, and each request takes the file's
+    /// as it is then.
+    pub fn kubeconfig(
+        kubeconfig: &openseat_types::config::KubernetesKubeconfig,
+        namespace: &str,
+    ) -> Result<ApiConfig, String> {
+        let resolved = super::kubeconfig::load(&kubeconfig.file, kubeconfig.context.as_deref())?;
+        Ok(ApiConfig {
+            access: Access::Kubeconfig {
+                file: kubeconfig.file.clone(),
+                context: kubeconfig.context.clone(),
+            },
+            outside: true,
+            ..ApiConfig::with_account(&resolved.host, resolved.port, Path::new("/"), namespace)
+        })
+    }
+
     /// The API over plain HTTP with no token: a local proxy, and tests.
     pub fn plain(host: &str, port: u16, namespace: &str) -> ApiConfig {
         ApiConfig {
@@ -253,8 +286,26 @@ pub enum TokenFileError {
 /// the Hub's user, of mode 0600 or narrower. A token is replaced by
 /// renaming a new file into place, never by a link.
 pub fn read_token_file(file: &Path) -> Result<String, TokenFileError> {
-    use rustix::fs::{Mode, OFlags};
     use std::io::Read as _;
+    let (mut opened, _) = open_private(file)?;
+    let mut text = String::new();
+    opened
+        .read_to_string(&mut text)
+        .map_err(TokenFileError::Unreadable)?;
+    let token = text.trim();
+    if token.is_empty() {
+        return Err(TokenFileError::Empty);
+    }
+    Ok(token.to_owned())
+}
+
+/// A private file of a Hub outside the cluster opened and judged as the
+/// token file is (C83): no symbolic link followed, no FIFO waited on,
+/// closed on `exec`, and of the Hub's user and mode 0600 or narrower, as
+/// what was opened says. The token file, a kubeconfig and the files of
+/// keys it names (C98).
+pub fn open_private(file: &Path) -> Result<(std::fs::File, std::fs::Metadata), TokenFileError> {
+    use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let fd = match rustix::fs::open(file, flags, Mode::empty()) {
@@ -268,38 +319,35 @@ pub fn read_token_file(file: &Path) -> Result<String, TokenFileError> {
         }
         Err(e) => return Err(TokenFileError::Unreadable(e.into())),
     };
-    let mut opened = std::fs::File::from(fd);
+    let opened = std::fs::File::from(fd);
     let meta = opened.metadata().map_err(TokenFileError::Unreadable)?;
     if let Some(fault) =
         token_file_fault(meta.mode(), meta.uid(), rustix::process::geteuid().as_raw())
     {
         return Err(TokenFileError::NotUsed(fault));
     }
-    let mut text = String::new();
-    opened
-        .read_to_string(&mut text)
-        .map_err(TokenFileError::Unreadable)?;
-    let token = text.trim();
-    if token.is_empty() {
-        return Err(TokenFileError::Empty);
-    }
-    Ok(token.to_owned())
+    Ok((opened, meta))
 }
 
 impl TokenFileError {
     /// The error's text, naming `file`; `sent` says what became of the
     /// request it was read for, if any.
     pub fn text(&self, file: &Path, sent: &str) -> String {
+        self.text_as("token file", file, sent)
+    }
+
+    /// The same for a file that is `what` (`kubeconfig`, `key file`).
+    pub fn text_as(&self, what: &str, file: &Path, sent: &str) -> String {
         let named = file.display();
         match self {
             TokenFileError::Unreadable(e) => {
-                format!("the token file {named} cannot be read{sent}: {e}")
+                format!("the {what} {named} cannot be read{sent}: {e}")
             }
             TokenFileError::NotUsed(fault) => format!(
-                "the token file {named} is not used{sent}: {fault}. It must be a plain file of \
+                "the {what} {named} is not used{sent}: {fault}. It must be a plain file of \
                  the Hub's user, of mode 0600 or narrower"
             ),
-            TokenFileError::Empty => format!("the token file {named} is empty{sent}"),
+            TokenFileError::Empty => format!("the {what} {named} is empty{sent}"),
         }
     }
 }
@@ -619,7 +667,11 @@ type Sender = SendRequest<Full<Bytes>>;
 /// The client. One per backend; it is shared.
 pub struct ApiClient {
     cfg: ApiConfig,
-    idle: Mutex<Vec<Sender>>,
+    /// Kept connections, each with the generation of what it was opened
+    /// with ([`Prepared::generation`]).
+    idle: Mutex<Vec<((u64, u64), Sender)>>,
+    /// The kubeconfig of [`Access::Kubeconfig`].
+    kube: Option<Arc<super::kubeconfig::Live>>,
     /// The gate of `hub.lock` (C89): asked before every request that
     /// changes something. `None` in a command, which holds no lock.
     fence: Option<openseat_types::fence::Fence>,
@@ -642,6 +694,11 @@ pub fn mutates(method: &Method, target: &str) -> bool {
             .is_some_and(|(_, query)| query.split('&').any(|q| q == "dryRun=All"));
     !makes_nothing
 }
+
+/// What one request is sent with ([`super::kubeconfig::Prepared`]): for
+/// the other ways in, the configuration's address and authority and the
+/// token as its file holds it now.
+type Prepared = super::kubeconfig::Prepared;
 
 /// Percent-encodes a query value.
 fn encode(value: &str) -> String {
@@ -689,6 +746,37 @@ impl From<Unsent> for ApiError {
     }
 }
 
+/// A client certificate's chain and its key, from PEM: the key file judged
+/// as the token file is (C98).
+async fn client_pair(
+    cert: &super::kubeconfig::Pem,
+    key: &super::kubeconfig::Pem,
+) -> Result<
+    (
+        Vec<CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ),
+    ApiError,
+> {
+    let (cert, key) = (cert.clone(), key.clone());
+    tokio::task::spawn_blocking(move || {
+        let cert_pem = cert.read(false)?;
+        let key_pem = zeroize::Zeroizing::new(key.read(true)?);
+        let chain = CertificateDer::pem_slice_iter(&cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("the client certificate cannot be read: {e}"))?;
+        if chain.is_empty() {
+            return Err("the client certificate holds no certificate".to_owned());
+        }
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&key_pem)
+            .map_err(|_| "the client key cannot be read as a PEM private key".to_owned())?;
+        Ok((chain, key))
+    })
+    .await
+    .map_err(|e| transport("the client certificate cannot be read", e))?
+    .map_err(|why| ApiError::Transport(format!("{why}, and nothing is sent")))
+}
+
 /// The body, up to `limit` bytes. Nothing beyond the bound is kept.
 async fn read_body(mut body: Incoming, limit: usize) -> Result<Bytes, Unsent> {
     let mut all = Vec::new();
@@ -706,9 +794,17 @@ async fn read_body(mut body: Incoming, limit: usize) -> Result<Bytes, Unsent> {
 
 impl ApiClient {
     pub fn new(cfg: ApiConfig) -> ApiClient {
+        let kube = match &cfg.access {
+            Access::Kubeconfig { file, context } => Some(Arc::new(super::kubeconfig::Live::new(
+                file.clone(),
+                context.clone(),
+            ))),
+            _ => None,
+        };
         ApiClient {
             cfg,
             idle: Mutex::new(Vec::new()),
+            kube,
             fence: None,
         }
     }
@@ -720,6 +816,38 @@ impl ApiClient {
         self
     }
 
+    /// The same with the kubeconfig's plug-ins given `timeout`: for tests.
+    pub fn with_plugin_timeout(cfg: ApiConfig, timeout: Duration) -> ApiClient {
+        let mut client = ApiClient::new(cfg);
+        if let Access::Kubeconfig { file, context } = &client.cfg.access {
+            client.kube = Some(Arc::new(
+                super::kubeconfig::Live::new(file.clone(), context.clone()).with_timeout(timeout),
+            ));
+        }
+        client
+    }
+
+    /// What `check` says of the credential of a kubeconfig (C98): its
+    /// context, server, kind and end. `None` for the other ways in.
+    pub async fn credential_seen(
+        &self,
+    ) -> Option<Result<super::kubeconfig::CredentialSeen, String>> {
+        let live = self.kube.clone()?;
+        Some(
+            tokio::task::spawn_blocking(move || live.seen())
+                .await
+                .unwrap_or_else(|e| Err(e.to_string())),
+        )
+    }
+
+    /// The address of the API as the kubeconfig holds it now (read again
+    /// where it changed): `None` for the other ways in, `Some(None)` where
+    /// the kubeconfig cannot be used.
+    pub fn live_server(&self) -> Option<Option<(String, u16)>> {
+        let live = self.kube.as_ref()?;
+        Some(live.current().ok().map(|(_, r)| (r.host.clone(), r.port)))
+    }
+
     pub fn config(&self) -> &ApiConfig {
         &self.cfg
     }
@@ -728,25 +856,73 @@ impl ApiClient {
         format!("/api/v1/namespaces/{}/pods", encode(&self.cfg.namespace))
     }
 
-    fn take_idle(&self) -> Option<Sender> {
-        self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    /// A kept connection opened with what `generation` names; the others
+    /// are dropped, as of an earlier reading or credential.
+    fn take_idle(&self, generation: (u64, u64)) -> Option<Sender> {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        idle.retain(|(g, _)| *g == generation);
+        idle.pop().map(|(_, sender)| sender)
     }
 
-    fn keep(&self, sender: Sender) {
+    fn keep(&self, generation: (u64, u64), sender: Sender) {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         if idle.len() < IDLE {
-            idle.push(sender);
+            idle.push((generation, sender));
+        }
+    }
+
+    /// What the next request is sent with: the kubeconfig as it is now,
+    /// its plug-in run where its credential is not kept; else the
+    /// configuration, with the token as its file holds it now.
+    async fn prepare(&self) -> Result<Prepared, ApiError> {
+        if let Some(live) = &self.kube {
+            return live
+                .prepare()
+                .await
+                .map_err(|why| ApiError::Transport(format!("{why}, and nothing is sent")));
+        }
+        let (ca, bearer) = match &self.cfg.access {
+            Access::Tls {
+                ca_file,
+                token_file,
+            } => {
+                let bearer = match token_file {
+                    Some(file) => Some(self.read_token(file).await?),
+                    None => None,
+                };
+                (Some(super::kubeconfig::Pem::File(ca_file.clone())), bearer)
+            }
+            _ => (None, None),
+        };
+        Ok(Prepared {
+            generation: (0, 0),
+            host: self.cfg.host.clone(),
+            port: self.cfg.port,
+            server_name: self.cfg.host.clone(),
+            ca: ca.unwrap_or(super::kubeconfig::Pem::Data(Vec::new())),
+            client: None,
+            bearer,
+            plain: matches!(self.cfg.access, Access::Plain),
+        })
+    }
+
+    /// The API answered `401` to a request sent with `prepared`: a
+    /// plug-in's credential is run for again (C98).
+    fn unauthorized(&self, prepared: &Prepared) {
+        if let Some(live) = &self.kube {
+            live.unauthorized(prepared);
         }
     }
 
     /// A new connection. The authority's file is read each time, so a
-    /// replaced authority is used from the next connection on.
-    async fn connect(&self) -> Result<Sender, ApiError> {
-        let tcp = TcpStream::connect((self.cfg.host.as_str(), self.cfg.port))
+    /// replaced authority is used from the next connection on; so are a
+    /// client certificate and its key.
+    async fn connect(&self, prepared: &Prepared) -> Result<Sender, ApiError> {
+        let tcp = TcpStream::connect((prepared.host.as_str(), prepared.port))
             .await
             .map_err(|e| transport("cannot connect", e))?;
         let _ = tcp.set_nodelay(true);
-        let Access::Tls { ca_file, .. } = &self.cfg.access else {
+        if prepared.plain {
             let (sender, connection) = http1::handshake(TokioIo::new(tcp))
                 .await
                 .map_err(|e| transport("the connection failed", e))?;
@@ -754,10 +930,13 @@ impl ApiClient {
                 let _ = connection.await;
             });
             return Ok(sender);
+        }
+        let pem = match &prepared.ca {
+            super::kubeconfig::Pem::File(ca_file) => tokio::fs::read(ca_file)
+                .await
+                .map_err(|e| transport("cannot read the cluster's authority", e))?,
+            super::kubeconfig::Pem::Data(pem) => pem.clone(),
         };
-        let pem = tokio::fs::read(ca_file)
-            .await
-            .map_err(|e| transport("cannot read the cluster's authority", e))?;
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_slice_iter(&pem) {
             let cert = cert.map_err(|e| transport("the cluster's authority cannot be read", e))?;
@@ -773,9 +952,16 @@ impl ApiClient {
         let tls = rustls::ClientConfig::builder_with_provider(openseat_agent::pki::provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| transport("TLS cannot be set up", e))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let name = ServerName::try_from(self.cfg.host.clone())
+            .with_root_certificates(roots);
+        let tls = match &prepared.client {
+            None => tls.with_no_client_auth(),
+            Some((cert, key)) => {
+                let (cert, key) = client_pair(cert, key).await?;
+                tls.with_client_auth_cert(cert, key)
+                    .map_err(|e| transport("the client certificate cannot be used", e))?
+            }
+        };
+        let name = ServerName::try_from(prepared.server_name.clone())
             .map_err(|e| transport("the API's name cannot be used", e))?;
         let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
             .connect(name, tcp)
@@ -821,21 +1007,22 @@ impl ApiClient {
                 token_file: Some(file),
                 ..
             } => Ok(Some(self.read_token(file).await?)),
+            Access::Kubeconfig { .. } => Ok(self.prepare().await?.bearer),
             _ => Ok(None),
         }
     }
 
-    /// The request, with the token as its file holds it now.
-    async fn request(
-        &self,
+    /// The request, with what `prepared` holds.
+    fn request(
+        prepared: &Prepared,
         method: &Method,
         target: &str,
         body: Option<&[u8]>,
     ) -> Result<Request<Full<Bytes>>, ApiError> {
-        let host = if self.cfg.host.contains(':') {
-            format!("[{}]:{}", self.cfg.host, self.cfg.port)
+        let host = if prepared.host.contains(':') {
+            format!("[{}]:{}", prepared.host, prepared.port)
         } else {
-            format!("{}:{}", self.cfg.host, self.cfg.port)
+            format!("{}:{}", prepared.host, prepared.port)
         };
         let mut request = Request::builder()
             .method(method.clone())
@@ -843,13 +1030,10 @@ impl ApiClient {
             .header(HOST, host)
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, "openseat-hub");
-        // Only the checked variant has a token to send.
-        if let Access::Tls {
-            token_file: Some(file),
-            ..
-        } = &self.cfg.access
+        // Only a checked connection has a token to send.
+        if let Some(token) = &prepared.bearer
+            && !prepared.plain
         {
-            let token = self.read_token(file).await?;
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
         if body.is_some() {
@@ -887,6 +1071,12 @@ impl ApiClient {
             ),
             None => None,
         };
+        // What it is sent with, a plug-in's run included. The run is no
+        // change of the cluster and is not gated; it comes before the gate
+        // is asked, so that its time is not taken from the window of
+        // `hub.lock`, which the request must end inside (C89).
+        let prepared = self.prepare().await?;
+        let generation = prepared.generation;
         // A request that changes something begins only while the gate of
         // `hub.lock` is open, and ends inside its window (C89).
         let deadline = if mutates(&method, target) {
@@ -903,9 +1093,10 @@ impl ApiClient {
         let again = method != Method::POST;
         let work = async {
             loop {
-                let (mut sender, reused) = match again.then(|| self.take_idle()).flatten() {
+                let (mut sender, reused) = match again.then(|| self.take_idle(generation)).flatten()
+                {
                     Some(s) => (s, true),
-                    None => (self.connect().await?, false),
+                    None => (self.connect(&prepared).await?, false),
                 };
                 if sender.ready().await.is_err() {
                     if reused {
@@ -913,7 +1104,7 @@ impl ApiClient {
                     }
                     return Err(ApiError::Transport("the connection closed".into()).into());
                 }
-                let request = self.request(&method, target, bytes.as_deref()).await?;
+                let request = Self::request(&prepared, &method, target, bytes.as_deref())?;
                 match sender.send_request(request).await {
                     // A kept connection the API has closed since: the
                     // request is sent on another. Only kept connections
@@ -922,6 +1113,9 @@ impl ApiClient {
                     Err(e) => return Err(transport("the request failed", e).into()),
                     Ok(response) => {
                         let status = response.status().as_u16();
+                        if status == 401 {
+                            self.unauthorized(&prepared);
+                        }
                         let date = response
                             .headers()
                             .get(hyper::header::DATE)
@@ -930,7 +1124,7 @@ impl ApiClient {
                         // A body that is not read to its end leaves the
                         // connection unusable: it is dropped, not kept.
                         let body = read_body(response.into_body(), limit).await?;
-                        self.keep(sender);
+                        self.keep(generation, sender);
                         return Ok((status, body, date));
                     }
                 }
@@ -1240,14 +1434,18 @@ impl ApiClient {
             target.push_str("&labelSelector=");
             target.push_str(&encode(selector));
         }
+        let prepared = self.prepare().await?;
         let open = async {
-            let mut sender = self.connect().await?;
-            let request = self.request(&Method::GET, &target, None).await?;
+            let mut sender = self.connect(&prepared).await?;
+            let request = Self::request(&prepared, &Method::GET, &target, None)?;
             let response = sender
                 .send_request(request)
                 .await
                 .map_err(|e| transport("the watch failed", e))?;
             let status = response.status().as_u16();
+            if status == 401 {
+                self.unauthorized(&prepared);
+            }
             if status != 200 {
                 let body = read_body(response.into_body(), self.cfg.max_object).await?;
                 return Err(ApiError::of_status(status, &body));

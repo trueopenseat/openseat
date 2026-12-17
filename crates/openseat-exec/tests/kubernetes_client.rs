@@ -875,6 +875,7 @@ async fn settings_that_changed_since_a_pod_was_made_do_not_make_it_differ() {
     let record = Sent {
         pod: before.planned(&plan).unwrap(),
         expected: plan.expected.clone(),
+        binds: true,
     }
     .to_text()
     .unwrap();
@@ -923,6 +924,7 @@ async fn a_changed_authority_argument_is_a_difference_also_for_a_pod_found_again
     let record = Sent {
         pod: first.planned(&plan).unwrap(),
         expected: plan.expected.clone(),
+        binds: true,
     }
     .to_text()
     .unwrap();

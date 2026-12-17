@@ -173,7 +173,7 @@ pub enum Reach {
     AsAPod,
     /// As this says, examined by the cluster itself or by a stand-in:
     /// for a test.
-    At(ApiConfig, Option<kinds::Examine>),
+    At(Box<ApiConfig>, Option<kinds::Examine>),
     /// Not at all: `check` does not run in a cluster, for this reason.
     /// For a test, wherever the test runs.
     Outside(String),
@@ -199,7 +199,7 @@ pub async fn parts(
         )
     };
     let (api, examine) = match reach {
-        Reach::At(api, examine) => (Some(api), examine),
+        Reach::At(api, examine) => (Some(*api), examine),
         // A Hub outside: each entry is made with its own API.
         Reach::AsAPod if config.kubernetes_outside() => (None, None),
         Reach::AsAPod => {

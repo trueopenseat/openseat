@@ -11,7 +11,8 @@
 
 use crate::mux::{self, Control, MuxStream};
 use crate::pki::{
-    URI_INSTALLATION, URI_INSTANCE, URI_MEMBER, URI_NONCE, cert_info, fingerprint, provider,
+    URI_INSTALLATION, URI_INSTANCE, URI_MEMBER, ValueName, binding_holds, cert_info, fingerprint,
+    provider, value_name,
 };
 use crate::proto::{self, ProtoError};
 use rcgen::{
@@ -185,10 +186,13 @@ impl ServerCertVerifier for AgentVerifier {
         {
             return no("the certificate names another instance");
         }
-        if let Some(n) = &self.expect.nonce
-            && info.one(URI_NONCE) != Some(n.as_str())
-        {
-            return no("the certificate carries another one-time value");
+        // C86: the binding of the one-time value to the key presented.
+        if let Some(n) = &self.expect.nonce {
+            let instance = info.one(URI_INSTANCE).unwrap_or_default();
+            match value_name(&info) {
+                ValueName::Binding(b) if binding_holds(n, instance, &info.spki, b) => {}
+                _ => return no("the certificate does not bind the one-time value to its key"),
+            }
         }
         let fp = fingerprint(end_entity.as_ref());
         if let Some(p) = &self.expect.pin

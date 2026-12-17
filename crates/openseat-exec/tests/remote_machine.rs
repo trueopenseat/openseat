@@ -620,12 +620,24 @@ async fn agent_that_accepts_and_closes(
     nonce: &str,
     uid: u32,
 ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
-    use openseat_agent::pki::{AgentIdentity, HubVerifier, Trust, provider};
+    let identity = openseat_agent::pki::AgentIdentity::generate(instance, nonce).unwrap();
+    agent_showing(authority, instance, identity, uid).await
+}
+
+/// As [`agent_that_accepts_and_closes`], with the certificate `identity`:
+/// `accepted` counts the `hello`s it read, which come only after the Hub
+/// accepted its certificate.
+async fn agent_showing(
+    authority: &AuthorityKey,
+    instance: &str,
+    identity: openseat_agent::pki::AgentIdentity,
+    uid: u32,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    use openseat_agent::pki::{HubVerifier, Trust, provider};
     use openseat_agent::{mux, proto};
     let prov = provider();
     let trust = Arc::new(Trust::new(prov.clone()));
     trust.add_pem(authority.pem()).unwrap();
-    let identity = AgentIdentity::generate(instance, nonce).unwrap();
     let verifier = Arc::new(HubVerifier::new(
         trust,
         INSTALLATION.to_owned(),
@@ -722,6 +734,129 @@ async fn an_agent_that_accepts_and_closes_is_connected_to_again_only_after_the_w
     );
     assert_eq!(row_of(&f, &id).state, before.state);
     f.cluster.vanish(&pod_name(id.as_str()));
+}
+
+// ----- the binding of first contact (C86, piece 6.4-C) -------------------------
+
+/// Puts an agent built before 6.4-C in place of the running instance's:
+/// its certificate carries the row's one-time value itself and no binding,
+/// and the row is not pinned yet, as for a pod whose first contact is still
+/// to come. `made_before` makes the row's record that of a pod made before
+/// the binding (no `binds`). Returns the instance, the row before and the
+/// count of `hello`s the older agent read.
+async fn older_agent_in_place(
+    f: &Fixture,
+    b: &impl Backend,
+    made_before: bool,
+) -> (InstanceId, RemoteInstance, Arc<AtomicUsize>) {
+    use openseat_agent::pki::{AgentIdentity, URI_NONCE};
+    let i = started(f, b).await;
+    let id = i.instance_id.clone();
+    let before = row_of(f, &id);
+    let sent = Sent::of_row(before.sent_pod.as_deref()).unwrap();
+    assert!(sent.binds, "a pod made now is recorded as one that binds");
+    let signing = f.authorities.get().signing().clone();
+    let uid = rustix::process::getuid().as_raw();
+    let value = before.nonce.clone();
+    let older =
+        AgentIdentity::generate_with(id.as_str(), |_| vec![format!("{URI_NONCE}{value}")]).unwrap();
+    let (addr, accepted) = agent_showing(&signing, id.as_str(), older, uid).await;
+    let mut moved = before.clone();
+    moved.address = Some(addr.to_string());
+    moved.cert_fingerprint = None;
+    if made_before {
+        let mut record: serde_json::Value =
+            serde_json::from_str(before.sent_pod.as_deref().unwrap()).unwrap();
+        record.as_object_mut().unwrap().remove("binds");
+        moved.sent_pod = Some(record.to_string());
+    }
+    f.records.put(moved);
+    f.cluster.kill_agent(&pod_name(id.as_str()));
+    (id, before, accepted)
+}
+
+/// [6.4-C] C86, inside the cluster during an upgrade: the agent of a pod
+/// made before the binding, an agent built before 6.4-C, is adopted, its
+/// one-time value compared as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_agent_is_adopted_inside_for_a_pod_made_before_the_binding() {
+    let f = fixture!();
+    let b = f.backend_with(|c| c.reconcile_every = Duration::from_millis(50));
+    let (id, before, accepted) = older_agent_in_place(&f, &b, true).await;
+    until(
+        Duration::from_secs(10),
+        "the older agent is accepted",
+        || async { accepted.load(Ordering::SeqCst) >= 1 },
+    )
+    .await;
+    let row = row_of(&f, &id);
+    assert_eq!(row.state, before.state, "{row:?}");
+    assert_eq!(row.reason, None);
+    f.cluster.vanish(&pod_name(id.as_str()));
+}
+
+/// [6.4-C] C86, inside the cluster: every pod a Hub of 6.4-C makes must
+/// bind. An agent built before 6.4-C for such a pod is named in the
+/// certificate check, before anything is sent to it: the pod is deleted
+/// and the row closed with `backend.agent_unbound`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_agent_is_refused_inside_for_a_pod_made_since_the_binding() {
+    let f = fixture!();
+    let b = f.backend_with(|c| c.reconcile_every = Duration::from_millis(50));
+    let (id, _, accepted) = older_agent_in_place(&f, &b, false).await;
+    until(Duration::from_secs(10), "the row is closed", || async {
+        row_of(&f, &id).state == RemoteState::Closed
+    })
+    .await;
+    let row = row_of(&f, &id);
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(reason::AGENT_UNBOUND),
+        "{row:?}"
+    );
+    let detail = row.reason_detail.unwrap_or_default();
+    assert!(
+        detail.contains("6.4-C") && !detail.contains(&row.nonce),
+        "{detail}"
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "nothing was sent to it");
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// [6.4-C] C86, a Hub outside the cluster: an agent built before 6.4-C is
+/// refused whatever its pod's age, before anything is sent to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_agent_is_refused_from_outside_the_cluster_whatever_its_pods_age() {
+    let f = fixture!();
+    let b = f.backend_with(|c| {
+        c.reconcile_every = Duration::from_millis(50);
+        c.outside = true;
+    });
+    let (id, _, accepted) = older_agent_in_place(&f, &b, true).await;
+    until(Duration::from_secs(10), "the row is closed", || async {
+        row_of(&f, &id).state == RemoteState::Closed
+    })
+    .await;
+    let row = row_of(&f, &id);
+    assert_eq!(
+        row.reason.as_deref(),
+        Some(reason::AGENT_UNBOUND),
+        "{row:?}"
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "nothing was sent to it");
+    assert!(f.cluster.pods().is_empty());
+}
+
+/// [6.4-C] C86, a Hub outside the cluster: the agents of this release bind,
+/// and are started, reached and stopped as inside.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_that_binds_is_started_and_reached_from_outside_the_cluster() {
+    let f = fixture!();
+    let b = f.backend_with(|c| c.outside = true);
+    let i = started(&f, &b).await;
+    assert!(row_of(&f, &i.instance_id).cert_fingerprint.is_some());
+    assert!(b.probe(&i, &ready_check()).await.passed());
+    b.stop(&i, Duration::from_secs(5)).await.unwrap();
 }
 
 // ----- a new connection while the cluster cannot say what the pod is ----------

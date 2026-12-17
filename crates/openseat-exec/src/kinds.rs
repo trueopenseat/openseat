@@ -224,7 +224,8 @@ pub fn remote_cluster(
 
 /// The cluster of a `kubernetes` entry. Its API is `api` where a test
 /// gives one; else the entry's own, under `keys_dir`, where it names
-/// `api_server` (a Hub outside the cluster, C82, C83); else as a pod of
+/// `api_server` (a Hub outside the cluster, C82, C83) or `api_kubeconfig`
+/// (C98); else as a pod of
 /// the cluster reaches it, which outside a cluster is refused. A Hub
 /// outside judges its token file here too, so that a file it would not
 /// send refuses the start rather than every request after it.
@@ -245,8 +246,14 @@ fn kube_cluster(
             ..api.clone()
         },
         (None, Some(outside)) => ApiConfig::outside(&outside, &settings.namespace),
-        (None, None) => ApiConfig::in_cluster(&settings.namespace)
-            .map_err(|e| format!("the backend `{name}`: {e}"))?,
+        // A kubeconfig (C98, piece 6.4-I) is read and judged here, its
+        // context with it: a file the Hub would not use refuses the start.
+        (None, None) => match entry.kubernetes_kubeconfig(keys_dir) {
+            Some(kubeconfig) => ApiConfig::kubeconfig(&kubeconfig, &settings.namespace)
+                .map_err(|why| format!("the backend `{name}`: {why}"))?,
+            None => ApiConfig::in_cluster(&settings.namespace)
+                .map_err(|e| format!("the backend `{name}`: {e}"))?,
+        },
     };
     if api.outside
         && let crate::kubernetes::Access::Tls {
@@ -408,6 +415,10 @@ fn kubernetes(
         &parts.member_id,
         &parts.owner_name,
     );
+    // A Hub that reaches the API from outside the cluster (`api_server`,
+    // C82) accepts no agent without the binding of its first certificate,
+    // whatever its pod's age (C86).
+    cfg.outside = cluster.client().config().outside;
     // The time a pod has to be pulled and to answer is the least a space
     // may ask for on this backend.
     cfg.startup_timeout = std::time::Duration::from_millis(
@@ -999,6 +1010,216 @@ mod tests {
         std::fs::remove_file(&token).unwrap();
         let refused = make_with(&parts).err().unwrap();
         assert!(refused.contains(&token.display().to_string()), "{refused}");
+    }
+
+    /// [6.4-I] An entry that names `api_kubeconfig` is made outside a
+    /// cluster with the server of the kubeconfig's context (C98): its file
+    /// is read and judged at the start, so that a file wider than 0600, a
+    /// context it does not have or a refused field refuses the start,
+    /// naming the file. The agents are the ones of a Hub outside (C86).
+    #[tokio::test]
+    async fn an_entry_with_a_kubeconfig_is_made_outside_a_cluster_from_its_context() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let keys = dir.path().join("keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        let file = keys.join("kubeconfig");
+        let text = "clusters:\n- name: c\n  cluster:\n    server: https://192.0.2.20:6443\n    \
+                    certificate-authority-data: Y2E=\n\
+                    contexts:\n- name: hub\n  context: {cluster: c, user: u}\n\
+                    current-context: hub\n\
+                    users:\n- name: u\n  user: {token: t0ken}\n";
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = HubConfig::default();
+        config.server.keys_dir = keys.clone();
+        let entry: BackendConfig =
+            toml::from_str(&format!("{KUBERNETES}\napi_kubeconfig = \"kubeconfig\"")).unwrap();
+        let parts = RemoteParts {
+            api: None,
+            ..remote_parts()
+        };
+        let make_with = |entry: &BackendConfig| {
+            make(
+                &config,
+                entry,
+                &layout,
+                BuildSettings::default(),
+                &BuildSlots::new(2),
+                records(),
+                false,
+                openseat_types::spec::RUN_LOG_LIMIT,
+                Some(&parts),
+            )
+        };
+        let backend = make_with(&entry).unwrap();
+        assert_eq!(backend.capabilities().kind, "kubernetes");
+        let cluster = kube_cluster(&entry, &layout, &keys, None, None).unwrap();
+        let api = cluster.client().config();
+        assert!(api.outside);
+        assert_eq!((api.host.as_str(), api.port), ("192.0.2.20", 6443));
+        assert_eq!(api.namespace, "content");
+        assert_eq!(
+            api.access,
+            crate::kubernetes::Access::Kubeconfig {
+                file: file.clone(),
+                context: None,
+            }
+        );
+
+        let mut other = entry.clone();
+        other.api_context = Some("absent".into());
+        let refused = make_with(&other).err().unwrap();
+        assert!(
+            refused.contains("`here`") && refused.contains("absent"),
+            "{refused}"
+        );
+        std::fs::write(
+            &file,
+            text.replace(
+                "user: {token: t0ken}",
+                "user: {auth-provider: {name: oidc}}",
+            ),
+        )
+        .unwrap();
+        let refused = make_with(&entry).err().unwrap();
+        assert!(refused.contains("auth-provider"), "{refused}");
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for refused in [
+            make_with(&entry).err().unwrap(),
+            remote_cluster(&entry, &layout, &keys, None).err().unwrap(),
+        ] {
+            assert!(
+                refused.contains(&file.display().to_string()) && refused.contains("0644"),
+                "{refused}"
+            );
+        }
+    }
+
+    /// A row of a pod whose record of what was sent is `sent_pod`.
+    fn row_sent(sent_pod: Option<&str>) -> openseat_types::remote::RemoteInstance {
+        use openseat_types::id::{InstanceId, SpaceId, VersionId};
+        use openseat_types::remote::{RemoteInstance, RemoteKind, RemoteState};
+        RemoteInstance {
+            id: InstanceId::new(),
+            backend: "here".to_owned(),
+            member_id: "member-1".to_owned(),
+            owner_name: "hub-0".to_owned(),
+            owner_epoch: 1,
+            kind: RemoteKind::Instance,
+            space_id: SpaceId::new(),
+            version_id: VersionId::new(),
+            spec_hash: "h".to_owned(),
+            run_id: None,
+            bound_user_id: None,
+            uid: 100_007,
+            nonce: "n".to_owned(),
+            state: RemoteState::Starting,
+            started_at: 1,
+            asked_at: Some(2),
+            pod_uid: Some("u".to_owned()),
+            address: Some("192.0.2.30:7443".to_owned()),
+            cert_fingerprint: None,
+            image_id: None,
+            trusted: Vec::new(),
+            authority: None,
+            exit_code: None,
+            exit_reason: None,
+            ended_at: None,
+            finish: None,
+            reason: None,
+            reason_detail: None,
+            sent_pod: sent_pod.map(str::to_owned),
+        }
+    }
+
+    /// [6.4-C] C86 through the configuration: a `kubernetes` entry with
+    /// `api_server` (a Hub outside the cluster, 6.4-B) makes a backend
+    /// that accepts no agent without the binding, for a pod made before
+    /// the binding or since; an entry without it (inside) accepts one
+    /// only for a pod whose record has no `binds`, and none for a pod
+    /// recorded since or a record it cannot read. The refusal itself, the
+    /// pod deleted with `backend.agent_unbound`, is `remote_machine`'s.
+    #[tokio::test]
+    async fn the_entrys_place_decides_whether_an_agent_without_a_binding_is_accepted() {
+        use crate::remote::cluster::Sent;
+        use crate::remote::machine::accepts_unbound;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let keys = dir.path().join("keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("ca.crt"), "not read at the start").unwrap();
+        let token = keys.join("token");
+        std::fs::write(&token, "token-one\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = HubConfig::default();
+        config.server.keys_dir = keys.clone();
+
+        let sent = |binds: bool| {
+            Sent {
+                pod: serde_json::json!({}),
+                expected: Default::default(),
+                binds,
+            }
+            .to_text()
+            .unwrap()
+        };
+        let made_before = row_sent(Some(&sent(false)));
+        let made_since = row_sent(Some(&sent(true)));
+        let unreadable = row_sent(Some("not a record"));
+        let unrecorded = row_sent(None);
+        // A record written before 6.4-C has no `binds` at all.
+        let mut older: serde_json::Value = serde_json::from_str(&sent(false)).unwrap();
+        older.as_object_mut().unwrap().remove("binds");
+        let made_before_older = row_sent(Some(&older.to_string()));
+
+        let build = |entry: &BackendConfig, parts: &RemoteParts| {
+            kubernetes(&config, entry, &layout, records(), false, Some(parts)).unwrap()
+        };
+
+        // Outside: the entry's own API, whatever the parts give.
+        let outside_entry: BackendConfig = toml::from_str(&format!(
+            "{KUBERNETES}\napi_server = \"https://192.0.2.20:6443\"\n\
+             api_ca_file = \"ca.crt\"\napi_token_file = \"token\""
+        ))
+        .unwrap();
+        let outside = build(
+            &outside_entry,
+            &RemoteParts {
+                api: None,
+                ..remote_parts()
+            },
+        );
+        assert!(outside.remote().config().outside);
+        for row in [
+            &made_before,
+            &made_before_older,
+            &made_since,
+            &unreadable,
+            &unrecorded,
+        ] {
+            assert!(
+                !accepts_unbound(outside.remote().config().outside, row),
+                "{:?}",
+                row.sent_pod
+            );
+        }
+
+        // Inside: an entry without `api_server`.
+        let inside_entry: BackendConfig = toml::from_str(KUBERNETES).unwrap();
+        let inside = build(&inside_entry, &remote_parts());
+        assert!(!inside.remote().config().outside);
+        let accepts = |row| accepts_unbound(inside.remote().config().outside, row);
+        assert!(accepts(&made_before));
+        assert!(accepts(&made_before_older));
+        assert!(!accepts(&made_since));
+        assert!(!accepts(&unreadable));
+        assert!(!accepts(&unrecorded));
     }
 
     #[test]

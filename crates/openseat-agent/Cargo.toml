@@ -31,6 +31,8 @@ rcgen.workspace = true
 x509-cert.workspace = true
 time.workspace = true
 sha2.workspace = true
+hmac.workspace = true
+subtle.workspace = true
 serde_json.workspace = true
 rustix = { workspace = true, features = ["process", "fs", "time", "net", "rand"] }
 base64.workspace = true

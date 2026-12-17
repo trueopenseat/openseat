@@ -101,6 +101,14 @@ pub struct Sent {
     pub pod: Value,
     #[serde(default)]
     pub expected: Expected,
+    /// Whether the pod's agent must bind its one-time value to its key at
+    /// first contact (C86). Every pod a Hub of 6.4-C or later makes is
+    /// recorded with it; the record of a pod made before has none, and
+    /// only such a pod's agent, built before 6.4-C, is accepted without a
+    /// binding, and only by a Hub inside the cluster
+    /// ([`crate::remote::machine::accepts_unbound`]).
+    #[serde(default)]
+    pub binds: bool,
 }
 
 /// The most text a row keeps of what was sent: the largest pod the Hub
@@ -536,13 +544,19 @@ mod tests {
                 uid: Some(100_000),
                 ..Expected::default()
             },
+            binds: true,
         };
         let text = sent.to_text().unwrap();
         assert_eq!(Sent::of_row(Some(&text)).unwrap(), sent);
+        // [6.4-C] The record of a pod made before the binding has no
+        // `binds`, and reads as made before it (C86).
+        let older = serde_json::json!({"pod": {}, "expected": {}}).to_string();
+        assert!(!Sent::of_row(Some(&older)).unwrap().binds);
         // One byte more than a row keeps is refused, and says both sizes.
         let large = Sent {
             pod: serde_json::json!({"spec": "x".repeat(SENT_MAX_BYTES)}),
             expected: Expected::default(),
+            binds: true,
         };
         let why = large.to_text().unwrap_err();
         assert!(why.contains(&SENT_MAX_BYTES.to_string()), "{why}");
