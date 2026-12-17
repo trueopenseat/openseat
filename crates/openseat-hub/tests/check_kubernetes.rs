@@ -1055,7 +1055,7 @@ async fn an_offline_sweep_sends_no_delete_while_the_gate_of_hub_lock_is_shut() {
         base(asked, n)
     })
     .await;
-    let config = outside_config(dir.path(), &authority, &api, MONTH);
+    let config = outside_config(dir.path(), &authority, &api, MONTH, true);
     database(&config).await;
     let layout = openseat_hub::config::layout(&config);
     for unknown in [Unknown::Stop, Unknown::Leave] {
