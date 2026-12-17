@@ -8,6 +8,15 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Fixes
+
+- Error messages that were written with a long run of spaces where a line
+  continuation was meant (the image without `uv`, a tool the server no
+  longer lists, the agent's epoch, a Hub's pod that cannot be checked, an
+  attachment's `state`, a Podman run's state) read as one sentence again,
+  and a test keeps it so. A build pod on Kubernetes no longer gets the Hub's
+  own `SSL_CERT_FILE`, a path on the Hub's machine.
+
 ### The `kubernetes` kind: the chart's content-only install for a Hub outside the cluster (stage 6, 6.4-F, C92, C93; in progress)
 
 - **`outside.enabled` with `outside.route: direct`** installs the content
