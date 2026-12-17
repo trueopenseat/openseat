@@ -8,6 +8,54 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: a Hub outside the cluster by a kubeconfig (stage 6, 6.4-I, C98; in progress)
+
+- **Two keys of a `kubernetes` entry: `api_kubeconfig` and
+  `api_context`.** A Hub outside the cluster may name a kubeconfig under
+  `server.keys_dir` in place of `api_server`, `api_ca_file` and
+  `api_token_file` (refused beside it), and a context (the file's
+  `current-context` without it). Either form makes the Hub outside.
+- **The file is judged as the token file is**, at the start and at every
+  request: a plain file of the Hub's user, mode 0600 or narrower, opened
+  without following a link; otherwise nothing is sent. It is read again
+  when it changed, so a renamed-in kubeconfig or a switched
+  `current-context` is followed from the next request.
+- **What is used**: the context's server, authority (required) and
+  `tls-server-name`; a token, a `tokenFile`, a client certificate
+  (inline or in files; a key file judged as the token file), or an `exec`
+  credential plug-in of `client.authentication.k8s.io/v1` or `v1beta1`.
+  **Refused, with the reason**: `auth-provider`,
+  `insecure-skip-tls-verify: true`, `proxy-url`, a user name and
+  password, impersonation, more than one credential, and unknown fields
+  of the context, cluster, user or plug-in.
+- **A plug-in** runs as the Hub's user with its input closed, a 30-second
+  limit (its process group is stopped), and only `PATH`, `HOME`, its own
+  `env` and `KUBERNETES_EXEC_INFO` in its environment;
+  `interactiveMode: Always` is refused. Its credential is kept until its
+  `expirationTimestamp` less 60 s, or until a `401`, after which it runs
+  again; an ended credential is not used. Its output is never logged; its
+  standard error is quoted only bounded and redacted.
+- **`check` and `admin status`** show the context, the server, the
+  credential's kind and its end (a token's `exp`, a client certificate's
+  `notAfter`, the plug-in's `expirationTimestamp`), with 6.4-B's
+  thresholds for a credential the operator renews. The JSON of a
+  backend's `api_token` gains `context`, `server` and `credential`.
+- **Hardening of the reader and the plug-in's credential.** A kubeconfig
+  that nests lists or mappings deeper than 64 levels, grows past 1 MiB
+  while it is read, or holds an alias is refused. A plug-in's credential
+  is kept for the one cluster it was issued for: after a switch of
+  `current-context` to a cluster that shares the plug-in's user it runs
+  again. A credential that is already within the 60 s margin when issued
+  is used until its end (and for at least ten seconds), not run for at
+  every request. A plug-in that is cancelled, or that has finished, has
+  its whole process group stopped; a cancelled run counts as a failure
+  (the five-second pause). A plug-in's empty token is refused. `check`
+  and `admin status` show a plug-in's last failure and a credential past
+  its end as problems, and name `api_kubeconfig` where the account is
+  wrong.
+- New dependency: `yaml-rust2` (MIT or Apache-2.0, without default
+  features), to read the kubeconfig.
+
 ### The `kubernetes` kind: the agent's first certificate is bound to its one-time value (stage 6, 6.4-C, C86)
 
 - **BREAKING (upgrade): set `agent_image` to an image of this release.**

@@ -1,0 +1,34 @@
+apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority-data: @CA_DATA@
+    server: @SERVER@
+  name: arn:aws:eks:region-example:000000000000:cluster/openseat
+contexts:
+- context:
+    cluster: arn:aws:eks:region-example:000000000000:cluster/openseat
+    user: arn:aws:eks:region-example:000000000000:cluster/openseat
+  name: arn:aws:eks:region-example:000000000000:cluster/openseat
+current-context: arn:aws:eks:region-example:000000000000:cluster/openseat
+kind: Config
+preferences: {}
+users:
+- name: arn:aws:eks:region-example:000000000000:cluster/openseat
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      args:
+      - --region
+      - region-example
+      - eks
+      - get-token
+      - --cluster-name
+      - openseat
+      - --output
+      - json
+      command: @PLUGIN@
+      env:
+      - name: AWS_PROFILE
+        value: openseat-hub
+      interactiveMode: IfAvailable
+      provideClusterInfo: false

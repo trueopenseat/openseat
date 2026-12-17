@@ -4027,12 +4027,17 @@ fn admin_status_and_backends_show_the_token_of_a_hub_outside() {
             level,
             ends_at: None,
             text: text.into(),
+            context: None,
+            server: None,
+            credential: None,
         }),
         ..backend_info("k8s", S::Open, true)
     };
     let soon = "the token ends at 2027-01-15 08:00:00 UTC, in 72 h (3 days): below seven days";
     let ended = "the token could not be read: the token file is empty";
     let long = "the token ends at 2027-03-15 08:00:00 UTC, in 1440 h (60 days)";
+    let by_kubeconfig = "the context `hub-outside`, the server `https://192.0.2.20:6443`, a client \
+                         certificate: the client certificate ends at 2027-03-15 08:00:00 UTC";
     let backends = vec![
         k8s(TokenLevel::Warning, soon),
         openseat_types::api::backends::BackendInfo {
@@ -4042,6 +4047,20 @@ fn admin_status_and_backends_show_the_token_of_a_hub_outside() {
         openseat_types::api::backends::BackendInfo {
             name: "k8s-c".into(),
             ..k8s(TokenLevel::Good, long)
+        },
+        // [6.4-I] A kubeconfig's credential, with its context and server.
+        openseat_types::api::backends::BackendInfo {
+            name: "k8s-d".into(),
+            kind: "kubernetes".into(),
+            api_token: Some(ApiTokenInfo {
+                level: TokenLevel::Good,
+                ends_at: None,
+                text: by_kubeconfig.into(),
+                context: Some("hub-outside".into()),
+                server: Some("https://192.0.2.20:6443".into()),
+                credential: Some("a client certificate".into()),
+            }),
+            ..backend_info("k8s-d", S::Open, false)
         },
         backend_info("main", S::Open, false),
     ];
@@ -4077,6 +4096,11 @@ fn admin_status_and_backends_show_the_token_of_a_hub_outside() {
         assert!(ran.stdout.contains(&expected), "{expected}: {ran:#?}");
     }
     assert_eq!(ran.stdout.matches("API token").count(), 3, "{ran:#?}");
+    assert!(
+        ran.stdout
+            .contains(&format!("  API credential (kubeconfig): {by_kubeconfig}")),
+        "{ran:#?}"
+    );
     let ran = run(home.signed_in(&mock).args(["admin", "backends"]), "").expect(0);
     for expected in [
         format!("k8s: API token: warning: {soon}"),
@@ -4085,6 +4109,12 @@ fn admin_status_and_backends_show_the_token_of_a_hub_outside() {
     ] {
         assert!(ran.stdout.contains(&expected), "{expected}: {ran:#?}");
     }
+    assert!(
+        ran.stdout.contains(&format!(
+            "k8s-d: API credential (kubeconfig): {by_kubeconfig}"
+        )),
+        "{ran:#?}"
+    );
     assert!(!ran.stdout.contains("main: API token"), "{ran:#?}");
 }
 

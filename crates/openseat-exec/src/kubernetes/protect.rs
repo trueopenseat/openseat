@@ -482,6 +482,9 @@ pub struct OutsideSeen {
     pub token_end: Result<Option<i64>, String>,
     /// The API's clock against the Hub's.
     pub clock: Result<super::client::Clock, String>,
+    /// For a kubeconfig (C98): its context, server, credential and end;
+    /// `None` for the token file of C83.
+    pub credential: Option<Result<super::kubeconfig::CredentialSeen, String>>,
 }
 
 /// The content namespace's own object, as far as the Hub may read it.
@@ -3723,9 +3726,17 @@ impl Facts for KubeFacts {
     /// The API's service address: what the Hub itself asks, when that is
     /// an address and not a name.
     fn api_server(&self) -> Option<SocketAddr> {
-        let cfg = self.client.config();
-        let host = cfg.host.trim_matches(['[', ']']);
-        Some(SocketAddr::new(host.parse().ok()?, cfg.port))
+        // The kubeconfig as it is now, not as it was at the start: a
+        // changed `server` is what is probed.
+        let (host, port) = match self.client.live_server() {
+            Some(server) => server?,
+            None => {
+                let cfg = self.client.config();
+                (cfg.host.clone(), cfg.port)
+            }
+        };
+        let host = host.trim_matches(['[', ']']);
+        Some(SocketAddr::new(host.parse().ok()?, port))
     }
 
     fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
@@ -3861,10 +3872,12 @@ impl Facts for KubeFacts {
                 Err(e) => Err(e.to_string()),
             };
             let clock = self.client.clock().await.map_err(|e| e.to_string());
+            let credential = self.client.credential_seen().await;
             Some(OutsideSeen {
                 account,
                 token_end,
                 clock,
+                credential,
             })
         })
     }

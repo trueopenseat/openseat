@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Config
+clusters:
+- name: hub-outside-cluster
+  cluster:
+    server: @SERVER@
+    certificate-authority: kubernetes-ca.crt
+contexts:
+- name: hub-outside
+  context:
+    cluster: hub-outside-cluster
+    user: openseat-hub
+current-context: hub-outside
+users:
+- name: openseat-hub
+  user:
+    tokenFile: kubernetes-token

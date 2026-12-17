@@ -1,0 +1,19 @@
+apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority: pki/ca.crt
+    server: @SERVER@
+  name: kubernetes
+contexts:
+- context:
+    cluster: kubernetes
+    user: openseat-hub
+  name: openseat-hub@kubernetes
+current-context: openseat-hub@kubernetes
+kind: Config
+preferences: {}
+users:
+- name: openseat-hub
+  user:
+    client-certificate: pki/openseat-hub.crt
+    client-key: pki/openseat-hub.key
