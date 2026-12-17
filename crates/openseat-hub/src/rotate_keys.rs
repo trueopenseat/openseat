@@ -307,12 +307,20 @@ async fn authority_steps(
                 // connections of certificates issued under the new
                 // authority. The list is the relay's own word, so this is
                 // advisory: `--force` goes on.
-                let installation = store
-                    .installation_id()
-                    .await
-                    .map_err(|e| format!("the installation's id cannot be read: {e}"))?;
-                if let Some(note) = relay_gate(config, &installation, &set, &new, args).await? {
-                    out.push_str(&format!("{note}\n"));
+                // The installation's id is read only where an entry uses
+                // the relay: a rotation on the direct route needs none.
+                if config
+                    .kubernetes_entries()
+                    .iter()
+                    .any(|e| e.kubernetes_relay().is_some())
+                {
+                    let installation = store
+                        .installation_id()
+                        .await
+                        .map_err(|e| format!("the installation's id cannot be read: {e}"))?;
+                    if let Some(note) = relay_gate(config, &installation, &set, &new, args).await? {
+                        out.push_str(&format!("{note}\n"));
+                    }
                 }
                 set = set
                     .signing_with(&new)

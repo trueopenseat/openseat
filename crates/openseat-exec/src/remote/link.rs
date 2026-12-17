@@ -653,7 +653,18 @@ impl AgentLink {
                 // opened at once from this process: a mass reconnect (the
                 // relay restarted, the Hub's network back) queues here and
                 // does not storm the relay.
-                let _turn = super::relay::dial_turn().await;
+                // The wait for a turn is bounded by `connect_timeout`, so
+                // links behind dead pods' dials do not queue without end,
+                // and the gate of hub.lock (C104) is asked again once the
+                // turn is had, since the wait may have outlasted it.
+                let Ok(_turn) =
+                    tokio::time::timeout(p.connect_timeout, super::relay::dial_turn()).await
+                else {
+                    return Err(LinkError::Timeout);
+                };
+                if let Some(Err(shut)) = p.fence.as_ref().map(|f| f.check()) {
+                    return Err(LinkError::Shut(shut.to_string()));
+                }
                 match super::relay::open_through(
                     route,
                     &p.identity,
