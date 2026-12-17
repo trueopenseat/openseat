@@ -503,10 +503,10 @@ mod tests {
             .unwrap();
         assert!(note.contains("--force") && note.contains("`k8s`"), "{note}");
         // The direct route asks nothing.
-        let direct = HubConfig::parse(&format!(
+        let direct = HubConfig::parse(
             "[server]\nhub_host = \"hub.example.com\"\n\n\
-             [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n"
-        ))
+             [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n",
+        )
         .unwrap();
         assert_eq!(
             relay_gate(&direct, "inst", &set, &new, args).await,

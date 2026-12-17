@@ -600,8 +600,7 @@ async fn a_busy_relay_is_reported_as_busy() {
         .unwrap();
     let e = AgentLink::connect(params(&r.authority, Some(route(&relay))))
         .await
-        .err()
-        .expect("refused");
+        .expect_err("refused");
     let text = e.to_string();
     assert!(
         text.contains("relay is busy")
