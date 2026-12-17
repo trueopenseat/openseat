@@ -588,7 +588,12 @@ mod tests {
         let ValueName::Binding(ba) = value_name(&ia) else {
             panic!()
         };
-        assert!(binding_holds("0123456789abcdef0123456789abcdef", "inst-1", &ia.spki, ba));
+        assert!(binding_holds(
+            "0123456789abcdef0123456789abcdef",
+            "inst-1",
+            &ia.spki,
+            ba
+        ));
         assert!(
             !binding_holds("fedcba9876543210fedcba9876543210", "inst-1", &ia.spki, ba),
             "another value"
@@ -607,8 +612,18 @@ mod tests {
             &ia.spki,
             &ba.to_uppercase()
         ));
-        assert!(!binding_holds("0123456789abcdef0123456789abcdef", "inst-1", &ia.spki, &ba[..63]));
-        assert!(!binding_holds("0123456789abcdef0123456789abcdef", "inst-1", &ia.spki, ""));
+        assert!(!binding_holds(
+            "0123456789abcdef0123456789abcdef",
+            "inst-1",
+            &ia.spki,
+            &ba[..63]
+        ));
+        assert!(!binding_holds(
+            "0123456789abcdef0123456789abcdef",
+            "inst-1",
+            &ia.spki,
+            ""
+        ));
     }
 
     /// [6.4-C] The two names, as the Hub reads them: an older agent's,
@@ -649,7 +664,13 @@ mod tests {
     #[test]
     fn a_short_or_empty_value_neither_binds_nor_matches() {
         let full = "0123456789abcdef0123456789abcdef";
-        for weak in ["", "0", "value-a", &full[..31], "0123456789abcdef0123456789abcdeg"] {
+        for weak in [
+            "",
+            "0",
+            "value-a",
+            &full[..31],
+            "0123456789abcdef0123456789abcdeg",
+        ] {
             let id = AgentIdentity::generate("inst-1", weak).unwrap();
             let info = cert_info(id.cert.as_ref()).unwrap();
             let ValueName::Binding(b) = value_name(&info) else {
