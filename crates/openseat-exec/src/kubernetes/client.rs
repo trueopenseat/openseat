@@ -119,6 +119,11 @@ pub struct ApiConfig {
     pub namespace: String,
     /// From the start of a request to the end of its answer.
     pub request_timeout: Duration,
+    /// The same for a request that changes something in the cluster
+    /// ([`mutates`]): 10 s (C89), so that what a Hub sent lands well
+    /// inside the lease of the lock it confirmed. Cut further to end
+    /// inside the window of the gate of `hub.lock` where there is one.
+    pub mutate_timeout: Duration,
     /// How long the API is asked to keep a watch open.
     pub watch_seconds: u32,
     pub page: u32,
@@ -170,6 +175,7 @@ impl ApiConfig {
             },
             namespace: namespace.to_owned(),
             request_timeout: Duration::from_secs(30),
+            mutate_timeout: openseat_types::fence::MUTATE_DEADLINE,
             watch_seconds: 240,
             page: PAGE,
             max_object: MAX_OBJECT,
@@ -614,6 +620,27 @@ type Sender = SendRequest<Full<Bytes>>;
 pub struct ApiClient {
     cfg: ApiConfig,
     idle: Mutex<Vec<Sender>>,
+    /// The gate of `hub.lock` (C89): asked before every request that
+    /// changes something. `None` in a command, which holds no lock.
+    fence: Option<openseat_types::fence::Fence>,
+}
+
+/// Whether a request changes something in the cluster: anything but a
+/// read, a review of the account's own rights or name (which makes
+/// nothing) and a dry run (admitted and kept nowhere). Such a request is
+/// gated by `hub.lock` and has the deadline of [`ApiConfig::mutate_timeout`]
+/// (C89).
+pub fn mutates(method: &Method, target: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    let path = target.split('?').next().unwrap_or(target);
+    let makes_nothing = path.ends_with("/selfsubjectaccessreviews")
+        || path.ends_with("/selfsubjectreviews")
+        || target
+            .split_once('?')
+            .is_some_and(|(_, query)| query.split('&').any(|q| q == "dryRun=All"));
+    !makes_nothing
 }
 
 /// Percent-encodes a query value.
@@ -682,7 +709,15 @@ impl ApiClient {
         ApiClient {
             cfg,
             idle: Mutex::new(Vec::new()),
+            fence: None,
         }
+    }
+
+    /// The client, with every request that changes something asked of
+    /// the gate of `hub.lock` before it is sent (C89).
+    pub fn with_fence(mut self, fence: Option<openseat_types::fence::Fence>) -> ApiClient {
+        self.fence = fence;
+        self
     }
 
     pub fn config(&self) -> &ApiConfig {
@@ -852,6 +887,18 @@ impl ApiClient {
             ),
             None => None,
         };
+        // A request that changes something begins only while the gate of
+        // `hub.lock` is open, and ends inside its window (C89).
+        let deadline = if mutates(&method, target) {
+            match &self.fence {
+                Some(fence) => fence.begin(self.cfg.mutate_timeout).map_err(|shut| {
+                    ApiError::Transport(format!("the request was not sent: {shut}"))
+                })?,
+                None => self.cfg.mutate_timeout,
+            }
+        } else {
+            self.cfg.request_timeout
+        };
         // A create is sent once, on a connection of its own.
         let again = method != Method::POST;
         let work = async {
@@ -889,11 +936,11 @@ impl ApiClient {
                 }
             }
         };
-        match tokio::time::timeout(self.cfg.request_timeout, work).await {
+        match tokio::time::timeout(deadline, work).await {
             Ok(result) => result,
             Err(_) => Err(ApiError::Transport(format!(
                 "no answer within {} s",
-                self.cfg.request_timeout.as_secs()
+                deadline.as_secs_f64().ceil()
             ))
             .into()),
         }

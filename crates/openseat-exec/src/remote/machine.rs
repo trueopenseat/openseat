@@ -217,6 +217,18 @@ pub struct RemoteConfig {
     /// a start's error name no path beneath it (C39): the path is in the
     /// Hub's log. `None` for a kind without a volume.
     pub volume_root: Option<PathBuf>,
+    /// The gate of `hub.lock` (C89): `env` and `stop` to an agent begin
+    /// only while it is open. The cluster's API asks it itself. `None`:
+    /// no gate (a command, and the tests that do not test it).
+    pub fence: Option<openseat_types::fence::Fence>,
+    /// Whether this Hub stands down on `agent.epoch_lower` for a row it
+    /// holds, in place of taking the row again above the agent's epoch
+    /// (C96 (2)): a Hub outside the cluster, and any Hub whose `hub.lock`
+    /// is exclusive, where a second copy of the database can exist. It
+    /// then raises no epoch, ends no instance and deletes no pod on that
+    /// path, and creates and deletes on the backend stop
+    /// ([`Remote::stood_down`]) until the operator has decided.
+    pub stand_down: bool,
 }
 
 /// What a start knows of the sweep of pods without a row before it has
@@ -265,7 +277,11 @@ pub struct UnknownPod {
 /// The gates of the backends of a Hub, by backend, for whoever shows
 /// them (`admin status`): each is the kind's own, read as it is now.
 #[derive(Clone, Default)]
-pub struct SweepGates(Arc<Mutex<std::collections::BTreeMap<String, Arc<Mutex<SweepGate>>>>>);
+pub struct SweepGates(Arc<Mutex<std::collections::BTreeMap<String, Gates>>>);
+
+/// What [`SweepGates`] keeps of one backend: its sweep's gate, and why it
+/// stood down, once it has.
+type Gates = (Arc<Mutex<SweepGate>>, Arc<Mutex<Option<String>>>);
 
 impl std::fmt::Debug for SweepGates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -276,13 +292,36 @@ impl std::fmt::Debug for SweepGates {
 impl SweepGates {
     /// Names the gate of `remote` as the backend's.
     pub fn add(&self, backend: &str, remote: &Remote) {
-        lock(&self.0).insert(backend.to_owned(), Arc::clone(&remote.sh.gate));
+        lock(&self.0).insert(
+            backend.to_owned(),
+            (
+                Arc::clone(&remote.sh.gate),
+                Arc::clone(&remote.sh.stood_down),
+            ),
+        );
+    }
+
+    /// Each backend whose machine stood down, with why (C96 (2)).
+    pub fn all_stood_down(&self) -> Vec<(String, String)> {
+        lock(&self.0)
+            .iter()
+            .filter_map(|(name, (_, why))| Some((name.clone(), lock(why).clone()?)))
+            .collect()
+    }
+
+    /// Why the backend's machine stood down, once it has (C96 (2)).
+    pub fn stood_down(&self, backend: &str) -> Option<String> {
+        lock(&self.0)
+            .get(backend)
+            .and_then(|(_, why)| lock(why).clone())
     }
 
     /// The gate of a backend as it is now; `None` for a backend that has
     /// none.
     pub fn get(&self, backend: &str) -> Option<SweepGate> {
-        lock(&self.0).get(backend).map(|gate| lock(gate).clone())
+        lock(&self.0)
+            .get(backend)
+            .map(|(gate, _)| lock(gate).clone())
     }
 }
 
@@ -362,7 +401,79 @@ impl RemoteConfig {
             sweep_orphans: false,
             sweep_start: SweepStart::default(),
             volume_root: None,
+            fence: None,
+            stand_down: false,
         }
+    }
+}
+
+/// What `admin status` and every refused create or delete say once a Hub
+/// stood down (C96 (2)).
+pub fn stood_down_text(backend: &str, instance: &str) -> String {
+    format!(
+        "another Hub has spoken to pods of this installation with a higher epoch (the agent of \
+         instance {instance} on the backend `{backend}` said so): this Hub stood down. It raises \
+         no epoch, ends nothing and makes or deletes no pod on this backend. Two Hubs may hold \
+         copies of the database: stop the one that should not run, or fence its host, then \
+         restart this one (C96, C97)"
+    )
+}
+
+/// The cluster as a machine that may stand down uses it: once it stood
+/// down, no pod is made and none deleted (C96 (2)). Reads go through.
+struct Halting {
+    inner: Arc<dyn Cluster>,
+    stood_down: Arc<Mutex<Option<String>>>,
+}
+
+impl Halting {
+    fn refused(&self) -> Option<ClusterError> {
+        lock(&self.stood_down)
+            .as_ref()
+            .map(|why| ClusterError::Unavailable(why.clone()))
+    }
+}
+
+impl Cluster for Halting {
+    fn planned(&self, plan: &PodPlan) -> std::result::Result<Value, ClusterError> {
+        self.inner.planned(plan)
+    }
+    fn create<'a>(
+        &'a self,
+        plan: &'a PodPlan,
+        sent: &'a Value,
+    ) -> crate::backend::BoxFuture<'a, std::result::Result<Pod, ClusterError>> {
+        match self.refused() {
+            Some(e) => Box::pin(async move { Err(e) }),
+            None => self.inner.create(plan, sent),
+        }
+    }
+    fn get<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> crate::backend::BoxFuture<'a, std::result::Result<Option<Pod>, ClusterError>> {
+        self.inner.get(name)
+    }
+    fn list<'a>(
+        &'a self,
+        installation: &'a str,
+        backend: &'a str,
+    ) -> crate::backend::BoxFuture<'a, std::result::Result<super::cluster::PodList, ClusterError>>
+    {
+        self.inner.list(installation, backend)
+    }
+    fn delete<'a>(
+        &'a self,
+        name: &'a str,
+        uid: Option<&'a str>,
+    ) -> crate::backend::BoxFuture<'a, std::result::Result<(), ClusterError>> {
+        match self.refused() {
+            Some(e) => Box::pin(async move { Err(e) }),
+            None => self.inner.delete(name, uid),
+        }
+    }
+    fn differences(&self, sent: &Value, pod: &Pod) -> Vec<String> {
+        self.inner.differences(sent, pod)
     }
 }
 
@@ -555,6 +666,9 @@ struct Shared {
     nudge: Notify,
     orphans: Mutex<HashMap<String, (String, Instant)>>,
     gate: Arc<Mutex<SweepGate>>,
+    /// Why this machine stood down, once it has (C96 (2)): creates and
+    /// deletes on the backend stop ([`Halting`]).
+    stood_down: Arc<Mutex<Option<String>>>,
     /// Instances whose start is in this process's hands: only for these
     /// may the environment still be on its way.
     starting: Mutex<std::collections::HashSet<String>>,
@@ -703,6 +817,11 @@ impl Remote {
         log_file: impl Fn(&InstanceId) -> PathBuf + Send + Sync + 'static,
     ) -> Remote {
         let root = CancellationToken::new();
+        let stood_down = Arc::new(Mutex::new(None));
+        let cluster: Arc<dyn Cluster> = Arc::new(Halting {
+            inner: cluster,
+            stood_down: Arc::clone(&stood_down),
+        });
         Remote {
             sh: Arc::new(Shared {
                 cfg,
@@ -721,6 +840,7 @@ impl Remote {
                 nudge: Notify::new(),
                 orphans: Mutex::new(HashMap::new()),
                 gate: Arc::new(Mutex::new(SweepGate::Waiting)),
+                stood_down,
                 starting: Mutex::new(std::collections::HashSet::new()),
                 crash: Mutex::new(None),
                 crashed: std::sync::atomic::AtomicBool::new(false),
@@ -754,6 +874,12 @@ impl Remote {
     /// The gate of the sweep of pods without a row, as it is now (C35).
     pub fn sweep_gate(&self) -> SweepGate {
         lock(&self.sh.gate).clone()
+    }
+
+    /// Why this machine stood down on `agent.epoch_lower`, once it has
+    /// (C96 (2)): what `admin status` says.
+    pub fn stood_down(&self) -> Option<String> {
+        lock(&self.sh.stood_down).clone()
     }
 
     /// Makes the Hub stop at `point` of the next operation that reaches
@@ -1583,6 +1709,15 @@ impl Shared {
         if fresh.owner_epoch != row.owner_epoch {
             // Raised since this attempt read the row: with that one, then.
             return Err(Stop::Soon);
+        }
+        // C96 (2): where two copies of the database can exist, another
+        // copy's Hub may be the one that showed the agent its epoch. The
+        // two would overtake each other at every pod; this one stands
+        // down instead, and the operator decides.
+        if self.cfg.stand_down {
+            self.halt(&fresh);
+            lock(&conn.state).superseded = true;
+            return Err(Stop::Fatal);
         }
         let above = highest
             .and_then(|h| i64::try_from(h).ok())
@@ -2519,6 +2654,11 @@ impl Remote {
         recorded: &mut bool,
     ) -> Result<()> {
         let sh = &self.sh;
+        // C96 (2): a machine that stood down starts nothing, and writes
+        // no row for it.
+        if let Some(why) = lock(&sh.stood_down).clone() {
+            return Err(unavailable(why));
+        }
         if spec.command.is_empty() {
             return Err(Error::new(
                 ErrorCode::InstanceExitedAtStart,
@@ -2947,6 +3087,14 @@ impl Remote {
                  image is of an earlier release than the Hub"
             );
         }
+        // C89: the environment is handed over only while `hub.lock` is
+        // confirmed; it is sent at once on the open connection.
+        if let Some(Err(shut)) = sh.cfg.fence.as_ref().map(|f| f.check()) {
+            link.close();
+            return Err(sh
+                .abort(&fresh, reason::RUNTIME_UNAVAILABLE, &shut.to_string())
+                .await);
+        }
         let answer = link.request(env, Duration::from_secs(30)).await;
         match answer {
             Ok(m) if error_code(&m).is_none() => {}
@@ -3267,6 +3415,18 @@ impl Shared {
         reason_error(reason.code, &reason.detail)
     }
 
+    /// Stands down for good (C96 (2)): from now on no pod is made or
+    /// deleted on this backend, and `admin status` says why. The first
+    /// row that made it stand down is the one it names.
+    fn halt(&self, row: &RemoteInstance) {
+        let mut stood = lock(&self.stood_down);
+        if stood.is_none() {
+            let text = stood_down_text(&self.cfg.backend, row.id.as_str());
+            tracing::error!(instance = %row.id, backend = %self.cfg.backend, "{text}");
+            *stood = Some(text);
+        }
+    }
+
     /// `agent.epoch_lower` at a start (C32). A pod this start has just
     /// made has seen no holder but this one: while the row is still this
     /// process's, whoever showed its agent a higher epoch was no holder,
@@ -3277,7 +3437,14 @@ impl Shared {
             (Ok(Some(r)), Ok(epoch)) => r.state != RemoteState::Closed && self.is_mine(&r, epoch),
             _ => false,
         };
-        if mine {
+        if mine && self.cfg.stand_down {
+            // C96 (2): nothing is ended or deleted; see `epoch_lower`.
+            self.halt(row);
+            Error::new(
+                ErrorCode::InstanceLost,
+                brief(&stood_down_text(&self.cfg.backend, row.id.as_str()), BRIEF),
+            )
+        } else if mine {
             self.abort(row, reason::EPOCH_AHEAD, detail).await
         } else {
             Error::new(ErrorCode::InstanceLost, brief(detail, BRIEF))
@@ -3373,6 +3540,12 @@ impl Shared {
         // ended for a reason (its pod is then not asked anything).
         let ask = row.cert_fingerprint.is_some() && row.reason.is_none();
         if let Some(grace) = grace.filter(|_| ask) {
+            // C89: a stop is asked only while `hub.lock` is confirmed;
+            // without it nothing of the stop is done, and it is asked
+            // again.
+            if let Some(Err(shut)) = self.cfg.fence.as_ref().map(|f| f.check()) {
+                return Err(unavailable(shut.to_string()));
+            }
             let link = self.current_link(&row).await;
             if let Some(link) = link {
                 let wait = grace + self.cfg.stop_extra;

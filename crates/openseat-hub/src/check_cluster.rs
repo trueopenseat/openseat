@@ -233,6 +233,9 @@ pub async fn parts(
         rooms: openseat_exec::kubernetes::tasks::PodRooms::default(),
         hub_sockets: openseat_exec::remote::hub_socket::HubSocketEntry::default(),
         examine,
+        // `check` holds no lock and changes nothing (C112).
+        fence: None,
+        stand_down: false,
     }))
 }
 

@@ -1878,3 +1878,156 @@ async fn a_delete_counts_a_404_as_deleted_only_on_the_apis_word_about_the_pod() 
     }
     assert!(api.asked().iter().all(|a| a.method == "DELETE"));
 }
+
+// ---------------------------------------------------------------------
+// The gate of `hub.lock` and the deadline of a change (stage 6, 6.4-D;
+// C89).
+
+/// A stand-in that takes every connection and never answers.
+async fn silent_api() -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    (port, task)
+}
+
+#[test]
+fn only_a_request_that_changes_something_is_a_change() {
+    use hyper::Method;
+    use openseat_exec::kubernetes::client::mutates;
+    assert!(mutates(&Method::POST, PODS));
+    assert!(mutates(
+        &Method::DELETE,
+        &format!("{PODS}/openseat-pod-i-0001")
+    ));
+    assert!(mutates(
+        &Method::PATCH,
+        &format!("{PODS}/openseat-pod-i-0001")
+    ));
+    assert!(mutates(
+        &Method::PUT,
+        "/api/v1/namespaces/openseat-content/configmaps/x"
+    ));
+    assert!(!mutates(&Method::GET, PODS));
+    // A dry run is admitted and kept nowhere; a review makes nothing.
+    assert!(!mutates(&Method::POST, &format!("{PODS}?dryRun=All")));
+    assert!(mutates(&Method::POST, &format!("{PODS}?dryRun=None")));
+    assert!(!mutates(
+        &Method::POST,
+        "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+    ));
+    assert!(!mutates(
+        &Method::POST,
+        "/apis/authentication.k8s.io/v1/selfsubjectreviews"
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_changes_something_is_cut_at_10_s_and_a_read_keeps_30() {
+    let (port, _task) = silent_api().await;
+    let client = ApiClient::new(ApiConfig::plain("127.0.0.1", port, "openseat-content"));
+    assert_eq!(client.config().mutate_timeout, Duration::from_secs(10));
+    assert_eq!(client.config().request_timeout, Duration::from_secs(30));
+    let began = tokio::time::Instant::now();
+    let created = client.create_pod(&json!({"kind": "Pod"}), false).await;
+    assert!(
+        matches!(&created, Err(ApiError::Transport(m)) if m.contains("within 10 s")),
+        "{created:?}"
+    );
+    assert_eq!(began.elapsed().as_secs(), 10);
+    let began = tokio::time::Instant::now();
+    let deleted = client
+        .delete_pod("openseat-pod-i-0001", Some("uid-1"))
+        .await;
+    assert!(deleted.is_err());
+    assert_eq!(began.elapsed().as_secs(), 10);
+    let began = tokio::time::Instant::now();
+    assert!(client.get_pod("openseat-pod-i-0001").await.is_err());
+    assert_eq!(began.elapsed().as_secs(), 30);
+}
+
+/// A gate over a clock that moves only when told to, confirmed now.
+fn fence_now() -> (
+    openseat_types::fence::Fence,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
+    let at = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let read = Arc::clone(&at);
+    let fence = openseat_types::fence::Fence::new(
+        "hub.lock",
+        Arc::new(move || Duration::from_millis(read.load(Ordering::SeqCst))),
+    );
+    fence.confirmed(fence.now());
+    (fence, at)
+}
+
+#[tokio::test]
+async fn nothing_that_changes_the_cluster_is_sent_once_the_gate_is_shut() {
+    let api = Api::plain(|asked, _| {
+        if asked.method == "DELETE" {
+            Reply::Json(
+                200,
+                json!({"kind": "Status", "status": "Success"}).to_string(),
+            )
+        } else {
+            Reply::Json(200, fixture_text("pod-running.json"))
+        }
+    })
+    .await;
+    let (fence, at) = fence_now();
+    let client = ApiClient::new(config(&api)).with_fence(Some(fence));
+    client
+        .create_pod(&json!({"kind": "Pod"}), false)
+        .await
+        .unwrap();
+    client
+        .delete_pod("openseat-pod-i-0001", Some("uid-1"))
+        .await
+        .unwrap();
+    assert_eq!(api.asked().len(), 2);
+    // 20 s after the last confirmation was issued: no create, no delete
+    // leaves the Hub. A read and a dry run still do.
+    at.fetch_add(20_000, Ordering::SeqCst);
+    let refused = client.create_pod(&json!({"kind": "Pod"}), false).await;
+    assert!(
+        matches!(&refused, Err(ApiError::Transport(m)) if m.contains("not sent") && m.contains("hub.lock")),
+        "{refused:?}"
+    );
+    assert!(
+        client
+            .delete_pod("openseat-pod-i-0001", Some("uid-1"))
+            .await
+            .is_err()
+    );
+    assert_eq!(api.asked().len(), 2, "nothing was sent");
+    client.get_pod("openseat-pod-i-0001").await.unwrap();
+    client
+        .create_pod(&json!({"kind": "Pod"}), true)
+        .await
+        .unwrap();
+    let methods: Vec<String> = api.asked().iter().map(|a| a.method.clone()).collect();
+    assert_eq!(methods, ["POST", "DELETE", "GET", "POST"]);
+    assert!(api.asked()[3].target.contains("dryRun=All"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_begun_late_in_the_window_is_cut_to_end_inside_it() {
+    let (port, _task) = silent_api().await;
+    let (fence, at) = fence_now();
+    let client = ApiClient::new(ApiConfig::plain("127.0.0.1", port, "openseat-content"))
+        .with_fence(Some(fence));
+    // 17 s after the last confirmation was issued, 3 s are left.
+    at.fetch_add(17_000, Ordering::SeqCst);
+    let began = tokio::time::Instant::now();
+    let created = client.create_pod(&json!({"kind": "Pod"}), false).await;
+    assert!(
+        matches!(&created, Err(ApiError::Transport(m)) if m.contains("within 3 s")),
+        "{created:?}"
+    );
+    assert_eq!(began.elapsed().as_secs(), 3);
+}
