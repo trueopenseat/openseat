@@ -86,9 +86,7 @@ refused "outside.enabled without outside.hubAddresses is refused" 'outside.hubAd
     --set 'outside.hubAddresses=null'
 refused "outside.enabled with an empty outside.hubAddresses is refused" 'outside.hubAddresses is required' \
     --set-json 'outside.hubAddresses=[]'
-refused "outside.route relay is refused until the relay is built" 'outside.route relay is not built yet' \
-    --set outside.route=relay
-refused "an unknown outside.route is refused" 'only direct is built' --set outside.route=tunnel
+refused "an unknown outside.route is refused" 'it is direct or relay' --set outside.route=tunnel
 # Every address of hub-address-cases.txt, which the CLI's unit test reads too
 # (crates/openseat-hub, `kubernetes outside-values`): the same verdict, and
 # the same words for the refusal.
@@ -289,6 +287,176 @@ if [ "$got_kinds" = "$want_kinds" ]; then
     ok "a content-only install is made of the content namespace's parts and the Hub's account, no more"
 else
     bad "a content-only install is made of the content namespace's parts and the Hub's account, no more" "$got_kinds"
+fi
+
+# --- The relay (C87, piece 6.4-E) -------------------------------------------------------
+cat >"$work/relay.yaml" <<EOF
+outside:
+  route: relay
+  installation: "inst-0001"
+  podRanges: ["10.42.0.0/16"]
+  serviceRanges: ["10.43.0.0/16"]
+  nodeRanges: ["192.0.2.0/24"]
+  relay:
+    hubAuthorities: |
+      -----BEGIN CERTIFICATE-----
+      MIIBexample
+      -----END CERTIFICATE-----
+EOF
+rrender() { helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/relay.yaml" "$@" 2>&1; }
+rrefused() { # CASE WANT [helm args...]
+    local name=$1 want=$2 out
+    shift 2
+    out=$(rrender "$@")
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F -- "$want"; then
+        ok "$name"
+    else
+        bad "$name" "$(first_line "$out")"
+    fi
+}
+relay=$(rrender)
+if [ $? -ne 0 ]; then
+    bad "the relay values render" "$(first_line "$relay")"
+else
+    ok "the relay values render"
+    rrefused "the relay without outside.installation is refused" 'outside.installation is required' --set outside.installation=
+    rrefused "the relay without the Hub's authorities is refused" 'outside.relay.hubAuthorities is required' --set outside.relay.hubAuthorities=
+    for k in podRanges serviceRanges nodeRanges; do
+        rrefused "the relay without outside.$k is refused" "outside.$k is required" --set-json "outside.$k=[]"
+        rrefused "the relay with a bad address in outside.$k is refused" "outside.$k: " --set-json "outside.$k=[\"10.0.0.1/8\"]"
+    done
+    rrefused "the relay with replicas 0 is refused" 'outside.relay.replicas must be at least 1' --set outside.relay.replicas=0
+    rrefused "the relay with a ClusterIP service is refused" 'it is NodePort or LoadBalancer' --set outside.relay.service.type=ClusterIP
+    rrefused "the relay on the agent's port is refused" 'network.relayPort is the agent' --set network.relayPort=7443
+    refused "relay values with outside.route direct are refused" 'they mean nothing then' --set outside.installation=inst-0001
+    refused "relay authorities with outside.route direct are refused" 'they mean nothing then' \
+        --set-string 'outside.relay.hubAuthorities=-----BEGIN CERTIFICATE-----'
+
+    want_relay_kinds="ClusterRole*1 ClusterRoleBinding*1 ConfigMap*2 Deployment*1 Namespace*1 NetworkPolicy*3 PersistentVolume*1 PersistentVolumeClaim*1 PodDisruptionBudget*1 Role*1 RoleBinding*1 Service*1 ServiceAccount*2 ValidatingAdmissionPolicy*4 ValidatingAdmissionPolicyBinding*4 "
+    got=$(printf '%s' "$relay" | kinds)
+    if [ "$got" = "$want_relay_kinds" ]; then
+        ok "the relay adds a Deployment, a Service, a budget, a rule, an account and a ConfigMap, nothing of the Hub"
+    else
+        bad "the relay adds a Deployment, a Service, a budget, a rule, an account and a ConfigMap, nothing of the Hub" "$got"
+    fi
+
+    # The base rule admits the relay's pods by label, and no address.
+    bp=$(printf '%s' "$relay" | named NetworkPolicy "$rel-base" | sed -n '/^spec:/,$p')
+    if printf '%s' "$bp" | grep -q -F 'kubernetes.io/metadata.name: openseat' &&
+        printf '%s' "$bp" | grep -q -F 'app.kubernetes.io/component: relay' &&
+        ! printf '%s' "$bp" | grep -q -F 'ipBlock' &&
+        [ "$(printf '%s' "$bp" | grep -c -E 'port: ')" = 1 ] &&
+        printf '%s' "$bp" | grep -q -E '^          port: 7443$' &&
+        printf '%s' "$bp" | grep -q -F 'egress: []'; then
+        ok "with the relay the base rule admits the relay's pods on the agent's port, not the Hub's addresses"
+    else
+        bad "with the relay the base rule admits the relay's pods on the agent's port, not the Hub's addresses" "$(first_line "$bp")"
+    fi
+    # The Hub's addresses stay out of reach of open pods (C92).
+    if printf '%s' "$relay" | named NetworkPolicy "$rel-open" | grep -F 'except: ' | head -n 1 | grep -q -F '"192.0.2.20/32"'; then
+        ok "with the relay the Hub's addresses are still out of reach of open pods"
+    else
+        bad "with the relay the Hub's addresses are still out of reach of open pods" "not excluded"
+    fi
+
+    rp=$(printf '%s' "$relay" | named NetworkPolicy "$rel-relay" | sed -n '/^spec:/,$p')
+    rsources=$(printf '%s' "$rp" | grep -E '^ +cidr: ' | sed 's/^ *cidr: //' | tr -d '"' | tr '\n' ' ')
+    if [ "$rsources" = "192.0.2.20/32 198.51.100.0/28 " ] &&
+        printf '%s' "$rp" | grep -q -E '^          port: 7444$' &&
+        printf '%s' "$rp" | grep -q -E '^          port: 7443$' &&
+        printf '%s' "$rp" | grep -q -F 'kubernetes.io/metadata.name: openseat-content' &&
+        printf '%s' "$rp" | grep -q -F 'policyTypes: ["Ingress", "Egress"]' &&
+        [ "$(printf '%s' "$rp" | grep -c -E '^    - (from|to):')" = 2 ]; then
+        ok "the relay's rule: in from the Hub's addresses on the relay's port, out to the content namespace on the agent's port only"
+    else
+        bad "the relay's rule: in from the Hub's addresses on the relay's port, out to the content namespace on the agent's port only" "$rsources; $(first_line "$rp")"
+    fi
+
+    rsa=$(printf '%s' "$relay" | named ServiceAccount "$rel-relay")
+    if printf '%s' "$rsa" | grep -q -F 'automountServiceAccountToken: false' &&
+        ! printf '%s' "$relay" | of_kind RoleBinding | grep -q -F "$rel-relay" &&
+        ! printf '%s' "$relay" | of_kind ClusterRoleBinding | grep -q -F "$rel-relay"; then
+        ok "the relay's account has no token and no right"
+    else
+        bad "the relay's account has no token and no right" "$(first_line "$rsa")"
+    fi
+
+    dep=$(printf '%s' "$relay" | of_kind Deployment)
+    if printf '%s' "$dep" | grep -q -E '^  replicas: 2$' &&
+        printf '%s' "$dep" | grep -q -F 'maxUnavailable: 1' &&
+        printf '%s' "$dep" | grep -q -F 'maxSurge: 0' &&
+        printf '%s' "$dep" | grep -q -F "image: \"registry.example.com/openseat/agent@sha256:$digest64\"" &&
+        printf '%s' "$dep" | grep -q -F -- '- relay' &&
+        printf '%s' "$dep" | grep -q -F -- '--listen=0.0.0.0:7444' &&
+        printf '%s' "$dep" | grep -q -F -- '--agent-port=7443' &&
+        printf '%s' "$dep" | grep -q -F 'readOnlyRootFilesystem: true' &&
+        printf '%s' "$dep" | grep -q -F 'allowPrivilegeEscalation: false' &&
+        printf '%s' "$dep" | grep -q -F 'runAsNonRoot: true' &&
+        printf '%s' "$dep" | grep -q -F 'type: RuntimeDefault' &&
+        printf '%s' "$dep" | grep -q -F 'cpu: 100m' && printf '%s' "$dep" | grep -q -F 'memory: 64Mi' &&
+        printf '%s' "$dep" | grep -q -F 'automountServiceAccountToken: false' &&
+        printf '%s' "$dep" | grep -q -F 'checksum/config:'; then
+        ok "the relay runs the agent's image as relay: two replicas, one at a time, restricted, read-only, no token"
+    else
+        bad "the relay runs the agent's image as relay: two replicas, one at a time, restricted, read-only, no token" "$(first_line "$dep")"
+    fi
+    sum1=$(printf '%s' "$dep" | grep 'checksum/config')
+    sum2=$(rrender --set-json 'outside.podRanges=["10.44.0.0/16"]' | of_kind Deployment | grep 'checksum/config')
+    if [ -n "$sum1" ] && [ "$sum1" != "$sum2" ]; then
+        ok "a change of the relay's ranges starts new relay pods"
+    else
+        bad "a change of the relay's ranges starts new relay pods" "$sum1 | $sum2"
+    fi
+
+    svc=$(printf '%s' "$relay" | of_kind Service)
+    if printf '%s' "$svc" | grep -q -F 'type: NodePort' &&
+        printf '%s' "$svc" | grep -q -F 'externalTrafficPolicy: Local' &&
+        printf '%s' "$svc" | grep -q -E '^      port: 7444$' &&
+        printf '%s' "$svc" | grep -q -F 'app.kubernetes.io/component: relay' &&
+        ! printf '%s' "$svc" | grep -q -F 'nodePort:'; then
+        ok "the relay's Service is a NodePort with externalTrafficPolicy Local"
+    else
+        bad "the relay's Service is a NodePort with externalTrafficPolicy Local" "$(first_line "$svc")"
+    fi
+    lb=$(rrender --set outside.relay.service.type=LoadBalancer --set outside.relay.service.nodePort=30444 \
+        --set 'outside.relay.service.annotations.example\.com/pool=hub' | of_kind Service)
+    if printf '%s' "$lb" | grep -q -F 'type: LoadBalancer' && printf '%s' "$lb" | grep -q -F 'externalTrafficPolicy: Local' &&
+        printf '%s' "$lb" | grep -q -F 'example.com/pool: hub' && ! printf '%s' "$lb" | grep -q -F 'nodePort:'; then
+        ok "a LoadBalancer relay Service keeps externalTrafficPolicy Local and takes annotations"
+    else
+        bad "a LoadBalancer relay Service keeps externalTrafficPolicy Local and takes annotations" "$(first_line "$lb")"
+    fi
+    np=$(rrender --set outside.relay.service.nodePort=30444 | of_kind Service)
+    if printf '%s' "$np" | grep -q -E '^      nodePort: 30444$'; then
+        ok "a NodePort can be chosen"
+    else
+        bad "a NodePort can be chosen" "$(first_line "$np")"
+    fi
+
+    pdb=$(printf '%s' "$relay" | of_kind PodDisruptionBudget)
+    if printf '%s' "$pdb" | grep -q -F 'maxUnavailable: 1' && printf '%s' "$pdb" | grep -q -F 'app.kubernetes.io/component: relay'; then
+        ok "the relay's disruption budget lets one replica go"
+    else
+        bad "the relay's disruption budget lets one replica go" "$(first_line "$pdb")"
+    fi
+
+    cm=$(printf '%s' "$relay" | named ConfigMap "$rel-relay")
+    if printf '%s' "$cm" | grep -q -F 'installation: "inst-0001"' &&
+        printf '%s' "$cm" | grep -q -F 'BEGIN CERTIFICATE' &&
+        printf '%s' "$cm" | grep -q -F '10.42.0.0/16' &&
+        printf '%s' "$cm" | grep -q -F '10.43.0.0/16' &&
+        printf '%s' "$cm" | grep -q -F '192.0.2.0/24'; then
+        ok "the relay's ConfigMap holds the installation, the authorities and the three ranges"
+    else
+        bad "the relay's ConfigMap holds the installation, the authorities and the three ranges" "$(first_line "$cm")"
+    fi
+
+    # The Hub's own parts are still absent.
+    if [ -z "$(printf '%s' "$relay" | named NetworkPolicy "$rel-hub")" ] && ! printf '%s' "$relay" | grep -q -E '^kind: (StatefulSet|Job|Ingress)$'; then
+        ok "the relay install makes no Hub workload"
+    else
+        bad "the relay install makes no Hub workload" "$(printf '%s' "$relay" | kinds)"
+    fi
 fi
 
 echo "SUMMARY: $pass passed, $fail failed, 0 skipped"

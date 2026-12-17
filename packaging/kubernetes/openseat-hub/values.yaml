@@ -238,8 +238,47 @@ outside:
   enabled: false
   # How the Hub reaches the agents. `direct`: the Hub dials the pod's
   # address, which the operator's network routes to the Hub's host. `relay`
-  # (a relay in the cluster) comes with piece 6.4-E and is refused for now.
+  # (C87, piece 6.4-E): the chart runs a relay in the Hub's namespace, the
+  # Hub connects to it and it passes the bytes of each link to one pod; the
+  # Hub's host then needs a route to the relay only, never to the pods.
+  # With `relay`, `installation`, `podRanges`, `serviceRanges`, `nodeRanges`
+  # and `relay.hubAuthorities` are required (set with `route: direct` they
+  # are refused).
   route: direct
+  # The Hub's installation id (`openseat-hub kubernetes outside-values`
+  # prints it): the relay accepts only a certificate of this installation.
+  installation: ""
+  # The cluster's own ranges (each an address or a CIDR). The relay opens a
+  # connection only to an address in `podRanges`, and refuses one in
+  # `serviceRanges` or `nodeRanges` first (C87).
+  podRanges: []
+  serviceRanges: []
+  nodeRanges: []
+  relay:
+    # The certificates of the Hub's authorities, in PEM (the file
+    # `outside-values` prints, or `openseat-hub rotate-keys` after a
+    # rotation). The relay accepts a Hub certificate that one of them
+    # signed, and only that. Keep it as long as the Hub's authority list:
+    # `rotate-keys --agent-authority 2` is held back while the relay lacks
+    # the new authority.
+    hubAuthorities: ""
+    # Two replicas, so that one may be replaced while the other serves; a
+    # disruption budget keeps one of them.
+    replicas: 2
+    # The user and group the process runs as (not root; the agent image
+    # has no other need of it).
+    runAsUser: 65532
+    resources:
+      requests: {cpu: 100m, memory: 64Mi}
+      limits: {cpu: 500m, memory: 128Mi}
+    service:
+      # `NodePort` or `LoadBalancer`: how the Hub's host reaches the relay.
+      # `externalTrafficPolicy: Local` is always set, so that the address
+      # the relay's network rule sees is the Hub's.
+      type: NodePort
+      # NodePort: 0 lets the cluster choose.
+      nodePort: 0
+      annotations: {}
   # The Hub's addresses as the pods' network sees them (required): each an
   # address or a CIDR, IPv4 or IPv6, for example `192.0.2.20` or
   # `198.51.100.0/28`. The agent's port admits them, by `ipBlock`, and
@@ -257,6 +296,9 @@ network:
   # The agent's port (container port `agent`), where only the Hub's pods
   # may connect.
   agentPort: 7443
+  # The relay's port (a Hub outside the cluster with `outside.route:
+  # relay`), where only `outside.hubAddresses` may connect.
+  relayPort: 7444
   # What pods labelled `openseat.io/network: open` must not reach. It
   # must cover the cluster's pod, service and node ranges, the link-local
   # range (cloud providers serve node credentials there), the storage
