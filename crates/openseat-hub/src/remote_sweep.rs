@@ -421,7 +421,8 @@ pub async fn sweep_offline(
         .ok_or_else(|| format!("`[[backends]]` has no backend `{name}`"))?;
     let layout = crate::config::layout(config);
     crate::listener::install_crypto_provider();
-    let Some(cluster) = kinds::remote_cluster(entry, &layout, None)? else {
+    let Some(cluster) = kinds::remote_cluster(entry, &layout, &config.server.keys_dir, None)?
+    else {
         return Err(format!(
             "the backend `{name}` is of kind `{}`, which has no pods to sweep: the command is \
              for a backend whose instances are pods of a cluster",

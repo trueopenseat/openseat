@@ -109,8 +109,16 @@ async fn cluster(
     open: impl Fn(&Value) -> bool + Send + Sync + 'static,
     namespace_labels: Option<Value>,
 ) -> Api {
+    Api::plain(chart_script(open, namespace_labels)).await
+}
+
+/// What [`cluster`] answers, for a stand-in of another kind.
+fn chart_script(
+    open: impl Fn(&Value) -> bool + Send + Sync + 'static,
+    namespace_labels: Option<Value>,
+) -> impl Fn(&Asked, usize) -> Reply + Send + Sync + 'static {
     let names: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
-    Api::plain(move |asked, _| {
+    move |asked, _| {
         let path = asked.path().to_owned();
         let pods = format!("/api/v1/namespaces/{NAMESPACE}/pods");
         if path == "/version" {
@@ -198,8 +206,7 @@ async fn cluster(
             );
         }
         status(403, "Forbidden", "the account may not do this")
-    })
-    .await
+    }
 }
 
 fn reached(api: &Api) -> ApiConfig {
@@ -403,6 +410,443 @@ async fn a_removed_rule_is_named_and_the_check_fails_and_stores_nothing() {
             .keys_dir
             .join("agent-authorities.json")
             .exists()
+    );
+}
+
+// ---------------------------------------------------------------------
+// `check` from outside the cluster (stage 6, §10.1, piece 6.4-B; C84).
+
+/// The account the chart's content-only install makes for a Hub outside,
+/// as the content namespace names it.
+const HUB_ACCOUNT: &str = "system:serviceaccount:openseat:openseat-hub";
+
+/// How the stand-in for a cluster seen from outside answers.
+#[derive(Clone)]
+struct Outside {
+    /// Who the token is for, as a `SelfSubjectReview` answers.
+    account: &'static str,
+    /// How far the API's clock is ahead of the Hub's, in seconds.
+    clock: i64,
+    /// Whether the account is allowed everything it asks.
+    admin: bool,
+    /// What the content namespace's `openseat.io/hub-account` names.
+    annotated: &'static str,
+}
+
+impl Default for Outside {
+    fn default() -> Outside {
+        Outside {
+            account: HUB_ACCOUNT,
+            clock: 0,
+            admin: false,
+            annotated: HUB_ACCOUNT,
+        }
+    }
+}
+
+/// The cluster of [`cluster`] with every rule in force, over TLS, with
+/// what `check` from outside asks beside: the account, the clock in the
+/// `Date` of the version's answer, and the content namespace that names
+/// the Hub's account.
+async fn outside_cluster(outside: Outside) -> (String, Api) {
+    let (authority, server) = kube_api::tls_pair();
+    let base = chart_script(|_| false, Some(chart_labels()));
+    let api = Api::tls(server, move |asked, n| {
+        let path = asked.path();
+        if path == "/version" {
+            let at = std::time::SystemTime::now();
+            let at = if outside.clock >= 0 {
+                at + Duration::from_secs(outside.clock.unsigned_abs())
+            } else {
+                at - Duration::from_secs(outside.clock.unsigned_abs())
+            };
+            return Reply::JsonWith(
+                200,
+                json!({"gitVersion": "v1.37.3"}).to_string(),
+                vec![("Date".to_owned(), kube_api::http_date(at))],
+            );
+        }
+        if path == "/apis/authentication.k8s.io/v1/selfsubjectreviews" {
+            return Reply::Json(
+                201,
+                json!({"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview",
+                    "status": {"userInfo": {"username": outside.account,
+                        "groups": ["system:authenticated"]}}})
+                .to_string(),
+            );
+        }
+        if path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" && outside.admin {
+            let mut review = asked.json();
+            review["status"] = json!({"allowed": true});
+            return Reply::Json(201, review.to_string());
+        }
+        if path == format!("/api/v1/namespaces/{NAMESPACE}") {
+            return Reply::Json(
+                200,
+                json!({"kind": "Namespace", "metadata": {"name": NAMESPACE,
+                    "labels": chart_labels(),
+                    "annotations": {"openseat.io/hub-account": outside.annotated,
+                        "meta.helm.sh/release-namespace": "openseat"}}})
+                .to_string(),
+            );
+        }
+        base(asked, n)
+    })
+    .await;
+    (authority, api)
+}
+
+/// A token whose claims end `life` from now, as `kubectl create token`
+/// makes one; the signature is not judged.
+fn token_for(life: Duration) -> String {
+    use base64::Engine as _;
+    let part = |v: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string());
+    let end = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        + life;
+    format!(
+        "{}.{}.c2lnbmF0dXJl",
+        part(json!({"alg": "RS256"})),
+        part(json!({"sub": HUB_ACCOUNT, "exp": end.as_secs()}))
+    )
+}
+
+/// The configuration of a Hub outside the cluster of `api`, with its
+/// keys: the authority and a token that ends `life` from now.
+fn outside_config(dir: &Path, authority: &str, api: &Api, life: Duration) -> HubConfig {
+    use std::os::unix::fs::PermissionsExt;
+    let keys = dir.join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::write(keys.join("kubernetes-ca.crt"), authority).unwrap();
+    let token = keys.join("kubernetes-token");
+    std::fs::write(&token, token_for(life)).unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config = config(dir);
+    let entry = config.backends.first_mut().unwrap();
+    entry.api_server = Some(format!("https://127.0.0.1:{}", api.addr.port()));
+    entry.api_ca_file = Some("kubernetes-ca.crt".into());
+    entry.api_token_file = Some("kubernetes-token".into());
+    config
+}
+
+/// The lines of the section `title` of the backend `k8s`.
+fn section<'a>(text: &'a str, title: &str) -> Vec<&'a str> {
+    let head = format!("backend `k8s`: {title}");
+    let mut lines = text.lines().skip_while(|l| !l.starts_with(&head));
+    let Some(_) = lines.next() else {
+        panic!("no section `{title}`: {text}");
+    };
+    lines.take_while(|l| l.starts_with("  ")).collect()
+}
+
+const OUTSIDE: &str = "the Hub outside the cluster";
+
+/// `check` as the command runs it, on a Hub outside the cluster of the
+/// stand-in.
+async fn checked_outside(outside: Outside, life: Duration) -> (String, bool, Api) {
+    let dir = tempfile::tempdir().unwrap();
+    let (authority, api) = outside_cluster(outside).await;
+    let config = outside_config(dir.path(), &authority, &api, life);
+    database(&config).await;
+    let (text, ok) = openseat_hub::check::report(&config).await;
+    (text, ok, api)
+}
+
+const MONTH: Duration = Duration::from_secs(30 * 86_400);
+
+/// [6.4-B] `check` on a Hub outside the cluster (C84) reaches the API by
+/// the entry's keys wherever it runs, not as a pod: it examines the
+/// backend as inside, and adds who the token is for (the chart's account,
+/// by a `SelfSubjectReview`), the token's life, and the clock against the
+/// API's `Date`, one second off being within the allowance. The rights
+/// are asked with the own-pod right among those that must be refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_names_the_account_the_token_s_life_and_the_clock() {
+    let (text, _, api) = checked_outside(
+        Outside {
+            clock: 1,
+            ..Outside::default()
+        },
+        MONTH,
+    )
+    .await;
+    assert!(!text.contains("NOT EXAMINED"), "{text}");
+    assert!(text.contains("backend `k8s` (Kubernetes)"), "{text}");
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("PROBLEM") || l.contains("warning")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(HUB_ACCOUNT) && l.contains("the chart's account")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("the token ends")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("the API's clock") && l.contains("within")),
+        "{lines:#?}"
+    );
+    // The rights: the own-pod right is refused, as it must be, and none
+    // the chart does not give is allowed.
+    let refused = text
+        .lines()
+        .find(|l| l.contains("refused, as they must be ("))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        refused.contains("get pods `openseat-hub-0` in the Hub's own namespace"),
+        "{refused}"
+    );
+    assert!(
+        !text.lines().any(|l| l.contains("PROBLEM")
+            && (l.contains("a right the chart does not give")
+                || l.contains("nothing is known of it"))),
+        "{text}"
+    );
+    // Every request went over the checked connection with the token.
+    let asked = api.asked();
+    assert!(
+        asked
+            .iter()
+            .any(|a| a.path() == "/apis/authentication.k8s.io/v1/selfsubjectreviews")
+    );
+    assert!(
+        asked
+            .iter()
+            .all(|a| a.headers["authorization"].starts_with("Bearer "))
+    );
+    let own = asked
+        .iter()
+        .filter(|a| a.path() == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews")
+        .filter(|a| a.json()["spec"]["resourceAttributes"]["namespace"] == "openseat")
+        .count();
+    assert!(own > 0, "the Hub's own namespace is the account's");
+}
+
+/// [6.4-B] A clock five seconds off either way fails `check`; one second
+/// off passes (the case above).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_fails_a_clock_five_seconds_off() {
+    for clock in [5, -5] {
+        let (text, ok, _) = checked_outside(
+            Outside {
+                clock,
+                ..Outside::default()
+            },
+            MONTH,
+        )
+        .await;
+        assert!(!ok);
+        let lines = section(&text, OUTSIDE);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("PROBLEM") && l.contains("the API's clock")),
+            "{clock}: {lines:#?}"
+        );
+    }
+    let (text, _, _) = checked_outside(
+        Outside {
+            clock: -1,
+            ..Outside::default()
+        },
+        MONTH,
+    )
+    .await;
+    let lines = section(&text, OUTSIDE);
+    assert!(!lines.iter().any(|l| l.contains("PROBLEM")), "{lines:#?}");
+}
+
+/// [6.4-B] A token of another account, or of an administrator, fails
+/// `check`: another service account is not the chart's, and an
+/// administrator's credential is no service account and is allowed what
+/// must be refused, the own-pod right among it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_fails_another_account_and_an_administrator() {
+    let (text, ok, _) = checked_outside(
+        Outside {
+            account: "system:serviceaccount:openseat:builder",
+            ..Outside::default()
+        },
+        MONTH,
+    )
+    .await;
+    assert!(!ok);
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        lines.iter().any(|l| l.contains("PROBLEM")
+            && l.contains("system:serviceaccount:openseat:builder")
+            && l.contains(HUB_ACCOUNT)),
+        "{lines:#?}"
+    );
+
+    let (text, ok, _) = checked_outside(
+        Outside {
+            account: "kubernetes-admin",
+            admin: true,
+            ..Outside::default()
+        },
+        MONTH,
+    )
+    .await;
+    assert!(!ok);
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        lines.iter().any(|l| l.contains("PROBLEM")
+            && l.contains("`kubernetes-admin`")
+            && l.contains("not a service account")),
+        "{lines:#?}"
+    );
+    for right in [
+        "get secrets in the content namespace",
+        "get pods `openseat-hub-0` in the Hub's own namespace",
+    ] {
+        assert!(
+            text.lines().any(|l| l.contains("PROBLEM")
+                && l.contains("a right the chart does not give")
+                && l.contains(right)),
+            "{right}: {text}"
+        );
+    }
+}
+
+/// [6.4-B] Without `api_server` no path of a Hub outside runs (C82): the
+/// configuration is not outside, `check` adds no section for it, asks no
+/// `SelfSubjectReview` and reads no token's life or clock, and the rights
+/// are asked as of a Hub pod; with the cluster out of reach as well, no
+/// token file of the keys directory is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_api_server_no_outside_path_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    assert!(!config.kubernetes_outside());
+    assert!(
+        config
+            .backends
+            .iter()
+            .all(|b| b.kubernetes_api(&config.server.keys_dir).is_none())
+    );
+    database(&config).await;
+    let api = cluster(|_| false, Some(chart_labels())).await;
+    let (text, _) = openseat_hub::check::report_with_cluster(&config, reached(&api)).await;
+    assert!(text.contains("backend `k8s` (Kubernetes)"), "{text}");
+    assert!(
+        !text.contains(&format!("backend `k8s`: {OUTSIDE}")),
+        "{text}"
+    );
+    for outside in ["SelfSubjectReview", "the token ends", "the API's clock"] {
+        assert!(!text.contains(outside), "{outside}: {text}");
+    }
+    assert!(
+        !api.asked()
+            .iter()
+            .any(|a| a.path() == "/apis/authentication.k8s.io/v1/selfsubjectreviews"),
+        "{:?}",
+        api.asked()
+    );
+    // Reached as a pod, where this test is none: no token file is read.
+    let (text, _) = openseat_hub::check::report(&config).await;
+    assert!(
+        !text.contains(&format!("backend `k8s`: {OUTSIDE}")),
+        "{text}"
+    );
+    assert!(!text.contains("token file"), "{text}");
+}
+
+/// [6.4-B] An annotation `openseat.io/hub-account` that names no service
+/// account is a warning (C84): the own-pod right is then asked of the
+/// token's own account, never left unasked in silence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_warns_of_an_annotation_that_names_no_service_account() {
+    let (text, _, _) = checked_outside(
+        Outside {
+            annotated: "kubernetes-admin",
+            ..Outside::default()
+        },
+        MONTH,
+    )
+    .await;
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        lines.iter().any(|l| l.contains("warning")
+            && l.contains("`kubernetes-admin`")
+            && l.contains("not a service account")),
+        "{lines:#?}"
+    );
+    let refused = text
+        .lines()
+        .find(|l| l.contains("refused, as they must be ("))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        refused.contains("get pods `openseat-hub-0` in the Hub's own namespace"),
+        "{refused}"
+    );
+}
+
+/// [6.4-B] The token's life: below seven days a warning, below one day a
+/// problem (C83).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_warns_of_a_token_near_its_end() {
+    let (text, _, _) = checked_outside(Outside::default(), Duration::from_secs(3 * 86_400)).await;
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("warning") && l.contains("the token ends")),
+        "{lines:#?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("PROBLEM")), "{lines:#?}");
+    let (text, ok, _) = checked_outside(Outside::default(), Duration::from_secs(12 * 3600)).await;
+    assert!(!ok);
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("PROBLEM") && l.contains("the token ends")),
+        "{lines:#?}"
+    );
+}
+
+/// [6.4-B] `openseat-hub backend sweep` from outside the cluster reaches
+/// it by the entry's keys, as the Hub does: the pods are listed over the
+/// checked connection with the token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backend_sweep_reaches_the_cluster_from_outside() {
+    let dir = tempfile::tempdir().unwrap();
+    let (authority, api) = outside_cluster(Outside::default()).await;
+    let config = outside_config(dir.path(), &authority, &api, MONTH);
+    database(&config).await;
+    let said = openseat_hub::remote_sweep::sweep_offline(
+        &config,
+        "k8s",
+        openseat_hub::remote_sweep::Unknown::List,
+    )
+    .await;
+    assert!(said.is_ok(), "{said:?}");
+    let asked = api.asked();
+    assert!(
+        asked.iter().any(
+            |a| a.method == "GET" && a.path() == format!("/api/v1/namespaces/{NAMESPACE}/pods")
+        ),
+        "{asked:?}"
+    );
+    assert!(
+        asked
+            .iter()
+            .all(|a| a.headers["authorization"].starts_with("Bearer "))
+    );
+    assert!(
+        asked.iter().all(|a| a.method == "GET"),
+        "a list deletes nothing"
     );
 }
 

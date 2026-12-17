@@ -149,7 +149,39 @@ impl KubeHubPods {
         let api = crate::kubernetes::ApiConfig::in_cluster("default").ok()?;
         Some(Arc::new(KubeHubPods::new(api)))
     }
+
+    /// What reads the Hub's pods, for a Hub that runs `outside` the
+    /// cluster or not: outside, nothing, for the stated reason
+    /// [`NO_POD_OUTSIDE`]; inside, the API as a pod reaches it, or why
+    /// it cannot.
+    pub fn hub_pods(outside: bool) -> Result<Arc<dyn HubPods>, String> {
+        if outside {
+            return Err(NO_POD_OUTSIDE.to_owned());
+        }
+        KubeHubPods::in_cluster().ok_or_else(|| NOT_REACHED.to_owned())
+    }
+
+    /// The same for the addresses of the Hub's pods.
+    pub fn addresses(outside: bool) -> Result<Arc<dyn HubPodAddresses>, String> {
+        if outside {
+            return Err(NO_POD_OUTSIDE.to_owned());
+        }
+        KubeHubPods::addresses_in_cluster().ok_or_else(|| NOT_REACHED.to_owned())
+    }
 }
+
+/// Why a Hub outside the cluster (stage 6, §10, C82) reads no Hub pod: it
+/// is no pod. It has no `member_pods` row, proves no succession by a pod
+/// (only the lock and the heartbeat do), and has no Traefik value of a
+/// replica's pod address.
+pub const NO_POD_OUTSIDE: &str = "this Hub runs outside the cluster (its `kubernetes` backends \
+     name `api_server`): it is no pod, so no pod of a Hub is recorded or read, no succession \
+     is proven by a pod, and no replica has a pod address";
+
+/// Why a Hub in the cluster reads no Hub pod: the API is not reached as a
+/// pod reaches it.
+const NOT_REACHED: &str = "the cluster's API is not reachable from this process as a pod \
+     reaches it (KUBERNETES_SERVICE_HOST is not set)";
 
 impl HubPods for KubeHubPods {
     fn uid_of<'a>(
@@ -581,6 +613,25 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::Mutex;
+
+    /// [6.4-B] A Hub outside the cluster has no pod (C82): no reader of
+    /// the Hub's pods or of their addresses is made for it, wherever it
+    /// runs, and the reason is stated, not a fall-through of a missing
+    /// variable.
+    #[test]
+    fn a_hub_outside_reads_no_hub_pod_and_says_why() {
+        for why in [
+            KubeHubPods::hub_pods(true).err().unwrap(),
+            KubeHubPods::addresses(true).err().unwrap(),
+        ] {
+            assert_eq!(why, NO_POD_OUTSIDE);
+        }
+        assert!(NO_POD_OUTSIDE.contains("outside the cluster"));
+        if std::env::var_os("KUBERNETES_SERVICE_HOST").is_none() {
+            assert!(KubeHubPods::hub_pods(false).is_err());
+            assert!(KubeHubPods::addresses(false).is_err());
+        }
+    }
 
     struct Pods(Mutex<BTreeMap<String, Result<Option<String>, String>>>);
 

@@ -13,10 +13,12 @@
 //!   is none yet (no Hub has started with such a backend), one is made in
 //!   memory for this run and written nowhere: the probe pods are started
 //!   with it and end with the run.
-//! * **The cluster's API** is reached as a pod of the cluster reaches it:
-//!   `check` examines such a backend from the Hub's pod (CUJ-U1). Outside
-//!   a cluster the entry is not examined, and the report says so and
-//!   counts it.
+//! * **The cluster's API** is reached as the Hub reaches it: as a pod of
+//!   the cluster, from the Hub's pod (CUJ-U1); or, for a Hub outside the
+//!   cluster (stage 6, §10.1, C82, C84), by the `api_server` and the keys
+//!   of its entries, wherever `check` runs. A Hub in the cluster whose
+//!   `check` runs outside it does not have its entry examined, and the
+//!   report says so and counts it.
 
 use openseat_exec::backend::BoxFuture;
 use openseat_exec::kinds;
@@ -164,8 +166,10 @@ async fn read_rows_postgres(
 
 /// How `check` reaches the cluster of a backend of pods.
 pub enum Reach {
-    /// As a pod of the cluster reaches it, where `check` runs in one:
-    /// what the command does.
+    /// As the Hub reaches it: what the command does. For a Hub in the
+    /// cluster, as a pod of the cluster reaches it, where `check` runs in
+    /// one; for a Hub outside (its entries name `api_server`), by the
+    /// entries' own keys, wherever it runs.
     AsAPod,
     /// As this says, examined by the cluster itself or by a stand-in:
     /// for a test.
@@ -196,6 +200,8 @@ pub async fn parts(
     };
     let (api, examine) = match reach {
         Reach::At(api, examine) => (Some(api), examine),
+        // A Hub outside: each entry is made with its own API.
+        Reach::AsAPod if config.kubernetes_outside() => (None, None),
         Reach::AsAPod => {
             ApiConfig::in_cluster("").map_err(|e| outside(&e.to_string()))?;
             (None, None)

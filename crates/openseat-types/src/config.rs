@@ -1067,6 +1067,86 @@ pub struct BackendConfig {
     /// none, a request of 100 m only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_cpu_limit: Option<String>,
+    /// A Hub outside the cluster (stage 6, §10.1, C82, C83): the API's
+    /// address, `https://<host>:<port>`. Unset: the Hub runs in the
+    /// cluster and reaches the API as its pod does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_server: Option<String>,
+    /// With `api_server`: the authority that signed the API's certificate,
+    /// a file under `server.keys_dir`. Required with it, refused without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_ca_file: Option<PathBuf>,
+    /// With `api_server`: a bearer token of the Hub's account, a file
+    /// under `server.keys_dir`, read again at each request with its mode
+    /// and owner checked. Required with it, refused without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token_file: Option<PathBuf>,
+}
+
+/// How a Hub outside the cluster reaches the API of a `kubernetes` entry
+/// (stage 6, §10.1, C83): the address of `api_server`, and the two files
+/// with the keys directory before them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KubernetesApi {
+    /// The host as the API's certificate must name it: a name, or an
+    /// address (of version 6 without its brackets).
+    pub host: String,
+    pub port: u16,
+    pub ca_file: PathBuf,
+    pub token_file: PathBuf,
+}
+
+/// The host and the port of an `api_server`: `https://`, a name or an
+/// address (of version 6 in brackets), an optional port (443 without),
+/// and nothing after it but one `/`.
+pub fn parse_api_server(text: &str) -> Result<(String, u16), String> {
+    let wrong = || {
+        format!(
+            "`{}` must be `https://<host>:<port>`: a name or an address (of version 6 in \
+             brackets) and a port, with no path, user or query",
+            text.escape_default()
+        )
+    };
+    let rest = text.strip_prefix("https://").ok_or_else(wrong)?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.is_empty() || rest.contains(['/', '@', '?', '#']) {
+        return Err(wrong());
+    }
+    let (host, port) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let (address, after) = bracketed.split_once(']').ok_or_else(wrong)?;
+        address.parse::<std::net::Ipv6Addr>().map_err(|_| wrong())?;
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':').ok_or_else(wrong)?),
+        };
+        (address.to_owned(), port)
+    } else {
+        match rest.split_once(':') {
+            Some((host, port)) => (host.to_owned(), Some(port)),
+            None => (rest.to_owned(), None),
+        }
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err(wrong());
+    }
+    let port = match port {
+        None => 443,
+        Some(p) => p.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(wrong)?,
+    };
+    Ok((host, port))
+}
+
+/// Whether `path` is a file under the keys directory as written: relative,
+/// not empty, and with no `..`.
+fn under_keys_dir(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 /// The default `apparmor_profile` of a `kubernetes` entry (C49).
@@ -1119,7 +1199,23 @@ impl BackendConfig {
             start_timeout_floor: None,
             apparmor_profile: None,
             agent_cpu_limit: None,
+            api_server: None,
+            api_ca_file: None,
+            api_token_file: None,
         }
+    }
+
+    /// How a Hub outside the cluster reaches the API of this entry, the
+    /// files under `keys_dir`; `None` for an entry without `api_server`
+    /// (a Hub in the cluster), or one the configuration's check refuses.
+    pub fn kubernetes_api(&self, keys_dir: &Path) -> Option<KubernetesApi> {
+        let (host, port) = parse_api_server(self.api_server.as_deref()?).ok()?;
+        Some(KubernetesApi {
+            host,
+            port,
+            ca_file: keys_dir.join(self.api_ca_file.as_ref()?),
+            token_file: keys_dir.join(self.api_token_file.as_ref()?),
+        })
     }
 
     /// The AppArmor profile of a `kubernetes` entry, its own or the
@@ -1158,6 +1254,9 @@ impl BackendConfig {
             ("start_timeout_floor", self.start_timeout_floor.is_some()),
             ("apparmor_profile", self.apparmor_profile.is_some()),
             ("agent_cpu_limit", self.agent_cpu_limit.is_some()),
+            ("api_server", self.api_server.is_some()),
+            ("api_ca_file", self.api_ca_file.is_some()),
+            ("api_token_file", self.api_token_file.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, given)| given.then_some(key))
@@ -4232,6 +4331,7 @@ impl HubConfig {
     /// the builds.
     fn validate_kubernetes(&self) -> Check {
         let mut space_uids = None;
+        let mut api_outside = None;
         let mut namespaces = std::collections::HashSet::new();
         for backend in &self.backends {
             let key = format!("backends[{}]", backend.name);
@@ -4366,8 +4466,67 @@ impl HubConfig {
                     "must be a Kubernetes quantity of at least one CPU, such as `\"1\"`, `\"2\"` or `\"1500m\"` (C50)",
                 )?;
             }
+            Self::validate_kubernetes_api(backend, &key)?;
+            // A Hub is inside its cluster or outside it (§10): every
+            // `kubernetes` entry is reached from the same place.
+            let outside = backend.api_server.is_some();
+            ensure(
+                *api_outside.get_or_insert(outside) == outside,
+                &format!("{key}.api_server"),
+                "must be set on every `kubernetes` backend of this Hub or on none: a Hub runs inside the cluster or outside it",
+            )?;
         }
         Ok(())
+    }
+
+    /// The keys of a Hub outside the cluster (stage 6, §10.1, C83): the
+    /// files only with `api_server`, both required with it, under the keys
+    /// directory.
+    fn validate_kubernetes_api(backend: &BackendConfig, key: &str) -> Check {
+        let files = [
+            ("api_ca_file", backend.api_ca_file.as_deref()),
+            ("api_token_file", backend.api_token_file.as_deref()),
+        ];
+        let Some(server) = &backend.api_server else {
+            for (field, file) in files {
+                ensure(
+                    file.is_none(),
+                    &format!("{key}.{field}"),
+                    "is only for a Hub outside the cluster, which sets `api_server`; remove it, or set `api_server`",
+                )?;
+            }
+            return Ok(());
+        };
+        rule(
+            &format!("{key}.api_server"),
+            parse_api_server(server).map(drop),
+        )?;
+        for (field, file) in files {
+            let Some(file) = file else {
+                return Err(fail(
+                    &format!("{key}.{field}"),
+                    "is required with `api_server` (a Hub outside the cluster)".to_owned(),
+                ));
+            };
+            ensure(
+                under_keys_dir(file),
+                &format!("{key}.{field}"),
+                &format!(
+                    "`{}` must be a file under the keys directory (`server.keys_dir`), named relative to it and without `..`",
+                    file.display()
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether this Hub runs outside the cluster of its `kubernetes`
+    /// entries (stage 6, §10, C82): one of them names `api_server` (the
+    /// check above makes it all of them).
+    pub fn kubernetes_outside(&self) -> bool {
+        self.backends
+            .iter()
+            .any(|b| b.kind == BackendKind::Kubernetes && b.api_server.is_some())
     }
 
     /// The `podman` entries (stage 4.3, C76, C81, C87, C100, C116(3)): at
@@ -4887,6 +5046,9 @@ static FALLBACK_BACKEND: BackendConfig = BackendConfig {
     start_timeout_floor: None,
     apparmor_profile: None,
     agent_cpu_limit: None,
+    api_server: None,
+    api_ca_file: None,
+    api_token_file: None,
 };
 
 impl From<&HubConfig> for OperatorLimits {
@@ -7435,6 +7597,142 @@ path = "/usr/bin/python3.12"
         assert_eq!(entry.start_timeout_floor, Some(Duration::from_mins(5)));
         let text = toml::to_string(&config).unwrap();
         assert_eq!(HubConfig::parse(&text).unwrap(), config);
+    }
+
+    /// [6.4-B] A Hub outside the cluster names the API by three keys
+    /// (C83): the server, and an authority file and a token file under the
+    /// keys directory. Without `api_server` neither file may be named; with
+    /// it both are required. Unset, the entry is as before.
+    #[test]
+    fn a_hub_outside_names_its_api_by_three_keys_and_each_is_checked() {
+        let outside = "api_server = \"https://192.0.2.20:6443\"\n\
+                       api_ca_file = \"kubernetes-ca.crt\"\n\
+                       api_token_file = \"kubernetes-token\"";
+        let config = HubConfig::parse(&kubernetes(outside)).unwrap();
+        let entry = config.backend("k8s").unwrap();
+        let api = entry
+            .kubernetes_api(Path::new("/etc/openseat/keys"))
+            .unwrap();
+        assert_eq!(api.host, "192.0.2.20");
+        assert_eq!(api.port, 6443);
+        assert_eq!(
+            api.ca_file,
+            Path::new("/etc/openseat/keys/kubernetes-ca.crt")
+        );
+        assert_eq!(
+            api.token_file,
+            Path::new("/etc/openseat/keys/kubernetes-token")
+        );
+        assert!(config.kubernetes_outside());
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+        // A name, an address of version 6, and the default port.
+        for (server, host, port) in [
+            (
+                "https://api.cluster.example:6443",
+                "api.cluster.example",
+                6443,
+            ),
+            ("https://[2001:db8::20]:6443", "2001:db8::20", 6443),
+            ("https://api.cluster.example", "api.cluster.example", 443),
+            (
+                "https://api.cluster.example:6443/",
+                "api.cluster.example",
+                6443,
+            ),
+        ] {
+            let config = HubConfig::parse(&kubernetes(
+                &outside.replace("https://192.0.2.20:6443", server),
+            ))
+            .unwrap();
+            let api = config
+                .backend("k8s")
+                .unwrap()
+                .kubernetes_api(Path::new("/k"))
+                .unwrap();
+            assert_eq!((api.host.as_str(), api.port), (host, port), "{server}");
+        }
+        // Unset: inside, as before, and nothing names an API.
+        let inside = HubConfig::parse(&kubernetes("")).unwrap();
+        assert!(
+            inside
+                .backend("k8s")
+                .unwrap()
+                .kubernetes_api(Path::new("/k"))
+                .is_none()
+        );
+        assert!(!inside.kubernetes_outside());
+
+        // Each file without the server is refused, and each is required
+        // with it.
+        for key in ["api_ca_file", "api_token_file"] {
+            refused(
+                &kubernetes(&format!("{key} = \"file\"")),
+                &format!("backends[k8s].{key}"),
+                "api_server",
+            );
+            let without: String = outside
+                .lines()
+                .filter(|l| !l.starts_with(key))
+                .collect::<Vec<_>>()
+                .join("\n");
+            refused(
+                &kubernetes(&without),
+                &format!("backends[k8s].{key}"),
+                "required",
+            );
+        }
+        // The server is HTTPS, with a host and nothing after it.
+        for bad in [
+            "http://192.0.2.20:6443",
+            "192.0.2.20:6443",
+            "https://",
+            "https://192.0.2.20:6443/api",
+            "https://user@192.0.2.20:6443",
+            "https://192.0.2.20:port",
+            "https://192.0.2.20:0",
+            "https://2001:db8::20:6443",
+            "https://[not-an-address]:6443",
+            "https://a host:6443",
+            "https://192.0.2.20:6443?x=1",
+        ] {
+            refused(
+                &kubernetes(&outside.replace("https://192.0.2.20:6443", bad)),
+                "backends[k8s].api_server",
+                "https://",
+            );
+        }
+        // The files are under the keys directory.
+        for bad in ["/etc/kubernetes/token", "../token", "a/../../token", ""] {
+            refused(
+                &kubernetes(&outside.replace("\"kubernetes-token\"", &format!("\"{bad}\""))),
+                "backends[k8s].api_token_file",
+                "keys directory",
+            );
+        }
+        // On another kind, refused as every key of the kind is.
+        refused(
+            &format!(
+                "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = \
+                 true\napi_server = \"https://192.0.2.20:6443\"\n"
+            ),
+            "backends[default].api_server",
+            "only for a backend of kind `kubernetes`",
+        );
+        // Every `kubernetes` entry is reached from one place: a Hub is
+        // inside the cluster or outside it.
+        let second = format!(
+            "{}\n[[backends]]\nname = \"k8s-two\"\nkind = \"kubernetes\"\nnamespace = \"two\"\n\
+             volume_claim = \"two\"\nagent_image = \"registry.example.com/a@sha256:{DIGEST}\"\n\
+             architecture = \"arm64\"\nmax_instances = 5\nmax_memory = \"1GiB\"\n",
+            kubernetes(outside)
+        );
+        refused(
+            &second,
+            "backends[k8s-two].api_server",
+            "every `kubernetes` backend",
+        );
+        HubConfig::parse(&format!("{second}{outside}\n")).unwrap();
     }
 
     #[test]

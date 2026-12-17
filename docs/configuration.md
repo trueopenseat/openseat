@@ -828,7 +828,7 @@ of kind `systemd`.
 | `publishers` | list of group names | empty: everyone who may deploy | The Hub groups whose members may deploy to it. The default backend takes none. A deployment by anyone else, also a later deployment, a rollback or a followed deployment, fails with `403` `backend.not_allowed`. For a deployment by a rebuild, the space's owner is checked. |
 | `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd`, `podman` and `process`, which count in `[limits]`; required for `kubernetes`, whose quota is the operator's. `max_instances` is at least 1 and `max_memory` more than 0. |
 | `podman` | table | the defaults below | Only on an entry of kind `podman`. See [`[backends.podman]`](#backendspodman). |
-| `namespace`, `volume_claim`, `agent_image`, `architecture`, `space_uids`, `build_uids`, `image_pull_secrets`, `pod_template_file`, `start_timeout_floor`, `apparmor_profile`, `agent_cpu_limit` | see below | see below | Only on an entry of kind `kubernetes`. See [the keys of a `kubernetes` entry](#the-keys-of-a-kubernetes-entry). |
+| `namespace`, `volume_claim`, `agent_image`, `architecture`, `space_uids`, `build_uids`, `image_pull_secrets`, `pod_template_file`, `start_timeout_floor`, `apparmor_profile`, `agent_cpu_limit`, `api_server`, `api_ca_file`, `api_token_file` | see below | see below | Only on an entry of kind `kubernetes`. See [the keys of a `kubernetes` entry](#the-keys-of-a-kubernetes-entry). |
 
 ```toml
 [[backends]]
@@ -881,6 +881,9 @@ is refused.
 | `apparmor_profile` | text | `"openseat-content-1"` | The AppArmor profile of content pods: the name of a `Localhost` profile, or `runtime-default` (stage 6, C49). |
 | `agent_cpu_limit` | Kubernetes quantity | none | A CPU limit for the agent's container, at least one CPU: `"1"`, `"2"`, `"1500m"` (C50). |
 | `max_instances`, `max_memory` | integer, size | required | The most instances (builds and runs among them) and the most memory, as the sum of the pods' limits, this backend may have at once. |
+| `api_server` | text | none | **A Hub outside the cluster** (in progress, stage 6, §10): the API's address, `https://<host>:<port>` (a name or an address, of version 6 in brackets; port 443 if none is given; no path). Set: the Hub runs on an ordinary host and reaches the API by the two files below; unset: the Hub runs in the cluster and reaches the API as its pod does. Set on every `kubernetes` entry of the Hub or on none. |
+| `api_ca_file` | file name | required with `api_server` | The authority that signed the API's certificate, under `server.keys_dir` (named relative to it, without `..`). The host in `api_server` must be in the API's certificate. Refused without `api_server`. |
+| `api_token_file` | file name | required with `api_server` | A bearer token of the chart's account for a Hub outside, under `server.keys_dir`. It is read again at each request, so a token renamed into place is used from the next request. At each read the file must be a plain file of the Hub's user of mode 0600 or narrower; otherwise nothing is sent (`backend.runtime_unavailable`, naming the file), and at the start the Hub refuses. Refused without `api_server`. No kubeconfig is read. |
 
 ```toml
 [[backends]]
@@ -893,6 +896,10 @@ agent_image = "registry.example.com/openseat/agent@sha256:0000000000000000000000
 architecture = "amd64"
 max_instances = 200
 max_memory = "512GiB"
+# Only for a Hub outside the cluster (in progress):
+# api_server = "https://192.0.2.20:6443"
+# api_ca_file = "kubernetes-ca.crt"
+# api_token_file = "kubernetes-token"
 ```
 
 ### `[backends.podman]`
