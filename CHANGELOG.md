@@ -34,6 +34,12 @@ See the status and the known limitations in the [README](./README.md).
   reached from outside, and the Hub then refuses an agent without the
   binding for every pod. The refusal deletes the pod with the new code
   `backend.agent_unbound`; `check`'s probe pods name it too.
+- **The one-time value fails closed.** It is 128 bits read whole from the
+  kernel; when the kernel gives none, no pod (or probe pod) is made, with
+  `backend.runtime_unavailable`, never one with a value of zeros. A value
+  that is empty, shorter than 32 hexadecimal digits or not hexadecimal is
+  never accepted as bound or as an earlier agent's. A difference between
+  the admitted pod and the planned one no longer shows the value.
 
 ### The `kubernetes` kind: the API from a Hub outside the cluster (stage 6, 6.4-B; in progress)
 
