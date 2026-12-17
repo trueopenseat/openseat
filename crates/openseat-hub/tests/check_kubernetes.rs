@@ -431,6 +431,8 @@ struct Outside {
     admin: bool,
     /// What the content namespace's `openseat.io/hub-account` names.
     annotated: &'static str,
+    /// Whether the entry names the cluster's name service (`name_service`).
+    name_service: bool,
 }
 
 impl Default for Outside {
@@ -440,6 +442,7 @@ impl Default for Outside {
             clock: 0,
             admin: false,
             annotated: HUB_ACCOUNT,
+            name_service: true,
         }
     }
 }
@@ -514,7 +517,13 @@ fn token_for(life: Duration) -> String {
 
 /// The configuration of a Hub outside the cluster of `api`, with its
 /// keys: the authority and a token that ends `life` from now.
-fn outside_config(dir: &Path, authority: &str, api: &Api, life: Duration) -> HubConfig {
+fn outside_config(
+    dir: &Path,
+    authority: &str,
+    api: &Api,
+    life: Duration,
+    name_service: bool,
+) -> HubConfig {
     use std::os::unix::fs::PermissionsExt;
     let keys = dir.join("keys");
     std::fs::create_dir_all(&keys).unwrap();
@@ -527,6 +536,7 @@ fn outside_config(dir: &Path, authority: &str, api: &Api, life: Duration) -> Hub
     entry.api_server = Some(format!("https://127.0.0.1:{}", api.addr.port()));
     entry.api_ca_file = Some("kubernetes-ca.crt".into());
     entry.api_token_file = Some("kubernetes-token".into());
+    entry.name_service = name_service.then(|| "10.43.0.10".to_owned());
     config
 }
 
@@ -546,8 +556,9 @@ const OUTSIDE: &str = "the Hub outside the cluster";
 /// stand-in.
 async fn checked_outside(outside: Outside, life: Duration) -> (String, bool, Api) {
     let dir = tempfile::tempdir().unwrap();
+    let name_service = outside.name_service;
     let (authority, api) = outside_cluster(outside).await;
-    let config = outside_config(dir.path(), &authority, &api, life);
+    let config = outside_config(dir.path(), &authority, &api, life, name_service);
     database(&config).await;
     let (text, ok) = openseat_hub::check::report(&config).await;
     (text, ok, api)
@@ -743,6 +754,41 @@ async fn check_from_outside_fails_a_clock_five_seconds_off() {
     assert!(!lines.iter().any(|l| l.contains("PROBLEM")), "{lines:#?}");
 }
 
+/// [6.4-G] A Hub outside has the host's `resolv.conf`, not the pods': the
+/// control of every network attempt connects to the cluster's name service,
+/// so `check` says, as a problem, that the entry names none (the first
+/// cluster run: three protections stayed pending and every deployment was
+/// refused), and shows the address where it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_needs_the_name_service_the_pods_use() {
+    let (text, ok, _) = checked_outside(Outside::default(), MONTH).await;
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("`name_service`, 10.43.0.10:53") && !l.contains("PROBLEM")),
+        "{lines:#?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("PROBLEM")), "{lines:#?}");
+    let _ = ok;
+    let (text, ok, _) = checked_outside(
+        Outside {
+            name_service: false,
+            ..Outside::default()
+        },
+        MONTH,
+    )
+    .await;
+    assert!(!ok, "{text}");
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        lines.iter().any(|l| l.contains("PROBLEM")
+            && l.contains("no `name_service`")
+            && l.contains("`network_policy` and `peer_isolation` stay pending")),
+        "{lines:#?}"
+    );
+}
+
 /// [6.4-B] A token of another account, or of an administrator, fails
 /// `check`: another service account is not the chart's, and an
 /// administrator's credential is no service account and is allowed what
@@ -900,7 +946,7 @@ async fn check_from_outside_warns_of_a_token_near_its_end() {
 async fn backend_sweep_reaches_the_cluster_from_outside() {
     let dir = tempfile::tempdir().unwrap();
     let (authority, api) = outside_cluster(Outside::default()).await;
-    let config = outside_config(dir.path(), &authority, &api, MONTH);
+    let config = outside_config(dir.path(), &authority, &api, MONTH, true);
     database(&config).await;
     let said = openseat_hub::remote_sweep::sweep_offline(
         &config,
@@ -937,7 +983,7 @@ async fn an_offline_sweep_that_changes_things_is_refused_while_another_hub_holds
     use openseat_hub::remote_sweep::{Unknown, sweep_offline};
     let dir = tempfile::tempdir().unwrap();
     let (authority, api) = outside_cluster(Outside::default()).await;
-    let config = outside_config(dir.path(), &authority, &api, MONTH);
+    let config = outside_config(dir.path(), &authority, &api, MONTH, true);
     database(&config).await;
     let layout = openseat_hub::config::layout(&config);
     let held = HubLock::take(

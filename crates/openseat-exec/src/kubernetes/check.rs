@@ -588,10 +588,23 @@ async fn outside(examiner: &Examiner, entry: &Entry<'_>) -> Option<ReportSection
             "the API's clock could not be compared with the Hub's: {why}"
         )),
     }
+    match entry.settings.and_then(|s| s.name_service) {
+        Some(address) => s.shown(format!(
+            "the cluster's name service as the pods use it is the entry's `name_service`, {address}: \
+             the probe pods' control connects to it (a Hub outside has the host's `resolv.conf`, \
+             not the pods')"
+        )),
+        None => s.problem(
+            "the entry has no `name_service`: a Hub outside the cluster cannot read the pods' \
+             `resolv.conf`, so the probes' control (a pod with the network connects to the \
+             cluster's name service) cannot be made, and `network_policy` and `peer_isolation` \
+             stay pending, which refuses every deployment. Set `name_service` to the address of \
+             the cluster's name service (`kubectl -n kube-system get service kube-dns`)",
+        ),
+    }
     s.not_probed(
-        "the way to the agents, the Hub's own mount of the volume and the lock on it are \
-         examined from a later release (pieces 6.4-C to 6.4-E of stage 6); the operator's \
-         fencing of an earlier Hub host cannot be checked (C97)",
+        "the way to the agents is the direct route; the relay is not built (piece 6.4-E of \
+         stage 6). The operator's fencing of an earlier Hub host cannot be checked (C97)",
     );
     Some(s)
 }

@@ -1098,6 +1098,15 @@ pub struct BackendConfig {
     /// `current-context`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_context: Option<String>,
+    /// A Hub outside the cluster only (stage 6, piece 6.4-G): the address
+    /// of the cluster's name service as the pods use it (the first
+    /// `nameserver` of a pod's `resolv.conf`; `kubectl -n kube-system get
+    /// service kube-dns`), port 53. A Hub inside reads its own pod's
+    /// `resolv.conf`; a Hub outside has the host's, which is not the
+    /// pods', so the probes' control (a pod with the network connects to
+    /// the name service) cannot be made without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_service: Option<String>,
 }
 
 /// How a Hub outside the cluster reaches the API of a `kubernetes` entry
@@ -1121,6 +1130,33 @@ pub struct KubernetesApi {
     pub port: u16,
     pub ca_file: PathBuf,
     pub token_file: PathBuf,
+}
+
+/// The address of the cluster's name service of a Hub outside (piece
+/// 6.4-G): an IP address a pod could connect to.
+pub fn parse_name_service(text: &str) -> Result<std::net::IpAddr, String> {
+    let address: std::net::IpAddr = text.parse().map_err(|_| {
+        format!(
+            "`{}` must be the address of the cluster's name service as the pods use it \
+             (an IP address, with no port: port 53 is used)",
+            text.escape_default()
+        )
+    })?;
+    let unreachable = match address {
+        std::net::IpAddr::V4(a) => {
+            a.is_unspecified() || a.is_loopback() || a.is_broadcast() || a.is_multicast()
+        }
+        std::net::IpAddr::V6(a) => a.is_unspecified() || a.is_loopback() || a.is_multicast()
+            || a.to_ipv4_mapped().is_some(),
+    };
+    if unreachable {
+        return Err(format!(
+            "`{address}` is no address a pod could reach a name service at: not the unspecified, \
+             loopback, broadcast or multicast address, and no IPv4-mapped address (name the \
+             IPv4 address)"
+        ));
+    }
+    Ok(address)
 }
 
 /// The host and the port of an `api_server`: `https://`, a name or an
@@ -1231,6 +1267,7 @@ impl BackendConfig {
             api_token_file: None,
             api_kubeconfig: None,
             api_context: None,
+            name_service: None,
         }
     }
 
@@ -1261,6 +1298,13 @@ impl BackendConfig {
             ca_file: keys_dir.join(self.api_ca_file.as_ref()?),
             token_file: keys_dir.join(self.api_token_file.as_ref()?),
         })
+    }
+
+    /// The cluster's name service of a Hub outside (piece 6.4-G), on port
+    /// 53; `None` where the entry names none (or the check refuses it).
+    pub fn kubernetes_name_service(&self) -> Option<std::net::SocketAddr> {
+        let address = parse_name_service(self.name_service.as_deref()?).ok()?;
+        Some(std::net::SocketAddr::new(address, 53))
     }
 
     /// The AppArmor profile of a `kubernetes` entry, its own or the
@@ -1304,6 +1348,7 @@ impl BackendConfig {
             ("api_token_file", self.api_token_file.is_some()),
             ("api_kubeconfig", self.api_kubeconfig.is_some()),
             ("api_context", self.api_context.is_some()),
+            ("name_service", self.name_service.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, given)| given.then_some(key))
@@ -4550,6 +4595,15 @@ impl HubConfig {
     /// files only with `api_server`, both required with it, under the keys
     /// directory.
     fn validate_kubernetes_api(backend: &BackendConfig, key: &str) -> Check {
+        if let Some(service) = &backend.name_service {
+            ensure(
+                backend.api_outside(),
+                &format!("{key}.name_service"),
+                "is only for a Hub outside the cluster (`api_server` or `api_kubeconfig`): a Hub \
+                 inside reads the name service from its own pod's `resolv.conf`; remove it",
+            )?;
+            rule(&format!("{key}.name_service"), parse_name_service(service).map(drop))?;
+        }
         if let Some(kubeconfig) = &backend.api_kubeconfig {
             return Self::validate_kubernetes_kubeconfig(backend, key, kubeconfig);
         }
@@ -5167,6 +5221,7 @@ static FALLBACK_BACKEND: BackendConfig = BackendConfig {
     api_token_file: None,
     api_kubeconfig: None,
     api_context: None,
+    name_service: None,
 };
 
 impl From<&HubConfig> for OperatorLimits {
@@ -7901,6 +7956,69 @@ path = "/usr/bin/python3.12"
             "every `kubernetes` backend",
         );
         HubConfig::parse(&format!("{second}{outside}\n")).unwrap();
+    }
+
+    /// [6.4-G] A Hub outside names the cluster's name service as the pods
+    /// use it: its own `resolv.conf` is the host's. An IP address a pod
+    /// could reach; only on a Hub outside, by either way to the API.
+    #[test]
+    fn a_hub_outside_names_the_clusters_name_service() {
+        let by_token = "api_server = \"https://192.0.2.20:6443\"\napi_ca_file = \"ca\"\n\
+                        api_token_file = \"t\"";
+        let config = HubConfig::parse(&kubernetes_alone(&kubernetes(&format!(
+            "{by_token}\nname_service = \"10.43.0.10\""
+        ))))
+        .unwrap();
+        let entry = config.backend("k8s").unwrap();
+        assert_eq!(
+            entry.kubernetes_name_service(),
+            Some("10.43.0.10:53".parse().unwrap())
+        );
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+        // By a kubeconfig, and of version 6.
+        let by_file = HubConfig::parse(&kubernetes_alone(&kubernetes(
+            "api_kubeconfig = \"kubeconfig\"\nname_service = \"fd00:10:43::a\"",
+        )))
+        .unwrap();
+        assert_eq!(
+            by_file.backend("k8s").unwrap().kubernetes_name_service(),
+            Some("[fd00:10:43::a]:53".parse().unwrap())
+        );
+        // The link-local address of a node-local cache is a name service.
+        let local = HubConfig::parse(&kubernetes_alone(&kubernetes(&format!(
+            "{by_token}\nname_service = \"169.254.20.10\""
+        ))))
+        .unwrap();
+        assert_eq!(
+            local.backend("k8s").unwrap().kubernetes_name_service(),
+            Some("169.254.20.10:53".parse().unwrap())
+        );
+        // Unset: none, for either kind of Hub.
+        let none = HubConfig::parse(&kubernetes_alone(&kubernetes(by_token))).unwrap();
+        assert_eq!(none.backend("k8s").unwrap().kubernetes_name_service(), None);
+        // A Hub inside has its pod's `resolv.conf` and names nothing.
+        refused(
+            &kubernetes("name_service = \"10.43.0.10\""),
+            "backends[k8s].name_service",
+            "only for a Hub outside",
+        );
+        for bad in [
+            "kube-dns.kube-system",
+            "10.43.0.10:53",
+            "",
+            "0.0.0.0",
+            "127.0.0.53",
+            "::1",
+            "224.0.0.1",
+            "::ffff:10.43.0.10",
+        ] {
+            refused(
+                &kubernetes(&format!("{by_token}\nname_service = \"{bad}\"")),
+                "backends[k8s].name_service",
+                "name service",
+            );
+        }
     }
 
     /// [6.4-I] A Hub outside may name a kubeconfig in place of the three
