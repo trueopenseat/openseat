@@ -2351,7 +2351,8 @@ and [fencing the old host](#fencing-the-old-host) is yours.
        runAsNonRoot: true
        runAsUser: 10001
        runAsGroup: 10001
-       fsGroup: 10001
+       fsGroup: <content.volumeGroup>
+       fsGroupChangePolicy: OnRootMismatch
        seccompProfile: {type: RuntimeDefault}
      containers:
        - name: copy
@@ -2369,6 +2370,14 @@ and [fencing the old host](#fencing-the-old-host) is yours.
            claimName: state-<fullname>-0
    ```
 
+   Give the pod the Hub's own `fsGroup`, the chart's `content.volumeGroup`,
+   with `fsGroupChangePolicy: OnRootMismatch`, as the Hub's pod has. The
+   kubelet re-modes everything on the claim when a pod starts with a group
+   that is not the volume's root's, the keys directory and its files included
+   (mode 2770 and 0660), and a Hub refuses keys that its group can use. With any other `fsGroup` the Hub's pod then does it at its next
+   start. Whatever the pod did, `chmod 700 /state/keys; chmod 600 /state/keys/*`
+   in it after a copy in, with the Hub's pod down.
+
    Copy out with `kubectl -n <release-namespace> exec state-copy -- tar -C /state -cf - . | tar -C <the host's state directory> -xf -`
    (the keys' modes are kept; check them on the host), then retire the copy
    with `kubectl -n <release-namespace> exec state-copy -- mv /state/hub.db /state/hub.db.retired-<date>`
@@ -2376,7 +2385,17 @@ and [fencing the old host](#fencing-the-old-host) is yours.
    when the Hub stopped uncleanly: copy and retire all that are there; list
    the directory first). Delete the pod when done.
 
-4. Mount the export on the host at `server.data_dir` ([above](#the-hubs-host-and-the-shared-volume)),
+4. **The host's Hub runs as the user id the Hub inside ran as**
+   (`hub.runAsUser`, default 10001): the files the Hub made on the volume
+   are its own, mode 0600 or 0640 (`installation_id`, `clean_stop.*`, the
+   claims of build user ids), and any other user, even one of the volume's
+   group, can neither read nor write them (the Hub then finds no free
+   `build_uids` and starts nothing). A root-squashed export refuses a
+   `chown`, so make the host's account with that number (with the volume's
+   group as a supplementary group), or set `hub.runAsUser` to the host
+   account's number before the Hub inside first starts. The state directory
+   copied out belongs to that account too.
+   Mount the export on the host at `server.data_dir` ([above](#the-hubs-host-and-the-shared-volume)),
    write the host's `hub.toml` with `api_server` and the route, make the token,
    and upgrade the chart with `outside.enabled: true`
    (`openseat-hub kubernetes outside-values` makes the values).
