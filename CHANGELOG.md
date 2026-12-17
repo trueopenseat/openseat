@@ -30,10 +30,10 @@ See the status and the known limitations in the [README](./README.md).
   before the upgrade: every pod made now is recorded as one whose agent
   must bind (`binds`, in the row's record of what was sent), and an agent
   without the binding is refused for it. A Hub outside the cluster
-  refuses every such agent; the switch that says a Hub is outside
-  (`RemoteConfig::outside`) is set by the configuration of a Hub outside,
-  which is not in this release yet. The refusal deletes the pod with the
-  new code `backend.agent_unbound`; `check`'s probe pods name it too.
+  refuses every such agent: an entry with `api_server` (6.4-B) is
+  reached from outside, and the Hub then refuses an agent without the
+  binding for every pod. The refusal deletes the pod with the new code
+  `backend.agent_unbound`; `check`'s probe pods name it too.
 
 ### The `kubernetes` kind: the API from a Hub outside the cluster (stage 6, 6.4-B; in progress)
 
@@ -72,10 +72,10 @@ See the status and the known limitations in the [README](./README.md).
   its environment holds.
 - A Hub outside records no pod and reads none of the Hub's pods, as a
   stated case.
-- Not yet: the binding of first contact, the lock, the relay and the
-  chart's install for a Hub outside (6.4-C to 6.4-F). A Hub outside is not
-  a supported installation yet (docs/kubernetes.md, "A Hub outside the
-  cluster").
+- Not yet: the lock, the relay and the chart's install for a Hub outside
+  (6.4-D to 6.4-F); the binding of first contact is 6.4-C, above. A Hub
+  outside is not a supported installation yet (docs/kubernetes.md, "A Hub
+  outside the cluster").
 
 ### The `kubernetes` kind: one pod on the Hub's SQLite file (stage 6, C81)
 

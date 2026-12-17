@@ -1757,9 +1757,9 @@ carries the value itself (`openseat:nonce:<value>`) and no binding. The
 Hub recognises one in the certificate check, before it sends anything,
 and:
 
-*   **from outside the cluster** refuses it, whatever its pod's age, also
-    once its fingerprint is pinned: the pod is deleted and the instance
-    ends with `backend.agent_unbound`;
+*   **from outside the cluster** (an entry with `api_server`) refuses it,
+    whatever its pod's age, also once its fingerprint is pinned: the pod
+    is deleted and the instance ends with `backend.agent_unbound`;
 *   **inside the cluster** accepts it only for a pod made by a Hub of an
     earlier release, so that pods that run across the Hub's upgrade are
     adopted. Each pod this release makes is recorded as one whose agent
@@ -1769,11 +1769,6 @@ and:
 
 Set `agent_image` to an image of this release or later before the Hub
 makes new pods; pods made before keep running until they end.
-
-Not yet covered: the Hub does not read whether it runs outside the
-cluster from its configuration in this release; the key that says so
-(`api_server`) and the rule above come together when a Hub outside the
-cluster is supported.
 
 ### The agent's authority while the Hub runs
 
@@ -1785,11 +1780,13 @@ stopped. A running Hub reads the authority once, at its start.
 **Status: in progress, until piece 6.4-G of stage 6 has run it on a
 cluster.** This section grows with the pieces of §10 of the design. What
 is built so far (piece 6.4-B) is the Hub's way to the API from an ordinary
-host, `check` from there, and `backend sweep` from there. Not built yet:
-the binding of an agent's certificate to its one-time value (6.4-C), the
-lock on the shared volume and its checks of the Hub's own mount (6.4-D),
-the relay (6.4-E) and the chart's install without a Hub (6.4-F). Until
-they are, a Hub outside is not a supported installation.
+host, `check` from there, and `backend sweep` from there; piece 6.4-C
+binds an agent's certificate to its one-time value, and a Hub outside
+refuses an agent without the binding
+([above](#the-agents-first-certificate-bound-to-its-one-time-value)). Not
+built yet: the lock on the shared volume and its checks of the Hub's own
+mount (6.4-D), the relay (6.4-E) and the chart's install without a Hub
+(6.4-F). Until they are, a Hub outside is not a supported installation.
 
 ### How the Hub reaches the API
 
