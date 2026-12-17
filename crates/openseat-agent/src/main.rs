@@ -2,14 +2,17 @@
 //!
 //! ```text
 //! openseat-agent --instance <id> --nonce <value> --installation <id> --authority <pem>... ...
+//! openseat-agent relay --config-dir <dir> [--listen <address:port>] [--agent-port <port>]
 //! openseat-agent [--launcher-source <path>] --copy-launcher <destination>
 //! openseat-agent --maintain empty <dir> | finish-environment <dir> <limits...> [<name>...]
 //! ```
 //!
-//! The second form is what the pod's first container runs: it copies the
-//! launcher from the agent's image into the pod's shared directory and
-//! ends (`openseat_agent::copy`). The third is the command of a
-//! maintenance pod's application container (`openseat_agent::maintain`).
+//! The second form is the relay of a Hub outside the cluster
+//! (`openseat_agent::hub_relay`, C87): a Deployment in the Hub's namespace
+//! runs the same image with it. The third is what the pod's first container
+//! runs: it copies the launcher from the agent's image into the pod's shared
+//! directory and ends (`openseat_agent::copy`). The fourth is the command of
+//! a maintenance pod's application container (`openseat_agent::maintain`).
 
 use clap::Parser;
 use openseat_agent::{AgentConfig, make_not_dumpable, start};
@@ -76,6 +79,11 @@ async fn main() -> ExitCode {
     // A maintenance pod's command: one piece of work on one directory.
     if openseat_agent::maintain::is_maintain_request(&words) {
         return ExitCode::from(openseat_agent::maintain::run(&words));
+    }
+    // The relay of a Hub outside the cluster (C87, piece 6.4-E): the same
+    // image, a third mode. Only the first argument chooses it.
+    if openseat_agent::hub_relay::is_relay_request(&words) {
+        return ExitCode::from(openseat_agent::hub_relay::run(&words).await);
     }
     let a = Args::parse();
     let mut cfg = AgentConfig::new(&a.instance, &a.nonce, &a.installation, a.authorities);

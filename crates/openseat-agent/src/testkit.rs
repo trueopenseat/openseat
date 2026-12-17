@@ -86,6 +86,13 @@ pub struct HubIdentity {
     pub member: String,
 }
 
+impl HubIdentity {
+    /// The certificate's key, for a TLS configuration of the tests'.
+    pub fn private_key(&self) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.clone()))
+    }
+}
+
 fn uri(s: &str) -> SanType {
     SanType::URI(Ia5String::try_from(s.to_owned()).expect("an IA5 string"))
 }

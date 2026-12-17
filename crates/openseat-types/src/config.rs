@@ -1107,6 +1107,82 @@ pub struct BackendConfig {
     /// the name service) cannot be made without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_service: Option<String>,
+    /// A Hub outside the cluster only (stage 6, §10.2, C85, piece 6.4-E):
+    /// how the Hub reaches the agents. `direct` (the default): it dials the
+    /// pod's address, which the operator's network routes to its host.
+    /// `relay`: it dials the relay in the cluster (`relay_address`), which
+    /// joins its connection to the pod's agent; the agent's TLS, its
+    /// certificate and its epoch pass through unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_route: Option<AgentRoute>,
+    /// With `agent_route = "relay"`: the relay's exposed address, an IP
+    /// address and a port (`<address>:<port>`, an IPv6 address in
+    /// brackets). No name is resolved. Required with `relay`, refused
+    /// without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_address: Option<String>,
+    /// With `agent_route = "relay"`: the wait for the relay's answer to
+    /// `open`, the connection to the agent included. Default
+    /// [`KUBERNETES_RELAY_CONNECT_TIMEOUT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_connect_timeout: Option<Duration>,
+}
+
+/// The way a Hub outside the cluster reaches the agents (stage 6, C85).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRoute {
+    /// The pod's address, routed to the Hub's host by the operator.
+    #[default]
+    Direct,
+    /// Through the relay (C87).
+    Relay,
+}
+
+impl std::fmt::Display for AgentRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AgentRoute::Direct => "direct",
+            AgentRoute::Relay => "relay",
+        })
+    }
+}
+
+/// The wait for the relay's answer to `open` by default (C87): the
+/// connection to the pod's agent is made within it.
+pub const KUBERNETES_RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most `relay_connect_timeout` may be.
+pub const KUBERNETES_RELAY_CONNECT_TIMEOUT_MAX: Duration = Duration::from_secs(120);
+
+/// How a Hub outside reaches the agents through the relay (C87): the
+/// relay's address and the wait for its answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KubernetesRelay {
+    pub address: std::net::SocketAddr,
+    pub connect_timeout: Duration,
+}
+
+/// The address of the relay's exposed endpoint: an IP address and a port.
+pub fn parse_relay_address(text: &str) -> Result<std::net::SocketAddr, String> {
+    let bad = || {
+        format!(
+            "`{}` must be the relay's exposed address as an IP address and a port,              `<address>:<port>` (an IPv6 address in brackets); no name is resolved",
+            text.escape_default()
+        )
+    };
+    let address: std::net::SocketAddr = text.parse().map_err(|_| bad())?;
+    if address.port() == 0 {
+        return Err(bad());
+    }
+    let ip = address.ip();
+    let unusable = ip.is_unspecified() || ip.is_multicast();
+    if unusable {
+        return Err(format!(
+            "`{address}` is no relay's exposed address a connection can be made to: not the unspecified or a multicast address"
+        ));
+    }
+    Ok(address)
 }
 
 /// How a Hub outside the cluster reaches the API of a `kubernetes` entry
@@ -1272,6 +1348,9 @@ impl BackendConfig {
             api_kubeconfig: None,
             api_context: None,
             name_service: None,
+            agent_route: None,
+            relay_address: None,
+            relay_connect_timeout: None,
         }
     }
 
@@ -1309,6 +1388,26 @@ impl BackendConfig {
     pub fn kubernetes_name_service(&self) -> Option<std::net::SocketAddr> {
         let address = parse_name_service(self.name_service.as_deref()?).ok()?;
         Some(std::net::SocketAddr::new(address, 53))
+    }
+
+    /// The way a Hub outside reaches the agents of this entry (C85): its
+    /// own `agent_route`, or `direct`.
+    pub fn kubernetes_agent_route(&self) -> AgentRoute {
+        self.agent_route.unwrap_or_default()
+    }
+
+    /// The relay of an entry with `agent_route = "relay"`; `None` for
+    /// `direct`, or where the entry's check refuses the address.
+    pub fn kubernetes_relay(&self) -> Option<KubernetesRelay> {
+        if self.kubernetes_agent_route() != AgentRoute::Relay {
+            return None;
+        }
+        Some(KubernetesRelay {
+            address: parse_relay_address(self.relay_address.as_deref()?).ok()?,
+            connect_timeout: self
+                .relay_connect_timeout
+                .unwrap_or(KUBERNETES_RELAY_CONNECT_TIMEOUT),
+        })
     }
 
     /// The AppArmor profile of a `kubernetes` entry, its own or the
@@ -1353,6 +1452,12 @@ impl BackendConfig {
             ("api_kubeconfig", self.api_kubeconfig.is_some()),
             ("api_context", self.api_context.is_some()),
             ("name_service", self.name_service.is_some()),
+            ("agent_route", self.agent_route.is_some()),
+            ("relay_address", self.relay_address.is_some()),
+            (
+                "relay_connect_timeout",
+                self.relay_connect_timeout.is_some(),
+            ),
         ]
         .into_iter()
         .filter_map(|(key, given)| given.then_some(key))
@@ -4599,6 +4704,7 @@ impl HubConfig {
     /// files only with `api_server`, both required with it, under the keys
     /// directory.
     fn validate_kubernetes_api(backend: &BackendConfig, key: &str) -> Check {
+        Self::validate_kubernetes_route(backend, key)?;
         if let Some(service) = &backend.name_service {
             ensure(
                 backend.api_outside(),
@@ -4651,6 +4757,62 @@ impl HubConfig {
                     "`{}` must be a file under the keys directory (`server.keys_dir`), named relative to it and without `..`",
                     file.display()
                 ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// How a Hub outside reaches the agents (stage 6, C85, C87, piece
+    /// 6.4-E): the keys are for a Hub outside only; `relay` needs the
+    /// relay's address and `direct` and the address do not go together.
+    fn validate_kubernetes_route(backend: &BackendConfig, key: &str) -> Check {
+        let given = [
+            ("agent_route", backend.agent_route.is_some()),
+            ("relay_address", backend.relay_address.is_some()),
+            (
+                "relay_connect_timeout",
+                backend.relay_connect_timeout.is_some(),
+            ),
+        ];
+        for (field, set) in given {
+            ensure(
+                !set || backend.api_outside(),
+                &format!("{key}.{field}"),
+                "is only for a Hub outside the cluster (`api_server` or `api_kubeconfig`): a Hub \
+                 inside dials the pods' addresses itself; remove it",
+            )?;
+        }
+        let route = backend.kubernetes_agent_route();
+        if route == AgentRoute::Relay {
+            let Some(address) = &backend.relay_address else {
+                return Err(fail(
+                    &format!("{key}.relay_address"),
+                    "is required with `agent_route = \"relay\"`: the relay's exposed address, \
+                     `<address>:<port>`"
+                        .to_owned(),
+                ));
+            };
+            rule(
+                &format!("{key}.relay_address"),
+                parse_relay_address(address).map(drop),
+            )?;
+        } else {
+            ensure(
+                backend.relay_address.is_none(),
+                &format!("{key}.relay_address"),
+                "is only with `agent_route = \"relay\"`; remove it, or set the route",
+            )?;
+            ensure(
+                backend.relay_connect_timeout.is_none(),
+                &format!("{key}.relay_connect_timeout"),
+                "is only with `agent_route = \"relay\"`; remove it, or set the route",
+            )?;
+        }
+        if let Some(wait) = backend.relay_connect_timeout {
+            ensure(
+                wait.as_millis() > 0 && wait <= KUBERNETES_RELAY_CONNECT_TIMEOUT_MAX,
+                &format!("{key}.relay_connect_timeout"),
+                "must be more than 0 and at most 120s",
             )?;
         }
         Ok(())
@@ -5229,6 +5391,9 @@ static FALLBACK_BACKEND: BackendConfig = BackendConfig {
     api_kubeconfig: None,
     api_context: None,
     name_service: None,
+    agent_route: None,
+    relay_address: None,
+    relay_connect_timeout: None,
 };
 
 impl From<&HubConfig> for OperatorLimits {
@@ -8026,6 +8191,132 @@ path = "/usr/bin/python3.12"
                 "name service",
             );
         }
+    }
+
+    /// [6.4-E] A Hub outside reaches the agents `direct` (the default) or
+    /// through the relay (C85, C87): the relay's address is an IP address
+    /// and a port, required with `relay` and refused without it, and none
+    /// of the three keys is for a Hub inside.
+    #[test]
+    fn a_hub_outside_chooses_how_it_reaches_the_agents() {
+        let by_token = "api_server = \"https://192.0.2.20:6443\"\napi_ca_file = \"ca\"\n\
+                        api_token_file = \"t\"";
+        let parse = |extra: &str| {
+            HubConfig::parse(&kubernetes_alone(&kubernetes(&format!(
+                "{by_token}\n{extra}"
+            ))))
+        };
+        // The default is direct.
+        let plain = parse("").unwrap();
+        let entry = plain.backend("k8s").unwrap();
+        assert_eq!(entry.kubernetes_agent_route(), AgentRoute::Direct);
+        assert_eq!(entry.kubernetes_relay(), None);
+        let direct = parse("agent_route = \"direct\"").unwrap();
+        assert_eq!(direct.backend("k8s").unwrap().kubernetes_relay(), None);
+        // The relay, with its address and the default wait.
+        let relay = parse("agent_route = \"relay\"\nrelay_address = \"192.0.2.30:7444\"").unwrap();
+        let entry = relay.backend("k8s").unwrap();
+        assert_eq!(entry.kubernetes_agent_route(), AgentRoute::Relay);
+        assert_eq!(
+            entry.kubernetes_relay(),
+            Some(KubernetesRelay {
+                address: "192.0.2.30:7444".parse().unwrap(),
+                connect_timeout: KUBERNETES_RELAY_CONNECT_TIMEOUT,
+            })
+        );
+        let text = toml::to_string(&relay).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), relay);
+        // Its own wait, an IPv6 address, and a kubeconfig in place of the token.
+        let v6 = HubConfig::parse(&kubernetes_alone(&kubernetes(
+            "api_kubeconfig = \"kubeconfig\"\nagent_route = \"relay\"\nrelay_address = \
+             \"[2001:db8::30]:7444\"\nrelay_connect_timeout = \"30s\"",
+        )))
+        .unwrap();
+        let relay = v6.backend("k8s").unwrap().kubernetes_relay().unwrap();
+        assert_eq!(relay.address, "[2001:db8::30]:7444".parse().unwrap());
+        assert_eq!(relay.connect_timeout, Duration::from_secs(30));
+        // Loopback is allowed (a node port on the Hub's own host); a name is not.
+        parse("agent_route = \"relay\"\nrelay_address = \"127.0.0.1:30444\"").unwrap();
+        // `relay` needs its address.
+        refused(
+            &kubernetes(&format!("{by_token}\nagent_route = \"relay\"")),
+            "backends[k8s].relay_address",
+            "required with `agent_route = \"relay\"`",
+        );
+        for bad in [
+            "relay.example.com:7444",
+            "192.0.2.30",
+            "192.0.2.30:0",
+            "192.0.2.30:70000",
+            "0.0.0.0:7444",
+            "[::]:7444",
+            "224.0.0.1:7444",
+            "https://192.0.2.30:7444",
+            "",
+            "2001:db8::30:7444",
+        ] {
+            refused(
+                &kubernetes(&format!(
+                    "{by_token}\nagent_route = \"relay\"\nrelay_address = \"{bad}\""
+                )),
+                "backends[k8s].relay_address",
+                "relay's exposed address",
+            );
+        }
+        // The address and the wait mean nothing for `direct`.
+        for extra in [
+            "relay_address = \"192.0.2.30:7444\"",
+            "agent_route = \"direct\"\nrelay_address = \"192.0.2.30:7444\"",
+        ] {
+            refused(
+                &kubernetes(&format!("{by_token}\n{extra}")),
+                "backends[k8s].relay_address",
+                "only with `agent_route = \"relay\"`",
+            );
+        }
+        refused(
+            &kubernetes(&format!("{by_token}\nrelay_connect_timeout = \"5s\"")),
+            "backends[k8s].relay_connect_timeout",
+            "only with `agent_route = \"relay\"`",
+        );
+        for wait in ["0s", "121s", "10m"] {
+            refused(
+                &kubernetes(&format!(
+                    "{by_token}\nagent_route = \"relay\"\nrelay_address = \"192.0.2.30:7444\"\n\
+                     relay_connect_timeout = \"{wait}\""
+                )),
+                "backends[k8s].relay_connect_timeout",
+                "more than 0 and at most 120s",
+            );
+        }
+        // Another route is no route.
+        assert!(parse("agent_route = \"tunnel\"").is_err());
+        assert!(parse("agent_route = \"dial_out\"").is_err());
+        // A Hub inside dials the pods itself: none of the three is its.
+        for extra in [
+            "agent_route = \"direct\"",
+            "agent_route = \"relay\"\nrelay_address = \"192.0.2.30:7444\"",
+        ] {
+            refused(
+                &kubernetes(extra),
+                "backends[k8s].agent_route",
+                "only for a Hub outside",
+            );
+        }
+        refused(
+            &kubernetes("relay_address = \"192.0.2.30:7444\""),
+            "backends[k8s].relay_address",
+            "only for a Hub outside",
+        );
+        // On another kind, refused as every key of the kind is.
+        refused(
+            &format!(
+                "{MINIMAL}\n[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = \
+                 true\nagent_route = \"relay\"\n"
+            ),
+            "backends[default].agent_route",
+            "only for a backend of kind `kubernetes`",
+        );
     }
 
     /// [6.4-I] A Hub outside may name a kubeconfig in place of the three
