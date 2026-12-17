@@ -1,0 +1,220 @@
+{{- if and .Values.outside.enabled (eq (toString .Values.outside.route) "relay") }}
+{{- $o := .Values.outside }}
+{{- $r := $o.relay }}
+{{- $full := include "openseat.fullname" . }}
+# The relay of a Hub outside the cluster (stage 6, C87, piece 6.4-E): the
+# second way (`outside.route: relay`) for the Hub to reach the agents in
+# the content pods. It runs the agent's image as `openseat-agent relay`: it
+# takes one TLS connection from the Hub (a certificate of the Hub's
+# authorities and this installation, nothing else), one request to open the
+# address of a pod in `outside.podRanges`, and then copies bytes. It holds
+# no key, no state and no right in the cluster: its service account has no
+# token, and its network rule lets it be reached from `outside.hubAddresses`
+# only and reach the agent's port of the content namespace's pods only. The
+# Hub's own end-to-end TLS with each agent runs through it (it cannot
+# impersonate either side).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $full }}-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.relayMeta" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $full }}-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.relayMeta" . | nindent 4 }}
+data:
+  installation: {{ $o.installation | quote }}
+  authorities.pem: |
+    {{- $r.hubAuthorities | trim | nindent 4 }}
+  pod-ranges: |
+    {{- range $o.podRanges }}
+    {{ . }}
+    {{- end }}
+  service-ranges: |
+    {{- range $o.serviceRanges }}
+    {{ . }}
+    {{- end }}
+  node-ranges: |
+    {{- range $o.nodeRanges }}
+    {{ . }}
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $full }}-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.relayMeta" . | nindent 4 }}
+spec:
+  replicas: {{ int $r.replicas }}
+  # One replica at a time: a replaced replica ends the links through it (the
+  # Hub's connections come back by themselves), so the other keeps serving.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  selector:
+    matchLabels:
+      {{- include "openseat.relayLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "openseat.relayLabels" . | nindent 8 }}
+      annotations:
+        # A new list of authorities or ranges starts new pods (the relay
+        # reads its files once).
+        checksum/config: {{ include "openseat.relayConfigSum" . }}
+    spec:
+      serviceAccountName: {{ $full }}-relay
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ int $r.runAsUser }}
+        runAsGroup: {{ int $r.runAsUser }}
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with $r.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- with $r.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $r.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "openseat.relayLabels" . | nindent 14 }}
+      containers:
+        - name: relay
+          image: {{ .Values.content.agentImage | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - relay
+            - --config-dir
+            - /etc/openseat-relay
+            - --listen
+            - {{ printf "0.0.0.0:%d" (int .Values.network.relayPort) | quote }}
+            - --agent-port
+            - {{ int .Values.network.agentPort | quote }}
+          ports:
+            - name: relay
+              containerPort: {{ int .Values.network.relayPort }}
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: relay
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: relay
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          resources:
+            {{- toYaml $r.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/openseat-relay
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $full }}-relay
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $full }}-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.relayMeta" . | nindent 4 }}
+  {{- with $r.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $r.service.type }}
+  # Local keeps the Hub's own address as the source the relay's network rule
+  # sees (docs/kubernetes.md: a load balancer in proxy mode hides it).
+  externalTrafficPolicy: Local
+  selector:
+    {{- include "openseat.relayLabels" . | nindent 4 }}
+  ports:
+    - name: relay
+      port: {{ int .Values.network.relayPort }}
+      targetPort: relay
+      protocol: TCP
+      {{- if and (eq (toString $r.service.type) "NodePort") (gt (int $r.service.nodePort) 0) }}
+      nodePort: {{ int $r.service.nodePort }}
+      {{- end }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $full }}-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.relayMeta" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "openseat.relayLabels" . | nindent 6 }}
+---
+# The relay's own network rule: in only from the Hub's addresses, on the
+# relay's port; out only to the content namespace's pods, on the agent's
+# port (no name service: the Hub names the pod by its address).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $full }}-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "openseat.relayMeta" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "openseat.relayLabels" . | nindent 6 }}
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        {{- range (concat (include "openseat.hubAddressesV4" . | fromJsonArray) (include "openseat.hubAddressesV6" . | fromJsonArray)) }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ int .Values.network.relayPort }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.content.namespace }}
+      ports:
+        - protocol: TCP
+          port: {{ int .Values.network.agentPort }}
+{{- end }}

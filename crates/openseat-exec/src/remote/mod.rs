@@ -8,5 +8,6 @@ pub mod hub_socket;
 pub mod link;
 pub mod machine;
 pub mod records;
+pub mod relay;
 pub mod rotation;
 pub mod succession;

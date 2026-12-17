@@ -242,16 +242,122 @@ fn the_entry_is_the_only_one_or_the_one_named() {
 
 /// The command reads the file it is given, and says where it is when it
 /// cannot.
-#[test]
-fn the_command_reads_the_configuration_file() {
+#[tokio::test]
+async fn the_command_reads_the_configuration_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hub.toml");
     std::fs::write(&path, config_text(OUTSIDE)).unwrap();
-    let text = print_outside_values(&path, Some("k8s"), &["192.0.2.20".to_owned()]).unwrap();
+    let text = print_outside_values(
+        &path,
+        Some("k8s"),
+        &["192.0.2.20".to_owned()],
+        RelayFacts::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(parsed(&text)["outside"]["enabled"].as_bool(), Some(true));
-    let e = print_outside_values(&dir.path().join("none.toml"), None, &[]).unwrap_err();
+    let e = print_outside_values(
+        &dir.path().join("none.toml"),
+        None,
+        &[],
+        RelayFacts::default(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         e.contains("cannot read the configuration file") && e.contains("--config"),
         "{e}"
     );
+}
+
+const RELAY: &str = "agent_route = \"relay\"\nrelay_address = \"192.0.2.30:30444\"";
+
+fn relay_values_with(facts: &RelayFacts) -> Result<String, String> {
+    let config = HubConfig::parse(&config_text(&format!("{OUTSIDE}\n{RELAY}"))).unwrap();
+    outside_values_with(&config, None, &["192.0.2.20".to_owned()], facts)
+}
+
+const PEM: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+/// [6.4-E] An entry that goes by the relay gets the relay's keys: the route,
+/// the installation, the three ranges and the authorities.
+#[test]
+fn an_entry_that_goes_by_the_relay_gets_the_relay_s_values() {
+    let facts = RelayFacts {
+        installation: Some("inst-1".to_owned()),
+        authorities: vec![PEM.to_owned()],
+        unread: Vec::new(),
+        pod_ranges: vec!["10.42.0.0/16".to_owned()],
+        service_ranges: vec!["10.43.0.0/16".to_owned()],
+        node_ranges: vec!["192.0.2.0/24".to_owned(), "198.51.100.7".to_owned()],
+    };
+    let text = relay_values_with(&facts).unwrap();
+    let y = parsed(&text);
+    let o = &y["outside"];
+    assert_eq!(o["route"].as_str(), Some("relay"));
+    assert_eq!(o["installation"].as_str(), Some("inst-1"));
+    assert_eq!(o["podRanges"][0].as_str(), Some("10.42.0.0/16"));
+    assert_eq!(o["serviceRanges"][0].as_str(), Some("10.43.0.0/16"));
+    assert_eq!(o["nodeRanges"][1].as_str(), Some("198.51.100.7"));
+    assert_eq!(o["relay"]["hubAuthorities"].as_str(), Some(PEM));
+    assert_eq!(o["hubAddresses"][0].as_str(), Some("192.0.2.20"));
+    assert!(text.contains("outside.route: relay"), "{text}");
+    // Every key it sets is one of the chart's.
+    let chart = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/kubernetes/openseat-hub/values.yaml"),
+    )
+    .unwrap();
+    let chart = parsed(&chart);
+    for (key, _) in o.as_hash().unwrap() {
+        let key = key.as_str().unwrap();
+        assert!(!chart["outside"][key].is_badvalue(), "outside.{key}");
+    }
+    assert!(!chart["outside"]["relay"]["hubAuthorities"].is_badvalue());
+}
+
+/// [6.4-E] What the Hub cannot read, or the operator did not give, is a
+/// comment that says it is required; a bad range is refused as the chart
+/// refuses it.
+#[test]
+fn what_the_relay_lacks_is_said_and_a_bad_range_is_refused() {
+    let facts = RelayFacts {
+        unread: vec!["the Hub has made no authority for its agents yet: start it once".to_owned()],
+        ..RelayFacts::default()
+    };
+    let text = relay_values_with(&facts).unwrap();
+    for key in [
+        "installation",
+        "podRanges",
+        "serviceRanges",
+        "nodeRanges",
+        "hubAuthorities",
+    ] {
+        assert!(
+            text.contains(&format!("# {key}: required")),
+            "{key}: {text}"
+        );
+    }
+    assert!(
+        text.contains("# Not read: the Hub has made no authority"),
+        "{text}"
+    );
+    let o = &parsed(&text)["outside"];
+    assert!(o["podRanges"].is_badvalue() && o["installation"].is_badvalue());
+    let bad = RelayFacts {
+        pod_ranges: vec!["10.0.0.1/8".to_owned()],
+        ..RelayFacts::default()
+    };
+    let e = relay_values_with(&bad).unwrap_err();
+    assert!(
+        e.contains("`--podRanges`") && e.contains("host bits set"),
+        "{e}"
+    );
+    // A direct entry has none of it.
+    let direct = values(OUTSIDE, &["192.0.2.20"]).unwrap();
+    assert!(
+        !direct.contains("podRanges") && !direct.contains("relay"),
+        "{direct}"
+    );
+    assert_eq!(parsed(&direct)["outside"]["route"].as_str(), Some("direct"));
 }

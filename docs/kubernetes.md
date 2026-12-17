@@ -1745,7 +1745,7 @@ makes a key at each start and a certificate that names the instance and
 carries a **binding** of the value to that key, never the value itself
 (the URI name `openseat:binding:<hex>`). Any party on the path between
 the Hub and the agent (the cluster's network, a routed network for a Hub
-outside the cluster, later a relay) sees the certificate during the
+outside the cluster, a relay) sees the certificate during the
 handshake; it learns the binding of the real agent's key, which is of no
 use with a key of its own, and cannot make a binding for its own key
 without the value.
@@ -1810,8 +1810,8 @@ refuses an agent without the binding
 the lock on the shared volume with its gate, the stand-down of a Hub that
 may hold a copy of the state, and `check`'s lines for the Hub's own mount
 (6.4-D); and the chart's content-only install for the direct route
-(6.4-F, [below](#the-charts-content-only-install)). Not built yet: the
-relay (6.4-E). Until the cluster run, a Hub outside is not a supported
+(6.4-F, [below](#the-charts-content-only-install)); and the relay, the
+second way to the agents (6.4-E, [below](#the-relay)). Until the cluster run, a Hub outside is not a supported
 installation.
 
 A Hub outside (by `api_server` or by `api_kubeconfig`) serves `kubernetes`
@@ -1981,7 +1981,153 @@ wherever it runs. It examines what it examines inside, and adds a section
   conclusive, with a warning, and does not widen the allowance.
 
 It also adds the lines of `hub.lock` and of the Hub's own mount (below).
-The way to the agents comes with its piece; `check` says so.
+The way to the agents is a section of its own ([the relay](#what-check-says-of-the-relay) for `agent_route = "relay"`).
+
+### The relay
+
+`agent_route = "relay"` (chart `outside.route: relay`, C87, piece 6.4-E) is
+the second way for a Hub outside the cluster to reach its agents. With the
+direct route the Hub's host needs a route to every pod's address; with the
+relay it needs a route to one address, the relay's Service. The relay runs
+in the Hub's namespace as the agent's image (`openseat-agent relay`), two
+replicas behind a Service, with a disruption budget of one.
+
+What a relay does, and nothing else:
+
+- It takes a TLS 1.3 connection and accepts only a Hub's member certificate:
+  signed by an authority of `outside.relay.hubAuthorities`, for
+  `clientAuth`, of this installation (`outside.installation`), not older
+  than seven days. It has the agent's limits on connections that have not
+  finished their handshake: 512 in all and 256 from one source (not the
+  agent's 16 and 4: every link of the Hub comes from its one address); the
+  oldest is closed to make room.
+- The Hub sends one request on the connection: `open` an address and port
+  with an instance id. The relay refuses a port other than the agent's, an
+  address that is loopback, link-local, unspecified, multicast or
+  broadcast, one in `outside.serviceRanges` or `outside.nodeRanges`, and
+  anything outside `outside.podRanges`. Each refusal has a code
+  (`relay.port`, `relay.address_class`, `relay.service_or_node`,
+  `relay.outside_pod_ranges`, `relay.unreachable`, `relay.bad_open`,
+  `relay.bad_target`, `relay.busy`) that the Hub shows in the error.
+- On success it answers `opened`, with the fingerprints of the Hub
+  authorities it holds, and copies bytes both ways until either side ends.
+  One TCP connection is one link. It logs one line per connection (the
+  Hub's address, the pod, the instance, the bytes each way and why it
+  ended). A frame `list` instead of `open` returns the authorities it
+  holds and opens nothing; `rotate-keys` uses it.
+
+The Hub's TLS with the agent runs **inside** those bytes: the Hub checks
+the agent's certificate, its pin and its binding of the one-time value
+(C86), and the agent checks the Hub's. The relay holds no key of either,
+so it cannot speak as the agent or as the Hub. The Hub does not
+authenticate the relay: what a hostile one can do is refuse, drop or delay
+a link. Its list of authorities in `opened` is advisory.
+
+The entry:
+
+```toml
+agent_route = "relay"                 # default "direct"
+relay_address = "192.0.2.30:30444"    # the Service as the Hub's host reaches it: an address and a port, no name
+# relay_connect_timeout = "10s"       # for the relay's answer to a request to open; at most 120s
+```
+
+The chart (`outside.enabled`, `hub.enabled: false`, and `hubAddresses` as
+for the direct route):
+
+```yaml
+outside:
+  enabled: true
+  route: relay
+  hubAddresses: ["192.0.2.20"]        # the Hub, as the relay's network rule sees it
+  installation: "..."                 # the Hub's installation id
+  podRanges: ["10.42.0.0/16"]
+  serviceRanges: ["10.43.0.0/16"]
+  nodeRanges: ["192.0.2.0/24"]
+  relay:
+    hubAuthorities: |                 # the certificates of the Hub's authorities, PEM
+      -----BEGIN CERTIFICATE-----
+      ...
+    replicas: 2
+    service: {type: NodePort}         # or LoadBalancer; externalTrafficPolicy is always Local
+```
+
+`openseat-hub kubernetes outside-values --hub-address ADDR --pod-range CIDR
+--service-range CIDR --node-range CIDR` prints these values from the entry,
+reading the installation id from the database and the authorities from the
+keys directory (what it cannot read is a comment that says so).
+
+What the chart makes for it:
+
+| Part | What it is |
+| --- | --- |
+| Deployment `<fullname>-relay` | The agent's image by digest (`content.agentImage`), `relay --config-dir ... --listen 0.0.0.0:7444 --agent-port 7443`. Restricted pod security, read-only root file system, no capabilities, `RuntimeDefault` seccomp, requests 100m and 64Mi. Two replicas, spread over nodes, replaced one at a time (`maxUnavailable: 1`, `maxSurge: 0`). A changed authority or range list restarts them. |
+| ConfigMap `<fullname>-relay` | The installation id, the authorities and the three range lists, as files. The relay refuses to start without all of them. |
+| ServiceAccount `<fullname>-relay` | No token mounted and no Role or binding: the relay asks the cluster for nothing. |
+| Service `<fullname>-relay` | `NodePort` or `LoadBalancer` on `network.relayPort` (7444), with `externalTrafficPolicy: Local`. |
+| PodDisruptionBudget | One replica may go. |
+| NetworkPolicy `<fullname>-relay` | In only from `outside.hubAddresses` on the relay's port; out only to the content namespace's pods on the agent's port. |
+| The content namespace's base rule | Admits the relay's pods (by label, in the Hub's namespace) on the agent's port **instead of** `hubAddresses`. The Hub's own addresses are still kept out of reach of open pods. |
+
+Things to know:
+
+- **The source address.** The relay's rule admits the Hub's address, so the
+  Service must keep it: `externalTrafficPolicy: Local` does on a NodePort,
+  and on a load balancer that passes the client address. A load balancer
+  that proxies the connection shows the relay its own address; then name
+  that address in `outside.hubAddresses`, and know that the rule no longer
+  selects the Hub (the Hub's certificate is what the relay accepts).
+- **Replacing a relay replica ends the links through it.** Each link is one
+  TLS connection over TCP; a rolling update ends those through the replica
+  being replaced, and the Hub reconnects on its own. A mass reconnect is
+  queued at the Hub (16 connections to the relay are opened at a time) and
+  the relay holds up to 256 handshakes pending from one source and 512 in
+  all (`--max-pending-per-source`, `--max-pending`), since every link comes
+  from the Hub's one address. A relay that holds as many connections as it
+  takes answers `relay.busy`, which the Hub reports as busy.
+- **The Hub names one address, and a NodePort has no failover.** With
+  `externalTrafficPolicy: Local` a node answers only when a relay pod runs
+  on it, so with a `NodePort` Service the second replica is no failover for
+  a `relay_address` that is one node. Use `service.type: LoadBalancer`
+  (which sends to the nodes that have a replica), or keep a replica on the
+  node the Hub targets:
+
+  ```yaml
+  outside:
+    relay:
+      nodeSelector:
+        kubernetes.io/hostname: node-1   # the node of relay_address
+  ```
+
+  `outside.relay.affinity` takes a full `affinity`, and
+  `outside.relay.imagePullSecrets` the names of Secrets in the Hub's
+  namespace to pull the agent's image with.
+- **At most four authorities** in `outside.relay.hubAuthorities` (the most
+  the Hub keeps); the chart refuses more and the relay does not start
+  with them.
+- **Rotating the agents' authority** (`rotate-keys --agent-authority`): the
+  relay lists the authorities it was started with. Step 2 asks the relay for its list
+  (no pod is opened, so no instance is needed) and is held back with an
+  error that names `outside.relay.hubAuthorities` while the relay does not
+  list the new authority or cannot be asked; add the new certificate to the value, upgrade
+  the release, and run step 2 again. `--force` goes on regardless, saying so
+  in the output. The list is advisory (the relay is not authenticated), so
+  it is a check against forgetting, not a protection.
+- **Ranges.** The pod range must be what the cluster really uses; a pod
+  outside it is unreachable by the relay and so by the Hub.
+
+#### What `check` says of the relay
+
+From outside with `agent_route = "relay"`, the section "the Hub outside the
+cluster" shows the relay's address and says the Hub's TLS with each agent
+is end to end. It asks the relay to open, and expects it to refuse, `127.0.0.1`,
+the API server's address and the name service's address on the agent's port.
+Only a refusal by the relay's own target checks (`relay.address_class`,
+`relay.service_or_node`, `relay.outside_pod_ranges`, `relay.port`) is as it
+must be; `opened`, or any other refusal (`relay.unreachable`, `relay.busy`),
+is a problem. The check pods are reached through the
+relay: where a pod cannot be reached through it, that is a problem. The
+source address the relay's rule sees on a load balancer cannot be seen from
+the Hub and is said as not verified.
 
 ### The Hub's own mount of the shared volume
 
@@ -2147,7 +2293,7 @@ hub:
   enabled: false
 outside:
   enabled: true
-  route: direct          # the only route built; "relay" is refused (piece 6.4-E)
+  route: direct          # or relay, see "The relay" below
   hubAddresses:          # the Hub as the pods' network sees it
     - 192.0.2.20
     - 198.51.100.0/28
@@ -2994,7 +3140,8 @@ of the script.
 
 `tests/cluster/kubernetes/chart-outside-tests.sh` shows what the content-only
 install for a Hub outside the cluster renders and refuses (a Hub's workload
-beside it, no addresses, the relay route that is not built, an address that
+beside it, no addresses, an unknown route, the relay without its authorities,
+installation or ranges, relay values beside the direct route, an address that
 is none), that the base rule admits the Hub's addresses on the agent's port
 and nothing else, that open pods may not reach them, that the account has the
 content Role and no Role on a Hub's own pod, and that only the content volume

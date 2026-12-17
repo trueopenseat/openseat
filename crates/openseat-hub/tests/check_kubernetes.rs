@@ -566,6 +566,50 @@ async fn checked_outside(outside: Outside, life: Duration) -> (String, bool, Api
 
 const MONTH: Duration = Duration::from_secs(30 * 86_400);
 
+/// [6.4-E] `check` from outside names the way to the agents: the direct
+/// route in words, and with `agent_route = "relay"` the relay's address,
+/// and as problems that it cannot be asked (here nothing listens) and that
+/// no probe pod's agent was reached through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_names_the_way_to_the_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let (authority, api) = outside_cluster(Outside::default()).await;
+    let mut config = outside_config(dir.path(), &authority, &api, MONTH, true);
+    database(&config).await;
+    let (text, _) = openseat_hub::check::report(&config).await;
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("the direct route (`agent_route = \"direct\"`)")),
+        "{lines:#?}"
+    );
+    let entry = config.backends.first_mut().unwrap();
+    entry.agent_route = Some(openseat_types::config::AgentRoute::Relay);
+    entry.relay_address = Some("127.0.0.1:1".to_owned());
+    entry.relay_connect_timeout = Some("2s".parse().unwrap());
+    let (text, ok) = openseat_hub::check::report(&config).await;
+    assert!(!ok, "{text}");
+    let lines = section(&text, OUTSIDE);
+    assert!(
+        lines.iter().any(
+            |l| l.contains("the relay (`agent_route = \"relay\"`) at 127.0.0.1:1")
+                && l.contains("end to end")
+        ),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("PROBLEM") && l.contains("the relay could not be asked to open")),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("the direct route")),
+        "{lines:#?}"
+    );
+}
+
 /// [6.4-B] `check` on a Hub outside the cluster (C84) reaches the API by
 /// the entry's keys wherever it runs, not as a pod: it examines the
 /// backend as inside, and adds who the token is for (the chart's account,
