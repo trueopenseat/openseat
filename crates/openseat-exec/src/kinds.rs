@@ -115,6 +115,35 @@ pub fn helper_socket(
         .then(|| prefix.helper_socket())
 }
 
+/// Whether every one of `kinds` makes the sockets of the runtime
+/// directory only inside its pods, and there is one: the kind
+/// `kubernetes` puts an application's socket in its pod's shared
+/// directory on the volume, made and used by the processes of that one
+/// pod, and the Hub itself makes none there (its Hub sockets are relayed
+/// by the agents). Such a socket is of one machine even on a network
+/// file system, so the check of the data directory `sockets` does not
+/// apply (cluster run of 6.3-A).
+pub fn sockets_only_in_pods(kinds: impl IntoIterator<Item = BackendKind>) -> bool {
+    let mut any = false;
+    for kind in kinds {
+        if !makes_sockets_in_pods(kind) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+fn makes_sockets_in_pods(kind: BackendKind) -> bool {
+    match kind {
+        BackendKind::Kubernetes => true,
+        // The Hub connects to the sockets these make on its own machine.
+        BackendKind::Systemd | BackendKind::Process | BackendKind::Podman => false,
+        #[cfg(feature = "test-kind")]
+        BackendKind::Test => false,
+    }
+}
+
 fn served_by_helper(kind: BackendKind) -> bool {
     match kind {
         BackendKind::Systemd => true,
@@ -572,6 +601,26 @@ mod tests {
         BackendKind::Process,
         BackendKind::Podman,
     ];
+
+    /// The cluster run of 6.3-A: a Hub whose backends are all of the kind
+    /// `kubernetes` makes the sockets of its runtime directory only in
+    /// pods, each used by the processes of one pod.
+    #[test]
+    fn only_kubernetes_makes_its_sockets_inside_pods() {
+        assert!(sockets_only_in_pods([BackendKind::Kubernetes]));
+        assert!(sockets_only_in_pods([
+            BackendKind::Kubernetes,
+            BackendKind::Kubernetes
+        ]));
+        for other in OTHER_KINDS {
+            assert!(!sockets_only_in_pods([other]), "{other:?}");
+            assert!(
+                !sockets_only_in_pods([BackendKind::Kubernetes, other]),
+                "{other:?}"
+            );
+        }
+        assert!(!sockets_only_in_pods([]));
+    }
 
     #[test]
     fn remote_tcp_and_volume_are_refused_by_name_for_every_kind_but_kubernetes() {

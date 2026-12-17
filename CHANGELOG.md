@@ -50,6 +50,45 @@ See the status and the known limitations in the [README](./README.md).
   a supported installation yet (docs/kubernetes.md, "A Hub outside the
   cluster").
 
+### The `kubernetes` kind: what the cluster run of 6.3-A, 6.3-B and 6.3-C found
+
+- **The chart's Hub on PostgreSQL started.** The check of the data
+  directory `sockets` refused it on the NFS volume, and on PostgreSQL a
+  refused check stops the start: no replica could run on the database
+  that several replicas need. A Hub whose backends are all of the kind
+  `kubernetes` makes those sockets only inside pods, one pod each, and is
+  no longer refused for them; `check` says nothing of them either.
+- **The Hub starts with its keys from a secret.** With
+  `hub.keys.existingSecret` the Hub refused its keys and stopped: the
+  kubelet mounts a secret as a directory that others can write to, whose
+  files are symbolic links its group can read. An init container now copies
+  the keys, as the Hub's user, into a directory of mode 0700 in memory,
+  which is `server.keys_dir`; the Hub's container never mounts the secret.
+- **A replica no longer removes the environment another replica builds.**
+  Every replica's housekeeping put right each note of a build that no
+  call of its own held, so it took another replica's build under way for
+  one that was cut off: the cluster run saw an environment removed just
+  after it was built, and the instance's start failed (`bin/uvicorn`:
+  ENOENT). A note now names the Hub process that wrote it, its member,
+  and when. The note of another process is put right at once when its
+  member is gone (a restarted Hub's earlier process), and otherwise only
+  once it is older, by the volume's clock (the note file's time), than a
+  build, its finishing and a maintenance pod may last; a build under way
+  writes its note again every minute. Another process takes a note over,
+  under the claims' lock, before it puts it right, and a build records
+  its environment only while its note is still its own, under the same
+  lock: a build that stood still while another process put it right
+  records nothing, and writes nothing more into its tree (its project
+  and launch scripts are written under the lock as well); a lock that
+  stays busy when the record is due is waited for within the build's
+  own time. A call that finds the record beside a live process's
+  note uses the environment. A note of an earlier release is put right
+  at once, as before. **Upgrading:** across this change, replicas are
+  not upgraded one at a time, since a replica of an earlier release
+  writes notes without a process and the others would put its builds
+  under way right; scale to one replica first (docs/kubernetes.md,
+  "Upgrading across the notes of builds with several replicas").
+
 ### The `kubernetes` kind: one pod on the Hub's SQLite file (stage 6, C81)
 
 - **BREAKING (upgrade): the chart's claim for the Hub's own volume is

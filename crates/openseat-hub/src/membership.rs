@@ -1058,6 +1058,9 @@ impl Membership {
         membership
             .shared
             .set_helper(crate::shared::helper_socket(config));
+        membership
+            .shared
+            .set_sockets_at(crate::shared::SocketsAt::of(config));
         *locked(&membership.joined_as) = Some(membership.note_case(&case, &by_pod));
         // On SQLite no heartbeat is written and nobody judges the one
         // member: nothing runs every five seconds.
@@ -1518,7 +1521,8 @@ impl Membership {
                     self.shared.set_unconfirmed(true);
                     Refusal::new(
                         ErrorCode::NodeUnconfirmed,
-                        "an administrator to confirm that the installation's spaces may run on                          several nodes (`openseat admin nodes confirm --yes`)",
+                        "an administrator to confirm that the installation's spaces may run on \
+                         several nodes (`openseat admin nodes confirm --yes`)",
                     )
                 }
                 Ok(MemberActivated::NotSeen) => {

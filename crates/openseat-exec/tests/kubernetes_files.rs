@@ -719,7 +719,7 @@ async fn an_r_renv_environment_is_restored_through_build_pods() {
 // ----- what the piece's review found (6.1-D3) ------------------------------
 
 use openseat_exec::host_pod::Faults;
-use openseat_exec::kubernetes::tasks::{Crash, PodRoom};
+use openseat_exec::kubernetes::tasks::{Crash, PausePoint, PodRoom};
 use openseat_exec::remote::cluster::pod_name;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1043,6 +1043,400 @@ async fn a_fenced_hub_changes_no_claim_of_its_successor() {
     holds.store(true, Ordering::SeqCst);
     backend.housekeeping().await.expect("housekeeping");
     assert!(!claim.exists(), "the control: a holding Hub gives it back");
+}
+
+/// Holders to which every other member is alive while the test says so.
+struct OthersAlive(Arc<std::sync::atomic::AtomicBool>);
+
+impl openseat_exec::remote::records::Holders for OthersAlive {
+    fn is_gone<'a>(&'a self, _: &'a str) -> openseat_exec::backend::BoxFuture<'a, bool> {
+        let alive = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { !alive })
+    }
+    fn holds(&self) -> bool {
+        true
+    }
+}
+
+/// [6.3-A] A build of another live Hub process is not put right by this
+/// Hub's housekeeping: two replicas share the notes of builds, and each
+/// knows only its own calls. The cluster run saw a replica remove the
+/// tree another had just built (`bin/uvicorn`: ENOENT at the instance's
+/// start). While the note is younger than a build may last, its pod, its
+/// tree, its id and its note stay, and the build ends as built. The
+/// control: a note of another process older than that is put right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_live_processs_build_is_left_alone_by_the_housekeeping() {
+    let f = fixture!();
+    let (builder, gate) = ranged(&f, |_| {});
+    // Another replica: a member of its own, to which the builder's
+    // member is alive.
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let other = f.kind_ranged_held(
+        builds(stand_in_uv(gate.path())),
+        BUILD_UIDS,
+        Arc::new(OthersAlive(alive.clone())),
+        |cfg| cfg.member_id = "the-other-replica".to_owned(),
+    );
+    other.work().set_waits(|w| w.claim_settle = Duration::ZERO);
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let spec = planned(&builder, &bundle(&f), "uv.lock");
+    let inside = gate.path().join("inside");
+    let tree = f.layout.environment(&spec.key);
+    let (built, ()) = tokio::join!(builder.prepare(spec.clone(), LogSink::discard()), async {
+        until("the build's command", || inside.exists()).await;
+        other.housekeeping().await.expect("housekeeping");
+        assert!(tree.exists(), "another process removed the tree of a build");
+        assert!(note_of(&f, &spec.key).exists());
+        assert!(claim_of(&f, BUILD_UIDS.0).exists());
+        std::fs::remove_file(gate.path().join("hold")).unwrap();
+    });
+    let built = built.expect("the build ends as built");
+    assert!(built.path.join("pyvenv.cfg").is_file());
+    other.housekeeping().await.expect("housekeeping");
+    assert!(built.path.join("pyvenv.cfg").is_file());
+    assert_nothing_is_left(&f);
+
+    // The control: a build of another process that stopped (its member
+    // gone) is put right at once, though its note is far younger than
+    // the time any build may take.
+    drop(builder);
+    let (builder, gate2) = ranged(&f, |_| {});
+    std::fs::write(gate2.path().join("hold"), b"").unwrap();
+    let inside = gate2.path().join("inside");
+    let spec = planned(&builder, &bundle(&f), "pylock.toml");
+    tokio::select! {
+        ended = builder.prepare(spec.clone(), LogSink::discard()) => {
+            panic!("the build ended: {ended:?}");
+        }
+        () = until("the build's command", || inside.exists()) => {}
+    }
+    other.housekeeping().await.expect("housekeeping");
+    assert!(
+        f.layout.environment(&spec.key).exists() && note_of(&f, &spec.key).exists(),
+        "a build of a live member was put right"
+    );
+    alive.store(false, std::sync::atomic::Ordering::SeqCst);
+    other.housekeeping().await.expect("housekeeping");
+    assert!(!f.layout.environment(&spec.key).exists());
+    assert!(!note_of(&f, &spec.key).exists());
+    drop(gate);
+}
+
+/// Starts a build of `spec` and leaves it cut off in its first command,
+/// as a Hub process that stopped there: its pod, tree, id and note stay.
+async fn cut_off(
+    backend: &KubernetesBackend,
+    spec: &openseat_exec::backend::EnvironmentSpec,
+    inside: &Path,
+) {
+    tokio::select! {
+        ended = backend.prepare(spec.clone(), LogSink::discard()) => {
+            panic!("the build ended: {ended:?}");
+        }
+        () = until("the build's command", || inside.exists()) => {}
+    }
+}
+
+/// [6.3-A] A Hub that restarted puts right at once what its earlier
+/// process's build left: that process's member is gone, so its note is
+/// of a call that ended, though it is far younger than a build may
+/// last and names another process. The next call for the key builds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_hub_puts_right_its_earlier_processs_build_at_once() {
+    let f = fixture!();
+    let (earlier, gate) = ranged(&f, |_| {});
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let inside = gate.path().join("inside");
+    let spec = planned(&earlier, &bundle(&f), "uv.lock");
+    cut_off(&earlier, &spec, &inside).await;
+    drop(earlier);
+    assert!(note_of(&f, &spec.key).exists());
+    // The restarted Hub: a process of its own, a member of its own, to
+    // which the earlier member is gone.
+    let restarted = f.kind_ranged(builds(stand_in_uv(gate.path())), BUILD_UIDS, |cfg| {
+        cfg.member_id = "the-restarted-member".to_owned();
+    });
+    std::fs::remove_file(gate.path().join("hold")).unwrap();
+    let built = tokio::time::timeout(
+        Duration::from_secs(60),
+        restarted.prepare(spec.clone(), LogSink::discard()),
+    )
+    .await
+    .expect("the build ended")
+    .expect("the earlier process's build was put right and the environment built");
+    assert!(built.path.join("pyvenv.cfg").is_file());
+    restarted.remove(&spec.key, None).await.expect("remove");
+    assert_nothing_is_left(&f);
+}
+
+/// [6.3-A] A note of an earlier release (no process, no member, no
+/// time) is put right at once, though it is far younger than a build may
+/// last: nothing in it says whose call it is. (The earlier member is
+/// gone here only so that the rows of its pods can be taken; the note
+/// no longer names it.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_note_of_an_earlier_release_is_put_right_at_once() {
+    let f = fixture!();
+    let (earlier, gate) = ranged(&f, |_| {});
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let inside = gate.path().join("inside");
+    let spec = planned(&earlier, &bundle(&f), "uv.lock");
+    cut_off(&earlier, &spec, &inside).await;
+    drop(earlier);
+    let path = note_of(&f, &spec.key);
+    let mut note: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let fields = note.as_object_mut().unwrap();
+    for name in ["process", "member", "written_at"] {
+        assert!(fields.remove(name).is_some(), "the note has no {name}");
+    }
+    std::fs::write(&path, serde_json::to_vec(&note).unwrap()).unwrap();
+    let other = f.kind_ranged_held(
+        builds(stand_in_uv(gate.path())),
+        BUILD_UIDS,
+        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )))),
+        |cfg| cfg.member_id = "the-other-replica".to_owned(),
+    );
+    other.work().set_waits(|w| w.claim_settle = Duration::ZERO);
+    other.housekeeping().await.expect("housekeeping");
+    assert!(!f.layout.environment(&spec.key).exists());
+    assert_nothing_is_left(&f);
+    drop(gate);
+}
+
+/// [6.3-A] A build of another live process that has written its record
+/// and not yet removed its leftovers: a call for the key finds the
+/// environment there, and neither it nor the housekeeping touches the
+/// other process's note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorded_build_of_another_live_process_is_used_and_left_alone() {
+    let f = fixture!();
+    let (builder, gate) = ranged(&f, |_| {});
+    let spec = planned(&builder, &bundle(&f), "uv.lock");
+    let built = builder
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .expect("built");
+    // As between its record and the removal of its leftovers.
+    let note = serde_json::json!({
+        "key": spec.key,
+        "build": "the-other-build",
+        "uid": BUILD_UIDS.1,
+        "space": spec.space_id,
+        "pods": [],
+        "process": "0123456789abcdef",
+        "member": "the-builders-member",
+        "written_at": 1,
+    });
+    let path = note_of(&f, &spec.key);
+    std::fs::write(&path, serde_json::to_vec(&note).unwrap()).unwrap();
+    let other = f.kind_ranged_held(
+        builds(stand_in_uv(gate.path())),
+        BUILD_UIDS,
+        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))),
+        |cfg| cfg.member_id = "the-other-replica".to_owned(),
+    );
+    let found = other
+        .prepare(spec.clone(), LogSink::discard())
+        .await
+        .expect("the environment is there");
+    assert!(found.reused && found.path == built.path, "{found:?}");
+    other.housekeeping().await.expect("housekeeping");
+    assert!(path.exists(), "another live process's note was put right");
+    assert!(built.path.join("pyvenv.cfg").is_file());
+    std::fs::remove_file(&path).unwrap();
+    other.remove(&spec.key, None).await.expect("remove");
+    assert_nothing_is_left(&f);
+}
+
+/// [6.3-A] A writer that stands still (a process not scheduled, a volume
+/// that stalls) past another process's limit for its note is put right
+/// by that process: its tree removed and its id given back. Once it goes
+/// on, it records nothing: the note is no longer its own, as it finds
+/// under the claims' lock where the take-over was made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_whose_note_was_put_right_while_it_stood_still_records_nothing() {
+    let f = fixture!();
+    let (builder, gate) = ranged(&f, |_| {});
+    let other = f.kind_ranged_held(
+        builds(stand_in_uv(gate.path())),
+        BUILD_UIDS,
+        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))),
+        |cfg| cfg.member_id = "the-other-replica".to_owned(),
+    );
+    other.work().set_waits(|w| {
+        w.claim_settle = Duration::ZERO;
+        w.other_note_life = Some(Duration::ZERO);
+    });
+    let pause: openseat_exec::kubernetes::tasks::Pause = Arc::new((
+        tokio::sync::Semaphore::new(0),
+        tokio::sync::Semaphore::new(0),
+    ));
+    builder
+        .work()
+        .pause_at(PausePoint::BeforeRecord, pause.clone());
+    let spec = planned(&builder, &bundle(&f), "uv.lock");
+    let tree = f.layout.environment(&spec.key);
+    let record = kept(&f).join(format!("{}.json", spec.key));
+    let (built, ()) = tokio::join!(builder.prepare(spec.clone(), LogSink::discard()), async {
+        pause.0.acquire().await.unwrap().forget();
+        other.housekeeping().await.expect("housekeeping");
+        assert!(!tree.exists(), "the stood-still build was not put right");
+        assert!(!note_of(&f, &spec.key).exists());
+        pause.1.add_permits(1);
+    });
+    let error = built.expect_err("a build whose note was put right recorded its tree");
+    assert_eq!(error.code, ErrorCode::DeployInProgress, "{error}");
+    assert!(!record.exists(), "a record of a tree that is gone");
+    assert!(!tree.exists());
+    assert_nothing_is_left(&f);
+}
+
+/// [6.3-A] A writer whose note another process took over writes nothing
+/// more into the tree: not its launch scripts, which it writes under the
+/// claims' lock only while the note is its own. The tree stays as the
+/// other process found it (here it cannot remove it yet: the pod of the
+/// writer's member, alive to it, still holds its row) until that process
+/// puts it right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_whose_note_was_taken_over_writes_no_launch_script() {
+    let f = fixture!();
+    let (builder, gate) = ranged(&f, |settings| {
+        settings.python_scripts = vec![("launch.py".to_owned(), "print()\n".to_owned())];
+    });
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let other = f.kind_ranged_held(
+        builds(stand_in_uv(gate.path())),
+        BUILD_UIDS,
+        Arc::new(OthersAlive(alive.clone())),
+        |cfg| cfg.member_id = "the-other-replica".to_owned(),
+    );
+    other.work().set_waits(|w| {
+        w.claim_settle = Duration::ZERO;
+        w.other_note_life = Some(Duration::ZERO);
+        w.gone = Duration::from_millis(600);
+    });
+    let pause: openseat_exec::kubernetes::tasks::Pause = Arc::new((
+        tokio::sync::Semaphore::new(0),
+        tokio::sync::Semaphore::new(0),
+    ));
+    builder
+        .work()
+        .pause_at(PausePoint::BeforeScripts, pause.clone());
+    let spec = planned(&builder, &bundle(&f), "uv.lock");
+    let tree = f.layout.environment(&spec.key);
+    let scripts = tree.join(openseat_exec::env::SCRIPT_DIR);
+    let (built, ()) = tokio::join!(builder.prepare(spec.clone(), LogSink::discard()), async {
+        pause.0.acquire().await.unwrap().forget();
+        other.housekeeping().await.expect("housekeeping");
+        assert!(tree.exists(), "the control: the tree is not removed yet");
+        pause.1.add_permits(1);
+    });
+    let error = built.expect_err("a build whose note was taken over ended as built");
+    assert_eq!(error.code, ErrorCode::DeployInProgress, "{error}");
+    assert!(
+        !scripts.exists(),
+        "the launch scripts were written into a tree another process took over"
+    );
+    assert!(!kept(&f).join(format!("{}.json", spec.key)).exists());
+    // The other process puts it right once the writer's member is gone.
+    alive.store(false, std::sync::atomic::Ordering::SeqCst);
+    other.housekeeping().await.expect("housekeeping");
+    assert!(!tree.exists());
+    assert_nothing_is_left(&f);
+}
+
+/// [6.3-A] The claims' lock held by another process when a finished build
+/// writes its record: the record waits for the lock (within the build's
+/// own time) rather than the build being discarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_waits_for_a_busy_claims_lock() {
+    let f = fixture!();
+    let (builder, _gate) = ranged(&f, |_| {});
+    let pause: openseat_exec::kubernetes::tasks::Pause = Arc::new((
+        tokio::sync::Semaphore::new(0),
+        tokio::sync::Semaphore::new(0),
+    ));
+    builder
+        .work()
+        .pause_at(PausePoint::BeforeRecord, pause.clone());
+    let spec = planned(&builder, &bundle(&f), "uv.lock");
+    let (built, ()) = tokio::join!(builder.prepare(spec.clone(), LogSink::discard()), async {
+        pause.0.acquire().await.unwrap().forget();
+        builder
+            .work()
+            .claims_handle()
+            .expect("the claims are made")
+            .lock_wait(Duration::from_millis(200));
+        // Another process holds the lock for longer than a give waits.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(kept(&f).join("claims.lock"))
+            .unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        pause.1.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(lock);
+    });
+    let built = built.expect("the build waited for the lock and ended as built");
+    assert!(built.path.join("pyvenv.cfg").is_file());
+    assert!(kept(&f).join(format!("{}.json", spec.key)).exists());
+    builder.remove(&spec.key, None).await.expect("remove");
+    assert_nothing_is_left(&f);
+}
+
+/// [6.3-A] A build under way writes its note again while it waits: the
+/// note is a lease, renewed, and another process whose limit is shorter
+/// than the wait leaves it alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_under_way_renews_its_note() {
+    let f = fixture!();
+    let (builder, gate) = ranged(&f, |_| {});
+    builder
+        .work()
+        .set_waits(|w| w.note_refresh = Duration::from_millis(100));
+    let other = f.kind_ranged_held(
+        builds(stand_in_uv(gate.path())),
+        BUILD_UIDS,
+        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))),
+        |cfg| cfg.member_id = "the-other-replica".to_owned(),
+    );
+    other.work().set_waits(|w| {
+        w.claim_settle = Duration::ZERO;
+        w.other_note_life = Some(Duration::from_secs(1));
+    });
+    std::fs::write(gate.path().join("hold"), b"").unwrap();
+    let inside = gate.path().join("inside");
+    let spec = planned(&builder, &bundle(&f), "uv.lock");
+    let tree = f.layout.environment(&spec.key);
+    let written_at = |f: &Fixture| -> i64 {
+        let note: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(note_of(f, &spec.key)).unwrap()).unwrap();
+        note["written_at"].as_i64().unwrap()
+    };
+    let (built, ()) = tokio::join!(builder.prepare(spec.clone(), LogSink::discard()), async {
+        until("the build's command", || inside.exists()).await;
+        let first = written_at(&f);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(written_at(&f) > first, "the note was not written again");
+        other.housekeeping().await.expect("housekeeping");
+        assert!(tree.exists(), "a renewed note was put right");
+        std::fs::remove_file(gate.path().join("hold")).unwrap();
+    });
+    let built = built.expect("the build ends as built");
+    assert!(built.path.join("pyvenv.cfg").is_file());
+    builder.remove(&spec.key, None).await.expect("remove");
+    assert_nothing_is_left(&f);
 }
 
 /// [6.3-A, C71 (2)] An emptying of another live Hub process holds its

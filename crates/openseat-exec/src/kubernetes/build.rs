@@ -129,6 +129,59 @@ pub struct Note {
     /// The pods of the build, each written here before it is made.
     #[serde(default)]
     pub pods: Vec<InstanceId>,
+    /// The word of the Hub process that wrote the note (that of its
+    /// claims of build ids); none where ids are not claimed, or from a
+    /// writer of an earlier release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    /// The member of that process (6.3-A): once it is gone, the note is
+    /// of a call that ended, whatever its age.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
+    /// When the note was last written, in milliseconds since the Unix
+    /// epoch on its writer's clock: at the start, before each pod and
+    /// every [`NOTE_REFRESH`](super::tasks::NOTE_REFRESH) while the
+    /// build waits. Only for reading: the age another process judges
+    /// is the note file's time on the volume ([`Ctx::note_age`]), and
+    /// any change of the note tells it that its writer lives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_at: Option<i64>,
+}
+
+/// What is added to the longest a build or a removal lasts before the
+/// note of another Hub process is taken to be of a call that ended: a
+/// note written late in its call, and the attributes a client of the
+/// volume keeps for a while.
+pub const OTHER_NOTE_SLACK: Duration = Duration::from_secs(120);
+
+/// The file whose time is the volume's own clock now (6.3-A): written,
+/// then read back, beside the notes.
+const CLOCK: &str = "clock";
+
+/// What healing a key's note came to.
+enum Heal {
+    /// Nothing is noted, or it was put right.
+    Done,
+    /// The note is of another Hub process's call that may still be going.
+    Busy,
+}
+
+/// The note at `path`, read in a guarded thread or under the claims'
+/// lock.
+fn read_note_at(path: &Path) -> std::io::Result<Option<Note>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `found` is the note `own` wrote: the same build by the same
+/// process.
+fn is_same_writer(found: Option<&Note>, own: &Note) -> bool {
+    found.is_some_and(|found| found.build == own.build && found.process == own.process)
 }
 
 fn refused(message: impl Into<String>) -> Error {
@@ -264,6 +317,333 @@ impl Ctx<'_> {
         read_json(self.note_path(key))
             .await
             .map_err(|e| self.kept("note", &e))
+    }
+
+    /// The note with this process's word, its member and the time.
+    fn stamp(&self, note: &mut Note) {
+        if self.claims_ids() {
+            note.process = Some(self.claims().process().to_owned());
+            note.member = Some(self.remote.config().member_id.clone());
+        } else {
+            note.process = None;
+            note.member = None;
+        }
+        note.written_at = Some(env::now_millis());
+    }
+
+    /// The error of a build or removal whose note another Hub process
+    /// took over to put it right: it makes nothing more, and records
+    /// nothing.
+    fn note_lost(key: &str) -> Error {
+        crate::error::busy(
+            "builds",
+            format!(
+                "the note of the environment {key} is no longer this Hub process's: another \
+                 Hub process took the build or removal for one that was cut off, and puts it \
+                 right; try again later"
+            ),
+        )
+    }
+
+    /// Writes a note with this process's word and the time of writing.
+    /// `first`: the note is made, and no note may be there; otherwise
+    /// the note there must still be this one's, as this process wrote
+    /// it. Both are looked at under the claims' lock, which a take-over
+    /// ([`Ctx::take_over`]) holds too: a note another process took over
+    /// is never written again by its former writer.
+    async fn write_note(&self, note: &mut Note, first: bool) -> Result<()> {
+        self.stamp(note);
+        if !self.claims_ids() {
+            return self
+                .write_kept(self.note_path(&note.key), &*note, "note")
+                .await;
+        }
+        let bytes = serde_json::to_vec(&*note).map_err(|e| refused(e.to_string()))?;
+        let (dir, path, own) = (self.records_dir(), self.note_path(&note.key), note.clone());
+        let written = self
+            .claims()
+            .under_lock(move || {
+                let found = read_note_at(&path)?;
+                let ours = if first {
+                    found.is_none()
+                } else {
+                    is_same_writer(found.as_ref(), &own)
+                };
+                if !ours {
+                    return Ok(false);
+                }
+                std::fs::create_dir_all(&dir)?;
+                write_whole(&path, &bytes)?;
+                Ok(true)
+            })
+            .await
+            .map_err(|e| self.kept("note", &e))?;
+        if written {
+            Ok(())
+        } else if first {
+            Err(crate::error::busy(
+                "builds",
+                format!(
+                    "the environment {} is being built or removed by another Hub process; \
+                     try again later",
+                    note.key
+                ),
+            ))
+        } else {
+            Err(Self::note_lost(&note.key))
+        }
+    }
+
+    /// Writes the note of a build under way again, unchanged but for its
+    /// time: its lease (6.3-A). `false` when it is no longer this
+    /// build's.
+    async fn renew_note(&self, note: &Note) -> Result<bool> {
+        if !self.claims_ids() {
+            return Ok(true);
+        }
+        let (dir, path, own) = (self.records_dir(), self.note_path(&note.key), note.clone());
+        self.claims()
+            .under_lock(move || {
+                let Some(mut found) = read_note_at(&path)? else {
+                    return Ok(false);
+                };
+                if !is_same_writer(Some(&found), &own) {
+                    return Ok(false);
+                }
+                found.written_at = Some(env::now_millis());
+                let bytes = serde_json::to_vec(&found)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                std::fs::create_dir_all(&dir)?;
+                write_whole(&path, &bytes)?;
+                Ok(true)
+            })
+            .await
+            .map_err(|e| self.kept("note", &e))
+    }
+
+    /// Runs `f` while the note is still the one `note` names: under the
+    /// claims' lock, which a take-over ([`Ctx::take_over`]) holds too, so
+    /// nothing `f` writes follows a take-over (6.3-A). `None` when the
+    /// note is no longer this one's and `f` did not run.
+    async fn while_noted_raw<T, F>(&self, note: &Note, f: F) -> std::io::Result<Option<T>>
+    where
+        T: Send + 'static,
+        F: Fn() -> std::io::Result<T> + Clone + Send + 'static,
+    {
+        if !self.claims_ids() {
+            return files::call(move || f().map(Some)).await;
+        }
+        let (path, own) = (self.note_path(&note.key), note.clone());
+        self.claims()
+            .under_lock(move || {
+                if !is_same_writer(read_note_at(&path)?.as_ref(), &own) {
+                    return Ok(None);
+                }
+                f().map(Some)
+            })
+            .await
+    }
+
+    /// [`Ctx::while_noted_raw`] for a write into the tree of the build: a
+    /// note another process took over is [`Ctx::note_lost`], and a tree
+    /// another process removed, or another build made again, is never
+    /// written into by this one.
+    async fn while_noted<T, F>(&self, note: &Note, what: &str, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn() -> std::io::Result<T> + Clone + Send + 'static,
+    {
+        match self.while_noted_raw(note, f).await {
+            Ok(Some(done)) => Ok(done),
+            Ok(None) => Err(Self::note_lost(&note.key)),
+            Err(e) => Err(self.volume_error(what, &e)),
+        }
+    }
+
+    /// Writes the record of a finished build, under the claims' lock and
+    /// only while its note is still this build's: a writer that stood
+    /// still while another process put its build right (its tree removed,
+    /// its id given back) records nothing (6.3-A). While another process
+    /// holds the lock, it is tried again until `until` (the end of the
+    /// build's own time): a finished build is not discarded for a lock
+    /// that was busy for a while. The caller keeps the note's lease.
+    async fn write_record(
+        &self,
+        note: &Note,
+        record: &Record,
+        until: tokio::time::Instant,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(record).map_err(|e| refused(e.to_string()))?;
+        let (dir, record_path) = (self.records_dir(), self.record_path(&note.key));
+        loop {
+            let (dir, record_path, bytes) = (dir.clone(), record_path.clone(), bytes.clone());
+            let written = self
+                .while_noted_raw(note, move || {
+                    std::fs::create_dir_all(&dir)?;
+                    write_whole(&record_path, &bytes)
+                })
+                .await;
+            match written {
+                Ok(Some(())) => return Ok(()),
+                Ok(None) => return Err(Self::note_lost(&note.key)),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && tokio::time::Instant::now() < until =>
+                {
+                    tracing::info!(
+                        environment = %note.key,
+                        "the claims' lock is another Hub process's: the record is written \
+                         when it is free"
+                    );
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => return Err(self.kept("record", &e)),
+            }
+        }
+    }
+
+    /// Removes the note, under the claims' lock and only while it is
+    /// still the one `note` names: never one another process took over.
+    async fn forget_note(&self, note: &Note) -> Result<()> {
+        if !self.claims_ids() {
+            return forget(self.note_path(&note.key))
+                .await
+                .map_err(|e| self.kept("note", &e));
+        }
+        let (path, own) = (self.note_path(&note.key), note.clone());
+        self.claims()
+            .under_lock(move || {
+                if !is_same_writer(read_note_at(&path)?.as_ref(), &own) {
+                    return Ok(());
+                }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                }
+            })
+            .await
+            .map_err(|e| self.kept("note", &e))
+    }
+
+    /// Whether the note there is still the one `note` names.
+    async fn still_noted(&self, note: &Note) -> Result<bool> {
+        if !self.claims_ids() {
+            return Ok(true);
+        }
+        let found = self.note(&note.key).await?;
+        Ok(is_same_writer(found.as_ref(), note))
+    }
+
+    /// Takes the note of a call that is not this process's for this
+    /// process, to put it right: under the claims' lock, only while it
+    /// is still exactly as it was judged (a note its writer renewed or
+    /// changed since stays its writer's), and only while this process's
+    /// member holds. Answers the note as this process wrote it, and
+    /// whether the record is there; `None` when it is not taken. A note
+    /// of this process is answered as it is.
+    async fn take_over(&self, judged: &Note) -> Result<Option<(Note, bool)>> {
+        if !self.claims_ids() || judged.process.as_deref() == Some(self.claims().process()) {
+            let finished = self.env_record(&judged.key).await?.is_some();
+            return Ok(Some((judged.clone(), finished)));
+        }
+        if !self.claims().is_current() {
+            return Ok(None);
+        }
+        let mut taken = judged.clone();
+        self.stamp(&mut taken);
+        let bytes = serde_json::to_vec(&taken).map_err(|e| refused(e.to_string()))?;
+        let (dir, path, record_path, judged) = (
+            self.records_dir(),
+            self.note_path(&judged.key),
+            self.record_path(&judged.key),
+            judged.clone(),
+        );
+        let current = self.claims().currency();
+        let finished = self
+            .claims()
+            .under_lock(move || {
+                // The member may have stopped holding while the lock was
+                // waited for (piece 6.1-G).
+                if !current() || read_note_at(&path)?.as_ref() != Some(&judged) {
+                    return Ok(None);
+                }
+                std::fs::create_dir_all(&dir)?;
+                write_whole(&path, &bytes)?;
+                Ok(Some(std::fs::symlink_metadata(&record_path).is_ok()))
+            })
+            .await
+            .map_err(|e| self.kept("note", &e))?;
+        Ok(finished.map(|finished| (taken, finished)))
+    }
+
+    /// How old the note of `key` is by the volume's clock: the time of
+    /// a file written now beside it, less the time of the note's last
+    /// write. Both are the server's on NFS, so the clocks of the Hub
+    /// processes never meet. `None` without a note.
+    async fn note_age(&self, key: &str) -> Result<Option<Duration>> {
+        let (dir, path) = (self.records_dir(), self.note_path(key));
+        files::call(move || {
+            use std::io::Write;
+            let written = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta.modified()?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let mut clock = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.join(CLOCK))?;
+            clock.write_all(b"now\n")?;
+            clock.sync_all()?;
+            let now = clock.metadata()?.modified()?;
+            Ok(Some(now.duration_since(written).unwrap_or_default()))
+        })
+        .await
+        .map_err(|e| self.kept("note", &e))
+    }
+
+    /// The longest a build or a removal of another Hub process lasts
+    /// after the last write of its note: the build's time, its
+    /// finishing, a maintenance pod and its going, and
+    /// [`OTHER_NOTE_SLACK`].
+    fn other_note_life(&self) -> Duration {
+        let waits = self.work.waits();
+        waits.other_note_life.unwrap_or(
+            self.work.builds.timeout
+                + waits.finish_allowance
+                + waits.maintenance
+                + waits.gone
+                + OTHER_NOTE_SLACK,
+        )
+    }
+
+    /// Whether a note is of a call of another Hub process that may still
+    /// be going (6.3-A): replicas share the notes, and each knows only its
+    /// own calls. A note of an earlier writer, or of where ids are not
+    /// claimed, is not; nor one whose member is gone (a restarted Hub's
+    /// earlier process), whatever its age. Of a live member, it is while
+    /// it is younger than [`Ctx::other_note_life`] by the volume's clock;
+    /// its writer renews it while it waits.
+    async fn of_another_live_call(&self, note: &Note) -> Result<bool> {
+        let Some(process) = &note.process else {
+            return Ok(false);
+        };
+        if !self.claims_ids() || process == self.claims().process() {
+            return Ok(false);
+        }
+        if let Some(member) = &note.member
+            && *member != self.remote.config().member_id
+            && self.remote.holders().is_gone(member).await
+        {
+            return Ok(false);
+        }
+        Ok(match self.note_age(&note.key).await? {
+            Some(age) => age < self.other_note_life(),
+            // Gone meanwhile: the take-over finds it changed.
+            None => true,
+        })
     }
 
     async fn write_kept<T: Serialize>(&self, path: PathBuf, value: &T, what: &str) -> Result<()> {
@@ -510,13 +890,35 @@ impl Ctx<'_> {
             uid,
             space: spec.space_id,
             pods: Vec::new(),
+            process: None,
+            member: None,
+            written_at: None,
         };
-        let built = async {
-            self.write_kept(self.note_path(&note.key), &note, "note")
-                .await?;
-            // The note names the id now.
+        if let Err(e) = self.write_note(&mut note, true).await {
+            // No pod ran as the id: given back at once; nothing else of
+            // this build was made, and the note there is not its own.
+            if self.claims_ids() {
+                let _ = self.claims().give(uid, &spec.key).await;
+            }
             drop(taken);
-            let (image, summary) = self.build(&spec, &mut note, &mount, &sink).await?;
+            self.work.release(&room);
+            return Err(e);
+        }
+        // The note names the id now.
+        drop(taken);
+        // The end of the build's own time, its finishing included.
+        let until = tokio::time::Instant::now()
+            + self.work.builds.timeout
+            + self.work.waits().finish_allowance;
+        let built = async {
+            let lease = note.clone();
+            let (image, summary) = self
+                .leased(&lease, self.build(&spec, &mut note, &mount, &sink))
+                .await?;
+            #[cfg(feature = "host-pod")]
+            self.work
+                .paused_at(super::tasks::PausePoint::BeforeRecord)
+                .await;
             let record = Record {
                 key: spec.key.clone(),
                 kind: spec.kind,
@@ -529,7 +931,7 @@ impl Ctx<'_> {
                 bytes: summary.bytes,
                 built_at: env::now_millis(),
             };
-            self.write_kept(self.record_path(&spec.key), &record, "record")
+            self.leased(&note, self.write_record(&note, &record, until))
                 .await
         };
         let built = tokio::select! {
@@ -587,6 +989,18 @@ impl Ctx<'_> {
     /// whatever of the rest is done. The caller holds the gate of the
     /// note's space.
     async fn discard_in_space(&self, note: &Note, keep_tree: bool) -> Result<()> {
+        // A note another process took over is its own to put right, and
+        // one that is gone was put right (6.3-A).
+        if !self.still_noted(note).await? {
+            self.work.release(&room_name(&note.key));
+            tracing::info!(
+                environment = %note.key,
+                build = %note.build,
+                "what the build made is put right by another Hub process: its note is no longer \
+                 this process's"
+            );
+            return Ok(());
+        }
         let volume = self.volume()?;
         for pod in &note.pods {
             self.end(pod).await?;
@@ -647,21 +1061,51 @@ impl Ctx<'_> {
                 .await?;
         }
         self.give_uid(note.uid, &note.key).await?;
-        forget(self.note_path(&note.key))
-            .await
-            .map_err(|e| self.kept("note", &e))
+        self.forget_note(note).await
     }
 
     async fn heal_locked(&self, key: &str) -> Result<()> {
-        match self.note(key).await? {
-            // A record beside the note: the build ended, and only its
-            // leftovers were not removed.
-            Some(note) => {
-                let finished = self.env_record(key).await?.is_some();
-                self.discard(&note, finished).await
-            }
-            None => Ok(()),
+        match self.heal_noted(key).await? {
+            Heal::Done => Ok(()),
+            Heal::Busy => Err(crate::error::busy(
+                "builds",
+                format!(
+                    "the environment {key} is being built or removed by another Hub process; \
+                     try again later"
+                ),
+            )),
         }
+    }
+
+    /// What a build or removal of `key` that was cut off left is put
+    /// right, from its note; the caller holds the key.
+    ///
+    /// A note of another Hub process's call that may still be going
+    /// ([`Ctx::of_another_live_call`]) is that process's to finish or to
+    /// put right: it is left alone, and with the record already there
+    /// the build ended and only its own leftovers wait for it, so the
+    /// environment is there (`Done`); without the record it is `Busy`.
+    /// Any other note is first taken over for this process
+    /// ([`Ctx::take_over`]), so that its former writer, should it still
+    /// run, makes nothing more and records nothing.
+    async fn heal_noted(&self, key: &str) -> Result<Heal> {
+        let Some(note) = self.note(key).await? else {
+            return Ok(Heal::Done);
+        };
+        if self.of_another_live_call(&note).await? {
+            return Ok(if self.env_record(key).await?.is_some() {
+                Heal::Done
+            } else {
+                Heal::Busy
+            });
+        }
+        // A record beside the note: the build ended, and only its
+        // leftovers were not removed.
+        let Some((note, finished)) = self.take_over(&note).await? else {
+            return Ok(Heal::Busy);
+        };
+        self.discard(&note, finished).await?;
+        Ok(Heal::Done)
     }
 
     /// The housekeeping's look at the notes: what a build or a removal
@@ -713,12 +1157,17 @@ impl Ctx<'_> {
             }
             let turn = self.work.key_lock(&key);
             let Ok(_turn) = turn.try_lock() else { continue };
-            if let Err(e) = self.heal_locked(&key).await {
-                tracing::warn!(
+            match self.heal_noted(&key).await {
+                Ok(Heal::Done) => {}
+                Ok(Heal::Busy) => tracing::debug!(
+                    environment = %key,
+                    "the note is of another Hub process's call that may still be going"
+                ),
+                Err(e) => tracing::warn!(
                     environment = %key,
                     error = %e,
                     "what a build left could not be removed yet; its note stays"
-                );
+                ),
             }
         }
     }
@@ -887,14 +1336,22 @@ impl Ctx<'_> {
         // directory whose rights were taken away since is emptied as its
         // owner only if that id can be claimed ([`Ctx::remove_dir`]).
         let (uid, taken) = self.take_uid(key).await?;
-        let note = Note {
+        let mut note = Note {
             key: key.to_owned(),
             build: format!("removal-{}", InstanceId::new()),
             uid,
             space: record.space,
             pods: Vec::new(),
+            process: None,
+            member: None,
+            written_at: None,
         };
-        self.write_kept(self.note_path(key), &note, "note").await?;
+        if let Err(e) = self.write_note(&mut note, true).await {
+            if self.claims_ids() {
+                let _ = self.claims().give(uid, key).await;
+            }
+            return Err(e);
+        }
         drop(taken);
         forget(self.record_path(key))
             .await
@@ -918,6 +1375,33 @@ impl Ctx<'_> {
             Ok(std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()))
         })
         .unwrap_or(false)
+    }
+
+    /// `work`, with the note written again every
+    /// [`NOTE_REFRESH`](super::tasks::NOTE_REFRESH) while it goes: its
+    /// lease, which another Hub process reads (6.3-A). A note that is no
+    /// longer this build's ends it.
+    async fn leased<T>(&self, note: &Note, work: impl Future<Output = Result<T>>) -> Result<T> {
+        let every = self.work.waits().note_refresh;
+        let lease = note.clone();
+        let renewing = async {
+            loop {
+                tokio::time::sleep(every).await;
+                match self.renew_note(&lease).await {
+                    Ok(true) => {}
+                    Ok(false) => return Self::note_lost(&lease.key),
+                    Err(e) => tracing::warn!(
+                        environment = %lease.key,
+                        error = %e,
+                        "the note of a build under way was not written again"
+                    ),
+                }
+            }
+        };
+        tokio::select! {
+            done = work => done,
+            lost = renewing => Err(lost),
+        }
     }
 
     /// The build's commands and its finishing. Returns the image and what
@@ -1198,8 +1682,14 @@ impl Ctx<'_> {
         } else {
             c.settings.python_scripts.clone()
         };
+        #[cfg(feature = "host-pod")]
+        self.work
+            .paused_at(super::tasks::PausePoint::BeforeScripts)
+            .await;
         let env_dir = env_dir.to_path_buf();
-        files::call(move || {
+        // Under the claims' lock, while the note is still this build's:
+        // never into a tree another process removed, or made again.
+        self.while_noted(c.note, "the launch scripts cannot be written", move || {
             for (name, text) in &scripts {
                 let plain = !name.is_empty()
                     && name != "."
@@ -1215,8 +1705,7 @@ impl Ctx<'_> {
             }
             Ok(())
         })
-        .await
-        .map_err(|e| self.volume_error("the launch scripts cannot be written", &e))?;
+        .await?;
         Ok(summary)
     }
 
@@ -1321,17 +1810,10 @@ impl Ctx<'_> {
 
     /// Writes the build's scratch into the tree: its directories and the
     /// project's files, each by a call that follows no link.
-    async fn write_scratch(&self, staging: &Path, scratch: &Path) -> Result<()> {
+    async fn write_scratch(&self, note: &Note, staging: &Path, scratch: &Path) -> Result<()> {
         let volume = self.volume()?;
         let wrong =
             |e: std::io::Error| self.volume_error("the build's project cannot be written", &e);
-        self.make_dir(scratch).await?;
-        for dir in ["cache", "home", "tmp", "project", "bootstrap-lib"] {
-            if dir == "bootstrap-lib" && !staging.join(dir).is_dir() {
-                continue;
-            }
-            self.make_dir(&scratch.join(dir)).await?;
-        }
         let project = staging.join("project");
         let listed = files::call(move || {
             let mut found = Vec::new();
@@ -1347,13 +1829,23 @@ impl Ctx<'_> {
         })
         .await
         .map_err(wrong)?;
-        for (name, bytes) in listed {
-            volume
-                .write_file(&scratch.join("project"), &name, bytes)
-                .await
-                .map_err(wrong)?;
-        }
-        Ok(())
+        let bootstrap = staging.join("bootstrap-lib").is_dir();
+        let scratch = scratch.to_path_buf();
+        // Under the claims' lock, while the note is still this build's.
+        self.while_noted(note, "the build's project cannot be written", move || {
+            volume.make_dir_blocking(&scratch)?;
+            for dir in ["cache", "home", "tmp", "project", "bootstrap-lib"] {
+                if dir == "bootstrap-lib" && !bootstrap {
+                    continue;
+                }
+                volume.make_dir_blocking(&scratch.join(dir))?;
+            }
+            for (name, bytes) in &listed {
+                volume.write_file_blocking(&scratch.join("project"), name, bytes)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// The commands of a build, one pod each. The last pod is returned
@@ -1366,16 +1858,26 @@ impl Ctx<'_> {
         let env_dir = self.layout.environment(&run.spec.key);
         // The tree: made by the Hub before any pod mounts it (C55). What
         // lies there without a record is no finished environment.
+        if !self.still_noted(note).await? {
+            return Err(Self::note_lost(&note.key));
+        }
         self.remove_dir(run.spec.space_id, &env_dir, run.mount, Some(note.uid), true)
             .await?;
-        self.make_dir(&env_dir).await?;
+        let volume = self.volume()?;
+        let tree = env_dir.clone();
+        self.while_noted(
+            note,
+            "a directory of the volume cannot be made",
+            move || volume.make_dir_blocking(&tree),
+        )
+        .await?;
         let python = run.spec.kind != EnvKind::RRenv;
         // `uv venv` wants an empty directory: the scratch follows it.
         let scratch_before = usize::from(python);
         let count = run.commands.len();
         for (number, command) in run.commands.iter().enumerate() {
             if number == scratch_before {
-                self.write_scratch(run.staging, run.scratch).await?;
+                self.write_scratch(note, run.staging, run.scratch).await?;
             }
             let (env, workdir) = if number < scratch_before {
                 (before_scratch(run.env), PathBuf::from("/tmp"))
@@ -1433,8 +1935,11 @@ impl Ctx<'_> {
         let id = InstanceId::new();
         let log_dir = self.layout.build_logs().join(id.as_str());
         note.pods.push(id.clone());
-        self.write_kept(self.note_path(&note.key), note, "note")
-            .await?;
+        if let Err(e) = self.write_note(note, false).await {
+            // Not made: the note names no pod that is not.
+            note.pods.pop();
+            return Err(e);
+        }
         self.make_dir(&log_dir).await?;
         let (memory_bytes, cpu_millis) = self.work.build_sizes;
         let task = Task {
@@ -1632,6 +2137,9 @@ mod tests {
             uid: 170_000,
             space: SpaceId::new(),
             pods: vec![InstanceId::new()],
+            process: Some("0123456789abcdef".to_owned()),
+            member: Some("member-1".to_owned()),
+            written_at: Some(1_797_000_000_000),
         };
         let text = serde_json::to_string(&note).unwrap();
         assert_eq!(serde_json::from_str::<Note>(&text).unwrap(), note);
