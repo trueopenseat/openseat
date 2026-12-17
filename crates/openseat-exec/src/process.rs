@@ -365,6 +365,9 @@ impl Backend for ProcessBackend {
     async fn housekeeping(&self) -> Result<()> {
         let backend = self.clone();
         tokio::task::spawn_blocking(move || {
+            // The gate of `hub.lock` (C89).
+            openseat_types::shared::files::gate()
+                .map_err(|e| Error::new(ErrorCode::BackendRuntimeUnavailable, e.to_string()))?;
             backend.rotate_logs(DEFAULT_MAX_LOG_BYTES, LOG_GENERATIONS)
         })
         .await

@@ -2033,3 +2033,72 @@ async fn a_change_begun_late_in_the_window_is_cut_to_end_inside_it() {
     );
     assert_eq!(began.elapsed().as_secs(), 3);
 }
+
+/// A stand-in that reads what it is sent and never answers, and tells when
+/// a connection of it is closed by the client.
+async fn watching_api() -> (
+    u16,
+    tokio::sync::mpsc::UnboundedReceiver<&'static str>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let tell = tell.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => {
+                            let _ = tell.send("closed");
+                            return;
+                        }
+                        Ok(_) => {
+                            let _ = tell.send("read");
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, told, task)
+}
+
+#[tokio::test]
+async fn the_connection_of_a_change_that_timed_out_is_closed_and_not_kept() {
+    let (port, mut told, _task) = watching_api().await;
+    let mut cfg = ApiConfig::plain("127.0.0.1", port, "openseat-content");
+    cfg.mutate_timeout = Duration::from_millis(300);
+    let client = ApiClient::new(cfg);
+    let created = client.create_pod(&json!({"kind": "Pod"}), false).await;
+    assert!(created.is_err(), "{created:?}");
+    // The request was written ...
+    assert_eq!(told.recv().await, Some("read"));
+    // ... and its connection is closed at the time-out, not left to a task
+    // that goes on delivering bytes.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if told.recv().await == Some("closed") {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the connection was left open");
+    // A delete is sent on a new connection, none was kept.
+    let _ = client
+        .delete_pod("openseat-pod-i-0001", Some("uid-1"))
+        .await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if told.recv().await == Some("closed") {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok());
+}

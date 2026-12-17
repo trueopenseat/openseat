@@ -912,6 +912,14 @@ impl Remote {
         lock(&self.sh.gate).clone()
     }
 
+    /// Stands down at once, as `agent.epoch_lower` makes a Hub that may
+    /// have a copy do (C96 (2)): for the tests of what stands down with
+    /// it, without an agent that saw a higher epoch.
+    #[cfg(feature = "host-pod")]
+    pub fn stand_down_now(&self, why: &str) {
+        *lock(&self.sh.stood_down) = Some(why.to_owned());
+    }
+
     /// Why this machine stood down on `agent.epoch_lower`, once it has
     /// (C96 (2)): what `admin status` says.
     pub fn stood_down(&self) -> Option<String> {
@@ -1483,6 +1491,7 @@ impl Shared {
             .map_err(|e| LinkError::Protocol(e.to_string()))?;
         let mut p = link_params(row, identity)?;
         p.accept_unbound = accepts_unbound(self.cfg.outside, row);
+        p.fence = self.cfg.fence.clone();
         Ok(p)
     }
 
@@ -3636,10 +3645,14 @@ impl Shared {
             if let Some(link) = link {
                 let wait = grace + self.cfg.stop_extra;
                 let msg = json!({"type": "stop", "grace_ms": grace.as_millis() as u64});
-                if let Ok(m) = link.request(msg, wait).await
-                    && m.get("type").and_then(Value::as_str) == Some("stop_result")
-                {
-                    acked = true;
+                // The link asks the gate again right before the bytes are
+                // written, after the wait for the connection above.
+                match link.request(msg, wait).await {
+                    Ok(m) if m.get("type").and_then(Value::as_str) == Some("stop_result") => {
+                        acked = true;
+                    }
+                    Err(e @ LinkError::Shut(_)) => return Err(unavailable(e.to_string())),
+                    _ => {}
                 }
             }
         }

@@ -66,6 +66,22 @@ pub struct LinkParams {
     /// for a build, `hub_socket` for an instance): what the pod's kind uses.
     /// A stream of any other type is refused (§4 "Messages").
     pub stream_types: Vec<String>,
+    /// The gate of `hub.lock` (C89): the `hello` of a connection, which
+    /// raises the agent's highest epoch, and every request that changes
+    /// something in the pod ([`changes_the_pod`]) begin only while it is
+    /// open, and it is asked again right before they are written. `None`
+    /// in a command, which holds no lock.
+    pub fence: Option<openseat_types::fence::Fence>,
+}
+
+/// Whether a request of the Hub changes something in the agent's pod: the
+/// environment handed over, a stop, the trust given or taken back, a run's
+/// finishing. These wait for the gate of `hub.lock` (C89).
+pub fn changes_the_pod(kind: Option<&str>) -> bool {
+    matches!(
+        kind,
+        Some("env" | "stop" | "trust_add" | "trust_drop" | "finish")
+    )
 }
 
 impl LinkParams {
@@ -86,6 +102,7 @@ impl LinkParams {
             connect_timeout: Duration::from_secs(5),
             hello_timeout: Duration::from_secs(15),
             stream_types: Vec::new(),
+            fence: None,
         }
     }
 }
@@ -120,6 +137,8 @@ pub enum LinkError {
     Closed,
     /// No answer in time.
     Timeout,
+    /// The gate of `hub.lock` is shut (C89): nothing was sent.
+    Shut(String),
 }
 
 impl std::fmt::Display for LinkError {
@@ -135,6 +154,7 @@ impl std::fmt::Display for LinkError {
             LinkError::Protocol(m) => write!(f, "the agent broke the protocol: {m}"),
             LinkError::Closed => f.write_str("the connection to the agent ended"),
             LinkError::Timeout => f.write_str("the agent did not answer in time"),
+            LinkError::Shut(m) => write!(f, "nothing was sent to the agent: {m}"),
         }
     }
 }
@@ -531,6 +551,7 @@ pub struct AgentLink {
     born: Instant,
     renew_at: SystemTime,
     not_after: SystemTime,
+    fence: Option<openseat_types::fence::Fence>,
 }
 
 impl std::fmt::Debug for AgentLink {
@@ -597,6 +618,11 @@ impl AgentLink {
         let rejected =
             |v: &AgentVerifier| v.rejected.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
+        // C89: a connection's `hello` raises the agent's highest epoch, a
+        // change; it begins only while `hub.lock` is confirmed.
+        if let Some(Err(shut)) = p.fence.as_ref().map(|f| f.check()) {
+            return Err(LinkError::Shut(shut.to_string()));
+        }
         let tcp = match tokio::time::timeout(p.connect_timeout, TcpStream::connect(p.addr)).await {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => return Err(LinkError::Unreachable(e.to_string())),
@@ -638,6 +664,10 @@ impl AgentLink {
             "epoch": p.epoch, "member_id": p.identity.member, "hub_time_ms": unix_ms(),
             "hub_boot_ms": openseat_agent::deadline::boot_ms(),
         });
+        // Asked again right before it is written: the connection took time.
+        if let Some(Err(shut)) = p.fence.as_ref().map(|f| f.check()) {
+            return Err(LinkError::Shut(shut.to_string()));
+        }
         write_frame(&mut wr, &hello, proto::MAX_FRAME)
             .await
             .map_err(|e| LinkError::Refused(e.to_string()))?;
@@ -820,6 +850,7 @@ impl AgentLink {
             born: Instant::now(),
             renew_at: id.renew_at(),
             not_after: id.not_after,
+            fence: p.fence.clone(),
         })
     }
 
@@ -940,8 +971,17 @@ impl AgentLink {
         } else {
             proto::MAX_FRAME
         };
+        let changes = changes_the_pod(msg.get("type").and_then(Value::as_str));
         let sent = {
             let mut wr = self.shared.wr.lock().await;
+            // C89: a request that changes something in the pod is asked of
+            // the gate right before its bytes are written, after the wait
+            // for the connection and for the writer.
+            if changes && let Some(Err(shut)) = self.fence.as_ref().map(|f| f.check()) {
+                drop(wr);
+                self.forget(id);
+                return Err(LinkError::Shut(shut.to_string()));
+            }
             write_frame(&mut *wr, &msg, max).await
         };
         if let Err(e) = sent {

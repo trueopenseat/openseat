@@ -1003,6 +1003,9 @@ impl EnvBuilder {
         if !is_key(key) {
             return Err(invalid_key(key));
         }
+        // The gate of `hub.lock` (C89): no environment is changed while
+        // it is shut.
+        files::gate().map_err(|e| io_error("an environment is not removed", &e))?;
         let lease = Lease::take(&self.key_lock(key)).await;
         if let Some(check) = &still_unused {
             check.run().await?;
@@ -1115,6 +1118,9 @@ impl EnvBuilder {
         if !is_key(&spec.key) {
             return Err(invalid_key(&spec.key));
         }
+        // The gate of `hub.lock` (C89): no environment is built while it
+        // is shut.
+        files::gate().map_err(|e| io_error("an environment is not built", &e))?;
         let env_dir = self.layout.environment(&spec.key);
         let reused = |path: &Path| EnvironmentRef {
             key: spec.key.clone(),
@@ -1261,6 +1267,7 @@ impl EnvBuilder {
                 format!("line {number} of the package file {why}"),
             ));
         }
+        files::gate().map_err(|e| io_error("a resolution is not begun", &e))?;
         let interpreter =
             interpreters::match_interpreter("Python", &request.python, &self.settings.python)?;
         // The version is a word of the command; the helper takes digits
@@ -1435,6 +1442,7 @@ impl EnvBuilder {
     /// `process` backend's own files only; a backend with a helper asks
     /// it first.
     pub fn discard_resolution(&self, id: BuildId) -> Result<()> {
+        files::gate().map_err(|e| io_error("what a resolution left is not removed", &e))?;
         remove_tree(&self.layout.build(id))
             .and_then(|()| remove_tree(&self.layout.environment(&resolve_key(id))))
             .map_err(|e| io_error("cannot remove what a resolution left", &e))

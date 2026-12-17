@@ -812,23 +812,7 @@ impl Ctx<'_> {
             return Ok(());
         }
         let log = run_log(self.layout, run);
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            if let Some(parent) = log.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o640)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                .open(&log)?;
-            file.write_all(&out)?;
-            file.sync_data()
-        })
-        .await
-        .map_err(std::io::Error::other)??;
+        super::files::append_log(log, out).await?;
         volume
             .write_file(&scratch, LOG_READ_FILE, at.to_string().into_bytes())
             .await

@@ -664,12 +664,41 @@ pub enum WatchEvent {
 
 type Sender = SendRequest<Full<Bytes>>;
 
+/// A connection of the client: its sender, and the task that drives it.
+/// The task is ended when the connection is dropped, which closes the
+/// socket: a request whose future is dropped (a time-out) must not have
+/// its written bytes delivered afterwards, so the connection of a request
+/// that changes something does not outlive the request unless the request
+/// ended and the connection was [kept](ApiClient::keep) (C89).
+struct Conn {
+    sender: Sender,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Conn {
+    fn new(
+        sender: Sender,
+        connection: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Conn {
+        Conn {
+            sender,
+            task: tokio::spawn(connection),
+        }
+    }
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// The client. One per backend; it is shared.
 pub struct ApiClient {
     cfg: ApiConfig,
     /// Kept connections, each with the generation of what it was opened
     /// with ([`Prepared::generation`]).
-    idle: Mutex<Vec<((u64, u64), Sender)>>,
+    idle: Mutex<Vec<((u64, u64), Conn)>>,
     /// The kubeconfig of [`Access::Kubeconfig`].
     kube: Option<Arc<super::kubeconfig::Live>>,
     /// The gate of `hub.lock` (C89): asked before every request that
@@ -858,16 +887,16 @@ impl ApiClient {
 
     /// A kept connection opened with what `generation` names; the others
     /// are dropped, as of an earlier reading or credential.
-    fn take_idle(&self, generation: (u64, u64)) -> Option<Sender> {
+    fn take_idle(&self, generation: (u64, u64)) -> Option<Conn> {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         idle.retain(|(g, _)| *g == generation);
-        idle.pop().map(|(_, sender)| sender)
+        idle.pop().map(|(_, conn)| conn)
     }
 
-    fn keep(&self, generation: (u64, u64), sender: Sender) {
+    fn keep(&self, generation: (u64, u64), conn: Conn) {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         if idle.len() < IDLE {
-            idle.push((generation, sender));
+            idle.push((generation, conn));
         }
     }
 
@@ -917,19 +946,25 @@ impl ApiClient {
     /// A new connection. The authority's file is read each time, so a
     /// replaced authority is used from the next connection on; so are a
     /// client certificate and its key.
-    async fn connect(&self, prepared: &Prepared) -> Result<Sender, ApiError> {
+    async fn connect(&self, prepared: &Prepared) -> Result<Conn, ApiError> {
         let tcp = TcpStream::connect((prepared.host.as_str(), prepared.port))
             .await
             .map_err(|e| transport("cannot connect", e))?;
         let _ = tcp.set_nodelay(true);
+        // Bytes that the peer does not acknowledge within the deadline of a
+        // request that changes something end the connection: the kernel
+        // does not go on sending them after the request gave up (C89).
+        let _ = rustix::net::sockopt::set_tcp_user_timeout(
+            &tcp,
+            u32::try_from(self.cfg.mutate_timeout.as_millis()).unwrap_or(u32::MAX),
+        );
         if prepared.plain {
             let (sender, connection) = http1::handshake(TokioIo::new(tcp))
                 .await
                 .map_err(|e| transport("the connection failed", e))?;
-            tokio::spawn(async move {
+            return Ok(Conn::new(sender, async move {
                 let _ = connection.await;
-            });
-            return Ok(sender);
+            }));
         }
         let pem = match &prepared.ca {
             super::kubeconfig::Pem::File(ca_file) => tokio::fs::read(ca_file)
@@ -970,10 +1005,9 @@ impl ApiClient {
         let (sender, connection) = http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| transport("the connection failed", e))?;
-        tokio::spawn(async move {
+        Ok(Conn::new(sender, async move {
             let _ = connection.await;
-        });
-        Ok(sender)
+        }))
     }
 
     /// The token as its file holds it now. Outside a cluster the file is
@@ -1093,19 +1127,18 @@ impl ApiClient {
         let again = method != Method::POST;
         let work = async {
             loop {
-                let (mut sender, reused) = match again.then(|| self.take_idle(generation)).flatten()
-                {
+                let (mut conn, reused) = match again.then(|| self.take_idle(generation)).flatten() {
                     Some(s) => (s, true),
                     None => (self.connect(&prepared).await?, false),
                 };
-                if sender.ready().await.is_err() {
+                if conn.sender.ready().await.is_err() {
                     if reused {
                         continue;
                     }
                     return Err(ApiError::Transport("the connection closed".into()).into());
                 }
                 let request = Self::request(&prepared, &method, target, bytes.as_deref())?;
-                match sender.send_request(request).await {
+                match conn.sender.send_request(request).await {
                     // A kept connection the API has closed since: the
                     // request is sent on another. Only kept connections
                     // are tried again, and there are few of them.
@@ -1124,12 +1157,19 @@ impl ApiClient {
                         // A body that is not read to its end leaves the
                         // connection unusable: it is dropped, not kept.
                         let body = read_body(response.into_body(), limit).await?;
-                        self.keep(generation, sender);
+                        self.keep(generation, conn);
                         return Ok((status, body, date));
                     }
                 }
             }
         };
+        // On the time-out `work` is dropped, and with it its connection,
+        // whose task is ended and whose socket closed: bytes written and not
+        // yet delivered are not delivered later. The time-out counts on the
+        // runtime's clock, `CLOCK_MONOTONIC`, which stands still while the
+        // machine is suspended: a request in flight when the host is
+        // suspended or partitioned is closed only by fencing the host (the
+        // operator's part, C97), never by this.
         match tokio::time::timeout(deadline, work).await {
             Ok(result) => result,
             Err(_) => Err(ApiError::Transport(format!(
@@ -1436,9 +1476,10 @@ impl ApiClient {
         }
         let prepared = self.prepare().await?;
         let open = async {
-            let mut sender = self.connect(&prepared).await?;
+            let mut conn = self.connect(&prepared).await?;
             let request = Self::request(&prepared, &Method::GET, &target, None)?;
-            let response = sender
+            let response = conn
+                .sender
                 .send_request(request)
                 .await
                 .map_err(|e| transport("the watch failed", e))?;
@@ -1454,7 +1495,7 @@ impl ApiClient {
                 body: response.into_body(),
                 buffer: Vec::new(),
                 idle: Duration::from_secs(u64::from(self.cfg.watch_seconds) + 30),
-                _sender: sender,
+                _conn: conn,
             })
         };
         match tokio::time::timeout(self.cfg.request_timeout, open).await {
@@ -1469,7 +1510,7 @@ pub struct WatchStream {
     body: Incoming,
     buffer: Vec<u8>,
     idle: Duration,
-    _sender: Sender,
+    _conn: Conn,
 }
 
 impl WatchStream {

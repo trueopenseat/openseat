@@ -1045,6 +1045,15 @@ pub mod files {
         crate::fence::check_installed().map_err(|shut| io::Error::other(Shut(shut)))
     }
 
+    /// The gate for work on the data directory that does not go through
+    /// this module's calls (a tree removed or copied by its own thread):
+    /// it asks the gate of `hub.lock` the same way. Such work asks at its
+    /// issue and again as the first thing its thread does, when the work
+    /// begins.
+    pub fn gate() -> io::Result<()> {
+        fenced()
+    }
+
     /// Why a call on the data directory was not begun: the gate of
     /// `hub.lock` is shut ([`is_shut`]).
     #[derive(Debug)]
@@ -1078,8 +1087,13 @@ pub mod files {
         F: FnOnce() -> io::Result<T> + Send + 'static,
     {
         fenced()?;
+        // A job that waited for a thread asks again when it begins: the
+        // window may have closed while it waited.
         pool()
-            .answer(work)
+            .answer(move || {
+                fenced()?;
+                work()
+            })
             .await
             .unwrap_or_else(|stuck| Err(stuck.into()))
     }
@@ -1100,7 +1114,10 @@ pub mod files {
     {
         fenced()?;
         pool()
-            .start_long(work)
+            .start_long(move || {
+                fenced()?;
+                work()
+            })
             .await
             .unwrap_or_else(|stuck| Err(stuck.into()))
     }
@@ -1113,7 +1130,12 @@ pub mod files {
         F: FnOnce() -> io::Result<T> + Send + 'static,
     {
         fenced()?;
-        pool().call(work).unwrap_or_else(|stuck| Err(stuck.into()))
+        pool()
+            .call(move || {
+                fenced()?;
+                work()
+            })
+            .unwrap_or_else(|stuck| Err(stuck.into()))
     }
 
     /// An open file of the data directory. It is closed by a guarded
