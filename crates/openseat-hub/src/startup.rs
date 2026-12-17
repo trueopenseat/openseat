@@ -761,6 +761,7 @@ async fn remote_parts(
     layout: &Layout,
     store: &HubStore,
     holding: &Arc<crate::database::Holding>,
+    hub_lock: Option<&crate::hub_lock::HubLock>,
 ) -> Result<Option<kinds::RemoteParts>, String> {
     if !kinds::entries(config)
         .into_iter()
@@ -809,8 +810,61 @@ async fn remote_parts(
         rooms: openseat_exec::kubernetes::tasks::PodRooms::default(),
         hub_sockets: openseat_exec::remote::hub_socket::HubSocketEntry::default(),
         examine: None,
+        // C89: the API's changes, `env` and `stop` wait for `hub.lock`;
+        // C96 (2): an exclusive lock stands down on `agent.epoch_lower`.
+        fence: hub_lock.map(|lock| lock.fence().clone()),
+        stand_down: hub_lock.is_some_and(|lock| lock.mode() == crate::hub_lock::Mode::Exclusive),
     }))
 }
+
+/// Takes `hub.lock` for a Hub with a `kubernetes` backend (stage 6, C89):
+/// exclusive outside the cluster and on SQLite, shared for the members
+/// of a PostgreSQL database inside it. Its gate is the one every call on
+/// the data directory asks. `None` for a Hub of the other kinds alone. A
+/// lock found lost later ends the process.
+pub fn take_hub_lock(
+    config: &HubConfig,
+    layout: &Layout,
+    on_lost: crate::hub_lock::OnLost,
+) -> Result<Option<Arc<crate::hub_lock::HubLock>>, String> {
+    use crate::hub_lock::{HubLock, Scope, mode_for};
+    if !kinds::entries(config)
+        .into_iter()
+        .any(kinds::runs_elsewhere)
+    {
+        return Ok(None);
+    }
+    let sqlite = config.database.kind == openseat_types::config::DatabaseKind::Sqlite;
+    let mode = mode_for(config.kubernetes_outside(), sqlite);
+    let lock = HubLock::take(
+        layout.data_dir(),
+        &Scope::Installation,
+        mode,
+        &crate::database::holder("hub"),
+        on_lost,
+    )?;
+    openseat_types::fence::install(lock.fence());
+    tracing::info!(
+        lock = %lock.path().display(),
+        mode = lock.mode().as_str(),
+        "hub.lock is held and confirmed every 5 s (C89)"
+    );
+    Ok(Some(Arc::new(lock)))
+}
+
+/// What a Hub does when its `hub.lock` is found lost: it ends at once,
+/// and does nothing more (C89). The service manager may start it again,
+/// and the new start takes the lock anew or is refused.
+pub fn end_on_lost_lock() -> crate::hub_lock::OnLost {
+    Box::new(|why| {
+        tracing::error!("{why}. The Hub ends now (C89)");
+        eprintln!("openseat-hub: {why}. The Hub ends now (C89)");
+        std::process::exit(EXIT_LOCK_LOST);
+    })
+}
+
+/// The exit status of a Hub that lost `hub.lock`.
+pub const EXIT_LOCK_LOST: i32 = 75;
 
 /// A configured backend with what was made for it.
 pub(crate) type Made = (BackendConfig, Arc<dyn KindBackend>);
@@ -1120,6 +1174,12 @@ async fn build_app(
         &layout,
         config.database.kind == openseat_types::config::DatabaseKind::Sqlite,
     )?;
+    // C89: before the database is opened, `hub.lock`; a second Hub on
+    // the volume, in either mode, is refused here. A command takes none.
+    let hub_lock = match opening {
+        Opening::Hub => take_hub_lock(&config, &layout, end_on_lost_lock())?,
+        Opening::Command => None,
+    };
     // In the order of C44 on PostgreSQL: checked, migrated when new, held,
     // then migrated further.
     // A Hub settles a pending marker of `db copy`; a command refuses it
@@ -1162,7 +1222,12 @@ async fn build_app(
         // What a backend of pods needs of this Hub (stage 6): its rows,
         // its authority, who it is, and what the last stop and the
         // operator said of the sweep of pods without a row (C35).
-        let remote = remote_parts(&config, &layout, &store, &holding).await?;
+        // C94: a Hub outside the cluster refuses a database that does not
+        // record that its Hubs take `hub.lock`.
+        if config.kubernetes_outside() && hub_lock.is_some() {
+            crate::database::refuse_without_hub_lock(&store).await?;
+        }
+        let remote = remote_parts(&config, &layout, &store, &holding, hub_lock.as_deref()).await?;
         let sweep_gates = remote
             .as_ref()
             .map(|parts| parts.gates.clone())
@@ -1644,6 +1709,7 @@ async fn build_app(
             safeguards: observer.decided(),
             holding,
             placing,
+            hub_lock,
             config_file_warning: std::sync::OnceLock::new(),
         });
         app.hub_sockets.attach(&app);

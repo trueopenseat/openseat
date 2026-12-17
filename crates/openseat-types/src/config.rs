@@ -4476,6 +4476,26 @@ impl HubConfig {
                 "must be set on every `kubernetes` backend of this Hub or on none: a Hub runs inside the cluster or outside it",
             )?;
         }
+        // A Hub outside the cluster serves `kubernetes` entries only (stage
+        // 6, C88, Q116): the helper of the host kinds runs as root on the
+        // data directory, which the export for the Hub's host, root-squashed,
+        // refuses; and `hub.lock` fences the kinds of pods alone.
+        if api_outside == Some(true)
+            && let Some(other) = self
+                .backends
+                .iter()
+                .find(|b| b.kind != BackendKind::Kubernetes)
+        {
+            return Err(fail(
+                &format!("backends[{}].kind", other.name),
+                format!(
+                    "is `{}`, and this Hub runs outside the cluster (its `kubernetes` backends \
+                     set `api_server`): a Hub outside the cluster serves `kubernetes` backends \
+                     only. Remove the entry, or run it on a Hub of its own",
+                    other.kind
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -7470,6 +7490,41 @@ path = "/usr/bin/python3.12"
         )
     }
 
+    /// A configuration of [`kubernetes`] with its `kubernetes` entry alone,
+    /// as the default: as a Hub outside the cluster has it (C88).
+    fn kubernetes_alone(text: &str) -> String {
+        text.replacen(
+            "[[backends]]\nname = \"default\"\nkind = \"systemd\"\ndefault = true\n\n",
+            "",
+            1,
+        )
+        .replacen(
+            "kind = \"kubernetes\"\n",
+            "kind = \"kubernetes\"\ndefault = true\n",
+            1,
+        )
+    }
+
+    /// [6.4-D] A Hub outside the cluster serves `kubernetes` entries only
+    /// (C88, Q116): another kind beside them refuses the configuration,
+    /// named; inside the cluster it is as before.
+    #[test]
+    fn a_hub_outside_the_cluster_serves_kubernetes_entries_only() {
+        let outside = "api_server = \"https://192.0.2.20:6443\"\n\
+                       api_ca_file = \"kubernetes-ca.crt\"\n\
+                       api_token_file = \"kubernetes-token\"";
+        refused(
+            &kubernetes(outside),
+            "backends[default].kind",
+            "serves `kubernetes` backends only",
+        );
+        let alone = HubConfig::parse(&kubernetes_alone(&kubernetes(outside))).unwrap();
+        assert!(alone.kubernetes_outside());
+        assert_eq!(alone.backends.len(), 1);
+        // Inside, a host kind beside the cluster's is as before.
+        HubConfig::parse(&kubernetes("")).unwrap();
+    }
+
     /// The same entry with the line that starts with `key` taken out.
     fn kubernetes_without(key: &str) -> String {
         kubernetes("")
@@ -7605,6 +7660,9 @@ path = "/usr/bin/python3.12"
     /// it both are required. Unset, the entry is as before.
     #[test]
     fn a_hub_outside_names_its_api_by_three_keys_and_each_is_checked() {
+        // A Hub outside serves `kubernetes` entries only (C88): the entry
+        // alone, as the default.
+        let kubernetes = |more: &str| kubernetes_alone(&kubernetes(more));
         let outside = "api_server = \"https://192.0.2.20:6443\"\n\
                        api_ca_file = \"kubernetes-ca.crt\"\n\
                        api_token_file = \"kubernetes-token\"";

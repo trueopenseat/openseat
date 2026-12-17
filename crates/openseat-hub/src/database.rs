@@ -144,6 +144,24 @@ pub fn holder(what: &str) -> String {
     format!("{what} pid {} on {host}", std::process::id())
 }
 
+/// Refuses a database that does not record that the installation's Hubs
+/// take `hub.lock` (migration 38; stage 6, C94), for a Hub outside the
+/// cluster: such a database was made or left by a Hub that takes no lock.
+pub async fn refuse_without_hub_lock(store: &HubStore) -> Result<(), String> {
+    match store.hub_lock_recorded().await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(HUB_LOCK_MISSING.to_owned()),
+        Err(e) => Err(format!("{HUB_LOCK_MISSING} ({e})")),
+    }
+}
+
+/// What a Hub outside the cluster says of a database without the record
+/// of `hub.lock`.
+pub const HUB_LOCK_MISSING: &str = "the database does not record that the installation's Hubs \
+     take hub.lock (migration 38): a Hub outside the cluster does not start on it. Every Hub \
+     of the installation must be of release 6.4-D or later before a move between the modes \
+     (C94)";
+
 /// Opens the database `config` names, as one process may: on SQLite with
 /// the lock on its file, on PostgreSQL in the order of C44 with the `hub`
 /// lease, waiting up to `wait` for another holder's to run out. The data
@@ -2211,6 +2229,8 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "DROP TABLE hub_lock",
+            "DELETE FROM schema_migrations WHERE number = 38",
             "DROP INDEX remote_instances_member",
             "DROP TABLE remote_room",
             "DROP TABLE remote_capacity",
