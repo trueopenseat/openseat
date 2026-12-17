@@ -805,6 +805,14 @@ impl ApiClient {
         )
     }
 
+    /// The address of the API as the kubeconfig holds it now (read again
+    /// where it changed): `None` for the other ways in, `Some(None)` where
+    /// the kubeconfig cannot be used.
+    pub fn live_server(&self) -> Option<Option<(String, u16)>> {
+        let live = self.kube.as_ref()?;
+        Some(live.current().ok().map(|(_, r)| (r.host.clone(), r.port)))
+    }
+
     pub fn config(&self) -> &ApiConfig {
         &self.cfg
     }

@@ -434,8 +434,8 @@ async fn an_exec_plugin_of_v1_gives_a_client_certificate_with_the_cluster_info()
 // ---------------------------------------------------------------------
 // The plug-in's run and its credential's life.
 
-/// [6.4-I] A credential that ends within the margin is used once and run
-/// for again; one with no end is kept until the API answers `401`, which
+/// [6.4-I] A credential that ends within the margin when issued is used
+/// until its end, not run for at every request; one with no end is kept until the API answers `401`, which
 /// runs the plug-in again for the next request; one that has already
 /// ended is not used, and nothing is sent.
 #[tokio::test]
@@ -453,7 +453,8 @@ async fn a_credential_is_run_for_again_near_its_end_on_a_401_and_never_used_ende
     })
     .await;
 
-    // Near its end: run at each request.
+    // Inside the margin when issued: used until its end (with a floor of
+    // ten seconds), not run for at every request.
     let dir = tempfile::tempdir().unwrap();
     let command = token_plugin(
         dir.path(),
@@ -463,8 +464,13 @@ async fn a_credential_is_run_for_again_near_its_end_on_a_401_and_never_used_ende
     let text = exec_kubeconfig(&ca, api.addr.port(), &command);
     let client = ApiClient::new(kubeconfig_of(dir.path(), &text, None));
     client.get_pod(POD).await.unwrap();
-    client.get_pod(POD).await.unwrap_err();
-    assert_eq!(runs(dir.path()), 2);
+    client.get_pod(POD).await.unwrap();
+    client.get_pod(POD).await.unwrap();
+    assert_eq!(
+        runs(dir.path()),
+        1,
+        "a credential inside the margin is kept"
+    );
 
     // No end: kept until a 401.
     let dir = tempfile::tempdir().unwrap();
@@ -565,6 +571,171 @@ async fn a_plugin_that_hangs_or_waits_for_a_person_is_stopped_and_sends_nothing(
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(why.contains("failed") && why.contains("terminal"), "{why}");
     assert!(api.asked().is_empty(), "nothing was sent");
+}
+
+/// [6.4-I] A request dropped while the plug-in runs stops the plug-in's
+/// whole process group, and counts as a failure: the next request has the
+/// same pause as after one, and does not run it again at once. After a
+/// run that succeeded, what the plug-in left behind is stopped too.
+#[tokio::test]
+async fn a_cancelled_run_kills_the_group_and_is_a_failure_and_a_good_run_leaves_nothing() {
+    let (ca, server) = tls_pair();
+    let api = Api::tls(server, running).await;
+    let gone = |pid_file: &Path| {
+        let child: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..50 {
+            let stat = std::fs::read_to_string(format!("/proc/{child}/stat")).unwrap_or_default();
+            if stat.is_empty() || stat.split(' ').nth(2) == Some("Z") {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let command = plugin(
+        dir.path(),
+        "plugin.sh",
+        &format!("sleep 300 &\necho $! > '{}'\nwait", pid_file.display()),
+    );
+    let text = exec_kubeconfig(&ca, api.addr.port(), &command);
+    let client = ApiClient::new(kubeconfig_of(dir.path(), &text, None));
+    tokio::time::timeout(Duration::from_millis(1500), client.get_pod(POD))
+        .await
+        .unwrap_err();
+    assert!(gone(&pid_file), "the plug-in's child outlived its request");
+    let Err(ApiError::Transport(why)) = client.get_pod(POD).await else {
+        panic!("a cancelled run gave a credential");
+    };
+    assert!(why.contains("cancelled"), "{why}");
+    assert_eq!(runs(dir.path()), 1, "not run again at once");
+    let seen = client.credential_seen().await.unwrap().unwrap();
+    assert!(seen.exec_error.is_some_and(|e| e.contains("cancelled")));
+
+    // A run that succeeded, whose plug-in left a child behind.
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("child.pid");
+    let command = plugin(
+        dir.path(),
+        "plugin.sh",
+        &format!(
+            "sleep 300 >/dev/null 2>&1 &\necho $! > '{}'\ncat <<EOF\n{{\"apiVersion\":\
+             \"client.authentication.k8s.io/v1beta1\",\"kind\":\"ExecCredential\",\
+             \"status\":{{\"token\":\"exec-token-$n\"}}}}\nEOF",
+            pid_file.display()
+        ),
+    );
+    let text = exec_kubeconfig(&ca, api.addr.port(), &command);
+    let client = ApiClient::new(kubeconfig_of(dir.path(), &text, None));
+    client.get_pod(POD).await.unwrap();
+    assert!(gone(&pid_file), "a child of a good run was left running");
+}
+
+/// [6.4-I] One plug-in user shared by two contexts of two clusters: after
+/// the current context is switched the plug-in is run again, and the
+/// second cluster is never sent the first's credential. What `admin
+/// status` and `check` know of a plug-in follows the context that is
+/// current, not the file.
+#[tokio::test]
+async fn a_switch_to_another_cluster_runs_the_shared_plugin_again() {
+    let (ca, server) = tls_pair();
+    let first = Api::tls(server.clone(), running).await;
+    let second = Api::tls(server, running).await;
+    let dir = tempfile::tempdir().unwrap();
+    let end = now() + 3600;
+    let command = token_plugin(
+        dir.path(),
+        "client.authentication.k8s.io/v1beta1",
+        Some(end),
+    );
+    let text = format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n\
+         - name: a\n  cluster:\n    server: https://127.0.0.1:{}\n    certificate-authority-data: {}\n\
+         - name: b\n  cluster:\n    server: https://127.0.0.1:{}\n    certificate-authority-data: {}\n\
+         contexts:\n- name: ca\n  context: {{cluster: a, user: shared}}\n\
+         - name: cb\n  context: {{cluster: b, user: shared}}\n\
+         current-context: ca\nusers:\n- name: shared\n  user:\n    exec:\n      \
+         apiVersion: client.authentication.k8s.io/v1beta1\n      command: {}\n",
+        first.addr.port(),
+        b64(&ca),
+        second.addr.port(),
+        b64(&ca),
+        command.display()
+    );
+    let client = ApiClient::new(kubeconfig_of(dir.path(), &text, None));
+    client.get_pod(POD).await.unwrap();
+    client.get_pod(POD).await.unwrap();
+    assert_eq!(runs(dir.path()), 1);
+    let file = dir.path().join("kubeconfig");
+    let a = kubeconfig::seen_in_file(&file, None).unwrap();
+    assert_eq!(
+        (a.context.as_str(), a.exec_ran, a.end),
+        ("ca", Some(true), Ok(Some(end)))
+    );
+
+    write(
+        dir.path(),
+        "kubeconfig.new",
+        &text.replace("current-context: ca", "current-context: cb"),
+        0o600,
+    );
+    std::fs::rename(dir.path().join("kubeconfig.new"), &file).unwrap();
+    // Before a request: the other context's plug-in has not run, and the
+    // first's end is not shown for it.
+    let b = kubeconfig::seen_in_file(&file, None).unwrap();
+    assert_eq!((b.context.as_str(), b.exec_ran), ("cb", Some(false)));
+    let live = client.credential_seen().await.unwrap().unwrap();
+    assert_eq!((live.context.as_str(), live.exec_ran), ("cb", Some(false)));
+
+    client.get_pod(POD).await.unwrap();
+    assert_eq!(
+        runs(dir.path()),
+        2,
+        "the plug-in ran again for the new cluster"
+    );
+    for asked in second.asked() {
+        assert_eq!(bearer(&asked), Some("exec-token-2"));
+    }
+    for asked in first.asked() {
+        assert_eq!(bearer(&asked), Some("exec-token-1"));
+    }
+    assert_eq!((first.asked().len(), second.asked().len()), (2, 1));
+    let b = kubeconfig::seen_in_file(&file, None).unwrap();
+    assert_eq!((b.context.as_str(), b.exec_ran), ("cb", Some(true)));
+}
+
+/// [6.4-I] The API address that is probed (C47) is the kubeconfig's as it
+/// is now: a changed `server` is the one probed.
+#[tokio::test]
+async fn the_probed_api_address_follows_the_kubeconfig() {
+    use openseat_exec::kubernetes::protect::{Facts, KubeFacts};
+    let dir = tempfile::tempdir().unwrap();
+    let text = fill(
+        &recorded("token.yaml"),
+        &[
+            ("@CA_DATA@", &b64("unused")),
+            ("@SERVER@", "https://192.0.2.20:6443"),
+            ("@OTHER_SERVER@", "https://192.0.2.21:6444"),
+            ("@TOKEN@", "t"),
+        ],
+    );
+    let client = Arc::new(ApiClient::new(kubeconfig_of(dir.path(), &text, None)));
+    let layout = openseat_types::paths::Layout::new(kube::DATA, "/run/openseat");
+    let facts = KubeFacts::new(client, kube::settings(), layout);
+    assert_eq!(facts.api_server(), Some("192.0.2.20:6443".parse().unwrap()));
+    let switched = text.replace("current-context: hub-outside", "current-context: other");
+    write(dir.path(), "kubeconfig.new", &switched, 0o600);
+    std::fs::rename(
+        dir.path().join("kubeconfig.new"),
+        dir.path().join("kubeconfig"),
+    )
+    .unwrap();
+    assert_eq!(facts.api_server(), Some("192.0.2.21:6444".parse().unwrap()));
 }
 
 /// [6.4-I] A plug-in that fails and writes secrets on its standard error:

@@ -164,7 +164,7 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
             instances: read(strict, 0, instances_on(app, &name)).await?,
             publishers: entry.publishers.clone(),
             sweep: sweep_info(app, &name),
-            api_token: api_token_info(entry, &app.config.server.keys_dir, now_secs()),
+            api_token: api_token_info_async(entry, &app.config.server.keys_dir).await,
             name,
         });
     }
@@ -204,6 +204,20 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// [`api_token_info`] off the runtime's workers: it opens and reads the
+/// token file or the kubeconfig, which a worker does not wait for while the
+/// admin status is answered.
+pub async fn api_token_info_async(
+    entry: &openseat_types::config::BackendConfig,
+    keys_dir: &std::path::Path,
+) -> Option<openseat_types::api::backends::ApiTokenInfo> {
+    let (entry, keys_dir) = (entry.clone(), keys_dir.to_owned());
+    tokio::task::spawn_blocking(move || api_token_info(&entry, &keys_dir, now_secs()))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The token of a `kubernetes` entry with `api_server` (stage 6, C83), as
@@ -428,6 +442,44 @@ mod tests {
             part(serde_json::json!({"alg": "RS256"})),
             part(claims)
         )
+    }
+
+    /// The status handler reads the token's file or the kubeconfig off
+    /// the runtime's workers ([`api_token_info_async`]): on a runtime of
+    /// one thread it answers as the plain call does, and a file that is a
+    /// FIFO with no writer is refused and not waited for.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_status_reads_the_token_off_the_workers_and_does_not_wait_on_a_fifo() {
+        use std::os::unix::fs::PermissionsExt;
+        let keys = tempfile::tempdir().unwrap();
+        let entry: openseat_types::config::BackendConfig = toml::from_str(
+            "name = \"k8s\"\nkind = \"kubernetes\"\n\
+             api_server = \"https://192.0.2.20:6443\"\n\
+             api_ca_file = \"kubernetes-ca.crt\"\napi_token_file = \"kubernetes-token\"",
+        )
+        .unwrap();
+        let token = keys.path().join("kubernetes-token");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&token)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let shown = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            api_token_info_async(&entry, keys.path()),
+        )
+        .await
+        .expect("a FIFO was waited on")
+        .unwrap();
+        assert_eq!(
+            shown.level,
+            openseat_types::api::backends::TokenLevel::Problem
+        );
+        std::fs::remove_file(&token).unwrap();
+        std::fs::write(&token, token_ending(Some(now_secs() + 30 * 86_400))).unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let shown = api_token_info_async(&entry, keys.path()).await.unwrap();
+        assert_eq!(shown.level, openseat_types::api::backends::TokenLevel::Good);
     }
 
     /// Stage 6, C83: `admin status` shows the end of the token of a Hub

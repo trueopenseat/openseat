@@ -91,14 +91,43 @@ impl Pem {
                     .map_err(|e| format!("the key file {} cannot be read: {e}", path.display()))?;
                 Ok(bytes)
             }
-            Pem::File(path) => std::fs::read(path)
-                .map_err(|e| format!("the file {} cannot be read: {e}", path.display())),
+            Pem::File(path) => read_plain(path),
         }
     }
 }
 
+/// The most of a certificate or authority file that is read.
+const MAX_PEM: u64 = 1024 * 1024;
+
+/// A file of certificates, opened without waiting (a FIFO named for an
+/// authority is not waited on), a regular file, bounded.
+fn read_plain(path: &Path) -> Result<Vec<u8>, String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let said =
+        |e: &dyn std::fmt::Display| format!("the file {} cannot be read: {e}", path.display());
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| said(&e))?;
+    let file = std::fs::File::from(fd);
+    if !file.metadata().map_err(|e| said(&e))?.is_file() {
+        return Err(said(&"it is not a plain file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PEM + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| said(&e))?;
+    if bytes.len() as u64 > MAX_PEM {
+        return Err(said(&format!("it is larger than {MAX_PEM} bytes")));
+    }
+    Ok(bytes)
+}
+
 /// A credential plug-in (`exec`) as the kubeconfig names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Exec {
     pub api_version: String,
     pub command: String,
@@ -108,6 +137,17 @@ pub struct Exec {
     pub provide_cluster_info: bool,
     /// The kubeconfig's directory: a command with a `/` is relative to it.
     pub dir: PathBuf,
+}
+
+/// Only the command and the protocol: the arguments and the environment
+/// may carry a secret.
+impl std::fmt::Debug for Exec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Exec")
+            .field("command", &self.command)
+            .field("api_version", &self.api_version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Exec {
@@ -184,26 +224,59 @@ impl Resolved {
 // ---------------------------------------------------------------------
 // Reading the file.
 
-/// Counts the aliases of a YAML text: a kubeconfig has none, and an alias
-/// is copied by the reader, so that a few lines could be made very large.
-struct Aliases(usize);
+/// The deepest nesting of sequences and mappings that is read. A kubeconfig
+/// is about six levels deep; the reader of YAML, which builds a tree by
+/// recursion, would overflow the stack of the Hub on a text of
+/// `- - - - ...`, so the text is walked first, event by event, with no
+/// recursion of its own.
+pub const MAX_DEPTH: usize = 64;
 
-impl yaml_rust2::parser::EventReceiver for Aliases {
-    fn on_event(&mut self, ev: yaml_rust2::parser::Event) {
-        if matches!(ev, yaml_rust2::parser::Event::Alias(_)) {
-            self.0 += 1;
+/// Walks the events of a YAML text: refuses a nesting beyond
+/// [`MAX_DEPTH`] before any tree is built, and counts the aliases (a
+/// kubeconfig has none, and an alias is copied by the reader, so that a few
+/// lines could be made very large).
+fn survey(text: &str) -> Result<usize, String> {
+    use yaml_rust2::parser::Event;
+    let mut parser = yaml_rust2::parser::Parser::new_from_str(text);
+    let (mut depth, mut aliases) = (0usize, 0usize);
+    loop {
+        let (event, _) = parser
+            .next_token()
+            .map_err(|e| format!("it is not YAML: {e}"))?;
+        match event {
+            Event::SequenceStart(..) | Event::MappingStart(..) => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return Err(format!(
+                        "it nests lists and mappings deeper than {MAX_DEPTH} levels, which a \
+                         kubeconfig does not do and which is not read"
+                    ));
+                }
+            }
+            Event::SequenceEnd | Event::MappingEnd => depth = depth.saturating_sub(1),
+            Event::Alias(_) => aliases += 1,
+            Event::StreamEnd => return Ok(aliases),
+            _ => {}
         }
     }
 }
 
-fn to_json(yaml: &yaml_rust2::Yaml) -> Result<Value, String> {
+fn to_json(yaml: &yaml_rust2::Yaml, depth: usize) -> Result<Value, String> {
     use yaml_rust2::Yaml;
+    if depth > MAX_DEPTH {
+        return Err(format!("it nests deeper than {MAX_DEPTH} levels"));
+    }
     Ok(match yaml {
         Yaml::String(s) | Yaml::Real(s) => Value::String(s.clone()),
         Yaml::Integer(i) => Value::from(*i),
         Yaml::Boolean(b) => Value::Bool(*b),
         Yaml::Null => Value::Null,
-        Yaml::Array(items) => Value::Array(items.iter().map(to_json).collect::<Result<_, _>>()?),
+        Yaml::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| to_json(item, depth + 1))
+                .collect::<Result<_, _>>()?,
+        ),
         Yaml::Hash(map) => {
             let mut out = Map::new();
             for (k, v) in map {
@@ -211,7 +284,7 @@ fn to_json(yaml: &yaml_rust2::Yaml) -> Result<Value, String> {
                     Yaml::String(s) => s.clone(),
                     _ => return Err("a key of a mapping is not a string".to_owned()),
                 };
-                out.insert(key, to_json(v)?);
+                out.insert(key, to_json(v, depth + 1)?);
             }
             Value::Object(out)
         }
@@ -224,11 +297,7 @@ fn to_json(yaml: &yaml_rust2::Yaml) -> Result<Value, String> {
 /// The text of a kubeconfig as JSON: one YAML document (JSON is YAML too),
 /// with no anchors or aliases.
 pub fn yaml_to_json(text: &str) -> Result<Value, String> {
-    let mut aliases = Aliases(0);
-    yaml_rust2::parser::Parser::new_from_str(text)
-        .load(&mut aliases, true)
-        .map_err(|e| format!("it is not YAML: {e}"))?;
-    if aliases.0 > 0 {
+    if survey(text)? > 0 {
         return Err(
             "it uses YAML aliases (`*name`), which a kubeconfig does not need and \
                     which are not taken"
@@ -238,7 +307,7 @@ pub fn yaml_to_json(text: &str) -> Result<Value, String> {
     let docs =
         yaml_rust2::YamlLoader::load_from_str(text).map_err(|e| format!("it is not YAML: {e}"))?;
     match docs.as_slice() {
-        [one] => to_json(one),
+        [one] => to_json(one, 0),
         [] => Err("it is empty".to_owned()),
         _ => Err("it holds more than one YAML document".to_owned()),
     }
@@ -644,7 +713,6 @@ struct Stamp {
 /// Opens the kubeconfig and judges it as the token file is (C83); its
 /// stamp, and its text where `known` is not its stamp.
 fn open_kubeconfig(file: &Path, known: Option<Stamp>) -> Result<(Stamp, Option<String>), String> {
-    use std::io::Read as _;
     use std::os::unix::fs::MetadataExt;
     let (opened, meta) = open_private(file).map_err(|e| e.text_as("kubeconfig", file, ""))?;
     let stamp = Stamp {
@@ -663,12 +731,26 @@ fn open_kubeconfig(file: &Path, known: Option<Stamp>) -> Result<(Stamp, Option<S
             file.display()
         ));
     }
+    Ok((stamp, Some(read_bounded(opened, file)?)))
+}
+
+/// The text of `reader`, which is the kubeconfig `file`: at most
+/// [`MAX_KUBECONFIG`] bytes. A file that grew since its size was read is
+/// refused, not cut.
+fn read_bounded(reader: impl std::io::Read, file: &Path) -> Result<String, String> {
+    use std::io::Read as _;
     let mut text = String::new();
-    opened
+    reader
         .take(MAX_KUBECONFIG + 1)
         .read_to_string(&mut text)
         .map_err(|e| format!("the kubeconfig {} cannot be read: {e}", file.display()))?;
-    Ok((stamp, Some(text)))
+    if text.len() as u64 > MAX_KUBECONFIG {
+        return Err(format!(
+            "the kubeconfig {} is larger than {MAX_KUBECONFIG} bytes",
+            file.display()
+        ));
+    }
+    Ok(text)
 }
 
 /// The kubeconfig `file` as the start judges it, with its chosen context.
@@ -845,6 +927,17 @@ fn cluster_info(resolved: &Resolved) -> Result<Value, String> {
     Ok(cluster)
 }
 
+/// Kills a plug-in's process group when it goes out of scope.
+struct GroupKill(Option<rustix::process::Pid>);
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 /// Runs a credential plug-in once, as described in the module's text,
 /// and reads its answer. `now` is the time in seconds since the epoch;
 /// a credential that ends at or before it is refused.
@@ -886,7 +979,14 @@ pub async fn run_exec(
     let mut child = command
         .spawn()
         .map_err(|e| format!("{named} cannot be started: {e}"))?;
-    let group = child.id();
+    // Whatever ends this function, the run's end, a timeout, an error or
+    // the future being dropped, the plug-in's whole process group is
+    // killed, not the leader alone: a child it left behind does not stay.
+    let _group = GroupKill(
+        child
+            .id()
+            .and_then(|p| rustix::process::Pid::from_raw(p as i32)),
+    );
     let mut stdout = child.stdout.take().ok_or("no standard output")?;
     let mut stderr = child.stderr.take().ok_or("no standard error")?;
     let run = async {
@@ -919,9 +1019,6 @@ pub async fn run_exec(
     let (out, err, status) = match tokio::time::timeout(timeout, run).await {
         Ok(done) => done,
         Err(_) => {
-            if let Some(pid) = group.and_then(|p| rustix::process::Pid::from_raw(p as i32)) {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            }
             return Err(format!(
                 "{named} did not answer within {} s and was stopped",
                 timeout.as_secs()
@@ -981,7 +1078,13 @@ pub async fn run_exec(
         text("clientCertificateData"),
         text("clientKeyData"),
     ) {
-        (Some(token), None, None) => ExecCredential::Token(token.trim().to_owned()),
+        (Some(token), None, None) => {
+            let token = token.trim();
+            if token.is_empty() {
+                return Err(format!("{named}'s answer holds an empty `token`"));
+            }
+            ExecCredential::Token(token.to_owned())
+        }
         (None, Some(cert), Some(key)) => ExecCredential::ClientCertificate {
             cert: cert.as_bytes().to_vec(),
             key: key.as_bytes().to_vec(),
@@ -1050,11 +1153,58 @@ struct Issued {
     renew_at: Option<i64>,
 }
 
+/// What a plug-in's credential is for: the plug-in and the cluster it is
+/// sent to. A credential is kept only for the same; after a switch to
+/// another cluster that shares the plug-in's user, the plug-in is run
+/// again, and the first cluster's credential is not sent to the second.
+#[derive(Clone, PartialEq, Eq)]
+struct IssueKey {
+    exec: Exec,
+    server: String,
+    ca: Pem,
+    tls_server_name: Option<String>,
+}
+
 #[derive(Default)]
 struct ExecState {
-    exec: Option<Exec>,
+    key: Option<IssueKey>,
     issued: Option<Arc<Issued>>,
-    failed: Option<(Instant, Exec, String)>,
+}
+
+/// A credential's own life is at least this long, in seconds, before it
+/// is run for again: a plug-in whose credential ends inside
+/// [`EXPIRY_MARGIN`] is not run at every request.
+const MIN_LIFE: i64 = 10;
+
+/// When a credential issued at `issued_at` that ends at `end` is run for
+/// again: the margin before its end, but not before [`MIN_LIFE`] of use.
+/// It is never used at or after `end`, whatever this says.
+pub fn renew_point(end: i64, issued_at: i64) -> i64 {
+    (end - EXPIRY_MARGIN).max(issued_at + MIN_LIFE)
+}
+
+/// Records, when dropped armed, that a run of the plug-in was cancelled
+/// (its future dropped): the same pause as for a failure follows.
+struct Cancelled<'a> {
+    live: &'a Live,
+    context: &'a str,
+    key: Option<IssueKey>,
+}
+
+impl Drop for Cancelled<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let why = format!(
+                "the credential plug-in's run was cancelled before it answered, and its \
+                 process group was stopped; it is run again after {} s",
+                FAILED_PAUSE.as_secs()
+            );
+            self.live
+                .note(self.context, |n| n.error = Some(why.clone()));
+            *self.live.failed.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((Instant::now(), key, why));
+        }
+    }
 }
 
 struct Loaded {
@@ -1072,7 +1222,9 @@ pub struct Live {
     exec: tokio::sync::Mutex<ExecState>,
     /// The last credential's id and end, for [`Live::seen`] without the
     /// lock a running plug-in holds.
-    last: Mutex<Option<(u64, Option<i64>)>>,
+    last: Mutex<Option<(String, ExecNote)>>,
+    /// The last failed (or cancelled) run, and for what.
+    failed: Mutex<Option<(Instant, IssueKey, String)>>,
     versions: AtomicU64,
     /// The id of the last plug-in credential the API answered `401` to.
     refused: AtomicU64,
@@ -1093,6 +1245,7 @@ impl Live {
             loaded: Mutex::new(None),
             exec: tokio::sync::Mutex::new(ExecState::default()),
             last: Mutex::new(None),
+            failed: Mutex::new(None),
             versions: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             timeout: PLUGIN_TIMEOUT,
@@ -1145,12 +1298,18 @@ impl Live {
     }
 
     /// The credential of a plug-in, kept or run for now.
-    async fn issued(&self, exec: &Exec, resolved: &Resolved) -> Result<Arc<Issued>, String> {
+    async fn issued(&self, exec: &Exec, resolved: &Arc<Resolved>) -> Result<Arc<Issued>, String> {
+        let key = IssueKey {
+            exec: exec.clone(),
+            server: resolved.server.clone(),
+            ca: resolved.ca.clone(),
+            tls_server_name: resolved.tls_server_name.clone(),
+        };
         let mut state = self.exec.lock().await;
-        if state.exec.as_ref() != Some(exec) {
+        if state.key.as_ref() != Some(&key) {
             *state = ExecState {
-                exec: Some(exec.clone()),
-                ..ExecState::default()
+                key: Some(key.clone()),
+                issued: None,
             };
         }
         let now = now_secs();
@@ -1161,35 +1320,67 @@ impl Live {
         {
             return Ok(issued.clone());
         }
-        if let Some((at, failed_exec, why)) = &state.failed
-            && failed_exec == exec
+        if let Some((at, failed_key, why)) = &*self.failed.lock().unwrap_or_else(|e| e.into_inner())
+            && *failed_key == key
             && at.elapsed() < FAILED_PAUSE
         {
             return Err(why.clone());
         }
-        let cluster = if exec.provide_cluster_info {
-            Some(cluster_info(resolved)?)
-        } else {
-            None
+        let mut cancelled = Cancelled {
+            live: self,
+            context: &resolved.context,
+            key: Some(key.clone()),
         };
-        match run_exec(exec, cluster, self.timeout, now).await {
+        let run = async {
+            let cluster = if exec.provide_cluster_info {
+                // The authority's file is read off the runtime's workers.
+                let resolved = resolved.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || cluster_info(&resolved))
+                        .await
+                        .map_err(|e| format!("the cluster's authority cannot be read: {e}"))??,
+                )
+            } else {
+                None
+            };
+            run_exec(exec, cluster, self.timeout, now).await
+        };
+        let ran = run.await;
+        cancelled.key = None;
+        let issued_at = now_secs();
+        let ran = ran.and_then(|output| match output.end {
+            // It ended while the plug-in ran.
+            Some(end) if end <= issued_at => Err(format!(
+                "the credential plug-in `{}` gave a credential that ended at {}: it is not used",
+                exec.command,
+                utc_text(end)
+            )),
+            _ => Ok(output),
+        });
+        match ran {
             Ok(output) => {
                 let id = self.versions.fetch_add(1, Ordering::Relaxed) + 1;
-                let renew_at = output.end.map(|end| end - EXPIRY_MARGIN);
-                *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, output.end));
-                self.record_end(output.end);
+                // Inside the margin already, it is used until the floor of
+                // [`renew_point`], not run for at every request.
+                let renew_at = output.end.map(|end| renew_point(end, issued_at));
+                self.note(&resolved.context, |n| {
+                    n.end = Some(output.end);
+                    n.error = None;
+                });
                 let issued = Arc::new(Issued {
                     id,
                     output,
                     renew_at,
                 });
                 state.issued = Some(issued.clone());
-                state.failed = None;
+                *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 Ok(issued)
             }
             Err(why) => {
                 state.issued = None;
-                state.failed = Some((Instant::now(), exec.clone(), why.clone()));
+                self.note(&resolved.context, |n| n.error = Some(why.clone()));
+                *self.failed.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((Instant::now(), key, why.clone()));
                 Err(why)
             }
         }
@@ -1256,8 +1447,13 @@ impl Live {
     /// server, the credential's kind and its end where known.
     pub fn seen(&self) -> Result<CredentialSeen, String> {
         let (_, resolved) = self.current()?;
-        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(seen_of(&resolved, last.map(|(_, end)| end)))
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // What a plug-in gave for another context is not this one's.
+        let note = last
+            .filter(|(c, _)| *c == resolved.context)
+            .map(|(_, n)| n)
+            .unwrap_or_default();
+        Ok(seen_of(&resolved, note))
     }
 }
 
@@ -1274,6 +1470,9 @@ pub struct CredentialSeen {
     pub end: Result<Option<i64>, String>,
     /// For a plug-in: whether it has run in this process.
     pub exec_ran: Option<bool>,
+    /// For a plug-in: why its last run failed (redacted, bounded), until a
+    /// run succeeds.
+    pub exec_error: Option<String>,
 }
 
 /// The end of the first certificate of PEM text (`notAfter`).
@@ -1291,9 +1490,22 @@ pub fn certificate_end(pem: &[u8]) -> Result<i64, String> {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)))
 }
 
-/// What is seen of `resolved`'s credential; `exec_end`: the end of the
-/// credential its plug-in last gave in this process, if it ran.
-pub fn seen_of(resolved: &Resolved, exec_end: Option<Option<i64>>) -> CredentialSeen {
+/// What this process knows of a plug-in's runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecNote {
+    /// The end of the credential it last gave, if it ever did.
+    pub end: Option<Option<i64>>,
+    /// Why its last run failed, if it did.
+    pub error: Option<String>,
+}
+
+/// What is seen of `resolved`'s credential; `note`: what its plug-in did
+/// in this process.
+pub fn seen_of(resolved: &Resolved, note: ExecNote) -> CredentialSeen {
+    let ExecNote {
+        end: exec_end,
+        error: exec_error,
+    } = note;
     let mut exec_ran = None;
     let end = match &resolved.credential {
         Credential::Token(token) => Ok(token_expiry(token)),
@@ -1316,25 +1528,43 @@ pub fn seen_of(resolved: &Resolved, exec_end: Option<Option<i64>>) -> Credential
         kind: resolved.credential.kind(),
         end,
         exec_ran,
+        exec_error,
     }
 }
 
 /// The ends of the credentials plug-ins gave in this process, by
 /// kubeconfig and context, for `admin status`, which reads the file but
 /// runs no plug-in.
-static EXEC_ENDS: Mutex<Vec<(ExecKey, Option<i64>)>> = Mutex::new(Vec::new());
+static EXEC_ENDS: Mutex<Vec<(ExecKey, ExecNote)>> = Mutex::new(Vec::new());
 
-/// A kubeconfig and its context, as `api_kubeconfig` and `api_context`
-/// name them.
-type ExecKey = (PathBuf, Option<String>);
+/// A kubeconfig and the name of the context it resolved to (a
+/// `current-context` switch is another key).
+type ExecKey = (PathBuf, String);
 
 impl Live {
-    fn record_end(&self, end: Option<i64>) {
-        let key = (self.file.clone(), self.context.clone());
+    /// Changes what is known of the plug-in's runs for `context`: of this
+    /// client, and of this process (for `admin status`).
+    fn note(&self, context: &str, change: impl Fn(&mut ExecNote)) {
+        {
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            match last.as_mut() {
+                Some((c, n)) if c == context => change(n),
+                _ => {
+                    let mut n = ExecNote::default();
+                    change(&mut n);
+                    *last = Some((context.to_owned(), n));
+                }
+            }
+        }
+        let key = (self.file.clone(), context.to_owned());
         let mut ends = EXEC_ENDS.lock().unwrap_or_else(|e| e.into_inner());
         match ends.iter_mut().find(|(k, _)| *k == key) {
-            Some(entry) => entry.1 = end,
-            None => ends.push((key, end)),
+            Some((_, n)) => change(n),
+            None => {
+                let mut n = ExecNote::default();
+                change(&mut n);
+                ends.push((key, n));
+            }
         }
     }
 }
@@ -1344,19 +1574,21 @@ impl Live {
 /// the one it last gave in this process.
 pub fn seen_in_file(file: &Path, context: Option<&str>) -> Result<CredentialSeen, String> {
     let resolved = load(file, context)?;
-    let key = (file.to_owned(), context.map(str::to_owned));
-    let end = EXEC_ENDS
+    let key = (file.to_owned(), resolved.context.clone());
+    let note = EXEC_ENDS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|(k, _)| *k == key)
-        .map(|(_, end)| *end);
-    Ok(seen_of(&resolved, end))
+        .map(|(_, note)| note.clone())
+        .unwrap_or_default();
+    Ok(seen_of(&resolved, note))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read as _;
 
     const BASE: &str = "apiVersion: v1
 kind: Config
@@ -1426,6 +1658,19 @@ users:
         assert_eq!(resolved.credential, Credential::TokenFile("/k/t".into()));
         // The debug form never shows a token.
         assert!(!format!("{:?}", parse(BASE, Path::new("/k"), None)).contains("t0ken"));
+        // Nor a plug-in's arguments or environment: only its command and
+        // protocol.
+        let exec = BASE.replace(
+            "    token: t0ken",
+            "    exec:\n      apiVersion: client.authentication.k8s.io/v1\n      command: get-token\n      \
+             args: [--password, s3cret-arg]\n      env:\n      - name: SECRET\n        value: s3cret-env\n",
+        );
+        let parsed = parse(&exec, Path::new("/k"), None).unwrap();
+        let shown = format!("{parsed:?} {:?}", parsed.credential);
+        assert!(shown.contains("get-token") && shown.contains("client.authentication"));
+        for secret in ["s3cret-arg", "s3cret-env", "SECRET", "--password"] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
     }
 
     /// [6.4-I] Each refusal of a kubeconfig, with its field and reason.
@@ -1570,6 +1815,130 @@ users:
             panic!()
         };
         assert_eq!(spec.program(), Path::new("/k/./bin/get-token"));
+    }
+
+    /// [6.4-I] A text nested without bound would overflow the stack of
+    /// the reader of YAML, which builds its tree by recursion: it is
+    /// refused after a walk of the events, whatever the form of the
+    /// nesting, and the conversion to JSON keeps the same bound.
+    #[test]
+    fn a_text_nested_too_deep_is_refused_and_not_built() {
+        let blocks = format!("{}x", "- ".repeat(100_000));
+        let flows = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let maps = (0..2000).fold(String::new(), |t, i| format!("{t}{}k:\n", " ".repeat(i)));
+        for text in [blocks, maps] {
+            let why = yaml_to_json(&text).unwrap_err();
+            assert!(
+                why.contains("deeper than"),
+                "{}",
+                &why[..why.len().min(200)]
+            );
+            assert!(parse(&text, Path::new("/k"), None).is_err());
+        }
+        // The scanner has a limit of its own for the flow form.
+        assert!(yaml_to_json(&flows).is_err());
+        // Within the bound it is read.
+        let ok = format!(
+            "{}x{}",
+            "[".repeat(MAX_DEPTH - 1),
+            "]".repeat(MAX_DEPTH - 1)
+        );
+        assert!(yaml_to_json(&ok).is_ok());
+        let over = format!(
+            "{}x{}",
+            "[".repeat(MAX_DEPTH + 1),
+            "]".repeat(MAX_DEPTH + 1)
+        );
+        assert!(yaml_to_json(&over).unwrap_err().contains("deeper than"));
+        // The conversion's own bound.
+        let mut tree = yaml_rust2::Yaml::Null;
+        for _ in 0..MAX_DEPTH + 10 {
+            tree = yaml_rust2::Yaml::Array(vec![tree]);
+        }
+        assert!(to_json(&tree, 0).unwrap_err().contains("deeper than"));
+    }
+
+    /// [6.4-I] A kubeconfig that grew past the bound after its size was
+    /// read is refused, not cut; one of the bound's size is read.
+    #[test]
+    fn a_kubeconfig_beyond_the_bound_is_refused_not_cut() {
+        let at = std::io::repeat(b' ').take(MAX_KUBECONFIG);
+        assert_eq!(
+            read_bounded(at, Path::new("/k/c")).unwrap().len() as u64,
+            MAX_KUBECONFIG
+        );
+        let over = std::io::repeat(b' ').take(MAX_KUBECONFIG + 5);
+        let why = read_bounded(over, Path::new("/k/c")).unwrap_err();
+        assert!(why.contains("larger than"), "{why}");
+    }
+
+    /// [6.4-I] An authority named by a FIFO with no writer is refused,
+    /// not waited for.
+    #[test]
+    fn an_authority_that_is_a_fifo_is_not_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("ca.crt");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Pem::File(path).read(false));
+        });
+        let why = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the read waited on a FIFO")
+            .unwrap_err();
+        assert!(why.contains("not a plain file"), "{why}");
+        // A plain file, and a link to one (a mounted configuration's), are read.
+        std::fs::write(dir.path().join("real.crt"), b"pem").unwrap();
+        std::os::unix::fs::symlink("real.crt", dir.path().join("link.crt")).unwrap();
+        assert_eq!(
+            Pem::File(dir.path().join("link.crt")).read(false).unwrap(),
+            b"pem"
+        );
+    }
+
+    /// [6.4-I] A credential within the margin of its end when issued is
+    /// used until the floor of ten seconds, not run for at every
+    /// request; one far from its end is run for a margin before it.
+    #[test]
+    fn a_credential_inside_the_margin_is_kept_for_a_floor() {
+        assert_eq!(renew_point(10_000, 1_000), 9_940);
+        assert_eq!(renew_point(1_030, 1_000), 1_010);
+        assert_eq!(renew_point(1_005, 1_000), 1_010);
+    }
+
+    /// [6.4-I] A plug-in's answer with a token of white space is not a
+    /// credential.
+    #[tokio::test]
+    async fn a_plugin_token_of_white_space_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("p.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho '{\"apiVersion\":\"client.authentication.k8s.io/v1\",\"kind\":\"ExecCredential\",\"status\":{\"token\":\"   \"}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let exec = Exec {
+            api_version: "client.authentication.k8s.io/v1".into(),
+            command: script.display().to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            provide_cluster_info: false,
+            dir: dir.path().to_owned(),
+        };
+        let why = run_exec(&exec, None, Duration::from_secs(10), 0)
+            .await
+            .unwrap_err();
+        assert!(why.contains("empty `token`"), "{why}");
     }
 
     /// [6.4-I] A plug-in's error is quoted bounded, on one line, with

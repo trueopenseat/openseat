@@ -254,13 +254,30 @@ fn annotation<'a>(namespace: &'a NamespaceSeen, key: &str) -> Option<&'a str> {
 /// (C84): a service account, not in the content namespace, and the one
 /// the content namespace names; where it names none, in the release's
 /// namespace at least.
-pub fn judge_account(s: &mut ReportSection, user: &str, content: &str, namespace: &NamespaceSeen) {
+pub fn judge_account(
+    s: &mut ReportSection,
+    user: &str,
+    content: &str,
+    namespace: &NamespaceSeen,
+    kubeconfig: bool,
+) {
     let Some((own, _)) = service_account(user) else {
+        let (what, put) = if kubeconfig {
+            (
+                "credential",
+                "Use a context of `api_kubeconfig` whose user is the chart's account (its \
+                 token, or a plug-in that gives one)",
+            )
+        } else {
+            (
+                "token",
+                "Make a token of the chart's account (`kubectl create token ... --duration`) \
+                 and put it in `api_token_file`",
+            )
+        };
         s.problem(format!(
-            "the token is for `{user}`, which is not a service account: an administrator's \
-             or a person's credential, not the chart's account for a Hub outside. Make a \
-             token of the chart's account (`kubectl create token ... --duration`) and put it \
-             in `api_token_file`"
+            "the {what} is for `{user}`, which is not a service account: an administrator's \
+             or a person's credential, not the chart's account for a Hub outside. {put}"
         ));
         return;
     };
@@ -382,7 +399,8 @@ fn life_of(what: &str, end: &Result<Option<i64>, String>, now: i64) -> (TokenLif
 /// and a client certificate the operator renews are judged by the
 /// thresholds of a token file (C83); a plug-in's credential is renewed by
 /// the Hub, which runs the plug-in again before its end, so its end is
-/// shown and not judged.
+/// shown, and judged only where it is past or the plug-in's last run
+/// failed.
 pub fn credential_life(
     seen: &Result<super::kubeconfig::CredentialSeen, String>,
     now: i64,
@@ -396,6 +414,13 @@ pub fn credential_life(
         seen.context, seen.server, seen.kind
     );
     let (life, said) = match (seen.exec_ran, &seen.end) {
+        (Some(_), _) if seen.exec_error.is_some() => (
+            TokenLife::Problem,
+            format!(
+                "the plug-in's last run failed, and nothing is sent until it succeeds: {}",
+                seen.exec_error.as_deref().unwrap_or_default()
+            ),
+        ),
         (Some(false), _) => (
             TokenLife::Good,
             "the plug-in has not run in this process yet: its credential's end is known once \
@@ -407,6 +432,15 @@ pub fn credential_life(
             "the plug-in named no end (`expirationTimestamp`): its credential is kept until \
              the API answers 401, and the plug-in is then run again"
                 .to_owned(),
+        ),
+        (Some(true), Ok(Some(end))) if *end <= now => (
+            TokenLife::Problem,
+            format!(
+                "the plug-in's last credential ended at {}: it is not used, and the plug-in is \
+                 run again at the next request; if this stays, the plug-in gives credentials \
+                 that have ended",
+                super::client::utc_text(*end)
+            ),
         ),
         (Some(true), Ok(Some(end))) => (
             TokenLife::Good,
@@ -420,6 +454,32 @@ pub fn credential_life(
         _ => life_of("token", &seen.end, now),
     };
     (life, format!("{head}: {said}"))
+}
+
+/// The credential of a Hub outside as a line of `check`: a kubeconfig's
+/// (C98) by [`credential_life`], a token file's (C83) by its life. What
+/// the credential gave for the request `check` made (`token_end`) is not
+/// discarded where a kubeconfig is in use: its failure is a problem of its
+/// own where the credential's line did not already say so.
+pub fn judge_credential(s: &mut ReportSection, seen: &OutsideSeen, now: i64) {
+    match &seen.credential {
+        Some(credential) => {
+            let (life, said) = credential_life(credential, now);
+            match life {
+                TokenLife::Good => s.shown(said),
+                TokenLife::Warning => s.warning(said),
+                TokenLife::Problem => s.problem(said),
+            }
+            if life != TokenLife::Problem
+                && let Err(why) = &seen.token_end
+            {
+                s.problem(format!(
+                    "the kubeconfig's credential could not be taken for the request: {why}"
+                ));
+            }
+        }
+        None => judge_token_life(s, &seen.token_end, now),
+    }
 }
 
 /// The remaining life of the token of a Hub outside (C83), at `now`
@@ -502,7 +562,13 @@ async fn outside(examiner: &Examiner, entry: &Entry<'_>) -> Option<ReportSection
     );
     let content = entry.settings.map_or("", |s| s.namespace.as_str());
     match &seen.account {
-        Ok(user) => judge_account(&mut s, user, content, &facts.namespace().await),
+        Ok(user) => judge_account(
+            &mut s,
+            user,
+            content,
+            &facts.namespace().await,
+            seen.credential.is_some(),
+        ),
         Err(why) => s.problem(format!(
             "who the token is for could not be asked (a `SelfSubjectReview`), so it is not \
              known to be the chart's account: {why}"
@@ -511,15 +577,7 @@ async fn outside(examiner: &Examiner, entry: &Entry<'_>) -> Option<ReportSection
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    match &seen.credential {
-        // A kubeconfig (C98): its context, server, credential and end.
-        Some(credential) => match credential_life(credential, now) {
-            (TokenLife::Good, said) => s.shown(said),
-            (TokenLife::Warning, said) => s.warning(said),
-            (TokenLife::Problem, said) => s.problem(said),
-        },
-        None => judge_token_life(&mut s, &seen.token_end, now),
-    }
+    judge_credential(&mut s, &seen, now);
     match &seen.clock {
         Ok(clock) => match judge_clock(clock) {
             ClockVerdict::Within(said) => s.shown(said),
@@ -1218,6 +1276,7 @@ mod tests {
                 kind: kind.into(),
                 end: Ok(end),
                 exec_ran,
+                exec_error: None,
             })
         };
         for (left, level) in [
@@ -1256,6 +1315,75 @@ mod tests {
         assert!(said.contains("not used"), "{said}");
     }
 
+    /// [6.4-I] A plug-in's last failure, and a credential of it that is
+    /// past its end, are problems; what the request of `check` found
+    /// wrong with the credential is not discarded; and the account's
+    /// message names `api_kubeconfig` where a kubeconfig is in use.
+    #[test]
+    fn a_plugin_that_failed_or_ended_is_a_problem_and_the_account_names_its_form() {
+        use super::super::kubeconfig::CredentialSeen;
+        let now = 1_800_000_000;
+        let plugin = "a credential plug-in (`exec`: `get-token`, client.authentication.k8s.io/v1)";
+        let seen = |end, exec_ran, exec_error: Option<&str>| CredentialSeen {
+            context: "c".into(),
+            server: "https://192.0.2.20:6443".into(),
+            kind: plugin.into(),
+            end: Ok(end),
+            exec_ran,
+            exec_error: exec_error.map(str::to_owned),
+        };
+        let (life, said) = credential_life(
+            &Ok(seen(None, Some(false), Some("it failed (exit status: 3)"))),
+            now,
+        );
+        assert_eq!(life, TokenLife::Problem);
+        assert!(said.contains("exit status: 3"), "{said}");
+        let (life, said) = credential_life(&Ok(seen(Some(now - 5), Some(true), None)), now);
+        assert_eq!(life, TokenLife::Problem);
+        assert!(said.contains("ended at"), "{said}");
+        let (life, _) = credential_life(&Ok(seen(Some(now + 5), Some(true), None)), now);
+        assert_eq!(life, TokenLife::Good);
+
+        let outside = |credential, token_end| OutsideSeen {
+            account: Ok("u".into()),
+            token_end,
+            clock: Err("n/a".into()),
+            credential,
+        };
+        let judged = |seen: &OutsideSeen| {
+            let mut s = ReportSection::new("t");
+            judge_credential(&mut s, seen, now);
+            levels(&s)
+        };
+        // The request's failure is a problem beside a good line.
+        let good = Some(Ok(seen(Some(now + 600), Some(true), None)));
+        assert_eq!(
+            judged(&outside(good.clone(), Err("nothing is sent".into()))),
+            [ReportLevel::Shown, ReportLevel::Problem]
+        );
+        assert_eq!(
+            judged(&outside(good, Ok(Some(now + 600)))),
+            [ReportLevel::Shown]
+        );
+        // Said once where the credential's own line says it.
+        let failed = Some(Ok(seen(None, Some(false), Some("failed"))));
+        assert_eq!(
+            judged(&outside(failed, Err("nothing is sent".into()))),
+            [ReportLevel::Problem]
+        );
+
+        let named = NamespaceSeen::Read(serde_json::json!({"metadata": {"annotations": {}}}));
+        for (kubeconfig, said, not) in [
+            (true, "api_kubeconfig", "api_token_file"),
+            (false, "api_token_file", "api_kubeconfig"),
+        ] {
+            let mut s = ReportSection::new("t");
+            judge_account(&mut s, "kubernetes-admin", "content", &named, kubeconfig);
+            let text = s.lines[0].text.clone();
+            assert!(text.contains(said) && !text.contains(not), "{text}");
+        }
+    }
+
     /// [6.4-B] The account (C84): the chart's, as the content namespace
     /// names it; another, a person or an administrator, or an account of
     /// the content namespace, is a problem.
@@ -1268,7 +1396,7 @@ mod tests {
             RELEASE_NAMESPACE_ANNOTATION: "openseat"}}}));
         let judged = |user: &str, namespace: &NamespaceSeen| {
             let mut s = ReportSection::new("t");
-            judge_account(&mut s, user, "content", namespace);
+            judge_account(&mut s, user, "content", namespace, false);
             levels(&s)
         };
         let hub = "system:serviceaccount:openseat:openseat-hub";
@@ -1301,7 +1429,7 @@ mod tests {
                 HUB_ACCOUNT_ANNOTATION: named,
                 RELEASE_NAMESPACE_ANNOTATION: "openseat"}}}));
             let mut s = ReportSection::new("t");
-            judge_account(&mut s, hub, "content", &namespace);
+            judge_account(&mut s, hub, "content", &namespace, false);
             assert_eq!(
                 levels(&s),
                 [ReportLevel::Warning, ReportLevel::Shown],

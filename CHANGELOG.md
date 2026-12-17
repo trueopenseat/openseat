@@ -40,6 +40,19 @@ See the status and the known limitations in the [README](./README.md).
   `notAfter`, the plug-in's `expirationTimestamp`), with 6.4-B's
   thresholds for a credential the operator renews. The JSON of a
   backend's `api_token` gains `context`, `server` and `credential`.
+- **Hardening of the reader and the plug-in's credential.** A kubeconfig
+  that nests lists or mappings deeper than 64 levels, grows past 1 MiB
+  while it is read, or holds an alias is refused. A plug-in's credential
+  is kept for the one cluster it was issued for: after a switch of
+  `current-context` to a cluster that shares the plug-in's user it runs
+  again. A credential that is already within the 60 s margin when issued
+  is used until its end (and for at least ten seconds), not run for at
+  every request. A plug-in that is cancelled, or that has finished, has
+  its whole process group stopped; a cancelled run counts as a failure
+  (the five-second pause). A plug-in's empty token is refused. `check`
+  and `admin status` show a plug-in's last failure and a credential past
+  its end as problems, and name `api_kubeconfig` where the account is
+  wrong.
 - New dependency: `yaml-rust2` (MIT or Apache-2.0, without default
   features), to read the kubeconfig.
 

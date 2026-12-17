@@ -3726,9 +3726,17 @@ impl Facts for KubeFacts {
     /// The API's service address: what the Hub itself asks, when that is
     /// an address and not a name.
     fn api_server(&self) -> Option<SocketAddr> {
-        let cfg = self.client.config();
-        let host = cfg.host.trim_matches(['[', ']']);
-        Some(SocketAddr::new(host.parse().ok()?, cfg.port))
+        // The kubeconfig as it is now, not as it was at the start: a
+        // changed `server` is what is probed.
+        let (host, port) = match self.client.live_server() {
+            Some(server) => server?,
+            None => {
+                let cfg = self.client.config();
+                (cfg.host.clone(), cfg.port)
+            }
+        };
+        let host = host.trim_matches(['[', ']']);
+        Some(SocketAddr::new(host.parse().ok()?, port))
     }
 
     fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
