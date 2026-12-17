@@ -529,13 +529,51 @@ struct Party {
 }
 
 async fn party(identity: openseat_agent::pki::AgentIdentity) -> Party {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let tls = rustls::ServerConfig::builder_with_provider(openseat_agent::pki::provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![identity.cert.clone()], identity.private_key())
         .unwrap();
+    party_over(tls).await
+}
+
+/// Shows `cert` and signs the handshake with `key`, whatever key `cert`
+/// names: a party that replays a certificate it saw on the path.
+#[derive(Debug)]
+struct Replayed(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for Replayed {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// A [`Party`] that shows the certificate of `shown` and holds the key of
+/// `holds` only.
+async fn replaying_party(
+    shown: &openseat_agent::pki::AgentIdentity,
+    holds: &openseat_agent::pki::AgentIdentity,
+) -> Party {
+    let provider = openseat_agent::pki::provider();
+    let key = provider
+        .key_provider
+        .load_private_key(holds.private_key())
+        .unwrap();
+    let certified = rustls::sign::CertifiedKey::new(vec![shown.cert.clone()], key);
+    let tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Replayed(Arc::new(certified))));
+    party_over(tls).await
+}
+
+async fn party_over(tls: rustls::ServerConfig) -> Party {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -724,4 +762,49 @@ async fn an_older_agent_is_named_in_the_certificate_check_and_accepted_only_wher
         Err(LinkError::Identity(_))
     ));
     assert!(p.got_nothing());
+}
+
+/// From the review of 6.4-C: a party on the path that replays the real
+/// agent's whole certificate, binding and all, without its key passes the
+/// certificate check (the binding is of the key the certificate names) and
+/// fails at the handshake's CertificateVerify, which it cannot sign: at
+/// first contact and against the pin alike. Nothing is sent to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agents_certificate_replayed_without_its_key_fails_the_handshake() {
+    use openseat_agent::pki::{AgentIdentity, fingerprint};
+    let authority = AuthorityKey::generate("test authority").unwrap();
+    let real = AgentIdentity::generate(INSTANCE, NONCE).unwrap();
+    let own = AgentIdentity::generate(INSTANCE, NONCE).unwrap();
+    for pinned in [false, true] {
+        let p = replaying_party(&real, &own).await;
+        let mut params = first_contact(p.addr, &authority);
+        if pinned {
+            params.nonce = None;
+            params.pin = Some(fingerprint(real.cert.as_ref()));
+        }
+        match AgentLink::connect(params).await {
+            Ok(_) => panic!("pinned {pinned}: a replayed certificate was accepted"),
+            Err(e) => {
+                let m = e.to_string();
+                assert!(!matches!(e, LinkError::Unbound(_)), "pinned {pinned}: {m}");
+                // The CertificateVerify's signature, by another key.
+                assert!(m.contains("BadSignature"), "pinned {pinned}: {m}");
+                assert!(!m.contains(NONCE), "pinned {pinned}: {m}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(p.got_nothing(), "pinned {pinned}");
+    }
+    // The real agent's key with its certificate completes the handshake:
+    // the replay fails for the key alone.
+    let p = replaying_party(&real, &real).await;
+    let mut params = first_contact(p.addr, &authority);
+    params.hello_timeout = Duration::from_millis(500);
+    if let Err(LinkError::Identity(m) | LinkError::Unbound(m)) = AgentLink::connect(params).await {
+        panic!("refused: {m}");
+    }
+    until("the handshake completed", || {
+        p.completed.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
 }
