@@ -2032,23 +2032,56 @@ server's lease time, and another Hub may then take it. So:
   from when it completed.
 - **The gate.** Every action that changes the installation begins only
   while the last confirmation that succeeded was issued less than **20 s**
-  ago, and ends inside those 20 s: every create, delete and other change
-  asked of the cluster's API (each with a **10 s** deadline, cut further to
-  end inside the window; reads keep their 30 s), `env` and `stop` to an
-  agent, and every call on the data directory (checked when it is issued,
-  through the guarded calls every volume operation already goes through).
+  ago, and is asked again when its work begins (a job that waited in a
+  queue, or a thread that was started for it, asks once more as its first
+  step). It is asked of:
+  - every create, delete and other change asked of the cluster's API, each
+    with a **10 s** deadline cut further to end inside the window (reads
+    keep their 30 s; a dry run and a review change nothing and are not
+    gated), made by this Hub's own client or by the machine of the
+    backend, **the probe and check pods included**;
+  - the requests to an agent that change its pod (`env`, `stop`, `finish`,
+    the authority it trusts) and the `hello` of a connection, which raises
+    the agent's highest epoch: each is asked of the gate right before its
+    bytes are written, after any wait for the connection;
+  - every call of the Hub that makes, changes or removes something on the
+    data directory: the guarded calls of the volume, the trees the
+    `kubernetes` kind removes, copies and takes, the run's log, the
+    directories of the probe pods, the directories of builds, runs and
+    environments, and the writing of an upload. Reads are not gated.
   A hard mount that stops answering makes the confirmations wait, so the
   last success ages and the gate shuts by itself. While it is shut,
-  `admin status` says so among its warnings.
+  `admin status` says so among its warnings. **What is outside the gate**:
+  the work that the helper-based kinds (`podman`, `systemd`) do on their
+  own directories (a Hub outside serves `kubernetes` entries only), the
+  `backup` and `db copy` commands, and the steps inside an environment
+  build once it has begun.
 - **A lock found lost ends the Hub** (exit status 75): it is never taken
   back, by the Hub or by the client. The service manager may start it
-  again, and the new start takes the lock or is refused.
-- With a lease of at least 90 s, anything the Hub sent lands within 20 s of
-  a confirmation the server accepted, well inside a lease that cannot have
-  run out before.
-- **What the gate does not close**: a call on the volume that began inside
-  the window and then stalled on a hard mount can still reach the server
-  after it. The operator's fencing of the old host closes that (below).
+  again, and the new start takes the lock or is refused. A Hub that lets
+  the lock go (its end) shuts the gate first.
+- **The server's lease must be at least 90 seconds** (the NFSv4 lease time
+  of the server, `/proc/fs/nfsd/nfsv4leasetime` on Linux, whose default is
+  90: do not lower it). `check` cannot read it and says so each time.
+- **`recover_lost_locks` must be 0** on the Hub's host: the NFS client's
+  module parameter `nfs.recover_lost_locks`, whose default is 0. With 1 the
+  client takes a lost lock back silently after the lease, which would let a
+  Hub that was cut off believe it still holds it. `check` reads it and
+  fails otherwise.
+- The export needs **`secure`** ([above](#the-hubs-own-mount-of-the-shared-volume)),
+  and Kerberos (`sec=krb5i` or `krb5p`) is recommended: the lock and the
+  files are only as trustworthy as the clients the export admits.
+- **What a lease of at least 90 s buys**: whatever the Hub *begins* inside
+  the 20 s window of a confirmation the server accepted begins inside a
+  lease that cannot have run out. It does not bound what the Hub has
+  already sent. A request to the API whose time-out passes is closed (its
+  connection is dropped and not kept, and TCP_USER_TIMEOUT of 10 s on the
+  API's sockets ends one whose bytes the peer does not acknowledge), but
+  the time-outs count on the runtime's clock, `CLOCK_MONOTONIC`, which
+  stands still while the host is suspended, and a call on the volume that
+  began inside the window can stall on a hard mount and reach the server
+  after it. Such a request or call, already in flight, is closed only by
+  fencing the host ([below](#fencing-the-old-host)).
 
 ### When an agent has seen a higher epoch: the Hub stands down
 
@@ -2059,7 +2092,8 @@ this Hub **stands down**: it does not take the instance again above that
 epoch, ends nothing and deletes nothing. The instance is unknown to it,
 it makes and deletes no pod on that backend any more, and `admin status`
 says "another Hub has spoken to pods of this installation with a higher
-epoch", naming the backend and the instance. The operator decides: stop
+epoch", naming the backend and the instance. Every pod of the backend is
+covered, the probe and check pods of the protections among them. The operator decides: stop
 the Hub that should not run (or fence its host), then restart this one.
 The replicas of a PostgreSQL database inside the cluster keep taking the
 row again, as before: the database fences them.
@@ -2067,24 +2101,23 @@ row again, as before: the database fences them.
 ### Fencing the old host
 
 Before a Hub starts on another host with a copy of the state (a move, a
-restore, a replacement host), **stop the first Hub, or fence its host**:
-power it off, remove its entry from the export, or revoke its token. The
-lock's lease and the gate bound what a cut-off Hub can still send, but a
-volume operation already in flight on a stalled mount, and a host whose
-clock or lease is wrong, are stopped only by stopping that host. `check`
-cannot see the other host, and says so each time.
+restore, a replacement host), **stop the first Hub, or fence its host**.
+Stopping the service is the least; where the old host may still run or be
+only cut off, fence it: power it off, remove its entry from the export, or
+revoke its access (delete the Hub's account, which ends every token made for
+it, and let the chart make it again at the next upgrade).
 
-### Moving between the modes, and the lock's migration
-
-Migration 38 records that the installation's Hubs take `hub.lock`. It is
-recorded as one that no binary may run beside without knowing it: a Hub
-of an earlier build, which takes no lock, refuses the database once it is
-there ("a database is served only by a release at most one ahead", naming
-migration 38), and a Hub outside refuses a database without the record.
-So **both sides of a move run 6.4-D or later**: start the Hub inside once
-on the new release before a move, and keep the Hub outside on it too. A
-Hub started in one mode while the other still runs is refused by
-`hub.lock`.
+The lock's lease and the gate bound what a cut-off Hub can still **begin**,
+not what it has already sent. **A request to the API that is already in
+flight, and a volume operation already in flight on a stalled mount, are
+closed only by fencing that host**: the time-out that drops the connection
+of a request counts on `CLOCK_MONOTONIC`, which stands still while a host is
+suspended, so a suspended or partitioned Hub can deliver what it wrote when
+it wakes. A host whose clock or lease is wrong is stopped only by stopping
+that host. `check` cannot see the other host, and says so each time. The
+same holds when a Hub's host is restored from a backup. The sweep of pods
+without a row stays shut after a move of the database, as after a restore,
+until you decide ([the sweep](#pods-the-database-does-not-know)).
 
 ### The chart's content-only install
 
@@ -2113,7 +2146,7 @@ outside:
 | The Hub's account | `<fullname>-hub-outside` in the release's namespace, with the content namespace's Role of the Hub inside, unchanged, and **no** Role on a Hub's own pod or claim (a Hub outside has neither). `automountServiceAccountToken: false`: you make its token ([below](#the-token-and-its-renewal)). The content namespace's annotation `openseat.io/hub-account` names it, which `check` compares the token's account with. |
 | The base network rule | Ingress to the agent's port (`network.agentPort`) from `outside.hubAddresses` by `ipBlock`, and from nothing else. An address without a prefix is a `/32` or a `/128`. Nothing goes out, as before. |
 | The ranges open pods may not reach | `outside.hubAddresses` are added, so that nothing in a pod can open a connection to the Hub's host (C92); IPv6 addresses go to the IPv6 list, which is used with `network.ipv6`. |
-| Storage | The content volume and its claim only (`storage.mode: nfs`), or none (`existing`: make the content namespace's claim yourself). The Hub mounts the export itself on its host. The NFS rule still admits the chart's own Hub volume and claim, which this mode does not make, so that a move between the modes is not refused ([below](#moving-between-the-modes-and-fencing-the-old-host)). |
+| Storage | The content volume and its claim only (`storage.mode: nfs`), or none (`existing`: make the content namespace's claim yourself). The Hub mounts the export itself on its host. The NFS rule still admits the chart's own Hub volume and claim, which this mode does not make, so that a move between the modes is not refused ([below](#moving-between-the-modes)). |
 
 `outside.hubAddresses` are **the addresses the cluster's pods see the Hub
 at**, which depend on the route: where the operator's network routes pod
@@ -2236,46 +2269,31 @@ the export for the Hub's host:
 verified. `check` verifies the Hub's mount from the Hub's side from piece
 6.4-D on.
 
-### The lock, its lease and `recover_lost_locks`
-
-*This section describes what piece 6.4-D builds (C89, C96); the lock is not
-in the Hub yet, and this text is the design's, not a tried result.* A Hub
-holds `hub.lock` at the volume's root with an exclusive lock for its life,
-and a Hub that cannot take it refuses to start. It is the only fence between
-two copies of the database. An NFS 4 lock is **leased**: when a host is cut
-off, the server frees the lock after its lease and another Hub may take it. So:
-
-- **The server's lease must be at least 90 seconds** (the NFSv4 lease time of
-  the server, `/proc/fs/nfsd/nfsv4leasetime` on Linux, whose default is 90:
-  do not lower it). `check` cannot read it and says so each time.
-- **`recover_lost_locks` must be 0** on the Hub's host: the NFS client's
-  module parameter `nfs.recover_lost_locks`, whose default is 0. With 1 the
-  client takes a lost lock back silently after the lease, which would let a
-  Hub that was cut off believe it still holds it. `check` reads it and fails
-  otherwise.
-- The export needs **`secure`** (above) and Kerberos is recommended: the lock
-  and the files are only as trustworthy as the clients the export admits.
-- The Hub confirms the lock every 5 seconds, and refuses to begin an action
-  (a create or delete at the API, `env` or `stop` to an agent, a write that
-  makes or removes a directory of the volume) unless the last confirmation
-  that succeeded is less than 20 seconds old. A hard mount that blocks makes
-  confirmations block and the gate closes by itself. An operation already in
-  flight on a stalled mount can still land after the window: only stopping the
-  old host closes that (below).
-
-### Moving between the modes, and fencing the old host
+### Moving between the modes
 
 The database, the keys, the installation id and the volume are the same in
 both modes; only where the Hub runs changes. Pods keep running across a move.
 **Two Hubs on copies of one state are the danger of this mode**: epochs do not
-fence them, and nothing at the API does yet (C96). Until piece 6.4-D's lock
-is in, **you are the only fence**, and after it `hub.lock` is the only one
-between Hubs that take it, which an older Hub or a forgotten copy does not.
+fence them, and nothing at the API does yet (C96). `hub.lock` is the fence
+between Hubs that take it, which an older Hub or a forgotten copy does not,
+and [fencing the old host](#fencing-the-old-host) is yours.
 
 *Inside to outside.*
 
 1. Upgrade the Hub inside to the release with the lock (6.4-D) and let it
-   start once. A move is refused unless the Hubs on both sides take the lock.
+   start once. **Migration 38** records that the installation's Hubs take
+   `hub.lock`. It is recorded as one that no binary may run beside without
+   knowing it: a Hub of an earlier build, which takes no lock, refuses the
+   database once it is there ("a database is served only by a release at
+   most one ahead", naming migration 38). A Hub outside refuses a database
+   that does not have it, **before it migrates anything**, and says to move
+   by this procedure: the migration is made by the Hub inside, on the new
+   release, so that both sides of a move take the lock, and never by the Hub
+   outside. On PostgreSQL, once a member of 6.4-D has migrated the database,
+   the members of an earlier release that are still running keep running but
+   cannot restart, and **a rolling upgrade cannot be undone**: do not start
+   the first member of the new release until you will carry on. A Hub
+   started in one mode while the other still runs is refused by `hub.lock`.
 2. Upgrade the chart with `hub.enabled: false` and wait for the Hub's pod to
    be gone. The pods of content stay.
 3. Copy the Hub's state directory to the host (the SQLite file and the keys;
@@ -2356,18 +2374,10 @@ or the claim `storage.hubClaim` names) only inside. The claim carries `helm.sh/r
   and the old pair is in the way. The NFS rule admits the new Hub volume
   before the upgrade updates it.
 
-**Fence the old host before a Hub starts on another host with a copy of the
-state** (C97). Stopping the service is the least; where the old host may
-still run or be only cut off, fence it: power it off, remove its entry from
-the export, or revoke its access (delete the Hub's account, which ends every token made
-for it, and let the chart make it again at the next upgrade). The
-lock's lease and the gate bound what a cut-off Hub can still send, but an
-operation on the volume already in flight on a stalled mount and a host with a
-wrong clock are closed only by stopping that host. `check` cannot see the
-other host and says so. The same procedure holds when a Hub's host is restored
-from a backup. The sweep of pods without a row stays shut after a move of the
-database, as after a restore, until you decide
-([the sweep](#pods-the-database-does-not-know)).
+**[Fence the old host](#fencing-the-old-host) before a Hub starts on another
+host with a copy of the state** (C97): the lock bounds what a cut-off Hub can
+still begin, and nothing else closes the API requests and volume operations
+it had already sent.
 
 ## Several replicas behind Traefik
 
