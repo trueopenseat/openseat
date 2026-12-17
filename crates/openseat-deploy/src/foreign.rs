@@ -109,12 +109,21 @@ impl<K: Hash + Eq + Copy> Drop for Counted<K> {
     }
 }
 
+/// Removes a file, while the gate of `hub.lock` is open (C89).
+fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
+    openseat_types::shared::files::gate()?;
+    fs::remove_file(path.as_ref())
+}
+
 /// A file removed when this value is dropped, unless it was renamed into
 /// place first.
 struct TempFile(Option<PathBuf>);
 
 impl TempFile {
     fn keep_as(mut self, to: &Path) -> io::Result<()> {
+        // The gate of `hub.lock` (C89): a file is put in its place only
+        // while it is open.
+        openseat_types::shared::files::gate()?;
         let from = self.0.take().unwrap_or_default();
         fs::rename(&from, to).inspect_err(|_| self.0 = Some(from))
     }
@@ -123,7 +132,7 @@ impl TempFile {
 impl Drop for TempFile {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
-            let _ = fs::remove_file(path);
+            let _ = remove_file(path);
         }
     }
 }
@@ -454,12 +463,12 @@ impl<S: Store + 'static> HeldUpload<'_, S> {
         match put {
             Ok(replaced) => {
                 for old in replaced {
-                    let _ = fs::remove_file(inner.layout.held(old.space_id, old.id));
+                    let _ = remove_file(inner.layout.held(old.space_id, old.id));
                 }
                 Ok(held)
             }
             Err(e) => {
-                let _ = fs::remove_file(&path);
+                let _ = remove_file(&path);
                 Err(match e {
                     StoreError::InProgress => held_full(self.space),
                     other => other.into(),
@@ -512,6 +521,10 @@ impl<S: Store + 'static> Deployer<S> {
         let task = tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let _writing = writing;
+            // The gate of `hub.lock` (C89): an upload is written only
+            // while it is open.
+            openseat_types::shared::files::gate()
+                .map_err(|e| io_error("an upload is not written", &e))?;
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -641,7 +654,7 @@ impl<S: Store + 'static> Deployer<S> {
             tracing::warn!(space = %held.space_id, "a held archive was not deleted: {e}");
             return;
         }
-        let _ = fs::remove_file(self.inner.layout.held(held.space_id, held.id));
+        let _ = remove_file(self.inner.layout.held(held.space_id, held.id));
     }
 
     /// Deletes the held archives whose time is over, except those a
@@ -1022,7 +1035,7 @@ fn sweep(
                 meta.is_file()
                     && !named.contains(&(space_name.clone(), name))
                     && (unnamed_age.is_zero() || older_than(&meta, unnamed_age))
-                    && fs::remove_file(entry.path()).is_ok()
+                    && remove_file(entry.path()).is_ok()
             };
             if gone {
                 removed += 1;

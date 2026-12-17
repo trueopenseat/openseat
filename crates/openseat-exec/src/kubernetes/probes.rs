@@ -661,6 +661,14 @@ impl PodRunner {
     }
 
     fn remove_dirs(&self, dirs: &[PathBuf]) {
+        // The gate of `hub.lock` (C89): no directory of the volume is
+        // removed while it is shut. They are found again by the next sweep
+        // (a directory with no pod).
+        if let Err(e) = openseat_types::shared::files::gate() {
+            tracing::debug!(backend = %self.backend, error = %e,
+                "a probe pod's directories are left: the gate of hub.lock is shut");
+            return;
+        }
         for dir in dirs {
             if let Err(e) = std::fs::remove_dir_all(dir)
                 && e.kind() != std::io::ErrorKind::NotFound

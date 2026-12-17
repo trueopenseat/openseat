@@ -34,6 +34,8 @@ mod fixture;
 use fixture::Fixture;
 #[path = "support/kube.rs"]
 mod kube;
+#[path = "support/kube_api.rs"]
+mod kube_api;
 #[path = "support/stand_in.rs"]
 mod stand_in;
 
@@ -1483,4 +1485,94 @@ async fn the_kind_reports_to_check_and_writes_no_row() {
 
     let bare = f.kind_with(|_| {});
     assert!(DynBackend::check_report(&bare).await.sections.is_empty());
+}
+
+/// C96 (2): a backend that stood down makes and deletes no pod at all,
+/// the probe pods and the check pods of its examiner among them: they go
+/// through the machine's cluster, which stands down with it, not through
+/// the raw one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stood_down_backend_makes_and_deletes_no_probe_or_check_pod() {
+    use kube_api::{Api, Reply};
+    use openseat_exec::kubernetes::kind::OnCluster;
+    use openseat_exec::kubernetes::{ApiClient, ApiConfig, KubeCluster};
+    use openseat_exec::remote::authority::{
+        Authorities, AuthorityKey, AuthoritySet, DEFAULT_CERT_LIFE,
+    };
+    use openseat_exec::remote::machine::RemoteConfig;
+    use openseat_exec::remote::records::{MemRecords, OnlyMember};
+
+    // The API lists one check pod, long past its time.
+    let mut old = kube::member(1);
+    old["metadata"]["labels"][openseat_exec::kubernetes::pod::LABEL_KIND] = json!("check");
+    old["metadata"]["labels"]["openseat.io/installation"] = json!("inst-1");
+    old["metadata"]["labels"]["openseat.io/backend"] = json!("k8s");
+    let page = kube::pod_page(&[old], "7", None, None);
+    let api = Api::plain(move |asked, _| match asked.method.as_str() {
+        "GET" if asked.path().ends_with("/pods") => Reply::Json(200, page.to_string()),
+        "DELETE" => Reply::Json(
+            200,
+            json!({"kind": "Status", "status": "Success"}).to_string(),
+        ),
+        _ => Reply::Json(200, json!({"kind": "Status"}).to_string()),
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let layout =
+        openseat_types::paths::Layout::new(dir.path().join("data"), dir.path().join("run"));
+    std::fs::create_dir_all(layout.data_dir()).unwrap();
+    let cfg = ApiConfig::plain("127.0.0.1", api.addr.port(), "openseat-content");
+    let cluster = Arc::new(KubeCluster::new(
+        Arc::new(ApiClient::new(cfg)),
+        kube::settings(),
+    ));
+    let member = RemoteConfig::new("k8s", "inst-1", "member-0", "hub-0");
+    let creds = HubCredentials::new(
+        Authorities::new(AuthoritySet::single(
+            AuthorityKey::generate("test authority").unwrap(),
+        )),
+        "member-0",
+        "inst-1",
+        DEFAULT_CERT_LIFE,
+    );
+    let backend = KubernetesBackend::new(
+        layout,
+        OnCluster {
+            cluster,
+            records: Arc::new(openseat_exec::set::MemoryRecords::default()),
+            space_uids: (100_000, 165_535),
+            build_uids: (170_000, 170_999),
+            images: Vec::new(),
+            hub_uid: rustix::process::getuid().as_raw(),
+        },
+        Arc::new(MemRecords::new()),
+        Arc::new(OnlyMember),
+        creds,
+        member,
+        false,
+    );
+    let deletes = |api: &Api| {
+        api.asked()
+            .iter()
+            .filter(|a| {
+                a.method == "DELETE" || (a.method == "POST" && !a.target.contains("dryRun"))
+            })
+            .count()
+    };
+    // Before it stood down, the check pod past its time is deleted.
+    backend.housekeeping().await.ok();
+    assert!(deletes(&api) >= 1, "the check pod past its time is deleted");
+    let before = deletes(&api);
+    backend.remote().stand_down_now("stood down for the test");
+    backend.housekeeping().await.ok();
+    backend.housekeeping().await.ok();
+    assert_eq!(
+        deletes(&api),
+        before,
+        "a stood-down backend deleted or made a pod: {:?}",
+        api.asked()
+            .iter()
+            .map(|a| format!("{} {}", a.method, a.target))
+            .collect::<Vec<_>>()
+    );
 }

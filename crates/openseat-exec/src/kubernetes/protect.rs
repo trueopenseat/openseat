@@ -3940,15 +3940,16 @@ impl Examiner {
 
 impl Examiner {
     /// The examiner of a backend on a cluster: the facts over its API and
-    /// the probe pods over its cluster.
+    /// the probe pods over `cluster`, which is the machine's (the one that
+    /// stands down, C96 (2)): never the raw one.
     pub fn on_cluster(
         on: &super::kind::OnCluster,
+        cluster: Arc<dyn crate::remote::cluster::Cluster>,
         layout: &Layout,
         creds: &crate::remote::authority::HubCredentials,
         cfg: &crate::remote::machine::RemoteConfig,
     ) -> Examiner {
         let settings = on.cluster.settings().clone();
-        let cluster: Arc<dyn crate::remote::cluster::Cluster> = on.cluster.clone();
         let mut runner = super::probes::PodRunner::new(
             cluster,
             creds.clone(),

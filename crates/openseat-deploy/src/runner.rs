@@ -5078,6 +5078,10 @@ enum Kept {
 /// Appends one line of the Hub's to a run's log.
 fn say_in_log(path: &std::path::Path, line: &str) {
     use std::io::Write;
+    // The gate of `hub.lock` (C89): no log is written while it is shut.
+    if openseat_types::shared::files::gate().is_err() {
+        return;
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -5091,6 +5095,9 @@ fn say_in_log(path: &std::path::Path, line: &str) {
 /// nothing to a log within the limit. Called when the run has ended.
 fn cut_log(path: &std::path::Path, limit: u64) {
     use std::io::Write;
+    if openseat_types::shared::files::gate().is_err() {
+        return;
+    }
     let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) else {
         return;
     };

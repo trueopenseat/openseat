@@ -545,6 +545,16 @@ impl HubStore {
         }
     }
 
+    /// Whether the database records that the installation's Hubs take
+    /// `hub.lock` (migration 38; stage 6, C94).
+    pub async fn hub_lock_recorded(&self) -> StoreResult<bool> {
+        match self.plain() {
+            Plain::Sqlite(store) => store.hub_lock_recorded().await,
+            #[cfg(feature = "postgres")]
+            Plain::Postgres(store) => store.hub_lock_recorded().await,
+        }
+    }
+
     /// The events of a space after `after`, oldest first, from `since` on:
     /// for reading a log forward and for following it.
     pub async fn list_events_after(

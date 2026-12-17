@@ -20,6 +20,7 @@ pub mod dashboard;
 pub mod domain;
 pub mod error;
 pub mod event;
+pub mod fence;
 pub mod foreign;
 pub mod helper_protocol;
 pub mod id;

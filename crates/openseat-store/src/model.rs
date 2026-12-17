@@ -156,6 +156,10 @@ pub struct InstallationPeek {
     pub tables: bool,
     /// The installation's id, once the migration that makes it has run.
     pub id: Option<String>,
+    /// The newest migration the database has; `None` without a record of
+    /// migrations. A Hub outside the cluster reads it before it migrates
+    /// anything (C94).
+    pub schema: Option<i64>,
 }
 
 /// The right to do one named thing, held by one holder until it expires.

@@ -141,6 +141,32 @@ fn remove_tree_now(root: &Path, names: &[OsString]) -> io::Result<Removal> {
     }
 }
 
+/// Appends `bytes` to the run's log file `log` (made, with its directory,
+/// when it is not there; no link followed, synced). The work of its own
+/// thread, behind the gate of `hub.lock` (C89): asked at the issue, and
+/// again when the thread begins.
+pub async fn append_log(log: PathBuf, bytes: Vec<u8>) -> io::Result<()> {
+    files::gate()?;
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        files::gate()?;
+        if let Some(parent) = log.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o640)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(&log)?;
+        file.write_all(&bytes)?;
+        file.sync_data()
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
 impl Volume {
     pub fn new(root: impl Into<PathBuf>, hub_uid: u32, group: u32) -> Volume {
         Volume {
@@ -251,9 +277,15 @@ impl Volume {
     pub async fn remove_tree(&self, path: &Path) -> io::Result<Removal> {
         let names = names_of(&self.root, path)?;
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || remove_tree_now(&root, &names))
-            .await
-            .map_err(io::Error::other)?
+        // The gate of `hub.lock` (C89): at the issue, and again when the
+        // thread begins the work.
+        files::gate()?;
+        tokio::task::spawn_blocking(move || {
+            files::gate()?;
+            remove_tree_now(&root, &names)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// Removes the directory `path` if it is there and is **not** the
@@ -441,7 +473,9 @@ impl Volume {
         let source = names_of(&self.root, from)?;
         let target = names_of(&self.root, to)?;
         let (root, group) = (self.root.clone(), self.group);
+        files::gate()?;
         tokio::task::spawn_blocking(move || {
+            files::gate()?;
             let src = open_beneath(&root, &source)?;
             let dst = open_beneath(&root, &target)?;
             copy_dir(src.as_fd(), dst.as_fd(), group, 0)?;
@@ -495,7 +529,9 @@ impl Volume {
         let source = names_of(&self.root, from)?;
         let target = names_of(&self.root, into)?;
         let root = self.root.clone();
+        files::gate()?;
         tokio::task::spawn_blocking(move || {
+            files::gate()?;
             let src = open_beneath(&root, &source)?;
             let Some((last, parents)) = target.split_last() else {
                 return Err(io::Error::other("the copy has no place"));

@@ -95,6 +95,10 @@ pub struct App {
     /// What makes the database this Hub's: the `hub` lease on PostgreSQL,
     /// renewed in the background, or the lock on the SQLite file (C44).
     pub holding: Arc<crate::database::Holding>,
+    /// `hub.lock` on the shared volume, held for the Hub's life (stage 6,
+    /// C89): a Hub with a `kubernetes` backend has it, and its gate is
+    /// what every change to the installation asks first.
+    pub hub_lock: Option<Arc<crate::hub_lock::HubLock>>,
     /// What the poll for spaces below their minimum and the comparison of
     /// places use; set where places are asked for among the nodes of a
     /// cluster.

@@ -667,6 +667,9 @@ impl TempTree {
 
     /// Renames the directory to `to` and keeps it.
     fn keep_as(mut self, to: &Path) -> io::Result<()> {
+        // The gate of `hub.lock` (C89): a bundle is put in its place only
+        // while it is open.
+        openseat_types::shared::files::gate()?;
         let from = self.path.take().unwrap_or_default();
         fs::rename(&from, to).inspect_err(|_| self.path = Some(from))
     }
@@ -807,6 +810,10 @@ impl<S: DeploymentRepo + 'static> Bundles<S> {
         let limits = self.limits;
         let task = tokio::task::spawn_blocking(move || {
             let _guard = guard;
+            // The gate of `hub.lock` (C89): an upload is unpacked only
+            // while it is open.
+            openseat_types::shared::files::gate()
+                .map_err(|e| io_error("an upload is not unpacked", &e))?;
             fs::create_dir_all(&parent)
                 .map_err(|e| io_error("cannot create the space's bundle directory", &e))?;
             let tmp = TempTree {

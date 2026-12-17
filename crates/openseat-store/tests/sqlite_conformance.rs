@@ -375,6 +375,49 @@ async fn a_database_more_than_one_release_ahead_is_refused() {
     }
 }
 
+/// [6.4-D] A binary of the release before the lock (it knows migrations
+/// up to 37, and serial 1) opens a database that has migration 38 as a
+/// binary of the same serial: refused, since 38 records that every Hub
+/// takes `hub.lock` (C94). Stood in for by removing 38 from what this
+/// binary would know: the recorded serial alone decides.
+#[tokio::test]
+async fn a_database_with_the_lock_migration_is_refused_by_a_binary_that_does_not_know_it() {
+    let own = openseat_types::release::serial();
+    let unknown = [(38, openseat_store::releases::recorded_serial(38))];
+    let found = openseat_store::releases::too_new(&unknown, own).expect("refused");
+    let why = openseat_store::releases::refusal(38, 37, found, own);
+    assert!(why.contains("migration 38 changes what every Hub"), "{why}");
+    // And as a database records it, for a binary that knows less.
+    match open_with_unknown_migration(openseat_store::releases::MUST_KNOW_SERIAL)
+        .await
+        .1
+    {
+        Err(StoreError::Unavailable(why)) => {
+            assert!(why.contains("changes what every Hub"), "{why}");
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// [6.4-D] The record that the installation's Hubs take `hub.lock` (C94).
+#[tokio::test]
+async fn the_database_records_that_its_hubs_take_the_lock() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    assert!(store.hub_lock_recorded().await.unwrap());
+    store.close().await;
+    drop(store);
+    let pool = one_connection(&path).await.unwrap();
+    sqlx::query("DELETE FROM hub_lock")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let store = SqliteStore::open(&path, NOW).await.unwrap();
+    assert!(!store.hub_lock_recorded().await.unwrap());
+}
+
 #[tokio::test]
 async fn a_database_one_release_ahead_is_served() {
     // The next release's migration is there, unknown, and this release
@@ -400,11 +443,20 @@ async fn a_migration_is_recorded_with_the_release_that_added_it() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(recorded.len(), 37);
-    // Every migration so far was added by a release of serial 1.
+    assert_eq!(recorded.len(), 38);
+    // Every migration so far was added by a release of serial 1; the one
+    // every Hub must know (38, `hub.lock`) is recorded above any serial,
+    // so that a binary that does not know it refuses the database.
     assert!(
-        recorded.iter().all(|(_, serial)| *serial == 1),
+        recorded
+            .iter()
+            .filter(|(n, _)| *n != 38)
+            .all(|(_, serial)| *serial == 1),
         "{recorded:?}"
+    );
+    assert_eq!(
+        recorded.last(),
+        Some(&(38, i64::from(openseat_store::releases::MUST_KNOW_SERIAL)))
     );
 }
 
@@ -770,7 +822,8 @@ const UNDO_17: [&str; 12] = [
     "DELETE FROM schema_migrations WHERE number = 17",
 ];
 
-/// Undoes the thirty-second (W4): the mark of a told end goes, first.
+/// Undoes the thirty-eighth (6.4-D): the row of the lock goes, first.
+/// Then the thirty-second (W4): the mark of a told end goes.
 /// Then the twenty-ninth migration (DB-31): the note of a change goes.
 /// Then the twenty-eighth (D3a4): the table of review proofs
 /// goes. Then the twenty-seventh (D3a3): the table of reviews goes.
@@ -784,7 +837,9 @@ const UNDO_17: [&str; 12] = [
 /// goes. Then the twenty-first (5.2a1), which every database has after
 /// the twentieth: the members' tables go. Then the twentieth
 /// (5.1-C2): the installation's id goes.
-const UNDO_20: [&str; 55] = [
+const UNDO_20: [&str; 57] = [
+    "DROP TABLE hub_lock",
+    "DELETE FROM schema_migrations WHERE number = 38",
     "DROP INDEX remote_instances_member",
     "DROP TABLE remote_room",
     "DROP TABLE remote_capacity",
@@ -992,7 +1047,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 37);
+    assert_eq!(SqliteStore::schema_version(), 38);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -1172,7 +1227,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
         applied,
         [
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
         ]
     );
     let broken = sqlx::query("PRAGMA foreign_key_check")
@@ -1567,7 +1622,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 37);
+    assert_eq!(SqliteStore::schema_version(), 38);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -1631,7 +1686,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 37);
+    assert_eq!(SqliteStore::schema_version(), 38);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -1937,7 +1992,7 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
     pool.close().await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 37);
+    assert_eq!(SqliteStore::schema_version(), 38);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     let kept = store.run(run).await.unwrap().expect("the run");
     assert_eq!(kept.variant, "");
@@ -2016,10 +2071,11 @@ async fn the_schema_is_described_and_compared() {
     // `cache_claims`, of the twenty-fourth, `dashboard_codes` and
     // `dashboard_tokens`, of the twenty-sixth, `reviews`, of the twenty-seventh, and
     // `review_proofs`, of the twenty-eighth, and `space_hooks`, `space_notify` and
-    // `notify_outbox`, of the thirty-first, hold none.)
+    // `notify_outbox`, of the thirty-first, and `hub_lock`, of the
+    // thirty-eighth, hold none.)
     assert_eq!(
         schema.tables.len(),
-        73,
+        74,
         "the number of tables changed; update it here after a migration: {:?}",
         schema.tables.keys()
     );
@@ -2917,6 +2973,8 @@ async fn the_open_rows_before_migration_37_count_their_pods_memory() {
     // The database as the release before left it.
     let pool = one_connection(&path).await.unwrap();
     for statement in [
+        "DROP TABLE hub_lock",
+        "DELETE FROM schema_migrations WHERE number = 38",
         "DROP INDEX remote_instances_member",
         "DROP TABLE remote_room",
         "DROP TABLE remote_capacity",

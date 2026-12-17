@@ -26,6 +26,7 @@ pub mod eval_child;
 pub mod ext;
 pub mod follow;
 pub mod host_accounts;
+pub mod hub_lock;
 pub mod hub_socket;
 pub mod interpreters;
 pub mod kubernetes_outside;

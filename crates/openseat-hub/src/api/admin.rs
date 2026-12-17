@@ -169,6 +169,21 @@ pub async fn status_of(app: &App) -> AdminStatus {
             warnings.extend(super::backends::sweep_warnings(&backends));
             // C83: the token of a Hub outside near its end.
             warnings.extend(super::backends::token_warnings(&backends));
+            // C89: `hub.lock` not confirmed in its window, or lost.
+            warnings.extend(
+                app.hub_lock
+                    .as_ref()
+                    .and_then(|lock| lock.warning())
+                    .map(|text| format!("hub.lock: {text}")),
+            );
+            // C96 (2): a backend whose machine stood down waits for the
+            // operator.
+            warnings.extend(
+                app.sweep_gates
+                    .all_stood_down()
+                    .into_iter()
+                    .map(|(name, why)| format!("backend `{name}`: PROBLEM: {why}")),
+            );
             warnings
         },
         backends,

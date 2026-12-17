@@ -1073,3 +1073,68 @@ impl ClientAuthority {
         (ca.pem(), Arc::new(config))
     }
 }
+
+/// A gate over a clock that moves only when told to, confirmed now.
+fn fence_now() -> (
+    openseat_types::fence::Fence,
+    Arc<std::sync::atomic::AtomicU64>,
+) {
+    let at = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let read = Arc::clone(&at);
+    let fence = openseat_types::fence::Fence::new(
+        "hub.lock",
+        Arc::new(move || Duration::from_millis(read.load(std::sync::atomic::Ordering::SeqCst))),
+    );
+    fence.confirmed(fence.now());
+    (fence, at)
+}
+
+/// [6.4-D with 6.4-I] A client of a kubeconfig is gated as the others are:
+/// with the gate shut a create and a delete send nothing, whether its
+/// credential is a token of the file or a plug-in's. The plug-in's own run
+/// is no change of the cluster and is not gated, and a read goes through.
+#[tokio::test]
+async fn a_change_through_a_kubeconfig_is_refused_while_the_gate_is_shut() {
+    let (ca, server) = tls_pair();
+    let api = Api::tls(server, |asked, _| {
+        if asked.method == "DELETE" {
+            Reply::Json(
+                200,
+                serde_json::json!({"kind": "Status", "status": "Success"}).to_string(),
+            )
+        } else {
+            Reply::Json(200, fixture_text("pod-running.json"))
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let command = token_plugin(dir.path(), "client.authentication.k8s.io/v1beta1", None);
+    let text = exec_kubeconfig(&ca, api.addr.port(), &command);
+    let (fence, at) = fence_now();
+    let client = ApiClient::new(kubeconfig_of(dir.path(), &text, None)).with_fence(Some(fence));
+    client
+        .create_pod(&serde_json::json!({"kind": "Pod"}), false)
+        .await
+        .unwrap();
+    assert_eq!(api.asked().len(), 1);
+    assert_eq!(runs(dir.path()), 1);
+    // 20 s after the last confirmation: nothing that changes leaves.
+    at.fetch_add(20_000, std::sync::atomic::Ordering::SeqCst);
+    let refused = client
+        .create_pod(&serde_json::json!({"kind": "Pod"}), false)
+        .await;
+    assert!(
+        matches!(&refused, Err(ApiError::Transport(m)) if m.contains("not sent") && m.contains("hub.lock")),
+        "{refused:?}"
+    );
+    assert!(client.delete_pod(POD, Some("uid-1")).await.is_err());
+    assert_eq!(api.asked().len(), 1, "nothing was sent");
+    // A read and a dry run are not gated.
+    client.get_pod(POD).await.unwrap();
+    client
+        .create_pod(&serde_json::json!({"kind": "Pod"}), true)
+        .await
+        .unwrap();
+    let methods: Vec<String> = api.asked().iter().map(|a| a.method.clone()).collect();
+    assert_eq!(methods, ["POST", "GET", "POST"]);
+}

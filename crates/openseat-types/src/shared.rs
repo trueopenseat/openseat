@@ -1034,6 +1034,45 @@ pub mod files {
     /// The most bytes one call reads or one listing names.
     pub const CHUNK: usize = 1024 * 1024;
 
+    /// The gate of `hub.lock` (stage 6, C89), asked at the issue of every
+    /// call of this module: while the lock of the Hub of this process
+    /// was not confirmed within its window, or is lost, no call on the
+    /// data directory begins. A call already in a guarded thread is not
+    /// stopped (M5: the operator's fencing of a former host closes that).
+    /// Without a Hub that holds the lock (a command, a Hub without a
+    /// `kubernetes` backend) every call begins.
+    fn fenced() -> io::Result<()> {
+        crate::fence::check_installed().map_err(|shut| io::Error::other(Shut(shut)))
+    }
+
+    /// The gate for work on the data directory that does not go through
+    /// this module's calls (a tree removed or copied by its own thread):
+    /// it asks the gate of `hub.lock` the same way. Such work asks at its
+    /// issue and again as the first thing its thread does, when the work
+    /// begins.
+    pub fn gate() -> io::Result<()> {
+        fenced()
+    }
+
+    /// Why a call on the data directory was not begun: the gate of
+    /// `hub.lock` is shut ([`is_shut`]).
+    #[derive(Debug)]
+    pub struct Shut(pub crate::fence::Shut);
+
+    impl std::fmt::Display for Shut {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "nothing on the data directory is begun: {}", self.0)
+        }
+    }
+
+    impl std::error::Error for Shut {}
+
+    /// Whether `error` says that the call was not begun because the gate
+    /// of `hub.lock` is shut.
+    pub fn is_shut(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Shut>())
+    }
+
     /// Whether `error` says that the directory did not answer in time.
     pub fn is_stuck(error: &io::Error) -> bool {
         error.kind() == io::ErrorKind::TimedOut
@@ -1047,8 +1086,14 @@ pub mod files {
         T: Send + 'static,
         F: FnOnce() -> io::Result<T> + Send + 'static,
     {
+        fenced()?;
+        // A job that waited for a thread asks again when it begins: the
+        // window may have closed while it waited.
         pool()
-            .answer(work)
+            .answer(move || {
+                fenced()?;
+                work()
+            })
             .await
             .unwrap_or_else(|stuck| Err(stuck.into()))
     }
@@ -1067,8 +1112,12 @@ pub mod files {
         T: Send + 'static,
         F: FnOnce() -> io::Result<T> + Send + 'static,
     {
+        fenced()?;
         pool()
-            .start_long(work)
+            .start_long(move || {
+                fenced()?;
+                work()
+            })
             .await
             .unwrap_or_else(|stuck| Err(stuck.into()))
     }
@@ -1080,7 +1129,13 @@ pub mod files {
         T: Send + 'static,
         F: FnOnce() -> io::Result<T> + Send + 'static,
     {
-        pool().call(work).unwrap_or_else(|stuck| Err(stuck.into()))
+        fenced()?;
+        pool()
+            .call(move || {
+                fenced()?;
+                work()
+            })
+            .unwrap_or_else(|stuck| Err(stuck.into()))
     }
 
     /// An open file of the data directory. It is closed by a guarded

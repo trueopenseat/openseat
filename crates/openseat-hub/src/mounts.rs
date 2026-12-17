@@ -44,6 +44,12 @@ pub struct MountFacts {
     pub nfs_major: Option<u32>,
     /// The options of the mount and of the file system, in that order.
     pub options: Vec<String>,
+    /// The mount's source as the table names it (`server:/export` for
+    /// NFS), where the table is the machine's own.
+    pub source: Option<String>,
+    /// The root of the mount within its file system (the table's fourth
+    /// field): `/` for the whole export, a sub-path for a bind of one.
+    pub root: Option<String>,
 }
 
 /// The types of network file systems. A type that is not here counts as
@@ -93,6 +99,8 @@ struct Mount {
     fs_type: String,
     mount_options: String,
     super_options: String,
+    source: String,
+    root: String,
 }
 
 /// The mounts of a text in the form of `/proc/self/mountinfo`, in order.
@@ -115,6 +123,8 @@ fn mounts(mountinfo: &[u8]) -> Vec<Mount> {
             mount_options: String::from_utf8_lossy(fields[5]).into_owned(),
             fs_type: String::from_utf8_lossy(fields[dash + 1]).into_owned(),
             super_options: String::from_utf8_lossy(fields[dash + 3]).into_owned(),
+            source: String::from_utf8_lossy(fields[dash + 2]).into_owned(),
+            root: String::from_utf8_lossy(&unescape(fields[3])).into_owned(),
         });
     }
     out
@@ -161,12 +171,15 @@ pub fn of_in(mountinfo: &[u8], path: &Path) -> Option<MountFacts> {
         }
     }
     let mount = best?;
-    Some(MountFacts::from_parts(
+    let mut facts = MountFacts::from_parts(
         mount.point,
         &mount.fs_type,
         &mount.mount_options,
         &mount.super_options,
-    ))
+    );
+    facts.source = Some(mount.source).filter(|s| !s.is_empty());
+    facts.root = Some(mount.root).filter(|s| !s.is_empty());
+    Some(facts)
 }
 
 impl MountFacts {
@@ -205,6 +218,8 @@ impl MountFacts {
             fs_type: fs_type.to_owned(),
             nfs_major,
             options,
+            source: None,
+            root: None,
         }
     }
 
