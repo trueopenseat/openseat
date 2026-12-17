@@ -2774,6 +2774,19 @@ more than 24 hours ahead of the Hub's clock. The pod is deleted. Check
 the clocks of the Hub's hosts and whether a second installation uses the
 same content namespace and authority.
 
+### `backend.agent_unbound`
+
+HTTP 503. Fault: operator.
+
+The agent of a pod on a `kubernetes` backend is of a release before the
+binding of its first certificate: its certificate carries its one-time
+value and no binding to its key. A Hub outside the cluster accepts no
+such agent, and a Hub inside accepts one only for a pod made before its
+own upgrade. The pod is deleted before anything secret is sent to it. Set
+the backend's `agent_image` to an image of the Hub's release or later
+(docs/kubernetes.md, "The agent's first certificate, bound to its
+one-time value") and start the instance again.
+
 ## Webhooks
 
 ### `hook.not_found`

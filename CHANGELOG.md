@@ -8,6 +8,39 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### The `kubernetes` kind: the agent's first certificate is bound to its one-time value (stage 6, 6.4-C, C86)
+
+- **BREAKING (upgrade): set `agent_image` to an image of this release.**
+  The agent's certificate no longer carries its one-time value
+  (`openseat:nonce:<value>`); it carries `openseat:binding:<hex>`, an
+  HMAC-SHA-256 keyed with the value over a labelled input that holds the
+  instance's id and the certificate's own public key (the layout is in
+  docs/kubernetes.md, "The agent's first certificate, bound to its
+  one-time value"). A party on the path between the Hub and the agent
+  sees only a binding of the real agent's key and cannot stand in for it
+  with a key of its own.
+- **The Hub checks the binding at first contact**, against the key
+  presented and in constant time, with the value from its own record of
+  the pod, and then pins the fingerprint as before. A certificate with
+  another key, value or instance, or with no binding, is refused in the
+  handshake; nothing is sent to it. No message names the value or a
+  binding.
+- **An agent of an earlier release** (no binding) is recognised in the
+  certificate check. Inside the cluster it is adopted only for a pod made
+  before the upgrade: every pod made now is recorded as one whose agent
+  must bind (`binds`, in the row's record of what was sent), and an agent
+  without the binding is refused for it. A Hub outside the cluster
+  refuses every such agent: an entry with `api_server` (6.4-B) is
+  reached from outside, and the Hub then refuses an agent without the
+  binding for every pod. The refusal deletes the pod with the new code
+  `backend.agent_unbound`; `check`'s probe pods name it too.
+- **The one-time value fails closed.** It is 128 bits read whole from the
+  kernel; when the kernel gives none, no pod (or probe pod) is made, with
+  `backend.runtime_unavailable`, never one with a value of zeros. A value
+  that is empty, shorter than 32 hexadecimal digits or not hexadecimal is
+  never accepted as bound or as an earlier agent's. A difference between
+  the admitted pod and the planned one no longer shows the value.
+
 ### The `kubernetes` kind: the API from a Hub outside the cluster (stage 6, 6.4-B; in progress)
 
 - **Three keys of a `kubernetes` entry: `api_server`, `api_ca_file`,
@@ -45,10 +78,10 @@ See the status and the known limitations in the [README](./README.md).
   its environment holds.
 - A Hub outside records no pod and reads none of the Hub's pods, as a
   stated case.
-- Not yet: the binding of first contact, the lock, the relay and the
-  chart's install for a Hub outside (6.4-C to 6.4-F). A Hub outside is not
-  a supported installation yet (docs/kubernetes.md, "A Hub outside the
-  cluster").
+- Not yet: the lock, the relay and the chart's install for a Hub outside
+  (6.4-D to 6.4-F); the binding of first contact is 6.4-C, above. A Hub
+  outside is not a supported installation yet (docs/kubernetes.md, "A Hub
+  outside the cluster").
 
 ### The `kubernetes` kind: what the cluster run of 6.3-A, 6.3-B and 6.3-C found
 

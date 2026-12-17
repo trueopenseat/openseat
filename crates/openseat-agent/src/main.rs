@@ -25,7 +25,7 @@ struct Args {
     /// The instance's id.
     #[arg(long)]
     instance: String,
-    /// The one-time value for the agent's certificate.
+    /// The one-time value the certificate binds to the agent's key.
     #[arg(long)]
     nonce: String,
     /// The installation's id.
