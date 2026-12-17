@@ -1164,8 +1164,10 @@ impl ApiClient {
             }
         };
         // On the time-out `work` is dropped, and with it its connection,
-        // whose task is ended and whose socket closed: bytes written and not
-        // yet delivered are not delivered later. The time-out counts on the
+        // whose task is ended and whose socket closed. Bytes already in the
+        // kernel's send buffer may still go out after the close, bounded by
+        // the socket's TCP_USER_TIMEOUT (the change's 10 s), well inside the
+        // lease. The time-out counts on the
         // runtime's clock, `CLOCK_MONOTONIC`, which stands still while the
         // machine is suspended: a request in flight when the host is
         // suspended or partitioned is closed only by fencing the host (the

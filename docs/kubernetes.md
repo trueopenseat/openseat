@@ -2294,6 +2294,10 @@ and [fencing the old host](#fencing-the-old-host) is yours.
    cannot restart, and **a rolling upgrade cannot be undone**: do not start
    the first member of the new release until you will carry on. A Hub
    started in one mode while the other still runs is refused by `hub.lock`.
+   A preview installation already outside, made before 6.4-D, is refused
+   by the new release: stop it, move it back inside on its own release
+   ([outside to inside](#moving-between-the-modes), below), upgrade it
+   there, and move it out again by these steps.
 2. Upgrade the chart with `hub.enabled: false` and wait for the Hub's pod to
    be gone. The pods of content stay.
 3. Copy the Hub's state directory to the host (the SQLite file and the keys;
