@@ -382,6 +382,11 @@ pub async fn sweep_in(
              again"
         ));
     };
+    // The record and the word are changes of the installation too: they
+    // wait for the gate of `hub.lock` as the stops did.
+    openseat_types::fence::check_installed().map_err(|shut| {
+        format!("{out}the sweep could not be turned on: {shut}; run the command again")
+    })?;
     store
         .set_remote_sweep(&RemoteSweep {
             backend: backend.to_owned(),
@@ -392,6 +397,9 @@ pub async fn sweep_in(
         .await
         .map_err(|e| format!("{out}the sweep could not be turned on: {e}"))?;
     let file = allowed_file(layout, backend);
+    openseat_types::fence::check_installed().map_err(|shut| {
+        format!("{out}the sweep could not be turned on: {shut}; run the command again")
+    })?;
     write_whole(&file, &word).map_err(|e| {
         format!(
             "{out}the sweep could not be turned on: {} cannot be written: {e}",
@@ -414,6 +422,19 @@ pub async fn sweep_offline(
     name: &str,
     unknown: Unknown,
 ) -> Result<String, String> {
+    sweep_offline_with(config, name, unknown, |_| {}).await
+}
+
+/// [`sweep_offline`] with a hook that is given the gate of `hub.lock` once
+/// the lock is taken and before anything is asked of the cluster: a test
+/// shuts the gate there (`Fence::lose`). A sweep that only lists takes no
+/// lock and never calls it.
+pub async fn sweep_offline_with(
+    config: &HubConfig,
+    name: &str,
+    unknown: Unknown,
+    after_lock: impl FnOnce(&openseat_types::fence::Fence),
+) -> Result<String, String> {
     let command = format!("openseat-hub backend sweep {name} {}", unknown.flag());
     let entry = kinds::entries(config)
         .into_iter()
@@ -421,14 +442,13 @@ pub async fn sweep_offline(
         .ok_or_else(|| format!("`[[backends]]` has no backend `{name}`"))?;
     let layout = crate::config::layout(config);
     crate::listener::install_crypto_provider();
-    let Some(cluster) = kinds::remote_cluster(entry, &layout, &config.server.keys_dir, None)?
-    else {
+    if !kinds::runs_elsewhere(entry) {
         return Err(format!(
             "the backend `{name}` is of kind `{}`, which has no pods to sweep: the command is \
              for a backend whose instances are pods of a cluster",
             entry.kind.as_str()
         ));
-    };
+    }
     // C89: a sweep that can change something (stop pods, or write the word
     // that leaves them) is done by no process beside a Hub: it takes
     // `hub.lock` exclusive, without waiting, and is refused with the
@@ -445,8 +465,21 @@ pub async fn sweep_offline(
             )
             .map_err(|why| format!("{command} changes things and is refused: {why}"))?;
             openseat_types::fence::install(lock.fence());
+            after_lock(lock.fence());
             Some(lock)
         }
+    };
+    // The client of the cluster carries the lock's gate, as the Hub's does:
+    // a change it sends begins only within 20 s of the lock's last
+    // confirmation and is cut to end inside them.
+    let fence = lock.as_ref().map(|lock| lock.fence().clone());
+    let Some(cluster) =
+        kinds::remote_cluster(entry, &layout, &config.server.keys_dir, None, fence)?
+    else {
+        return Err(format!(
+            "the backend `{name}` has no pods to sweep: the command is for a backend whose \
+             instances are pods of a cluster"
+        ));
     };
     let held = crate::backend_records::open_store(config, &command).await?;
     let done = match held.store.installation_id().await {

@@ -207,18 +207,20 @@ pub fn runs_elsewhere(entry: &BackendConfig) -> bool {
 /// itself reaches it; `None` for any other kind. For the operator's
 /// commands that look at a cluster's pods while the Hub is stopped
 /// (`openseat-hub backend sweep`, C35). `keys_dir` and `api` are as in
-/// [`kube_cluster`].
+/// [`kube_cluster`]; `fence` is the gate of `hub.lock` that the client of a
+/// command which changes the cluster carries, as the Hub's does.
 pub fn remote_cluster(
     entry: &BackendConfig,
     layout: &Layout,
     keys_dir: &std::path::Path,
     api: Option<&crate::kubernetes::ApiConfig>,
+    fence: Option<openseat_types::fence::Fence>,
 ) -> Result<Option<Arc<dyn crate::remote::cluster::Cluster>>, String> {
     if !runs_elsewhere(entry) {
         return Ok(None);
     }
     let cluster: Arc<dyn crate::remote::cluster::Cluster> =
-        kube_cluster(entry, layout, keys_dir, api, None)?;
+        kube_cluster(entry, layout, keys_dir, api, fence)?;
     Ok(Some(cluster))
 }
 
@@ -990,7 +992,7 @@ mod tests {
             }
         );
         assert!(
-            remote_cluster(&entry, &layout, &keys, None)
+            remote_cluster(&entry, &layout, &keys, None, None)
                 .unwrap()
                 .is_some()
         );
@@ -998,7 +1000,9 @@ mod tests {
         std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o644)).unwrap();
         for refused in [
             make_with(&parts).err().unwrap(),
-            remote_cluster(&entry, &layout, &keys, None).err().unwrap(),
+            remote_cluster(&entry, &layout, &keys, None, None)
+                .err()
+                .unwrap(),
         ] {
             assert!(
                 refused.contains("`here`")
@@ -1090,7 +1094,9 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         for refused in [
             make_with(&entry).err().unwrap(),
-            remote_cluster(&entry, &layout, &keys, None).err().unwrap(),
+            remote_cluster(&entry, &layout, &keys, None, None)
+                .err()
+                .unwrap(),
         ] {
             assert!(
                 refused.contains(&file.display().to_string()) && refused.contains("0644"),

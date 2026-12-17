@@ -976,6 +976,61 @@ async fn an_offline_sweep_that_changes_things_is_refused_while_another_hub_holds
     .expect("the sweep let go of hub.lock");
 }
 
+/// [6.4-D, C89] The offline sweep's client of the cluster carries the
+/// gate of `hub.lock`: with the gate shut once the lock is taken, a
+/// `--stop-unknown` sends no delete and a `--leave-unknown` writes no word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_sweep_sends_no_delete_while_the_gate_of_hub_lock_is_shut() {
+    use openseat_hub::remote_sweep::{Unknown, allowed_file, sweep_offline_with};
+    let dir = tempfile::tempdir().unwrap();
+    let (authority, server) = kube_api::tls_pair();
+    let base = chart_script(|_| false, Some(chart_labels()));
+    let pod: Value = serde_json::from_str(include_str!(
+        "../../openseat-exec/tests/fixtures/kubernetes/pod-running.json"
+    ))
+    .unwrap();
+    let api = Api::tls(server, move |asked, n| {
+        if asked.method == "GET"
+            && asked.path() == format!("/api/v1/namespaces/{NAMESPACE}/pods")
+            && asked.query("watch").is_none()
+        {
+            return Reply::Json(
+                200,
+                json!({"kind": "List", "metadata": {"resourceVersion": "7"}, "items": [pod]})
+                    .to_string(),
+            );
+        }
+        if asked.method == "DELETE" {
+            return Reply::Json(
+                200,
+                json!({"kind": "Status", "status": "Success"}).to_string(),
+            );
+        }
+        base(asked, n)
+    })
+    .await;
+    let config = outside_config(dir.path(), &authority, &api, MONTH);
+    database(&config).await;
+    let layout = openseat_hub::config::layout(&config);
+    for unknown in [Unknown::Stop, Unknown::Leave] {
+        let said = sweep_offline_with(&config, "k8s", unknown, |fence| {
+            fence.lose("the test shut the gate");
+        })
+        .await;
+        let refused = said.unwrap_err();
+        assert!(refused.contains("hub.lock"), "{refused}");
+        assert!(
+            api.asked().iter().all(|a| a.method != "DELETE"),
+            "no delete was sent: {:?}",
+            api.asked()
+        );
+    }
+    assert!(
+        !allowed_file(&layout, "k8s").exists(),
+        "no word was written"
+    );
+}
+
 /// With every rule in force the probe pods come next. Here the account
 /// may not make a pod: the check says that the protections were not
 /// probed, fails, and still stores nothing.
