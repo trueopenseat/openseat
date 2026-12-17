@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const INSTANCE: &str = "inst-link";
-const NONCE: &str = "once-41";
+const NONCE: &str = "41000123456789abcdef0123456789ab";
 const INSTALLATION: &str = "install-link";
 const MEMBER: &str = "member-a";
 
@@ -718,7 +718,7 @@ async fn an_older_agent_is_named_in_the_certificate_check_and_accepted_only_wher
     let p = party(older()).await;
     let mut params = first_contact(p.addr, &authority);
     params.accept_unbound = true;
-    params.nonce = Some("another-value".to_owned());
+    params.nonce = Some("fedcba9876543210fedcba9876543210".to_owned());
     assert!(matches!(
         AgentLink::connect(params).await,
         Err(LinkError::Identity(_))

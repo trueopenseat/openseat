@@ -1741,7 +1741,10 @@ certificate's fingerprint as before, and later connections are checked
 against the pin.
 
 The binding is HMAC-SHA-256, keyed with the value's bytes as given in
-`--nonce`, over these bytes, written in lower-case hexadecimal:
+`--nonce`, over these bytes, written in lower-case hexadecimal. The Hub
+makes each value of 32 hexadecimal digits (128 random bits, read whole
+from the kernel, or no pod is made); a value that is empty, shorter or
+not hexadecimal is never accepted as bound or as an earlier agent's:
 
 | Part | Bytes |
 | --- | --- |

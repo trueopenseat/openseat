@@ -128,7 +128,7 @@ async fn a_wrong_one_time_value_or_instance_gets_nothing() {
     // another: it abandons the handshake. The agent sees no connection.
     for expect in [
         Expect {
-            nonce: Some("another-value".into()),
+            nonce: Some("fedcba9876543210fedcba9876543210".into()),
             ..rig.expect()
         },
         Expect {

@@ -233,19 +233,34 @@ fn binding_mac(value: &str, instance: &str, spki: &[u8]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
+/// The fewest hexadecimal digits of a one-time value the Hub accepts as
+/// one: the Hub makes 32 (128 bits).
+pub const MIN_VALUE_DIGITS: usize = 32;
+
+/// Whether `value` can be a one-time value: at least
+/// [`MIN_VALUE_DIGITS`] hexadecimal digits and nothing else. An empty or
+/// short value binds nothing and matches nothing.
+fn usable_value(value: &str) -> bool {
+    value.len() >= MIN_VALUE_DIGITS && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Whether `claimed` (the hexadecimal of a certificate's binding name) is
 /// the binding of `value` to `spki` for `instance`. Compared in constant
-/// time; any other form than 64 lower-case hexadecimal digits is not.
+/// time; any other form than 64 lower-case hexadecimal digits is not, and
+/// neither is any binding of a value that is not [`usable_value`].
 pub fn binding_holds(value: &str, instance: &str, spki: &[u8], claimed: &str) -> bool {
+    if !usable_value(value) {
+        return false;
+    }
     let expected = binding(value, instance, spki);
     claimed.len() == expected.len() && bool::from(expected.as_bytes().ct_eq(claimed.as_bytes()))
 }
 
 /// Whether two one-time values are the same, compared in constant time:
 /// for the certificate of an agent built before 6.4-C, which carries the
-/// value itself.
+/// value itself. A value that is not [`usable_value`] matches nothing.
 pub fn same_value(a: &str, b: &str) -> bool {
-    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+    usable_value(a) && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
 /// What an agent's certificate says of its one-time value (C86).
@@ -564,8 +579,8 @@ mod tests {
     /// only, and only in its own form.
     #[test]
     fn a_binding_holds_for_its_value_instance_and_key_only() {
-        let a = AgentIdentity::generate("inst-1", "value-a").unwrap();
-        let b = AgentIdentity::generate("inst-1", "value-a").unwrap();
+        let a = AgentIdentity::generate("inst-1", "0123456789abcdef0123456789abcdef").unwrap();
+        let b = AgentIdentity::generate("inst-1", "0123456789abcdef0123456789abcdef").unwrap();
         let (ia, ib) = (
             cert_info(a.cert.as_ref()).unwrap(),
             cert_info(b.cert.as_ref()).unwrap(),
@@ -573,27 +588,27 @@ mod tests {
         let ValueName::Binding(ba) = value_name(&ia) else {
             panic!()
         };
-        assert!(binding_holds("value-a", "inst-1", &ia.spki, ba));
+        assert!(binding_holds("0123456789abcdef0123456789abcdef", "inst-1", &ia.spki, ba));
         assert!(
-            !binding_holds("value-b", "inst-1", &ia.spki, ba),
+            !binding_holds("fedcba9876543210fedcba9876543210", "inst-1", &ia.spki, ba),
             "another value"
         );
         assert!(
-            !binding_holds("value-a", "inst-2", &ia.spki, ba),
+            !binding_holds("0123456789abcdef0123456789abcdef", "inst-2", &ia.spki, ba),
             "another instance"
         );
         assert!(
-            !binding_holds("value-a", "inst-1", &ib.spki, ba),
+            !binding_holds("0123456789abcdef0123456789abcdef", "inst-1", &ib.spki, ba),
             "another key"
         );
         assert!(!binding_holds(
-            "value-a",
+            "0123456789abcdef0123456789abcdef",
             "inst-1",
             &ia.spki,
             &ba.to_uppercase()
         ));
-        assert!(!binding_holds("value-a", "inst-1", &ia.spki, &ba[..63]));
-        assert!(!binding_holds("value-a", "inst-1", &ia.spki, ""));
+        assert!(!binding_holds("0123456789abcdef0123456789abcdef", "inst-1", &ia.spki, &ba[..63]));
+        assert!(!binding_holds("0123456789abcdef0123456789abcdef", "inst-1", &ia.spki, ""));
     }
 
     /// [6.4-C] The two names, as the Hub reads them: an older agent's,
@@ -622,9 +637,34 @@ mod tests {
             let info = cert_info(id.cert.as_ref()).unwrap();
             assert_eq!(value_name(&info), ValueName::Ambiguous, "{names:?}");
         }
-        assert!(same_value("value-a", "value-a"));
-        assert!(!same_value("value-a", "value-b"));
-        assert!(!same_value("value-a", "value-ab"));
+        let a = "0123456789abcdef0123456789abcdef";
+        assert!(same_value(a, a));
+        assert!(!same_value(a, "fedcba9876543210fedcba9876543210"));
+        assert!(!same_value(a, &format!("{a}0")));
+    }
+
+    /// From the review of 6.4-C: a value that is empty, shorter than 32
+    /// hexadecimal digits or not hexadecimal binds nothing and matches
+    /// nothing, also when the agent made its binding with it.
+    #[test]
+    fn a_short_or_empty_value_neither_binds_nor_matches() {
+        let full = "0123456789abcdef0123456789abcdef";
+        for weak in ["", "0", "value-a", &full[..31], "0123456789abcdef0123456789abcdeg"] {
+            let id = AgentIdentity::generate("inst-1", weak).unwrap();
+            let info = cert_info(id.cert.as_ref()).unwrap();
+            let ValueName::Binding(b) = value_name(&info) else {
+                panic!()
+            };
+            assert!(!binding_holds(weak, "inst-1", &info.spki, b), "{weak:?}");
+            assert!(!same_value(weak, weak), "{weak:?}");
+        }
+        let id = AgentIdentity::generate("inst-1", full).unwrap();
+        let info = cert_info(id.cert.as_ref()).unwrap();
+        let ValueName::Binding(b) = value_name(&info) else {
+            panic!()
+        };
+        assert!(binding_holds(full, "inst-1", &info.spki, b));
+        assert!(same_value(full, full));
     }
 
     #[test]
