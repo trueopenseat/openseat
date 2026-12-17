@@ -1969,7 +1969,7 @@ Hub's workload: the content namespace, its admission and network rules, the
 AppArmor profile's file and the Hub's rights (piece 6.4-F, C92, C93). With
 `outside.enabled: true` the chart makes exactly that, and it refuses to
 render unless `hub.enabled` is `false` and `outside.hubAddresses` is not
-empty.
+empty; `outside.hubAddresses` without `outside.enabled` is refused too.
 
 ```yaml
 hub:
@@ -1989,7 +1989,7 @@ outside:
 | The Hub's account | `<fullname>-hub-outside` in the release's namespace, with the content namespace's Role of the Hub inside, unchanged, and **no** Role on a Hub's own pod or claim (a Hub outside has neither). `automountServiceAccountToken: false`: you make its token ([below](#the-token-and-its-renewal)). The content namespace's annotation `openseat.io/hub-account` names it, which `check` compares the token's account with. |
 | The base network rule | Ingress to the agent's port (`network.agentPort`) from `outside.hubAddresses` by `ipBlock`, and from nothing else. An address without a prefix is a `/32` or a `/128`. Nothing goes out, as before. |
 | The ranges open pods may not reach | `outside.hubAddresses` are added, so that nothing in a pod can open a connection to the Hub's host (C92); IPv6 addresses go to the IPv6 list, which is used with `network.ipv6`. |
-| Storage | The content volume and its claim only (`storage.mode: nfs`), or none (`existing`: make the content namespace's claim yourself). The Hub mounts the export itself on its host. The NFS rule admits no persistent volume bound to a Hub's claim. |
+| Storage | The content volume and its claim only (`storage.mode: nfs`), or none (`existing`: make the content namespace's claim yourself). The Hub mounts the export itself on its host. The NFS rule still admits the chart's own Hub volume and claim, which this mode does not make, so that a move between the modes is not refused ([below](#moving-between-the-modes-and-fencing-the-old-host)). |
 
 `outside.hubAddresses` are **the addresses the cluster's pods see the Hub
 at**, which depend on the route: where the operator's network routes pod
@@ -1998,8 +1998,12 @@ node masquerades the route, the node's. A rule by address then does not select
 the Hub: anything behind that node's address is let through, and what protects
 the agent's port is its certificate, as it is against any node
 ([the rules](#the-network-rules-and-what-they-do-not-cover), C62). Name the
-addresses that reach the pods and no wider range; the chart refuses an
-address that is not an address or a CIDR, and the whole address space.
+addresses that reach the pods and no wider range. The chart and
+`openseat-hub kubernetes outside-values` refuse the same things: text that is
+not an address or a CIDR (leading zeros in an octet or a prefix length
+included), an IPv4-mapped IPv6 address (name the IPv4 address), the whole
+address space (`/0`), and a network with host bits set (`192.0.2.20/24`; the
+message names `192.0.2.0/24`).
 
 The routed network can reach every port of every pod: an application's
 listener off loopback is already ended (`backend.listener_exposed`). The
@@ -2055,12 +2059,19 @@ backend unavailable until a new one is renamed into place (P4). The account
 can be cut off at once by deleting it, which ends every token made for it (the
 chart makes it again at the next upgrade).
 
-**A kubeconfig instead** ([above](#by-a-kubeconfig)) suits a cluster whose
-login is a provider's own tool (an `exec` plug-in) that renews its credential
-itself: the Hub runs the plug-in, caches the credential until just before its
-end and asks again, so no timer of yours is needed. The kubeconfig must then
-name the chart's account or a credential with the same rights and no more:
-`check` fails any other, an administrator's included.
+**A kubeconfig instead** ([above](#by-a-kubeconfig)) holds the same token in
+a context of `api_kubeconfig`; it does not change what `check` accepts. Only a
+credential **of the chart's account** passes `check`: it fails any user that is
+not a service account (a cloud provider's login plug-in gives the identity of
+a person or of a cloud role, an administrator's included), and any service
+account other than the one the content namespace names
+(`openseat.io/hub-account`). So the token still has to be made, and renewed at
+half its life as above. What a kubeconfig adds is where the renewal can live:
+an `exec` plug-in of your own that prints a token of the chart's account
+(`kubectl create token ... --duration=168h`, run where a context with the
+right to create it is kept) is run by the Hub, which caches the credential
+until just before its end and asks again, so the file is not renamed by a
+timer on the Hub's host.
 
 ### The Hub's host and the shared volume
 
@@ -2147,7 +2158,52 @@ between Hubs that take it, which an older Hub or a forgotten copy does not.
    with PostgreSQL only the keys). **Retire the copy left behind** in the
    cluster: rename the SQLite file on the state volume to a name the Hub does
    not open, so that a later `hub.enabled: true` cannot start a second copy by
-   mistake.
+   mistake. With `hub.enabled: false` there is no pod of the chart's to do it
+   from (the command Job is gone with the Hub), so make a pod of your own on
+   the state claim `state-<fullname>-0` (the StatefulSet's claim stays when
+   the Hub is gone), for the copy and the rename, and delete it after. In a
+   namespace at Pod Security `restricted` it must run as a non-root user with
+   no added capability; the Hub's user (`hub.runAsUser`, default 10001)
+   owns the state volume. Names in angle brackets are yours:
+
+   ```yaml
+   apiVersion: v1
+   kind: Pod
+   metadata:
+     name: state-copy
+     namespace: <release-namespace>
+   spec:
+     restartPolicy: Never
+     automountServiceAccountToken: false
+     securityContext:
+       runAsNonRoot: true
+       runAsUser: 10001
+       runAsGroup: 10001
+       fsGroup: 10001
+       seccompProfile: {type: RuntimeDefault}
+     containers:
+       - name: copy
+         image: <an image by digest with sh, tar and mv>
+         command: ["sleep", "3600"]
+         securityContext:
+           allowPrivilegeEscalation: false
+           readOnlyRootFilesystem: true
+           capabilities: {drop: ["ALL"]}
+         volumeMounts:
+           - {name: state, mountPath: /state}
+     volumes:
+       - name: state
+         persistentVolumeClaim:
+           claimName: state-<fullname>-0
+   ```
+
+   Copy out with `kubectl -n <release-namespace> exec state-copy -- tar -C /state -cf - . | tar -C <the host's state directory> -xf -`
+   (the keys' modes are kept; check them on the host), then retire the copy
+   with `kubectl -n <release-namespace> exec state-copy -- mv /state/hub.db /state/hub.db.retired-<date>`
+   (`hub.db` is the SQLite file, with its `-wal` and `-shm` files beside it
+   when the Hub stopped uncleanly: copy and retire all that are there; list
+   the directory first). Delete the pod when done.
+
 4. Mount the export on the host at `server.data_dir` ([above](#the-hubs-host-and-the-shared-volume)),
    write the host's `hub.toml` with `api_server` and the route, make the token,
    and upgrade the chart with `outside.enabled: true`
@@ -2158,8 +2214,23 @@ between Hubs that take it, which an older Hub or a forgotten copy does not.
 
 *Outside to inside* is the reverse: stop the Hub on the host, retire its
 SQLite file on the host the same way, copy the state into the chart's state
-volume with the chart's command Job, and upgrade with `hub.enabled: true` and
-`outside.enabled: false`.
+volume with the chart's command Job (or the pod of step 3, with the copy the
+other way), and upgrade with `hub.enabled: true` and `outside.enabled: false`.
+
+*What happens to the Hub's volume and claim in a move.* The chart makes the
+Hub's persistent volume and claim (`<fullname>-hub` and `<fullname>-shared`,
+or the claim `storage.hubClaim` names) only inside. The claim carries `helm.sh/resource-policy: keep`:
+- Inside to outside: the upgrade deletes the volume, and the **claim stays**,
+  so the volume stays `Terminating` (the cluster protects a bound volume)
+  until the claim is deleted: once the Hub's state is on the host, delete it
+  with `kubectl -n <release-namespace> delete pvc <the claim>` and the volume
+  goes. The NFS rule keeps admitting the Hub's volume and claim in this mode
+  so that the cluster can complete that release. The export and its data are
+  untouched either way (`Retain`).
+- Outside to inside: **delete the kept claim first** if it is still there and
+  wait for the volume to be gone, or the upgrade fails: it makes both again,
+  and the old pair is in the way. The NFS rule admits the new Hub volume
+  before the upgrade updates it.
 
 **Fence the old host before a Hub starts on another host with a copy of the
 state** (C97). Stopping the service is the least; where the old host may

@@ -247,7 +247,9 @@ outside:
   # `open` may not reach, so that nothing in a pod can open a connection to
   # the Hub's host (C92). Where the route is masqueraded by a node, give the
   # address the rule will see, which is then the node's, and read
-  # docs/kubernetes.md on what protects the agent's port there.
+  # docs/kubernetes.md on what protects the agent's port there. Each is
+  # an address or a network (no host bits set; no IPv4-mapped IPv6, no
+  # leading zeros); set without `enabled` it is refused.
   hubAddresses: []
 
 # --- Network rules (C14, C15, C47, C62) ---------------------------------

@@ -374,33 +374,144 @@ initContainers:
 {{- fail "outside.hubAddresses is required with outside.enabled: the addresses the Hub connects from, as the pods' network sees them (each an address or a CIDR). The agent's port admits them and nothing else, and open pods may not reach them" -}}
 {{- end -}}
 {{- range $a := $v.outside.hubAddresses -}}
-{{- $a = toString $a -}}
+{{- $e := include "openseat.hubAddressError" $a -}}
+{{- if $e -}}{{- fail (printf "outside.hubAddresses: %s" $e) -}}{{- end -}}
+{{- end -}}
+{{- else if $v.outside.hubAddresses -}}
+{{- fail "outside.hubAddresses is set without outside.enabled: it means nothing then (the Hub's pods are admitted by their labels). Set outside.enabled: true, or remove it" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The value of a hexadecimal group of an IPv6 address. */}}
+{{- define "openseat.hexval" -}}
+{{- $v := 0 -}}
+{{- range $c := splitList "" (lower .) -}}
+{{- $v = add (mul $v 16) (len (first (splitList $c "0123456789abcdef"))) -}}
+{{- end -}}
+{{- $v -}}
+{{- end -}}
+
+{{/* The eight 16-bit groups of an IPv6 address as a JSON list, or nothing when it is not a valid address (the same forms as the CLI accepts: compressed, and a dotted IPv4 tail). */}}
+{{- define "openseat.v6groups" -}}
+{{- $addr := . -}}
+{{- $ok := regexMatch "^[0-9A-Fa-f:.]+$" $addr -}}
+{{- $tail := list -}}
+{{- $text := $addr -}}
+{{- if and $ok (contains "." $addr) -}}
+{{- $last := last (splitList ":" $addr) -}}
+{{- if regexMatch "^(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}$" $last -}}
+{{- $o := splitList "." $last -}}
+{{- range $x := $o -}}{{- if gt (int $x) 255 -}}{{- $ok = false -}}{{- end -}}{{- end -}}
+{{- $tail = list (add (mul (int (index $o 0)) 256) (int (index $o 1))) (add (mul (int (index $o 2)) 256) (int (index $o 3))) -}}
+{{- $text = trimSuffix $last $addr -}}
+{{- if and (hasSuffix ":" $text) (not (hasSuffix "::" $text)) -}}{{- $text = trimSuffix ":" $text -}}{{- end -}}
+{{- else -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- end -}}
+{{- $need := sub 8 (len $tail) -}}
+{{- $left := list -}}
+{{- $right := list -}}
+{{- $gap := false -}}
+{{- if $ok -}}
+{{- if or (contains ":::" $text) (gt (len (splitList "::" $text)) 2) -}}
+{{- $ok = false -}}
+{{- else if contains "::" $text -}}
+{{- $gap = true -}}
+{{- $h := splitList "::" $text -}}
+{{- if first $h -}}{{- $left = splitList ":" (first $h) -}}{{- end -}}
+{{- if last $h -}}{{- $right = splitList ":" (last $h) -}}{{- end -}}
+{{- else -}}
+{{- $left = splitList ":" $text -}}
+{{- end -}}
+{{- end -}}
+{{- if $ok -}}
+{{- range $g := concat $left $right -}}{{- if not (regexMatch "^[0-9A-Fa-f]{1,4}$" $g) -}}{{- $ok = false -}}{{- end -}}{{- end -}}
+{{- if $gap -}}
+{{- if ge (add (len $left) (len $right)) $need -}}{{- $ok = false -}}{{- end -}}
+{{- else if ne (len $left) $need -}}
+{{- $ok = false -}}
+{{- end -}}
+{{- end -}}
+{{- if $ok -}}
+{{- $all := list -}}
+{{- range $g := $left -}}{{- $all = append $all (int (include "openseat.hexval" $g)) -}}{{- end -}}
+{{- if $gap -}}{{- range $i := until (int (sub $need (add (len $left) (len $right)))) -}}{{- $all = append $all 0 -}}{{- end -}}{{- end -}}
+{{- range $g := $right -}}{{- $all = append $all (int (include "openseat.hexval" $g)) -}}{{- end -}}
+{{- range $t := $tail -}}{{- $all = append $all $t -}}{{- end -}}
+{{- toJson $all -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+One address or CIDR of outside.hubAddresses: nothing when it is good, else
+what is wrong with it. The same rules as the CLI's (`kubernetes
+outside-values`), which tests/cluster/kubernetes/hub-address-cases.txt holds
+both to: no leading zeros; IPv6 in any compressed form but not an
+IPv4-mapped address; never the whole address space; no host bits set.
+*/}}
+{{- define "openseat.hubAddressError" -}}
+{{- $a := toString . -}}
 {{- $parts := splitList "/" $a -}}
 {{- $addr := first $parts -}}
-{{- $ok := false -}}
-{{- if le (len $parts) 2 -}}
-{{- $bits := 0 -}}
-{{- if eq (len $parts) 2 -}}{{- $bits = int (last $parts) -}}{{- end -}}
-{{- if and (eq (len $parts) 2) (not (regexMatch "^[0-9]{1,3}$" (last $parts))) -}}
-{{- $bits = -1 -}}
+{{- $bad := printf "%q is not an IPv4 or IPv6 address or CIDR (for example 192.0.2.20, 198.51.100.0/28 or 2001:db8::20)" $a -}}
+{{- $err := "" -}}
+{{- $bits := -1 -}}
+{{- if gt (len $parts) 2 -}}
+{{- $err = $bad -}}
+{{- else if eq (len $parts) 2 -}}
+{{- if regexMatch "^(0|[1-9][0-9]{0,2})$" (last $parts) -}}{{- $bits = int (last $parts) -}}{{- else -}}{{- $err = $bad -}}{{- end -}}
 {{- end -}}
-{{- if contains ":" $addr -}}
-{{- if and (regexMatch "^[0-9A-Fa-f:]+$" $addr) (not (regexMatch ":::|[0-9A-Fa-f]{5}" $addr)) (le (len (splitList "::" $addr)) 2) (le (sub (len (splitList ":" $addr)) 1) 7) (or (contains "::" $addr) (eq (len (splitList ":" $addr)) 8)) (le $bits 128) -}}
-{{- $ok = true -}}
+{{- $v6 := contains ":" $addr -}}
+{{- $groups := list -}}
+{{- if not $err -}}
+{{- if $v6 -}}
+{{- $j := include "openseat.v6groups" $addr -}}
+{{- if $j -}}{{- $groups = fromJsonArray $j -}}{{- else -}}{{- $err = $bad -}}{{- end -}}
+{{- else if regexMatch "^(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}$" $addr -}}
+{{- $o := splitList "." $addr -}}
+{{- range $x := $o -}}{{- if gt (int $x) 255 -}}{{- $err = $bad -}}{{- end -}}{{- end -}}
+{{- if not $err -}}
+{{- $groups = list (add (mul (int (index $o 0)) 256) (int (index $o 1))) (add (mul (int (index $o 2)) 256) (int (index $o 3))) -}}
 {{- end -}}
-{{- else if regexMatch "^[0-9]{1,3}(\\.[0-9]{1,3}){3}$" $addr -}}
-{{- $ok = true -}}
-{{- range $o := splitList "." $addr -}}{{- if gt (int $o) 255 -}}{{- $ok = false -}}{{- end -}}{{- end -}}
-{{- if gt $bits 32 -}}{{- $ok = false -}}{{- end -}}
-{{- end -}}
-{{- if lt $bits 0 -}}{{- $ok = false -}}{{- end -}}
-{{- if and (eq (len $parts) 2) (eq $bits 0) -}}
-{{- fail (printf "outside.hubAddresses: %q is the whole address space: name the Hub's own addresses" $a) -}}
-{{- end -}}
-{{- end -}}
-{{- if not $ok -}}
-{{- fail (printf "outside.hubAddresses: %q is not an IPv4 or IPv6 address or CIDR (for example 192.0.2.20, 198.51.100.0/28 or 2001:db8::20)" $a) -}}
-{{- end -}}
+{{- else -}}
+{{- $err = $bad -}}
 {{- end -}}
 {{- end -}}
+{{- $width := 32 -}}
+{{- if $v6 -}}{{- $width = 128 -}}{{- end -}}
+{{- if and (not $err) (gt $bits $width) -}}{{- $err = $bad -}}{{- end -}}
+{{- if and (not $err) $v6 -}}
+{{- $zeros := true -}}
+{{- range $i := until 5 -}}{{- if ne (int (index $groups $i)) 0 -}}{{- $zeros = false -}}{{- end -}}{{- end -}}
+{{- if and $zeros (eq (int (index $groups 5)) 65535) -}}
+{{- $err = printf "%q is an IPv4-mapped IPv6 address: name the IPv4 address instead" $a -}}
+{{- else if contains "." $addr -}}
+{{- $err = $bad -}}
+{{- end -}}
+{{- end -}}
+{{- if and (not $err) (eq $bits 0) -}}
+{{- $err = printf "%q is the whole address space: name the Hub's own addresses" $a -}}
+{{- end -}}
+{{- if and (not $err) (gt $bits 0) -}}
+{{- $set := false -}}
+{{- $net := list -}}
+{{- range $i, $g := $groups -}}
+{{- $covered := sub $bits (mul 16 $i) -}}
+{{- if lt $covered 0 -}}{{- $covered = 0 -}}{{- end -}}
+{{- if gt $covered 16 -}}{{- $covered = 16 -}}{{- end -}}
+{{- $block := 1 -}}
+{{- range $k := until (int (sub 16 $covered)) -}}{{- $block = mul $block 2 -}}{{- end -}}
+{{- if ne (int (mod (int $g) $block)) 0 -}}{{- $set = true -}}{{- end -}}
+{{- $net = append $net (sub (int $g) (mod (int $g) $block)) -}}
+{{- end -}}
+{{- if $set -}}
+{{- if $v6 -}}
+{{- $err = printf "%q has host bits set: name the network itself, with every bit after the first %d zero" $a $bits -}}
+{{- else -}}
+{{- $err = printf "%q has host bits set: write the network form %d.%d.%d.%d/%d" $a (div (int (index $net 0)) 256) (mod (int (index $net 0)) 256) (div (int (index $net 1)) 256) (mod (int (index $net 1)) 256) $bits -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $err -}}
 {{- end -}}

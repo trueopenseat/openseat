@@ -166,8 +166,12 @@ fn pick_entry<'a>(config: &'a HubConfig, name: Option<&str>) -> Result<&'a Backe
     }
 }
 
-/// Each address as the chart takes it: an address, or an address and a
-/// prefix length, of either version and never the whole address space. At
+/// Each address as the chart takes it: an address, or a network with its
+/// prefix length, of either version. Never the whole address space, an
+/// IPv4-mapped IPv6 address or a network with host bits set, and no leading
+/// zero in an octet or a prefix length. The chart's own check
+/// (`openseat.hubAddressError`) holds the same rules, and the cases of
+/// `tests/cluster/kubernetes/hub-address-cases.txt` hold both to them. At
 /// least one is required: the Hub cannot know the source the pods' network
 /// sees, which depends on the route.
 fn normalize_addresses(addresses: &[String]) -> Result<Vec<String>, String> {
@@ -201,20 +205,56 @@ fn normalize_address(text: &str) -> Result<String, String> {
         None => (text, None),
     };
     let ip: IpAddr = address.parse().map_err(|_| bad())?;
-    let Some(prefix) = prefix else {
+    let bits: Option<u8> = match prefix {
+        None => None,
+        Some(prefix) => {
+            let digits = !prefix.is_empty()
+                && prefix.len() <= 3
+                && prefix.bytes().all(|b| b.is_ascii_digit())
+                && (prefix == "0" || !prefix.starts_with('0'));
+            let bits: u8 = if digits {
+                prefix.parse().map_err(|_| bad())?
+            } else {
+                return Err(bad());
+            };
+            if bits > if ip.is_ipv4() { 32 } else { 128 } {
+                return Err(bad());
+            }
+            Some(bits)
+        }
+    };
+    if let IpAddr::V6(v6) = ip {
+        if v6.to_ipv4_mapped().is_some() {
+            return Err(format!(
+                "`{text}` is an IPv4-mapped IPv6 address: name the IPv4 address instead"
+            ));
+        }
+        // The chart takes IPv6 in hexadecimal groups only.
+        if address.contains('.') {
+            return Err(bad());
+        }
+    }
+    let Some(bits) = bits else {
         return Ok(ip.to_string());
     };
-    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) || prefix.len() > 3 {
-        return Err(bad());
-    }
-    let bits: u8 = prefix.parse().map_err(|_| bad())?;
-    let most = if ip.is_ipv4() { 32 } else { 128 };
-    if bits > most {
-        return Err(bad());
-    }
     if bits == 0 {
         return Err(format!(
             "`{text}` is the whole address space: name the Hub's own addresses"
+        ));
+    }
+    let network = match ip {
+        IpAddr::V4(v4) => {
+            let mask = u32::MAX << (32 - u32::from(bits));
+            IpAddr::V4((u32::from(v4) & mask).into())
+        }
+        IpAddr::V6(v6) => {
+            let mask = u128::MAX << (128 - u32::from(bits));
+            IpAddr::V6((u128::from(v6) & mask).into())
+        }
+    };
+    if network != ip {
+        return Err(format!(
+            "`{text}` has host bits set: write the network form {network}/{bits}"
         ));
     }
     Ok(format!("{ip}/{bits}"))

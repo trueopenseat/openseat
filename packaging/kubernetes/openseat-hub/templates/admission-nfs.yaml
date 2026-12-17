@@ -16,6 +16,14 @@ claim in any namespace that names the volume would bind to it, and an update
 could point it at one. `allowedVolumes` admits by name alone and is for
 volumes on other servers only. The Hub cannot read this rule (it has no
 cluster-scoped right), so `check` shows it as a precondition, not verified.
+
+The Hub's clause stays with `outside.enabled`, although that mode makes no
+Hub volume. It names only the chart's own volume and claim, and a move
+between the modes needs it: moving inside, Helm makes the Hub's volume
+before it updates this rule, and the old rule would refuse it; moving
+outside, Helm deletes the Hub's volume but keeps its claim, so the volume
+stays `Terminating` until the claim is deleted, and the cluster's update that
+removes its protection finalizer would be refused by a rule without it.
 */ -}}
 {{- if .Values.nfsGuard.enabled }}
 {{- $full := include "openseat.fullname" . }}
@@ -75,13 +83,9 @@ spec:
           ((object.metadata.name in {{ toJson (concat $g.sharedVolumes (list (include "openseat.pvContent" .))) }} &&
               object.spec.claimRef.namespace == '{{ .Values.content.namespace }}' &&
               object.spec.claimRef.name == '{{ .Values.content.volumeClaim }}') ||
-           {{- if not .Values.outside.enabled }}
            (object.metadata.name in {{ toJson (concat $g.sharedVolumes (list (include "openseat.pvHub" .))) }} &&
               object.spec.claimRef.namespace == '{{ .Release.Namespace }}' &&
-              object.spec.claimRef.name == '{{ include "openseat.hubClaim" . }}')
-           {{- else }}
-           false
-           {{- end }}))
+              object.spec.claimRef.name == '{{ include "openseat.hubClaim" . }}')))
       message: "a persistent volume of NFS or of an NFS CSI driver is refused unless it is one of the chart's two or listed in nfsGuard.sharedVolumes, with a claimRef that names the content namespace's claim or the Hub's, or listed in nfsGuard.allowedVolumes or by an exact server in nfsGuard.allowedOtherServers (C54)"
       reason: Forbidden
 ---

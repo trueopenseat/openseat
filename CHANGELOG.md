@@ -15,7 +15,9 @@ See the status and the known limitations in the [README](./README.md).
   network rules and the AppArmor profile's file, as with `hub.enabled:
   false`, and nothing of the Hub's workload. The chart refuses to render
   unless `hub.enabled` is `false` and `outside.hubAddresses` (addresses or
-  CIDRs, IPv4 or IPv6, never the whole address space) is not empty;
+  CIDRs, IPv4 or IPv6; never the whole address space, an IPv4-mapped IPv6
+  address or a network with host bits set) is not empty, and refuses
+  `outside.hubAddresses` without `outside.enabled`;
   `outside.route: relay` is refused until the relay (6.4-E) is built.
 - **The Hub's account** `<fullname>-hub-outside` has the content Role
   unchanged and no Role on a Hub's own pod or claim, and no token mounted;
@@ -24,7 +26,8 @@ See the status and the known limitations in the [README](./README.md).
   `outside.hubAddresses` by `ipBlock` and from nothing else, and
   **`outside.hubAddresses` are added to the ranges open pods may not reach**
   (IPv4 and IPv6 lists). **Only the content volume** is made: no volume or
-  claim for the Hub, and the NFS rule admits none.
+  claim for the Hub; the NFS rule still admits the chart's own Hub volume
+  and claim, so that a move between the modes is not refused.
 - **`openseat-hub kubernetes outside-values --hub-address ADDRESS...`**
   prints the chart's values for this mode from the `kubernetes` entry of the
   Hub's configuration (`--backend NAME` where there are several), and says in

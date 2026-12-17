@@ -89,25 +89,47 @@ refused "outside.enabled with an empty outside.hubAddresses is refused" 'outside
 refused "outside.route relay is refused until the relay is built" 'outside.route relay is not built yet' \
     --set outside.route=relay
 refused "an unknown outside.route is refused" 'only direct is built' --set outside.route=tunnel
-for a in 192.0.2.300 192.0.2 192.0.2.1/33 192.0.2.1/x 'hub.example.com' 2001:db8:::1 2001:db8::g 0.0.0.0/0 ::/0; do
-    case "$a" in
-    0.0.0.0/0 | ::/0) want='is the whole address space' ;;
-    *) want='is not an IPv4 or IPv6 address or CIDR' ;;
-    esac
-    refused "outside.hubAddresses refuses $a" "$want" --set-json "outside.hubAddresses=[\"$a\"]"
-done
-# Controls: what is accepted.
-for a in 192.0.2.20 198.51.100.0/28 2001:db8::20 2001:db8::/32 2001:db8:0:0:0:0:0:1; do
-    if out=$(render --set-json "outside.hubAddresses=[\"$a\"]"); then
-        ok "outside.hubAddresses accepts $a (control)"
-    else
-        bad "outside.hubAddresses accepts $a (control)" "$(first_line "$out")"
-    fi
-done
+# Every address of hub-address-cases.txt, which the CLI's unit test reads too
+# (crates/openseat-hub, `kubernetes outside-values`): the same verdict, and
+# the same words for the refusal.
+cases="$here/hub-address-cases.txt"
+if [ ! -r "$cases" ]; then
+    bad "the address cases are read" "$cases is missing"
+else
+    n_cases=0
+    while IFS='|' read -r class a; do
+        case "$class" in '' | '#'*) continue ;; esac
+        n_cases=$((n_cases + 1))
+        label="outside.hubAddresses $class: '$a'"
+        case "$class" in
+        ok)
+            if out=$(render --set-json "outside.hubAddresses=[\"$a\"]"); then
+                ok "$label"
+            else
+                bad "$label" "$(first_line "$out")"
+            fi
+            continue
+            ;;
+        bad) want='is not an IPv4 or IPv6 address or CIDR' ;;
+        whole) want='is the whole address space' ;;
+        mapped) want='IPv4-mapped' ;;
+        hostbits) want='host bits set' ;;
+        *) bad "$label" "unknown class"; continue ;;
+        esac
+        refused "$label" "$want" --set-json "outside.hubAddresses=[\"$a\"]"
+    done <"$cases"
+    [ "$n_cases" -gt 30 ] || bad "the address cases are read" "only $n_cases cases"
+    # The refusal of a network names its network form.
+    refused "outside.hubAddresses with host bits names the network form" 'write the network form 192.0.2.0/24' \
+        --set-json 'outside.hubAddresses=["192.0.2.20/24"]'
+fi
+# Addresses beside the mode off are a mistake, not a silent no-op.
+refused "outside.hubAddresses without outside.enabled is refused" 'outside.hubAddresses is set without outside.enabled' \
+    --set outside.enabled=false
 # Off by default: the same values without it render as before, and the
 # other keys of outside mean nothing.
 off=$(render --set outside.enabled=false --set-json 'outside.hubAddresses=[]')
-inside=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" --set outside.enabled=false 2>&1)
+inside=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" --set outside.enabled=false --set-json 'outside.hubAddresses=[]' 2>&1)
 if [ "$off" = "$inside" ] && ! printf '%s' "$off" | grep -q -F 'hub-outside'; then
     ok "without outside.enabled nothing of the mode is rendered (control)"
 else
@@ -228,14 +250,25 @@ pv=$(printf '%s' "$base" | of_kind PersistentVolume | grep '^  name: ' | tr '\n'
 pvc=$(printf '%s' "$base" | of_kind PersistentVolumeClaim | grep '^  name: ' | tr '\n' ' ')
 cr=$(printf '%s' "$base" | named ClusterRole "$rel-$ns_hub-volumes" | grep -E '^      - "' | tr -d ' \n')
 guard=$(printf '%s' "$base" | named ValidatingAdmissionPolicy "$rel-nfs-volumes")
-if [ "$pv" = "  name: $rel-content " ] && [ "$pvc" = "  name: openseat-data " ] && [ "$cr" = "-\"$rel-content\"" ] &&
-    printf '%s' "$guard" | grep -q -F "\"$rel-content\"" && ! printf '%s' "$guard" | grep -q -F -- "-hub\"" &&
-    ! printf '%s' "$guard" | grep -q -F "claimRef.namespace == '$ns_hub'"; then
-    ok "the content volume only: one volume and claim, and the NFS rule admits no Hub claim"
+guard_inside=$(printf '%s' "$inside" | named ValidatingAdmissionPolicy "$rel-nfs-volumes")
+if [ "$pv" = "  name: $rel-content " ] && [ "$pvc" = "  name: openseat-data " ] && [ "$cr" = "-\"$rel-content\"" ]; then
+    ok "the content volume only: one volume and claim are made, and one is granted to the Hub's account"
 else
-    bad "the content volume only: one volume and claim, and the NFS rule admits no Hub claim" "pv:$pv pvc:$pvc cr:$cr"
+    bad "the content volume only: one volume and claim are made, and one is granted to the Hub's account" "pv:$pv pvc:$pvc cr:$cr"
 fi
-inside_pv=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" --set outside.enabled=false |
+# A move between the modes (docs/kubernetes.md): the NFS rule admits the
+# chart's Hub volume and claim in this mode too, so that the volume made
+# on the way inside and the one left terminating on the way outside are
+# not refused. It is the same rule as inside, word for word.
+if printf '%s' "$guard" | grep -q -F "\"$rel-hub\"" &&
+    printf '%s' "$guard" | grep -q -F "claimRef.namespace == '$ns_hub'" &&
+    printf '%s' "$guard" | grep -q -F "claimRef.name == '$rel-shared'" &&
+    [ -n "$guard_inside" ] && [ "$guard" = "$guard_inside" ]; then
+    ok "the NFS rule admits the Hub's volume and claim in this mode too, as inside (a move either way)"
+else
+    bad "the NFS rule admits the Hub's volume and claim in this mode too, as inside (a move either way)" "$(first_line "$guard")"
+fi
+inside_pv=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" --set outside.enabled=false --set-json 'outside.hubAddresses=[]' |
     of_kind PersistentVolume | grep -c '^kind: PersistentVolume')
 if [ "$inside_pv" = 2 ]; then
     ok "without outside.enabled both volumes are made (control)"

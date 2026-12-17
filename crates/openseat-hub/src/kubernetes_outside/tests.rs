@@ -152,33 +152,46 @@ fn an_entry_inside_the_cluster_is_noted_and_what_is_missing_is_said() {
 }
 
 /// The Hub cannot know the source its connections have at the pods: an
-/// address is required, each is checked as the chart checks it, and the
-/// whole address space is refused.
+/// address is required, and each is checked as the chart checks it: both
+/// read the cases of `tests/cluster/kubernetes/hub-address-cases.txt`
+/// (chart-outside-tests.sh runs the same file through `helm template`).
 #[test]
 fn the_addresses_are_required_and_checked_as_the_chart_checks_them() {
     let none = values(OUTSIDE, &[]).unwrap_err();
     assert!(none.contains("`--hub-address` is required"), "{none}");
-    for bad in [
-        "192.0.2.300",
-        "192.0.2",
-        "192.0.2.1/33",
-        "192.0.2.1/x",
-        "192.0.2.1/",
-        "hub.example.com",
-        "2001:db8:::1",
-        "2001:db8::/129",
-        "",
-    ] {
-        let e = values(OUTSIDE, &[bad]).unwrap_err();
-        assert!(
-            e.contains("is not an IPv4 or IPv6 address or CIDR"),
-            "{bad}: {e}"
-        );
+    let cases = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/cluster/kubernetes/hub-address-cases.txt"),
+    )
+    .unwrap();
+    let mut seen = std::collections::BTreeMap::new();
+    for line in cases
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+    {
+        let (class, input) = line.split_once('|').expect("CLASS|INPUT");
+        *seen.entry(class).or_insert(0) += 1;
+        let got = values(OUTSIDE, &[input]);
+        let want = match class {
+            "ok" => {
+                got.as_ref().unwrap_or_else(|e| panic!("{input}: {e}"));
+                continue;
+            }
+            "bad" => "is not an IPv4 or IPv6 address or CIDR",
+            "whole" => "is the whole address space",
+            "mapped" => "IPv4-mapped",
+            "hostbits" => "host bits set",
+            other => panic!("unknown class {other}"),
+        };
+        let e = got.expect_err(input);
+        assert!(e.contains(want), "{input}: {e}");
     }
-    for whole in ["0.0.0.0/0", "::/0"] {
-        let e = values(OUTSIDE, &[whole]).unwrap_err();
-        assert!(e.contains("whole address space"), "{whole}: {e}");
+    for class in ["ok", "bad", "whole", "mapped", "hostbits"] {
+        assert!(seen.get(class).copied().unwrap_or(0) > 0, "no {class} case");
     }
+    // The network form is named.
+    let e = values(OUTSIDE, &["192.0.2.20/24"]).unwrap_err();
+    assert!(e.contains("write the network form 192.0.2.0/24"), "{e}");
     // The same address twice is one, and a CIDR keeps its prefix.
     let text = values(OUTSIDE, &["192.0.2.20", "192.0.2.20", "2001:db8::/32"]).unwrap();
     let y = parsed(&text);
