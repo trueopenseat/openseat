@@ -75,9 +75,13 @@ spec:
           ((object.metadata.name in {{ toJson (concat $g.sharedVolumes (list (include "openseat.pvContent" .))) }} &&
               object.spec.claimRef.namespace == '{{ .Values.content.namespace }}' &&
               object.spec.claimRef.name == '{{ .Values.content.volumeClaim }}') ||
+           {{- if not .Values.outside.enabled }}
            (object.metadata.name in {{ toJson (concat $g.sharedVolumes (list (include "openseat.pvHub" .))) }} &&
               object.spec.claimRef.namespace == '{{ .Release.Namespace }}' &&
-              object.spec.claimRef.name == '{{ include "openseat.hubClaim" . }}')))
+              object.spec.claimRef.name == '{{ include "openseat.hubClaim" . }}')
+           {{- else }}
+           false
+           {{- end }}))
       message: "a persistent volume of NFS or of an NFS CSI driver is refused unless it is one of the chart's two or listed in nfsGuard.sharedVolumes, with a claimRef that names the content namespace's claim or the Hub's, or listed in nfsGuard.allowedVolumes or by an exact server in nfsGuard.allowedOtherServers (C54)"
       reason: Forbidden
 ---

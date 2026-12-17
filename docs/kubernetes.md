@@ -1805,10 +1805,13 @@ host, `check` from there, and `backend sweep` from there, by three keys or
 by a kubeconfig (piece 6.4-I); piece 6.4-C
 binds an agent's certificate to its one-time value, and a Hub outside
 refuses an agent without the binding
-([above](#the-agents-first-certificate-bound-to-its-one-time-value)). Not
-built yet: the lock on the shared volume and its checks of the Hub's own
-mount (6.4-D), the relay (6.4-E) and the chart's install without a Hub
-(6.4-F). Until they are, a Hub outside is not a supported installation.
+([above](#the-agents-first-certificate-bound-to-its-one-time-value)); piece
+6.4-F is the chart's content-only install for the direct route
+([below](#the-charts-content-only-install)). Not built yet: the lock on the
+shared volume and its checks of the Hub's own mount (6.4-D), and the relay
+(6.4-E). Until they are, a Hub outside is not a supported installation, and
+no two Hubs may ever be started on one installation by hand: nothing but the
+operator keeps them apart yet ([below](#moving-between-the-modes-and-fencing-the-old-host)).
 
 ### How the Hub reaches the API
 
@@ -1958,6 +1961,218 @@ wherever it runs. It examines what it examines inside, and adds a section
 
 The way to the agents, the Hub's own mount and the lock come with their
 pieces; `check` says so.
+
+### The chart's content-only install
+
+A Hub outside the cluster needs the cluster's side of the kind and not the
+Hub's workload: the content namespace, its admission and network rules, the
+AppArmor profile's file and the Hub's rights (piece 6.4-F, C92, C93). With
+`outside.enabled: true` the chart makes exactly that, and it refuses to
+render unless `hub.enabled` is `false` and `outside.hubAddresses` is not
+empty.
+
+```yaml
+hub:
+  enabled: false
+outside:
+  enabled: true
+  route: direct          # the only route built; "relay" is refused (piece 6.4-E)
+  hubAddresses:          # the Hub as the pods' network sees it
+    - 192.0.2.20
+    - 198.51.100.0/28
+```
+
+| Part | With `outside.enabled` |
+| --- | --- |
+| The Hub's StatefulSet, Services, claims, configuration, keys, Jobs and network rule | Not made |
+| The content namespace, its admission rules, network rules and the AppArmor profile's ConfigMap | As inside |
+| The Hub's account | `<fullname>-hub-outside` in the release's namespace, with the content namespace's Role of the Hub inside, unchanged, and **no** Role on a Hub's own pod or claim (a Hub outside has neither). `automountServiceAccountToken: false`: you make its token ([below](#the-token-and-its-renewal)). The content namespace's annotation `openseat.io/hub-account` names it, which `check` compares the token's account with. |
+| The base network rule | Ingress to the agent's port (`network.agentPort`) from `outside.hubAddresses` by `ipBlock`, and from nothing else. An address without a prefix is a `/32` or a `/128`. Nothing goes out, as before. |
+| The ranges open pods may not reach | `outside.hubAddresses` are added, so that nothing in a pod can open a connection to the Hub's host (C92); IPv6 addresses go to the IPv6 list, which is used with `network.ipv6`. |
+| Storage | The content volume and its claim only (`storage.mode: nfs`), or none (`existing`: make the content namespace's claim yourself). The Hub mounts the export itself on its host. The NFS rule admits no persistent volume bound to a Hub's claim. |
+
+`outside.hubAddresses` are **the addresses the cluster's pods see the Hub
+at**, which depend on the route: where the operator's network routes pod
+addresses to the Hub's host without translation, the host's own address; where a
+node masquerades the route, the node's. A rule by address then does not select
+the Hub: anything behind that node's address is let through, and what protects
+the agent's port is its certificate, as it is against any node
+([the rules](#the-network-rules-and-what-they-do-not-cover), C62). Name the
+addresses that reach the pods and no wider range; the chart refuses an
+address that is not an address or a CIDR, and the whole address space.
+
+The routed network can reach every port of every pod: an application's
+listener off loopback is already ended (`backend.listener_exposed`). The
+operator may make the Hub's host refuse every connection from the cluster's
+ranges (the Hub opens all its own connections: to the API, to the agents and
+to the NFS server; it listens only for its users), and that is recommended.
+
+**The values from the Hub's own configuration.** The chart needs the
+namespace, claim, agent image, ranges of user ids and other values that the
+`kubernetes` entry of `hub.toml` already holds. Print them rather than typing
+them twice:
+
+```bash
+openseat-hub kubernetes outside-values --config /etc/openseat/hub.toml \
+    --hub-address 192.0.2.20 --hub-address 198.51.100.0/28 > outside-values.yaml
+helm upgrade --install openseat ./openseat-hub --namespace openseat \
+    -f outside-values.yaml --set storage.nfs.server=192.0.2.10 \
+    --set storage.nfs.path=/export/openseat
+```
+
+`--backend NAME` names the entry when the configuration has more than one.
+The command changes nothing and reads nothing from the cluster. It cannot
+know what the entry does not hold, and says so in comments: the export's
+address and path (`storage.nfs.*`) and the volume's group
+(`content.volumeGroup`, the group the Hub's user belongs to on its host).
+The addresses are required: they are the source of the Hub's connections as
+the pods see it, which the configuration cannot tell.
+
+### The token and its renewal
+
+The chart makes the account and no token. Make a bounded one, write it to a
+new file of the Hub's user (mode 0600) under `server.keys_dir` and rename it
+over `api_token_file`; the Hub reads the file again at each request, so
+nothing restarts (above).
+
+```bash
+# As the Hub's user, on the host that holds the Hub's keys directory.
+umask 077
+kubectl -n openseat create token openseat-hub-outside --duration=168h \
+    > /etc/openseat/keys/kubernetes-token.new
+mv /etc/openseat/keys/kubernetes-token.new /etc/openseat/keys/kubernetes-token
+```
+
+The API server caps a token's life (some managed clusters to a day or less):
+ask for the longest it gives, and renew at **half its life** with a timer of
+your own (a systemd timer running the commands above on the host that holds
+a `kubectl` context with the right to create tokens for this one account,
+which is a right to be the Hub's account: keep that context as safe as the
+token).
+`openseat-hub check` and `openseat admin status` warn below seven days and
+fail below one; a token that has ended leaves the pods running and the
+backend unavailable until a new one is renamed into place (P4). The account
+can be cut off at once by deleting it, which ends every token made for it (the
+chart makes it again at the next upgrade).
+
+**A kubeconfig instead** ([above](#by-a-kubeconfig)) suits a cluster whose
+login is a provider's own tool (an `exec` plug-in) that renews its credential
+itself: the Hub runs the plug-in, caches the credential until just before its
+end and asks again, so no timer of yours is needed. The kubeconfig must then
+name the chart's account or a credential with the same rights and no more:
+`check` fails any other, an administrator's included.
+
+### The Hub's host and the shared volume
+
+The Hub's host mounts **the same NFS export** that the content namespace's
+persistent volume names, **at the same path** as `server.data_dir`, with the
+persistent volume's options: `vers=4.2,hard,nosuid,nodev`. Pods mount it by
+sub-path and the layout of [the volume](#the-layout-of-the-shared-volume) is
+the same; the Hub is one more client, as a second node is. On the server,
+the export for the Hub's host:
+
+```text
+# /etc/exports (examples; 192.0.2.20 is the Hub's host, 192.0.2.31 and .32 are nodes)
+/export/openseat  192.0.2.31(rw,sync,no_subtree_check,no_root_squash,secure) \
+                  192.0.2.32(rw,sync,no_subtree_check,no_root_squash,secure) \
+                  192.0.2.20(rw,sync,no_subtree_check,root_squash,secure)
+```
+
+- **`secure`**: requests only from privileged ports, so that an ordinary user
+  of the Hub's host cannot run an NFS client of its own with any user id.
+- **`root_squash`** for the Hub's host (the nodes keep `no_root_squash` for
+  the reasons of [the storage section](#storage-nfs-without-root-squashing-and-its-preconditions)).
+  The export admits the nodes and the Hub's host and **refuses every other
+  client**.
+- **With `AUTH_SYS` root on the Hub's host can read and write every space's
+  files**: it can become any user id, and root squashing does not stop that.
+  The Hub's host is trusted as a node is, and as the Hub itself. Where the
+  network between the host and the server is not your own, use **Kerberos**
+  (`sec=krb5i`, or `krb5p` to encrypt) for the Hub's host, or a tunnel between
+  it and the server.
+- **The Hub's user** is outside both `space_uids` and `build_uids`, belongs to
+  the volume's group (`content.volumeGroup`) by its number on the host, and
+  the host has no account in either range.
+- **Only `kubernetes` entries** are served by a Hub outside in the first cut:
+  the helper of the other host kinds runs as root on the data directory,
+  which a root-squashed export refuses.
+
+`secure`, `root_squash` and who has root on the host are preconditions, not
+verified. `check` verifies the Hub's mount from the Hub's side from piece
+6.4-D on.
+
+### The lock, its lease and `recover_lost_locks`
+
+*This section describes what piece 6.4-D builds (C89, C96); the lock is not
+in the Hub yet, and this text is the design's, not a tried result.* A Hub
+holds `hub.lock` at the volume's root with an exclusive lock for its life,
+and a Hub that cannot take it refuses to start. It is the only fence between
+two copies of the database. An NFS 4 lock is **leased**: when a host is cut
+off, the server frees the lock after its lease and another Hub may take it. So:
+
+- **The server's lease must be at least 90 seconds** (the NFSv4 lease time of
+  the server, `/proc/fs/nfsd/nfsv4leasetime` on Linux, whose default is 90:
+  do not lower it). `check` cannot read it and says so each time.
+- **`recover_lost_locks` must be 0** on the Hub's host: the NFS client's
+  module parameter `nfs.recover_lost_locks`, whose default is 0. With 1 the
+  client takes a lost lock back silently after the lease, which would let a
+  Hub that was cut off believe it still holds it. `check` reads it and fails
+  otherwise.
+- The export needs **`secure`** (above) and Kerberos is recommended: the lock
+  and the files are only as trustworthy as the clients the export admits.
+- The Hub confirms the lock every 5 seconds, and refuses to begin an action
+  (a create or delete at the API, `env` or `stop` to an agent, a write that
+  makes or removes a directory of the volume) unless the last confirmation
+  that succeeded is less than 20 seconds old. A hard mount that blocks makes
+  confirmations block and the gate closes by itself. An operation already in
+  flight on a stalled mount can still land after the window: only stopping the
+  old host closes that (below).
+
+### Moving between the modes, and fencing the old host
+
+The database, the keys, the installation id and the volume are the same in
+both modes; only where the Hub runs changes. Pods keep running across a move.
+**Two Hubs on copies of one state are the danger of this mode**: epochs do not
+fence them, and nothing at the API does yet (C96). Until piece 6.4-D's lock
+is in, **you are the only fence**, and after it `hub.lock` is the only one
+between Hubs that take it, which an older Hub or a forgotten copy does not.
+
+*Inside to outside.*
+
+1. Upgrade the Hub inside to the release with the lock (6.4-D) and let it
+   start once. A move is refused unless the Hubs on both sides take the lock.
+2. Upgrade the chart with `hub.enabled: false` and wait for the Hub's pod to
+   be gone. The pods of content stay.
+3. Copy the Hub's state directory to the host (the SQLite file and the keys;
+   with PostgreSQL only the keys). **Retire the copy left behind** in the
+   cluster: rename the SQLite file on the state volume to a name the Hub does
+   not open, so that a later `hub.enabled: true` cannot start a second copy by
+   mistake.
+4. Mount the export on the host at `server.data_dir` ([above](#the-hubs-host-and-the-shared-volume)),
+   write the host's `hub.toml` with `api_server` and the route, make the token,
+   and upgrade the chart with `outside.enabled: true`
+   (`openseat-hub kubernetes outside-values` makes the values).
+5. Run `openseat-hub check` on the host, then start the Hub. Its runtime
+   directory is new, so it takes the slow path of a Hub on a new host once; its
+   first contact raises every pod's epoch.
+
+*Outside to inside* is the reverse: stop the Hub on the host, retire its
+SQLite file on the host the same way, copy the state into the chart's state
+volume with the chart's command Job, and upgrade with `hub.enabled: true` and
+`outside.enabled: false`.
+
+**Fence the old host before a Hub starts on another host with a copy of the
+state** (C97). Stopping the service is the least; where the old host may
+still run or be only cut off, fence it: power it off, remove its entry from
+the export, or revoke its access (delete the Hub's account, which ends every token made
+for it, and let the chart make it again at the next upgrade). The
+lock's lease and the gate bound what a cut-off Hub can still send, but an
+operation on the volume already in flight on a stalled mount and a host with a
+wrong clock are closed only by stopping that host. `check` cannot see the
+other host and says so. The same procedure holds when a Hub's host is restored
+from a backup. The sweep of pods without a row stays shut after a move of the
+database, as after a restore, until you decide
+([the sweep](#pods-the-database-does-not-know)).
 
 ## Several replicas behind Traefik
 
@@ -2522,6 +2737,15 @@ fixtures are written in the API's form. The Hub's own
 network policy is checked as the API server stores it, not by sending
 traffic. The test restores the node's AppArmor label as it found it. See the head
 of the script.
+
+`tests/cluster/kubernetes/chart-outside-tests.sh` shows what the content-only
+install for a Hub outside the cluster renders and refuses (a Hub's workload
+beside it, no addresses, the relay route that is not built, an address that
+is none), that the base rule admits the Hub's addresses on the agent's port
+and nothing else, that open pods may not reach them, that the account has the
+content Role and no Role on a Hub's own pod, and that only the content volume
+is made. It needs `helm` and no cluster. `chart-tests.sh` also installs that
+mode as a release of its own and asks the API server what it stored.
 
 `tests/cluster/kubernetes/files-tests.sh` shows what the kind's handling
 of files relies on and no test on one host can: with a pod of another

@@ -19,6 +19,18 @@ is refused without it):
 
   kubectl label namespace {{ .Release.Namespace }} pod-security.kubernetes.io/enforce=restricted
   kubectl get namespace {{ .Release.Namespace }} -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}'
+{{- if .Values.outside.enabled }}
+
+A Hub outside the cluster (outside.route {{ .Values.outside.route }}): no Hub was installed. Its account is
+{{ include "openseat.hubAccount" . }} in {{ .Release.Namespace }}, with the content namespace's Role only. Make its token and
+give it to the Hub (renew it at half its life):
+
+  kubectl -n {{ .Release.Namespace }} create token {{ include "openseat.hubAccount" . }} --duration=720h
+
+The agent's port ({{ .Values.network.agentPort }}) admits only {{ join ", " .Values.outside.hubAddresses }}; open pods cannot reach them.
+The Hub's host must mount the same NFS export at its server.data_dir, with `secure` and root_squash;
+docs/kubernetes.md, "A Hub outside the cluster", has the rest.
+{{- end }}
 {{- if and .Values.hub.enabled .Values.hub.networkPolicy.enabled }}
 
 The Hub's pods accept connections only from the namespace {{ .Values.hub.networkPolicy.ingressNamespace }}
@@ -31,8 +43,8 @@ See docs/kubernetes.md for NFS without root squashing, its preconditions
 the agent's CPU and what the network rules do not cover.
 {{- if eq .Values.storage.mode "existing" }}
 
-storage.mode is existing: make the claim {{ .Values.content.volumeClaim }} in {{ .Values.content.namespace }} and the claim
-{{ include "openseat.hubClaim" . }} in {{ .Release.Namespace }}. If they are NFS volumes, the cluster-wide NFS rule
+storage.mode is existing: make the claim {{ .Values.content.volumeClaim }} in {{ .Values.content.namespace }}{{ if not .Values.outside.enabled }} and the claim
+{{ include "openseat.hubClaim" . }} in {{ .Release.Namespace }}{{ end }}. If they are NFS volumes, the cluster-wide NFS rule
 refuses their persistent volumes unless you list the volumes' names in nfsGuard.sharedVolumes
 AND each volume has a claimRef that names its claim (namespace and name). Do not list
 them in nfsGuard.allowedVolumes, which admits by name alone and is for volumes on

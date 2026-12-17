@@ -98,6 +98,8 @@ openseat-store = { workspace = true, features = ["testing"] }
 tar.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
+# For the tests of the values printed for the chart (`kubernetes outside-values`).
+yaml-rust2.workspace = true
 # The test clock, for tests of timers.
 tokio = { workspace = true, features = ["test-util"] }
 

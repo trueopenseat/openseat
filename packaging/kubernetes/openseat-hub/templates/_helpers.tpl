@@ -161,6 +161,7 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{- fail "storage.nfs.server and storage.nfs.path are required with storage.mode nfs" -}}
 {{- end -}}
 {{- end -}}
+{{- include "openseat.validateOutside" . -}}
 {{- if $v.hub.enabled -}}
 {{- if not $v.hub.hubHost -}}
 {{- fail "hub.hubHost is required (server.hub_host)" -}}
@@ -241,10 +242,48 @@ SQLite file is on the Hub's own volume then. */}}
 {{- end -}}
 {{- end -}}
 
+{{/* The Hub's addresses of a Hub outside the cluster, as CIDRs of one
+family: an address without a prefix is a /32 or a /128 (C93). Nothing
+without `outside.enabled`. */}}
+{{- define "openseat.hubAddressesV4" -}}
+{{- $l := list -}}
+{{- if .Values.outside.enabled -}}
+{{- range $a := .Values.outside.hubAddresses -}}
+{{- if not (contains ":" $a) -}}
+{{- $l = append $l (ternary $a (printf "%s/32" $a) (contains "/" $a)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- toJson (uniq $l) -}}
+{{- end -}}
+
+{{- define "openseat.hubAddressesV6" -}}
+{{- $l := list -}}
+{{- if .Values.outside.enabled -}}
+{{- range $a := .Values.outside.hubAddresses -}}
+{{- if contains ":" $a -}}
+{{- $l = append $l (ternary $a (printf "%s/128" $a) (contains "/" $a)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- toJson (uniq $l) -}}
+{{- end -}}
+
+{{/* The Hub's service account: the chart's own for a Hub in the cluster, and
+`<fullname>-hub-outside` for a Hub outside it (C93). */}}
+{{- define "openseat.hubAccount" -}}
+{{- if .Values.outside.enabled -}}
+{{- printf "%s-hub-outside" (include "openseat.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- include "openseat.fullname" . -}}
+{{- end -}}
+{{- end -}}
+
 {{/* What open pods must not reach (IPv4): the operator's list, the extra
-list, and the NFS server's own address when it is an address. */}}
+list, the Hub's addresses of a Hub outside, and the NFS server's own address
+when it is an address. */}}
 {{- define "openseat.excludedV4" -}}
-{{- $l := concat .Values.network.excludedRanges .Values.network.extraExcludedRanges -}}
+{{- $l := concat .Values.network.excludedRanges .Values.network.extraExcludedRanges (include "openseat.hubAddressesV4" . | fromJsonArray) -}}
 {{- if and (eq .Values.storage.mode "nfs") (regexMatch "^[0-9]{1,3}(\\.[0-9]{1,3}){3}$" (toString .Values.storage.nfs.server)) -}}
 {{- $l = append $l (printf "%s/32" .Values.storage.nfs.server) -}}
 {{- end -}}
@@ -311,4 +350,57 @@ initContainers:
     medium: Memory
     sizeLimit: 1Mi
 {{- end }}
+{{- end -}}
+
+{{/* What open pods must not reach (IPv6). */}}
+{{- define "openseat.excludedV6" -}}
+{{- toJson (uniq (concat .Values.network.excludedRangesV6 .Values.network.clusterRangesV6 (include "openseat.hubAddressesV6" . | fromJsonArray))) -}}
+{{- end -}}
+
+{{/* The content-only install for a Hub outside the cluster (C93). */}}
+{{- define "openseat.validateOutside" -}}
+{{- $v := .Values -}}
+{{- if $v.outside.enabled -}}
+{{- if $v.hub.enabled -}}
+{{- fail "outside.enabled needs hub.enabled: false: a Hub outside the cluster has no workload in it, and the chart would otherwise install a second Hub" -}}
+{{- end -}}
+{{- if eq (toString $v.outside.route) "relay" -}}
+{{- fail "outside.route relay is not built yet (piece 6.4-E): use outside.route: direct, with the Hub's host routed to the pods' addresses" -}}
+{{- end -}}
+{{- if ne (toString $v.outside.route) "direct" -}}
+{{- fail (printf "outside.route is %q: only direct is built (the relay comes with piece 6.4-E)" (toString $v.outside.route)) -}}
+{{- end -}}
+{{- if not $v.outside.hubAddresses -}}
+{{- fail "outside.hubAddresses is required with outside.enabled: the addresses the Hub connects from, as the pods' network sees them (each an address or a CIDR). The agent's port admits them and nothing else, and open pods may not reach them" -}}
+{{- end -}}
+{{- range $a := $v.outside.hubAddresses -}}
+{{- $a = toString $a -}}
+{{- $parts := splitList "/" $a -}}
+{{- $addr := first $parts -}}
+{{- $ok := false -}}
+{{- if le (len $parts) 2 -}}
+{{- $bits := 0 -}}
+{{- if eq (len $parts) 2 -}}{{- $bits = int (last $parts) -}}{{- end -}}
+{{- if and (eq (len $parts) 2) (not (regexMatch "^[0-9]{1,3}$" (last $parts))) -}}
+{{- $bits = -1 -}}
+{{- end -}}
+{{- if contains ":" $addr -}}
+{{- if and (regexMatch "^[0-9A-Fa-f:]+$" $addr) (not (regexMatch ":::|[0-9A-Fa-f]{5}" $addr)) (le (len (splitList "::" $addr)) 2) (le (sub (len (splitList ":" $addr)) 1) 7) (or (contains "::" $addr) (eq (len (splitList ":" $addr)) 8)) (le $bits 128) -}}
+{{- $ok = true -}}
+{{- end -}}
+{{- else if regexMatch "^[0-9]{1,3}(\\.[0-9]{1,3}){3}$" $addr -}}
+{{- $ok = true -}}
+{{- range $o := splitList "." $addr -}}{{- if gt (int $o) 255 -}}{{- $ok = false -}}{{- end -}}{{- end -}}
+{{- if gt $bits 32 -}}{{- $ok = false -}}{{- end -}}
+{{- end -}}
+{{- if lt $bits 0 -}}{{- $ok = false -}}{{- end -}}
+{{- if and (eq (len $parts) 2) (eq $bits 0) -}}
+{{- fail (printf "outside.hubAddresses: %q is the whole address space: name the Hub's own addresses" $a) -}}
+{{- end -}}
+{{- end -}}
+{{- if not $ok -}}
+{{- fail (printf "outside.hubAddresses: %q is not an IPv4 or IPv6 address or CIDR (for example 192.0.2.20, 198.51.100.0/28 or 2001:db8::20)" $a) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}

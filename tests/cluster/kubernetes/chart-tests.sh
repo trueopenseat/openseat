@@ -144,7 +144,9 @@ cleanup() {
         fi
         [ "$loaded_by_us" = yes ] && "$loader" --unload "$profile_file" >/dev/null 2>&1
         helm uninstall "$rel" -n "$ns_hub" >/dev/null 2>&1
-        kubectl delete namespace "$ns_hub" "$ns_content" "$ns_other" --wait=true --timeout=120s >/dev/null 2>&1
+        helm uninstall "$rel-out" -n "$rel-out-hub" >/dev/null 2>&1
+        kubectl delete namespace "$ns_hub" "$ns_content" "$ns_other" "$rel-out-hub" "$rel-out-content" --wait=true --timeout=120s >/dev/null 2>&1
+        kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy -l "app.kubernetes.io/instance=$rel-out" >/dev/null 2>&1
         # PVs and policies belong to the release; remove any left over.
         kubectl delete pv -l "app.kubernetes.io/instance=$rel" --wait=false >/dev/null 2>&1
         kubectl delete pv "$rel-shared-pv" --wait=false >/dev/null 2>&1
@@ -1176,6 +1178,104 @@ if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'is in nfsGuard.allowedVolume
 else
     bad "the chart refuses a volume listed in both nfsGuard.sharedVolumes and nfsGuard.allowedVolumes" "$(first_line "$out")"
 fi
+
+# --- A Hub outside the cluster: the content-only install (C92, C93, 6.4-F) ---------------
+# A second release in a pair of namespaces of its own, with `outside.enabled`
+# and no Hub: it installs, its account has the content Role and nothing on a
+# Hub's own pod, and the API server stores the rules as the render says.
+# Its volume is the operator's (`storage.mode: existing`) and its NFS rule
+# off, so that it makes no cluster-wide object that could refuse the other
+# release's volumes. What the chart renders and refuses is also shown, with
+# no cluster, by chart-outside-tests.sh.
+out_rel="$rel-out"
+out_hub="$out_rel-hub"
+out_content="$out_rel-content"
+out_sa="system:serviceaccount:$out_hub:$out_rel-hub-outside"
+cat >"$work/outside-values.yaml" <<EOF
+hub:
+  enabled: false
+content:
+  namespace: $out_content
+  agentImage: "$image"
+  maxInstances: 10
+  maxMemory: 64GiB
+  volumeGroup: $group
+storage:
+  mode: existing
+nfsGuard:
+  enabled: false
+outside:
+  enabled: true
+  route: direct
+  hubAddresses: ["192.0.2.20", "198.51.100.0/28"]
+EOF
+kc create namespace "$out_hub" >/dev/null 2>&1
+kc label namespace "$out_hub" pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null 2>&1
+if out=$(helm install "$out_rel" "$chart" -n "$out_hub" -f "$work/outside-values.yaml" 2>&1); then
+    ok "helm install of the content-only install for a Hub outside the cluster"
+    out_installed=yes
+else
+    bad "helm install of the content-only install for a Hub outside the cluster" "$(first_line "$out")"
+    out_installed=no
+fi
+if [ "$out_installed" = yes ]; then
+    got=$(kc get networkpolicy "$out_rel-base" -n "$out_content" \
+        -o jsonpath='{range .spec.ingress[*]}{range .from[*]}{.ipBlock.cidr}{"|"}{.podSelector}{.namespaceSelector}{";"}{end}{.ports[*].port}{end}/{.spec.egress}' 2>&1)
+    if [ "$got" = "192.0.2.20/32|;198.51.100.0/28|;7443/" ]; then
+        ok "the API server stores the base rule: the Hub's addresses on the agent's port, no pod or namespace, nothing out"
+    else
+        bad "the API server stores the base rule: the Hub's addresses on the agent's port, no pod or namespace, nothing out" "$(first_line "$got")"
+    fi
+    got=$(kc get networkpolicy "$out_rel-open" -n "$out_content" -o jsonpath='{.spec.egress[1].to[0].ipBlock.except}' 2>&1)
+    case "$got" in
+    *'"192.0.2.20/32"'*'"198.51.100.0/28"'*) ok "the API server stores the open rule with the Hub's addresses excluded" ;;
+    *) bad "the API server stores the open rule with the Hub's addresses excluded" "$(first_line "$got")" ;;
+    esac
+    got=$(kc get namespace "$out_content" -o jsonpath='{.metadata.annotations.openseat\.io/hub-account}' 2>&1)
+    if [ "$got" = "$out_sa" ]; then
+        ok "the content namespace names the Hub's account"
+    else
+        bad "the content namespace names the Hub's account" "$(first_line "$got")"
+    fi
+    got=$(kc get serviceaccount "$out_rel-hub-outside" -n "$out_hub" -o jsonpath='{.automountServiceAccountToken}' 2>&1)
+    if [ "$got" = false ]; then
+        ok "the Hub's account has no token mounted"
+    else
+        bad "the Hub's account has no token mounted" "$(first_line "$got")"
+    fi
+    got=$(kc get statefulset,deployment,pod,service,pvc,networkpolicy,role -n "$out_hub" -o name 2>&1 | tr '\n' ' ')
+    case "$got" in
+    "" | "No resources found"*) ok "nothing of a Hub is in the Hub's namespace: no workload, claim, network rule or Role" ;;
+    *) bad "nothing of a Hub is in the Hub's namespace: no workload, claim, network rule or Role" "$(first_line "$got")" ;;
+    esac
+    out_wrong=
+    can_out() { # WANT VERB RESOURCE NAMESPACE
+        local got
+        got=$(kc auth can-i "$2" "$3" -n "$4" --as="$out_sa" 2>/dev/null | head -n 1)
+        [ "$got" = "$1" ] || out_wrong="$out_wrong [$1 expected: $2 $3 in $4, got ${got:-nothing}]"
+    }
+    for verb in create get list watch delete; do can_out yes "$verb" pods "$out_content"; done
+    can_out yes get namespaces "$out_content"
+    can_out no get pods "$out_hub"
+    can_out no get persistentvolumeclaims "$out_hub"
+    can_out no get secrets "$out_content"
+    can_out no create pods/exec "$out_content"
+    can_out no create networkpolicies.networking.k8s.io "$out_content"
+    if [ -z "$out_wrong" ]; then
+        ok "the Hub's account has the content Role and no right on a Hub's own pod or claim"
+    else
+        bad "the Hub's account has the content Role and no right on a Hub's own pod or claim" "$out_wrong"
+    fi
+    # The Hub's workload beside the mode is refused for the same release.
+    out=$(helm upgrade "$out_rel" "$chart" -n "$out_hub" -f "$work/outside-values.yaml" -f "$work/hub-values.yaml" --dry-run=server 2>&1)
+    if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'outside.enabled needs hub.enabled: false'; then
+        ok "an upgrade with the Hub's workload on beside outside.enabled is refused"
+    else
+        bad "an upgrade with the Hub's workload on beside outside.enabled is refused" "$(first_line "$out")"
+    fi
+    helm uninstall "$out_rel" -n "$out_hub" >/dev/null 2>&1
+fi
+kc delete namespace "$out_hub" "$out_content" --wait=true --timeout=120s >/dev/null 2>&1
 
 # --- AppArmor: the profile loaded and the node labelled (C49, Q110) --------------------
 nodes=$(kc get nodes -o name 2>/dev/null | sed 's|^node/||')

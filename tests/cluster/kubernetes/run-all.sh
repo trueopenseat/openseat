@@ -320,6 +320,9 @@ content_pods() {
 if has_stage chart; then
     OPENSEAT_TEST_NFS_PATH="$export_dir" OPENSEAT_TEST_NAME_PREFIX="$name_prefix" \
         run_script chart-tests.sh "$here/chart-tests.sh"
+    # The content-only install for a Hub outside the cluster, rendered and
+    # refused (it needs helm only; chart-tests.sh also installs it).
+    run_script chart-outside-tests.sh "$here/chart-outside-tests.sh"
 fi
 
 # --- install: the node, the chart, the first administrator, the Hub ready -----
