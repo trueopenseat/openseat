@@ -20,6 +20,11 @@ metadata:
   annotations:
     helm.sh/resource-policy: keep
     linkerd.io/inject: disabled
+    {{- if .Values.outside.enabled }}
+    # The account of a Hub outside the cluster, which `check` compares the
+    # token's account with (C84).
+    openseat.io/hub-account: {{ printf "system:serviceaccount:%s:%s" .Release.Namespace (include "openseat.hubAccount" .) | quote }}
+    {{- end }}
     {{- with .Values.content.namespaceAnnotations }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

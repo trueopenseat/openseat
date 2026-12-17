@@ -4601,6 +4601,14 @@ impl HubConfig {
         Ok(())
     }
 
+    /// The `[[backends]]` entries of kind `kubernetes`, in file order.
+    pub fn kubernetes_entries(&self) -> Vec<&BackendConfig> {
+        self.backends
+            .iter()
+            .filter(|b| b.kind == BackendKind::Kubernetes)
+            .collect()
+    }
+
     /// Whether this Hub runs outside the cluster of its `kubernetes`
     /// entries (stage 6, §10, C82): one of them names `api_server` or
     /// `api_kubeconfig` (the check above makes it all of them).
