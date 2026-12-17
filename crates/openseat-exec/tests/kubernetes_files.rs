@@ -719,7 +719,7 @@ async fn an_r_renv_environment_is_restored_through_build_pods() {
 // ----- what the piece's review found (6.1-D3) ------------------------------
 
 use openseat_exec::host_pod::Faults;
-use openseat_exec::kubernetes::tasks::{Crash, PodRoom};
+use openseat_exec::kubernetes::tasks::{Crash, PausePoint, PodRoom};
 use openseat_exec::remote::cluster::pod_name;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1279,7 +1279,9 @@ async fn a_writer_whose_note_was_put_right_while_it_stood_still_records_nothing(
         tokio::sync::Semaphore::new(0),
         tokio::sync::Semaphore::new(0),
     ));
-    builder.work().pause_before_record(Some(pause.clone()));
+    builder
+        .work()
+        .pause_at(PausePoint::BeforeRecord, pause.clone());
     let spec = planned(&builder, &bundle(&f), "uv.lock");
     let tree = f.layout.environment(&spec.key);
     let record = kept(&f).join(format!("{}.json", spec.key));
@@ -1294,6 +1296,100 @@ async fn a_writer_whose_note_was_put_right_while_it_stood_still_records_nothing(
     assert_eq!(error.code, ErrorCode::DeployInProgress, "{error}");
     assert!(!record.exists(), "a record of a tree that is gone");
     assert!(!tree.exists());
+    assert_nothing_is_left(&f);
+}
+
+/// [6.3-A] A writer whose note another process took over writes nothing
+/// more into the tree: not its launch scripts, which it writes under the
+/// claims' lock only while the note is its own. The tree stays as the
+/// other process found it (here it cannot remove it yet: the pod of the
+/// writer's member, alive to it, still holds its row) until that process
+/// puts it right.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_whose_note_was_taken_over_writes_no_launch_script() {
+    let f = fixture!();
+    let (builder, gate) = ranged(&f, |settings| {
+        settings.python_scripts = vec![("launch.py".to_owned(), "print()\n".to_owned())];
+    });
+    let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let other = f.kind_ranged_held(
+        builds(stand_in_uv(gate.path())),
+        BUILD_UIDS,
+        Arc::new(OthersAlive(alive.clone())),
+        |cfg| cfg.member_id = "the-other-replica".to_owned(),
+    );
+    other.work().set_waits(|w| {
+        w.claim_settle = Duration::ZERO;
+        w.other_note_life = Some(Duration::ZERO);
+        w.gone = Duration::from_millis(600);
+    });
+    let pause: openseat_exec::kubernetes::tasks::Pause = Arc::new((
+        tokio::sync::Semaphore::new(0),
+        tokio::sync::Semaphore::new(0),
+    ));
+    builder
+        .work()
+        .pause_at(PausePoint::BeforeScripts, pause.clone());
+    let spec = planned(&builder, &bundle(&f), "uv.lock");
+    let tree = f.layout.environment(&spec.key);
+    let scripts = tree.join(openseat_exec::env::SCRIPT_DIR);
+    let (built, ()) = tokio::join!(builder.prepare(spec.clone(), LogSink::discard()), async {
+        pause.0.acquire().await.unwrap().forget();
+        other.housekeeping().await.expect("housekeeping");
+        assert!(tree.exists(), "the control: the tree is not removed yet");
+        pause.1.add_permits(1);
+    });
+    let error = built.expect_err("a build whose note was taken over ended as built");
+    assert_eq!(error.code, ErrorCode::DeployInProgress, "{error}");
+    assert!(
+        !scripts.exists(),
+        "the launch scripts were written into a tree another process took over"
+    );
+    assert!(!kept(&f).join(format!("{}.json", spec.key)).exists());
+    // The other process puts it right once the writer's member is gone.
+    alive.store(false, std::sync::atomic::Ordering::SeqCst);
+    other.housekeeping().await.expect("housekeeping");
+    assert!(!tree.exists());
+    assert_nothing_is_left(&f);
+}
+
+/// [6.3-A] The claims' lock held by another process when a finished build
+/// writes its record: the record waits for the lock (within the build's
+/// own time) rather than the build being discarded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_waits_for_a_busy_claims_lock() {
+    let f = fixture!();
+    let (builder, _gate) = ranged(&f, |_| {});
+    let pause: openseat_exec::kubernetes::tasks::Pause = Arc::new((
+        tokio::sync::Semaphore::new(0),
+        tokio::sync::Semaphore::new(0),
+    ));
+    builder
+        .work()
+        .pause_at(PausePoint::BeforeRecord, pause.clone());
+    let spec = planned(&builder, &bundle(&f), "uv.lock");
+    let (built, ()) = tokio::join!(builder.prepare(spec.clone(), LogSink::discard()), async {
+        pause.0.acquire().await.unwrap().forget();
+        builder
+            .work()
+            .claims_handle()
+            .expect("the claims are made")
+            .lock_wait(Duration::from_millis(200));
+        // Another process holds the lock for longer than a give waits.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(kept(&f).join("claims.lock"))
+            .unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        pause.1.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(lock);
+    });
+    let built = built.expect("the build waited for the lock and ended as built");
+    assert!(built.path.join("pyvenv.cfg").is_file());
+    assert!(kept(&f).join(format!("{}.json", spec.key)).exists());
+    builder.remove(&spec.key, None).await.expect("remove");
     assert_nothing_is_left(&f);
 }
 

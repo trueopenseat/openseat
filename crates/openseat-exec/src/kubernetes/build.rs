@@ -421,39 +421,84 @@ impl Ctx<'_> {
             .map_err(|e| self.kept("note", &e))
     }
 
+    /// Runs `f` while the note is still the one `note` names: under the
+    /// claims' lock, which a take-over ([`Ctx::take_over`]) holds too, so
+    /// nothing `f` writes follows a take-over (6.3-A). `None` when the
+    /// note is no longer this one's and `f` did not run.
+    async fn while_noted_raw<T, F>(&self, note: &Note, f: F) -> std::io::Result<Option<T>>
+    where
+        T: Send + 'static,
+        F: Fn() -> std::io::Result<T> + Clone + Send + 'static,
+    {
+        if !self.claims_ids() {
+            return files::call(move || f().map(Some)).await;
+        }
+        let (path, own) = (self.note_path(&note.key), note.clone());
+        self.claims()
+            .under_lock(move || {
+                if !is_same_writer(read_note_at(&path)?.as_ref(), &own) {
+                    return Ok(None);
+                }
+                f().map(Some)
+            })
+            .await
+    }
+
+    /// [`Ctx::while_noted_raw`] for a write into the tree of the build: a
+    /// note another process took over is [`Ctx::note_lost`], and a tree
+    /// another process removed, or another build made again, is never
+    /// written into by this one.
+    async fn while_noted<T, F>(&self, note: &Note, what: &str, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn() -> std::io::Result<T> + Clone + Send + 'static,
+    {
+        match self.while_noted_raw(note, f).await {
+            Ok(Some(done)) => Ok(done),
+            Ok(None) => Err(Self::note_lost(&note.key)),
+            Err(e) => Err(self.volume_error(what, &e)),
+        }
+    }
+
     /// Writes the record of a finished build, under the claims' lock and
     /// only while its note is still this build's: a writer that stood
     /// still while another process put its build right (its tree removed,
-    /// its id given back) records nothing (6.3-A).
-    async fn write_record(&self, note: &Note, record: &Record) -> Result<()> {
-        if !self.claims_ids() {
-            return self
-                .write_kept(self.record_path(&note.key), record, "record")
-                .await;
-        }
+    /// its id given back) records nothing (6.3-A). While another process
+    /// holds the lock, it is tried again until `until` (the end of the
+    /// build's own time): a finished build is not discarded for a lock
+    /// that was busy for a while. The caller keeps the note's lease.
+    async fn write_record(
+        &self,
+        note: &Note,
+        record: &Record,
+        until: tokio::time::Instant,
+    ) -> Result<()> {
         let bytes = serde_json::to_vec(record).map_err(|e| refused(e.to_string()))?;
-        let (dir, path, record_path, own) = (
-            self.records_dir(),
-            self.note_path(&note.key),
-            self.record_path(&note.key),
-            note.clone(),
-        );
-        let written = self
-            .claims()
-            .under_lock(move || {
-                if !is_same_writer(read_note_at(&path)?.as_ref(), &own) {
-                    return Ok(false);
+        let (dir, record_path) = (self.records_dir(), self.record_path(&note.key));
+        loop {
+            let (dir, record_path, bytes) = (dir.clone(), record_path.clone(), bytes.clone());
+            let written = self
+                .while_noted_raw(note, move || {
+                    std::fs::create_dir_all(&dir)?;
+                    write_whole(&record_path, &bytes)
+                })
+                .await;
+            match written {
+                Ok(Some(())) => return Ok(()),
+                Ok(None) => return Err(Self::note_lost(&note.key)),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && tokio::time::Instant::now() < until =>
+                {
+                    tracing::info!(
+                        environment = %note.key,
+                        "the claims' lock is another Hub process's: the record is written \
+                         when it is free"
+                    );
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                std::fs::create_dir_all(&dir)?;
-                write_whole(&record_path, &bytes)?;
-                Ok(true)
-            })
-            .await
-            .map_err(|e| self.kept("record", &e))?;
-        if written {
-            Ok(())
-        } else {
-            Err(Self::note_lost(&note.key))
+                Err(e) => return Err(self.kept("record", &e)),
+            }
         }
     }
 
@@ -514,10 +559,13 @@ impl Ctx<'_> {
             self.record_path(&judged.key),
             judged.clone(),
         );
+        let current = self.claims().currency();
         let finished = self
             .claims()
             .under_lock(move || {
-                if read_note_at(&path)?.as_ref() != Some(&judged) {
+                // The member may have stopped holding while the lock was
+                // waited for (piece 6.1-G).
+                if !current() || read_note_at(&path)?.as_ref() != Some(&judged) {
                     return Ok(None);
                 }
                 std::fs::create_dir_all(&dir)?;
@@ -858,10 +906,19 @@ impl Ctx<'_> {
         }
         // The note names the id now.
         drop(taken);
+        // The end of the build's own time, its finishing included.
+        let until = tokio::time::Instant::now()
+            + self.work.builds.timeout
+            + self.work.waits().finish_allowance;
         let built = async {
-            let (image, summary) = self.build_renewed(&spec, &mut note, &mount, &sink).await?;
+            let lease = note.clone();
+            let (image, summary) = self
+                .leased(&lease, self.build(&spec, &mut note, &mount, &sink))
+                .await?;
             #[cfg(feature = "host-pod")]
-            self.work.paused_before_record().await;
+            self.work
+                .paused_at(super::tasks::PausePoint::BeforeRecord)
+                .await;
             let record = Record {
                 key: spec.key.clone(),
                 kind: spec.kind,
@@ -874,7 +931,8 @@ impl Ctx<'_> {
                 bytes: summary.bytes,
                 built_at: env::now_millis(),
             };
-            self.write_record(&note, &record).await
+            self.leased(&note, self.write_record(&note, &record, until))
+                .await
         };
         let built = tokio::select! {
             built = built => built,
@@ -1319,17 +1377,11 @@ impl Ctx<'_> {
         .unwrap_or(false)
     }
 
-    /// [`Ctx::build`], with its note written again every
+    /// `work`, with the note written again every
     /// [`NOTE_REFRESH`](super::tasks::NOTE_REFRESH) while it goes: its
     /// lease, which another Hub process reads (6.3-A). A note that is no
     /// longer this build's ends it.
-    async fn build_renewed(
-        &self,
-        spec: &EnvironmentSpec,
-        note: &mut Note,
-        mount: &Mount,
-        sink: &LogSink,
-    ) -> Result<(String, Summary)> {
+    async fn leased<T>(&self, note: &Note, work: impl Future<Output = Result<T>>) -> Result<T> {
         let every = self.work.waits().note_refresh;
         let lease = note.clone();
         let renewing = async {
@@ -1347,7 +1399,7 @@ impl Ctx<'_> {
             }
         };
         tokio::select! {
-            built = self.build(spec, note, mount, sink) => built,
+            done = work => done,
             lost = renewing => Err(lost),
         }
     }
@@ -1630,8 +1682,14 @@ impl Ctx<'_> {
         } else {
             c.settings.python_scripts.clone()
         };
+        #[cfg(feature = "host-pod")]
+        self.work
+            .paused_at(super::tasks::PausePoint::BeforeScripts)
+            .await;
         let env_dir = env_dir.to_path_buf();
-        files::call(move || {
+        // Under the claims' lock, while the note is still this build's:
+        // never into a tree another process removed, or made again.
+        self.while_noted(c.note, "the launch scripts cannot be written", move || {
             for (name, text) in &scripts {
                 let plain = !name.is_empty()
                     && name != "."
@@ -1647,8 +1705,7 @@ impl Ctx<'_> {
             }
             Ok(())
         })
-        .await
-        .map_err(|e| self.volume_error("the launch scripts cannot be written", &e))?;
+        .await?;
         Ok(summary)
     }
 
@@ -1753,17 +1810,10 @@ impl Ctx<'_> {
 
     /// Writes the build's scratch into the tree: its directories and the
     /// project's files, each by a call that follows no link.
-    async fn write_scratch(&self, staging: &Path, scratch: &Path) -> Result<()> {
+    async fn write_scratch(&self, note: &Note, staging: &Path, scratch: &Path) -> Result<()> {
         let volume = self.volume()?;
         let wrong =
             |e: std::io::Error| self.volume_error("the build's project cannot be written", &e);
-        self.make_dir(scratch).await?;
-        for dir in ["cache", "home", "tmp", "project", "bootstrap-lib"] {
-            if dir == "bootstrap-lib" && !staging.join(dir).is_dir() {
-                continue;
-            }
-            self.make_dir(&scratch.join(dir)).await?;
-        }
         let project = staging.join("project");
         let listed = files::call(move || {
             let mut found = Vec::new();
@@ -1779,13 +1829,23 @@ impl Ctx<'_> {
         })
         .await
         .map_err(wrong)?;
-        for (name, bytes) in listed {
-            volume
-                .write_file(&scratch.join("project"), &name, bytes)
-                .await
-                .map_err(wrong)?;
-        }
-        Ok(())
+        let bootstrap = staging.join("bootstrap-lib").is_dir();
+        let scratch = scratch.to_path_buf();
+        // Under the claims' lock, while the note is still this build's.
+        self.while_noted(note, "the build's project cannot be written", move || {
+            volume.make_dir_blocking(&scratch)?;
+            for dir in ["cache", "home", "tmp", "project", "bootstrap-lib"] {
+                if dir == "bootstrap-lib" && !bootstrap {
+                    continue;
+                }
+                volume.make_dir_blocking(&scratch.join(dir))?;
+            }
+            for (name, bytes) in &listed {
+                volume.write_file_blocking(&scratch.join("project"), name, bytes)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// The commands of a build, one pod each. The last pod is returned
@@ -1798,16 +1858,26 @@ impl Ctx<'_> {
         let env_dir = self.layout.environment(&run.spec.key);
         // The tree: made by the Hub before any pod mounts it (C55). What
         // lies there without a record is no finished environment.
+        if !self.still_noted(note).await? {
+            return Err(Self::note_lost(&note.key));
+        }
         self.remove_dir(run.spec.space_id, &env_dir, run.mount, Some(note.uid), true)
             .await?;
-        self.make_dir(&env_dir).await?;
+        let volume = self.volume()?;
+        let tree = env_dir.clone();
+        self.while_noted(
+            note,
+            "a directory of the volume cannot be made",
+            move || volume.make_dir_blocking(&tree),
+        )
+        .await?;
         let python = run.spec.kind != EnvKind::RRenv;
         // `uv venv` wants an empty directory: the scratch follows it.
         let scratch_before = usize::from(python);
         let count = run.commands.len();
         for (number, command) in run.commands.iter().enumerate() {
             if number == scratch_before {
-                self.write_scratch(run.staging, run.scratch).await?;
+                self.write_scratch(note, run.staging, run.scratch).await?;
             }
             let (env, workdir) = if number < scratch_before {
                 (before_scratch(run.env), PathBuf::from("/tmp"))

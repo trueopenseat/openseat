@@ -254,6 +254,17 @@ pub enum Crash {
 #[cfg(feature = "host-pod")]
 pub type Pause = Arc<(tokio::sync::Semaphore, tokio::sync::Semaphore)>;
 
+/// For tests: the points of a build where it can be made to stand still.
+#[cfg(feature = "host-pod")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PausePoint {
+    /// Its tree finished and read, before the Hub writes the launch
+    /// scripts into it.
+    BeforeScripts,
+    /// Before it writes its record.
+    BeforeRecord,
+}
+
 /// What a test does at a point of the finishing, with the pod and the
 /// tree.
 #[cfg(feature = "host-pod")]
@@ -315,9 +326,9 @@ pub struct Work {
     /// Called before the agent is asked to finish, and after it did.
     #[cfg(feature = "host-pod")]
     hooks: Mutex<(Option<Hook>, Option<Hook>)>,
-    /// Where a build stands still before its record, once.
+    /// Where a build stands still, once.
     #[cfg(feature = "host-pod")]
-    pause_before_record: Mutex<Option<Pause>>,
+    pauses: Mutex<Vec<(PausePoint, Pause)>>,
 }
 
 impl std::fmt::Debug for Work {
@@ -356,7 +367,7 @@ impl Work {
             #[cfg(feature = "host-pod")]
             hooks: Mutex::default(),
             #[cfg(feature = "host-pod")]
-            pause_before_record: Mutex::default(),
+            pauses: Mutex::default(),
         }
     }
 
@@ -425,22 +436,34 @@ impl Work {
 
     /// For tests: `hook` is called with the build's last pod and the
     /// tree before its agent is asked to finish.
-    /// For tests: the next build stands still at `pause` before it
-    /// writes its record.
+    /// For tests: the next build stands still at `pause` when it gets to
+    /// `point`.
     #[cfg(feature = "host-pod")]
-    pub fn pause_before_record(&self, pause: Option<Pause>) {
-        *lock(&self.pause_before_record) = pause;
+    pub fn pause_at(&self, point: PausePoint, pause: Pause) {
+        lock(&self.pauses).push((point, pause));
     }
 
     #[cfg(feature = "host-pod")]
-    pub(super) async fn paused_before_record(&self) {
-        let pause = lock(&self.pause_before_record).take();
+    pub(super) async fn paused_at(&self, point: PausePoint) {
+        let pause = {
+            let mut pauses = lock(&self.pauses);
+            pauses
+                .iter()
+                .position(|(at, _)| *at == point)
+                .map(|i| pauses.remove(i).1)
+        };
         if let Some(pause) = pause {
             pause.0.add_permits(1);
             if let Ok(permit) = pause.1.acquire().await {
                 permit.forget();
             }
         }
+    }
+
+    /// For tests: the claims of the build ids, once a build took one.
+    #[cfg(feature = "host-pod")]
+    pub fn claims_handle(&self) -> Option<&Arc<super::uids::UidClaims>> {
+        self.claims.get()
     }
 
     #[cfg(feature = "host-pod")]

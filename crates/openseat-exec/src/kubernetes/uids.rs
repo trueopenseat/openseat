@@ -552,6 +552,13 @@ impl UidClaims {
         self.fence.get().is_none_or(|holders| holders.holds())
     }
 
+    /// [`UidClaims::is_current`], to be asked again where no handle is:
+    /// inside a call under the claims' lock.
+    pub fn currency(&self) -> impl Fn() -> bool + Clone + Send + Sync + 'static {
+        let fence = self.fence.get().cloned();
+        move || fence.as_ref().is_none_or(|holders| holders.holds())
+    }
+
     fn fenced() -> io::Error {
         io::Error::new(io::ErrorKind::PermissionDenied, FENCED)
     }

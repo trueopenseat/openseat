@@ -123,6 +123,19 @@ Upgrades go with `helm upgrade`. A changed profile gets a new name
 (`openseat-content-2`), and so a new label on the nodes: load it and label
 the nodes first, change `content.apparmorProfile` after.
 
+**Upgrading across the notes of builds with several replicas.** A Hub of
+this release writes, in the note of each build or removal of an
+environment, the process and the member that make it; another replica
+leaves such a note alone while its member is alive and it is younger
+than a build may last. A note without them, written by a Hub of an
+earlier release, is taken for one whose build was cut off and is put
+right at once. So a replica of an earlier release beside one of this
+release would lose a build under way: across this change, do not
+upgrade replicas one at a time. Scale to one replica first
+(`kubectl -n openseat scale statefulset/openseat --replicas=1`), upgrade,
+then scale up again. (No release with several replicas came before this
+change.)
+
 ## The images
 
 A cluster needs two images of Open Seat, and the images content runs in,

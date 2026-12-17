@@ -36,9 +36,16 @@ See the status and the known limitations in the [README](./README.md).
   under the claims' lock, before it puts it right, and a build records
   its environment only while its note is still its own, under the same
   lock: a build that stood still while another process put it right
-  records nothing. A call that finds the record beside a live process's
+  records nothing, and writes nothing more into its tree (its project
+  and launch scripts are written under the lock as well); a lock that
+  stays busy when the record is due is waited for within the build's
+  own time. A call that finds the record beside a live process's
   note uses the environment. A note of an earlier release is put right
-  at once, as before.
+  at once, as before. **Upgrading:** across this change, replicas are
+  not upgraded one at a time, since a replica of an earlier release
+  writes notes without a process and the others would put its builds
+  under way right; scale to one replica first (docs/kubernetes.md,
+  "Upgrading across the notes of builds with several replicas").
 
 ### The `kubernetes` kind: one pod on the Hub's SQLite file (stage 6, C81)
 

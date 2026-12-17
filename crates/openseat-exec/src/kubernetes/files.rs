@@ -174,6 +174,13 @@ impl Volume {
         files::call(move || this.make_dir_now(&names)).await
     }
 
+    /// [`Volume::make_dir`] in the calling thread: for a guarded call
+    /// that does more (one made under the claims' lock).
+    pub fn make_dir_blocking(&self, path: &Path) -> io::Result<()> {
+        let names = names_of(&self.root, path)?;
+        self.make_dir_now(&names)
+    }
+
     fn make_dir_now(&self, names: &[OsString]) -> io::Result<()> {
         let mode = Mode::from_bits_truncate(super::kind::DIR_MODE);
         let mut dir = open_root(&self.root)?;
@@ -362,31 +369,33 @@ impl Volume {
     /// volume, new or in place of a file of that name, readable by the
     /// volume's group, and synced. No link is followed, at `name` either.
     pub async fn write_file(&self, dir: &Path, name: &str, bytes: Vec<u8>) -> io::Result<()> {
+        let (this, dir, name) = (self.clone(), dir.to_path_buf(), name.to_owned());
+        files::call(move || this.write_file_blocking(&dir, &name, &bytes)).await
+    }
+
+    /// [`Volume::write_file`] in the calling thread: for a guarded call
+    /// that does more (one made under the claims' lock).
+    pub fn write_file_blocking(&self, dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
         let names = names_of(&self.root, dir)?;
-        let root = self.root.clone();
-        let group = self.group;
-        let name = name.to_owned();
-        files::call(move || {
-            let dir = open_beneath(&root, &names)?;
-            match rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => {}
-                Err(e) => return Err(e.into()),
-            }
-            let fd = rustix::fs::openat(
-                &dir,
-                name.as_str(),
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_bits_truncate(0o640),
-            )?;
-            rustix::fs::fchown(&fd, None, Some(rustix::fs::Gid::from_raw(group)))?;
-            rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o640))?;
-            let file = std::fs::File::from(fd);
-            file.write_all_at(&bytes, 0)?;
-            file.sync_all()?;
-            rustix::fs::fsync(&dir)?;
-            Ok(())
-        })
-        .await
+        let (root, group) = (&self.root, self.group);
+        let dir = open_beneath(root, &names)?;
+        match rustix::fs::unlinkat(&dir, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let fd = rustix::fs::openat(
+            &dir,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o640),
+        )?;
+        rustix::fs::fchown(&fd, None, Some(rustix::fs::Gid::from_raw(group)))?;
+        rustix::fs::fchmod(&fd, Mode::from_bits_truncate(0o640))?;
+        let file = std::fs::File::from(fd);
+        file.write_all_at(bytes, 0)?;
+        file.sync_all()?;
+        rustix::fs::fsync(&dir)?;
+        Ok(())
     }
 
     /// Reads the log `name` in the directory `dir` of the volume from a
