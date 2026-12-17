@@ -86,7 +86,10 @@ See the status and the known limitations in the [README](./README.md).
   On PostgreSQL, older members that are running keep running but cannot
   restart once a member has migrated: a rolling upgrade cannot be undone.
 - **`backend sweep --stop-unknown`** run offline takes `hub.lock`
-  exclusively without waiting, and is refused with the holder's text.
+  exclusively without waiting, and is refused with the holder's text. Its
+  client of the cluster carries the lock's gate as the Hub's does: a delete
+  begins only within 20 s of the lock's last confirmation and is cut to end
+  inside them, and the word that leaves the pods waits for the gate too.
 - **Letting the lock go** shuts the gate first; a lost lock ends the Hub
   after flushing its log (exit status 75).
 - **`check`** reads `recover_lost_locks` (it must be 0), names each fault
