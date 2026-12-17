@@ -1468,6 +1468,36 @@ async fn check_filesystem(
     }
 }
 
+/// A Hub pod on SQLite (stage 6, C33 (e)): whether one pod alone can
+/// mount its database file. The risk is named whether or not the
+/// configuration accepts it.
+async fn check_one_pod(out: &mut String, config: &HubConfig, db: &DbRead, problems: &mut u32) {
+    use crate::shared::{self, OnePodAccess};
+    let DbRead::Sqlite(path) = db else {
+        return;
+    };
+    // Two more tries, not the start's 30 seconds.
+    let waits = [
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(2),
+    ];
+    let Some(access) = shared::one_pod_access(path, &waits).await else {
+        return;
+    };
+    match shared::one_pod_rule(&access, config.kubernetes.accept_shared_volume_risk) {
+        OnePodAccess::Good(what) => {
+            let _ = writeln!(out, "  one pod's database: {what}");
+        }
+        OnePodAccess::Accepted(text) => {
+            let _ = writeln!(out, "  warning: {text}. The Hub warns at each start");
+        }
+        OnePodAccess::Refused(text) => {
+            *problems += 1;
+            let _ = writeln!(out, "  PROBLEM: {text}. The Hub refuses to start");
+        }
+    }
+}
+
 /// The `node:` lines: the name, the runtime directory and its lock, and
 /// on PostgreSQL the members and this host's clock beside the
 /// database's; then the `filesystem:` lines. Reads only, but for the
@@ -1550,6 +1580,7 @@ async fn check_node(out: &mut String, config: &HubConfig, db: &DbRead, problems:
             );
         }
     }
+    check_one_pod(out, config, db, problems).await;
     let Ok(store) = db.store() else {
         check_filesystem(out, &layout, db, None, &name, config, problems).await;
         return;

@@ -80,11 +80,16 @@ rules:
       - {{ include "openseat.fullname" $ }}-{{ $i }}
       {{- end }}
   # The Hub's own claim of the shared volume, for the persistent volume
-  # behind it.
+  # behind it; and each replica's claim of its own volume, whose access
+  # says whether one pod alone can mount the SQLite file (C33 (e)).
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["get"]
-    resourceNames: [{{ include "openseat.hubClaim" . | quote }}]
+    resourceNames:
+      - {{ include "openseat.hubClaim" . | quote }}
+      {{- range $i := until (int .Values.hub.replicas) }}
+      - state-{{ include "openseat.fullname" $ }}-{{ $i }}
+      {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

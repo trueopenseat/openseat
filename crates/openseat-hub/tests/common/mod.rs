@@ -106,6 +106,20 @@ pub fn hub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_openseat-hub"))
 }
 
+/// Keeps a Hub started by a test from taking the test runner's own pod,
+/// when the runner is one, for its own (stage 6, C33 (e)): without the
+/// cluster's variables, and with the service account's token pointed at
+/// a file that is not there. A test of that rule sets them again.
+pub fn outside_a_cluster(command: &mut Command) -> &mut Command {
+    command
+        .env_remove("KUBERNETES_SERVICE_HOST")
+        .env_remove("KUBERNETES_SERVICE_PORT")
+        .env(
+            "OPENSEAT_TEST_SERVICE_ACCOUNT_TOKEN",
+            "/nonexistent/openseat-test-service-account-token",
+        )
+}
+
 /// The real CLI, built once from the workspace into the same target
 /// directory as the Hub's binary.
 pub fn cli_binary() -> PathBuf {
@@ -1402,6 +1416,7 @@ impl Hub {
     /// Runs an operator command of the Hub binary with this configuration.
     pub fn operator(&self, args: &[&str]) -> Ran {
         let mut command = Command::new(hub_binary());
+        outside_a_cluster(&mut command);
         command.args(args).arg("--config").arg(self.config_path());
         run_with_stdin(command, None)
     }
@@ -1479,7 +1494,7 @@ impl Hub {
             .create(true)
             .append(true)
             .open(self.log_path())?;
-        Command::new(hub_binary())
+        outside_a_cluster(&mut Command::new(hub_binary()))
             .arg("serve")
             .arg("--config")
             .arg(self.config_path())

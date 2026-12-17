@@ -168,7 +168,7 @@ spec:
         labels:
           {{- include "openseat.selectorLabels" . | nindent 10 }}
       spec:
-        accessModes: ["ReadWriteOnce"]
+        accessModes: [{{ .Values.storage.state.accessMode | quote }}]
         {{- if .Values.storage.state.storageClassName }}
         storageClassName: {{ .Values.storage.state.storageClassName | quote }}
         {{- end }}

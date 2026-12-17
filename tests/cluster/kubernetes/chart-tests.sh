@@ -554,6 +554,87 @@ else
     bad "Traefik's sticky cookie is the one the Hub computes, and secure unless plain http is allowed" "same=$sticky_same plain=$sticky_plain set=$sticky_set $(first_line "$sticky_other") $(first_line "$sticky_none")"
 fi
 
+# The Hub's own claim, where the SQLite file is (C33 (e), C81): of access
+# `ReadWriteOncePod` by default, in the StatefulSet and in the claim the
+# Job of a command makes; `ReadWriteOnce` only with the risk accepted in a
+# `[kubernetes]` table of hub.extraConfig (or on PostgreSQL, where no
+# SQLite file is there); any other access is refused.
+state_of() {
+    helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
+        "$@" 2>&1
+}
+risk='[kubernetes]
+accept_shared_volume_risk = true'
+state_default=$(state_of --show-only templates/hub-statefulset.yaml | grep -c -F 'accessModes: ["ReadWriteOncePod"]')
+state_job=$(state_of --set hub.initAdmin.enabled=true --show-only templates/hub-init-admin.yaml |
+    grep -c -F 'accessModes: ["ReadWriteOncePod"]')
+state_once=$(state_of --set storage.state.accessMode=ReadWriteOnce)
+state_accepted=$(state_of --set storage.state.accessMode=ReadWriteOnce --set-string "hub.extraConfig=$risk" \
+    --show-only templates/hub-statefulset.yaml | grep -c -F 'accessModes: ["ReadWriteOnce"]')
+state_job_accepted=$(state_of --set storage.state.accessMode=ReadWriteOnce --set-string "hub.extraConfig=$risk" \
+    --set hub.initAdmin.enabled=true --show-only templates/hub-init-admin.yaml |
+    grep -c -F 'accessModes: ["ReadWriteOnce"]')
+state_postgres=$(state_of --set storage.state.accessMode=ReadWriteOnce --set-string 'hub.extraConfig=[database]
+kind = "postgres"' --show-only templates/hub-statefulset.yaml | grep -c -F 'accessModes: ["ReadWriteOnce"]')
+# The key in another table, or false, accepts nothing.
+state_elsewhere=$(state_of --set storage.state.accessMode=ReadWriteOnce --set-string 'hub.extraConfig=[kubernetes]
+[limits]
+accept_shared_volume_risk = true')
+state_false=$(state_of --set storage.state.accessMode=ReadWriteOnce --set-string 'hub.extraConfig=[kubernetes]
+accept_shared_volume_risk = false')
+state_many=$(state_of --set storage.state.accessMode=ReadWriteMany)
+refusal="lets a second pod on the same node mount the Hub's SQLite file"
+if [ "$state_default" = 1 ] && [ "$state_job" = 1 ] && [ "$state_accepted" = 1 ] &&
+    [ "$state_job_accepted" = 1 ] && [ "$state_postgres" = 1 ] &&
+    printf '%s' "$state_once" | grep -q -F "$refusal" &&
+    printf '%s' "$state_elsewhere" | grep -q -F "$refusal" &&
+    printf '%s' "$state_false" | grep -q -F "$refusal" &&
+    printf '%s' "$state_many" | grep -q -F 'storage.state.accessMode is ReadWriteOncePod (the default) or ReadWriteOnce'; then
+    ok "the Hub's own claim is ReadWriteOncePod, and ReadWriteOnce only with the risk accepted"
+else
+    bad "the Hub's own claim is ReadWriteOncePod, and ReadWriteOnce only with the risk accepted" "default=$state_default job=$state_job accepted=$state_accepted job_accepted=$state_job_accepted postgres=$state_postgres $(first_line "$state_once") $(first_line "$state_elsewhere") $(first_line "$state_false") $(first_line "$state_many")"
+fi
+
+# A StatefulSet's claim template cannot change: an installation whose Hub
+# was made with another access is told so by the chart, by name. A
+# StatefulSet of no replica stands in for the Hub of an earlier release.
+kc apply -n "$ns_hub" -f - >/dev/null 2>&1 <<EOF
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: $full
+spec:
+  replicas: 0
+  serviceName: $full-pods
+  selector:
+    matchLabels: { openseat-chart-tests: earlier-hub }
+  template:
+    metadata:
+      labels: { openseat-chart-tests: earlier-hub }
+    spec:
+      containers:
+        - name: hub
+          image: "$image"
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+EOF
+earlier=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" --dry-run=server 2>&1)
+earlier_kept=$(helm upgrade "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
+    --set storage.state.accessMode=ReadWriteOnce --set-string "hub.extraConfig=$risk" --dry-run=server 2>&1)
+kc delete statefulset "$full" -n "$ns_hub" --wait=true >/dev/null 2>&1
+if printf '%s' "$earlier" | grep -q -F 'was made with the access ReadWriteOnce' &&
+    ! printf '%s' "$earlier_kept" | grep -q -F 'was made with the access'; then
+    ok "an installation whose Hub's claim is ReadWriteOnce is told that it cannot change"
+else
+    bad "an installation whose Hub's claim is ReadWriteOnce is told that it cannot change" "$(first_line "$earlier") | $(first_line "$earlier_kept")"
+fi
+
 # The Job of a command that needs the database to itself: one pod, run
 # once and never again (a second `init-admin` would be refused and the
 # first's one-time password lost with its pod), removed an hour after it
@@ -653,6 +734,14 @@ can no list persistentvolumes default
 can no get persistentvolumes default
 got=$(kc auth can-i get "persistentvolumeclaim/$claim" -n "$ns_content" --as="$sa" 2>/dev/null | head -n 1)
 [ "$got" = yes ] || wrong="$wrong [yes expected: get persistentvolumeclaim/$claim in $ns_content, got ${got:-nothing}]"
+# The claim of each replica's own volume, by name, for the access that
+# keeps the SQLite file to one pod (C33 (e)); no other claim of its
+# namespace.
+got=$(kc auth can-i get "persistentvolumeclaim/state-$full-0" -n "$ns_hub" --as="$sa" 2>/dev/null | head -n 1)
+[ "$got" = yes ] || wrong="$wrong [yes expected: get persistentvolumeclaim/state-$full-0 in $ns_hub, got ${got:-nothing}]"
+got=$(kc auth can-i get "persistentvolumeclaim/state-$full-1" -n "$ns_hub" --as="$sa" 2>/dev/null | head -n 1)
+[ "$got" = no ] || wrong="$wrong [no expected: get persistentvolumeclaim/state-$full-1 in $ns_hub, got ${got:-nothing}]"
+can no list persistentvolumeclaims "$ns_hub"
 # The Hub may get its own pod by name, and no other (resourceNames).
 got_own=$(kc --as="$sa" get pod "$full-0" -n "$ns_hub" 2>&1)
 case "$got_own" in

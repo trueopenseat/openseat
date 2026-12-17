@@ -69,6 +69,7 @@ fn target_config(hub: &Hub, db: &TestDatabase) -> PathBuf {
 /// Runs the Hub's binary with `args`.
 fn hub_command(args: &[&str]) -> Ran {
     let mut command = Command::new(hub_binary());
+    common::outside_a_cluster(&mut command);
     command.args(args);
     run(command, None)
 }
@@ -322,6 +323,7 @@ fn a_copied_installation_serves_on_postgres_and_its_old_database_is_barred() {
     ] {
         // A Hub that started would serve until stopped: `timeout` ends it.
         let mut command = Command::new("timeout");
+        common::outside_a_cluster(&mut command);
         command.arg("30").arg(hub_binary()).args(&args);
         let refused = run(command, None);
         assert_ne!(refused.code, 0, "{args:?}: {}", refused.all());
@@ -776,6 +778,7 @@ fn an_installation_copied_back_to_sqlite_serves_what_was_written_on_postgres() {
         vec!["rotate-keys", "--config", pg],
     ] {
         let mut command = Command::new("timeout");
+        common::outside_a_cluster(&mut command);
         command.arg("30").arg(hub_binary()).args(&args);
         let refused = run(command, None);
         assert_ne!(refused.code, 0, "{args:?}: {}", refused.all());
