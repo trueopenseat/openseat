@@ -1125,7 +1125,11 @@ async fn another_live_processs_build_is_left_alone_by_the_housekeeping() {
 
 /// Starts a build of `spec` and leaves it cut off in its first command,
 /// as a Hub process that stopped there: its pod, tree, id and note stay.
-async fn cut_off(backend: &KubernetesBackend, spec: &openseat_exec::backend::EnvironmentSpec, inside: &Path) {
+async fn cut_off(
+    backend: &KubernetesBackend,
+    spec: &openseat_exec::backend::EnvironmentSpec,
+    inside: &Path,
+) {
     tokio::select! {
         ended = backend.prepare(spec.clone(), LogSink::discard()) => {
             panic!("the build ended: {ended:?}");
@@ -1191,7 +1195,9 @@ async fn a_note_of_an_earlier_release_is_put_right_at_once() {
     let other = f.kind_ranged_held(
         builds(stand_in_uv(gate.path())),
         BUILD_UIDS,
-        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(false)))),
+        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )))),
         |cfg| cfg.member_id = "the-other-replica".to_owned(),
     );
     other.work().set_waits(|w| w.claim_settle = Duration::ZERO);
@@ -1230,7 +1236,9 @@ async fn a_recorded_build_of_another_live_process_is_used_and_left_alone() {
     let other = f.kind_ranged_held(
         builds(stand_in_uv(gate.path())),
         BUILD_UIDS,
-        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(true)))),
+        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))),
         |cfg| cfg.member_id = "the-other-replica".to_owned(),
     );
     let found = other
@@ -1258,7 +1266,9 @@ async fn a_writer_whose_note_was_put_right_while_it_stood_still_records_nothing(
     let other = f.kind_ranged_held(
         builds(stand_in_uv(gate.path())),
         BUILD_UIDS,
-        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(true)))),
+        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))),
         |cfg| cfg.member_id = "the-other-replica".to_owned(),
     );
     other.work().set_waits(|w| {
@@ -1300,7 +1310,9 @@ async fn a_build_under_way_renews_its_note() {
     let other = f.kind_ranged_held(
         builds(stand_in_uv(gate.path())),
         BUILD_UIDS,
-        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(true)))),
+        Arc::new(OthersAlive(Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )))),
         |cfg| cfg.member_id = "the-other-replica".to_owned(),
     );
     other.work().set_waits(|w| {
