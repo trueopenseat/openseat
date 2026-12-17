@@ -11,35 +11,98 @@
 //! the export's address and path, and the volume's group. Nothing is read
 //! from the cluster and nothing is changed.
 
-use openseat_types::config::{BackendConfig, HubConfig};
+use openseat_types::config::{AgentRoute, BackendConfig, HubConfig};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::path::Path;
 
+/// What the values of `outside.route: relay` hold that the entry cannot
+/// say (C87): the cluster's ranges the operator names, and the Hub's own
+/// installation id and authority certificates when they could be read.
+#[derive(Debug, Default, Clone)]
+pub struct RelayFacts {
+    pub installation: Option<String>,
+    pub authorities: Vec<String>,
+    /// Why one of the two above is missing, for the comment that says so.
+    pub unread: Vec<String>,
+    pub pod_ranges: Vec<String>,
+    pub service_ranges: Vec<String>,
+    pub node_ranges: Vec<String>,
+}
+
 /// `openseat-hub kubernetes outside-values [--backend <name>]
-/// --hub-address <address>...`.
-pub fn print_outside_values(
+/// --hub-address <address>...`. For an entry with `agent_route = "relay"`
+/// the Hub's installation id is read from its database and its authorities
+/// from its keys, as `rotate-keys` reads them (the Hub stopped, or its
+/// database open to a second process); what cannot be read is a comment.
+pub async fn print_outside_values(
     config_path: &Path,
     backend: Option<&str>,
     addresses: &[String],
+    ranges: RelayFacts,
 ) -> Result<String, String> {
     let config = crate::config::load(config_path)?;
-    outside_values(&config, backend, addresses)
+    let mut facts = ranges;
+    let entry = pick_entry(&config, backend)?;
+    if entry.kubernetes_agent_route() == AgentRoute::Relay {
+        match crate::agent_authority::load(&config.server.keys_dir) {
+            Ok(Some(set)) => facts.authorities = set.pems(),
+            Ok(None) => facts
+                .unread
+                .push("the Hub has made no authority for its agents yet: start it once".to_owned()),
+            Err(e) => facts
+                .unread
+                .push(format!("the Hub's authorities cannot be read: {e}")),
+        }
+        match crate::database::open_for_command(&config, "openseat-hub kubernetes outside-values")
+            .await
+        {
+            Ok(opened) => {
+                match opened.store.installation_id().await {
+                    Ok(id) => facts.installation = Some(id),
+                    Err(e) => facts
+                        .unread
+                        .push(format!("the installation's id cannot be read: {e}")),
+                }
+                opened.finish().await;
+            }
+            Err(e) => facts.unread.push(format!(
+                "the installation's id cannot be read, the database is not open to this command: {e}"
+            )),
+        }
+    }
+    outside_values_with(&config, backend, addresses, &facts)
 }
 
-/// The values, as the text of a values file.
+/// The values, as the text of a values file, for a direct route (a relay
+/// entry gets its keys as comments to fill).
 pub fn outside_values(
     config: &HubConfig,
     backend: Option<&str>,
     addresses: &[String],
 ) -> Result<String, String> {
+    outside_values_with(config, backend, addresses, &RelayFacts::default())
+}
+
+/// The values, as the text of a values file.
+pub fn outside_values_with(
+    config: &HubConfig,
+    backend: Option<&str>,
+    addresses: &[String],
+    facts: &RelayFacts,
+) -> Result<String, String> {
     let entry = pick_entry(config, backend)?;
     let hub_addresses = normalize_addresses(addresses)?;
+    let relay = entry.kubernetes_agent_route() == AgentRoute::Relay;
     let mut out = String::new();
-    out.push_str(
+    let _ = write!(
+        out,
         "# Values of the chart `openseat-hub` for a Hub outside the cluster (the content-only\n\
-         # install, `outside.route: direct`), from this Hub's configuration. Install with\n\
-         #   helm upgrade --install openseat ./openseat-hub --namespace openseat -f outside-values.yaml\n\
+         # install, `outside.route: {}`), from this Hub's configuration. Install with\n",
+        if relay { "relay" } else { "direct" }
+    );
+    out.push_str(
+        "#   helm upgrade --install openseat ./openseat-hub --namespace openseat -f outside-values.yaml\n\
          # and read docs/kubernetes.md, \"A Hub outside the cluster\", first.\n",
     );
     if !entry.api_outside() {
@@ -122,17 +185,94 @@ pub fn outside_values(
         "# storage.nfs.server and storage.nfs.path: the export the Hub's host mounts at\n\
          # `server.data_dir` and the nodes mount too (docs/kubernetes.md, \"Storage\"). With\n\
          # `storage.mode: existing` you make the content namespace's claim yourself.\n\
-         outside:\n  enabled: true\n  route: direct\n  hubAddresses:\n",
+         outside:\n  enabled: true\n",
     );
+    let _ = writeln!(out, "  route: {}", if relay { "relay" } else { "direct" });
+    out.push_str("  hubAddresses:\n");
     for address in &hub_addresses {
         let _ = writeln!(out, "    - {}", quote(address));
     }
-    out.push_str(
-        "# The addresses are the Hub's as the pods' network sees them: the rule admits them on\n\
-         # the agent's port and open pods may not reach them. Where a node masquerades the\n\
-         # route, name the node's address and read \"What the rules do not cover\".\n",
-    );
+    if relay {
+        relay_values(&mut out, facts)?;
+        out.push_str(
+            "# The addresses are the Hub's as the relay's network rule sees them: it admits them on\n\
+             # the relay's port (`network.relayPort`, 7444) and open pods may not reach them. The pods\n\
+             # admit the relay's pods, not these. Set the entry's `relay_address` to the address of\n\
+             # the relay's Service as the Hub's host reaches it (docs/kubernetes.md).\n",
+        );
+    } else {
+        out.push_str(
+            "# The addresses are the Hub's as the pods' network sees them: the rule admits them on\n\
+             # the agent's port and open pods may not reach them. Where a node masquerades the\n\
+             # route, name the node's address and read \"What the rules do not cover\".\n",
+        );
+    }
     Ok(out)
+}
+
+/// The keys of `outside.route: relay`: what the relay is started with.
+fn relay_values(out: &mut String, facts: &RelayFacts) -> Result<(), String> {
+    match &facts.installation {
+        Some(id) => {
+            let _ = writeln!(out, "  installation: {}", quote(id));
+        }
+        None => out.push_str(
+            "  # installation: required: the Hub's installation id (the database holds it).\n",
+        ),
+    }
+    for (key, given, what) in [
+        (
+            "podRanges",
+            &facts.pod_ranges,
+            "the cluster's pod ranges (`--pod-range`)",
+        ),
+        (
+            "serviceRanges",
+            &facts.service_ranges,
+            "the cluster's service ranges (`--service-range`)",
+        ),
+        (
+            "nodeRanges",
+            &facts.node_ranges,
+            "the cluster's node ranges (`--node-range`)",
+        ),
+    ] {
+        if given.is_empty() {
+            let _ = writeln!(
+                out,
+                "  # {key}: required: {what}; the relay refuses without."
+            );
+            continue;
+        }
+        let mut list: Vec<String> = Vec::new();
+        for text in given {
+            let normal = normalize_address(text).map_err(|e| format!("`--{key}`: {e}"))?;
+            if !list.contains(&normal) {
+                list.push(normal);
+            }
+        }
+        let _ = writeln!(out, "  {key}:");
+        for one in &list {
+            let _ = writeln!(out, "    - {}", quote(one));
+        }
+    }
+    out.push_str("  relay:\n");
+    if facts.authorities.is_empty() {
+        out.push_str(
+            "    # hubAuthorities: required: the certificates of the Hub's authorities, in PEM.\n",
+        );
+    } else {
+        out.push_str("    hubAuthorities: |\n");
+        for pem in &facts.authorities {
+            for line in pem.trim().lines() {
+                let _ = writeln!(out, "      {line}");
+            }
+        }
+    }
+    for why in &facts.unread {
+        let _ = writeln!(out, "    # Not read: {why}.");
+    }
+    Ok(())
 }
 
 /// The `kubernetes` entry the values are made from: the one named, or the

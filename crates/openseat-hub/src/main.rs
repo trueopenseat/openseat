@@ -205,7 +205,7 @@ enum DbCommand {
 #[derive(Subcommand)]
 enum KubernetesCommand {
     /// The values of the chart `openseat-hub` for a Hub outside the cluster
-    /// (`outside.enabled`, `outside.route: direct`), from the `kubernetes`
+    /// (`outside.enabled`, `outside.route: direct` or `relay`), from the `kubernetes`
     /// entry of this configuration and the addresses the pods see the Hub
     /// at, as a values file for `helm -f`.
     OutsideValues {
@@ -226,6 +226,19 @@ enum KubernetesCommand {
             value_delimiter = ','
         )]
         hub_address: Vec<String>,
+        /// With `agent_route = "relay"`: a range of the cluster's pods (a
+        /// CIDR or an address). The relay opens connections only to
+        /// these. Repeat it, or separate several with commas.
+        #[arg(long = "pod-range", value_name = "CIDR", value_delimiter = ',')]
+        pod_range: Vec<String>,
+        /// With `agent_route = "relay"`: a range of the cluster's
+        /// services, which the relay refuses to open.
+        #[arg(long = "service-range", value_name = "CIDR", value_delimiter = ',')]
+        service_range: Vec<String>,
+        /// With `agent_route = "relay"`: a range of the cluster's nodes,
+        /// which the relay refuses to open.
+        #[arg(long = "node-range", value_name = "CIDR", value_delimiter = ',')]
+        node_range: Vec<String>,
     },
 }
 
@@ -474,14 +487,24 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     config,
                     backend,
                     hub_address,
+                    pod_range,
+                    service_range,
+                    node_range,
                 },
         } => print!(
             "{}",
             kubernetes_outside::print_outside_values(
                 &config.config,
                 backend.as_deref(),
-                &hub_address
-            )?
+                &hub_address,
+                kubernetes_outside::RelayFacts {
+                    pod_ranges: pod_range,
+                    service_ranges: service_range,
+                    node_ranges: node_range,
+                    ..Default::default()
+                },
+            )
+            .await?
         ),
         // Handled in `main`, before any thread is started.
         Command::EvalDefinition { probe } => return Ok(openseat_hub::eval_child::run(probe)),

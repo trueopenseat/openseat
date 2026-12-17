@@ -828,7 +828,7 @@ of kind `systemd`.
 | `publishers` | list of group names | empty: everyone who may deploy | The Hub groups whose members may deploy to it. The default backend takes none. A deployment by anyone else, also a later deployment, a rollback or a followed deployment, fails with `403` `backend.not_allowed`. For a deployment by a rebuild, the space's owner is checked. |
 | `max_instances`, `max_memory` | integer, size | unset | The capacity of a kind that counts its own. Refused for `systemd`, `podman` and `process`, which count in `[limits]`; required for `kubernetes`, whose quota is the operator's. `max_instances` is at least 1 and `max_memory` more than 0. |
 | `podman` | table | the defaults below | Only on an entry of kind `podman`. See [`[backends.podman]`](#backendspodman). |
-| `namespace`, `volume_claim`, `agent_image`, `architecture`, `space_uids`, `build_uids`, `image_pull_secrets`, `pod_template_file`, `start_timeout_floor`, `apparmor_profile`, `agent_cpu_limit`, `api_server`, `api_ca_file`, `api_token_file`, `api_kubeconfig`, `api_context`, `name_service` | see below | see below | Only on an entry of kind `kubernetes`. See [the keys of a `kubernetes` entry](#the-keys-of-a-kubernetes-entry). |
+| `namespace`, `volume_claim`, `agent_image`, `architecture`, `space_uids`, `build_uids`, `image_pull_secrets`, `pod_template_file`, `start_timeout_floor`, `apparmor_profile`, `agent_cpu_limit`, `api_server`, `api_ca_file`, `api_token_file`, `api_kubeconfig`, `api_context`, `agent_route`, `relay_address`, `relay_connect_timeout`, `name_service` | see below | see below | Only on an entry of kind `kubernetes`. See [the keys of a `kubernetes` entry](#the-keys-of-a-kubernetes-entry). |
 
 ```toml
 [[backends]]
@@ -886,6 +886,9 @@ is refused.
 | `api_token_file` | file name | required with `api_server` | A bearer token of the chart's account for a Hub outside, under `server.keys_dir`. It is read again at each request, so a token renamed into place is used from the next request. At each read the file must be a plain file of the Hub's user of mode 0600 or narrower; otherwise nothing is sent (`backend.runtime_unavailable`, naming the file), and at the start the Hub refuses. Refused without `api_server`. |
 | `api_kubeconfig` | file name | none | **A Hub outside the cluster by a kubeconfig** (stage 6, C98), in place of the three keys above, which are refused beside it: a kubeconfig under `server.keys_dir` (named relative to it, without `..`). It is judged at each request as `api_token_file` is (a plain file of the Hub's user, mode 0600 or narrower, no symbolic link) and read again when it changes. Its context's server, authority (required), `tls-server-name` and credential are used: a token, a `tokenFile`, a client certificate, or an `exec` credential plug-in. What is refused, and how a plug-in runs, is in [the Kubernetes guide](./kubernetes.md#by-a-kubeconfig). At the start a file the Hub would not use refuses the start. |
 | `api_context` | text | the file's `current-context` | With `api_kubeconfig`: the context to use. Refused without it. |
+| `agent_route` | `"direct"` or `"relay"` | `"direct"` | **A Hub outside the cluster** (C87): how it reaches the agents. `direct`: it dials the pod's address, which its network routes. `relay`: it connects to the chart's relay at `relay_address` and asks it to open the pod's address ([the relay](./kubernetes.md#the-relay)). Refused without `api_server` or `api_kubeconfig`. |
+| `relay_address` | `IP:port` | required with `agent_route = "relay"` | The relay's Service as the Hub's host reaches it: an address and a port, never a name. Refused with `direct` and for a Hub inside. |
+| `relay_connect_timeout` | duration | `10s` | How long the Hub waits for the relay's answer to a request to open. Above 0, at most `120s`. Refused with `direct`. |
 | `name_service` | IP address | none | **A Hub outside the cluster** (stage 6, piece 6.4-G): the address of the cluster's name service **as the pods use it**, the first `nameserver` of a pod's `resolv.conf` (`kubectl -n kube-system get service kube-dns`, or the node-local cache's link-local address where the cluster has one); port 53. A Hub inside reads its own pod's `resolv.conf`; a Hub outside has the host's, which is not the pods' (a host's local resolver is on its own loopback, which no pod reaches), and the probes' control for every network attempt (a pod with the network connects to the name service) then fails, which leaves `network_policy` and `peer_isolation` pending and refuses every deployment. Without it `check` says so as a problem. Not the unspecified, loopback, broadcast or multicast address, and no IPv4-mapped one. Refused on an entry of a Hub inside. |
 
 ```toml
@@ -906,6 +909,9 @@ max_memory = "512GiB"
 # or, in place of the three keys above:
 # api_kubeconfig = "kubeconfig"
 # api_context = "openseat-hub"
+# the way to the agents: "direct" (the default) or by the chart's relay
+# agent_route = "relay"
+# relay_address = "192.0.2.30:30444"
 # and, for either way: the cluster's name service as the pods use it
 # name_service = "10.43.0.10"
 ```

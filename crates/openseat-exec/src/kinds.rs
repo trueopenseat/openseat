@@ -1236,6 +1236,58 @@ mod tests {
         assert!(!accepts(&unrecorded));
     }
 
+    /// [6.4-E] C87 through the configuration: an outside entry with
+    /// `agent_route = "relay"` makes a backend whose links go through the
+    /// relay at `relay_address` with its answer time; the default and
+    /// `direct` make none.
+    #[tokio::test]
+    async fn an_entry_that_goes_by_the_relay_makes_a_backend_with_its_route() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("d"), dir.path().join("r"));
+        std::fs::create_dir_all(layout.data_dir()).unwrap();
+        let keys = dir.path().join("keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("ca.crt"), "not read at the start").unwrap();
+        let token = keys.join("token");
+        std::fs::write(&token, "token-one\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut config = HubConfig::default();
+        config.server.keys_dir = keys;
+        let outside = format!(
+            "{KUBERNETES}\napi_server = \"https://192.0.2.20:6443\"\n\
+             api_ca_file = \"ca.crt\"\napi_token_file = \"token\""
+        );
+        let route_of = |more: &str| {
+            let entry: BackendConfig = toml::from_str(&format!("{outside}\n{more}")).unwrap();
+            let backend = kubernetes(
+                &config,
+                &entry,
+                &layout,
+                records(),
+                false,
+                Some(&remote_parts()),
+            )
+            .unwrap();
+            backend.remote().config().route.clone()
+        };
+        assert!(route_of("").is_none());
+        assert!(route_of("agent_route = \"direct\"").is_none());
+        let route = route_of(
+            "agent_route = \"relay\"\nrelay_address = \"192.0.2.30:30444\"\n\
+             relay_connect_timeout = \"20s\"",
+        )
+        .expect("a route");
+        assert_eq!(route.addr, "192.0.2.30:30444".parse().unwrap());
+        assert_eq!(route.open_timeout, std::time::Duration::from_secs(20));
+        let default_wait =
+            route_of("agent_route = \"relay\"\nrelay_address = \"192.0.2.30:30444\"").unwrap();
+        assert_eq!(
+            default_wait.open_timeout,
+            std::time::Duration::from_secs(10)
+        );
+    }
+
     #[test]
     fn what_each_kind_is_placed_as() {
         let entry = |kind: &str| -> BackendConfig {
