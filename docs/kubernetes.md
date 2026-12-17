@@ -1764,6 +1764,11 @@ api_token_file = "kubernetes-token"      # under server.keys_dir
   read, and the request is not sent: the backend answers
   `backend.runtime_unavailable`, naming the file. At the start the Hub
   refuses.
+- **No symbolic links.** The Hub opens `api_token_file` without following
+  a symbolic link and without waiting on it, so a link (to a plain file
+  or not) and a FIFO are refused like any other file that is no plain
+  file. Replace a token by renaming a new file into place, never by
+  pointing a link at it.
 - **An answer `401`** (a token that ended or was revoked) is an
   unreachable API: nothing is closed, replaced or deleted, and the pods
   keep running.

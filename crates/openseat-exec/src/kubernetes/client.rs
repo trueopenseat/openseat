@@ -14,7 +14,9 @@
 //!   read again at every request as well, and **its file's mode and owner
 //!   checked at every read**: a file wider than 0600, of another owner
 //!   than the Hub's user, or that is no plain file, and nothing is sent.
-//!   No kubeconfig is read and no program is run for a credential.
+//!   The file is opened without following a symbolic link and without
+//!   waiting on a FIFO: a token is replaced by renaming a new file into
+//!   place ([`read_token_file`]). No kubeconfig is read and no program is run for a credential.
 //! * **Lists** are read in pages of 250 until the continuation ends. A
 //!   list whose page failed, or whose continuation the API refused as
 //!   expired, is *unknown*: it is answered as incomplete, never as the
@@ -225,34 +227,87 @@ pub fn token_file_fault(mode: u32, owner: u32, me: u32) -> Option<String> {
     None
 }
 
-/// The token file of a Hub outside the cluster as the Hub's start judges
-/// it (C83): there, a plain file of the Hub's user of mode 0600 or
-/// narrower, and not empty. Each request judges it again.
-pub fn check_token_file(file: &Path) -> Result<(), String> {
+/// Why the token file of a Hub outside the cluster gave no token (C83).
+#[derive(Debug)]
+pub enum TokenFileError {
+    /// It could not be opened or read.
+    Unreadable(std::io::Error),
+    /// It is not used: a symbolic link, not a plain file, a mode wider
+    /// than 0600, another owner.
+    NotUsed(String),
+    /// It holds nothing but white space.
+    Empty,
+}
+
+/// The token a file of a Hub outside the cluster holds now, judged as the
+/// start and each request judge it (C83). It is opened without following a
+/// symbolic link, without waiting (a FIFO is not waited on) and closed on
+/// `exec`; its kind, mode and owner are read from what was opened, so
+/// that the bytes read are of the file that was judged: a plain file of
+/// the Hub's user, of mode 0600 or narrower. A token is replaced by
+/// renaming a new file into place, never by a link.
+pub fn read_token_file(file: &Path) -> Result<String, TokenFileError> {
+    use rustix::fs::{Mode, OFlags};
     use std::io::Read as _;
     use std::os::unix::fs::MetadataExt;
-    let named = file.display();
-    let mut opened = std::fs::File::open(file)
-        .map_err(|e| format!("the token file {named} cannot be read: {e}"))?;
-    let meta = opened
-        .metadata()
-        .map_err(|e| format!("the token file {named} cannot be read: {e}"))?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match rustix::fs::open(file, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(TokenFileError::NotUsed(
+                "it is a symbolic link, which is not followed: replace a token by renaming a \
+                 new file into place"
+                    .to_owned(),
+            ));
+        }
+        Err(e) => return Err(TokenFileError::Unreadable(e.into())),
+    };
+    let mut opened = std::fs::File::from(fd);
+    let meta = opened.metadata().map_err(TokenFileError::Unreadable)?;
     if let Some(fault) =
         token_file_fault(meta.mode(), meta.uid(), rustix::process::geteuid().as_raw())
     {
-        return Err(format!(
-            "the token file {named} is not used: {fault}. It must be a plain file of the \
-             Hub's user, of mode 0600 or narrower"
-        ));
+        return Err(TokenFileError::NotUsed(fault));
     }
     let mut text = String::new();
     opened
         .read_to_string(&mut text)
-        .map_err(|e| format!("the token file {named} cannot be read: {e}"))?;
-    if text.trim().is_empty() {
-        return Err(format!("the token file {named} is empty"));
+        .map_err(TokenFileError::Unreadable)?;
+    let token = text.trim();
+    if token.is_empty() {
+        return Err(TokenFileError::Empty);
     }
-    Ok(())
+    Ok(token.to_owned())
+}
+
+impl TokenFileError {
+    /// The error's text, naming `file`; `sent` says what became of the
+    /// request it was read for, if any.
+    pub fn text(&self, file: &Path, sent: &str) -> String {
+        let named = file.display();
+        match self {
+            TokenFileError::Unreadable(e) => format!("the token file {named} cannot be read{sent}: {e}"),
+            TokenFileError::NotUsed(fault) => format!(
+                "the token file {named} is not used{sent}: {fault}. It must be a plain file of \
+                 the Hub's user, of mode 0600 or narrower"
+            ),
+            TokenFileError::Empty => format!("the token file {named} is empty{sent}"),
+        }
+    }
+}
+
+/// The token file of a Hub outside the cluster as the Hub's start judges
+/// it (C83), by [`read_token_file`]. Each request judges it again.
+pub fn check_token_file(file: &Path) -> Result<(), String> {
+    read_token_file(file).map(drop).map_err(|e| e.text(file, ""))
+}
+
+/// The end of the token a file of a Hub outside holds now (C83), for
+/// `admin status` and `check`: `Ok(None)` where it names no end.
+pub fn token_file_end(file: &Path) -> Result<Option<i64>, String> {
+    read_token_file(file)
+        .map(|token| token_expiry(&token))
+        .map_err(|e| e.text(file, ""))
 }
 
 /// The end of a token's life (`exp`, seconds since the epoch), read from
@@ -697,36 +752,18 @@ impl ApiClient {
     }
 
     /// The token as its file holds it now. Outside a cluster the file is
-    /// opened, and its mode and owner are read from what was opened, so
-    /// that the bytes read are of the file that was judged (C83).
+    /// read and judged by [`read_token_file`], at each request (C83).
     async fn read_token(&self, file: &Path) -> Result<String, ApiError> {
-        let token = if self.cfg.outside {
-            use std::os::unix::fs::MetadataExt;
-            let named = file.display();
-            let mut opened = tokio::fs::File::open(file)
+        if self.cfg.outside {
+            let path = file.to_owned();
+            return tokio::task::spawn_blocking(move || read_token_file(&path))
                 .await
-                .map_err(|e| transport(&format!("cannot read the token file {named}"), e))?;
-            let meta = opened
-                .metadata()
-                .await
-                .map_err(|e| transport(&format!("cannot read the token file {named}"), e))?;
-            let me = rustix::process::geteuid().as_raw();
-            if let Some(fault) = token_file_fault(meta.mode(), meta.uid(), me) {
-                return Err(ApiError::Transport(format!(
-                    "the token file {named} is not used, and nothing is sent: {fault}. It \
-                     must be a plain file of the Hub's user, of mode 0600 or narrower"
-                )));
-            }
-            let mut text = String::new();
-            tokio::io::AsyncReadExt::read_to_string(&mut opened, &mut text)
-                .await
-                .map_err(|e| transport(&format!("cannot read the token file {named}"), e))?;
-            text
-        } else {
-            tokio::fs::read_to_string(file)
-                .await
-                .map_err(|e| transport("cannot read the service account's token", e))?
-        };
+                .map_err(|e| transport("cannot read the token file", e))?
+                .map_err(|e| ApiError::Transport(e.text(file, ", and nothing is sent")));
+        }
+        let token = tokio::fs::read_to_string(file)
+            .await
+            .map_err(|e| transport("cannot read the service account's token", e))?;
         let token = token.trim();
         if token.is_empty() {
             return Err(ApiError::Transport(format!(

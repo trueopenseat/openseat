@@ -445,6 +445,102 @@ fn a_token_file_of_another_owner_or_kind_is_refused() {
     );
 }
 
+/// [6.4-B] The token file is opened without following a symbolic link
+/// (C83): a link to a plain file of the Hub's user, of mode 0600, is
+/// refused at the start and at each request, and nothing is sent. A token
+/// is replaced by renaming a new file into place, never by a link.
+#[tokio::test]
+async fn a_token_file_that_is_a_symbolic_link_is_refused() {
+    use openseat_exec::kubernetes::client::check_token_file;
+    use std::os::unix::fs::PermissionsExt;
+    let (authority, server) = tls_pair();
+    let api = Api::tls(server, |_, _| {
+        Reply::Json(200, fixture_text("pod-running.json"))
+    })
+    .await;
+    let (keys, cfg) = outside_keys(&authority, api.addr.port());
+    let token = keys.path().join("kubernetes-token");
+    let real = keys.path().join("kubernetes-token.real");
+    std::fs::write(&real, "token-linked\n").unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&token).unwrap();
+    std::os::unix::fs::symlink(&real, &token).unwrap();
+
+    let why = check_token_file(&token).unwrap_err();
+    assert!(
+        why.contains("kubernetes-token") && why.contains("symbolic link"),
+        "{why}"
+    );
+    let client = ApiClient::new(cfg);
+    let answer = client.get_pod("openseat-pod-i-0001").await;
+    let Err(ApiError::Transport(why)) = &answer else {
+        panic!("{answer:?}");
+    };
+    assert!(why.contains("symbolic link"), "{why}");
+    assert!(api.asked().is_empty(), "nothing was sent");
+}
+
+/// [6.4-B] A token file that is a FIFO is refused at once, at the start
+/// and at each request: the open does not wait for a writer (C83).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_file_that_is_a_fifo_is_refused_without_waiting() {
+    use openseat_exec::kubernetes::client::check_token_file;
+    let (authority, server) = tls_pair();
+    let api = Api::tls(server, |_, _| {
+        Reply::Json(200, fixture_text("pod-running.json"))
+    })
+    .await;
+    let (keys, cfg) = outside_keys(&authority, api.addr.port());
+    let token = keys.path().join("kubernetes-token");
+    std::fs::remove_file(&token).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .args(["-m", "600"])
+        .arg(&token)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    // A writer that frees any open that waits, so that a failing run ends.
+    let unblock = |path: std::path::PathBuf| {
+        std::thread::spawn(move || {
+            use std::os::unix::fs::OpenOptionsExt;
+            for _ in 0..50 {
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(0o4000) // O_NONBLOCK
+                    .open(&path);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
+
+    let (sender, received) = std::sync::mpsc::channel();
+    let path = token.clone();
+    std::thread::spawn(move || {
+        let _ = sender.send(check_token_file(&path));
+    });
+    let judged = received.recv_timeout(Duration::from_secs(3));
+    if judged.is_err() {
+        unblock(token.clone());
+    }
+    let why = judged
+        .expect("the start's judgement waited on the FIFO")
+        .unwrap_err();
+    assert!(why.contains("not a plain file"), "{why}");
+
+    let client = ApiClient::new(cfg);
+    let answer =
+        tokio::time::timeout(Duration::from_secs(3), client.get_pod("openseat-pod-i-0001")).await;
+    if answer.is_err() {
+        unblock(token.clone()).join().unwrap();
+    }
+    let answer = answer.expect("a request waited on the FIFO");
+    let Err(ApiError::Transport(why)) = &answer else {
+        panic!("{answer:?}");
+    };
+    assert!(why.contains("not a plain file"), "{why}");
+    assert!(api.asked().is_empty(), "nothing was sent");
+}
+
 /// [6.4-B] An answer `401` is an API that cannot be used now, as an
 /// unreachable one (§1, C83): a list is unknown, a create is no refusal of
 /// the pod, and nothing is deleted.
