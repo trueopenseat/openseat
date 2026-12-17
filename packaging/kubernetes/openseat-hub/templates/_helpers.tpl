@@ -22,6 +22,18 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: hub
 {{- end -}}
 
+{{/* The relay's pods (C87): the base rule of the content namespace admits them. */}}
+{{- define "openseat.relayLabels" -}}
+app.kubernetes.io/name: {{ include "openseat.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: relay
+{{- end -}}
+
+{{- define "openseat.relayMeta" -}}
+{{ include "openseat.baseLabels" . }}
+app.kubernetes.io/component: relay
+{{- end -}}
+
 {{- define "openseat.baseLabels" -}}
 app.kubernetes.io/name: {{ include "openseat.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
@@ -364,11 +376,15 @@ initContainers:
 {{- if $v.hub.enabled -}}
 {{- fail "outside.enabled needs hub.enabled: false: a Hub outside the cluster has no workload in it, and the chart would otherwise install a second Hub" -}}
 {{- end -}}
-{{- if eq (toString $v.outside.route) "relay" -}}
-{{- fail "outside.route relay is not built yet (piece 6.4-E): use outside.route: direct, with the Hub's host routed to the pods' addresses" -}}
+{{- if not (has (toString $v.outside.route) (list "direct" "relay")) -}}
+{{- fail (printf "outside.route is %q: it is direct or relay" (toString $v.outside.route)) -}}
 {{- end -}}
-{{- if ne (toString $v.outside.route) "direct" -}}
-{{- fail (printf "outside.route is %q: only direct is built (the relay comes with piece 6.4-E)" (toString $v.outside.route)) -}}
+{{- if eq (toString $v.outside.route) "relay" -}}
+{{- include "openseat.validateRelay" . -}}
+{{- else -}}
+{{- if or $v.outside.installation $v.outside.podRanges $v.outside.serviceRanges $v.outside.nodeRanges $v.outside.relay.hubAuthorities -}}
+{{- fail "outside.installation, outside.podRanges, outside.serviceRanges, outside.nodeRanges and outside.relay.hubAuthorities are set with outside.route: direct: they mean nothing then (there is no relay). Set outside.route: relay, or remove them" -}}
+{{- end -}}
 {{- end -}}
 {{- if not $v.outside.hubAddresses -}}
 {{- fail "outside.hubAddresses is required with outside.enabled: the addresses the Hub connects from, as the pods' network sees them (each an address or a CIDR). The agent's port admits them and nothing else, and open pods may not reach them" -}}
@@ -379,6 +395,49 @@ initContainers:
 {{- end -}}
 {{- else if $v.outside.hubAddresses -}}
 {{- fail "outside.hubAddresses is set without outside.enabled: it means nothing then (the Hub's pods are admitted by their labels). Set outside.enabled: true, or remove it" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* The sum of what the relay reads, to restart it when it changes. */}}
+{{- define "openseat.relayConfigSum" -}}
+{{- toJson (list .Values.outside.installation .Values.outside.relay.hubAuthorities .Values.outside.podRanges .Values.outside.serviceRanges .Values.outside.nodeRanges) | sha256sum -}}
+{{- end -}}
+
+{{/* What the relay needs (C87): refused here, not by a relay that cannot start. */}}
+{{- define "openseat.validateRelay" -}}
+{{- $v := .Values -}}
+{{- $o := $v.outside -}}
+{{- if not (regexMatch "^[A-Za-z0-9._-]{1,64}$" (toString $o.installation)) -}}
+{{- fail "outside.installation is required with outside.route: relay: the Hub's installation id (openseat-hub kubernetes outside-values prints it)" -}}
+{{- end -}}
+{{- if not (contains "-----BEGIN CERTIFICATE-----" (toString $o.relay.hubAuthorities)) -}}
+{{- fail "outside.relay.hubAuthorities is required with outside.route: relay: the certificates of the Hub's authorities, in PEM (openseat-hub kubernetes outside-values prints them)" -}}
+{{- end -}}
+{{- if gt (len (regexFindAll "-----BEGIN CERTIFICATE-----" (toString $o.relay.hubAuthorities) -1)) 4 -}}
+{{- fail "outside.relay.hubAuthorities holds more than four certificates: the Hub keeps at most four authorities, and the relay refuses to start with more" -}}
+{{- end -}}
+{{- range $n := $o.relay.imagePullSecrets -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" (toString $n)) -}}
+{{- fail (printf "outside.relay.imagePullSecrets: %q is not a name the cluster accepts (DNS-1123)" (toString $n)) -}}
+{{- end -}}
+{{- end -}}
+{{- if lt (int $o.relay.replicas) 1 -}}
+{{- fail "outside.relay.replicas must be at least 1 (2 is the default: one may be replaced while the other serves)" -}}
+{{- end -}}
+{{- if not (has (toString $o.relay.service.type) (list "NodePort" "LoadBalancer")) -}}
+{{- fail (printf "outside.relay.service.type is %q: it is NodePort or LoadBalancer" (toString $o.relay.service.type)) -}}
+{{- end -}}
+{{- if eq (int $v.network.relayPort) (int $v.network.agentPort) -}}
+{{- fail "network.relayPort is the agent's port: they must differ" -}}
+{{- end -}}
+{{- range $k, $l := dict "podRanges" $o.podRanges "serviceRanges" $o.serviceRanges "nodeRanges" $o.nodeRanges -}}
+{{- if not $l -}}
+{{- fail (printf "outside.%s is required with outside.route: relay: the cluster's ranges (each an address or a CIDR); the relay refuses what it does not know" $k) -}}
+{{- end -}}
+{{- range $a := $l -}}
+{{- $e := include "openseat.hubAddressError" $a | replace "name the Hub's own addresses" "name the cluster's own range" -}}
+{{- if $e -}}{{- fail (printf "outside.%s: %s" $k $e) -}}{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 

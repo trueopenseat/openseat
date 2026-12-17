@@ -1433,6 +1433,91 @@ if [ "$out_installed" = yes ]; then
 fi
 kc delete namespace "$out_hub" "$out_content" "$out_probe" --wait=true --timeout=120s >/dev/null 2>&1
 
+# --- A Hub outside the cluster, by the relay (C87, 6.4-E) --------------------------------
+# The same content-only install with `outside.route: relay`: the relay's two
+# pods run in the Hub's namespace, the API server stores the rules as the
+# render says, and a pod at one of the Hub's addresses no longer reaches the
+# agent's port (only the relay's pods do). The relay's start-up needs the
+# authority certificate of a real Hub; a self-made one stands for it here
+# (the relay only reads it). What the relay passes is proved by the Rust
+# tests (`crates/openseat-agent/tests/hub_relay.rs`) and, from a Hub's host,
+# by `openseat-hub kubernetes check`.
+rel_rel="$rel-rl"
+rel_hub="$rel_rel-hub"
+rel_content="$rel_rel-content"
+rel_sa_cert=$(openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout /dev/null \
+    -subj "/CN=openseat-test-authority" -days 2 2>/dev/null)
+if [ -z "$rel_sa_cert" ]; then
+    skipped "the relay on a cluster" "openssl made no certificate"
+else
+    {
+        sed -e '/^  route: direct$/s/direct/relay/' "$work/outside-values.yaml" |
+            sed -e "s/^  namespace: $out_content\$/  namespace: $rel_content/"
+        echo '  installation: "relay-test-installation"'
+        echo '  podRanges: ["10.0.0.0/8"]'
+        echo '  serviceRanges: ["10.43.0.0/16"]'
+        echo '  nodeRanges: ["192.0.2.0/24"]'
+        echo '  relay:'
+        echo '    hubAuthorities: |'
+        printf '%s\n' "$rel_sa_cert" | sed 's/^/      /'
+        echo '    replicas: 2'
+    } >"$work/relay-values.yaml"
+    kc create namespace "$rel_hub" >/dev/null 2>&1
+    kc label namespace "$rel_hub" pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null 2>&1
+    if out=$(helm install "$rel_rel" "$chart" -n "$rel_hub" -f "$work/relay-values.yaml" 2>&1); then
+        ok "helm install of the relay for a Hub outside the cluster"
+        if kc rollout status "deployment/$rel_rel-relay" -n "$rel_hub" --timeout=180s >/dev/null 2>&1; then
+            ok "the relay's two pods run under the restricted pod security level"
+        else
+            bad "the relay's two pods run under the restricted pod security level" "$(first_line "$(kc get pods -n "$rel_hub" 2>&1)")"
+        fi
+        got=$(kc get service "$rel_rel-relay" -n "$rel_hub" -o jsonpath='{.spec.externalTrafficPolicy}/{.spec.ports[0].port}' 2>&1)
+        if [ "$got" = Local/7444 ]; then
+            ok "the API server stores the relay's Service with externalTrafficPolicy Local on the relay's port"
+        else
+            bad "the API server stores the relay's Service with externalTrafficPolicy Local on the relay's port" "$(first_line "$got")"
+        fi
+        got=$(kc get networkpolicy "$rel_rel-base" -n "$rel_content" \
+            -o jsonpath='{.spec.ingress[0].from[0].podSelector.matchLabels.app\.kubernetes\.io/component}/{.spec.ingress[0].from[0].ipBlock}/{.spec.ingress[0].ports[0].port}' 2>&1)
+        if [ "$got" = relay//7443 ]; then
+            ok "the API server stores the base rule admitting the relay's pods, no address"
+        else
+            bad "the API server stores the base rule admitting the relay's pods, no address" "$(first_line "$got")"
+        fi
+        got=$(kc get networkpolicy "$rel_rel-relay" -n "$rel_hub" -o jsonpath='{.spec.ingress[0].ports[0].port}/{.spec.egress[0].ports[0].port}' 2>&1)
+        if [ "$got" = 7444/7443 ]; then
+            ok "the API server stores the relay's own rule: in on 7444, out on 7443"
+        else
+            bad "the API server stores the relay's own rule: in on 7444, out on 7443" "$(first_line "$got")"
+        fi
+        got=$(kc get serviceaccount "$rel_rel-relay" -n "$rel_hub" -o jsonpath='{.automountServiceAccountToken}' 2>&1)
+        if [ "$got" = false ]; then
+            ok "the relay's account has no token mounted"
+        else
+            bad "the relay's account has no token mounted" "$(first_line "$got")"
+        fi
+        got=$(kc get poddisruptionbudget "$rel_rel-relay" -n "$rel_hub" -o jsonpath='{.spec.maxUnavailable}' 2>&1)
+        if [ "$got" = 1 ]; then
+            ok "the relay's disruption budget lets one replica go"
+        else
+            bad "the relay's disruption budget lets one replica go" "$(first_line "$got")"
+        fi
+        # A rolling update keeps one replica serving: the restart of the
+        # pods by a changed list of ranges ends with both ready again.
+        if out=$(helm upgrade "$rel_rel" "$chart" -n "$rel_hub" -f "$work/relay-values.yaml" \
+            --set-json 'outside.podRanges=["10.0.0.0/8","172.16.0.0/12"]' 2>&1) &&
+            kc rollout status "deployment/$rel_rel-relay" -n "$rel_hub" --timeout=180s >/dev/null 2>&1; then
+            ok "a changed range list restarts the relay's pods one at a time"
+        else
+            bad "a changed range list restarts the relay's pods one at a time" "$(first_line "$out")"
+        fi
+        helm uninstall "$rel_rel" -n "$rel_hub" >/dev/null 2>&1
+    else
+        bad "helm install of the relay for a Hub outside the cluster" "$(first_line "$out")"
+    fi
+    kc delete namespace "$rel_hub" "$rel_content" --wait=true --timeout=120s >/dev/null 2>&1
+fi
+
 # --- AppArmor: the profile loaded and the node labelled (C49, Q110) --------------------
 nodes=$(kc get nodes -o name 2>/dev/null | sed 's|^node/||')
 if [ -n "${OPENSEAT_TEST_NODE:-}" ]; then

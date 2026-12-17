@@ -28,7 +28,18 @@ then the cap is the life):
 
   kubectl -n {{ .Release.Namespace }} create token {{ include "openseat.hubAccount" . }} --duration=720h
 
+{{- if eq (toString .Values.outside.route) "relay" }}
+The agent's port ({{ .Values.network.agentPort }}) admits only the relay's pods; the relay's port ({{ .Values.network.relayPort }}) admits only
+{{ join ", " .Values.outside.hubAddresses }}. Open pods cannot reach those addresses. Set the entry's relay_address to the
+relay's Service as the Hub's host reaches it (kubectl -n {{ .Release.Namespace }} get service {{ include "openseat.fullname" . }}-relay).
+{{- if eq (toString .Values.outside.relay.service.type) "NodePort" }}
+The Service is a NodePort with externalTrafficPolicy Local: a node answers only when a relay pod runs on it, and the Hub
+names ONE node, so the second replica is no failover. Use outside.relay.service.type: LoadBalancer for that, or keep
+a replica on the node the Hub targets (outside.relay.nodeSelector or outside.relay.affinity).
+{{- end }}
+{{- else }}
 The agent's port ({{ .Values.network.agentPort }}) admits only {{ join ", " .Values.outside.hubAddresses }}; open pods cannot reach them.
+{{- end }}
 The Hub's host must mount the same NFS export at its server.data_dir, with `secure` and root_squash;
 docs/kubernetes.md, "A Hub outside the cluster", has the rest.
 {{- end }}

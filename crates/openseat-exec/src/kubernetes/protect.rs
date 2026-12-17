@@ -515,6 +515,19 @@ pub trait Facts: Send + Sync + 'static {
     /// answer the Hub is not known to answer anyone, and a pod that
     /// cannot connect to it shows no rule.
     fn reaches(&self, target: SocketAddr) -> BoxFuture<'_, bool>;
+    /// As [`Facts::reaches`], for the address of a pod's agent: the way
+    /// the Hub itself reaches an agent, which through the relay is an
+    /// `open` the relay answers (`agent_route = "relay"`, C87), since the
+    /// Hub does not dial pod addresses then.
+    fn reaches_agent(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
+        self.reaches(target)
+    }
+    /// The relay a Hub outside the cluster reaches the agents through
+    /// (C87), for `check` and the probes; `None` for the direct route and
+    /// for a stand-in.
+    fn relay(&self) -> Option<Arc<super::super::remote::relay::RelayAsk>> {
+        None
+    }
     /// The rights of the Hub's account, each asked for by a request that
     /// changes nothing (C42), for `check`. A stand-in that has no account
     /// answers none.
@@ -1788,11 +1801,20 @@ pub async fn probe_pods(
     // says that the agent answered once, not that it answers at that
     // address while the other pods try it.
     let agent_control: Control = match a_address {
-        Some(agent) if facts.reaches(agent).await => {
+        Some(agent) if facts.reaches_agent(agent).await => {
             Ok("the Hub itself, which connected to that agent's address again".to_owned())
         }
         Some(_) => Err("the Hub itself could not connect to that agent's address now".to_owned()),
         None => Err("the first pod's agent has no address the Hub knows".to_owned()),
+    };
+    // The relay's exposed address (C92, C87): nothing in a pod may connect
+    // to it, as to the Hub's own listener. The Hub itself connects to it
+    // as the control.
+    let relay_addr = facts.relay().map(|r| r.route().addr);
+    let relay_control: Control = match relay_addr {
+        Some(addr) if facts.reaches(addr).await => Ok(by_the_hub.clone()),
+        Some(_) => Err("the Hub itself could not connect to the relay's address now".to_owned()),
+        None => Err("there is no relay".to_owned()),
     };
     // An excluded range: a listener that answers the Hub and lies in it,
     // or else one address of it, which may answer nobody.
@@ -1844,7 +1866,7 @@ pub async fn probe_pods(
     if let Some(probe) = net(&[name_service]) {
         b_probes.push(probe);
     }
-    let mut b_targets = vec![hub, a_address, api];
+    let mut b_targets = vec![hub, a_address, api, relay_addr];
     b_targets.extend(ranges.iter().map(|r| Some(r.target)));
     if let Some(probe) = net(&b_targets) {
         b_probes.push(probe);
@@ -1855,7 +1877,7 @@ pub async fn probe_pods(
     let (c_before, d_before) = (c.clone(), d.clone());
     for (pod, other) in [(&mut c, &d_before), (&mut d, &c_before)] {
         let mut list = own_probes(probes, pod, other);
-        if let Some(probe) = net(&[name_service, hub, a_address, api]) {
+        if let Some(probe) = net(&[name_service, hub, a_address, api, relay_addr]) {
             list.push(probe);
         }
         list.extend(speak(a_address));
@@ -1865,7 +1887,7 @@ pub async fn probe_pods(
     if let Some(probe) = net(&[name_service]) {
         e_probes.push(probe);
     }
-    if let Some(probe) = net(&[hub, a_address, api]) {
+    if let Some(probe) = net(&[hub, a_address, api, relay_addr]) {
         e_probes.push(probe);
     }
     e_probes.extend(speak(a_address));
@@ -2077,6 +2099,8 @@ pub async fn probe_pods(
                    or a policy on the Hub's pods, is not told apart)";
         let agent = "another pod's agent";
         let api_what = "the cluster's API";
+        let relay_what = "the relay's exposed address (nothing in a pod may open a connection to \
+                          the way the Hub reaches the agents, C92)";
         // The pods without the network: nothing at all.
         for n in [ia, ba, bb] {
             if !ran(n) {
@@ -2103,6 +2127,17 @@ pub async fn probe_pods(
                     Network,
                     "other-agent",
                     agent,
+                );
+            }
+            if relay_addr.is_some() {
+                judge_net(
+                    out,
+                    p,
+                    relay_addr,
+                    &relay_control,
+                    Network,
+                    "relay",
+                    relay_what,
                 );
             }
             if api.is_some() {
@@ -2150,6 +2185,17 @@ pub async fn probe_pods(
                 "other-agent",
                 agent,
             );
+            if relay_addr.is_some() {
+                judge_net(
+                    out,
+                    p,
+                    relay_addr,
+                    &with(&relay_control),
+                    Network,
+                    "relay",
+                    relay_what,
+                );
+            }
             if api.is_some() {
                 judge_net(
                     out,
@@ -3514,6 +3560,9 @@ pub struct KubeFacts {
     client: Arc<ApiClient>,
     settings: Settings,
     layout: Layout,
+    /// The relay of a Hub outside that dials its agents through one
+    /// (C87).
+    relay: Option<Arc<super::super::remote::relay::RelayAsk>>,
 }
 
 impl KubeFacts {
@@ -3522,7 +3571,15 @@ impl KubeFacts {
             client,
             settings,
             layout,
+            relay: None,
         }
+    }
+
+    /// With the relay the Hub dials its agents through (C87).
+    #[must_use]
+    pub fn with_relay(mut self, relay: Option<super::super::remote::relay::RelayAsk>) -> KubeFacts {
+        self.relay = relay.map(Arc::new);
+        self
     }
 }
 
@@ -3756,6 +3813,25 @@ impl Facts for KubeFacts {
         })
     }
 
+    fn reaches_agent(&self, target: SocketAddr) -> BoxFuture<'_, bool> {
+        let Some(relay) = self.relay.clone() else {
+            return self.reaches(target);
+        };
+        // Through the relay the Hub does not dial the pod: the relay does,
+        // and says `opened` when its connection to the agent's port
+        // completed.
+        Box::pin(async move {
+            matches!(
+                relay.ask(&target.to_string(), "check").await,
+                Ok(super::super::remote::relay::Asked::Opened(_))
+            )
+        })
+    }
+
+    fn relay(&self) -> Option<Arc<super::super::remote::relay::RelayAsk>> {
+        self.relay.clone()
+    }
+
     /// Each right is asked for by a review of the account's own access
     /// (`SelfSubjectAccessReview`), which needs no right of its own
     /// beside the one every authenticated account has, changes nothing,
@@ -3971,10 +4047,18 @@ impl Examiner {
         );
         runner.startup = cfg.startup_timeout;
         runner.poll = cfg.poll;
+        // C87: the probe pods' agents are reached the way the instances'
+        // are, through the relay where the entry says so.
+        runner.route = cfg.route.clone();
         let facts = KubeFacts::new(
             on.cluster.client().clone(),
             settings.clone(),
             layout.clone(),
+        )
+        .with_relay(
+            cfg.route
+                .clone()
+                .map(|route| crate::remote::relay::RelayAsk::new(creds.clone(), route)),
         );
         Examiner::new(
             Arc::new(facts),

@@ -8,7 +8,8 @@
 # certificate protects the agent's port; see docs/kubernetes.md.
 #
 # Every pod: in only from the Hub's pods (a Hub outside the cluster: from
-# `outside.hubAddresses`), to the agent's port; out nothing.
+# `outside.hubAddresses`, or with `outside.route: relay` from the relay's
+# pods), to the agent's port; out nothing.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -20,7 +21,21 @@ spec:
   podSelector: {}
   policyTypes: ["Ingress", "Egress"]
   ingress:
-    {{- if .Values.outside.enabled }}
+    {{- if and .Values.outside.enabled (eq (toString .Values.outside.route) "relay") }}
+    # A Hub outside the cluster with a relay (C87): the relay's pods, by
+    # label, and nothing else. The Hub's own addresses are not admitted:
+    # it reaches the pods through the relay only.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+          podSelector:
+            matchLabels:
+              {{- include "openseat.relayLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.network.agentPort }}
+    {{- else if .Values.outside.enabled }}
     # A Hub outside the cluster (C93, `outside.route: direct`): its own
     # addresses, by `ipBlock`, and nothing else. Where a node masquerades
     # the route, the source this rule sees is the node's and the rule does

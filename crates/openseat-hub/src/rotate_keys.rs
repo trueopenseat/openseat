@@ -163,6 +163,9 @@ pub struct AuthorityArgs {
     pub replace: bool,
     pub now: bool,
     pub compromised: bool,
+    /// Step 2 goes on though the relay does not list the new authority
+    /// (C87).
+    pub force: bool,
 }
 
 /// What a step needs the cluster for, when this build has none to give.
@@ -171,6 +174,50 @@ fn no_cluster(what: &str) -> String {
         "{what} The Hub of this release has no cluster client, so `--replace` cannot restart \
          them; stop them first, or run the step again when they have confirmed."
     )
+}
+
+/// Step 2 and the relay (C87): for each `kubernetes` entry that reaches its
+/// agents through a relay, asks the relay by a `list` frame which
+/// authorities it holds. Refused unless the new one is among them, or
+/// `--force`; a relay that cannot be asked refuses the step as well. No
+/// open instance is needed: nothing is opened. Nothing is asked of an
+/// entry on the direct route.
+async fn relay_gate(
+    config: &HubConfig,
+    installation: &str,
+    set: &openseat_exec::remote::authority::AuthoritySet,
+    new: &str,
+    args: AuthorityArgs,
+) -> Result<Option<String>, String> {
+    use openseat_exec::remote::authority::{Authorities, DEFAULT_CERT_LIFE, HubCredentials};
+    use openseat_exec::remote::relay::RelayRoute;
+    use openseat_exec::remote::rotation::{Options, gate_by_relay};
+    let mut notes = Vec::new();
+    for entry in config.kubernetes_entries() {
+        let Some(relay) = entry.kubernetes_relay() else {
+            continue;
+        };
+        let creds = HubCredentials::new(
+            Authorities::new(set.clone()),
+            "rotate-keys",
+            installation,
+            DEFAULT_CERT_LIFE,
+        );
+        let route = RelayRoute::new(
+            relay.address,
+            std::time::Duration::from_millis(relay.connect_timeout.as_millis()),
+        );
+        let opts = Options {
+            force: args.force,
+            ..Options::default()
+        };
+        match gate_by_relay(&creds, &route, new, opts).await {
+            Ok(Some(note)) => notes.push(format!("The relay of `{}`: {note}.", entry.name)),
+            Ok(None) => {}
+            Err(e) => return Err(format!("backend `{}`: {e}", entry.name)),
+        }
+    }
+    Ok((!notes.is_empty()).then(|| notes.join("\n")))
 }
 
 /// Rotates the authority of the agents, with the Hub stopped.
@@ -255,6 +302,25 @@ async fn authority_steps(
                     } else {
                         format!("{what} Start the Hub so that it reaches them, or give --replace.")
                     });
+                }
+                // C87: with a relay in the way, the relay must carry the
+                // connections of certificates issued under the new
+                // authority. The list is the relay's own word, so this is
+                // advisory: `--force` goes on.
+                // The installation's id is read only where an entry uses
+                // the relay: a rotation on the direct route needs none.
+                if config
+                    .kubernetes_entries()
+                    .iter()
+                    .any(|e| e.kubernetes_relay().is_some())
+                {
+                    let installation = store
+                        .installation_id()
+                        .await
+                        .map_err(|e| format!("the installation's id cannot be read: {e}"))?;
+                    if let Some(note) = relay_gate(config, &installation, &set, &new, args).await? {
+                        out.push_str(&format!("{note}\n"));
+                    }
                 }
                 set = set
                     .signing_with(&new)
@@ -390,4 +456,69 @@ async fn compromised(
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_exec::remote::authority::{AuthorityKey, AuthoritySet};
+
+    fn relay_config(address: &str) -> HubConfig {
+        HubConfig::parse(&format!(
+            "[server]\nhub_host = \"hub.example.com\"\n\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n\n\
+             [[interpreters.python]]\nversion = \"3.12\"\npath = \"/usr/bin/python3.12\"\n\n\
+             [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\n\
+             namespace = \"c\"\nvolume_claim = \"v\"\narchitecture = \"amd64\"\n\
+             agent_image = \"r.example.com/a@sha256:{}\"\nmax_instances = 2\nmax_memory = \"1GiB\"\n\
+             api_server = \"https://192.0.2.20:6443\"\napi_ca_file = \"ca\"\n\
+             api_token_file = \"t\"\nagent_route = \"relay\"\n\
+             relay_address = \"{address}\"\nrelay_connect_timeout = \"2s\"\n",
+            "0".repeat(64)
+        ))
+        .unwrap()
+    }
+
+    /// [6.4-E] The step-2 gate asks the relay whether or not any instance
+    /// is open (there are none here): a relay that cannot be asked refuses
+    /// the step, and `--force` goes on saying so.
+    #[tokio::test]
+    async fn the_gate_asks_the_relay_with_no_instance_and_refuses_one_that_is_silent() {
+        let set = AuthoritySet::single(AuthorityKey::generate("a").unwrap());
+        let new = set.signing().fingerprint().to_owned();
+        let config = relay_config("127.0.0.1:1");
+        let args = AuthorityArgs {
+            step: Some(2),
+            replace: false,
+            now: false,
+            compromised: false,
+            force: false,
+        };
+        let e = relay_gate(&config, "inst", &set, &new, args)
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("could not be asked") && e.contains("outside.relay.hubAuthorities"),
+            "{e}"
+        );
+        let forced = AuthorityArgs {
+            force: true,
+            ..args
+        };
+        let note = relay_gate(&config, "inst", &set, &new, forced)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(note.contains("--force") && note.contains("`k8s`"), "{note}");
+        // The direct route asks nothing.
+        let mut direct = relay_config("127.0.0.1:1");
+        let entry = direct.backends.first_mut().unwrap();
+        entry.agent_route = None;
+        entry.relay_address = None;
+        entry.relay_connect_timeout = None;
+        assert_eq!(
+            relay_gate(&direct, "inst", &set, &new, args).await,
+            Ok(None)
+        );
+    }
 }

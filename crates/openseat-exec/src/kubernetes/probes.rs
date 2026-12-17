@@ -318,6 +318,9 @@ pub struct PodRunner {
     pub poll: Duration,
     /// After how long a check pod is past its time.
     pub life: Duration,
+    /// The relay the Hub dials the probe pods' agents through, for a Hub
+    /// outside with `agent_route = "relay"` (C87).
+    pub route: Option<crate::remote::relay::RelayRoute>,
     shape: Shape,
     /// The ids of the pods that are being probed with now.
     live: Arc<Mutex<BTreeSet<String>>>,
@@ -416,6 +419,7 @@ impl PodRunner {
             startup: Duration::from_secs(180),
             poll: Duration::from_millis(500),
             life: CHECK_POD_LIFE,
+            route: None,
             shape,
             live: Arc::new(Mutex::new(BTreeSet::new())),
             deleted: Mutex::default(),
@@ -878,6 +882,7 @@ impl PodRunner {
                 }
             };
             let mut params = LinkParams::new(address, identity, id.as_str(), now_ms() as u64);
+            params.via = self.route.clone();
             params.nonce = Some(nonce.clone());
             match AgentLink::connect(params).await {
                 Ok(link) => break Arc::new(link),
@@ -1290,6 +1295,7 @@ impl PodProbes for PodRunner {
                 Err(e) => return (ProbeOutcome::NotAttempted, e.to_string()),
             };
             let mut params = LinkParams::new(to, identity, of.id.as_str(), now_ms() as u64);
+            params.via = self.route.clone();
             params.nonce = Some(live.nonce.clone());
             match AgentLink::connect(params).await {
                 Ok(link) => {
