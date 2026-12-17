@@ -193,8 +193,10 @@ pub(crate) async fn open_as(
             if settles {
                 crate::shared::sqlite_start(&layout.database())?;
                 // A Hub pod's file is kept to its pod by the cluster, or
-                // the configuration accepts the risk (stage 6, C33 (e)).
+                // the configuration accepts the risk (stage 6, C33 (e));
+                // a Hub outside the cluster is no pod (C89).
                 crate::shared::sqlite_pod_start(
+                    config.kubernetes_outside(),
                     &layout.database(),
                     config.kubernetes.accept_shared_volume_risk,
                 )
