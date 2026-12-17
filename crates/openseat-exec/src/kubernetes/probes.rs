@@ -358,12 +358,6 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-fn random_hex() -> String {
-    let mut bytes = [0u8; 16];
-    let _ = rustix::rand::getrandom(&mut bytes, rustix::rand::GetRandomFlags::empty());
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// What a marker of the probes holds.
 const MARKER_TEXT: &[u8] = b"openseat probe\n";
 
@@ -737,7 +731,12 @@ impl PodRunner {
 
     async fn open_pod(&self, pod: &ProbePod) -> Result<Opened, ProbeFault> {
         let id = &pod.id;
-        let nonce = random_hex();
+        let nonce = crate::remote::machine::one_time_value().map_err(|e| {
+            ProbeFault::new(
+                reason::RUNTIME_UNAVAILABLE,
+                format!("no one-time value could be made for the probe pod's agent: {e}"),
+            )
+        })?;
         self.live().insert(id.to_string());
         // Whatever ends this, also the caller giving up: the id leaves
         // the set.

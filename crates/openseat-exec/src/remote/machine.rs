@@ -2471,10 +2471,40 @@ pub fn exec_failure(errno: &str) -> Option<&'static str> {
     }
 }
 
-fn random_hex() -> String {
-    let mut b = [0u8; 16];
-    let _ = rustix::rand::getrandom(&mut b, rustix::rand::GetRandomFlags::empty());
-    b.iter().map(|x| format!("{x:02x}")).collect()
+/// A pod's one-time value (C86): 128 random bits from the kernel, as 32
+/// hexadecimal digits. `Err` when the kernel gives none: no pod is made
+/// then, never one with a value of zeros or of a part of the bits.
+pub(crate) fn one_time_value() -> std::io::Result<String> {
+    one_time_value_from(|buf| {
+        rustix::rand::getrandom(buf, rustix::rand::GetRandomFlags::empty())
+            .map_err(std::io::Error::from)
+    })
+}
+
+/// [`one_time_value`] from `fill`, which fills a part of the buffer it is
+/// given and says how much. A read that is cut short is read on; an
+/// interruption is asked again; any other fault, or a read that gives
+/// nothing, is `Err`.
+pub(crate) fn one_time_value_from(
+    mut fill: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+) -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        let rest = bytes.get_mut(filled..).unwrap_or(&mut []);
+        match fill(rest) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the kernel gave no random bytes",
+                ));
+            }
+            Ok(n) => filled += n.min(rest.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn exit_status(t: &super::cluster::Terminated, stopping: bool) -> Status {
@@ -2591,7 +2621,12 @@ impl Remote {
         let epoch = sh.epoch().await?;
         let id = spec.instance_id.clone();
         let name = super::cluster::pod_name(id.as_str());
-        let nonce = random_hex();
+        let nonce = one_time_value().map_err(|e| {
+            reason_error(
+                reason::RUNTIME_UNAVAILABLE,
+                &format!("no one-time value could be made for the pod's agent: {e}"),
+            )
+        })?;
         plan.name.clone_from(&name);
         plan.instance_id = id.to_string();
         plan.labels = sh.labels(&id);
@@ -3932,5 +3967,48 @@ mod tests {
         ] {
             assert!(!reason::counts_as_crash(r), "{r}");
         }
+    }
+
+    /// From the review of 6.4-C: a pod's one-time value is never one of
+    /// zeros or of a part of the bits. A fault of the kernel's source, or
+    /// a read that gives nothing, is refused; reads cut short are read on
+    /// to the end, and an interruption is asked again.
+    #[test]
+    fn a_one_time_value_is_refused_when_the_kernel_gives_too_few_random_bytes() {
+        use std::io::{Error, ErrorKind};
+        let refused = one_time_value_from(|_| Err(Error::other("no entropy"))).unwrap_err();
+        assert!(refused.to_string().contains("no entropy"), "{refused}");
+        let mut calls = 0;
+        let refused = one_time_value_from(|buf| {
+            calls += 1;
+            if calls == 1 {
+                buf.get_mut(..5).unwrap().fill(0xab);
+                Ok(5)
+            } else {
+                Ok(0)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::UnexpectedEof);
+
+        let mut next = 0u8;
+        let mut interrupted = false;
+        let value = one_time_value_from(|buf| {
+            if !interrupted {
+                interrupted = true;
+                return Err(Error::from(ErrorKind::Interrupted));
+            }
+            let n = buf.len().min(3);
+            for b in buf.iter_mut().take(n) {
+                next += 1;
+                *b = next;
+            }
+            Ok(n)
+        })
+        .unwrap();
+        assert_eq!(value, "0102030405060708090a0b0c0d0e0f10");
+        let made = one_time_value().unwrap();
+        assert_eq!(made.len(), 32);
+        assert_ne!(made, "0".repeat(32));
     }
 }
