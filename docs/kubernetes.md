@@ -1858,6 +1858,20 @@ api_token_file = "kubernetes-token"      # under server.keys_dir
 - **An answer `401`** (a token that ended or was revoked) is an
   unreachable API: nothing is closed, replaced or deleted, and the pods
   keep running.
+- **The cluster's name service** (`name_service`, piece 6.4-G). The probes
+  of the network (C47) take a pod with the network and a pod without it, and
+  the first is the control of the second: it must connect to the cluster's
+  name service, or a connection that fails proves nothing. A Hub inside
+  reads that address from its own pod's `resolv.conf`. A Hub outside has
+  the host's, which is not the pods' (on most hosts it is a local resolver
+  on the host's loopback, which no pod reaches), so it is the entry's key:
+  `name_service = "10.43.0.10"`, the first `nameserver` of a pod's
+  `resolv.conf` (`kubectl -n kube-system get service kube-dns`). Without it
+  `check` says so as a problem, `network_policy` and `peer_isolation` stay
+  pending, and every deployment is refused with
+  `isolation.protection_missing`. `api_server` is likewise probed as a pod
+  would reach it: name the API's address that the pods can reach (the
+  node's), not the host's loopback.
 - **A Hub outside is no pod.** It records no pod of its own, proves no
   succession by a pod, and computes no Traefik value of a replica; pod
   variables set in its environment are said in the log and not used. On
@@ -2199,13 +2213,13 @@ nothing restarts (above).
 ```bash
 # As the Hub's user, on the host that holds the Hub's keys directory.
 umask 077
-kubectl -n openseat create token openseat-hub-outside --duration=168h \
+kubectl -n openseat create token openseat-hub-outside --duration=720h \
     > /etc/openseat/keys/kubernetes-token.new
 mv /etc/openseat/keys/kubernetes-token.new /etc/openseat/keys/kubernetes-token
 ```
 
 The API server caps a token's life (some managed clusters to a day or less):
-ask for the longest it gives, and renew at **half its life** with a timer of
+ask for the longest it gives (a token of 168 h, which is seven days, is always below the seven days at which `check` warns, so ask for 720 h or more), and renew at **half its life** with a timer of
 your own (a systemd timer running the commands above on the host that holds
 a `kubectl` context with the right to create tokens for this one account,
 which is a right to be the Hub's account: keep that context as safe as the
@@ -2225,7 +2239,7 @@ account other than the one the content namespace names
 (`openseat.io/hub-account`). So the token still has to be made, and renewed at
 half its life as above. What a kubeconfig adds is where the renewal can live:
 an `exec` plug-in of your own that prints a token of the chart's account
-(`kubectl create token ... --duration=168h`, run where a context with the
+(`kubectl create token ... --duration=720h`, run where a context with the
 right to create it is kept) is run by the Hub, which caches the credential
 until just before its end and asks again, so the file is not renamed by a
 timer on the Hub's host.
@@ -2246,6 +2260,18 @@ the export for the Hub's host:
                   192.0.2.20(rw,sync,no_subtree_check,root_squash,secure)
 ```
 
+- **Export a directory above the volume's root, not the root itself.** The
+  volume's root is mode `2770`, owned by the Hub's user and the volume's
+  group, and the nodes' root reads it by `no_root_squash`. The first cluster
+  run (6.4-G) found that with the **volume's root itself** as the exported
+  directory (`/etc/exports` naming `/export/openseat`, which is also
+  `storage.nfs.path` and `server.data_dir`'s export) root was refused on it
+  by a mount with the client's default attribute caching, while the same
+  mount with `noac` or `actimeo=1` was let in: the kubelet then fails every
+  pod with `failed to prepare subPath`. Export the parent
+  (`/export`) and give `storage.nfs.path` the sub-directory
+  (`/export/openseat`), as `tests/cluster/kubernetes/run-all.sh` does, which
+  also keeps the export's own root `root`-owned.
 - **`secure`**: requests only from privileged ports, so that an ordinary user
   of the Hub's host cannot run an NFS client of its own with any user id.
 - **`root_squash`** for the Hub's host (the nodes keep `no_root_squash` for
@@ -2325,7 +2351,8 @@ and [fencing the old host](#fencing-the-old-host) is yours.
        runAsNonRoot: true
        runAsUser: 10001
        runAsGroup: 10001
-       fsGroup: 10001
+       fsGroup: <content.volumeGroup>
+       fsGroupChangePolicy: OnRootMismatch
        seccompProfile: {type: RuntimeDefault}
      containers:
        - name: copy
@@ -2343,6 +2370,14 @@ and [fencing the old host](#fencing-the-old-host) is yours.
            claimName: state-<fullname>-0
    ```
 
+   Give the pod the Hub's own `fsGroup`, the chart's `content.volumeGroup`,
+   with `fsGroupChangePolicy: OnRootMismatch`, as the Hub's pod has. The
+   kubelet re-modes everything on the claim when a pod starts with a group
+   that is not the volume's root's, the keys directory and its files included
+   (mode 2770 and 0660), and a Hub refuses keys that its group can use. With any other `fsGroup` the Hub's pod then does it at its next
+   start. Whatever the pod did, `chmod 700 /state/keys; chmod 600 /state/keys/*`
+   in it after a copy in, with the Hub's pod down.
+
    Copy out with `kubectl -n <release-namespace> exec state-copy -- tar -C /state -cf - . | tar -C <the host's state directory> -xf -`
    (the keys' modes are kept; check them on the host), then retire the copy
    with `kubectl -n <release-namespace> exec state-copy -- mv /state/hub.db /state/hub.db.retired-<date>`
@@ -2350,7 +2385,17 @@ and [fencing the old host](#fencing-the-old-host) is yours.
    when the Hub stopped uncleanly: copy and retire all that are there; list
    the directory first). Delete the pod when done.
 
-4. Mount the export on the host at `server.data_dir` ([above](#the-hubs-host-and-the-shared-volume)),
+4. **The host's Hub runs as the user id the Hub inside ran as**
+   (`hub.runAsUser`, default 10001): the files the Hub made on the volume
+   are its own, mode 0600 or 0640 (`installation_id`, `clean_stop.*`, the
+   claims of build user ids), and any other user, even one of the volume's
+   group, can neither read nor write them (the Hub then finds no free
+   `build_uids` and starts nothing). A root-squashed export refuses a
+   `chown`, so make the host's account with that number (with the volume's
+   group as a supplementary group), or set `hub.runAsUser` to the host
+   account's number before the Hub inside first starts. The state directory
+   copied out belongs to that account too.
+   Mount the export on the host at `server.data_dir` ([above](#the-hubs-host-and-the-shared-volume)),
    write the host's `hub.toml` with `api_server` and the route, make the token,
    and upgrade the chart with `outside.enabled: true`
    (`openseat-hub kubernetes outside-values` makes the values).

@@ -3565,3 +3565,41 @@ fn the_rules_of_a_content_pod_are_those_its_probes_showed() {
         "{why}"
     );
 }
+
+/// [6.4-G] A Hub outside has the host's `resolv.conf`, which is not the
+/// pods': the first cluster run found the control of every network
+/// attempt (a pod with the network connects to the name service) failing
+/// against the host's local resolver, which left three protections
+/// pending. Outside, the name service is the entry's; inside, the pod's
+/// own `resolv.conf`.
+#[test]
+fn a_hub_outside_takes_the_name_service_from_its_entry_and_not_from_the_hosts_resolv_conf() {
+    use openseat_exec::kubernetes::client::{ApiClient, ApiConfig};
+    use openseat_exec::kubernetes::protect::name_server;
+    let layout = openseat_types::paths::Layout::new(kube::DATA, "/run/openseat");
+    let api = openseat_types::config::KubernetesApi {
+        host: "192.0.2.20".to_owned(),
+        port: 6443,
+        ca_file: "/keys/kubernetes-ca.crt".into(),
+        token_file: "/keys/kubernetes-token".into(),
+    };
+    let outside = Arc::new(ApiClient::new(ApiConfig::outside(&api, "openseat-content")));
+    let mut settings = kube::settings();
+    // No name service in the entry: none is guessed from the host.
+    let facts = KubeFacts::new(outside.clone(), settings.clone(), layout.clone());
+    assert_eq!(facts.name_service(), None);
+    settings.name_service = Some("10.43.0.10:53".parse().unwrap());
+    let facts = KubeFacts::new(outside, settings.clone(), layout.clone());
+    assert_eq!(facts.name_service(), Some("10.43.0.10:53".parse().unwrap()));
+    // Inside, the entry's key is not used: the pod's `resolv.conf` is.
+    let inside = Arc::new(ApiClient::new(ApiConfig::plain(
+        "127.0.0.1",
+        6443,
+        "openseat-content",
+    )));
+    let facts = KubeFacts::new(inside, settings, layout);
+    assert_eq!(
+        facts.name_service(),
+        name_server(&std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default())
+    );
+}
