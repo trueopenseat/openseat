@@ -649,6 +649,11 @@ impl AgentLink {
             // C87: one connection to the relay for this link, which names
             // the pod's address; what follows is the agent's TLS.
             Some(route) => {
+                // At most `RELAY_DIALS` connections to the relay are being
+                // opened at once from this process: a mass reconnect (the
+                // relay restarted, the Hub's network back) queues here and
+                // does not storm the relay.
+                let _turn = super::relay::dial_turn().await;
                 match super::relay::open_through(
                     route,
                     &p.identity,

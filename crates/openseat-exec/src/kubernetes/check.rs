@@ -618,6 +618,53 @@ const RELAY_REFUSALS: [&str; 3] = [
     "the cluster's name service",
 ];
 
+/// The codes of the relay's own target checks (C87): the refusals `check`
+/// accepts for an address the relay must never open. Any other refusal
+/// (`relay.unreachable`, `relay.busy`) says the relay did not judge the
+/// address at all.
+pub const RELAY_MUST_REFUSE: [&str; 4] = [
+    "relay.address_class",
+    "relay.service_or_node",
+    "relay.outside_pod_ranges",
+    "relay.port",
+];
+
+/// What `check` makes of the relay's answer to an address it must refuse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Shown(String),
+    Problem(String),
+}
+
+/// Judges the relay's answer to a request to open `what` at `to`: only a
+/// refusal by one of the relay's own target checks is as it must be.
+pub fn judge_refusal(
+    what: &str,
+    to: &str,
+    answer: Result<super::super::remote::relay::Asked, super::super::remote::relay::RelayFault>,
+) -> Verdict {
+    use super::super::remote::relay::Asked;
+    match answer {
+        Ok(Asked::Refused { code, .. }) if RELAY_MUST_REFUSE.contains(&code.as_str()) => {
+            Verdict::Shown(format!(
+                "asked to open {what} ({to}), the relay refused with `{code}`, as it must"
+            ))
+        }
+        Ok(Asked::Refused { code, .. }) => Verdict::Problem(format!(
+            "asked to open {what} ({to}), the relay refused with `{code}`, which is not one of              its own target checks (the address, the ranges or the port): it did not judge the              address, so it is not shown that it would refuse it"
+        )),
+        Ok(Asked::Opened(_)) => Verdict::Problem(format!(
+            "asked to open {what} ({to}), the relay OPENED it: it is a door into the \
+             cluster's network. Its pod ranges, service ranges or node ranges are wrong \
+             (`outside.podRanges`, `outside.serviceRanges`, `outside.nodeRanges`), or it \
+             is not the relay of this release"
+        )),
+        Err(e) => Verdict::Problem(format!(
+            "the relay could not be asked to open {what} ({to}): {e}"
+        )),
+    }
+}
+
 /// What `check` says of the way to the agents (C85, C87): the direct
 /// route's words, or the relay: it is asked to open addresses it must
 /// refuse and must refuse each, and the probe pods' agents are reached
@@ -658,19 +705,9 @@ async fn route(s: &mut ReportSection, examiner: &Examiner, entry: &Entry<'_>, se
         asked.push((RELAY_REFUSALS[2], format!("{}:{port}", ip_text(dns))));
     }
     for (what, to) in asked {
-        match relay.ask(&to, "check").await {
-            Ok(super::super::remote::relay::Asked::Refused { code, .. }) => s.shown(format!(
-                "asked to open {what} ({to}), the relay refused with `{code}`, as it must"
-            )),
-            Ok(super::super::remote::relay::Asked::Opened(_)) => s.problem(format!(
-                "asked to open {what} ({to}), the relay OPENED it: it is a door into the \
-                 cluster's network. Its pod ranges, service ranges or node ranges are wrong \
-                 (`outside.podRanges`, `outside.serviceRanges`, `outside.nodeRanges`), or it \
-                 is not the relay of this release"
-            )),
-            Err(e) => s.problem(format!(
-                "the relay could not be asked to open {what} ({to}): {e}"
-            )),
+        match judge_refusal(what, &to, relay.ask(&to, "check").await) {
+            Verdict::Shown(t) => s.shown(t),
+            Verdict::Problem(t) => s.problem(t),
         }
     }
     if seen.from_record {

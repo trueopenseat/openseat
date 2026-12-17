@@ -83,6 +83,20 @@ spec:
         runAsGroup: {{ int $r.runAsUser }}
         seccompProfile:
           type: RuntimeDefault
+      {{- with $r.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
+      {{- with $r.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $r.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
@@ -96,9 +110,12 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - relay
-            - --config-dir=/etc/openseat-relay
-            - --listen=0.0.0.0:{{ int .Values.network.relayPort }}
-            - --agent-port={{ int .Values.network.agentPort }}
+            - --config-dir
+            - /etc/openseat-relay
+            - --listen
+            - {{ printf "0.0.0.0:%d" (int .Values.network.relayPort) | quote }}
+            - --agent-port
+            - {{ int .Values.network.agentPort | quote }}
           ports:
             - name: relay
               containerPort: {{ int .Values.network.relayPort }}

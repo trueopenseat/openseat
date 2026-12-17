@@ -561,6 +561,9 @@ async fn the_seventeenth_pending_handshake_closes_the_oldest() {
     let rig = Rig::new().await;
     let (relay, _lines) = relay_to(&rig.auth, rig.addr(), |c| {
         c.handshake_timeout = Duration::from_secs(30);
+        // The agent's own limits, set for the case.
+        c.max_preauth = 16;
+        c.max_preauth_per_ip = 4;
     })
     .await;
     let at = relay.local_addr();
@@ -773,4 +776,159 @@ async fn a_relay_without_its_authorities_or_ranges_does_not_start() {
     c.authorities = vec!["junk".into()];
     assert!(openseat_agent::hub_relay::start(c).await.is_err());
     assert!(openseat_agent::hub_relay::start(new()).await.is_ok());
+}
+
+/// [6.4-E] C87: every link of the Hub comes from the Hub's one address, so
+/// 32 links made at once through one relay all open, not the few that a
+/// per-source cap of 4 would leave.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thirty_two_links_made_at_once_from_one_address_all_open() {
+    let rig = Rig::new().await;
+    let (relay, _lines) = relay_to(&rig.auth, rig.addr(), |_| {}).await;
+    let id = rig.hub_cert(MEMBER);
+    let at = relay.local_addr();
+    let mut tasks = Vec::new();
+    for _ in 0..32 {
+        let id = id.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut o = outer(at, &id).await.ok()?;
+            let a = ask_open(&mut o, POD, INSTANCE, WAIT).await.ok()?;
+            Some((matches!(a, Answer::Opened { .. }), o))
+        }));
+    }
+    let mut opened = 0;
+    let mut held = Vec::new();
+    for t in tasks {
+        if let Some((true, o)) = t.await.unwrap() {
+            opened += 1;
+            held.push(o);
+        }
+    }
+    assert_eq!(opened, 32);
+    drop(held);
+    relay.stop().await;
+}
+
+/// [6.4-E] C87: a relay at its limit of connections says `relay.busy`
+/// before it closes, so that the Hub can tell it from a refused certificate.
+#[tokio::test]
+async fn a_relay_at_its_limit_of_connections_says_busy() {
+    let rig = Rig::new().await;
+    let (relay, lines) = relay_to(&rig.auth, rig.addr(), |c| c.max_connections = 1).await;
+    let id = rig.hub_cert(MEMBER);
+    let mut first = outer(relay.local_addr(), &id).await.unwrap();
+    let a = ask_open(&mut first, POD, INSTANCE, WAIT).await.unwrap();
+    assert!(matches!(a, Answer::Opened { .. }));
+    let mut second = outer(relay.local_addr(), &id).await.unwrap();
+    match ask_open(&mut second, POD, INSTANCE, WAIT).await.unwrap() {
+        Answer::Refused { code: c, .. } => assert_eq!(c, code::BUSY),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("refused=relay.busy")),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    drop(first);
+    relay.stop().await;
+}
+
+/// [6.4-E] C87: a `list` frame returns the fingerprints of the authorities
+/// the relay holds and opens no pod; a certificate it does not accept gets
+/// nothing.
+#[tokio::test]
+async fn a_list_frame_names_the_authorities_and_opens_no_pod() {
+    let rig = Rig::new().await;
+    let (pod, hits) = counting_pod().await;
+    let (relay, _lines) = relay_to(&rig.auth, pod, |_| {}).await;
+    let id = rig.hub_cert(MEMBER);
+    let mut o = outer(relay.local_addr(), &id).await.unwrap();
+    let list = openseat_agent::hub_relay::ask_list(&mut o, WAIT)
+        .await
+        .unwrap();
+    assert_eq!(list, vec![rig.auth.fingerprint()]);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let other = TestAuthority::new("other");
+    let stranger = auth_id(&other, HubCertSpec::new(MEMBER, INSTALLATION));
+    assert!(turned_away(relay.local_addr(), &stranger).await);
+    relay.stop().await;
+}
+
+/// [6.4-E] C87: a relay is started with at most four authorities.
+#[test]
+fn a_relay_is_started_with_at_most_four_authorities() {
+    let dir = tempfile::tempdir().unwrap();
+    let put = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    put("installation", "i");
+    put("pod-ranges", "10.42.0.0/16\n");
+    put("service-ranges", "10.43.0.0/16\n");
+    put("node-ranges", "192.0.2.0/24\n");
+    let listen: SocketAddr = "0.0.0.0:7444".parse().unwrap();
+    let pems = |n: usize| {
+        (0..n)
+            .map(|i| TestAuthority::new(&format!("a{i}")).pem())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    put("authorities.pem", &pems(4));
+    assert_eq!(
+        RelayConfig::from_dir(dir.path(), listen, 7443)
+            .unwrap()
+            .authorities
+            .len(),
+        4
+    );
+    put("authorities.pem", &pems(5));
+    let e = RelayConfig::from_dir(dir.path(), listen, 7443).unwrap_err();
+    assert!(e.contains("at most 4 authorities"), "{e}");
+}
+
+/// [6.4-E] C87: the command line takes a value as the next word or after
+/// `=`, so the arguments the chart renders are the ones the process reads.
+#[test]
+fn the_command_line_takes_both_forms_of_a_value() {
+    use openseat_agent::hub_relay::parse_args;
+    let words = |l: &[&str]| l.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+    let apart = parse_args(&words(&[
+        "relay",
+        "--config-dir",
+        "/c",
+        "--listen",
+        "0.0.0.0:7444",
+        "--agent-port",
+        "7443",
+    ]))
+    .unwrap();
+    let joined = parse_args(&words(&[
+        "relay",
+        "--config-dir=/c",
+        "--listen=0.0.0.0:7444",
+        "--agent-port=7443",
+    ]))
+    .unwrap();
+    assert_eq!(apart, joined);
+    assert_eq!(apart.listen.port(), 7444);
+    let tuned = parse_args(&words(&[
+        "relay",
+        "--config-dir=/c",
+        "--max-pending=9",
+        "--max-pending-per-source",
+        "3",
+    ]))
+    .unwrap();
+    assert_eq!((tuned.max_pending, tuned.max_pending_per_source), (9, 3));
+    for bad in [
+        &["relay"][..],
+        &["relay", "--config-dir"],
+        &["relay", "--config-dir=/c", "--listen=nowhere"],
+        &["relay", "--config-dir=/c", "--agent-port=x"],
+        &["relay", "--config-dir=/c", "--max-pending=0"],
+        &["relay", "--config-dir=/c", "--other"],
+    ] {
+        assert!(parse_args(&words(bad)).is_err(), "{bad:?}");
+    }
 }

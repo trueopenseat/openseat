@@ -1167,7 +1167,7 @@ pub struct KubernetesRelay {
 pub fn parse_relay_address(text: &str) -> Result<std::net::SocketAddr, String> {
     let bad = || {
         format!(
-            "`{}` must be the relay's exposed address as an IP address and a port,              `<address>:<port>` (an IPv6 address in brackets); no name is resolved",
+            "`{}` must be the relay's exposed address as an IP address and a port, `<address>:<port>` (an IPv6 address in brackets); no name is resolved",
             text.escape_default()
         )
     };

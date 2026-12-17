@@ -314,6 +314,9 @@ rrefused() { # CASE WANT [helm args...]
         bad "$name" "$(first_line "$out")"
     fi
 }
+# The words of the relay container's args, in order, one per line.
+relay_args_lines() { printf '%s' "$1" | awk '/^          args:/ { on = 1; next } on && /^            - / { sub(/^            - /, ""); gsub(/"/, ""); print; next } on { exit }'; }
+relay_args() { relay_args_lines "$1" | tr '\n' ' ' | sed 's/ $//'; }
 relay=$(rrender)
 if [ $? -ne 0 ]; then
     bad "the relay values render" "$(first_line "$relay")"
@@ -325,6 +328,33 @@ else
         rrefused "the relay without outside.$k is refused" "outside.$k is required" --set-json "outside.$k=[]"
         rrefused "the relay with a bad address in outside.$k is refused" "outside.$k: " --set-json "outside.$k=[\"10.0.0.1/8\"]"
     done
+    rrefused "the relay with a range of the whole address space says the cluster's range" "name the cluster's own range" --set-json 'outside.podRanges=["0.0.0.0/0"]'
+    ! rrender --set-json 'outside.podRanges=["0.0.0.0/0"]' | grep -q -F "Hub's own addresses" && ok "a range error does not speak of the Hub's own addresses"
+    five=$(for i in 1 2 3 4 5; do printf -- '-----BEGIN CERTIFICATE-----\\nAA%s\\n-----END CERTIFICATE-----\\n' "$i"; done)
+    four=$(for i in 1 2 3 4; do printf -- '-----BEGIN CERTIFICATE-----\\nAA%s\\n-----END CERTIFICATE-----\\n' "$i"; done)
+    rrefused "the relay with five authorities is refused" 'more than four certificates' --set-string "outside.relay.hubAuthorities=$five"
+    if rrender --set-string "outside.relay.hubAuthorities=$four" >/dev/null; then ok "the relay with four authorities renders"; else bad "the relay with four authorities renders" "refused"; fi
+    rrefused "a relay pull secret that is no name is refused" 'outside.relay.imagePullSecrets' --set-json 'outside.relay.imagePullSecrets=["Bad_Name"]'
+    ips=$(rrender --set-json 'outside.relay.imagePullSecrets=["regcred","other"]' | of_kind Deployment)
+    if printf '%s' "$ips" | grep -q -F 'imagePullSecrets:' && printf '%s' "$ips" | grep -q -F -- '- name: regcred' &&
+        printf '%s' "$ips" | grep -q -F -- '- name: other'; then
+        ok "the relay's pull secrets reach its pods"
+    else
+        bad "the relay's pull secrets reach its pods" "$(first_line "$ips")"
+    fi
+    if ! printf '%s' "$relay" | of_kind Deployment | grep -q -E 'imagePullSecrets|nodeSelector|affinity:'; then
+        ok "without pull secrets, selector or affinity the relay's pods carry none"
+    else
+        bad "without pull secrets, selector or affinity the relay's pods carry none" "present"
+    fi
+    pin=$(rrender --set 'outside.relay.nodeSelector.kubernetes\.io/hostname=node-1' | of_kind Deployment)
+    if printf '%s' "$pin" | grep -q -F 'nodeSelector:' && printf '%s' "$pin" | grep -q -F 'kubernetes.io/hostname: node-1'; then
+        ok "the relay's pods can be kept on the node the Hub targets"
+    else
+        bad "the relay's pods can be kept on the node the Hub targets" "$(first_line "$pin")"
+    fi
+    aff=$(rrender --set-json 'outside.relay.affinity={"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[]}}' | of_kind Deployment)
+    if printf '%s' "$aff" | grep -q -F 'affinity:'; then ok "the relay takes an affinity"; else bad "the relay takes an affinity" "$(first_line "$aff")"; fi
     rrefused "the relay with replicas 0 is refused" 'outside.relay.replicas must be at least 1' --set outside.relay.replicas=0
     rrefused "the relay with a ClusterIP service is refused" 'it is NodePort or LoadBalancer' --set outside.relay.service.type=ClusterIP
     rrefused "the relay on the agent's port is refused" 'network.relayPort is the agent' --set network.relayPort=7443
@@ -387,8 +417,7 @@ else
         printf '%s' "$dep" | grep -q -F 'maxSurge: 0' &&
         printf '%s' "$dep" | grep -q -F "image: \"registry.example.com/openseat/agent@sha256:$digest64\"" &&
         printf '%s' "$dep" | grep -q -F -- '- relay' &&
-        printf '%s' "$dep" | grep -q -F -- '--listen=0.0.0.0:7444' &&
-        printf '%s' "$dep" | grep -q -F -- '--agent-port=7443' &&
+        [ "$(relay_args "$dep")" = 'relay --config-dir /etc/openseat-relay --listen 0.0.0.0:7444 --agent-port 7443' ] &&
         printf '%s' "$dep" | grep -q -F 'readOnlyRootFilesystem: true' &&
         printf '%s' "$dep" | grep -q -F 'allowPrivilegeEscalation: false' &&
         printf '%s' "$dep" | grep -q -F 'runAsNonRoot: true' &&
@@ -399,6 +428,30 @@ else
         ok "the relay runs the agent's image as relay: two replicas, one at a time, restricted, read-only, no token"
     else
         bad "the relay runs the agent's image as relay: two replicas, one at a time, restricted, read-only, no token" "$(first_line "$dep")"
+    fi
+    # The args the chart renders are the ones the process reads: with the
+    # built binary at hand, run it with them (the directory missing, so that
+    # it ends at its configuration and not at a listener) and see that it
+    # got past its command line: exit 1 (cannot start), never 2 (usage).
+    bin=${OPENSEAT_AGENT_BIN:-}
+    if [ -z "$bin" ] && [ -n "${CARGO_TARGET_DIR:-}" ] && [ -x "$CARGO_TARGET_DIR/debug/openseat-agent" ]; then
+        bin="$CARGO_TARGET_DIR/debug/openseat-agent"
+    fi
+    if [ -n "$bin" ] && [ -x "$bin" ]; then
+        words=()
+        while IFS= read -r w; do
+            [ "$w" = /etc/openseat-relay ] && w="$work/no-such-relay-config"
+            words+=("$w")
+        done < <(relay_args_lines "$dep")
+        out=$("$bin" "${words[@]}" 2>&1)
+        rc=$?
+        if [ "$rc" = 1 ] && printf '%s' "$out" | grep -q -F 'cannot start'; then
+            ok "the binary reads the args the chart renders"
+        else
+            bad "the binary reads the args the chart renders" "exit $rc: $(first_line "$out")"
+        fi
+    else
+        echo "SKIP the binary reads the args the chart renders: no OPENSEAT_AGENT_BIN"
     fi
     sum1=$(printf '%s' "$dep" | grep 'checksum/config')
     sum2=$(rrender --set-json 'outside.podRanges=["10.44.0.0/16"]' | of_kind Deployment | grep 'checksum/config')

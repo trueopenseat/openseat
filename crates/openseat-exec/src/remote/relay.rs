@@ -14,7 +14,7 @@
 //! the Hub.
 
 use super::authority::HubIdentity;
-use openseat_agent::hub_relay::{Answer, OUTER_NAME, ask_open, outer_client_config};
+use openseat_agent::hub_relay::{Answer, OUTER_NAME, ask_list, ask_open, outer_client_config};
 use openseat_agent::mux::keep_alive;
 use rustls::pki_types::ServerName;
 use std::io;
@@ -42,6 +42,22 @@ impl RelayRoute {
     }
 }
 
+/// How many connections to the relay this process opens at once (C87):
+/// the others wait their turn.
+pub const RELAY_DIALS: usize = 16;
+
+static DIALS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+
+/// A turn to open one connection to the relay, held until the relay has
+/// answered (not for the life of the link).
+pub async fn dial_turn() -> tokio::sync::SemaphorePermit<'static> {
+    DIALS
+        .get_or_init(|| tokio::sync::Semaphore::new(RELAY_DIALS))
+        .acquire()
+        .await
+        .expect("the semaphore is never closed")
+}
+
 /// Why a connection through the relay was not made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RelayFault {
@@ -62,6 +78,9 @@ impl std::fmt::Display for RelayFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RelayFault::Unreachable(m) => write!(f, "the relay does not answer: {m}"),
+            RelayFault::Refused { code, message } if code == "relay.busy" => {
+                write!(f, "the relay is busy ({code}): {message}")
+            }
             RelayFault::Refused { code, message } => {
                 write!(
                     f,
@@ -200,10 +219,9 @@ impl RelayAsk {
         &self.route
     }
 
-    /// Asks the relay to open `to`, with the connection's end right after
-    /// the answer. `to` is text, so that an address the relay must refuse
-    /// for its form (a name) can be asked too.
-    pub async fn ask(&self, to: &str, instance: &str) -> Result<Asked, RelayFault> {
+    /// The outer connection: TCP and the handshake with the Hub's member
+    /// certificate, each within five seconds.
+    async fn connect(&self) -> Result<TlsStream<TcpStream>, RelayFault> {
         let identity = self
             .creds
             .issue()
@@ -223,12 +241,18 @@ impl RelayAsk {
         let _ = tcp.set_nodelay(true);
         let name =
             ServerName::try_from(OUTER_NAME).map_err(|e| RelayFault::Protocol(e.to_string()))?;
-        let mut tls =
-            match tokio::time::timeout(wait, TlsConnector::from(cfg).connect(name, tcp)).await {
-                Ok(Ok(t)) => t,
-                Ok(Err(e)) => return Err(RelayFault::Unreachable(e.to_string())),
-                Err(_) => return Err(RelayFault::Timeout),
-            };
+        match tokio::time::timeout(wait, TlsConnector::from(cfg).connect(name, tcp)).await {
+            Ok(Ok(t)) => Ok(t),
+            Ok(Err(e)) => Err(RelayFault::Unreachable(e.to_string())),
+            Err(_) => Err(RelayFault::Timeout),
+        }
+    }
+
+    /// Asks the relay to open `to`, with the connection's end right after
+    /// the answer. `to` is text, so that an address the relay must refuse
+    /// for its form (a name) can be asked too.
+    pub async fn ask(&self, to: &str, instance: &str) -> Result<Asked, RelayFault> {
+        let mut tls = self.connect().await?;
         match ask_open(&mut tls, to, instance, self.route.open_timeout).await {
             Ok(Answer::Opened { authorities }) => Ok(Asked::Opened(authorities)),
             Ok(Answer::Refused { code, message }) => Ok(Asked::Refused { code, message }),
@@ -236,22 +260,30 @@ impl RelayAsk {
             Err(e) => Err(RelayFault::Protocol(e)),
         }
     }
+
+    /// The fingerprints of the authorities the relay says it holds, by a
+    /// `list` frame: no pod is opened.
+    pub async fn list(&self) -> Result<Vec<String>, RelayFault> {
+        let mut tls = self.connect().await?;
+        match ask_list(&mut tls, self.route.open_timeout).await {
+            Ok(list) => Ok(list),
+            Err(e) if e.contains("did not answer in time") => Err(RelayFault::Timeout),
+            Err(e) => Err(RelayFault::Protocol(e)),
+        }
+    }
 }
 
-/// The fingerprints of the authorities the relay says it holds, asked by an
-/// `open` of `pod`'s agent, the connection ended at once (C87). The list is
-/// the relay's own word, which the Hub does not authenticate: it only says
-/// whether the relay will carry connections of certificates issued under a
-/// new authority.
+/// The fingerprints of the authorities the relay says it holds, asked by a
+/// `list` frame (C87): no pod is opened, so no instance is needed. The list
+/// is the relay's own word, which the Hub does not authenticate: it only
+/// says whether the relay will carry connections of certificates issued
+/// under a new authority.
 pub async fn authorities_of(
     creds: &super::authority::HubCredentials,
     route: &RelayRoute,
-    pod: SocketAddr,
 ) -> Result<Vec<String>, String> {
-    let ask = RelayAsk::new(creds.clone(), route.clone());
-    match ask.ask(&pod.to_string(), "rotation").await {
-        Ok(Asked::Opened(list)) => Ok(list),
-        Ok(Asked::Refused { code, message }) => Err(format!("it refused {pod}: {code}: {message}")),
-        Err(e) => Err(e.to_string()),
-    }
+    RelayAsk::new(creds.clone(), route.clone())
+        .list()
+        .await
+        .map_err(|e| e.to_string())
 }

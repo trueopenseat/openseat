@@ -467,21 +467,10 @@ async fn the_relay_is_asked_what_it_refuses_and_what_it_holds() {
         Ok(Asked::Opened(list)) => assert_eq!(list, vec![r.authority.fingerprint().to_owned()]),
         other => panic!("{other:?}"),
     }
-    let listed = openseat_exec::remote::relay::authorities_of(
-        &creds(&r.authority),
-        &route(&relay),
-        POD.parse().unwrap(),
-    )
-    .await;
+    let listed =
+        openseat_exec::remote::relay::authorities_of(&creds(&r.authority), &route(&relay)).await;
     assert_eq!(listed, Ok(vec![r.authority.fingerprint().to_owned()]));
-    // A relay that cannot carry what was asked is an error.
-    let refused = openseat_exec::remote::relay::authorities_of(
-        &creds(&r.authority),
-        &route(&relay),
-        "10.43.0.10:7443".parse().unwrap(),
-    )
-    .await;
-    assert!(refused.unwrap_err().contains("relay.service_or_node"));
+    // A relay that cannot be asked is an error.
     relay.stop().await;
     let gone = ask.ask(POD, "check").await;
     assert!(matches!(gone, Err(RelayFault::Unreachable(_))), "{gone:?}");
@@ -499,13 +488,9 @@ async fn the_relay_lists_a_second_authority_once_it_was_started_with_it() {
         c.authorities.push(second.pem().to_owned());
     })
     .await;
-    let list = openseat_exec::remote::relay::authorities_of(
-        &creds(&r.authority),
-        &route(&relay),
-        POD.parse().unwrap(),
-    )
-    .await
-    .unwrap();
+    let list = openseat_exec::remote::relay::authorities_of(&creds(&r.authority), &route(&relay))
+        .await
+        .unwrap();
     let mut want = vec![
         r.authority.fingerprint().to_owned(),
         second.fingerprint().to_owned(),
@@ -543,5 +528,219 @@ async fn a_request_to_the_agent_is_answered_through_the_relay() {
         .await
         .expect("the link ended with the relay");
     assert_eq!(r.agent.highest_epoch(), 7);
+    r.agent.stop().await;
+}
+
+/// [6.4-E] C87: the gate of step 2 asks the relay by a `list` frame: it
+/// goes on when the relay lists the new authority, is refused naming
+/// `outside.relay.hubAuthorities` when the relay lacks it or cannot be
+/// asked, and `--force` goes on saying so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gate_of_step_2_follows_what_the_relay_lists() {
+    use openseat_exec::remote::rotation::{Options, RotationError, gate_by_relay};
+    let r = rig().await;
+    let new = AuthorityKey::generate("new authority").unwrap();
+    let forced = Options {
+        force: true,
+        ..Options::default()
+    };
+    // The relay lists the new authority: allowed, with nothing to say.
+    let both = relay(&r, r.agent.local_addr(), |c| {
+        c.authorities.push(new.pem().to_owned());
+    })
+    .await;
+    let c = creds(&r.authority);
+    assert!(matches!(
+        gate_by_relay(&c, &route(&both), new.fingerprint(), Options::default()).await,
+        Ok(None)
+    ));
+    both.stop().await;
+    // The relay lacks it: refused, naming the value; forced: a note.
+    let old_only = relay(&r, r.agent.local_addr(), |_| {}).await;
+    match gate_by_relay(&c, &route(&old_only), new.fingerprint(), Options::default()).await {
+        Err(e @ RotationError::RelayLags { .. }) => {
+            assert!(
+                e.to_string().contains("outside.relay.hubAuthorities"),
+                "{e}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    let note = gate_by_relay(&c, &route(&old_only), new.fingerprint(), forced)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(note.contains("--force"), "{note}");
+    let gone = route(&old_only);
+    old_only.stop().await;
+    // Unreachable: refused without --force, allowed with it.
+    match gate_by_relay(&c, &gone, new.fingerprint(), Options::default()).await {
+        Err(e @ RotationError::RelayLags { .. }) => {
+            assert!(e.to_string().contains("could not be asked"), "{e}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        gate_by_relay(&c, &gone, new.fingerprint(), forced)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    r.agent.stop().await;
+}
+
+/// [6.4-E] C87: a relay at its limit says `relay.busy`, and the Hub names
+/// it as busy, not as a certificate turned away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_relay_is_reported_as_busy() {
+    let r = rig().await;
+    let relay = relay(&r, r.agent.local_addr(), |c| c.max_connections = 1).await;
+    let held = AgentLink::connect(params(&r.authority, Some(route(&relay))))
+        .await
+        .unwrap();
+    let e = AgentLink::connect(params(&r.authority, Some(route(&relay))))
+        .await
+        .err()
+        .expect("refused");
+    let text = e.to_string();
+    assert!(
+        text.contains("relay is busy")
+            && text.contains("relay.busy")
+            && !text.contains("certificate"),
+        "{text}"
+    );
+    drop(held);
+    relay.stop().await;
+    r.agent.stop().await;
+}
+
+/// [6.4-E] C87: 32 connections opened at once through one relay (a mass
+/// reconnect of the Hub, all from its one address) all open, and the Hub
+/// opens no more than `RELAY_DIALS` of them at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thirty_two_links_at_once_through_one_relay_all_come_up() {
+    use openseat_exec::remote::relay::{RELAY_DIALS, dial_turn, open_through};
+    let r = rig().await;
+    let relay = relay(&r, r.agent.local_addr(), |_| {}).await;
+    assert_eq!(RELAY_DIALS, 16);
+    let identity = Arc::new(
+        r.authority
+            .issue(&HubCertSpec {
+                member: MEMBER.to_owned(),
+                installation: INSTALLATION.to_owned(),
+                life: Duration::from_secs(3600),
+            })
+            .unwrap(),
+    );
+    let route = route(&relay);
+    let busy = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let mut tasks = Vec::new();
+    for _ in 0..32 {
+        let (identity, route) = (identity.clone(), route.clone());
+        let (busy, most) = (busy.clone(), most.clone());
+        tasks.push(tokio::spawn(async move {
+            let _turn = dial_turn().await;
+            let now = busy.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            let got = open_through(
+                &route,
+                &identity,
+                POD.parse().unwrap(),
+                INSTANCE,
+                Duration::from_secs(3),
+            )
+            .await;
+            busy.fetch_sub(1, Ordering::SeqCst);
+            got.ok().map(|(channel, _)| channel)
+        }));
+    }
+    let mut held = Vec::new();
+    for t in tasks {
+        if let Some(c) = t.await.unwrap() {
+            held.push(c);
+        }
+    }
+    assert_eq!(held.len(), 32);
+    assert!(most.load(Ordering::SeqCst) <= RELAY_DIALS);
+    drop(held);
+    relay.stop().await;
+    r.agent.stop().await;
+}
+
+/// [6.4-E] C87: `check` takes a refusal by the relay's own target checks as
+/// what it must be, and nothing else: a refusal that is not one of them
+/// (`relay.unreachable`) and an `opened` are problems, as is a relay that
+/// cannot be asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn check_takes_only_the_relays_own_target_refusals_as_what_it_must_be() {
+    use openseat_exec::kubernetes::check::{Verdict, judge_refusal};
+    let r = rig().await;
+    let live = relay(&r, r.agent.local_addr(), |_| {}).await;
+    let ask = RelayAsk::new(creds(&r.authority), route(&live));
+    // Loopback: refused by the address class, as it must be.
+    let v = judge_refusal(
+        "loopback",
+        "127.0.0.1:7443",
+        ask.ask("127.0.0.1:7443", "check").await,
+    );
+    assert!(
+        matches!(&v, Verdict::Shown(t) if t.contains("relay.address_class")),
+        "{v:?}"
+    );
+    // A node's address: refused as service or node.
+    let v = judge_refusal(
+        "a node",
+        "192.0.2.9:7443",
+        ask.ask("192.0.2.9:7443", "check").await,
+    );
+    assert!(
+        matches!(&v, Verdict::Shown(t) if t.contains("relay.service_or_node")),
+        "{v:?}"
+    );
+    // An address outside the pod ranges and a port that is not the agent's.
+    let v = judge_refusal(
+        "outside",
+        "203.0.113.9:7443",
+        ask.ask("203.0.113.9:7443", "check").await,
+    );
+    assert!(
+        matches!(&v, Verdict::Shown(t) if t.contains("relay.outside_pod_ranges")),
+        "{v:?}"
+    );
+    let v = judge_refusal(
+        "a port",
+        "10.42.3.4:22",
+        ask.ask("10.42.3.4:22", "check").await,
+    );
+    assert!(
+        matches!(&v, Verdict::Shown(t) if t.contains("relay.port")),
+        "{v:?}"
+    );
+    // The agent's address is opened: a problem.
+    let v = judge_refusal("loopback", POD, ask.ask(POD, "check").await);
+    assert!(
+        matches!(&v, Verdict::Problem(t) if t.contains("OPENED")),
+        "{v:?}"
+    );
+    live.stop().await;
+    // A pod in the ranges that nothing answers: `relay.unreachable` is the
+    // relay saying it did not judge, a problem.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = closed.local_addr().unwrap();
+    drop(closed);
+    let unreachable = relay(&r, dead, |_| {}).await;
+    let ask = RelayAsk::new(creds(&r.authority), route(&unreachable));
+    let v = judge_refusal("loopback", POD, ask.ask(POD, "check").await);
+    assert!(
+        matches!(&v, Verdict::Problem(t) if t.contains("relay.unreachable") && t.contains("did not judge")),
+        "{v:?}"
+    );
+    unreachable.stop().await;
+    let v = judge_refusal("loopback", POD, ask.ask(POD, "check").await);
+    assert!(
+        matches!(&v, Verdict::Problem(t) if t.contains("could not be asked")),
+        "{v:?}"
+    );
     r.agent.stop().await;
 }

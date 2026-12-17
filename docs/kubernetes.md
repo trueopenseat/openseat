@@ -1998,8 +1998,9 @@ What a relay does, and nothing else:
   signed by an authority of `outside.relay.hubAuthorities`, for
   `clientAuth`, of this installation (`outside.installation`), not older
   than seven days. It has the agent's limits on connections that have not
-  finished their handshake (16, and 4 from one address; the oldest is
-  closed to make room).
+  finished their handshake: 512 in all and 256 from one source (not the
+  agent's 16 and 4: every link of the Hub comes from its one address); the
+  oldest is closed to make room.
 - The Hub sends one request on the connection: `open` an address and port
   with an instance id. The relay refuses a port other than the agent's, an
   address that is loopback, link-local, unspecified, multicast or
@@ -2012,7 +2013,8 @@ What a relay does, and nothing else:
   authorities it holds, and copies bytes both ways until either side ends.
   One TCP connection is one link. It logs one line per connection (the
   Hub's address, the pod, the instance, the bytes each way and why it
-  ended).
+  ended). A frame `list` instead of `open` returns the authorities it
+  holds and opens nothing; `rotate-keys` uses it.
 
 The Hub's TLS with the agent runs **inside** those bytes: the Hub checks
 the agent's certificate, its pin and its binding of the one-time value
@@ -2074,13 +2076,39 @@ Things to know:
   that proxies the connection shows the relay its own address; then name
   that address in `outside.hubAddresses`, and know that the rule no longer
   selects the Hub (the Hub's certificate is what the relay accepts).
-- **Replacing a relay replica ends the links through it.** A rolling update
-  ends the WebSocket of each link through the replica being replaced; the
-  Hub reconnects on its own and the other replica serves meanwhile.
+- **Replacing a relay replica ends the links through it.** Each link is one
+  TLS connection over TCP; a rolling update ends those through the replica
+  being replaced, and the Hub reconnects on its own. A mass reconnect is
+  queued at the Hub (16 connections to the relay are opened at a time) and
+  the relay holds up to 256 handshakes pending from one source and 512 in
+  all (`--max-pending-per-source`, `--max-pending`), since every link comes
+  from the Hub's one address. A relay that holds as many connections as it
+  takes answers `relay.busy`, which the Hub reports as busy.
+- **The Hub names one address, and a NodePort has no failover.** With
+  `externalTrafficPolicy: Local` a node answers only when a relay pod runs
+  on it, so with a `NodePort` Service the second replica is no failover for
+  a `relay_address` that is one node. Use `service.type: LoadBalancer`
+  (which sends to the nodes that have a replica), or keep a replica on the
+  node the Hub targets:
+
+  ```yaml
+  outside:
+    relay:
+      nodeSelector:
+        kubernetes.io/hostname: node-1   # the node of relay_address
+  ```
+
+  `outside.relay.affinity` takes a full `affinity`, and
+  `outside.relay.imagePullSecrets` the names of Secrets in the Hub's
+  namespace to pull the agent's image with.
+- **At most four authorities** in `outside.relay.hubAuthorities` (the most
+  the Hub keeps); the chart refuses more and the relay does not start
+  with them.
 - **Rotating the agents' authority** (`rotate-keys --agent-authority`): the
-  relay lists the authorities it was started with. Step 2 is held back with
-  an error that names `outside.relay.hubAuthorities` while the relay does
-  not list the new authority; add the new certificate to the value, upgrade
+  relay lists the authorities it was started with. Step 2 asks the relay for its list
+  (no pod is opened, so no instance is needed) and is held back with an
+  error that names `outside.relay.hubAuthorities` while the relay does not
+  list the new authority or cannot be asked; add the new certificate to the value, upgrade
   the release, and run step 2 again. `--force` goes on regardless, saying so
   in the output. The list is advisory (the relay is not authenticated), so
   it is a check against forgetting, not a protection.
@@ -2092,8 +2120,11 @@ Things to know:
 From outside with `agent_route = "relay"`, the section "the Hub outside the
 cluster" shows the relay's address and says the Hub's TLS with each agent
 is end to end. It asks the relay to open, and expects it to refuse, `127.0.0.1`,
-the API server's address and the name service's address on the agent's port
-(an answer of `opened` is a problem). The check pods are reached through the
+the API server's address and the name service's address on the agent's port.
+Only a refusal by the relay's own target checks (`relay.address_class`,
+`relay.service_or_node`, `relay.outside_pod_ranges`, `relay.port`) is as it
+must be; `opened`, or any other refusal (`relay.unreachable`, `relay.busy`),
+is a problem. The check pods are reached through the
 relay: where a pod cannot be reached through it, that is a problem. The
 source address the relay's rule sees on a load balancer cannot be seen from
 the Hub and is said as not verified.

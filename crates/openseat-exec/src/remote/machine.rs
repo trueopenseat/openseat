@@ -905,15 +905,11 @@ impl Remote {
     }
 
     /// With `agent_route = "relay"` (C87): the fingerprints of the
-    /// authorities the relay says it holds, asked by an `open` of `pod`,
-    /// the connection ended at once. `None` for the direct route. The list
+    /// authorities the relay says it holds, asked by a `list` frame. `None` for the direct route. The list
     /// is the relay's own word, which the Hub does not authenticate.
-    pub async fn relay_authorities(
-        &self,
-        pod: SocketAddr,
-    ) -> Option<std::result::Result<Vec<String>, String>> {
+    pub async fn relay_authorities(&self) -> Option<std::result::Result<Vec<String>, String>> {
         let route = self.sh.cfg.route.clone()?;
-        Some(super::relay::authorities_of(&self.sh.creds, &route, pod).await)
+        Some(super::relay::authorities_of(&self.sh.creds, &route).await)
     }
 
     /// Who judges the holders, this process's own member among them.

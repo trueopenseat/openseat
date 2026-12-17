@@ -413,6 +413,14 @@ initContainers:
 {{- if not (contains "-----BEGIN CERTIFICATE-----" (toString $o.relay.hubAuthorities)) -}}
 {{- fail "outside.relay.hubAuthorities is required with outside.route: relay: the certificates of the Hub's authorities, in PEM (openseat-hub kubernetes outside-values prints them)" -}}
 {{- end -}}
+{{- if gt (len (regexFindAll "-----BEGIN CERTIFICATE-----" (toString $o.relay.hubAuthorities) -1)) 4 -}}
+{{- fail "outside.relay.hubAuthorities holds more than four certificates: the Hub keeps at most four authorities, and the relay refuses to start with more" -}}
+{{- end -}}
+{{- range $n := $o.relay.imagePullSecrets -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" (toString $n)) -}}
+{{- fail (printf "outside.relay.imagePullSecrets: %q is not a name the cluster accepts (DNS-1123)" (toString $n)) -}}
+{{- end -}}
+{{- end -}}
 {{- if lt (int $o.relay.replicas) 1 -}}
 {{- fail "outside.relay.replicas must be at least 1 (2 is the default: one may be replaced while the other serves)" -}}
 {{- end -}}
@@ -427,7 +435,7 @@ initContainers:
 {{- fail (printf "outside.%s is required with outside.route: relay: the cluster's ranges (each an address or a CIDR); the relay refuses what it does not know" $k) -}}
 {{- end -}}
 {{- range $a := $l -}}
-{{- $e := include "openseat.hubAddressError" $a -}}
+{{- $e := include "openseat.hubAddressError" $a | replace "name the Hub's own addresses" "name the cluster's own range" -}}
 {{- if $e -}}{{- fail (printf "outside.%s: %s" $k $e) -}}{{- end -}}
 {{- end -}}
 {{- end -}}

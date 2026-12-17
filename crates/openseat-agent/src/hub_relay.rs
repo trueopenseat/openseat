@@ -16,9 +16,11 @@
 //!     started with, within its validity, with `clientAuth`, naming its
 //!     installation: the Hub's member certificate of §4, judged by the
 //!     agent's own [`HubVerifier`]. Nothing else gets a byte.
-//! *   **Before the handshake**: the agent's limits (`max_preauth`,
-//!     `max_preauth_per_ip`, the handshake time-out) through the same
-//!     [`Preauth`] pool.
+//! *   **Before the handshake**: the agent's [`Preauth`] pool and handshake
+//!     time-out, with limits of the relay's own (`max_preauth`,
+//!     `max_preauth_per_ip`): every link of the Hub comes from the Hub's
+//!     one address, so the agent's 4 per source would make a Hub's
+//!     concurrent reconnects evict each other.
 //! *   **Where it may connect**: in its own code, an IP address inside the
 //!     pod ranges on the agent's port, and no loopback, link-local,
 //!     unspecified, multicast or broadcast address and nothing in the
@@ -274,6 +276,17 @@ pub fn check_target(
 
 // ---------------------------------------------------------------- config
 
+/// Handshakes the relay lets wait at once, and from one source. Not the
+/// agent's 16 and 4: every link of the Hub comes from the Hub's one
+/// address (the network rule admits no other), so a source cap that low
+/// would make a Hub's concurrent reconnects evict each other. A certificate
+/// the relay does not accept is still shown the door at the first frame.
+pub const DEFAULT_MAX_PENDING: usize = 512;
+pub const DEFAULT_MAX_PENDING_PER_SOURCE: usize = 256;
+/// The most authorities a relay is started with (the Hub keeps at most
+/// four).
+pub const MAX_AUTHORITIES: usize = 4;
+
 /// What the relay is started with.
 #[derive(Clone)]
 pub struct RelayConfig {
@@ -332,8 +345,8 @@ impl RelayConfig {
             agent_port: AGENT_PORT,
             ranges,
             handshake_timeout: Duration::from_secs(3),
-            max_preauth: 16,
-            max_preauth_per_ip: 4,
+            max_preauth: DEFAULT_MAX_PENDING,
+            max_preauth_per_ip: DEFAULT_MAX_PENDING_PER_SOURCE,
             open_timeout: Duration::from_secs(10),
             connect_timeout: Duration::from_secs(5),
             max_connections: 4096,
@@ -363,6 +376,12 @@ impl RelayConfig {
         let authorities = split_pem(&read("authorities.pem")?);
         if authorities.is_empty() {
             return Err("`authorities.pem` holds no certificate".to_owned());
+        }
+        if authorities.len() > MAX_AUTHORITIES {
+            return Err(format!(
+                "`authorities.pem` holds {} certificates: at most {MAX_AUTHORITIES} authorities",
+                authorities.len()
+            ));
         }
         let ranges_of = |name: &str| -> Result<Vec<Cidr>, String> {
             let list = parse_ranges(&read(name)?).map_err(|e| format!("`{name}`: {e}"))?;
@@ -627,13 +646,26 @@ async fn serve(
         },
     };
     drop(pre);
+    let (mut rd, mut wr) = tokio::io::split(tls);
     let Ok(_permit) = admitted.try_acquire_owned() else {
+        (cfg.log)(format!(
+            "openseat-relay: at={} peer={} instance=- to=- refused={} in=0 out=0",
+            now_secs(),
+            peer.ip(),
+            code::BUSY
+        ));
+        refuse(
+            &sh,
+            &mut wr,
+            code::BUSY,
+            "the relay holds as many connections as it takes",
+        )
+        .await;
         return;
     };
     // TLS 1.3 completes on the client's side before the certificate is
-    // judged: nothing is read or written here before the first frame, and
-    // a certificate that fails ends the connection at that read.
-    let (mut rd, mut wr) = tokio::io::split(tls);
+    // judged: nothing is read here before the first frame, and a
+    // certificate that fails ends the connection at that read.
     let frame = tokio::select! {
         _ = sh.shutdown.cancelled() => return,
         m = tokio::time::timeout(cfg.open_timeout, proto::read_msg_max(&mut rd, MAX_OPEN_FRAME)) => match m {
@@ -641,6 +673,20 @@ async fn serve(
             _ => return,
         },
     };
+    if frame.get("type").and_then(Value::as_str) == Some("list") {
+        // The authorities it holds, with no pod opened: what `rotate-keys`
+        // asks before step 2.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            proto::write_msg(
+                &mut wr,
+                &json!({"type": "listed", "authorities": sh.trust.fingerprints()}),
+            ),
+        )
+        .await;
+        let _ = wr.shutdown().await;
+        return;
+    }
     let started = tokio::time::Instant::now();
     let instance = log_safe(frame.get("instance").and_then(Value::as_str).unwrap_or("-"));
     let to = match (
@@ -865,6 +911,54 @@ where
     }
 }
 
+/// Sends one `list` frame and reads the fingerprints of the authorities the
+/// relay holds: no pod is opened. The list is the relay's own word.
+pub async fn ask_list<S>(s: &mut S, within: Duration) -> Result<Vec<String>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let exchange = async {
+        proto::write_msg(s, &json!({"type": "list"})).await?;
+        proto::read_msg_max(s, MAX_ANSWER_FRAME)
+            .await
+            .map(|(m, _)| m)
+    };
+    let answer = match tokio::time::timeout(within, exchange).await {
+        Err(_) => return Err("the relay did not answer in time".to_owned()),
+        Ok(Err(ProtoError::Eof)) => return Err("the relay closed the connection".to_owned()),
+        Ok(Err(e)) => return Err(e.to_string()),
+        Ok(Ok(m)) => m,
+    };
+    match answer.get("type").and_then(Value::as_str) {
+        Some("listed") => Ok(answer
+            .get("authorities")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter_map(Value::as_str)
+                    .take(16)
+                    .map(|f| f.chars().take(128).collect())
+                    .collect()
+            })
+            .unwrap_or_default()),
+        Some("refused") => Err(format!(
+            "it refused to list: {}",
+            answer
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+        )),
+        other => Err(format!(
+            "the relay's answer is {:?}, not `listed`",
+            other.map(|t| t.chars().take(32).collect::<String>())
+        )),
+    }
+}
+
 /// Accepts any certificate of the relay, and checks the handshake's
 /// signature with it: the Hub does not authenticate the relay (Q119). What
 /// the relay cannot do for want of that is in the module's words.
@@ -949,50 +1043,102 @@ pub fn is_relay_request(words: &[std::ffi::OsString]) -> bool {
     words.first().is_some_and(|w| w == "relay")
 }
 
+/// The relay's command line, as `run` takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Args {
+    pub dir: PathBuf,
+    pub listen: SocketAddr,
+    pub agent_port: u16,
+    pub max_pending: usize,
+    pub max_pending_per_source: usize,
+}
+
+/// Reads `relay --config-dir <dir> [--listen <address:port>]
+/// [--agent-port <port>] [--max-pending <n>] [--max-pending-per-source <n>]`.
+/// A value is the next word or follows an `=` in the same word
+/// (`--listen=0.0.0.0:7444`, as the chart renders it).
+pub fn parse_args(words: &[std::ffi::OsString]) -> Result<Args, String> {
+    let mut dir: Option<PathBuf> = None;
+    let mut listen = SocketAddr::from(([0, 0, 0, 0], RELAY_PORT));
+    let mut agent_port = AGENT_PORT;
+    let mut max_pending = DEFAULT_MAX_PENDING;
+    let mut per_source = DEFAULT_MAX_PENDING_PER_SOURCE;
+    let usage = "usage: openseat-agent relay --config-dir <dir> [--listen <address:port>] \
+                 [--agent-port <port>] [--max-pending <n>] [--max-pending-per-source <n>]";
+    let mut it = words.iter().skip(1).cloned();
+    while let Some(w) = it.next() {
+        let Some(text) = w.to_str() else {
+            return Err(usage.to_owned());
+        };
+        let (flag, inline) = match text.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_owned())),
+            None => (text, None),
+        };
+        let mut value = |what: &str| -> Result<String, String> {
+            inline
+                .clone()
+                .or_else(|| it.next().and_then(|v| v.to_str().map(str::to_owned)))
+                .ok_or_else(|| format!("{flag} takes {what}"))
+        };
+        match flag {
+            "--config-dir" => dir = Some(PathBuf::from(value("a directory")?)),
+            "--listen" => {
+                listen = value("an address and a port")?
+                    .parse()
+                    .map_err(|_| "--listen takes an address and a port".to_owned())?;
+            }
+            "--agent-port" => {
+                agent_port = value("a port")?
+                    .parse()
+                    .map_err(|_| "--agent-port takes a port".to_owned())?;
+            }
+            "--max-pending" => {
+                max_pending = value("a number")?
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| "--max-pending takes a number above 0".to_owned())?;
+            }
+            "--max-pending-per-source" => {
+                per_source = value("a number")?
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| "--max-pending-per-source takes a number above 0".to_owned())?;
+            }
+            _ => return Err(usage.to_owned()),
+        }
+    }
+    let dir = dir.ok_or_else(|| "--config-dir is required".to_owned())?;
+    Ok(Args {
+        dir,
+        listen,
+        agent_port,
+        max_pending,
+        max_pending_per_source: per_source,
+    })
+}
+
 /// `openseat-agent relay --config-dir <dir> [--listen <address>] [--agent-port <port>]`:
 /// the relay's process. Runs until a signal. Returns the exit status.
 pub async fn run(words: &[std::ffi::OsString]) -> u8 {
-    let mut dir: Option<PathBuf> = None;
-    let mut listen = SocketAddr::from(([0, 0, 0, 0], RELAY_PORT));
-    let mut port = AGENT_PORT;
-    let mut it = words.iter().skip(1).cloned();
-    while let Some(w) = it.next() {
-        match w.to_str() {
-            Some("--config-dir") => dir = it.next().map(PathBuf::from),
-            Some("--listen") => match it.next().and_then(|v| v.to_str()?.parse().ok()) {
-                Some(a) => listen = a,
-                None => {
-                    eprintln!("openseat-relay: --listen takes an address and a port");
-                    return 2;
-                }
-            },
-            Some("--agent-port") => match it.next().and_then(|v| v.to_str()?.parse().ok()) {
-                Some(p) => port = p,
-                None => {
-                    eprintln!("openseat-relay: --agent-port takes a port");
-                    return 2;
-                }
-            },
-            _ => {
-                eprintln!(
-                    "openseat-relay: usage: openseat-agent relay --config-dir <dir> \
-                     [--listen <address:port>] [--agent-port <port>]"
-                );
-                return 2;
-            }
+    let args = match parse_args(words) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("openseat-relay: {e}");
+            return 2;
         }
-    }
-    let Some(dir) = dir else {
-        eprintln!("openseat-relay: --config-dir is required");
-        return 2;
     };
-    let cfg = match RelayConfig::from_dir(&dir, listen, port) {
+    let (dir, listen, port) = (args.dir, args.listen, args.agent_port);
+    let mut cfg = match RelayConfig::from_dir(&dir, listen, port) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("openseat-relay: cannot start: {e}");
             return 1;
         }
     };
+    cfg.max_preauth = args.max_pending;
+    cfg.max_preauth_per_ip = args.max_pending_per_source;
     let relay = match start(cfg).await {
         Ok(r) => r,
         Err(e) => {

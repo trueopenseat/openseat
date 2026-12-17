@@ -248,6 +248,19 @@ pub fn judge_relay_list(
     })
 }
 
+/// Step 2 and the relay (C87), for `rotate-keys` and for the running
+/// machine alike: asks the relay for its list of authorities (a `list`
+/// frame: no pod, so no instance is needed) and judges it. A relay that
+/// cannot be asked refuses the step as a lagging one does, unless forced.
+pub async fn gate_by_relay(
+    creds: &super::authority::HubCredentials,
+    route: &super::relay::RelayRoute,
+    new: &str,
+    opts: Options,
+) -> Result<Option<String>, RotationError> {
+    judge_relay_list(super::relay::authorities_of(creds, route).await, new, opts)
+}
+
 /// The steps on a running machine.
 pub struct Rotation<'a> {
     pub remote: &'a Remote,
@@ -398,7 +411,7 @@ impl Rotation<'_> {
         }
         // C87: through the relay, the relay must carry connections of the
         // certificates the new authority issues. Advisory.
-        let relay_note = self.relay_lists(&new, &rows, opts).await?;
+        let relay_note = self.relay_lists(&new, opts).await?;
         let next = set.signing_with(&new).ok_or_else(|| {
             RotationError::NotAllowed("the new authority is not in the set".into())
         })?;
@@ -412,26 +425,15 @@ impl Rotation<'_> {
         })
     }
 
-    /// With `agent_route = "relay"` (C87): asks the relay to open one of
-    /// this backend's agents and reads the authorities it says it holds.
-    /// Refused unless `new` is among them or `opts.force`. The list is the
-    /// relay's own word and proves nothing: a connection it admits under an
-    /// old authority still meets an agent that refuses it after step 3. A
-    /// direct route, or no instance to open, asks nothing.
-    async fn relay_lists(
-        &self,
-        new: &str,
-        rows: &[RemoteInstance],
-        opts: Options,
-    ) -> Result<Option<String>, RotationError> {
-        let Some(pod) = rows
-            .iter()
-            .filter(|r| r.state != RemoteState::Closed && self.mine(r))
-            .find_map(|r| r.address.as_deref().and_then(|a| a.parse().ok()))
-        else {
-            return Ok(None);
-        };
-        match self.remote.relay_authorities(pod).await {
+    /// With `agent_route = "relay"` (C87): asks the relay, by a `list`
+    /// frame, which authorities it holds. Refused unless `new` is among
+    /// them or `opts.force`; a relay that cannot be asked refuses the step
+    /// as well. The list is the relay's own word and proves nothing: a
+    /// connection it admits under an old authority still meets an agent
+    /// that refuses it after step 3. A direct route asks nothing; no
+    /// instance is needed.
+    async fn relay_lists(&self, new: &str, opts: Options) -> Result<Option<String>, RotationError> {
+        match self.remote.relay_authorities().await {
             None => Ok(None),
             Some(listed) => judge_relay_list(listed, new, opts),
         }
