@@ -45,6 +45,9 @@ spec:
   resources:
     requests:
       storage: {{ .Values.storage.size }}
+{{- /* A Hub outside the cluster mounts the export itself on its host: no
+volume or claim is made for it (C93). */}}
+{{- if not .Values.outside.enabled }}
 ---
 apiVersion: v1
 kind: PersistentVolume
@@ -84,4 +87,5 @@ spec:
   resources:
     requests:
       storage: {{ .Values.storage.size }}
+{{- end }}
 {{- end }}

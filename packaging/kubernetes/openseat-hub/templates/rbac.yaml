@@ -12,11 +12,13 @@
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ include "openseat.fullname" . }}
+  name: {{ include "openseat.hubAccount" . }}
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "openseat.labels" . | nindent 4 }}
-automountServiceAccountToken: true
+# A Hub outside the cluster has no pod to mount a token in: its token is
+# made by the operator and kept in the Hub's keys directory (C83, C93).
+automountServiceAccountToken: {{ not .Values.outside.enabled }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -61,8 +63,11 @@ roleRef:
   name: {{ include "openseat.fullname" . }}-content
 subjects:
   - kind: ServiceAccount
-    name: {{ include "openseat.fullname" . }}
+    name: {{ include "openseat.hubAccount" . }}
     namespace: {{ .Release.Namespace }}
+{{- /* A Hub outside the cluster has no pod and no claim of its own: the
+Role on its own pod and claims is not made (C93). */}}
+{{- if not .Values.outside.enabled }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -106,9 +111,13 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "openseat.fullname" . }}
     namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- $volumes := .Values.nfsGuard.sharedVolumes | default list }}
 {{- if eq .Values.storage.mode "nfs" }}
 {{- $volumes = list (include "openseat.pvContent" .) (include "openseat.pvHub" .) }}
+{{- if .Values.outside.enabled }}
+{{- $volumes = list (include "openseat.pvContent" .) }}
+{{- end }}
 {{- end }}
 {{- if $volumes }}
 ---
@@ -142,6 +151,6 @@ roleRef:
   name: {{ include "openseat.fullname" . }}-{{ .Release.Namespace }}-volumes
 subjects:
   - kind: ServiceAccount
-    name: {{ include "openseat.fullname" . }}
+    name: {{ include "openseat.hubAccount" . }}
     namespace: {{ .Release.Namespace }}
 {{- end }}
