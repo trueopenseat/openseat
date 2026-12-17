@@ -434,7 +434,7 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
             return Err(Error::new(
                 ErrorCode::PlanToolUnavailable,
                 format!(
-                    "the content type `{}` needs the tool `{name}`, which this server does                      not list any more. The operator adds it under `[[tools.installed]]`",
+                    "the content type `{}` needs the tool `{name}`, which this server does not list any more. The operator adds it under `[[tools.installed]]`",
                     inputs.content_type
                 ),
             ));

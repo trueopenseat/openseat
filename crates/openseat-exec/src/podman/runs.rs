@@ -1811,7 +1811,7 @@ impl PodmanBackend {
                 Ok(found) => {
                     let st = &found.state;
                     said.push(format!(
-                        "podman: status {:?}, StartedAt {:?}, FinishedAt {:?}, ExitCode {:?},                          OOMKilled {:?}, ran {:?}",
+                        "podman: status {:?}, StartedAt {:?}, FinishedAt {:?}, ExitCode {:?}, OOMKilled {:?}, ran {:?}",
                         st.status,
                         st.started_at,
                         st.finished_at,

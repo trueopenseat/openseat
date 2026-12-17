@@ -19,7 +19,9 @@ pub const COMMAND_NODE: &str = "command";
 
 /// Variables of the Hub's own environment that builds get too: what an
 /// operator sets on the service at a site whose network inspects TLS.
-/// Nothing of a space is among them.
+/// Nothing of a space is among them. `SSL_CERT_FILE` is a path on the Hub's
+/// own machine, so it is passed only to builds that run there: a build pod
+/// on Kubernetes does not have that file (see [`build_env_from`]).
 const BUILD_ENV_FROM_HUB: &[&str] = &["SSL_CERT_FILE", "UV_NATIVE_TLS", "UV_SYSTEM_CERTS"];
 
 /// Reads and checks the configuration file. The message names the file and
@@ -421,6 +423,22 @@ pub fn deploy_config_for(config: &HubConfig, node: &str) -> DeployConfig {
     deploy
 }
 
+/// The Hub's variables that a build of this backend kind gets, as read by
+/// `lookup`. On Kubernetes the build runs in a pod of its own, where a path
+/// of the Hub's machine (`SSL_CERT_FILE`) names nothing or the wrong file,
+/// so only the switches are passed.
+fn build_env_from(
+    kind: &openseat_types::config::BackendKind,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> std::collections::BTreeMap<String, String> {
+    let pod = kind.builds_away_from_the_hub();
+    BUILD_ENV_FROM_HUB
+        .iter()
+        .filter(|name| !(pod && **name == "SSL_CERT_FILE"))
+        .filter_map(|name| Some(((*name).to_owned(), lookup(name)?)))
+        .collect()
+}
+
 pub fn build_settings(config: &HubConfig) -> BuildSettings {
     let interpreters = |list: &[openseat_types::config::Interpreter]| {
         list.iter()
@@ -448,10 +466,9 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
         timeout: config.builds.timeout.as_std(),
         max_concurrent: config.builds.concurrent as usize,
         backend: backend.to_owned(),
-        extra_env: BUILD_ENV_FROM_HUB
-            .iter()
-            .filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)))
-            .collect(),
+        extra_env: build_env_from(&config.default_backend().kind, |name| {
+            std::env::var(name).ok()
+        }),
         // Every environment gets the launch scripts of its language as it is built:
         // an environment is shared by its lockfile, whatever type the
         // space that built it has.
@@ -726,6 +743,24 @@ mod tests {
         .unwrap();
         assert_eq!(layout(&c), Layout::new("/tmp/x", "/tmp/x/run"));
         assert_eq!(build_settings(&c).backend, "process");
+    }
+
+    #[test]
+    fn a_build_pod_does_not_get_the_hubs_certificate_file() {
+        use openseat_types::config::BackendKind;
+        let hub = |name: &str| match name {
+            "SSL_CERT_FILE" => Some("/etc/hub/ca.pem".to_owned()),
+            "UV_SYSTEM_CERTS" => Some("1".to_owned()),
+            _ => None,
+        };
+        let pod = build_env_from(&BackendKind::Kubernetes, hub);
+        assert!(!pod.contains_key("SSL_CERT_FILE"), "{pod:?}");
+        assert_eq!(pod.get("UV_SYSTEM_CERTS").map(String::as_str), Some("1"));
+        let host = build_env_from(&BackendKind::Systemd, hub);
+        assert_eq!(
+            host.get("SSL_CERT_FILE").map(String::as_str),
+            Some("/etc/hub/ca.pem")
+        );
     }
 
     #[test]

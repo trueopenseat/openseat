@@ -238,7 +238,7 @@ pub async fn attach_noting(
         let Some(state) = body.state.as_deref() else {
             return Err(Error::new(
                 ErrorCode::RequestInvalid,
-                "Attaching an integration as the owner's carries `state`: the `current_state`                  of `owner_approval` in `GET /api/v1/spaces/{name}`, the state you saw.",
+                "Attaching an integration as the owner's carries `state`: the `current_state` of `owner_approval` in `GET /api/v1/spaces/{name}`, the state you saw.",
             )
             .into());
         };
