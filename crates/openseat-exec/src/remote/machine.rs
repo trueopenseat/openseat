@@ -1636,9 +1636,9 @@ impl Shared {
         let Some(next) = above else {
             let detail = match highest {
                 Some(h) => format!(
-                    "the agent has seen epoch {h}, which no holder of its row had and                      which is beyond any this Hub may take"
+                    "the agent has seen epoch {h}, which no holder of its row had and which is beyond any this Hub may take"
                 ),
-                None => "the agent has seen a higher epoch than its row's holder has,                          and does not say which"
+                None => "the agent has seen a higher epoch than its row's holder has, and does not say which"
                     .to_owned(),
             };
             self.fail(&fresh, &why(reason::EPOCH_AHEAD, detail)).await;
