@@ -714,7 +714,8 @@ chart's name for the release (the StatefulSet's name):
         runAsNonRoot: true
         runAsUser: 10001        # hub.runAsUser
         runAsGroup: 10001       # hub.runAsGroup
-        fsGroup: 99000          # content.volumeGroup
+        fsGroup: 99000          # content.volumeGroup, as the Hub's pod
+        fsGroupChangePolicy: OnRootMismatch  # never re-mode the keys
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: copy

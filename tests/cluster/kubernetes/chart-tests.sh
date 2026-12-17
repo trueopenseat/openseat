@@ -1199,6 +1199,9 @@ out_port=7443
 # addresses are the pods' own, and are known before the install; where the
 # cluster makes no listener, or gives an IPv6 address, the traffic cases are
 # skipped and the install is of the documentation addresses only.
+# The cases need a network plug-in that matches a pod's own address in an
+# ipBlock (Calico and kube-router do; Cilium by default does not, and there
+# they fail rather than pass).
 out_probe_pod() { # NAME : a pod that answers its name on the agent's port
     kc apply -f - >/dev/null 2>&1 <<EOF
 apiVersion: v1
