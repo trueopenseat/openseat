@@ -40,6 +40,9 @@
 //!   clock (C36).
 //! * [`traefik`] (piece 6.3-C): the value of Traefik's sticky cookie for
 //!   a Hub replica, computed from its pod address (C63).
+//! * [`kubeconfig`] (piece 6.4-I): the kubeconfig of a Hub outside the
+//!   cluster (C98): its context, its authority and its credential, a
+//!   credential plug-in run with a time-out and its answer kept.
 //! * [`uids`]: the user ids of `build_uids` (C18), claimed by builds,
 //!   probe pods and check pods alike in one store on the volume.
 
@@ -52,6 +55,7 @@ pub mod deadline;
 pub mod files;
 pub mod images;
 pub mod kind;
+pub mod kubeconfig;
 pub mod mapping;
 pub mod pod;
 pub mod probes;

@@ -1,0 +1,30 @@
+apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority-data: @CA_DATA@
+    server: @SERVER@
+  name: hub-outside-cluster
+- cluster:
+    certificate-authority-data: @CA_DATA@
+    server: @OTHER_SERVER@
+  name: other-cluster
+contexts:
+- context:
+    cluster: hub-outside-cluster
+    namespace: openseat-content
+    user: openseat-hub
+  name: hub-outside
+- context:
+    cluster: other-cluster
+    user: other-user
+  name: other
+current-context: hub-outside
+kind: Config
+preferences: {}
+users:
+- name: openseat-hub
+  user:
+    token: @TOKEN@
+- name: other-user
+  user:
+    token: other-token

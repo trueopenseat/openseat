@@ -21,6 +21,9 @@ pub struct Asked {
     pub body: Vec<u8>,
     /// The connection it came on, counted from 0.
     pub connection: usize,
+    /// The client certificate the connection was opened with (DER), if
+    /// any.
+    pub client_cert: Option<Vec<u8>>,
 }
 
 impl Asked {
@@ -137,10 +140,16 @@ impl Api {
                         Some(config) => {
                             let acceptor = tokio_rustls::TlsAcceptor::from(config);
                             if let Ok(stream) = acceptor.accept(stream).await {
-                                serve(stream, number, script, seen).await;
+                                let client = stream
+                                    .get_ref()
+                                    .1
+                                    .peer_certificates()
+                                    .and_then(|c| c.first())
+                                    .map(|c| c.to_vec());
+                                serve(stream, number, client, script, seen).await;
                             }
                         }
-                        None => serve(stream, number, script, seen).await,
+                        None => serve(stream, number, None, script, seen).await,
                     }
                 });
             }
@@ -149,7 +158,11 @@ impl Api {
     }
 }
 
-async fn read_request<S: AsyncRead + Unpin>(stream: &mut S, connection: usize) -> Option<Asked> {
+async fn read_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    connection: usize,
+    client_cert: Option<Vec<u8>>,
+) -> Option<Asked> {
     let mut buffer = Vec::new();
     let head_end = loop {
         if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -190,6 +203,7 @@ async fn read_request<S: AsyncRead + Unpin>(stream: &mut S, connection: usize) -
         headers,
         body,
         connection,
+        client_cert,
     })
 }
 
@@ -217,11 +231,12 @@ fn status_text(status: u16) -> &'static str {
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     connection: usize,
+    client_cert: Option<Vec<u8>>,
     script: Arc<Script>,
     seen: Arc<Mutex<Vec<Asked>>>,
 ) {
     loop {
-        let Some(asked) = read_request(&mut stream, connection).await else {
+        let Some(asked) = read_request(&mut stream, connection, client_cert.clone()).await else {
             return;
         };
         let before = {
