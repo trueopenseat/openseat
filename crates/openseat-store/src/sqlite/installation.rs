@@ -38,6 +38,16 @@ impl SqliteStore {
         id.ok_or_else(|| StoreError::Unavailable("the database has no installation id".to_owned()))
     }
 
+    /// Whether the database records that the installation's Hubs take
+    /// `hub.lock` (migration 38; stage 6, C94).
+    pub async fn hub_lock_recorded(&self) -> StoreResult<bool> {
+        let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM hub_lock WHERE id = 1")
+            .fetch_one(&self.readers)
+            .await
+            .map_err(map_error)?;
+        Ok(rows == 1)
+    }
+
     /// What the database at `path` says of its installation, read before
     /// anything is migrated (C56): no table and no id when there is no
     /// file. It only reads.

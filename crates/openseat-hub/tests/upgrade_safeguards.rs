@@ -12,10 +12,13 @@ mod types_dir;
 
 include!("common/safeguards_hub.rs");
 
-/// Undoes the thirty-second migration (the mark of a told end) and the
+/// Undoes the migrations from the thirty-eighth (the lock's row) down to
+/// the thirty-second (the mark of a told end), and the
 /// thirty-first (webhooks W1): the hooks and the notification go; then
 /// [`UNDO_30`].
-const UNDO_31: [&str; 24] = [
+const UNDO_31: [&str; 26] = [
+    "DROP TABLE hub_lock",
+    "DELETE FROM schema_migrations WHERE number = 38",
     "DROP INDEX remote_instances_member",
     "DROP TABLE remote_room",
     "DROP TABLE remote_capacity",

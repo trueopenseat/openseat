@@ -21,6 +21,30 @@ pub const RELEASES: &[(u32, i64)] = &[(1, 1)];
 /// serial 1, which is what the column's default says.
 pub const RECORDED_FROM: i64 = 34;
 
+/// The migrations that no binary may run beside without knowing them,
+/// however near its release: they change what every Hub of the
+/// installation must do, not only what the schema holds. Migration 38
+/// records that the installation's Hubs take `hub.lock` (stage 6, 6.4-D,
+/// C94): a Hub that does not know it takes no lock, and would be a second
+/// Hub beside one that does.
+pub const MUST_KNOW: &[i64] = &[38];
+
+/// The serial such a migration is recorded with: above any binary's own,
+/// so that every binary that does not know it refuses the database by the
+/// rule of [`too_new`], binaries that were built before this list was
+/// among them.
+pub const MUST_KNOW_SERIAL: u32 = u32::MAX;
+
+/// The serial a database records for migration `number` when it applies
+/// it: the release's ([`release_of`]), or [`MUST_KNOW_SERIAL`].
+pub fn recorded_serial(number: i64) -> u32 {
+    if MUST_KNOW.contains(&number) {
+        MUST_KNOW_SERIAL
+    } else {
+        release_of(number)
+    }
+}
+
 /// The serial of the release that added migration `number`.
 pub fn release_of(number: i64) -> u32 {
     RELEASES
@@ -44,6 +68,14 @@ pub fn too_new(unknown: &[(i64, u32)], own: u32) -> Option<(i64, u32)> {
 
 /// What a refusal says.
 pub fn refusal(applied: i64, known: i64, found: (i64, u32), own: u32) -> String {
+    if found.1 == MUST_KNOW_SERIAL {
+        return format!(
+            "the database is at schema {applied}, and this release knows schema {known}: \
+             migration {} changes what every Hub of the installation must do, and a Hub that \
+             does not know it never opens the database. Upgrade this Hub",
+            found.0
+        );
+    }
     format!(
         "the database is at schema {applied}, and this release knows schema {known}: migration \
          {} was added by release serial {}, and this release has serial {own}; a database is \
@@ -97,6 +129,24 @@ mod tests {
         assert_eq!(release_of(1), 1);
         assert_eq!(release_of(33), 1);
         assert_eq!(release_of(RECORDED_FROM), 1);
+    }
+
+    #[test]
+    fn a_migration_every_hub_must_know_is_too_new_for_any_binary_that_does_not() {
+        assert_eq!(recorded_serial(37), release_of(37));
+        assert_eq!(recorded_serial(38), MUST_KNOW_SERIAL);
+        assert_eq!(release_of(38), 1);
+        for own in [1, 2, 40, u32::MAX - 2] {
+            assert_eq!(
+                too_new(&[(38, MUST_KNOW_SERIAL)], own),
+                Some((38, MUST_KNOW_SERIAL))
+            );
+        }
+        let text = refusal(38, 37, (38, MUST_KNOW_SERIAL), 1);
+        assert!(
+            text.contains("migration 38 changes what every Hub"),
+            "{text}"
+        );
     }
 
     #[test]

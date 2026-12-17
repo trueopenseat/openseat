@@ -1210,7 +1210,7 @@ fn migration_18_is_sqlite_s_translated() {
 /// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
+const UNDO_20: &str = "DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
     DROP INDEX remote_instances_ended;
     DROP INDEX remote_instances_holder;
     DROP TABLE remote_instances;
@@ -1261,7 +1261,7 @@ const UNDO_20: &str = "DROP INDEX remote_instances_member; DROP TABLE remote_roo
 /// Undoes migrations 30 to 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
+const UNDO_18: &str = "DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
     DROP INDEX remote_instances_ended;
     DROP INDEX remote_instances_holder;
     DROP TABLE remote_instances;
@@ -1356,7 +1356,7 @@ async fn a_populated_database_at_17_takes_migration_18() {
     assert_eq!(
         applied,
         [
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
         ]
     );
     assert_eq!(
@@ -1610,6 +1610,34 @@ async fn the_upgrade_facts_read_a_nodes_table_with_another_shape() {
     );
 }
 
+/// [6.4-D] Migration 38 records that the installation's Hubs take
+/// `hub.lock`, and is recorded above every serial, so that a binary that
+/// does not know it refuses the schema (C94).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_schema_records_that_its_hubs_take_the_lock_and_no_binary_runs_beside_it_unknown() {
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    assert!(store.hub_lock_recorded().await.unwrap());
+    store.close().await;
+    let mut conn = case.admin().await;
+    let serial: i64 =
+        sqlx::query_scalar("SELECT release_serial FROM schema_migrations WHERE number = 38")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        serial,
+        i64::from(openseat_store::releases::MUST_KNOW_SERIAL)
+    );
+    sqlx::query("DELETE FROM hub_lock")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let store = case.open().await;
+    assert!(!store.hub_lock_recorded().await.unwrap());
+    store.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_schema_is_served_one_release_ahead_and_refused_two_ahead() {
     // C13: the migration of a release one ahead is unknown and does not
@@ -1639,13 +1667,19 @@ async fn a_schema_is_served_one_release_ahead_and_refused_two_ahead() {
         other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
     }
     let recorded: Vec<i64> = sqlx::query_scalar(
-        "SELECT DISTINCT release_serial FROM schema_migrations WHERE number < $1",
+        "SELECT DISTINCT release_serial FROM schema_migrations
+         WHERE number < $1 AND NOT number = ANY($2)",
     )
     .bind(newer)
+    .bind(openseat_store::releases::MUST_KNOW)
     .fetch_all(&mut conn)
     .await
     .unwrap();
-    assert_eq!(recorded, [1], "every migration so far is of serial 1");
+    assert_eq!(
+        recorded,
+        [1],
+        "every migration so far but those every binary must know is of serial 1"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1696,7 +1730,7 @@ async fn a_migration_that_cannot_get_its_lock_is_tried_again() {
     case.open().await.close().await;
     let mut admin = case.admin().await;
     sqlx::raw_sql(
-        "DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
+        "DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
          DROP INDEX remote_instances_ended;
          DROP INDEX remote_instances_holder;
          DROP TABLE remote_instances;
