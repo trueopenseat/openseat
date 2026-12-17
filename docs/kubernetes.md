@@ -1963,7 +1963,14 @@ same with its own words (`["rotate-keys"]`, `["rotate-keys",
 "--agent-authority", "1"]`, ...); it writes the keys directory, which is
 the Hub's own volume unless `hub.keys.existingSecret` is set, whose files
 are mounted read-only: with that secret, rotate the keys where the secret
-is made.
+is made. The Hub's pod holds a copy of the secret's keys, made once by its
+init container when the pod starts, so a changed secret reaches a running
+Hub only through a new pod: after the secret is changed, run
+`kubectl -n openseat rollout restart statefulset/openseat`. With several
+replicas the restart replaces one pod at a time, and until the last one
+is replaced some replicas hold the old keys and some the new: a session or
+a token signed by one may not be accepted by another in that window, so
+restart at a quiet time.
 
 **A changed configuration and a pod that does not start.** `helm upgrade`
 with a changed configuration replaces the Hub's pod. A pod that never

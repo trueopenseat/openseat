@@ -663,8 +663,9 @@ fi
 # secret as a directory of mode 3777 under `fsGroup`, whose files are
 # symbolic links of mode 0440, and the Hub trusts none of that. An init
 # container copies the keys into a directory of the Hub's user, of mode
-# 0700 with files of mode 0400, which is `server.keys_dir`; the Hub and the
-# Job of a command never mount the secret itself.
+# 0700 with files of mode 0400, which is `server.keys_dir`, mounted
+# read-only in the Hub's container; the Hub and the Job of a command never
+# mount the secret itself.
 keys_of() { # TEMPLATE: the pod's mounts, init container and keys_dir
     helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
         --set hub.keys.existingSecret=openseat-keys --set-json 'hub.command.args=["rotate-keys"]' \
@@ -673,7 +674,7 @@ keys_of() { # TEMPLATE: the pod's mounts, init container and keys_dir
              /^---/ { out(); next } { doc = doc $0 "\n" } /^kind: (Job|StatefulSet)$/ { want = 1 }
              END { out() }' |
         kc create --dry-run=client -f - \
-            -o jsonpath='{range .spec.template.spec.initContainers[*]}{.name}={range .volumeMounts[*]}{.name}:{.mountPath}:{.readOnly},{end};{end}|{range .spec.template.spec.containers[*]}{range .volumeMounts[*]}{.name}:{.mountPath},{end}{end}|{range .spec.template.spec.volumes[*]}{.name}:{.secret.secretName}{.emptyDir.medium},{end}' 2>&1
+            -o jsonpath='{range .spec.template.spec.initContainers[*]}{.name}={range .volumeMounts[*]}{.name}:{.mountPath}:{.readOnly},{end};{end}|{range .spec.template.spec.containers[*]}{range .volumeMounts[*]}{.name}:{.mountPath}:{.readOnly},{end}{end}|{range .spec.template.spec.volumes[*]}{.name}:{.secret.secretName}{.emptyDir.medium},{end}' 2>&1
 }
 keys_config=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/values.yaml" -f "$work/hub-values.yaml" \
     --set hub.keys.existingSecret=openseat-keys --show-only templates/hub-config.yaml 2>&1 | grep -F 'keys_dir')
@@ -686,8 +687,8 @@ for t in hub-statefulset.yaml hub-init-admin.yaml; do
     esac
     main=$(printf '%s' "$got" | cut -d'|' -f2)
     case "$main" in
-    *"keys:/etc/openseat/keys,"*) ;;
-    *) keys_bad="$keys_bad [$t: the copy is not mounted: $(first_line "$main")]" ;;
+    *"keys:/etc/openseat/keys:true,"*) ;;
+    *) keys_bad="$keys_bad [$t: the copy is not mounted read-only: $(first_line "$main")]" ;;
     esac
     case "$main" in *keys-secret*) keys_bad="$keys_bad [$t: the secret is mounted in the Hub's container]" ;; esac
     case "$(printf '%s' "$got" | cut -d'|' -f3)" in
