@@ -1795,7 +1795,9 @@ wherever it runs. It examines what it examines inside, and adds a section
   signature: a warning below seven days, a problem below one.
 - **The clock**: the Hub's clock against the API's `Date` header. The
   header is to the second, so `check` allows the request's own time plus
-  two seconds, and fails beyond it.
+  two seconds, and fails beyond it. A request that took more than a
+  second compares nothing: `check` says the comparison is not
+  conclusive, with a warning, and does not widen the allowance.
 
 The way to the agents, the Hub's own mount and the lock come with their
 pieces; `check` says so.

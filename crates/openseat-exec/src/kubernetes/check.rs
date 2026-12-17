@@ -236,6 +236,9 @@ pub const TOKEN_FAIL_SECS: i64 = 86_400;
 /// request's own time (C84): the `Date` header has a resolution of one
 /// second.
 pub const CLOCK_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(2);
+/// A request that took longer says nothing of the clock (C84): the
+/// comparison is not conclusive, rather than allowed the request's time.
+pub const CLOCK_SLOW_REQUEST: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn annotation<'a>(namespace: &'a NamespaceSeen, key: &str) -> Option<&'a str> {
     match namespace {
@@ -328,17 +331,38 @@ pub fn judge_token_life(s: &mut ReportSection, end: &Result<Option<i64>, String>
     }
 }
 
+/// What the comparison of the clocks says (C84), with its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClockVerdict {
+    /// Within the allowance.
+    Within(String),
+    /// Beyond it, or no `Date` to compare: a problem.
+    Off(String),
+    /// The request took too long for the comparison to say anything.
+    NotConclusive(String),
+}
+
 /// How far the API's `Date` is from the Hub's clock when the request was
 /// sent, and whether that is within the request's own time plus
-/// [`CLOCK_ALLOWANCE`] (C84). `Err` with the text of a problem.
-pub fn judge_clock(clock: &Clock) -> Result<String, String> {
+/// [`CLOCK_ALLOWANCE`] (C84); a request slower than
+/// [`CLOCK_SLOW_REQUEST`] is not conclusive.
+pub fn judge_clock(clock: &Clock) -> ClockVerdict {
     let Some(date) = clock.date else {
-        return Err("the API's answer had no `Date` that could be read".to_owned());
+        return ClockVerdict::Off("the API's answer had no `Date` that could be read".to_owned());
     };
     let took = clock
         .received
         .duration_since(clock.sent)
         .unwrap_or_default();
+    if took > CLOCK_SLOW_REQUEST {
+        return ClockVerdict::NotConclusive(format!(
+            "the request for the API's clock took {:.1} s, more than {:.0} s: the comparison \
+             of the clocks is not conclusive. Run `check` again; the Hub's times of pods and \
+             certificates are its own clock's (C32)",
+            took.as_secs_f64(),
+            CLOCK_SLOW_REQUEST.as_secs_f64()
+        ));
+    }
     let allowed = took + CLOCK_ALLOWANCE;
     let (off, way) = match date.duration_since(clock.sent) {
         Ok(ahead) => (ahead, "ahead of"),
@@ -351,14 +375,14 @@ pub fn judge_clock(clock: &Clock) -> Result<String, String> {
         took.as_secs_f64()
     );
     if off > allowed {
-        Err(format!(
+        ClockVerdict::Off(format!(
             "{said}: more than the {:.1} s allowed (the request's time and 2 s). The Hub's \
              times of pods and certificates are its own clock's (C32): keep the host's \
              clock synchronised",
             allowed.as_secs_f64()
         ))
     } else {
-        Ok(format!(
+        ClockVerdict::Within(format!(
             "{said}: within the {:.1} s allowed",
             allowed.as_secs_f64()
         ))
@@ -389,8 +413,9 @@ async fn outside(examiner: &Examiner, entry: &Entry<'_>) -> Option<ReportSection
     judge_token_life(&mut s, &seen.token_end, now);
     match &seen.clock {
         Ok(clock) => match judge_clock(clock) {
-            Ok(said) => s.shown(said),
-            Err(why) => s.problem(why),
+            ClockVerdict::Within(said) => s.shown(said),
+            ClockVerdict::Off(why) => s.problem(why),
+            ClockVerdict::NotConclusive(why) => s.warning(why),
         },
         Err(why) => s.problem(format!(
             "the API's clock could not be compared with the Hub's: {why}"
@@ -998,19 +1023,46 @@ mod tests {
     #[test]
     fn the_clock_is_allowed_the_request_s_time_and_two_seconds() {
         let sent = 1_000_000_500;
+        let within = |c: &Clock| matches!(judge_clock(c), ClockVerdict::Within(_));
         // The API's clock one second ahead, the `Date` cut to the second.
-        assert!(judge_clock(&clock(sent, 40, Some(1_000_001_000))).is_ok());
+        assert!(within(&clock(sent, 40, Some(1_000_001_000))));
         // One second behind: the `Date` is up to two seconds before.
-        assert!(judge_clock(&clock(sent, 40, Some(999_999_000))).is_ok());
-        assert!(judge_clock(&clock(1_000_000_999, 40, Some(999_999_000))).is_ok());
+        assert!(within(&clock(sent, 40, Some(999_999_000))));
+        assert!(within(&clock(1_000_000_999, 40, Some(999_999_000))));
         // Five seconds either way.
         for date in [1_000_005_000, 999_995_000] {
-            let why = judge_clock(&clock(sent, 40, Some(date))).unwrap_err();
+            let ClockVerdict::Off(why) = judge_clock(&clock(sent, 40, Some(date))) else {
+                panic!("{date}");
+            };
             assert!(why.contains("more than the 2.0 s allowed"), "{why}");
         }
-        // A slow request is allowed its own time.
-        assert!(judge_clock(&clock(sent, 4000, Some(1_000_005_000))).is_ok());
-        assert!(judge_clock(&clock(sent, 40, None)).is_err());
+        assert!(matches!(
+            judge_clock(&clock(sent, 40, None)),
+            ClockVerdict::Off(_)
+        ));
+    }
+
+    /// [6.4-B] A request that took more than a second says nothing of the
+    /// clock (C84): the allowance is not widened by its time, and the
+    /// comparison is not conclusive, whether the `Date` is near or far.
+    #[test]
+    fn a_slow_request_is_not_conclusive() {
+        let sent = 1_000_000_500;
+        for (took, date) in [
+            (4000, 1_000_005_000),
+            (4000, 1_000_060_000),
+            (1500, 1_000_001_000),
+        ] {
+            let ClockVerdict::NotConclusive(why) = judge_clock(&clock(sent, took, Some(date)))
+            else {
+                panic!("{took} {date}");
+            };
+            assert!(why.contains("not conclusive"), "{why}");
+        }
+        assert!(matches!(
+            judge_clock(&clock(sent, 900, Some(1_000_001_000))),
+            ClockVerdict::Within(_)
+        ));
     }
 
     fn levels(s: &ReportSection) -> Vec<ReportLevel> {
