@@ -26,7 +26,7 @@ A Hub outside the cluster (outside.route {{ .Values.outside.route }}): no Hub wa
 give it to the Hub (renew it at half its life; the cluster may cap the duration, and
 then the cap is the life):
 
-  kubectl -n {{ .Release.Namespace }} create token {{ include "openseat.hubAccount" . }} --duration=168h
+  kubectl -n {{ .Release.Namespace }} create token {{ include "openseat.hubAccount" . }} --duration=720h
 
 The agent's port ({{ .Values.network.agentPort }}) admits only {{ join ", " .Values.outside.hubAddresses }}; open pods cannot reach them.
 The Hub's host must mount the same NFS export at its server.data_dir, with `secure` and root_squash;

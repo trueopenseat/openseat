@@ -47,6 +47,7 @@ pub fn settings() -> Settings {
         base: None,
         layout: ImageLayout::default(),
         agent_port: 7443,
+        name_service: None,
         launcher_wait: 60,
     }
 }

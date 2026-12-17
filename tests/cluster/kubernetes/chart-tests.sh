@@ -1306,9 +1306,14 @@ if [ "$out_installed" = yes ]; then
     *) bad "nothing of a Hub is in the Hub's namespace: no workload, claim, network rule or Role" "$(first_line "$got")" ;;
     esac
     out_wrong=
-    can_out() { # WANT VERB RESOURCE NAMESPACE
-        local got
-        got=$(kc auth can-i "$2" "$3" -n "$4" --as="$out_sa" 2>/dev/null | head -n 1)
+    can_out() { # WANT VERB RESOURCE[/SUBRESOURCE] NAMESPACE
+        # `kubectl auth can-i create pods/exec` answers `yes` for an account
+        # that may create pods (kubectl 1.37): the subresource is asked by
+        # its flag, as `can` does.
+        local got res=${3%%/*} sub=
+        case "$3" in */*) case "$3" in namespace/* | pod/* | persistentvolumeclaim/*) ;; *) sub="--subresource=${3#*/}" ;; esac ;; esac
+        [ -n "$sub" ] || res=$3
+        got=$(kc auth can-i "$2" "$res" $sub -n "$4" --as="$out_sa" 2>/dev/null | head -n 1)
         [ "$got" = "$1" ] || out_wrong="$out_wrong [$1 expected: $2 $3 in $4, got ${got:-nothing}]"
     }
     for verb in create get list watch delete; do can_out yes "$verb" pods "$out_content"; done

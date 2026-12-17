@@ -369,6 +369,10 @@ pub struct Settings {
     pub layout: ImageLayout,
     /// The agent's port.
     pub agent_port: u16,
+    /// The cluster's name service as the pods use it, for a Hub outside
+    /// (piece 6.4-G): the entry's `name_service`. A Hub inside reads its
+    /// own pod's `resolv.conf` and has none here.
+    pub name_service: Option<std::net::SocketAddr>,
     /// Seconds the launcher waits for the agent, and the agent for the
     /// launcher.
     pub launcher_wait: u32,
@@ -400,6 +404,7 @@ impl Settings {
             base,
             layout: ImageLayout::default(),
             agent_port: openseat_agent::AGENT_PORT,
+            name_service: entry.kubernetes_name_service(),
             launcher_wait: 60,
         })
     }

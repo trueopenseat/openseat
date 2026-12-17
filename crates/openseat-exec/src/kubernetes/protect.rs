@@ -3720,6 +3720,13 @@ impl Facts for KubeFacts {
     }
 
     fn name_service(&self) -> Option<SocketAddr> {
+        // A Hub outside has the host's `resolv.conf`, which is not the
+        // pods' (here: the host's local resolver, which a pod cannot
+        // reach, so the control of every network attempt failed): the
+        // entry's `name_service` is the pods' (piece 6.4-G).
+        if self.client.config().outside {
+            return self.settings.name_service;
+        }
         name_server(&std::fs::read_to_string("/etc/resolv.conf").ok()?)
     }
 
