@@ -3920,6 +3920,7 @@ fn backend_info(
             vec!["team".into()]
         },
         sweep: None,
+        api_token: None,
     }
 }
 
@@ -4011,6 +4012,80 @@ fn admin_backends_lists_and_changes_their_state() {
     )
     .expect(1);
     assert!(ran.stderr.contains("backend.is_default"), "{ran:#?}");
+}
+
+/// [6.4-B] The token of a Hub outside the cluster (C83): `admin status`
+/// and `admin backends` show its end with the thresholds of `check`, a
+/// warning and a problem by their level; a backend without one says
+/// nothing of a token.
+#[test]
+fn admin_status_and_backends_show_the_token_of_a_hub_outside() {
+    use openseat_types::api::backends::{ApiTokenInfo, BackendState as S, TokenLevel};
+    let k8s = |level, text: &str| openseat_types::api::backends::BackendInfo {
+        kind: "kubernetes".into(),
+        api_token: Some(ApiTokenInfo {
+            level,
+            ends_at: None,
+            text: text.into(),
+        }),
+        ..backend_info("k8s", S::Open, true)
+    };
+    let soon = "the token ends at 2027-01-15 08:00:00 UTC, in 72 h (3 days): below seven days";
+    let ended = "the token could not be read: the token file is empty";
+    let long = "the token ends at 2027-03-15 08:00:00 UTC, in 1440 h (60 days)";
+    let backends = vec![
+        k8s(TokenLevel::Warning, soon),
+        openseat_types::api::backends::BackendInfo {
+            name: "k8s-b".into(),
+            ..k8s(TokenLevel::Problem, ended)
+        },
+        openseat_types::api::backends::BackendInfo {
+            name: "k8s-c".into(),
+            ..k8s(TokenLevel::Good, long)
+        },
+        backend_info("main", S::Open, false),
+    ];
+    let listed = backends.clone();
+    let status = serde_json::json!({
+        "node": {"id": "local", "host": "hub", "platform": "linux"},
+        "backend": {"name": "k8s", "kind": "kubernetes", "protections": [], "ready": true},
+        "database": {"kind": "sqlite", "available": true, "schema_version": 1},
+        "versions": {"hub": "0.1.0", "api": ["v1"], "project_schema": [1], "plan": 1,
+            "uv": null, "renv": null},
+        "host_budget": {"instances": 0, "max_instances": 10, "memory": "0B",
+            "max_memory": null},
+        "content_mode": "subdomain",
+        "warnings": [],
+        "backends": backends,
+    });
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/admin/status") {
+            return json(200, &status);
+        }
+        if r.is("GET", "/api/v1/admin/backends") {
+            return json(200, &listed);
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["admin", "status"]), "").expect(0);
+    for expected in [
+        format!("  API token: warning: {soon}"),
+        format!("  API token: PROBLEM: {ended}"),
+        format!("  API token: {long}"),
+    ] {
+        assert!(ran.stdout.contains(&expected), "{expected}: {ran:#?}");
+    }
+    assert_eq!(ran.stdout.matches("API token").count(), 3, "{ran:#?}");
+    let ran = run(home.signed_in(&mock).args(["admin", "backends"]), "").expect(0);
+    for expected in [
+        format!("k8s: API token: warning: {soon}"),
+        format!("k8s-b: API token: PROBLEM: {ended}"),
+        format!("k8s-c: API token: {long}"),
+    ] {
+        assert!(ran.stdout.contains(&expected), "{expected}: {ran:#?}");
+    }
+    assert!(!ran.stdout.contains("main: API token"), "{ran:#?}");
 }
 
 /// [4.1-C] `openseat status` shows the space's backend, and `openseat

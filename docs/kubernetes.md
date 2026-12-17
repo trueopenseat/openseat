@@ -1780,6 +1780,100 @@ cluster is supported.
 `openseat-hub rotate-keys --agent-authority` still runs with the Hub
 stopped. A running Hub reads the authority once, at its start.
 
+## A Hub outside the cluster (in progress)
+
+**Status: in progress, until piece 6.4-G of stage 6 has run it on a
+cluster.** This section grows with the pieces of §10 of the design. What
+is built so far (piece 6.4-B) is the Hub's way to the API from an ordinary
+host, `check` from there, and `backend sweep` from there. Not built yet:
+the binding of an agent's certificate to its one-time value (6.4-C), the
+lock on the shared volume and its checks of the Hub's own mount (6.4-D),
+the relay (6.4-E) and the chart's install without a Hub (6.4-F). Until
+they are, a Hub outside is not a supported installation.
+
+### How the Hub reaches the API
+
+A `kubernetes` entry with `api_server` is served by a Hub outside the
+cluster; one without it, from inside, as before
+([the keys](./configuration.md#the-keys-of-a-kubernetes-entry)). Every
+`kubernetes` entry of a Hub is reached from the same place.
+
+```toml
+api_server = "https://192.0.2.20:6443"
+api_ca_file = "kubernetes-ca.crt"        # under server.keys_dir
+api_token_file = "kubernetes-token"      # under server.keys_dir
+```
+
+- **No kubeconfig.** The Hub knows one credential: a token over TLS
+  checked against the authority in `api_ca_file`, for the name or address
+  in `api_server`. It runs no program for a credential. Take the address
+  and the authority out of a kubeconfig once.
+- **The token** is of the chart's account for a Hub outside (made by the
+  chart's content-only install, piece 6.4-F), which has the content
+  namespace's Role and not the Role on the Hub's own pods. Make a bounded
+  one (`kubectl create token <account> -n <namespace> --duration=...`),
+  write it to a new file of the Hub's user with mode 0600, and rename it
+  over `api_token_file`: the Hub reads the file again at each request, so
+  the new token is used from the next request and nothing restarts. Renew
+  it at half its life.
+- **The file is checked at each read.** A file wider than 0600, of
+  another owner than the Hub's user, or that is no plain file is not
+  read, and the request is not sent: the backend answers
+  `backend.runtime_unavailable`, naming the file. At the start the Hub
+  refuses.
+- **No symbolic links.** The Hub opens `api_token_file` without following
+  a symbolic link and without waiting on it, so a link (to a plain file
+  or not) and a FIFO are refused like any other file that is no plain
+  file. Replace a token by renaming a new file into place, never by
+  pointing a link at it.
+- **An answer `401`** (a token that ended or was revoked) is an
+  unreachable API: nothing is closed, replaced or deleted, and the pods
+  keep running.
+- **A Hub outside is no pod.** It records no pod of its own, proves no
+  succession by a pod, and computes no Traefik value of a replica; pod
+  variables set in its environment are said in the log and not used. On
+  SQLite, the rule that only one pod may mount the database's volume
+  (`accept_shared_volume_risk`) does not apply to it, at its start or in
+  `check`.
+- **Kubernetes 1.28 or later**, as for the chart (which needs 1.30):
+  `check` from outside asks who the token is for by a
+  `SelfSubjectReview`, which older clusters do not serve.
+
+### What `check` adds from outside
+
+`openseat-hub check` reaches the API as the Hub does, by the entry's keys,
+wherever it runs. It examines what it examines inside, and adds a section
+"the Hub outside the cluster":
+
+- **Who the token is for**, by a `SelfSubjectReview`
+  (`authentication.k8s.io/v1`, which needs Kubernetes 1.28 or later; the
+  chart's own minimum, 1.30, has it): a service account, not of the
+  content namespace, and the one the content namespace names in its
+  annotation `openseat.io/hub-account`. Where the namespace names none (a
+  chart before 6.4-F), the account is shown with a warning. Where the
+  annotation names something that is no service account, `check` warns,
+  does not compare the token with it, and asks the own-pod right below of
+  the token's own account. A person's or an administrator's credential
+  fails.
+- **The rights**, as inside, with the Hub's own namespace taken from that
+  account and the right to `get` the Hub's first replica by name (the
+  own-pod Role of a Hub inside) among those that must be refused. An
+  administrator's token is allowed what must be refused, and fails.
+- **The token's life**, read from its claims without judging its
+  signature: a warning below seven days, a problem below one.
+  `openseat admin status` and `openseat admin backends` show the same end
+  with the same levels on the backend's `API token:` line, and `admin
+  status` lists a token below seven days, or one whose file cannot be
+  read, among its warnings.
+- **The clock**: the Hub's clock against the API's `Date` header. The
+  header is to the second, so `check` allows the request's own time plus
+  two seconds, and fails beyond it. A request that took more than a
+  second compares nothing: `check` says the comparison is not
+  conclusive, with a warning, and does not widen the allowance.
+
+The way to the agents, the Hub's own mount and the lock come with their
+pieces; `check` says so.
+
 ## Several replicas behind Traefik
 
 The chart still refuses more than one replica: several replicas come

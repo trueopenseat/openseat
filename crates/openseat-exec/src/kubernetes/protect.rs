@@ -434,6 +434,56 @@ pub fn rights_asked(content: &str, own: Option<(&str, &str)>) -> Vec<RightAsked>
     out
 }
 
+/// Every right `check` asks for of a Hub outside the cluster (C84): those
+/// of [`rights_asked`], with the account's own namespace as the Hub's,
+/// and the own-pod right among those that must be refused. A Hub outside
+/// has no pod, and the chart gives its account the content Role only
+/// (§10.1): the right to `get` the Hub's first replica by its name
+/// (`<account>-0`, as the chart names a replica after the account) is the
+/// own-pod Role of a Hub in the cluster, and must not be given. `account`
+/// is the namespace and the name of the Hub's service account: as the
+/// content namespace names it, else the token's own, where it is one.
+pub fn rights_asked_outside(content: &str, account: Option<(&str, &str)>) -> Vec<RightAsked> {
+    let Some((own, name)) = account else {
+        return rights_asked(content, None);
+    };
+    let mut out = rights_asked(content, Some((own, "")));
+    out.push(RightAsked {
+        namespace: own.to_owned(),
+        place: "in the Hub's own namespace",
+        verb: "get",
+        group: "",
+        resource: "pods",
+        name: format!("{name}-0"),
+        given: false,
+        newer: false,
+    });
+    out
+}
+
+/// The namespace and the name of a service account's user name
+/// (`system:serviceaccount:<namespace>:<name>`); `None` for any other
+/// user.
+pub fn service_account(user: &str) -> Option<(&str, &str)> {
+    let (namespace, name) = user
+        .strip_prefix("system:serviceaccount:")?
+        .split_once(':')?;
+    (!namespace.is_empty() && !name.is_empty() && !name.contains(':')).then_some((namespace, name))
+}
+
+/// What `check` asks of the API from outside the cluster (C84), each as
+/// it was answered or why it was not.
+#[derive(Clone, Debug)]
+pub struct OutsideSeen {
+    /// Who the token is for: the user name a `SelfSubjectReview` answers.
+    pub account: Result<String, String>,
+    /// The token's end (`exp`, seconds since the epoch), `None` where its
+    /// claims name none; `Err` where the token could not be read.
+    pub token_end: Result<Option<i64>, String>,
+    /// The API's clock against the Hub's.
+    pub clock: Result<super::client::Clock, String>,
+}
+
 /// The content namespace's own object, as far as the Hub may read it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NamespaceSeen {
@@ -467,6 +517,11 @@ pub trait Facts: Send + Sync + 'static {
     /// answers none.
     fn rights(&self) -> BoxFuture<'_, Vec<RightSeen>> {
         Box::pin(async { Vec::new() })
+    }
+    /// For a Hub outside the cluster, what `check` asks of the API beside
+    /// (C84); `None` for a Hub in the cluster, and for a stand-in.
+    fn outside(&self) -> BoxFuture<'_, Option<OutsideSeen>> {
+        Box::pin(async { None })
     }
     /// The content namespace's own object, for its labels and
     /// annotations (C45), for `check`.
@@ -3472,6 +3527,11 @@ impl KubeFacts {
     /// The namespace of the Hub's own pod, as its service account's
     /// directory names it. `None` where the API is reached without one.
     fn own_namespace(&self) -> Option<String> {
+        // A Hub outside has no pod; its token file's directory is the
+        // keys directory, whose files say nothing of a namespace.
+        if self.client.config().outside {
+            return None;
+        }
         let super::client::Access::Tls {
             token_file: Some(token),
             ..
@@ -3688,11 +3748,37 @@ impl Facts for KubeFacts {
     /// says so, and `check` counts it.
     fn rights(&self) -> BoxFuture<'_, Vec<RightSeen>> {
         Box::pin(async move {
-            let own = self.own_namespace();
-            let pod = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
-            let pod = pod.trim();
-            let own = own.as_deref().map(|own| (own, pod));
-            let asked = rights_asked(&self.settings.namespace, own);
+            let asked = if self.client.config().outside {
+                // The Hub's account as the content namespace names it,
+                // else the token's own (§10.1): so that a token of
+                // another user, an administrator's, is asked the own-pod
+                // right of the Hub's account too. An annotation that
+                // names no service account is not taken (`check` warns of
+                // it): the token's own account is asked.
+                let named = match self.namespace().await {
+                    NamespaceSeen::Read(object) => object
+                        .pointer("/metadata/annotations")
+                        .and_then(|a| a.get(super::check::HUB_ACCOUNT_ANNOTATION))
+                        .and_then(Value::as_str)
+                        .filter(|named| service_account(named).is_some())
+                        .map(str::to_owned),
+                    _ => None,
+                };
+                let user = match named {
+                    Some(named) => Some(named),
+                    None => self.client.who_am_i().await.ok(),
+                };
+                rights_asked_outside(
+                    &self.settings.namespace,
+                    user.as_deref().and_then(service_account),
+                )
+            } else {
+                let own = self.own_namespace();
+                let pod = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+                let pod = pod.trim();
+                let own = own.as_deref().map(|own| (own, pod));
+                rights_asked(&self.settings.namespace, own)
+            };
             let total = asked.len();
             let mut seen = Vec::new();
             for (nth, right) in asked.into_iter().enumerate() {
@@ -3748,11 +3834,38 @@ impl Facts for KubeFacts {
             let content = self
                 .claim_volume(&self.settings.namespace, &self.settings.volume_claim)
                 .await;
-            let hub = match self.own_claim().await {
-                Ok((namespace, claim)) => self.claim_volume(&namespace, &claim).await,
-                Err(why) => Err(why),
+            let hub = if self.client.config().outside {
+                Err(
+                    "the Hub runs outside the cluster: it has no pod and no claim, and its \
+                     host mounts the export itself"
+                        .to_owned(),
+                )
+            } else {
+                match self.own_claim().await {
+                    Ok((namespace, claim)) => self.claim_volume(&namespace, &claim).await,
+                    Err(why) => Err(why),
+                }
             };
             (content, hub)
+        })
+    }
+
+    fn outside(&self) -> BoxFuture<'_, Option<OutsideSeen>> {
+        Box::pin(async move {
+            if !self.client.config().outside {
+                return None;
+            }
+            let account = self.client.who_am_i().await.map_err(|e| e.to_string());
+            let token_end = match self.client.token().await {
+                Ok(token) => Ok(token.as_deref().and_then(super::client::token_expiry)),
+                Err(e) => Err(e.to_string()),
+            };
+            let clock = self.client.clock().await.map_err(|e| e.to_string());
+            Some(OutsideSeen {
+                account,
+                token_end,
+                clock,
+            })
         })
     }
 

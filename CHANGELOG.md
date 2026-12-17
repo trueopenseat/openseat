@@ -35,6 +35,48 @@ See the status and the known limitations in the [README](./README.md).
   which is not in this release yet. The refusal deletes the pod with the
   new code `backend.agent_unbound`; `check`'s probe pods name it too.
 
+### The `kubernetes` kind: the API from a Hub outside the cluster (stage 6, 6.4-B; in progress)
+
+- **Three keys of a `kubernetes` entry: `api_server`, `api_ca_file`,
+  `api_token_file`** (C82, C83). With `api_server` the Hub runs outside the
+  cluster and reaches the API with the authority and the token of the two
+  files, under `server.keys_dir`; both are required with it and refused
+  without it, and every `kubernetes` entry of a Hub is reached from the
+  same place. No kubeconfig is read. Without `api_server` every path is as
+  before.
+- **The token file is checked at each read.** It is read again at each
+  request (a renewed token renamed into place is used from the next
+  request), and its mode (at most 0600), owner (the Hub's user) and kind
+  (a plain file) are checked each time: otherwise nothing is sent and the
+  backend answers `backend.runtime_unavailable`; at the start the Hub
+  refuses. The file is opened without following a symbolic link and
+  without waiting on a FIFO: a link and a FIFO are refused; a token is
+  replaced by renaming a new file into place. A `401` closes nothing.
+- **`check` and `backend sweep` from outside.** `check` no longer refuses
+  a Hub outside as "not in a cluster": it examines the backend by the
+  entry's keys and adds the account (a `SelfSubjectReview`, compared with
+  the content namespace's `openseat.io/hub-account`), the rights with the
+  own-pod right among those refused, the token's life (warning below seven
+  days, problem below one) and the clock against the API's `Date` (the
+  request's time plus 2 s allowed; a request slower than a second is not
+  conclusive, a warning). An annotation `openseat.io/hub-account` that
+  names no service account is a warning, and the own-pod right is asked
+  of the token's own account. `SelfSubjectReview` needs Kubernetes 1.28 or
+  later.
+- **`admin status` and `admin backends` show the token's end** of a
+  `kubernetes` entry with `api_server`, with the thresholds of `check`
+  (the new `api_token` of a backend); `admin status` lists a token below
+  seven days, or one that cannot be read, among its warnings.
+- **The one-pod rule of a Hub on SQLite (C33 (e), C81) does not apply to a
+  Hub outside** (C89), at the start or in `check`, whatever pod variables
+  its environment holds.
+- A Hub outside records no pod and reads none of the Hub's pods, as a
+  stated case.
+- Not yet: the binding of first contact, the lock, the relay and the
+  chart's install for a Hub outside (6.4-C to 6.4-F). A Hub outside is not
+  a supported installation yet (docs/kubernetes.md, "A Hub outside the
+  cluster").
+
 ### The `kubernetes` kind: one pod on the Hub's SQLite file (stage 6, C81)
 
 - **BREAKING (upgrade): the chart's claim for the Hub's own volume is
