@@ -142,7 +142,13 @@ pub struct World {
     /// The API drops every setting a breaking pod carries before
     /// admission: no case can be asked.
     pub settings_dropped: bool,
+    /// The Hub reaches its agents through a relay (`agent_route =
+    /// "relay"`, C87), whose exposed address is [`RELAY`].
+    pub relay: bool,
 }
+
+/// The relay's exposed address, as the Hub's host reaches it.
+pub const RELAY: &str = "127.0.0.1:7444";
 
 pub fn namespace_of(labels: Value) -> Value {
     json!({"metadata": {"name": "openseat-content", "labels": labels}})
@@ -214,6 +220,7 @@ impl World {
             memory_silent: 0,
             policies_unreadable: false,
             settings_dropped: false,
+            relay: false,
         }
     }
 
@@ -515,6 +522,24 @@ impl Facts for Scripted {
     }
     fn name_service(&self) -> Option<SocketAddr> {
         NAME_SERVICE.parse().ok()
+    }
+    fn relay(&self) -> Option<Arc<openseat_exec::remote::relay::RelayAsk>> {
+        use openseat_exec::remote::authority::{
+            Authorities, AuthorityKey, AuthoritySet, DEFAULT_CERT_LIFE, HubCredentials,
+        };
+        use openseat_exec::remote::relay::{RelayAsk, RelayRoute};
+        if !self.world().relay {
+            return None;
+        }
+        let key = AuthorityKey::generate("scripted").unwrap();
+        let creds = HubCredentials::new(
+            Authorities::new(AuthoritySet::single(key)),
+            "member-a",
+            "inst-1",
+            DEFAULT_CERT_LIFE,
+        );
+        let route = RelayRoute::new(RELAY.parse().unwrap(), std::time::Duration::from_secs(1));
+        Some(Arc::new(RelayAsk::new(creds, route)))
     }
     fn api_server(&self) -> Option<SocketAddr> {
         API.parse().ok()
