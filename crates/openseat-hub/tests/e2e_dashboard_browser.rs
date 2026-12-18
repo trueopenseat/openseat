@@ -8,7 +8,9 @@
 //! A second test drives the screens of a job space (D3c1): its runs, its
 //! schedule, its parameters and variants. A third drives the stage 3 parts of
 //! a space's page (D3c2): its addresses, its Git source and its mail. A
-//! fourth drives its Notifications part (webhooks, W5a).
+//! fourth drives its Notifications part (webhooks, W5a). Another drives the
+//! parts that change by a review (stage 6): settings, secrets, access,
+//! integrations and rolling back.
 //!
 //! Needs Node with Playwright and its Chromium, as `e2e_browser.rs` does.
 //! Without them the test fails; `OPENSEAT_SKIP_BROWSER_TESTS=1` skips it and
@@ -1591,4 +1593,313 @@ fn tabs_of(seen: &serde_json::Value, kind: &str) -> Vec<String> {
         .iter()
         .map(|tab| tab.as_str().unwrap().to_owned())
         .collect()
+}
+
+/// What is typed for a secret: no page, address or storage of the browser may
+/// ever hold it.
+const SECRET_VALUE: &str = "hunter2-the-secret-value-9f3a";
+
+#[test]
+fn the_dashboard_changes_settings_secrets_access_integrations_and_rolls_back_by_reviews() {
+    use openseat_store::conformance::integrations::integration;
+    use openseat_store::conformance::{bundle, version};
+    use openseat_store::model::SpaceRole;
+    use openseat_store::repo::{
+        AccessRepo, BackendRepo, DeploymentRepo, IntegrationRepo, SpaceRepo,
+    };
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    let bob = hub.person("bob", "publisher");
+    let dave = hub.person("dave", "publisher");
+    hub.person("carol", "publisher");
+    hub.group("analysts", &["carol"]);
+    let space = hub.add_space("report", "alice", Visibility::Private, None, "fastapi", 1);
+    hub.grant_user(space, "alice", SpaceRole::Owner);
+    let plain = hub.add_space("plain", "alice", Visibility::Private, None, "fastapi", 1);
+    hub.grant_user(plain, "alice", SpaceRole::Owner);
+    hub.grant_user(space, "bob", SpaceRole::Viewer);
+    hub.grant_user(space, "dave", SpaceRole::Collaborator);
+    // Three kept versions: the second serves; the third was built on no
+    // backend, so the Hub cannot activate it.
+    hub.runtime.block_on(async {
+        let store = &hub.app.store;
+        let mut row = store.space(space).await.unwrap().unwrap();
+        let bundle = bundle(&row, &"a".repeat(64));
+        store.insert_bundle(&bundle).await.unwrap();
+        let mut ids = Vec::new();
+        for backend in [Some("testing"), Some("testing"), None] {
+            let mut made = version(&bundle);
+            made.backend = backend.map(str::to_owned);
+            store.insert_version(&made).await.unwrap();
+            ids.push(made.id);
+        }
+        row.active_version_id = Some(ids[1]);
+        store.update_space(&row).await.unwrap();
+        store.record_space_backend(space, "testing").await.unwrap();
+        store.insert_integration(&integration("gh")).await.unwrap();
+    });
+    let seen = drive(
+        "dashboard_reviews.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "owner": alice.cookie,
+            "viewer": bob.cookie,
+            "collaborator": dave.cookie,
+            "password": plain_hub::PASSWORD,
+            "space": "report",
+            "plain": "plain",
+            "secret": SECRET_VALUE,
+            "user": "carol",
+            "group": "analysts",
+            "integration": "gh",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let text = |key: &str| seen[key].as_str().unwrap_or_default().to_owned();
+    let list = |key: &str| -> Vec<String> {
+        seen[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Who sees what. The owner has every part; a collaborator all but Access;
+    // a viewer none of the four, and an address of one leads to the status.
+    let four = ["Settings", "Secrets", "Access", "Integrations"];
+    for part in four {
+        assert!(list("owner_tabs").contains(&part.to_owned()), "{seen}");
+        assert!(!list("viewer_tabs").contains(&part.to_owned()), "{seen}");
+    }
+    assert!(
+        !list("collaborator_tabs").contains(&"Access".to_owned()),
+        "{seen}"
+    );
+    for part in ["Settings", "Secrets", "Integrations"] {
+        assert!(
+            list("collaborator_tabs").contains(&part.to_owned()),
+            "{seen}"
+        );
+    }
+    assert!(
+        list("viewer_version_buttons").is_empty(),
+        "{}",
+        seen["viewer_version_buttons"]
+    );
+    assert!(
+        !text("viewer_secrets_address").contains("Set a secret"),
+        "{seen}"
+    );
+    assert!(
+        !text("collaborator_access_address").contains("Give a user or a group a role"),
+        "{seen}"
+    );
+
+    // Rolling back: the buttons are on the versions that do not serve; one the
+    // Hub refuses is refused where the person is; the other goes to the Hub's
+    // page, says what changes, and the browser comes back to the versions.
+    assert_eq!(
+        list("version_buttons")
+            .iter()
+            .filter(|b| *b == "Roll back")
+            .count(),
+        2,
+        "{seen}"
+    );
+    assert_eq!(seen["rollback_refused_here"], true, "{seen}");
+    assert!(
+        text("rollback_refused").contains("backend.mismatch"),
+        "{seen}"
+    );
+    let review = text("rollback_review");
+    assert!(
+        review.contains("goes back to version 1, which serves instead of version 2")
+            && !review.contains("Type your password again"),
+        "{review}"
+    );
+    assert_eq!(seen["rollback_back_on_versions"], true, "{seen}");
+
+    // Settings: a malformed value is stopped on the screen; a setting of the
+    // first strength is agreed to with one button, one that needs the
+    // password with the password.
+    assert_eq!(seen["settings_malformed_here"], true, "{seen}");
+    assert!(
+        text("settings_review").contains("capacity.max_instances")
+            && !text("settings_review").contains("Type your password again"),
+        "{seen}"
+    );
+    assert_eq!(text("settings_after"), "3", "{seen}");
+    assert!(
+        text("settings_strong_review").contains("Type your password again"),
+        "{seen}"
+    );
+
+    // Secrets: strong; the value is on no page, address or storage; only the
+    // one call that prepared the review carried it.
+    let review = text("secret_review");
+    assert!(
+        review.contains("API_KEY") && review.contains("Type your password again"),
+        "{review}"
+    );
+    assert!(!review.contains(SECRET_VALUE), "{review}");
+    // A password manager is asked to leave both fields alone.
+    let fields = seen["secret_fields"].as_array().unwrap();
+    assert_eq!(fields[0]["autocomplete"], "off", "{seen}");
+    assert_eq!(fields[1]["autocomplete"], "off", "{seen}");
+    for field in fields {
+        assert_eq!(field["onep"], true, "{seen}");
+        assert_eq!(field["lp"], "true", "{seen}");
+    }
+    let leaks = &seen["secret_leaks"];
+    for place in ["page", "session", "local", "url"] {
+        assert_eq!(leaks[place], false, "{place}: {seen}");
+    }
+    assert!(!text("secrets_after").contains(SECRET_VALUE), "{seen}");
+    // Nor is it in the HTML of the Hub's page of the review, nor of the one
+    // that waits unagreed; and the row the Hub keeps for that one holds it
+    // sealed, not as typed.
+    for key in [
+        "secret_review_html",
+        "unsent_review_html",
+        "unsent_review_text",
+    ] {
+        assert!(!text(key).contains(SECRET_VALUE), "{key}");
+    }
+    assert!(text("unsent_review_text").contains("UNSENT_KEY"), "{seen}");
+    let row = hub.runtime.block_on(async {
+        use openseat_store::repo::ReviewRepo;
+        hub.app
+            .store
+            .review(&text("unsent_review_id"))
+            .await
+            .unwrap()
+            .expect("the review waits")
+    });
+    assert!(row.used_at.is_none() && row.outcome.is_none());
+    assert!(row.changes.contains("UNSENT_KEY"), "{}", row.changes);
+    assert!(
+        !row.changes.contains(SECRET_VALUE),
+        "the review row holds the value as typed"
+    );
+    assert!(row.changes.contains("sealed"), "{}", row.changes);
+    let carriers = seen["posts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["body"].as_str().unwrap().contains(SECRET_VALUE))
+        .count();
+    // The call of each of the two reviews, and no other.
+    assert_eq!(carriers, 2, "{}", seen["posts"]);
+    assert!(
+        text("secret_delete_review").contains("API_KEY")
+            && !text("secret_delete_review").contains("Type your password again"),
+        "{seen}"
+    );
+
+    // Access: each change is strong and in words, and the Hub holds the result.
+    assert!(
+        text("access_visibility_review").contains("Type your password again"),
+        "{seen}"
+    );
+    assert!(
+        text("access_visibility_after").contains("All users"),
+        "{seen}"
+    );
+    assert!(
+        text("access_rule_review").contains("carol")
+            && text("access_group_review").contains("analysts"),
+        "{seen}"
+    );
+    assert!(
+        text("access_after").contains("carol") && text("access_after").contains("analysts"),
+        "{seen}"
+    );
+    assert!(!text("access_end").contains("analysts"), "{seen}");
+    let (visibility, rules) = hub.runtime.block_on(async {
+        let row = hub.app.store.space(plain).await.unwrap().unwrap();
+        let rules = hub.app.store.list_access_rules(plain).await.unwrap();
+        (row.visibility, rules.len())
+    });
+    assert_eq!(visibility, Visibility::AllUsers);
+    // The owner and carol; the group's rule is taken away.
+    assert_eq!(rules, 2);
+
+    // Integrations: attached and detached by strong reviews.
+    assert!(
+        text("attach_review").contains("gh")
+            && text("attach_review").contains("Type your password again"),
+        "{seen}"
+    );
+    assert!(text("integrations_after").contains("gh"), "{seen}");
+    assert!(
+        text("integrations_before").contains("No integration"),
+        "{seen}"
+    );
+
+    // Nothing but reviews, and the token's own exchange, was asked of the Hub;
+    // every outcome was shown on the part that made the review.
+    for post in seen["posts"].as_array().unwrap() {
+        let post = post["line"].as_str().unwrap();
+        assert!(
+            post == "POST /api/v1/reviews"
+                || post.ends_with("/dashboard-token")
+                || post.ends_with("/dashboard-token/renew"),
+            "{post}"
+        );
+    }
+    assert!(seen["overflow_at_320"].as_i64().unwrap() <= 0, "{seen}");
+    assert_eq!(seen["final_storage"], "{}", "{seen}");
+    for error in seen["console_errors"].as_array().unwrap() {
+        assert!(
+            error
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to load resource: the server responded with a status of 4"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn the_dashboard_counts_the_tokens_life_by_expires_in_and_assumes_five_minutes_without_one() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    let seen = drive(
+        "dashboard_token_life.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    // The Hub's own answer carries the life in seconds.
+    let hub_says = seen["exact"]["answer"]["expires_in"].as_u64();
+    assert!(hub_says.is_some_and(|s| (1..=3600).contains(&s)), "{seen}");
+    // 125 seconds, less the two minutes the dashboard renews before the end:
+    // the call made after seven seconds renews the token, once.
+    let renewals = seen["exact"]["renewals"].as_array().unwrap();
+    assert_eq!(renewals.len(), 1, "{seen}");
+    assert!(renewals[0].as_i64().unwrap() >= 5000, "{seen}");
+    // With no `expires_in` (and no readable `Date`), five minutes are assumed:
+    // nothing is renewed so soon.
+    assert!(
+        seen["assumed"]["answer"]["has_token"].as_bool().unwrap(),
+        "{seen}"
+    );
+    assert_eq!(seen["assumed"]["renewals"], json!([]), "{seen}");
 }

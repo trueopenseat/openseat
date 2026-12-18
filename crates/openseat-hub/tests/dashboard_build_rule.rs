@@ -601,6 +601,9 @@ fn the_constructor_has_a_fixed_list_of_tags_and_attributes() {
         "type",
         "value",
         "data-state",
+        "autocomplete",
+        "data-1p-ignore",
+        "data-lpignore",
     ]
     .into_iter()
     .collect();

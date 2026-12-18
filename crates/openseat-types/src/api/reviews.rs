@@ -99,6 +99,17 @@ pub enum ReviewChange {
     /// The space deleted, with what it holds. The only change of its
     /// review. Strong.
     DeleteSpace {},
+    /// An earlier version made the active one again (`POST
+    /// /spaces/{name}/versions/{number}/activate`), with the space's
+    /// current settings kept or the version's own brought back. Confirm. The
+    /// only change of its review: the deployer makes it, and a rollback
+    /// moves the space's settings, schedule and source.
+    Rollback {
+        /// The number of the version, counted per space from 1.
+        version: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_settings: bool,
+    },
     /// A schedule set on the space, as `PUT /spaces/{name}/schedule` takes
     /// it. Confirm. Made on the revision the review noted.
     ScheduleSet {
@@ -313,6 +324,14 @@ impl std::fmt::Debug for ReviewChange {
                 .field("state", state)
                 .finish(),
             Self::DeleteSpace {} => f.debug_struct("DeleteSpace").finish(),
+            Self::Rollback {
+                version,
+                keep_settings,
+            } => f
+                .debug_struct("Rollback")
+                .field("version", version)
+                .field("keep_settings", keep_settings)
+                .finish(),
             Self::ScheduleSet {
                 schedule,
                 timezone,
@@ -541,6 +560,33 @@ mod tests {
             "/{}",
             "a".repeat(MAX_RETURN_BYTES)
         )));
+    }
+
+    #[test]
+    fn a_rollback_has_the_shape_of_the_activate_route() {
+        let plain = serde_json::json!({ "kind": "rollback", "version": 3 });
+        let read = serde_json::from_value::<ReviewChange>(plain.clone()).unwrap();
+        assert_eq!(
+            read,
+            ReviewChange::Rollback {
+                version: 3,
+                keep_settings: false
+            }
+        );
+        assert_eq!(serde_json::to_value(&read).unwrap(), plain);
+        let kept = serde_json::json!({ "kind": "rollback", "version": 2, "keep_settings": true });
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<ReviewChange>(kept.clone()).unwrap())
+                .unwrap(),
+            kept
+        );
+        assert!(
+            serde_json::from_value::<ReviewChange>(serde_json::json!({ "kind": "rollback" }))
+                .is_err()
+        );
+        let odd = serde_json::json!({ "kind": "rollback", "version": 1, "x": 1 });
+        assert!(serde_json::from_value::<ReviewChange>(odd).is_err());
+        assert!(!read.is_administration());
     }
 
     #[test]

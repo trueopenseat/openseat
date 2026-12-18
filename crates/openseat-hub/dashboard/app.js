@@ -7,7 +7,7 @@ const TAGS = [
 const ATTRIBUTES = [
     "aria-busy", "aria-current", "aria-label", "aria-live", "aria-selected", "class", "disabled",
     "hidden", "href", "id", "open", "placeholder", "rel", "role", "scope", "tabindex", "title",
-    "type", "value", "data-state",
+    "type", "value", "data-state", "autocomplete", "data-1p-ignore", "data-lpignore",
 ];
 const ADDRESSES = new Set(["http:", "https:"]);
 function checkedHref(href) {
@@ -757,6 +757,10 @@ function spacesTable(rows) {
 const TABS = [
     ["status", "Status"],
     ["versions", "Versions"],
+    ["settings", "Settings"],
+    ["secrets", "Secrets"],
+    ["access", "Access"],
+    ["integrations", "Integrations"],
     ["deployments", "Deployments"],
     ["logs", "Logs"],
     ["runs", "Runs"],
@@ -782,7 +786,12 @@ function tabsOf(space) {
             case "schedule":
                 return job && maker;
             case "notify":
+            case "settings":
+            case "secrets":
+            case "integrations":
                 return maker;
+            case "access":
+                return isOwner(space);
             default:
                 return true;
         }
@@ -820,7 +829,7 @@ async function spaceScreen(mine, name, tab, id) {
     }
     const body = h("div", { id: "tab" });
     const shown = tabsOf(space);
-    if (!shown.some(([key]) => key === tab) && ["runs", "schedule", "params", "notify"].includes(tab)) {
+    if (!shown.some(([key]) => key === tab) && ["runs", "schedule", "params", "notify", "settings", "secrets", "access", "integrations"].includes(tab)) {
         tab = "status";
         id = null;
     }
@@ -828,7 +837,19 @@ async function spaceScreen(mine, name, tab, id) {
     mount(view, link(route(), "All spaces"), h("h1", null, bdi(space.name)), h("p", null, stateMark(space.state), " ", spaceStateWords(space.state), " ", addressLink(space.url)), tabs, body);
     switch (tab) {
         case "versions":
-            await versionsTab(mine, body, name);
+            await versionsTab(mine, body, space, name);
+            break;
+        case "settings":
+            await settingsTab(mine, body, space, name);
+            break;
+        case "secrets":
+            await secretsTab(mine, body, space, name);
+            break;
+        case "access":
+            await accessTab(mine, body, space, name);
+            break;
+        case "integrations":
+            await integrationsTab(mine, body, space, name);
             break;
         case "deployments":
             if (id === null) {
@@ -903,7 +924,8 @@ async function statusTab(mine, body, space, name) {
         }
     }
 }
-async function versionsTab(mine, body, name) {
+async function versionsTab(mine, body, space, name) {
+    const at = route("spaces", name, "versions");
     mount(body, h("h2", null, "Versions"), h("p", { "aria-busy": "true" }, "Loading."));
     try {
         const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/versions");
@@ -911,16 +933,32 @@ async function versionsTab(mine, body, name) {
             return;
         }
         const rows = itemsOf(answer);
+        const message = h("p", { "aria-live": "polite" });
+        const keep = h("input", { type: "checkbox", id: "rollback-keep" });
+        const change = mayChange(space);
         mount(body, h("h2", null, "Versions"), rows.length === 0
             ? h("p", null, "No version yet.")
-            : table(["Number", "Serving", "Made", "How", "Source", "Interpreter"], rows.map((v) => [
+            : table(["Number", "Serving", "Made", "How", "Source", "Interpreter", "Action"], rows.map((v) => [
                 String(v.number),
                 v.active ? "Serving" : "",
                 when(v.created_at),
                 words(v.trigger),
                 v.source ? bdi(sourceText(v.source)) : "",
                 v.interpreter_version === null ? "" : bdi(v.interpreter_version),
-            ])));
+                change && !v.active && !v.not_understood
+                    ? on(h("button", { type: "button", "aria-label": "Review rolling back to version " + String(v.number) }, "Roll back"), {
+                        click: () => {
+                            const rollback = { kind: "rollback", version: v.number };
+                            if (keep.checked) {
+                                rollback.keep_settings = true;
+                            }
+                            void reviewChange(name, rollback, at, message);
+                        },
+                    })
+                    : "",
+            ])), change && rows.length > 0
+            ? h("div", null, h("p", null, h("label", null, keep, " Keep the settings the space has now; otherwise the version's own settings come back")), h("p", null, "A rollback is agreed to on a page of the Hub. If the space follows its Git source, following stops."))
+            : null, message);
     }
     catch (e) {
         if (!stale(mine)) {
@@ -1915,6 +1953,386 @@ async function notifyTab(mine, body, space, name) {
             },
         }))
         : h("p", null, "Only the owner of the space clears its notification."), notifyCommands(name, true));
+}
+const SETTING_KEYS = [
+    { key: "capacity.min_instances", kind: "count", hint: "a number", strong: false },
+    { key: "capacity.max_instances", kind: "count", hint: "a number", strong: false },
+    { key: "capacity.slots_per_instance", kind: "count", hint: "a number", strong: false },
+    { key: "capacity.spare_slots", kind: "count", hint: "a number", strong: false },
+    { key: "capacity.startup_timeout", kind: "text", hint: "a time, such as 60s", strong: false },
+    { key: "capacity.idle_timeout", kind: "text", hint: "a time, such as 15m", strong: false },
+    { key: "capacity.drain_timeout", kind: "text", hint: "a time, such as 30s", strong: false },
+    { key: "capacity.wait_limit", kind: "count", hint: "a number", strong: false },
+    { key: "capacity.wait_timeout", kind: "text", hint: "a time, such as 10s", strong: false },
+    { key: "capacity.request_timeout", kind: "text", hint: "a time, such as 5m", strong: false },
+    { key: "capacity.health_failures", kind: "count", hint: "a number", strong: false },
+    { key: "capacity.stop_grace", kind: "text", hint: "a time, such as 10s", strong: false },
+    { key: "capacity.max_lifetime", kind: "text", hint: "a time, such as 24h", strong: false },
+    { key: "session.session_idle_timeout", kind: "text", hint: "a time, such as 30m", strong: false },
+    { key: "session.session_confirm_timeout", kind: "text", hint: "a time, such as 30s", strong: false },
+    { key: "session.max_sessions_per_user", kind: "count", hint: "a number", strong: false },
+    { key: "resources.cpu", kind: "number", hint: "cores, such as 0.5", strong: false },
+    { key: "resources.memory", kind: "text", hint: "a size, such as 512MiB", strong: false },
+    { key: "resources.pids", kind: "count", hint: "a number", strong: false },
+    { key: "retention.versions_kept", kind: "count", hint: "a number", strong: false },
+    { key: "retention.runs_kept", kind: "count", hint: "a number", strong: false },
+    { key: "retention.outputs_kept", kind: "count", hint: "a number", strong: false },
+    { key: "job.run_timeout", kind: "text", hint: "a time, such as 1h", strong: false },
+    { key: "job.concurrency", kind: "text", hint: "skip, queue or allow", strong: false },
+    { key: "job.retries", kind: "count", hint: "a number", strong: false },
+    { key: "resources.network", kind: "text", hint: "allow or deny", strong: true },
+    { key: "session.identity", kind: "text", hint: "header or start", strong: true },
+    { key: "session.pass_authorization", kind: "flag", hint: "", strong: true },
+    { key: "compat.connect_identity", kind: "flag", hint: "", strong: true },
+];
+const ENV_PREFIX = "launch.env.";
+const SETTING_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+function flattenSettings(prefix, value, out) {
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+        for (const [name, inner] of Object.entries(value)) {
+            if (prefix === "" && name === "variants") {
+                continue;
+            }
+            flattenSettings(prefix === "" ? name : prefix + "." + name, inner, out);
+        }
+    }
+    else {
+        out[prefix] = value;
+    }
+}
+function nestedSetting(key, value) {
+    const parts = key.split(".");
+    const section = parts[0] ?? "";
+    const rest = parts.slice(1);
+    let inner = value;
+    for (let i = rest.length - 1; i >= 0; i--) {
+        inner = Object.fromEntries([[rest[i] ?? "", inner]]);
+    }
+    return Object.fromEntries([[section, inner]]);
+}
+function settingValue(kind, typed) {
+    const text = typed.trim();
+    if (text === "") {
+        return { problem: "Give a value." };
+    }
+    if (kind === "count") {
+        return /^\d{1,9}$/.test(text) ? { value: Number(text) } : { problem: "Give a whole number." };
+    }
+    if (kind === "number") {
+        const n = Number(text);
+        return Number.isFinite(n) && n > 0 ? { value: n } : { problem: "Give a number above zero." };
+    }
+    return { value: text };
+}
+async function settingsTab(mine, body, space, name) {
+    const at = route("spaces", name, "settings");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Settings"), holder, message);
+    try {
+        const answer = await call("/api/v1/spaces/" + encodeURIComponent(name));
+        if (stale(mine)) {
+            return;
+        }
+        const set = {};
+        flattenSettings("", answer.settings ?? {}, set);
+        const known = SETTING_KEYS.map((k) => k.key);
+        const env = Object.keys(set)
+            .filter((k) => k.startsWith(ENV_PREFIX))
+            .sort();
+        const others = Object.keys(set)
+            .filter((k) => !known.includes(k) && !k.startsWith(ENV_PREFIX))
+            .sort();
+        const change = mayChange(space);
+        mount(holder, h("p", null, "What the space has set; a key that is not listed has its default. A change is agreed to on a page of the Hub; a setting marked with a star needs your password and the name of the space typed there."), table(["Setting", "Value now", "New value", "Action"], SETTING_KEYS.map((k) => settingRow(k, set[k.key], change, name, at, message))), h("h3", null, "Environment of the launch command"), env.length === 0
+            ? h("p", null, "No variable is set for the launch command.")
+            : table(["Variable", "Value", "Action"], env.map((key) => [
+                h("code", null, visible(cut(key.slice(ENV_PREFIX.length), 100))),
+                h("code", null, valueText(set[key])),
+                change
+                    ? h("div", { class: "actions" }, on(h("button", { type: "button", "aria-label": "Review removing the variable " + visible(cut(key.slice(ENV_PREFIX.length), 100)) }, "Remove"), {
+                        click: () => {
+                            void reviewChange(name, { kind: "settings", unset: [key] }, at, message);
+                        },
+                    }))
+                    : "",
+            ])), change ? envForm(name, at, message) : null, others.length === 0
+            ? null
+            : h("p", null, "Also set, and changed with the command line: ", others.map((k) => visible(cut(k, 60)) + " = " + valueText(set[k])).join(", "), "."), h("p", null, "The launch command, the schedule of a job and the settings of its variants are changed with ", h("code", null, "openseat settings"), ", ", h("code", null, "openseat deploy"), " and the project file. ", answer.self_access === true ? "The space may read its own state over its Hub socket." : ""), change ? null : h("p", null, "Only a collaborator or the owner changes the settings."));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+function settingRow(k, now, change, name, at, message) {
+    const label = visible(k.key);
+    const shown = h("code", null, k.key + (k.strong ? " *" : ""));
+    const current = now === undefined ? "Default" : h("code", null, valueText(now));
+    if (!change) {
+        return [shown, current, "", ""];
+    }
+    const buttons = [];
+    let input = null;
+    if (k.kind === "flag") {
+        for (const enable of [true, false]) {
+            buttons.push(on(h("button", { type: "button", "aria-label": "Review turning " + label + (enable ? " on" : " off") }, enable ? "Turn on" : "Turn off"), {
+                click: () => {
+                    void reviewChange(name, { kind: "settings", settings: nestedSetting(k.key, enable) }, at, message);
+                },
+            }));
+        }
+    }
+    else {
+        const field = h("input", { type: "text", placeholder: k.hint, "aria-label": "New value of " + label });
+        input = field;
+        buttons.push(on(h("button", { type: "button", "aria-label": "Review changing " + label }, "Review the change"), {
+            click: () => {
+                const made = settingValue(k.kind, field.value);
+                if ("problem" in made) {
+                    mount(message, label + ": " + made.problem);
+                    return;
+                }
+                void reviewChange(name, { kind: "settings", settings: nestedSetting(k.key, made.value) }, at, message);
+            },
+        }));
+    }
+    if (now !== undefined) {
+        buttons.push(on(h("button", { type: "button", "aria-label": "Review returning " + label + " to its default" }, "Return to default"), {
+            click: () => {
+                void reviewChange(name, { kind: "settings", unset: [k.key] }, at, message);
+            },
+        }));
+    }
+    return [shown, current, input, h("div", { class: "actions" }, ...buttons)];
+}
+function envForm(name, at, message) {
+    const variable = h("input", { type: "text", id: "env-name", placeholder: "REPORT_DIR", "aria-label": "Variable name" });
+    const value = h("input", { type: "text", id: "env-value", "aria-label": "Variable value" });
+    const review = on(h("button", { type: "button" }, "Review the change"), {
+        click: () => {
+            const key = variable.value.trim();
+            if (!SETTING_NAME.test(key)) {
+                mount(message, "Give a name of letters, digits and underscores.");
+                return;
+            }
+            void reviewChange(name, { kind: "settings", settings: nestedSetting(ENV_PREFIX + key, value.value) }, at, message);
+        },
+    });
+    return h("details", null, h("summary", null, "Set a variable"), h("p", null, "The process receives it as part of its environment. Do not put a secret here: a secret has its own part, and is never shown again. A change of the launch environment is agreed to with your password and the name of the space typed."), h("div", { class: "field" }, h("label", null, "Name ", variable)), h("div", { class: "field" }, h("label", null, "Value ", value)), h("p", null, review));
+}
+const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+async function secretsTab(mine, body, space, name) {
+    const at = route("spaces", name, "secrets");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Secrets"), holder, message);
+    try {
+        const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/secrets");
+        if (stale(mine)) {
+            return;
+        }
+        const rows = itemsOf(answer);
+        const change = mayChange(space);
+        mount(holder, h("p", null, "A secret reaches the space's instances as an environment variable. Its value is never shown, here or anywhere: the names are all the Hub gives back."), rows.length === 0
+            ? h("p", null, "The space has no secret.")
+            : table(["Name", "Changed", "Action"], rows.map((s) => [
+                h("code", null, visible(cut(s.name, 100))),
+                when(s.updated_at),
+                change
+                    ? on(h("button", { type: "button", "aria-label": "Review deleting the secret " + visible(cut(s.name, 100)) }, "Delete"), {
+                        click: () => {
+                            void reviewChange(name, { kind: "secret_delete", name: s.name }, at, message);
+                        },
+                    })
+                    : "",
+            ])), change ? secretForm(name, at, message) : h("p", null, "Only a collaborator or the owner changes the secrets."));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+function secretForm(name, at, message) {
+    const secret = h("input", { type: "text", id: "secret-name", autocomplete: "off", "data-1p-ignore": "true", "data-lpignore": "true", placeholder: "DATABASE_URL", "aria-label": "Name of the secret" });
+    const value = h("input", { type: "password", id: "secret-value", autocomplete: "off", "data-1p-ignore": "true", "data-lpignore": "true", "aria-label": "Value of the secret" });
+    const review = on(h("button", { type: "button" }, "Review the change"), {
+        click: () => {
+            const key = secret.value.trim();
+            const typed = value.value;
+            if (!SECRET_NAME.test(key)) {
+                mount(message, "Give a name of letters, digits and underscores.");
+                return;
+            }
+            if (typed === "") {
+                mount(message, "Give the value of the secret.");
+                return;
+            }
+            value.value = "";
+            void reviewChange(name, { kind: "secret_set", name: key, value: typed }, at, message);
+        },
+    });
+    return h("details", null, h("summary", null, "Set a secret"), h("p", null, "A secret that has this name is replaced. The change is agreed to on a page of the Hub, with your password and the name of the space typed; the value is sealed there and is never shown again."), h("div", { class: "field" }, h("label", null, "Name ", secret)), h("div", { class: "field" }, h("label", null, "Value ", value)), h("p", null, review));
+}
+const VISIBILITIES = [
+    ["private", "Private", "Only the owner and the people and groups below open it."],
+    ["all_users", "All users", "Everyone with an account on this Hub opens it."],
+    ["public", "Public", "Anyone opens it, with no sign-in."],
+];
+function visibilityWords(visibility) {
+    const found = VISIBILITIES.find(([key]) => key === visibility);
+    return found === undefined ? words(visibility) : found[1] + ". " + found[2];
+}
+async function accessTab(mine, body, space, name) {
+    const at = route("spaces", name, "access");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Access"), holder, message);
+    if (!isOwner(space)) {
+        mount(holder, h("p", null, "Only the owner of the space sees and changes who may open it."));
+        return;
+    }
+    try {
+        const data = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/access");
+        if (stale(mine)) {
+            return;
+        }
+        const ask = (edit) => {
+            void (async () => {
+                try {
+                    const fresh = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/access");
+                    const next = edit(fresh);
+                    await reviewChange(name, { kind: "access", visibility: next.visibility, rules: next.rules }, at, message);
+                }
+                catch (e) {
+                    mount(message, failed(e));
+                }
+            })();
+        };
+        mount(holder, h("dl", null, h("dt", null, "Who may open it"), h("dd", null, visibilityWords(data.visibility)), h("dt", null, "The owner"), h("dd", null, bdi(space.owner), " has every role, with no rule.")), h("div", { class: "actions" }, ...VISIBILITIES.filter(([key]) => key !== data.visibility).map(([key, label]) => on(h("button", { type: "button", "aria-label": "Review making the space " + label }, "Make it " + label.toLowerCase()), {
+            click: () => ask((now) => ({ visibility: key, rules: now.rules })),
+        }))), h("h3", null, "Rules"), data.rules.length === 0
+            ? h("p", null, "No rule gives a user or a group a role.")
+            : table(["Who", "Kind", "Role", "Action"], data.rules.map((rule) => [
+                bdi(rule.principal),
+                words(rule.principal_kind),
+                words(rule.role),
+                ruleActions(rule, ask),
+            ])), ruleForm(ask, message));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+function sameRule(a, b) {
+    return a.principal_kind === b.principal_kind && a.principal === b.principal;
+}
+function ruleActions(rule, ask) {
+    const label = visible(cut(rule.principal, 60));
+    const buttons = ["viewer", "collaborator"]
+        .filter((role) => role !== rule.role)
+        .map((role) => on(h("button", { type: "button", "aria-label": "Review making " + label + " a " + role }, "Make " + role), {
+        click: () => {
+            ask((now) => ({
+                visibility: now.visibility,
+                rules: now.rules.map((r) => (sameRule(r, rule) ? { principal_kind: r.principal_kind, principal: r.principal, role } : r)),
+            }));
+        },
+    }));
+    buttons.push(on(h("button", { type: "button", "aria-label": "Review taking away the rule of " + label }, "Take away"), {
+        click: () => {
+            ask((now) => ({ visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) }));
+        },
+    }));
+    return h("div", { class: "actions" }, ...buttons);
+}
+function ruleForm(ask, message) {
+    const who = h("input", { type: "text", id: "access-who", placeholder: "bob", "aria-label": "User or group name" });
+    const group = h("input", { type: "checkbox", id: "access-group" });
+    const give = (role) => {
+        const principal = who.value.trim();
+        if (principal === "") {
+            mount(message, "Give the name of the user or the group.");
+            return;
+        }
+        const rule = {
+            principal_kind: group.checked ? "group" : "user",
+            principal,
+            role,
+        };
+        ask((now) => ({ visibility: now.visibility, rules: [...now.rules.filter((r) => !sameRule(r, rule)), rule] }));
+    };
+    return h("details", null, h("summary", null, "Give a user or a group a role"), h("p", null, "A viewer opens the space. A collaborator also deploys, rolls back, and changes its settings and secrets. The change is agreed to on a page of the Hub, with your password and the name of the space typed."), h("div", { class: "field" }, h("label", null, "Name ", who)), h("div", { class: "field" }, h("label", null, group, " It is a group")), h("p", null, on(h("button", { type: "button" }, "Review making a viewer"), { click: () => give("viewer") }), " ", on(h("button", { type: "button" }, "Review making a collaborator"), { click: () => give("collaborator") })));
+}
+function attachedWords(as) {
+    switch (as) {
+        case "viewer":
+            return "Viewers: the application gets the token of each viewer who agrees.";
+        case "service":
+            return "The service: the space gets the integration's own token.";
+        case "owner":
+            return "The owner: a job gets its owner's token, for the state the owner approved.";
+        default:
+            return words(as);
+    }
+}
+async function integrationsTab(mine, body, space, name) {
+    const at = route("spaces", name, "integrations");
+    const holder = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
+    const message = h("p", { "aria-live": "polite" });
+    mount(body, h("h2", null, "Integrations"), holder, message);
+    try {
+        const rows = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/integrations");
+        if (stale(mine)) {
+            return;
+        }
+        const owner = isOwner(space);
+        mount(holder, rows.length === 0
+            ? h("p", null, "No integration is attached to the space.")
+            : table(["Integration", "Acts as", "Attached by", "Attached", "Action"], rows.map((a) => [
+                bdi(a.integration),
+                attachedWords(a.as),
+                a.attached_by === "" ? "An account that was removed" : bdi(a.attached_by),
+                when(a.attached_at),
+                owner
+                    ? on(h("button", { type: "button", "aria-label": "Review detaching " + visible(cut(a.integration, 60)) }, "Detach"), {
+                        click: () => {
+                            void reviewChange(name, { kind: "integration_detach", integration: a.integration }, at, message);
+                        },
+                    })
+                    : "",
+            ])), owner ? attachForm(space, name, at, message) : h("p", null, "Only the owner of the space attaches or detaches an integration."));
+    }
+    catch (e) {
+        if (!stale(mine)) {
+            mount(holder, failed(e));
+        }
+    }
+}
+function attachForm(space, name, at, message) {
+    const which = h("input", { type: "text", id: "attach-integration", placeholder: "github", "aria-label": "Integration" });
+    const attach = (as) => {
+        const integration = which.value.trim();
+        if (integration === "") {
+            mount(message, "Give the name of the integration.");
+            return;
+        }
+        const change = { kind: "integration_attach", integration, as };
+        if (as === "owner") {
+            const state = space.owner_approval?.current_state;
+            if (typeof state !== "string") {
+                mount(message, "The Hub did not say what state of the space you saw.");
+                return;
+            }
+            change.state = state;
+        }
+        void reviewChange(name, change, at, message);
+    };
+    return h("details", null, h("summary", null, "Attach an integration"), h("p", null, "Every change here is agreed to on a page of the Hub, with your password and the name of the space typed. An integration attached as the owner's approves the state of the space you see now."), h("div", { class: "field" }, h("label", null, "Integration ", which)), h("p", null, on(h("button", { type: "button" }, "Review attaching it for viewers"), { click: () => attach("viewer") }), " ", on(h("button", { type: "button" }, "Review attaching it as the service"), { click: () => attach("service") }), " ", on(h("button", { type: "button" }, "Review attaching it as the owner's"), { click: () => attach("owner") })));
 }
 const ROLES = ["admin", "publisher", "viewer"];
 function roleWords(role) {

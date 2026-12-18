@@ -17,6 +17,9 @@ interface SpaceRow {
   active_version: number | null;
   created_at: string;
   updated_at: string;
+  // Present for the owner only: the state the space is in, as the owner's
+  // approval counts it.
+  owner_approval?: { current_state?: string } | null;
 }
 
 interface InstanceRow {
@@ -35,6 +38,8 @@ interface VersionRow {
   trigger: string;
   created_at: string;
   source?: { repository?: string; ref?: string; commit?: string } | null;
+  // Set when a newer release wrote the version: it is listed and not activated.
+  not_understood?: string | null;
 }
 
 interface DeploymentRow {
@@ -172,6 +177,10 @@ function spacesTable(rows: SpaceRow[]): HTMLElement {
 const TABS: [string, string][] = [
   ["status", "Status"],
   ["versions", "Versions"],
+  ["settings", "Settings"],
+  ["secrets", "Secrets"],
+  ["access", "Access"],
+  ["integrations", "Integrations"],
   ["deployments", "Deployments"],
   ["logs", "Logs"],
   ["runs", "Runs"],
@@ -208,7 +217,12 @@ function tabsOf(space: SpaceRow): [string, string][] {
       case "schedule":
         return job && maker;
       case "notify":
+      case "settings":
+      case "secrets":
+      case "integrations":
         return maker;
+      case "access":
+        return isOwner(space);
       default:
         return true;
     }
@@ -251,7 +265,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
   const body = h("div", { id: "tab" });
   const shown = tabsOf(space);
   // A tab the space does not show is no screen of it: the status is.
-  if (!shown.some(([key]) => key === tab) && ["runs", "schedule", "params", "notify"].includes(tab)) {
+  if (!shown.some(([key]) => key === tab) && ["runs", "schedule", "params", "notify", "settings", "secrets", "access", "integrations"].includes(tab)) {
     tab = "status";
     id = null;
   }
@@ -288,7 +302,19 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
   );
   switch (tab) {
     case "versions":
-      await versionsTab(mine, body, name);
+      await versionsTab(mine, body, space, name);
+      break;
+    case "settings":
+      await settingsTab(mine, body, space, name);
+      break;
+    case "secrets":
+      await secretsTab(mine, body, space, name);
+      break;
+    case "access":
+      await accessTab(mine, body, space, name);
+      break;
+    case "integrations":
+      await integrationsTab(mine, body, space, name);
       break;
     case "deployments":
       if (id === null) {
@@ -389,7 +415,8 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
   }
 }
 
-async function versionsTab(mine: number, body: HTMLElement, name: string): Promise<void> {
+async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
+  const at = route("spaces", name, "versions");
   mount(body, h("h2", null, "Versions"), h("p", { "aria-busy": "true" }, "Loading."));
   try {
     const answer = await call<Page<VersionRow> | VersionRow[]>(
@@ -399,13 +426,16 @@ async function versionsTab(mine: number, body: HTMLElement, name: string): Promi
       return;
     }
     const rows = itemsOf(answer);
+    const message = h("p", { "aria-live": "polite" });
+    const keep = h("input", { type: "checkbox", id: "rollback-keep" });
+    const change = mayChange(space);
     mount(
       body,
       h("h2", null, "Versions"),
       rows.length === 0
         ? h("p", null, "No version yet.")
         : table(
-            ["Number", "Serving", "Made", "How", "Source", "Interpreter"],
+            ["Number", "Serving", "Made", "How", "Source", "Interpreter", "Action"],
             rows.map((v) => [
               String(v.number),
               v.active ? "Serving" : "",
@@ -413,8 +443,28 @@ async function versionsTab(mine: number, body: HTMLElement, name: string): Promi
               words(v.trigger),
               v.source ? bdi(sourceText(v.source)) : "",
               v.interpreter_version === null ? "" : bdi(v.interpreter_version),
+              change && !v.active && !v.not_understood
+                ? on(h("button", { type: "button", "aria-label": "Review rolling back to version " + String(v.number) }, "Roll back"), {
+                    click: () => {
+                      const rollback: { kind: string; version: number; keep_settings?: boolean } = { kind: "rollback", version: v.number };
+                      if ((keep as HTMLInputElement).checked) {
+                        rollback.keep_settings = true;
+                      }
+                      void reviewChange(name, rollback, at, message);
+                    },
+                  })
+                : "",
             ]),
           ),
+      change && rows.length > 0
+        ? h(
+            "div",
+            null,
+            h("p", null, h("label", null, keep, " Keep the settings the space has now; otherwise the version's own settings come back")),
+            h("p", null, "A rollback is agreed to on a page of the Hub. If the space follows its Git source, following stops."),
+          )
+        : null,
+      message,
     );
   } catch (e) {
     if (!stale(mine)) {

@@ -17,6 +17,54 @@ See the status and the known limitations in the [README](./README.md).
   and a test keeps it so. A build pod on Kubernetes no longer gets the Hub's
   own `SSL_CERT_FILE`, a path on the Hub's machine.
 
+### Dashboard: reviews for settings, secrets, access, integrations and rolling back; the token's exact life
+
+- **A space's page has four parts more**, Settings, Secrets, Access and
+  Integrations, and **Roll back** on each kept version that does not serve.
+  Each prepares a review through the dashboard's token, sends the browser to
+  the Hub's own page, which says the change in words, and comes back to the
+  same part with how the review ended. Settings are a row for each setting the
+  Hub has words for (the value now, a new value, return to default; switches
+  have Turn on and Turn off) and the launch environment's variables; Secrets
+  lists names only, deletes by a review of the first strength and sets or
+  replaces one by a strong review (the value is typed into a password field,
+  sent once to prepare the review and emptied at that moment; it is never
+  drawn, logged or stored by the browser); Access (the owner's alone) changes
+  who may open the space and gives, changes and takes away the roles of users
+  and groups by strong reviews that carry the whole list (read again from the
+  Hub when a button is clicked, so only that button's action is applied to
+  it); the secret's fields ask a password manager to leave them alone
+  (`autocomplete`, `data-1p-ignore`, `data-lpignore`); Integrations lists
+  the attachments and the owner attaches (for viewers, as the service, as the
+  owner's, with the state the owner saw) and detaches by strong reviews.
+  Buttons are shown to collaborators and owners as elsewhere (Access and the
+  attachments' buttons to the owner); a refusal of the Hub is shown with its
+  code and message.
+- **A rollback is a review** (`rollback`, the Confirm strength: new in the
+  Hub, `t_versions::ACTIVATE` had no words). The review is the only change of
+  its page and says which version the space goes back to, which serves now,
+  what it does by the kind of space, whether the version's settings come back
+  (each key that differs old to new, the schedule changed, given or removed)
+  or the current ones are kept (`keep_settings`), and that following a Git
+  source stops when it follows. A rollback that restores a strong key takes the
+  password (a strong review). One that brings settings back is refused if the
+  space changed since the words were written, and its words say what it does
+  to the owner's approval. The Hub refuses when it is prepared what the route refuses (a number
+  the space does not keep, another backend's version, one this release cannot
+  read, a backend that does not admit the person) and the version that serves
+  already; at the agreement it refuses with `review.object_changed` if the
+  number stands for another version, another serves, or another change of the
+  space is not over (`Deployer::activate_version_shown`, by the version's id,
+  under the space's gate). The deployer's checks
+  are one function, `Deployer::rollback_target`, which the route and the
+  review share.
+- **`expires_in` on the dashboard token's answer.** The exchange
+  (`POST /auth/dashboard-token`) and the renewal answer the seconds the token
+  has left by the Hub's clock (rounded down) beside `expires_at`; the dashboard
+  counts the token's life from the arrival of the answer by it, in place of
+  the five minutes it assumed (kept only for an answer that has none). The
+  `Date` header is no longer owed.
+
 ### The `kubernetes` kind: the chart's content-only install for a Hub outside the cluster (stage 6, 6.4-F, C92, C93; in progress)
 
 - **`outside.enabled` with `outside.route: direct`** installs the content
