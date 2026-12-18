@@ -10,6 +10,15 @@ See the status and the known limitations in the [README](./README.md).
 
 ### Fixes
 
+- `admin status` (and `GET /api/v1/admin/status`, which the dashboard reads)
+  no longer hangs when the data directory's NFS mount does not answer.
+  While the gate of `hub.lock` is shut it reads nothing of the volume and
+  says so among its warnings; while the gate is open each read of the
+  database, the backends' notes on the data directory and the credential
+  files waits at most 2 seconds. A part that was not read is named in the
+  answer's new `unknown` list, shown as unknown by the CLI and the
+  dashboard, with a warning that names its role and not its path.
+
 - Error messages that were written with a long run of spaces where a line
   continuation was meant (the image without `uv`, a tool the server no
   longer lists, the agent's epoch, a Hub's pod that cannot be checked, an

@@ -2233,7 +2233,22 @@ server's lease time, and another Hub may then take it. So:
     environments, and the writing of an upload. Reads are not gated.
   A hard mount that stops answering makes the confirmations wait, so the
   last success ages and the gate shuts by itself. While it is shut,
-  `admin status` says so among its warnings. **What is outside the gate**:
+  `admin status` says so among its warnings, and it answers at once:
+  it makes no read of the volume then. The `hub.lock:` warning says since
+  when and why, as the Hub's log does, and a `status:` warning says that
+  the database (on SQLite, whose file is on the volume) and the notes the
+  backends keep on the data directory are not read, and lists what is
+  shown as unknown. The answer's `unknown` names those parts (`database`,
+  `host_budget.memory`, `versions.uv`, `backends`, `warnings`), and the
+  CLI and the dashboard show them as unknown and never as absent. While the
+  gate is open each such read waits at most 2 seconds: one that does not
+  answer leaves its part unknown, with a `status:` warning that names what
+  was not read (`the database`, `the notes the backends keep on the data
+  directory`, `the credential files of the backends`, `the tools whose
+  version is shown`; never a path) and says it did not answer within the
+  2 seconds. A read cut off is left to end by itself, and no other of its
+  kind is begun until it has. Asking for the status holds no lock of the
+  Hub. **What is outside the gate**:
   the work that the helper-based kinds (`podman`, `systemd`) do on their
   own directories (a Hub outside serves `kubernetes` entries only), the
   `backup` and `db copy` commands, and the steps inside an environment

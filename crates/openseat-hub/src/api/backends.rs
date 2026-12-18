@@ -1,6 +1,7 @@
 //! `GET /admin/backends` and `POST /admin/backends/{name}/state`: the
 //! backends of the Hub, and their state (stage 4, C29, C31).
 
+use super::status_reads::{Reads, Role};
 use super::{ApiError, ApiResult, Caller, Json, ok};
 use crate::state::{App, config_protections};
 use axum::extract::{Path, State};
@@ -70,7 +71,7 @@ pub(super) async fn apply_state(
 /// order of the configuration, then those the database records and the
 /// configuration no longer has, as `missing`.
 pub async fn backend_infos(app: &App) -> Result<Vec<BackendInfo>, ApiError> {
-    infos(app, true).await
+    infos(app, Source::Strict).await
 }
 
 /// [`backend_infos`] for `admin status`, which is shown also while the
@@ -78,34 +79,48 @@ pub async fn backend_infos(app: &App) -> Result<Vec<BackendInfo>, ApiError> {
 /// spaces, when the protections were recorded, the backends no longer
 /// configured) is left at nothing, and what the Hub knows itself (kind,
 /// flags, protections, warning) is shown all the same.
-pub async fn status_backend_infos(app: &App) -> Vec<BackendInfo> {
-    infos(app, false).await.unwrap_or_default()
+pub async fn status_backend_infos(app: &App, reads: &Reads) -> Vec<BackendInfo> {
+    infos(app, Source::Status(reads)).await.unwrap_or_default()
+}
+
+/// How the reads of [`infos`] are made: the store's error is the answer's
+/// (`Strict`); or, for `admin status`, an error is left at nothing, each
+/// read is bounded and not made while the volume does not answer
+/// ([`Reads`]), and what was not read is named as unknown.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Strict,
+    Status(&'a Reads),
 }
 
 /// A read from the store: its error when `strict`, else `fallback`.
 async fn read<T, E>(
-    strict: bool,
+    source: Source<'_>,
     fallback: T,
     read: impl std::future::Future<Output = Result<T, E>>,
 ) -> Result<T, ApiError>
 where
     ApiError: From<E>,
 {
-    match read.await {
-        Ok(value) => Ok(value),
-        Err(e) if strict => Err(e.into()),
-        Err(_) => Ok(fallback),
+    let read = match source {
+        Source::Status(reads) => reads.bounded(Role::Database, "backends", read).await,
+        Source::Strict => Some(read.await),
+    };
+    match read {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(e)) if matches!(source, Source::Strict) => Err(e.into()),
+        Some(Err(_)) | None => Ok(fallback),
     }
 }
 
-async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
-    let recorded = read(strict, Vec::new(), app.store.backends()).await?;
-    let counts = read(strict, Default::default(), app.store.space_counts()).await?;
+async fn infos(app: &App, source: Source<'_>) -> Result<Vec<BackendInfo>, ApiError> {
+    let recorded = read(source, Vec::new(), app.store.backends()).await?;
+    let counts = read(source, Default::default(), app.store.space_counts()).await?;
     let mut infos = Vec::new();
     for entry in openseat_exec::kinds::entries(&app.config) {
         let name = entry.name.clone();
         // A state the store cannot give is shown as not known.
-        let state = read(strict, BackendState::Unknown, app.backends.state_of(&name)).await?;
+        let state = read(source, BackendState::Unknown, app.backends.state_of(&name)).await?;
         // What the safeguards read: a protection a probe left pending
         // shows what the last probe that decided it found when that was
         // missing or partial, and `pending` otherwise, which is what a
@@ -146,7 +161,7 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
                     .collect()
             })
             .unwrap_or_default();
-        let established_at = read(strict, None, app.store.protections(&name))
+        let established_at = read(source, None, app.store.protections(&name))
             .await?
             .map(|check| Timestamp::from_millis(check.checked_at));
         infos.push(BackendInfo {
@@ -161,10 +176,21 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
             protections,
             established_at,
             spaces: counts.get(&name).copied().unwrap_or(0),
-            instances: read(strict, 0, instances_on(app, &name)).await?,
+            instances: read(source, 0, instances_on(app, &name)).await?,
             publishers: entry.publishers.clone(),
             sweep: sweep_info(app, &name),
-            api_token: api_token_info_async(entry, &app.config.server.keys_dir).await,
+            api_token: match source {
+                Source::Status(reads) => {
+                    let (entry, keys_dir) = (entry.clone(), app.config.server.keys_dir.clone());
+                    reads
+                        .spawned(Role::Credentials, "backends", async move {
+                            api_token_info_async(&entry, &keys_dir).await
+                        })
+                        .await
+                        .flatten()
+                }
+                Source::Strict => api_token_info_async(entry, &app.config.server.keys_dir).await,
+            },
             kubernetes: kubernetes_info(app, entry),
             name,
         });
@@ -175,7 +201,7 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
         }
         infos.push(BackendInfo {
             spaces: counts.get(&row.name).copied().unwrap_or(0),
-            instances: read(strict, 0, instances_on(app, &row.name)).await?,
+            instances: read(source, 0, instances_on(app, &row.name)).await?,
             // Nothing is established for a backend that is not
             // configured, so its spaces are never counted as protected:
             // as the refusals and each space's own record say.

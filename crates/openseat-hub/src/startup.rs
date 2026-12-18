@@ -1715,6 +1715,7 @@ async fn build_app(
             holding,
             placing,
             hub_lock,
+            status_busy: Arc::default(),
             config_file_warning: std::sync::OnceLock::new(),
         });
         app.hub_sockets.attach(&app);

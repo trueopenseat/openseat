@@ -350,7 +350,7 @@ and is read by an administrator with a fresh sign-in only); why the Hub's machin
     active member, nor for one that is not active. At the agreement the Hub
     refuses with `review.object_changed` a node that is another start of its
     name, or no longer active.
-*   **Images, Content types, Status.** Read-only.
+*   **Images, Content types, Status.** Read-only. Status lists the server's warnings first; a part the Hub did not read (the gate of `hub.lock` is shut, or a read did not answer in 2 s) is shown as unknown and never as absent, and a warning says why.
 *   **Events.** The Hub's event log, oldest first, over a window (the last 24
     hours by default) with a search over what is loaded, and **Load more**. A
     client address is never shown in an event's detail, and an event of a space

@@ -1,6 +1,7 @@
 //! `GET /admin/status`: what an operator checks first.
 
 use super::meta::meta_of;
+use super::status_reads::{Probe, Reads, Role};
 use super::{ApiResult, Caller, ok};
 use crate::state::{App, has_protection};
 use axum::extract::State;
@@ -19,13 +20,21 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// The first line a tool prints for `--version`, without the tool's name.
+///
+/// The tool is started on a thread of the blocking pool: starting a program
+/// on a hard mount that does not answer waits, and no worker of the runtime
+/// does.
 pub async fn tool_version(tool: &Path) -> Option<String> {
-    let output = tokio::process::Command::new(tool)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .ok()?;
+    let tool = tool.to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(tool)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+    })
+    .await
+    .ok()?
+    .ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
     let line = text.lines().next()?.trim();
     let version = line.split_whitespace().nth(1).unwrap_or(line);
@@ -44,7 +53,16 @@ pub fn platform_text() -> String {
     format!("{} {} {}", platform.os, platform.os_version, platform.arch)
 }
 
-pub async fn status_of(app: &App) -> AdminStatus {
+pub async fn status_of(app: &Arc<App>) -> AdminStatus {
+    status_with(app, &Probe::of(app)).await
+}
+
+/// The answer of `admin status`, made with `probe`: which lock's gate
+/// decides what is read, how long a read may take, and, for the tests,
+/// which reads are slow. A part that was not read is named in `unknown`
+/// and said among the warnings ([`Reads`]).
+pub async fn status_with(app: &Arc<App>, probe: &Probe) -> AdminStatus {
+    let reads = Reads::new(app, probe);
     // The default backend, by its name; the others are shown by
     // `GET /api/v1/admin/backends`.
     let default = app.backends.default_name().to_owned();
@@ -113,14 +131,22 @@ pub async fn status_of(app: &App) -> AdminStatus {
             .filter(|i| !i.state.is_terminal())
             .count() as u32;
         instances += live;
-        if let Ok(Some(spec)) = app.deployer.wanted_spec(space).await {
+        // The memory a space may use is read from the store.
+        if let Some(Ok(Some(spec))) = reads
+            .bounded(
+                Role::Database,
+                "host_budget.memory",
+                app.deployer.wanted_spec(space),
+            )
+            .await
+        {
             memory += u64::from(live) * spec.settings.memory.as_bytes();
         }
     }
     let meta = meta_of(app);
     // What the store cannot say is left at nothing: the status is shown
     // also while the database is not reachable.
-    let backends = super::backends::status_backend_infos(app).await;
+    let backends = super::backends::status_backend_infos(app, &reads).await;
     AdminStatus {
         node: NodeStatus {
             // The node's name: `local` on SQLite unless `node.name` is set.
@@ -142,7 +168,11 @@ pub async fn status_of(app: &App) -> AdminStatus {
         },
         database: DatabaseStatus {
             kind: app.store.kind().as_str().to_owned(),
-            available: app.store.background().ping().await,
+            // Not known is shown as not available, and named in `unknown`.
+            available: reads
+                .bounded(Role::Database, "database", app.store.background().ping())
+                .await
+                .unwrap_or(false),
             schema_version: u32::try_from(HubStore::schema_version()).unwrap_or(0),
         },
         versions: VersionsStatus {
@@ -150,7 +180,15 @@ pub async fn status_of(app: &App) -> AdminStatus {
             api: meta.api_versions,
             project_schema: meta.project_schema_versions,
             plan: PLAN_VERSION,
-            uv: tool_version(&app.config.tools.uv).await,
+            uv: {
+                let uv = app.config.tools.uv.clone();
+                reads
+                    .spawned(Role::Tools, "versions.uv", async move {
+                        tool_version(&uv).await
+                    })
+                    .await
+                    .flatten()
+            },
             renv: (!app.config.interpreters.r.is_empty())
                 .then(|| app.config.tools.renv_version.clone()),
         },
@@ -162,16 +200,38 @@ pub async fn status_of(app: &App) -> AdminStatus {
         },
         content_mode: app.config.content.mode,
         warnings: {
-            let mut warnings = app.all_warnings().await;
-            warnings.extend(held_warnings(app).await);
-            warnings.extend(app.backends.unreadable_notes().await);
+            // What the store and the data directory say; each is read
+            // bounded, and left out and named when it is not read.
+            let mut warnings = app.warnings();
+            warnings.extend(
+                reads
+                    .bounded(Role::Database, "warnings", app.deployer.remains_warnings())
+                    .await
+                    .unwrap_or_default(),
+            );
+            warnings.extend(
+                reads
+                    .bounded(Role::Database, "warnings", held_warnings(app))
+                    .await
+                    .unwrap_or_default(),
+            );
+            let backends_set = Arc::clone(&app.backends);
+            warnings.extend(
+                reads
+                    .spawned(Role::Notes, "warnings", async move {
+                        backends_set.unreadable_notes().await
+                    })
+                    .await
+                    .unwrap_or_default(),
+            );
             // C35: a sweep that is shut waits for the operator.
             warnings.extend(super::backends::sweep_warnings(&backends));
             // C83: the token of a Hub outside near its end.
             warnings.extend(super::backends::token_warnings(&backends));
             // C89: `hub.lock` not confirmed in its window, or lost.
             warnings.extend(
-                app.hub_lock
+                probe
+                    .lock
                     .as_ref()
                     .and_then(|lock| lock.warning())
                     .map(|text| format!("hub.lock: {text}")),
@@ -184,6 +244,8 @@ pub async fn status_of(app: &App) -> AdminStatus {
                     .into_iter()
                     .map(|(name, why)| format!("backend `{name}`: PROBLEM: {why}")),
             );
+            // What was not read, and why (C89, C105).
+            warnings.extend(reads.warnings());
             warnings
         },
         backends,
@@ -200,6 +262,7 @@ pub async fn status_of(app: &App) -> AdminStatus {
                 tries: failure.tries,
             })
             .collect(),
+        unknown: reads.unknown(),
     }
 }
 
