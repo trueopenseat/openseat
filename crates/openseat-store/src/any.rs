@@ -555,6 +555,17 @@ impl HubStore {
         }
     }
 
+    /// Records, on PostgreSQL, that a Hub outside the cluster uses the
+    /// database, so that a Hub of release 6.4-D refuses it (stage 6,
+    /// 6.4-J). Nothing on SQLite, where `hub.lock` alone separates them.
+    pub async fn record_outside(&self, now: Millis) -> StoreResult<()> {
+        match self.plain() {
+            Plain::Sqlite(_) => Ok(()),
+            #[cfg(feature = "postgres")]
+            Plain::Postgres(store) => store.record_outside(now).await,
+        }
+    }
+
     /// The events of a space after `after`, oldest first, from `since` on:
     /// for reading a log forward and for following it.
     pub async fn list_events_after(

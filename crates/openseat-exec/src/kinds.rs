@@ -59,6 +59,9 @@ pub struct RemoteParts {
     /// Whether the machine stands down on `agent.epoch_lower` for a row
     /// it holds (C96 (2)): where the Hub's `hub.lock` is exclusive.
     pub stand_down: bool,
+    /// Whether this Hub is the first of its copy of the state (6.4-J,
+    /// C96 (3)): only such a Hub raises the epoch floor.
+    pub alone: bool,
 }
 
 /// A stand-in for what examines a backend of pods: the facts beside the
@@ -440,6 +443,7 @@ fn kubernetes(
     cfg.sweep_start = parts.sweeps.get(name).cloned().unwrap_or_default();
     cfg.fence = parts.fence.clone();
     cfg.stand_down = parts.stand_down;
+    cfg.alone = parts.alone;
     // Counted from the rows of every Hub process (C37). A `kubernetes`
     // entry requires both limits; one without them counts here nothing,
     // as its own budget does not either.
@@ -853,6 +857,7 @@ mod tests {
             examine: None,
             fence: None,
             stand_down: false,
+            alone: false,
         }
     }
 

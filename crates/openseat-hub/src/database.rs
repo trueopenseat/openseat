@@ -144,6 +144,38 @@ pub fn holder(what: &str) -> String {
     format!("{what} pid {} on {host}", std::process::id())
 }
 
+/// The `system_identifier` of the PostgreSQL server `config` names, for the
+/// id of the copy of the state that Hubs outside the cluster share (6.4-J).
+/// Read before the Hub's lock is taken, on a connection of its own that
+/// changes nothing. A role that may not call `pg_control_system()` is
+/// refused with the grant it needs: a copy that is told apart by name alone
+/// would take a restored database for the same one.
+#[cfg(feature = "postgres")]
+pub async fn system_identifier(config: &HubConfig) -> Result<String, String> {
+    use openseat_store::postgres::{Migrations, PgStore};
+    let settings =
+        crate::environment::pg_settings(&config.database, rustix::process::geteuid().as_raw())?;
+    let store = PgStore::open_with(&settings, crate::state::now_ms(), Migrations::None)
+        .await
+        .map_err(|e| store_refusal(&e))?;
+    let found = store.system_identifier().await;
+    store.close().await;
+    found.map_err(|e| {
+        format!(
+            "the PostgreSQL server's system identifier cannot be read ({e}): a Hub outside the \
+             cluster tells the copies of its database apart by it, so that a database restored \
+             under the same name is not taken for the same one. The Hub's role needs `GRANT \
+             EXECUTE ON FUNCTION pg_control_system() TO <the role>` (members of `pg_monitor` \
+             have it)"
+        )
+    })
+}
+
+#[cfg(not(feature = "postgres"))]
+pub async fn system_identifier(_config: &HubConfig) -> Result<String, String> {
+    Err("this build of the Hub was made without PostgreSQL".to_owned())
+}
+
 /// Refuses a database that does not record that the installation's Hubs
 /// take `hub.lock` (migration 38; stage 6, C94), for a Hub outside the
 /// cluster: such a database was made or left by a Hub that takes no lock.
@@ -2478,5 +2510,35 @@ mod tests {
         assert!(last.is_none(), "no write after 20 s: {last:?}");
         assert!(started.elapsed() > STOP_WORK_AFTER);
         opened.finish().await;
+    }
+
+    /// [6.4-J] The server's system identifier is read on a connection of
+    /// its own, before anything is opened: digits, the same at every call.
+    #[cfg(feature = "postgres")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_servers_system_identifier_is_read_before_anything_is_opened() {
+        let Some(server) = openseat_store::testing_postgres::server_or_skip(
+            "the_servers_system_identifier_is_read_before_anything_is_opened",
+        ) else {
+            return;
+        };
+        let db = server.fresh().await;
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8080\"\n\
+             data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+             [[interpreters.python]]\nversion = \"3.1\"\npath = \"/nonexistent/python3\"\n\
+             [[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n{1}",
+            dir.path().display(),
+            db.database_table(&dir.path().join("pg-password")),
+        );
+        let config = HubConfig::parse(&text).unwrap();
+        let first = system_identifier(&config).await.unwrap();
+        assert!(
+            !first.is_empty() && first.chars().all(|c| c.is_ascii_digit()),
+            "{first}"
+        );
+        assert_eq!(system_identifier(&config).await.unwrap(), first);
     }
 }

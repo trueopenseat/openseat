@@ -534,6 +534,13 @@ pub fn api_reason(error: &ApiError) -> &'static str {
 
 /// A failed create, as the machine reads it.
 pub fn create_error(error: ApiError) -> ClusterError {
+    match super::fence::fenced(&error) {
+        Some(super::fence::Fenced::BelowFloor(why)) => return ClusterError::Fenced(why),
+        // No epoch yet, or the floor unreadable: try again later; the pod
+        // was refused for nothing it is.
+        Some(super::fence::Fenced::NotYet(why)) => return ClusterError::Unavailable(why),
+        None => {}
+    }
     match &error {
         ApiError::Refused {
             refusal, message, ..
@@ -551,6 +558,11 @@ pub fn create_error(error: ApiError) -> ClusterError {
 
 /// A failed get, list or delete, as the machine reads it.
 pub fn call_error(error: ApiError) -> ClusterError {
+    match super::fence::fenced(&error) {
+        Some(super::fence::Fenced::BelowFloor(why)) => return ClusterError::Fenced(why),
+        Some(super::fence::Fenced::NotYet(why)) => return ClusterError::Unavailable(why),
+        None => {}
+    }
     match &error {
         ApiError::Refused {
             refusal: Refusal::Conflict,

@@ -83,7 +83,9 @@ impl RemoteRecords for ReadRows {
         Box::pin(async { stores_nothing() })
     }
     fn highest_epoch(&self) -> BoxFuture<'_, Result<i64>> {
-        Box::pin(async { stores_nothing() })
+        // A read: the epoch `check` would stamp its probe pods with when the
+        // fence at the API is on (6.4-J) comes from the rows it was given.
+        Box::pin(async move { Ok(self.0.iter().map(|r| r.owner_epoch).max().unwrap_or(0)) })
     }
     fn delete_ended(&self, _ended_before: i64) -> BoxFuture<'_, Result<u64>> {
         Box::pin(async { stores_nothing() })
@@ -236,6 +238,7 @@ pub async fn parts(
         // `check` holds no lock and changes nothing (C112).
         fence: None,
         stand_down: false,
+        alone: false,
     }))
 }
 
@@ -956,7 +959,8 @@ mod tests {
     #[tokio::test]
     async fn the_rows_of_check_refuse_every_write() {
         let rows = ReadRows(Vec::new());
-        assert!(rows.highest_epoch().await.is_err());
+        // A read, not a write: the epoch the fence's probes carry (6.4-J).
+        assert_eq!(rows.highest_epoch().await.unwrap(), 0);
         assert!(rows.delete_ended(0).await.is_err());
         assert!(rows.list(None, true).await.unwrap().is_empty());
     }

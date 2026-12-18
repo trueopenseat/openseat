@@ -43,6 +43,8 @@
 //! * [`kubeconfig`] (piece 6.4-I): the kubeconfig of a Hub outside the
 //!   cluster (C98): its context, its authority and its credential, a
 //!   credential plug-in run with a time-out and its answer kept.
+//! * [`fence`] (piece 6.4-J): the fence at the API (C96 (3)): the epoch
+//!   annotation, the claim before a delete, the floor.
 //! * [`uids`]: the user ids of `build_uids` (C18), claimed by builds,
 //!   probe pods and check pods alike in one store on the volume.
 
@@ -52,6 +54,7 @@ pub mod client;
 pub mod cluster;
 pub mod compare;
 pub mod deadline;
+pub mod fence;
 pub mod files;
 pub mod images;
 pub mod kind;

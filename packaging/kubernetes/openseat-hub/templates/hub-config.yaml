@@ -40,6 +40,9 @@ data:
     namespace = {{ $c.namespace | quote }}
     volume_claim = {{ $c.volumeClaim | quote }}
     agent_image = {{ $c.agentImage | quote }}
+{{- if .Values.epochFence.enabled }}
+    epoch_floor = {{ include "openseat.epochFloorName" . | quote }}
+{{- end }}
     architecture = {{ $c.architecture | quote }}
     space_uids = {{ toJson $c.spaceUids }}
     build_uids = {{ toJson $c.buildUids }}

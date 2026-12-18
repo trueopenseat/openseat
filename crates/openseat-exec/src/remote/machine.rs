@@ -234,6 +234,11 @@ pub struct RemoteConfig {
     /// path, and creates and deletes on the backend stop
     /// ([`Remote::stood_down`]) until the operator has decided.
     pub stand_down: bool,
+    /// Whether this Hub started alone in its copy of the state: no other
+    /// member held the lock of its scope (6.4-J, C96 (3)). Only such a
+    /// start raises the epoch floor of the fence at the API; a member
+    /// that joins others takes an epoch of at least the floor.
+    pub alone: bool,
     /// Whether this Hub runs outside the cluster (C82): it then accepts
     /// no agent built before 6.4-C, whose certificate carries its one-time
     /// value and no binding, whatever its pod's age (C86). Set from the
@@ -300,6 +305,9 @@ type Gates = (
     Arc<Mutex<SweepGate>>,
     Arc<Mutex<Option<String>>>,
     Arc<Mutex<Arc<PodsSeen>>>,
+    // The machine's shared state, for the epoch (6.4-J); `None` for a
+    // backend given a list of pods by the tests alone.
+    Option<Arc<Shared>>,
 );
 
 /// What the Hub saw of one pod in the last complete list of the cluster's
@@ -376,15 +384,37 @@ impl SweepGates {
                 Arc::clone(&remote.sh.gate),
                 Arc::clone(&remote.sh.stood_down),
                 Arc::clone(&remote.sh.seen),
+                Some(Arc::clone(&remote.sh)),
             ),
         );
+    }
+
+    /// Computes the epoch of every backend with the fence at the API on,
+    /// which raises the floor where this Hub started alone (C96 (3)), and
+    /// says each that failed, with why. A Hub does it while it still holds
+    /// admission, so that a Hub that starts after it computes its epoch
+    /// from the floor this one raised.
+    pub async fn settle_epochs(&self) -> Vec<(String, String)> {
+        let all: Vec<(String, Arc<Shared>)> = lock(&self.0)
+            .iter()
+            .filter_map(|(name, (_, _, _, sh))| Some((name.clone(), Arc::clone(sh.as_ref()?))))
+            .collect();
+        let mut failed = Vec::new();
+        for (name, sh) in all {
+            if sh.cluster.fence_on()
+                && let Err(e) = sh.epoch().await
+            {
+                failed.push((name, e.to_string()));
+            }
+        }
+        failed
     }
 
     /// Each backend whose machine stood down, with why (C96 (2)).
     pub fn all_stood_down(&self) -> Vec<(String, String)> {
         lock(&self.0)
             .iter()
-            .filter_map(|(name, (_, why, _))| Some((name.clone(), lock(why).clone()?)))
+            .filter_map(|(name, (_, why, _, _))| Some((name.clone(), lock(why).clone()?)))
             .collect()
     }
 
@@ -392,7 +422,7 @@ impl SweepGates {
     pub fn stood_down(&self, backend: &str) -> Option<String> {
         lock(&self.0)
             .get(backend)
-            .and_then(|(_, why, _)| lock(why).clone())
+            .and_then(|(_, why, _, _)| lock(why).clone())
     }
 
     /// The pods of the last complete list of a backend; `None` for a
@@ -401,7 +431,7 @@ impl SweepGates {
     pub fn pods(&self, backend: &str) -> Option<Arc<PodsSeen>> {
         let seen = lock(&self.0)
             .get(backend)
-            .map(|(_, _, seen)| Arc::clone(seen))?;
+            .map(|(_, _, seen, _)| Arc::clone(seen))?;
         let list = lock(&seen).clone();
         Some(list)
     }
@@ -414,7 +444,7 @@ impl SweepGates {
     pub fn find_pods(&self, names: &[String]) -> HashMap<String, (i64, PodSeen)> {
         let lists: Vec<Arc<PodsSeen>> = lock(&self.0)
             .values()
-            .map(|(_, _, seen)| lock(seen).clone())
+            .map(|(_, _, seen, _)| lock(seen).clone())
             .collect();
         let mut found = HashMap::new();
         for list in lists {
@@ -437,6 +467,7 @@ impl SweepGates {
                 Arc::new(Mutex::new(SweepGate::Waiting)),
                 Arc::default(),
                 Arc::default(),
+                None,
             )
         });
         *lock(&entry.2) = Arc::new(seen);
@@ -447,7 +478,7 @@ impl SweepGates {
     pub fn get(&self, backend: &str) -> Option<SweepGate> {
         lock(&self.0)
             .get(backend)
-            .map(|(gate, _, _)| lock(gate).clone())
+            .map(|(gate, _, _, _)| lock(gate).clone())
     }
 }
 
@@ -529,6 +560,7 @@ impl RemoteConfig {
             volume_root: None,
             fence: None,
             stand_down: false,
+            alone: true,
             outside: false,
             route: None,
         }
@@ -552,6 +584,7 @@ pub fn stood_down_text(backend: &str, instance: &str) -> String {
 struct Halting {
     inner: Arc<dyn Cluster>,
     stood_down: Arc<Mutex<Option<String>>>,
+    backend: String,
 }
 
 impl Halting {
@@ -559,6 +592,29 @@ impl Halting {
         lock(&self.stood_down)
             .as_ref()
             .map(|why| ClusterError::Unavailable(why.clone()))
+    }
+
+    /// The API's fence refused this Hub for an epoch below the floor
+    /// (6.4-J, C96 (3)): it stands down, as on `agent.epoch_lower`, and
+    /// the refusal becomes the one every later call gets.
+    fn behind(&self, why: &str) -> ClusterError {
+        let text = crate::kubernetes::fence::behind_text(&self.backend, why);
+        let mut stood = lock(&self.stood_down);
+        if stood.is_none() {
+            tracing::error!(backend = %self.backend, "{text}");
+            *stood = Some(text.clone());
+        }
+        ClusterError::Unavailable(text)
+    }
+
+    fn watch<T>(
+        &self,
+        result: std::result::Result<T, ClusterError>,
+    ) -> std::result::Result<T, ClusterError> {
+        match result {
+            Err(ClusterError::Fenced(why)) => Err(self.behind(&why)),
+            other => other,
+        }
     }
 }
 
@@ -573,7 +629,7 @@ impl Cluster for Halting {
     ) -> crate::backend::BoxFuture<'a, std::result::Result<Pod, ClusterError>> {
         match self.refused() {
             Some(e) => Box::pin(async move { Err(e) }),
-            None => self.inner.create(plan, sent),
+            None => Box::pin(async move { self.watch(self.inner.create(plan, sent).await) }),
         }
     }
     fn get<'a>(
@@ -597,7 +653,37 @@ impl Cluster for Halting {
     ) -> crate::backend::BoxFuture<'a, std::result::Result<(), ClusterError>> {
         match self.refused() {
             Some(e) => Box::pin(async move { Err(e) }),
-            None => self.inner.delete(name, uid),
+            None => Box::pin(async move { self.watch(self.inner.delete(name, uid).await) }),
+        }
+    }
+    fn epoch_known(&self, epoch: i64) {
+        self.inner.epoch_known(epoch);
+    }
+    fn fence_on(&self) -> bool {
+        self.inner.fence_on()
+    }
+    fn floor(
+        &self,
+    ) -> crate::backend::BoxFuture<'_, std::result::Result<Option<i64>, ClusterError>> {
+        self.inner.floor()
+    }
+    fn raise_floor(
+        &self,
+        epoch: i64,
+    ) -> crate::backend::BoxFuture<'_, std::result::Result<Option<i64>, ClusterError>> {
+        match self.refused() {
+            Some(e) => Box::pin(async move { Err(e) }),
+            None => Box::pin(async move { self.watch(self.inner.raise_floor(epoch).await) }),
+        }
+    }
+    fn claim<'a>(
+        &'a self,
+        name: &'a str,
+        uid: Option<&'a str>,
+    ) -> crate::backend::BoxFuture<'a, std::result::Result<(), ClusterError>> {
+        match self.refused() {
+            Some(e) => Box::pin(async move { Err(e) }),
+            None => Box::pin(async move { self.watch(self.inner.claim(name, uid).await) }),
         }
     }
     fn differences(&self, sent: &Value, pod: &Pod) -> Vec<String> {
@@ -976,6 +1062,7 @@ impl Remote {
         let cluster: Arc<dyn Cluster> = Arc::new(Halting {
             inner: cluster,
             stood_down: Arc::clone(&stood_down),
+            backend: cfg.backend.clone(),
         });
         Remote {
             sh: Arc::new(Shared {
@@ -1211,16 +1298,55 @@ impl Shared {
             .get_or_try_init(|| async {
                 let highest = self.records.highest_epoch().await?;
                 let mut want = highest.saturating_add(1).max(now_ms());
-                loop {
+                // The fence at the API (6.4-J, C96 (3)). A member that
+                // joins others takes an epoch of at least the floor: the
+                // floor is the epoch of the Hub that began this copy's
+                // generation, and clocks of hosts differ. A Hub that
+                // started alone keeps its own, and is below the floor
+                // only when another Hub started since (or its clock is
+                // behind that Hub's): it stands down, below.
+                let floor = if self.cluster.fence_on() {
+                    self.cluster
+                        .floor()
+                        .await
+                        .map_err(|e| unavailable(e.to_string()))?
+                } else {
+                    None
+                };
+                if let Some(floor) = floor
+                    && !self.cfg.alone
+                {
+                    want = want.max(floor);
+                }
+                let epoch = loop {
                     let last = LAST_EPOCH.load(Ordering::SeqCst);
                     want = want.max(last + 1);
                     if LAST_EPOCH
                         .compare_exchange(last, want, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                     {
-                        return Ok::<i64, Error>(want);
+                        break want;
+                    }
+                };
+                self.cluster.epoch_known(epoch);
+                if let Some(floor) = floor {
+                    if epoch < floor {
+                        let why = format!(
+                            "the epoch of this Hub, {epoch}, is below the floor {floor}: another \
+                             Hub has started with a copy of the state since, or this host's clock \
+                             is behind its host's"
+                        );
+                        let text = crate::kubernetes::fence::behind_text(&self.cfg.backend, &why);
+                        tracing::error!(backend = %self.cfg.backend, "{text}");
+                        lock(&self.stood_down).get_or_insert(text);
+                    } else if self.cfg.alone {
+                        self.cluster
+                            .raise_floor(epoch)
+                            .await
+                            .map_err(|e| unavailable(e.to_string()))?;
                     }
                 }
+                Ok::<i64, Error>(epoch)
             })
             .await
             .copied()
@@ -1298,6 +1424,7 @@ impl Shared {
                     for hook in lock(&self.on_taken).iter() {
                         hook(id);
                     }
+                    self.adopt(&taken);
                     Ok(taken)
                 }
                 // Not taken: another task of this process may have taken
@@ -1316,6 +1443,27 @@ impl Shared {
             };
         }
         Err(lost(id))
+    }
+
+    /// A pod taken with its row is claimed for this Hub's epoch (6.4-J,
+    /// C96 (3)): the API then holds this Hub's epoch on it and a new
+    /// `resourceVersion`, so that a Hub that read the pod before cannot
+    /// delete it, and one behind the floor is refused. Best effort and
+    /// off the take's path: a delete claims again.
+    fn adopt(self: &Arc<Self>, row: &RemoteInstance) {
+        if !self.cluster.fence_on() {
+            return;
+        }
+        let (sh, name, uid) = (
+            Arc::clone(self),
+            super::cluster::pod_name(row.id.as_str()),
+            row.pod_uid.clone(),
+        );
+        tokio::spawn(async move {
+            if let Err(e) = sh.cluster.claim(&name, uid.as_deref()).await {
+                tracing::warn!(pod = %name, error = %e, "the pod taken with its row was not claimed");
+            }
+        });
     }
 
     /// Whether a row that is not this process's now may be taken by it:

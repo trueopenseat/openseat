@@ -1639,6 +1639,61 @@ async fn the_schema_records_that_its_hubs_take_the_lock_and_no_binary_runs_besid
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_record_of_hubs_outside_is_refused_by_a_release_that_does_not_know_it() {
+    // 6.4-J: a Hub outside records its use of the database where a Hub of
+    // release 6.4-D finds a migration it does not know, of a serial above
+    // any binary's: C104 (4) makes it refuse the database. This release
+    // knows the record, reads the migrations without it, and goes on.
+    let Some(case) = case().await else { return };
+    let store = case.open().await;
+    let before: i64 = {
+        let mut conn = case.admin().await;
+        sqlx::query_scalar("SELECT count(*) FROM schema_migrations")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+    };
+    assert!(!store.outside_recorded().await.unwrap());
+    store.record_outside(NOW).await.unwrap();
+    store.record_outside(NOW).await.unwrap();
+    assert!(store.outside_recorded().await.unwrap());
+    store.close().await;
+    // What the release before reads (its own queries, as they were).
+    let mut conn = case.admin().await;
+    let applied: i64 = sqlx::query_scalar("SELECT max(number) FROM schema_migrations")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(applied, PgStore::OUTSIDE_RECORD);
+    let unknown: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT number, release_serial FROM schema_migrations WHERE number > $1 ORDER BY number",
+    )
+    .bind(38_i64)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    let unknown: Vec<(i64, u32)> = unknown
+        .into_iter()
+        .map(|(n, s)| (n, u32::try_from(s).unwrap()))
+        .collect();
+    assert_eq!(unknown.len(), 1);
+    for own in [1, 2, 7] {
+        assert!(
+            openseat_store::releases::too_new(&unknown, own).is_some(),
+            "a binary of serial {own} refuses"
+        );
+    }
+    // This release opens it, again and again, and applies nothing.
+    case.open().await.close().await;
+    case.open().await.close().await;
+    let still: i64 = sqlx::query_scalar("SELECT count(*) FROM schema_migrations")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(still, before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_schema_is_served_one_release_ahead_and_refused_two_ahead() {
     // C13: the migration of a release one ahead is unknown and does not
     // stop this release; one of a release two ahead does.
