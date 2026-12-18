@@ -29,6 +29,11 @@
 #   OPENSEAT_TEST_IMAGE
 #               an image BY DIGEST that has `sleep` and `cat`, pullable by
 #               the nodes. Default: a pinned busybox of registry.k8s.io.
+#   OPENSEAT_TEST_AGENT_IMAGE
+#               the agent's image BY DIGEST, pullable by the nodes. The relay
+#               runs it (`openseat-agent relay`): without it the two cases
+#               that need the relay's pods to run are skipped, since the
+#               image above has no relay in it.
 #   OPENSEAT_TEST_NODE
 #               the node the AppArmor cases use (default: the cluster's
 #               only node; with several nodes the cases are skipped unless
@@ -1462,11 +1467,17 @@ else
         printf '%s\n' "$rel_sa_cert" | sed 's/^/      /'
         echo '    replicas: 2'
     } >"$work/relay-values.yaml"
+    # The relay runs the agent's image; with another image its pods end at
+    # once (the first cluster run, 6.4-E).
+    relay_agent=${OPENSEAT_TEST_AGENT_IMAGE:-}
+    printf 'content:\n  agentImage: "%s"\n' "${relay_agent:-$image}" >"$work/relay-agent.yaml"
     kc create namespace "$rel_hub" >/dev/null 2>&1
     kc label namespace "$rel_hub" pod-security.kubernetes.io/enforce=restricted pod-security.kubernetes.io/warn=restricted >/dev/null 2>&1
-    if out=$(helm install "$rel_rel" "$chart" -n "$rel_hub" -f "$work/relay-values.yaml" 2>&1); then
+    if out=$(helm install "$rel_rel" "$chart" -n "$rel_hub" -f "$work/relay-values.yaml" -f "$work/relay-agent.yaml" 2>&1); then
         ok "helm install of the relay for a Hub outside the cluster"
-        if kc rollout status "deployment/$rel_rel-relay" -n "$rel_hub" --timeout=180s >/dev/null 2>&1; then
+        if [ -z "$relay_agent" ]; then
+            skipped "the relay's two pods run under the restricted pod security level" "OPENSEAT_TEST_AGENT_IMAGE is not set: the relay runs the agent's image"
+        elif kc rollout status "deployment/$rel_rel-relay" -n "$rel_hub" --timeout=180s >/dev/null 2>&1; then
             ok "the relay's two pods run under the restricted pod security level"
         else
             bad "the relay's two pods run under the restricted pod security level" "$(first_line "$(kc get pods -n "$rel_hub" 2>&1)")"
@@ -1504,12 +1515,17 @@ else
         fi
         # A rolling update keeps one replica serving: the restart of the
         # pods by a changed list of ranges ends with both ready again.
-        if out=$(helm upgrade "$rel_rel" "$chart" -n "$rel_hub" -f "$work/relay-values.yaml" \
-            --set-json 'outside.podRanges=["10.0.0.0/8","172.16.0.0/12"]' 2>&1) &&
-            kc rollout status "deployment/$rel_rel-relay" -n "$rel_hub" --timeout=180s >/dev/null 2>&1; then
+        out=$(helm upgrade "$rel_rel" "$chart" -n "$rel_hub" -f "$work/relay-values.yaml" -f "$work/relay-agent.yaml" \
+            --set-json 'outside.podRanges=["10.0.0.0/8","172.16.0.0/12"]' 2>&1)
+        up=$?
+        if [ "$up" -ne 0 ]; then
+            bad "a changed range list restarts the relay's pods one at a time" "$(first_line "$out")"
+        elif [ -z "$relay_agent" ]; then
+            skipped "a changed range list restarts the relay's pods one at a time" "OPENSEAT_TEST_AGENT_IMAGE is not set: the relay runs the agent's image"
+        elif kc rollout status "deployment/$rel_rel-relay" -n "$rel_hub" --timeout=180s >/dev/null 2>&1; then
             ok "a changed range list restarts the relay's pods one at a time"
         else
-            bad "a changed range list restarts the relay's pods one at a time" "$(first_line "$out")"
+            bad "a changed range list restarts the relay's pods one at a time" "$(first_line "$(kc get pods -n "$rel_hub" 2>&1)")"
         fi
         helm uninstall "$rel_rel" -n "$rel_hub" >/dev/null 2>&1
     else

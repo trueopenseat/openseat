@@ -118,6 +118,35 @@ fn record(protect: &Protect) -> LastEstablished {
     }
 }
 
+/// [6.4-E] C92, C87: with the relay as the way to the agents, every one of
+/// the five probe pods tries the relay's exposed address and is refused it
+/// beside the Hub's own connection. (The first cluster run found the first
+/// instance pod without the attempt, so that `network_policy` stayed
+/// pending with "the probe gave no answer".)
+#[tokio::test]
+async fn with_a_relay_every_probe_pod_tries_its_exposed_address() {
+    let mut world = World::sound();
+    world.relay = true;
+    let (_scripted, protect) = established(world).await;
+    assert!(protect.refusal().is_none(), "{:?}", protect.refusal());
+    let attempts = protect.attempts().unwrap();
+    for pod in [
+        "instances-a",
+        "instances-b",
+        "builds-a",
+        "builds-b",
+        "runs-a",
+    ] {
+        let name = format!("{pod}-relay");
+        let a = attempts
+            .iter()
+            .find(|a| a.name == name)
+            .unwrap_or_else(|| panic!("no `{name}`"));
+        assert_eq!(a.outcome, ProbeOutcome::Refused, "{a:?}");
+        assert!(a.detail.contains("the relay's exposed address"), "{a:?}");
+    }
+}
+
 /// [Proof] On a cluster whose rules are in force every protection of the
 /// three columns is present but `resource_limits`, which is partial, and
 /// what follows from the rows; content is not refused; each attempt is
