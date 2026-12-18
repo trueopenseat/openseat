@@ -169,3 +169,99 @@ pub fn behind_text(backend: &str, why: &str) -> String {
          that should not run, or fence its host, then restart this one (C96, C97)"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(status: u16, reason: Refusal, message: &str) -> ApiError {
+        ApiError::Refused {
+            refusal: reason,
+            status,
+            reason: String::new(),
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_epoch_is_read_from_the_annotation_and_nowhere_else() {
+        let pod = stamped(&json!({"metadata": {"name": "a"}}), 1_700_000_000_000);
+        assert_eq!(pod_epoch(&pod), Some(1_700_000_000_000));
+        assert_eq!(
+            pod["metadata"]["annotations"][ANNOTATION_EPOCH],
+            "1700000000000"
+        );
+        for text in ["", "0", "-5", "12x", " 5", "1.5"] {
+            let pod = json!({"metadata": {"annotations": {ANNOTATION_EPOCH: text}}});
+            assert_eq!(pod_epoch(&pod), None, "{text:?}");
+        }
+        assert_eq!(pod_epoch(&json!({"metadata": {}})), None);
+        // The label of the same name is not the epoch.
+        assert_eq!(
+            pod_epoch(&json!({"metadata": {"labels": {ANNOTATION_EPOCH: "5"}}})),
+            None
+        );
+    }
+
+    #[test]
+    fn stamping_keeps_what_the_pod_has_and_does_not_change_the_original() {
+        let pod = json!({"metadata": {"name": "a", "annotations": {"x": "y"}}});
+        let stamped = stamped(&pod, 7);
+        assert_eq!(stamped["metadata"]["annotations"]["x"], "y");
+        assert_eq!(stamped["metadata"]["annotations"][ANNOTATION_EPOCH], "7");
+        assert!(pod["metadata"]["annotations"].get(ANNOTATION_EPOCH).is_none());
+    }
+
+    #[test]
+    fn a_claim_is_a_patch_of_two_annotations_on_the_version_as_read() {
+        let patch = claim_patch(9, "c-1", "412");
+        assert_eq!(patch["metadata"]["resourceVersion"], "412");
+        assert_eq!(patch["metadata"]["annotations"][ANNOTATION_EPOCH], "9");
+        assert_eq!(patch["metadata"]["annotations"][ANNOTATION_CLAIM], "c-1");
+        assert_eq!(patch["metadata"]["annotations"].as_object().unwrap().len(), 2);
+        assert!(patch.get("spec").is_none());
+    }
+
+    #[test]
+    fn a_floor_is_a_non_negative_whole_number_in_the_data_and_nothing_else() {
+        let map = |data: Value| json!({"kind": "ConfigMap", "data": data});
+        assert_eq!(floor_of(&map(json!({FLOOR_KEY: "0"}))), Ok(0));
+        assert_eq!(floor_of(&map(json!({FLOOR_KEY: "1700000000000"}))), Ok(1_700_000_000_000));
+        for bad in [json!({}), json!({FLOOR_KEY: "-1"}), json!({FLOOR_KEY: "x"}), json!({FLOOR_KEY: 5})] {
+            assert!(floor_of(&map(bad.clone())).is_err(), "{bad}");
+        }
+        assert!(floor_of(&json!({"kind": "ConfigMap"})).is_err());
+        let patch = floor_patch(12, "3");
+        assert_eq!(patch["data"][FLOOR_KEY], "12");
+        assert_eq!(patch["metadata"]["resourceVersion"], "3");
+    }
+
+    #[test]
+    fn only_the_policys_own_words_are_the_fence() {
+        let floor = format!("ValidatingAdmissionPolicy 'x' denied request: below the {FLOOR_MARK} of c");
+        let behind = format!("denied request: the pod's epoch is {BEHIND_MARK} (C96)");
+        assert_eq!(
+            fenced(&refused(403, Refusal::Forbidden, &floor)),
+            Some(Fenced::BelowFloor(floor.clone()))
+        );
+        assert_eq!(
+            fenced(&refused(403, Refusal::Forbidden, &behind)),
+            Some(Fenced::PodIsLater(behind))
+        );
+        // Any other refusal, of the same status, is not the fence.
+        assert_eq!(fenced(&refused(403, Refusal::Forbidden, "denied request: another rule")), None);
+        assert_eq!(fenced(&refused(409, Refusal::Conflict, &floor)), None);
+        assert_eq!(fenced(&ApiError::Transport(floor)), None);
+    }
+
+    #[test]
+    fn an_epoch_is_set_once_and_never_lowered() {
+        let cell = EpochCell::default();
+        assert_eq!(cell.get(), None);
+        cell.set(5);
+        cell.set(3);
+        assert_eq!(cell.get(), Some(5));
+        cell.set(8);
+        assert_eq!(cell.get(), Some(8));
+    }
+}

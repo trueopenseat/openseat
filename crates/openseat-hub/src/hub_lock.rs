@@ -775,4 +775,195 @@ mod tests {
         assert!(refused.contains("is lost"), "{refused}");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
+
+    fn none() -> OnLost {
+        Box::new(|_| {})
+    }
+
+    fn postgres(host: &str, name: &str) -> openseat_types::config::DatabaseConfig {
+        openseat_types::config::DatabaseConfig {
+            kind: openseat_types::config::DatabaseKind::Postgres,
+            host: Some(host.to_owned()),
+            name: name.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// [6.4-J, C98] Hubs outside the cluster that name one PostgreSQL
+    /// database alike share a lock, the first of them says it was alone
+    /// and the rest say they were not.
+    #[test]
+    fn members_outside_that_name_a_database_alike_share_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = postgres("db.example.org", "openseat");
+        let (scope, mode) = scope_for(true, &database);
+        assert!(matches!(scope, Scope::Copy(_)));
+        assert_eq!(mode, Mode::Shared);
+        let one = HubLock::take(dir.path(), &scope, mode, "member a", none()).unwrap();
+        let two = HubLock::take(dir.path(), &scope, mode, "member b", none()).unwrap();
+        let three = HubLock::take(dir.path(), &scope, mode, "member c", none()).unwrap();
+        assert!(one.alone(), "the first of its copy");
+        assert!(!two.alone() && !three.alone(), "the others join");
+        assert_eq!(one.scope(), &scope);
+        assert!(
+            one.path()
+                .ends_with(format!("{COPY_PREFIX}{}", copy_id(&database)))
+        );
+        // A member that leaves and one that comes back while another is
+        // there is not alone; the last one's successor is.
+        drop(one);
+        let back = HubLock::take(dir.path(), &scope, mode, "member a", none()).unwrap();
+        assert!(!back.alone());
+        drop((back, two, three));
+        let fresh = HubLock::take(dir.path(), &scope, mode, "member a", none()).unwrap();
+        assert!(fresh.alone());
+    }
+
+    /// [6.4-J, C98, C96] A Hub on another copy (the database named
+    /// otherwise, or a restored copy of it) is refused while the first
+    /// copy has a member, and refuses the first copy's members in turn.
+    #[test]
+    fn a_hub_on_another_copy_of_the_state_is_refused_while_a_member_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, mode) = scope_for(true, &postgres("db1.example.org", "openseat"));
+        let (b, _) = scope_for(true, &postgres("db2.example.org", "openseat"));
+        assert_ne!(a, b);
+        let first = HubLock::take(dir.path(), &a, mode, "member a", none()).unwrap();
+        let refused = HubLock::take(dir.path(), &b, mode, "member x", none()).unwrap_err();
+        assert!(refused.contains("another copy of the state"), "{refused}");
+        assert!(refused.contains("member a, shared lock"), "{refused}");
+        // The refused Hub left nothing behind: its own file is free.
+        drop(first);
+        let second = HubLock::take(dir.path(), &b, mode, "member x", none()).unwrap();
+        let refused = HubLock::take(dir.path(), &a, mode, "member a", none()).unwrap_err();
+        assert!(refused.contains("another copy of the state"), "{refused}");
+        drop(second);
+        HubLock::take(dir.path(), &a, mode, "member a", none()).unwrap();
+    }
+
+    /// [6.4-J, C89, C104] `hub.lock` stays exclusive between a Hub on SQLite
+    /// and any copy of the members: the installation's file and the
+    /// copies' files keep each other out, in both orders, whether the one
+    /// in the installation's scope is exclusive (SQLite) or shared (a
+    /// member inside the cluster).
+    #[test]
+    fn the_installations_lock_and_a_copys_keep_each_other_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (copy, shared) = scope_for(true, &postgres("db.example.org", "openseat"));
+        for mode in [Mode::Exclusive, Mode::Shared] {
+            let installation =
+                HubLock::take(dir.path(), &Scope::Installation, mode, "inst", none()).unwrap();
+            let refused = HubLock::take(dir.path(), &copy, shared, "outside", none()).unwrap_err();
+            assert!(
+                refused.contains("hub.lock is held by a Hub of another copy"),
+                "{refused}"
+            );
+            drop(installation);
+            let member = HubLock::take(dir.path(), &copy, shared, "outside", none()).unwrap();
+            let refused =
+                HubLock::take(dir.path(), &Scope::Installation, mode, "inst", none()).unwrap_err();
+            assert!(refused.contains("hub.lock.copy-"), "{refused}");
+            assert!(refused.contains("outside, shared lock"), "{refused}");
+            drop(member);
+        }
+        // The same on SQLite outside: exclusive, in the installation's
+        // scope (6.4-D), and so refused beside the copy's members.
+        let (scope, mode) = scope_for(true, &openseat_types::config::DatabaseConfig::default());
+        assert_eq!(
+            (scope.clone(), mode),
+            (Scope::Installation, Mode::Exclusive)
+        );
+        let member = HubLock::take(dir.path(), &copy, shared, "outside", none()).unwrap();
+        assert!(HubLock::take(dir.path(), &scope, mode, "sqlite", none()).is_err());
+        drop(member);
+        // An offline sweep (exclusive, installation) is refused too.
+        let member = HubLock::take(dir.path(), &copy, shared, "outside", none()).unwrap();
+        assert!(
+            HubLock::take(
+                dir.path(),
+                &Scope::Installation,
+                Mode::Exclusive,
+                "sweep",
+                none()
+            )
+            .is_err()
+        );
+        drop(member);
+    }
+
+    /// [6.4-J] The copy's id is made of how the database is named: the
+    /// same names give the same id, any difference a different one, and
+    /// the host's case does not matter.
+    #[test]
+    fn a_copys_id_follows_how_the_database_is_named() {
+        let base = postgres("db.example.org", "openseat");
+        assert_eq!(
+            copy_id(&base),
+            copy_id(&postgres("DB.example.org", "openseat"))
+        );
+        assert_eq!(copy_id(&base).len(), 16);
+        assert_ne!(
+            copy_id(&base),
+            copy_id(&postgres("db.example.org", "other"))
+        );
+        assert_ne!(copy_id(&base), copy_id(&postgres("192.0.2.10", "openseat")));
+        let mut port = base.clone();
+        port.port = 6543;
+        assert_ne!(copy_id(&base), copy_id(&port));
+        let mut schema = base.clone();
+        schema.schema = "other".to_owned();
+        assert_ne!(copy_id(&base), copy_id(&schema));
+    }
+
+    /// [6.4-J] What a Hub takes follows where it runs and its database.
+    #[test]
+    fn the_scope_follows_where_the_hub_runs_and_its_database() {
+        let sqlite = openseat_types::config::DatabaseConfig::default();
+        let pg = postgres("db.example.org", "openseat");
+        assert_eq!(
+            scope_for(false, &sqlite),
+            (Scope::Installation, Mode::Exclusive)
+        );
+        assert_eq!(
+            scope_for(true, &sqlite),
+            (Scope::Installation, Mode::Exclusive)
+        );
+        assert_eq!(scope_for(false, &pg), (Scope::Installation, Mode::Shared));
+        assert_eq!(
+            scope_for(true, &pg),
+            (Scope::Copy(copy_id(&pg)), Mode::Shared)
+        );
+    }
+
+    /// [6.4-J] Files that are not locks, a lock file that is not a file and
+    /// the Hub's own file are not rivals.
+    #[test]
+    fn only_the_other_scopes_lock_files_are_rivals() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            LOCK_NAME,
+            "hub.lock.copy-aaaa",
+            "hub.lock.copy-bbbb",
+            "hub.lock.old",
+            "other",
+        ] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        std::fs::create_dir(dir.path().join("hub.lock.copy-dir")).unwrap();
+        let names = |scope: Scope| -> Vec<String> {
+            scope
+                .rivals(dir.path())
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(Scope::Installation),
+            ["hub.lock.copy-aaaa", "hub.lock.copy-bbbb"]
+        );
+        assert_eq!(
+            names(Scope::Copy("aaaa".to_owned())),
+            ["hub.lock", "hub.lock.copy-bbbb"]
+        );
+    }
 }

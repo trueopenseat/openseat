@@ -7883,6 +7883,66 @@ path = "/usr/bin/python3.12"
         )
     }
 
+    /// [6.4-J, C96 (3)] `epoch_floor` names the ConfigMap of the fence at
+    /// the API: a Kubernetes object name, accepted inside and outside the
+    /// cluster, round-tripped, and required of a Hub outside on PostgreSQL,
+    /// which may be one of several members.
+    #[test]
+    fn the_epoch_floor_names_a_config_map_and_a_hub_outside_on_postgresql_needs_it() {
+        let outside = "api_server = \"https://192.0.2.20:6443\"\n\
+                       api_ca_file = \"ca\"\napi_token_file = \"t\"";
+        let with = format!("{outside}\nepoch_floor = \"openseat-epoch-floor\"");
+        let config = HubConfig::parse(&kubernetes_alone(&kubernetes(&with))).unwrap();
+        assert_eq!(
+            config.backend("k8s").unwrap().epoch_floor.as_deref(),
+            Some("openseat-epoch-floor")
+        );
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(HubConfig::parse(&text).unwrap(), config);
+        // Inside the cluster too: the fence is not only for the mode.
+        HubConfig::parse(&kubernetes("epoch_floor = \"a.b-c\"")).unwrap();
+        // A name a ConfigMap cannot have.
+        for bad in ["", "Upper", "-a", "a-", "a_b", "a b", &"a".repeat(254)] {
+            refused(
+                &kubernetes(&format!("epoch_floor = \"{bad}\"")),
+                "backends[k8s].epoch_floor",
+                "ConfigMap",
+            );
+        }
+        // Another kind of entry names none.
+        refused(
+            &format!(
+                "{MINIMAL}\n[[backends]]\nname = \"s\"\nkind = \"systemd\"\ndefault = true\n\
+                 epoch_floor = \"x\"\n"
+            ),
+            "backends[s].epoch_floor",
+            "only for a backend of kind `kubernetes`",
+        );
+        // On SQLite a Hub outside is one Hub: the key is optional.
+        HubConfig::parse(&kubernetes_alone(&kubernetes(outside))).unwrap();
+        // On PostgreSQL it may be one of several: refused without it.
+        let postgres = |entry: &str| {
+            format!(
+                "{}\n[database]\nkind = \"postgres\"\nhost = \"db.example.org\"\n\
+                 name = \"openseat\"\nuser = \"openseat\"\n",
+                kubernetes_alone(&kubernetes(entry))
+            )
+        };
+        refused(
+            &postgres(outside),
+            "backends[k8s].epoch_floor",
+            "required of a Hub outside the cluster on PostgreSQL",
+        );
+        HubConfig::parse(&postgres(&with)).unwrap();
+        // A Hub inside on PostgreSQL does not need it.
+        HubConfig::parse(&format!(
+            "{}\n[database]\nkind = \"postgres\"\nhost = \"db.example.org\"\n\
+             name = \"openseat\"\nuser = \"openseat\"\n",
+            kubernetes_alone(&kubernetes(""))
+        ))
+        .unwrap();
+    }
+
     /// [6.4-D] A Hub outside the cluster serves `kubernetes` entries only
     /// (C88, Q116): another kind beside them refuses the configuration,
     /// named; inside the cluster it is as before.

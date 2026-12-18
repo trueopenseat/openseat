@@ -461,6 +461,32 @@ pub fn rights_asked_outside(content: &str, account: Option<(&str, &str)>) -> Vec
     out
 }
 
+/// The rights the fence at the API adds (6.4-J, C96 (3)), which the chart
+/// gives with `epochFence.enabled`: `patch` on pods, to claim one, and
+/// `get` and `patch` on the floor's ConfigMap by its name, and nothing
+/// else of ConfigMaps.
+pub fn fence_rights(content: &str, floor: &str) -> Vec<RightAsked> {
+    let here = "in the content namespace";
+    let one = |verb: &'static str, resource: &'static str, name: &str, given: bool| RightAsked {
+        namespace: content.to_owned(),
+        place: here,
+        verb,
+        group: "",
+        resource,
+        name: name.to_owned(),
+        given,
+        newer: false,
+    };
+    vec![
+        one("patch", "pods", "", true),
+        one("get", "configmaps", floor, true),
+        one("patch", "configmaps", floor, true),
+        one("get", "configmaps", "", false),
+        one("update", "configmaps", floor, false),
+        one("delete", "configmaps", floor, false),
+    ]
+}
+
 /// The namespace and the name of a service account's user name
 /// (`system:serviceaccount:<namespace>:<name>`); `None` for any other
 /// user.
@@ -3904,6 +3930,10 @@ impl Facts for KubeFacts {
                 let own = own.as_deref().map(|own| (own, pod));
                 rights_asked(&self.settings.namespace, own)
             };
+            let mut asked = asked;
+            if let Some(floor) = &self.settings.epoch_floor {
+                asked.extend(fence_rights(&self.settings.namespace, floor));
+            }
             let total = asked.len();
             let mut seen = Vec::new();
             for (nth, right) in asked.into_iter().enumerate() {
