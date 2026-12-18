@@ -1532,6 +1532,7 @@ impl<S: Store + 'static> Deployer<S> {
         version: VersionId,
         serving: Option<VersionId>,
         keep_settings: bool,
+        shown_revision: Option<i64>,
     ) -> Result<Change> {
         let changed = || {
             Error::new(
@@ -1546,7 +1547,12 @@ impl<S: Store + 'static> Deployer<S> {
         let Some(shown) = self.inner.store.version(version).await? else {
             return Err(changed());
         };
-        if shown.space_id != space_id || space.active_version_id != serving {
+        // Settings that come back were shown as a difference from the
+        // settings the space had: they are those of the revision shown.
+        if shown.space_id != space_id
+            || space.active_version_id != serving
+            || shown_revision.is_some_and(|revision| space.revision != revision)
+        {
             return Err(changed());
         }
         let pending = self.inner.store.list_unfinished_changes().await?;

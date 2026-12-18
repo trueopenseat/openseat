@@ -168,6 +168,13 @@ pub enum Stored {
         /// The space follows its Git source now: following stops.
         #[serde(default)]
         following: bool,
+        /// The names of the settings that come back and that the owner's
+        /// approval covers (never values), and whether the rollback is the
+        /// owner's own (S2B-13).
+        #[serde(default)]
+        approval: Vec<String>,
+        #[serde(default)]
+        by_owner: bool,
     },
     SecretSet {
         name: String,
@@ -1581,6 +1588,15 @@ pub async fn create(
                 } else {
                     rollback_settings(&space, &target)?
                 };
+                let approval = if *keep_settings {
+                    Vec::new()
+                } else {
+                    // `[compat]` is not part of what the owner approves.
+                    openseat_deploy::approval::changed_settings(&space.settings, &target.settings)
+                        .into_iter()
+                        .filter(|key| !key.starts_with("compat."))
+                        .collect()
+                };
                 let job = target.plan.job();
                 let renders = match job {
                     Some(job) if job.run_on_deploy => {
@@ -1606,6 +1622,8 @@ pub async fn create(
                     },
                     renders,
                     following,
+                    approval,
+                    by_owner: caller.user_id() == space.owner_id,
                 });
             }
             ReviewChange::ScheduleSet {
@@ -2806,6 +2824,8 @@ fn rollback_words(
     space: RollbackSpace,
     renders: bool,
     following: bool,
+    approval: &[String],
+    by_owner: bool,
 ) -> String {
     let mut text = format!(
         "The space goes back to version {version}{}.",
@@ -2864,6 +2884,22 @@ fn rollback_words(
                 (None, None) => String::new(),
             });
         }
+    }
+    if !approval.is_empty() {
+        text.push_str(&format!(
+            " The settings that come back change what the owner approved ({}). {}",
+            approval
+                .iter()
+                .map(|k| visible(k))
+                .collect::<Vec<_>>()
+                .join(", "),
+            if by_owner {
+                "As the owner's change, the rollback approves the state it makes."
+            } else {
+                "The owner approves the state again before the integrations that act as the \
+                 owner use it."
+            }
+        ));
     }
     if following {
         text.push_str(" The space follows its Git source now; following stops.");
@@ -2959,6 +2995,8 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 space,
                 renders,
                 following,
+                approval,
+                by_owner,
                 ..
             } => lines.push(rollback_words(
                 *version,
@@ -2969,6 +3007,8 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 *space,
                 *renders,
                 *following,
+                approval,
+                *by_owner,
             )),
             Stored::DeleteSpace => lines.push(
                 "The space is deleted, with its versions, its secrets, its data and its \
@@ -4274,6 +4314,9 @@ pub async fn perform(
                         version,
                         serving,
                         keep_settings,
+                        // Settings that come back are shown as a difference
+                        // from the space as it was: its revision still.
+                        (!keep_settings).then_some(row.space_revision),
                     )
                     .await
                     .map_err(error_of),
@@ -5103,6 +5146,8 @@ mod tests {
                         space: RollbackSpace::Service,
                         renders: false,
                         following: false,
+                        approval: Vec::new(),
+                        by_owner: false,
                     },
                     "access" => Stored::Access {
                         visibility: Visibility::Private,
@@ -5309,6 +5354,8 @@ mod tests {
             space: RollbackSpace::Service,
             renders: false,
             following: false,
+            approval: Vec::new(),
+            by_owner: false,
         };
         let back = words(&[rollback(false, Some(5))]).join(" ");
         assert!(
@@ -5351,6 +5398,8 @@ mod tests {
                 space,
                 renders,
                 following,
+                approval: Vec::new(),
+                by_owner: false,
             };
         let plain = rollback(
             &[("capacity.max_instances", "2", "4")],

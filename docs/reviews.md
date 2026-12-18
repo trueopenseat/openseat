@@ -125,6 +125,12 @@ Hub's key, and the row's changes are emptied once the review ends.
   another version serves than when the words were written, or if another
   change of the space is not over; the deployer checks both again, under the
   space's gate, as it begins the rollback (by the version's id). A rollback
+  that brings the version's settings back is also refused
+  (`review.object_changed`) when the space changed since the words were written
+  (its revision), since the words show the difference from the settings it had;
+  one that keeps the settings is not stopped by a change of them. The words
+  name the approval-relevant settings that come back and say whether the
+  owner's own rollback approves the state it makes (S2B-13). A rollback
   whose settings come back (`keep_settings` false) is the first strength only
   when every key that differs is (as in a settings review); one that restores a
   strong key, or one the Hub has no review for, takes the password, like a

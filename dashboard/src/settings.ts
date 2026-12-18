@@ -320,7 +320,7 @@ async function secretsTab(mine: number, body: HTMLElement, space: SpaceRow, name
 // call that prepares the review, where it is sealed, and is not kept here.
 function secretForm(name: string, at: string, message: HTMLElement): HTMLElement {
   const secret = h("input", { type: "text", id: "secret-name", autocomplete: "off", "data-1p-ignore": "true", "data-lpignore": "true", placeholder: "DATABASE_URL", "aria-label": "Name of the secret" });
-  const value = h("input", { type: "password", id: "secret-value", autocomplete: "new-password", "data-1p-ignore": "true", "data-lpignore": "true", "aria-label": "Value of the secret" });
+  const value = h("input", { type: "password", id: "secret-value", autocomplete: "off", "data-1p-ignore": "true", "data-lpignore": "true", "aria-label": "Value of the secret" });
   const review = on(h("button", { type: "button" }, "Review the change"), {
     click: () => {
       const key = (secret as HTMLInputElement).value.trim();

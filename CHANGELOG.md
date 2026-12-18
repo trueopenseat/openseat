@@ -47,7 +47,9 @@ See the status and the known limitations in the [README](./README.md).
   (each key that differs old to new, the schedule changed, given or removed)
   or the current ones are kept (`keep_settings`), and that following a Git
   source stops when it follows. A rollback that restores a strong key takes the
-  password (a strong review). The Hub refuses when it is prepared what the route refuses (a number
+  password (a strong review). One that brings settings back is refused if the
+  space changed since the words were written, and its words say what it does
+  to the owner's approval. The Hub refuses when it is prepared what the route refuses (a number
   the space does not keep, another backend's version, one this release cannot
   read, a backend that does not admit the person) and the version that serves
   already; at the agreement it refuses with `review.object_changed` if the

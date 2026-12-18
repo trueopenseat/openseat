@@ -1753,7 +1753,7 @@ fn the_dashboard_changes_settings_secrets_access_integrations_and_rolls_back_by_
     // A password manager is asked to leave both fields alone.
     let fields = seen["secret_fields"].as_array().unwrap();
     assert_eq!(fields[0]["autocomplete"], "off", "{seen}");
-    assert_eq!(fields[1]["autocomplete"], "new-password", "{seen}");
+    assert_eq!(fields[1]["autocomplete"], "off", "{seen}");
     for field in fields {
         assert_eq!(field["onep"], true, "{seen}");
         assert_eq!(field["lp"], "true", "{seen}");

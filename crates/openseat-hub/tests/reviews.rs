@@ -3340,3 +3340,69 @@ fn the_dashboards_token_may_not_activate_a_version_itself() {
     assert_eq!(code_of(&reply), "auth.review_required");
     assert!(rollbacks_of(&w).is_empty());
 }
+
+/// Changes the settings of `report` as another person would, through the
+/// store; answers whether its revision moved.
+fn change_settings_of_report(w: &World, capacity: u32) -> bool {
+    use openseat_store::repo::SpaceRepo;
+    w.hub.runtime.block_on(async {
+        let store = &w.hub.app.store;
+        let mut space = store.space_by_name("report").await.unwrap().unwrap();
+        let before = space.revision;
+        space.settings.capacity.max_instances = Some(capacity);
+        store.update_space(&space).await.unwrap();
+        store
+            .space_by_name("report")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision
+            != before
+    })
+}
+
+#[test]
+fn a_rollback_that_brings_settings_back_is_refused_when_the_space_changed_since() {
+    let w = world();
+    kept_versions_with(
+        &w,
+        json!({ "capacity": { "max_instances": 2 } }),
+        json!({ "capacity": { "max_instances": 4 } }),
+    );
+    let brings = w.prepared(json!([{ "kind": "rollback", "version": 1 }]));
+    let keeps = w.prepared(json!([{ "kind": "rollback", "version": 1, "keep_settings": true }]));
+    assert!(change_settings_of_report(&w, 5), "the revision moves");
+    let done = agree(&w.hub, &w.alice.cookie, &brings);
+    assert_eq!(done.status, 409, "{}", done.text());
+    let review = w.review(&brings).json();
+    assert_eq!(review["error"], "review.object_changed", "{review}");
+    assert!(rollbacks_of(&w).is_empty());
+    // The settings it keeps are not those it showed: an unrelated change of
+    // them does not stop it.
+    let done = agree(&w.hub, &w.alice.cookie, &keeps);
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(rollbacks_of(&w).len(), 1);
+}
+
+#[test]
+fn a_rollback_says_what_the_settings_that_come_back_do_to_the_owners_approval() {
+    let w = world();
+    kept_versions_with(
+        &w,
+        json!({ "capacity": { "max_instances": 2 } }),
+        json!({ "capacity": { "max_instances": 4 } }),
+    );
+    let id = w.prepared(json!([{ "kind": "rollback", "version": 1 }]));
+    let page = w.page(&id).text();
+    assert!(
+        page.contains("change what the owner approved (capacity.max_instances)"),
+        "{page}"
+    );
+    assert!(
+        page.contains("the rollback approves the state it makes"),
+        "{page}"
+    );
+    // Settings kept: nothing of the approval is said.
+    let kept = w.prepared(json!([{ "kind": "rollback", "version": 1, "keep_settings": true }]));
+    assert!(!w.page(&kept).text().contains("the owner approved"));
+}

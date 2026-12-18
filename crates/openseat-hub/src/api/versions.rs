@@ -37,6 +37,7 @@ pub async fn activate_shown(
     version: openseat_types::id::VersionId,
     serving: Option<openseat_types::id::VersionId>,
     keep_settings: bool,
+    shown_revision: Option<i64>,
 ) -> ApiResult<Response> {
     let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
     let change = app
@@ -47,6 +48,7 @@ pub async fn activate_shown(
             version,
             serving,
             keep_settings,
+            shown_revision,
         )
         .await?;
     app.space_changed(&granted.space);

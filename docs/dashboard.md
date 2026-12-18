@@ -152,7 +152,9 @@ When they come back, each setting that differs is listed, old to new, and so is
 the schedule (changed, given or removed). A rollback that restores a strong key
 (`launch.env.*`, `launch.command`, `resources.network`, the identity settings,
 or a key the Hub has no review for) is a strong review and takes the password
-and the name of the space, as a change of that setting would. If the space
+and the name of the space, as a change of that setting would. The words also say
+which settings the owner approved change, and the review is refused if the
+space changed after it was prepared. If the space
 follows its Git source now, the words say that following stops. The Hub refuses when the review is
 prepared what the rollback route would (a version the space does not keep, one
 built on another backend, one this release cannot read, a backend that does not

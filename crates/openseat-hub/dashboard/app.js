@@ -2157,7 +2157,7 @@ async function secretsTab(mine, body, space, name) {
 }
 function secretForm(name, at, message) {
     const secret = h("input", { type: "text", id: "secret-name", autocomplete: "off", "data-1p-ignore": "true", "data-lpignore": "true", placeholder: "DATABASE_URL", "aria-label": "Name of the secret" });
-    const value = h("input", { type: "password", id: "secret-value", autocomplete: "new-password", "data-1p-ignore": "true", "data-lpignore": "true", "aria-label": "Value of the secret" });
+    const value = h("input", { type: "password", id: "secret-value", autocomplete: "off", "data-1p-ignore": "true", "data-lpignore": "true", "aria-label": "Value of the secret" });
     const review = on(h("button", { type: "button" }, "Review the change"), {
         click: () => {
             const key = secret.value.trim();

@@ -1127,14 +1127,21 @@ async fn a_rollback_as_shown_is_refused_when_the_versions_or_the_changes_are_not
     // Another version serves than the one the review gave.
     let error = hub
         .deployer
-        .activate_version_shown(space.id, hub.user, v1.id, Some(v1.id), false)
+        .activate_version_shown(space.id, hub.user, v1.id, Some(v1.id), false, None)
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::ReviewObjectChanged);
     // A version of no space of this name.
     let error = hub
         .deployer
-        .activate_version_shown(space.id, hub.user, VersionId::new(), Some(v2.id), false)
+        .activate_version_shown(
+            space.id,
+            hub.user,
+            VersionId::new(),
+            Some(v2.id),
+            false,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::ReviewObjectChanged);
@@ -1155,7 +1162,7 @@ async fn a_rollback_as_shown_is_refused_when_the_versions_or_the_changes_are_not
     hub.store.insert_change(&pending).await.unwrap();
     let error = hub
         .deployer
-        .activate_version_shown(space.id, hub.user, v1.id, Some(v2.id), false)
+        .activate_version_shown(space.id, hub.user, v1.id, Some(v2.id), false, None)
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::ReviewObjectChanged);
@@ -1170,7 +1177,7 @@ async fn a_rollback_as_shown_is_refused_when_the_versions_or_the_changes_are_not
     // As shown: version 1 comes back, with its settings.
     let change = hub
         .deployer
-        .activate_version_shown(space.id, hub.user, v1.id, Some(v2.id), false)
+        .activate_version_shown(space.id, hub.user, v1.id, Some(v2.id), false, None)
         .await
         .unwrap();
     assert_eq!(change.kind, ChangeKind::Rollback);
@@ -1178,6 +1185,61 @@ async fn a_rollback_as_shown_is_refused_when_the_versions_or_the_changes_are_not
     let stored = hub.reload(space.id).await;
     assert_eq!(stored.active_version_id, Some(v1.id));
     assert_eq!(stored.settings.capacity.max_instances, Some(2));
+}
+
+/// A rollback as shown that brings settings back is made on the space as it
+/// was shown, by its revision; one that keeps them is not stopped by a change
+/// of them, and keeps the space's own settings from its start to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_as_shown_follows_the_revision_only_when_settings_come_back() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let one = project(
+        "sales",
+        "[capacity]\nmax_instances = 2\n\n[launch]\nenv = { GREETING = \"one\" }\n",
+    );
+    let two = project(
+        "sales",
+        "[capacity]\nmax_instances = 4\n\n[launch]\nenv = { GREETING = \"two\" }\n",
+    );
+    hub.deploy(space.id, &fastapi_files(&one, MAIN_PY)).await;
+    let v1 = hub.active_version(space.id).await;
+    hub.deploy(space.id, &fastapi_files(&two, "# two\n")).await;
+    let v2 = hub.active_version(space.id).await;
+    let shown = hub.reload(space.id).await;
+    // The space's settings change after the review was prepared.
+    store_another_key(&hub, &space, |settings| {
+        settings.capacity.max_instances = Some(9);
+    })
+    .await;
+    let error = hub
+        .deployer
+        .activate_version_shown(
+            space.id,
+            hub.user,
+            v1.id,
+            Some(v2.id),
+            false,
+            Some(shown.revision),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ReviewObjectChanged);
+    let now = hub.reload(space.id).await;
+    assert_eq!(now.active_version_id, Some(v2.id));
+    // Kept settings are not stopped by it, and are the space's own at the end.
+    let before = now.settings.clone();
+    assert_eq!(before.capacity.max_instances, Some(9));
+    let change = hub
+        .deployer
+        .activate_version_shown(space.id, hub.user, v1.id, Some(v2.id), true, None)
+        .await
+        .unwrap();
+    hub.succeeded(&change).await;
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.active_version_id, Some(v1.id));
+    assert_eq!(stored.settings, before);
+    assert_ne!(stored.settings, v1.settings);
 }
 
 /// A rollback whose version is deleted after it was asked for, as the
