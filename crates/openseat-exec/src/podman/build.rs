@@ -773,17 +773,7 @@ impl PodmanBackend {
 
     /// The note of a build of `key` under way or cut off.
     fn note(&self, key: &str) -> Result<Option<BuildNote>> {
-        let path = self.note_path(key);
-        match read_json::<BuildNote>(&path) {
-            Ok(Some(n)) if n.key == key && maint::is_name(&n.build) => Ok(Some(n)),
-            Ok(Some(_)) => Err(unreadable(
-                "the note of a build",
-                &path,
-                &std::io::Error::other("it names another key or build"),
-            )),
-            Ok(None) => Ok(None),
-            Err(e) => Err(unreadable("the note of a build", &path, &e)),
-        }
+        note_in(&self.records_dir(), key)
     }
 
     fn write_note(&self, note: &BuildNote) -> Result<()> {
@@ -807,28 +797,13 @@ impl PodmanBackend {
     /// The keys a build left a note of; an unreadable directory is an
     /// error (C138(8)).
     fn noted_keys(&self) -> Result<Vec<String>> {
-        Ok(crate::hub_dir::list(&self.records_dir())
-            .map_err(|e| io_error("cannot list the notes of builds", &e))?
-            .into_iter()
-            .filter_map(|f| {
-                f.strip_prefix("building-")
-                    .and_then(|r| r.strip_suffix(".json"))
-                    .map(str::to_owned)
-            })
-            .filter(|k| is_key(k))
-            .collect())
+        noted_keys_in(&self.records_dir())
     }
 
-    /// Each note of a build that cannot be read, said as its error says it
-    /// (C139(5)).
-    pub(super) fn unreadable_build_notes(&self) -> Vec<String> {
-        match self.noted_keys() {
-            Err(e) => vec![e.message],
-            Ok(keys) => keys
-                .iter()
-                .filter_map(|k| self.note(k).err().map(|e| e.message))
-                .collect(),
-        }
+    /// The directory of the records, for work that reads it on a thread of
+    /// the blocking pool.
+    pub(super) fn build_records_dir(&self) -> PathBuf {
+        self.records_dir()
     }
 
     /// Every note, read; an unreadable one is an error.
@@ -1876,6 +1851,47 @@ fn timed_out(timeout: Duration) -> Error {
             timeout.as_secs()
         ),
     )
+}
+
+/// The note of a build of `key` in the records directory `dir`.
+fn note_in(dir: &Path, key: &str) -> Result<Option<BuildNote>> {
+    let path = dir.join(format!("building-{key}.json"));
+    match read_json::<BuildNote>(&path) {
+        Ok(Some(n)) if n.key == key && maint::is_name(&n.build) => Ok(Some(n)),
+        Ok(Some(_)) => Err(unreadable(
+            "the note of a build",
+            &path,
+            &std::io::Error::other("it names another key or build"),
+        )),
+        Ok(None) => Ok(None),
+        Err(e) => Err(unreadable("the note of a build", &path, &e)),
+    }
+}
+
+/// The keys that have a note of a build in `dir`.
+fn noted_keys_in(dir: &Path) -> Result<Vec<String>> {
+    Ok(crate::hub_dir::list(dir)
+        .map_err(|e| io_error("cannot list the notes of builds", &e))?
+        .into_iter()
+        .filter_map(|f| {
+            f.strip_prefix("building-")
+                .and_then(|r| r.strip_suffix(".json"))
+                .map(str::to_owned)
+        })
+        .filter(|k| is_key(k))
+        .collect())
+}
+
+/// Each note of a build in `dir` that cannot be read, said as its error
+/// says it (C139(5)).
+pub(super) fn unreadable_build_notes_in(dir: &Path) -> Vec<String> {
+    match noted_keys_in(dir) {
+        Err(e) => vec![e.message],
+        Ok(keys) => keys
+            .iter()
+            .filter_map(|k| note_in(dir, k).err().map(|e| e.message))
+            .collect(),
+    }
 }
 
 #[cfg(test)]

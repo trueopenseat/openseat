@@ -839,15 +839,31 @@ impl<S: Store + 'static> Deployer<S> {
     /// with its stored settings and secrets. `None` for a space that was
     /// never deployed.
     pub async fn wanted_spec(&self, space: SpaceId) -> Result<Option<WantedSpec>> {
+        self.wanted_spec_numbered(space, true).await
+    }
+
+    /// [`Deployer::wanted_spec`] that only reads, for `admin status`: it
+    /// does not make the space's place when it has none (`wanted_spec`
+    /// does, a write), so the spec carries no number.
+    pub async fn wanted_spec_read_only(&self, space: SpaceId) -> Result<Option<WantedSpec>> {
+        self.wanted_spec_numbered(space, false).await
+    }
+
+    async fn wanted_spec_numbered(
+        &self,
+        space: SpaceId,
+        numbered: bool,
+    ) -> Result<Option<WantedSpec>> {
         // The number is read before the settings (C126(1), C144(2)): a
         // write of another node between the two reads then leaves new
         // settings with the old number, which the next poll finds stale,
         // and never old settings with the new number, which nothing
         // would move.
-        let wanted = if self
-            .inner
-            .numbering
-            .load(std::sync::atomic::Ordering::SeqCst)
+        let wanted = if numbered
+            && self
+                .inner
+                .numbering
+                .load(std::sync::atomic::Ordering::SeqCst)
         {
             Some(self.wanted_number(space).await?)
         } else {

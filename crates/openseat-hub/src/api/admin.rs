@@ -118,35 +118,33 @@ pub async fn status_with(app: &Arc<App>, probe: &Probe) -> AdminStatus {
     let ready = protections
         .iter()
         .all(|p| has_protection(&caps, p.name, &crate::state::DEPLOYMENT_WORK) || !p.required);
-    // What the dispatcher runs now, and what it may use at most.
+    // What the dispatcher runs now.
     let mut instances = 0u32;
-    let mut memory = 0u64;
     for space in app.dispatcher.spaces() {
         let Some(status) = app.dispatcher.status(space) else {
             continue;
         };
-        let live = status
+        instances += status
             .instances
             .iter()
             .filter(|i| !i.state.is_terminal())
             .count() as u32;
-        instances += live;
-        // The memory a space may use is read from the store.
-        if let Some(Ok(Some(spec))) = reads
-            .bounded(
-                Role::Database,
-                "host_budget.memory",
-                app.deployer.wanted_spec(space),
-            )
-            .await
-        {
-            memory += u64::from(live) * spec.settings.memory.as_bytes();
-        }
     }
+    // Everything the answer reads from the database, on one task, bounded
+    // as a whole (C89, C105): what is not read is unknown.
+    let db = reads
+        .run(
+            Role::Database,
+            &["database", "host_budget.memory", "backends", "warnings"],
+            read_db(Arc::clone(app)),
+        )
+        .await;
+    let memory = db.as_ref().map_or(0, |db| db.memory);
     let meta = meta_of(app);
     // What the store cannot say is left at nothing: the status is shown
     // also while the database is not reachable.
-    let backends = super::backends::status_backend_infos(app, &reads).await;
+    let backends =
+        super::backends::status_backend_infos(app, &reads, db.as_ref().map(|db| &db.facts)).await;
     AdminStatus {
         node: NodeStatus {
             // The node's name: `local` on SQLite unless `node.name` is set.
@@ -169,10 +167,7 @@ pub async fn status_with(app: &Arc<App>, probe: &Probe) -> AdminStatus {
         database: DatabaseStatus {
             kind: app.store.kind().as_str().to_owned(),
             // Not known is shown as not available, and named in `unknown`.
-            available: reads
-                .bounded(Role::Database, "database", app.store.background().ping())
-                .await
-                .unwrap_or(false),
+            available: db.as_ref().is_some_and(|db| db.ping),
             schema_version: u32::try_from(HubStore::schema_version()).unwrap_or(0),
         },
         versions: VersionsStatus {
@@ -183,7 +178,7 @@ pub async fn status_with(app: &Arc<App>, probe: &Probe) -> AdminStatus {
             uv: {
                 let uv = app.config.tools.uv.clone();
                 reads
-                    .spawned(Role::Tools, "versions.uv", async move {
+                    .run(Role::Tools, &["versions.uv"], async move {
                         tool_version(&uv).await
                     })
                     .await
@@ -200,25 +195,17 @@ pub async fn status_with(app: &Arc<App>, probe: &Probe) -> AdminStatus {
         },
         content_mode: app.config.content.mode,
         warnings: {
-            // What the store and the data directory say; each is read
-            // bounded, and left out and named when it is not read.
+            // What the store and the data directory say; what is not read
+            // is left out and named.
             let mut warnings = app.warnings();
-            warnings.extend(
-                reads
-                    .bounded(Role::Database, "warnings", app.deployer.remains_warnings())
-                    .await
-                    .unwrap_or_default(),
-            );
-            warnings.extend(
-                reads
-                    .bounded(Role::Database, "warnings", held_warnings(app))
-                    .await
-                    .unwrap_or_default(),
-            );
+            if let Some(db) = &db {
+                warnings.extend(db.remains.iter().cloned());
+                warnings.extend(db.held.iter().cloned());
+            }
             let backends_set = Arc::clone(&app.backends);
             warnings.extend(
                 reads
-                    .spawned(Role::Notes, "warnings", async move {
+                    .run(Role::Notes, &["warnings"], async move {
                         backends_set.unreadable_notes().await
                     })
                     .await
@@ -263,6 +250,45 @@ pub async fn status_with(app: &Arc<App>, probe: &Probe) -> AdminStatus {
             })
             .collect(),
         unknown: reads.unknown(),
+    }
+}
+
+/// What `admin status` reads from the database, in one go.
+struct Db {
+    ping: bool,
+    remains: Vec<String>,
+    held: Vec<String>,
+    /// The sum of the memory limits of what runs.
+    memory: u64,
+    facts: super::backends::StoreFacts,
+}
+
+async fn read_db(app: Arc<App>) -> Db {
+    let ping = app.store.background().ping().await;
+    let remains = app.deployer.remains_warnings().await;
+    let held = held_warnings(&app).await;
+    let mut memory = 0u64;
+    for space in app.dispatcher.spaces() {
+        let Some(status) = app.dispatcher.status(space) else {
+            continue;
+        };
+        let live = status
+            .instances
+            .iter()
+            .filter(|i| !i.state.is_terminal())
+            .count() as u64;
+        // Read only: `wanted_spec` makes the space's place, a write.
+        if let Ok(Some(spec)) = app.deployer.wanted_spec_read_only(space).await {
+            memory += live * spec.settings.memory.as_bytes();
+        }
+    }
+    let facts = super::backends::StoreFacts::read(&app).await;
+    Db {
+        ping,
+        remains,
+        held,
+        memory,
+        facts,
     }
 }
 

@@ -2168,13 +2168,19 @@ async fn the_use_of_a_token_is_written_at_most_once_a_minute() {
     for _ in 0..50 {
         cache.token_lookup(&token.value).await;
         hub.clock.advance(SECOND);
+        // The write of a use is made on a task of its own: it lands before
+        // the next look, as it does between requests.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    // And the last has landed.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(source.token_touches.load(Ordering::SeqCst), 1);
     let stored = hub.store.token(token.token.id).await.unwrap().unwrap();
     assert_eq!(stored.last_used_at, Some(started));
 
     hub.clock.advance(10 * SECOND);
     cache.token_lookup(&token.value).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(source.token_touches.load(Ordering::SeqCst), 2);
     let stored = hub.store.token(token.token.id).await.unwrap().unwrap();
     assert_eq!(stored.last_used_at, Some(started + MINUTE));

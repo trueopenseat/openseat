@@ -8,10 +8,11 @@
 //! while it is open each one is bounded ([`READ_LIMIT`]). A part of the
 //! answer that was not read is named in `unknown`, and a warning says why.
 //!
-//! Nothing here holds a lock of the Hub while it waits. A read that is
-//! cut off is left to end on its own thread or task; one such read per
-//! kind at most is left ([`Busy`]), so that asking again and again does not
-//! pile threads up on a mount that does not answer.
+//! Nothing here holds a lock of the Hub while it waits. Each read runs on a
+//! task of its own; one that is cut off is left to end there, and no other
+//! of its kind begins meanwhile ([`Busy`]), so that asking again and again
+//! does not pile tasks, threads or connections up on a mount that does not
+//! answer.
 
 use crate::hub_lock::HubLock;
 use crate::state::App;
@@ -63,19 +64,23 @@ impl Role {
     }
 }
 
-/// Which kinds of read have one cut off that has not ended yet. Kept by
-/// the Hub.
+/// Which kinds of read have one that was cut off and has not ended yet.
+/// Kept by the Hub. A read that ends in time never sets it, so answers
+/// asked together do not hold each other up.
 #[derive(Default)]
 pub struct Busy([AtomicBool; 4]);
 
-/// Frees a kind of read once what was left of it has ended.
+/// Ends a read: frees its kind once the task of a read that was cut off
+/// has ended.
 struct Free {
     busy: Arc<Busy>,
     role: Role,
+    done: Arc<AtomicBool>,
 }
 
 impl Drop for Free {
     fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
         self.busy.0[self.role.index()].store(false, Ordering::SeqCst);
     }
 }
@@ -113,12 +118,14 @@ enum Why {
     Slow,
     /// An earlier read of the kind, cut off, still waits.
     Waiting,
+    /// The read ended without an answer: its task failed.
+    Failed,
 }
 
 struct Loss {
     role: Role,
     why: Why,
-    part: &'static str,
+    parts: Vec<&'static str>,
 }
 
 /// The reads of one answer.
@@ -139,9 +146,16 @@ impl Reads {
         let under = |path: &std::path::Path| path.starts_with(data);
         let on_volume = {
             let mut on = [false; 4];
-            on[Role::Database.index()] =
-                app.store.kind() == openseat_store::any::DatabaseKind::Sqlite;
-            on[Role::Notes.index()] = true;
+            // The database is on the volume when it is the SQLite file and
+            // that file is under the data directory (`server.state_dir` may
+            // put it elsewhere).
+            on[Role::Database.index()] = app.store.kind()
+                == openseat_store::any::DatabaseKind::Sqlite
+                && under(&app.layout.database());
+            // Only a kind that keeps its notes in files reads the data
+            // directory for them; a `kubernetes` kind keeps them in the
+            // database.
+            on[Role::Notes.index()] = openseat_exec::kinds::keeps_notes_in_files(&app.config);
             on[Role::Credentials.index()] = under(&app.config.server.keys_dir);
             on[Role::Tools.index()] = under(&app.config.tools.uv);
             on
@@ -159,11 +173,15 @@ impl Reads {
         }
     }
 
-    fn lose(&self, role: Role, why: Why, part: &'static str) {
+    fn lose(&self, role: Role, why: Why, parts: &[&'static str]) {
         self.lost
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(Loss { role, why, part });
+            .push(Loss {
+                role,
+                why,
+                parts: parts.to_vec(),
+            });
     }
 
     /// Whether the read of `role` is not made at all, and why.
@@ -173,77 +191,58 @@ impl Reads {
             return Some(earlier.why);
         }
         drop(lost);
-        (self.shut && self.on_volume[role.index()]).then_some(Why::Shut)
+        if self.shut && self.on_volume[role.index()] {
+            return Some(Why::Shut);
+        }
+        self.busy.0[role.index()]
+            .load(Ordering::SeqCst)
+            .then_some(Why::Waiting)
     }
 
-    /// A read of `role`, for `part` of the answer, that is dropped when
-    /// it does not end within the limit. For what owns nothing that has
-    /// to end: a call to the store. `None` when it was not made or did not
-    /// answer; the part is then unknown.
-    pub async fn bounded<T>(
+    /// A read of `role`, for the `parts` of the answer, on a task of its
+    /// own: when it does not end within the limit it is left to end by
+    /// itself (a read that is dropped half way strands what it holds, such
+    /// as a connection of the database's pool), and no other read of the
+    /// kind begins until it has. `None` when it was not made, did not
+    /// answer or failed; the parts are then unknown.
+    pub async fn run<T: Send + 'static>(
         &self,
         role: Role,
-        part: &'static str,
-        read: impl Future<Output = T>,
-    ) -> Option<T> {
-        if let Some(why) = self.refused(role) {
-            self.lose(role, why, part);
-            return None;
-        }
-        let delay = self.slow.as_ref().and_then(|slow| slow(role));
-        let waited = async {
-            if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
-            }
-            read.await
-        };
-        match tokio::time::timeout(self.limit, waited).await {
-            Ok(value) => Some(value),
-            Err(_) => {
-                self.lose(role, Why::Slow, part);
-                None
-            }
-        }
-    }
-
-    /// A read of `role`, for `part`, on a task of its own: when it does not
-    /// end within the limit it is left to end by itself, and no other read
-    /// of the kind begins until it has. For work that waits on a thread of
-    /// the blocking pool.
-    pub async fn spawned<T: Send + 'static>(
-        &self,
-        role: Role,
-        part: &'static str,
+        parts: &[&'static str],
         read: impl Future<Output = T> + Send + 'static,
     ) -> Option<T> {
         if let Some(why) = self.refused(role) {
-            self.lose(role, why, part);
+            self.lose(role, why, parts);
             return None;
         }
-        if self.busy.0[role.index()].swap(true, Ordering::SeqCst) {
-            self.lose(role, Why::Waiting, part);
-            return None;
-        }
-        let free = Free {
+        let slow = self.slow.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let ended = Free {
             busy: self.busy.clone(),
             role,
+            done: done.clone(),
         };
-        let delay = self.slow.as_ref().and_then(|slow| slow(role));
-        let task = tokio::spawn(async move {
-            let _free = free;
-            if let Some(delay) = delay {
+        let mut task = tokio::spawn(async move {
+            let _ended = ended;
+            if let Some(delay) = slow.and_then(|slow| slow(role)) {
                 tokio::time::sleep(delay).await;
             }
             read.await
         });
-        match tokio::time::timeout(self.limit, task).await {
+        match tokio::time::timeout(self.limit, &mut task).await {
             Ok(Ok(value)) => Some(value),
             Ok(Err(_)) => {
-                self.lose(role, Why::Slow, part);
+                self.lose(role, Why::Failed, parts);
                 None
             }
             Err(_) => {
-                self.lose(role, Why::Slow, part);
+                // Cut off: the kind is busy until the task ends.
+                let flag = &self.busy.0[role.index()];
+                flag.store(true, Ordering::SeqCst);
+                if done.load(Ordering::SeqCst) {
+                    flag.store(false, Ordering::SeqCst);
+                }
+                self.lose(role, Why::Slow, parts);
                 None
             }
         }
@@ -254,9 +253,9 @@ impl Reads {
     pub fn unknown(&self) -> Vec<String> {
         let lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
         let mut parts: Vec<String> = Vec::new();
-        for loss in lost.iter() {
-            if !parts.iter().any(|part| part == loss.part) {
-                parts.push(loss.part.to_owned());
+        for part in lost.iter().flat_map(|loss| loss.parts.iter()) {
+            if !parts.iter().any(|seen| seen == part) {
+                parts.push((*part).to_owned());
             }
         }
         parts
@@ -273,9 +272,9 @@ impl Reads {
                 continue;
             };
             let mut parts: Vec<&str> = Vec::new();
-            for loss in &mine {
-                if !parts.contains(&loss.part) {
-                    parts.push(loss.part);
+            for part in mine.iter().flat_map(|loss| loss.parts.iter()) {
+                if !parts.contains(part) {
+                    parts.push(part);
                 }
             }
             let reason = match first.why {
@@ -286,12 +285,13 @@ impl Reads {
                 Why::Slow => format!(
                     "{} did not answer within {} s",
                     role.text(),
-                    self.limit.as_secs_f64().max(0.0)
+                    self.limit.as_secs_f64()
                 ),
                 Why::Waiting => format!(
                     "{} did not answer to an earlier look that still waits",
                     role.text()
                 ),
+                Why::Failed => format!("reading {} failed", role.text()),
             };
             out.push(format!(
                 "status: {reason}; shown as unknown: {}",
