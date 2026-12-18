@@ -959,7 +959,8 @@ mod tests {
     #[tokio::test]
     async fn the_rows_of_check_refuse_every_write() {
         let rows = ReadRows(Vec::new());
-        assert!(rows.highest_epoch().await.is_err());
+        // A read, not a write: the epoch the fence's probes carry (6.4-J).
+        assert_eq!(rows.highest_epoch().await.unwrap(), 0);
         assert!(rows.delete_ended(0).await.is_err());
         assert!(rows.list(None, true).await.unwrap().is_empty());
     }

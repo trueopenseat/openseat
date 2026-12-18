@@ -1868,7 +1868,12 @@ async fn what_the_kind_sets_aside_is_not_counted_as_not_attempted() {
 async fn check_from_outside_shows_the_fence_at_the_api() {
     // Not under /tmp: the probe pods mount their own /tmp, and a data
     // directory beneath it cannot be planned into them.
-    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let base = std::env::temp_dir();
+    let dir = if base.starts_with("/tmp") {
+        tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()
+    } else {
+        tempfile::tempdir_in(base).unwrap()
+    };
     let floor = 1_700_000_000_000_i64;
     let (authority, api) = outside_cluster(Outside {
         floor: Some(floor),
