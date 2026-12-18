@@ -1462,16 +1462,18 @@ impl<S: Store + 'static> Deployer<S> {
         .await
     }
 
-    /// Makes a kept version the active one again: a rollback. The
-    /// settings stored with that version come back too, unless
-    /// `keep_settings` is set.
-    pub async fn activate_version(
+    /// The kept version a rollback to `number` would activate, if the space
+    /// may be rolled back to it by `user`: the checks of
+    /// [`Deployer::activate_version`], made without making the change.
+    ///
+    /// Errors: `request.not_found` for a number the space does not keep,
+    /// `backend.mismatch`, `version.not_understood`, `backend.not_allowed`.
+    pub async fn rollback_target(
         &self,
         space_id: SpaceId,
         user: UserId,
         number: u32,
-        keep_settings: bool,
-    ) -> Result<Change> {
+    ) -> Result<Version> {
         let space = self.space(space_id).await?;
         let version = self
             .inner
@@ -1491,6 +1493,20 @@ impl<S: Store + 'static> Deployer<S> {
         // A version of another backend is never activated, and the space's
         // backend must admit the user (C29, C31).
         self.check_rollback(&space, &version, user).await?;
+        Ok(version)
+    }
+
+    /// Makes a kept version the active one again: a rollback. The
+    /// settings stored with that version come back too, unless
+    /// `keep_settings` is set.
+    pub async fn activate_version(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        number: u32,
+        keep_settings: bool,
+    ) -> Result<Change> {
+        let version = self.rollback_target(space_id, user, number).await?;
         self.begin_change(
             space_id,
             user,

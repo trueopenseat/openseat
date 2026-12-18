@@ -212,6 +212,19 @@ fn the_dashboard_exchanges_its_code_and_secret_for_a_token_that_works_once_per_c
     let token = reply.json()["token"].as_str().unwrap().to_owned();
     assert!(token.starts_with("osd_"));
     assert_eq!(exchange(&hub, &code, &s).status, 403);
+    // The answer says how long the token lives, in seconds by the Hub's own
+    // clock, and that agrees with `expires_at` to the second.
+    let answer = reply.json();
+    let left = answer["expires_in"].as_u64().expect("an expires_in");
+    assert!((1..=3600).contains(&left), "{answer}");
+    let ends: openseat_types::api::Timestamp =
+        serde_json::from_value(answer["expires_at"].clone()).unwrap();
+    let ends = ends.as_millis();
+    let seconds_to_end = (ends - now_millis()) / 1000;
+    assert!(
+        (seconds_to_end - i64::try_from(left).unwrap()).abs() <= 5,
+        "{answer} {seconds_to_end}"
+    );
 
     // The token answers the API; the cookie does not come into it.
     let me = call(&hub, "GET", "/api/v1/users/me", &token);
@@ -534,6 +547,11 @@ fn a_renewal_makes_a_successor_and_the_old_token_goes_on_working_for_the_grace()
     assert_eq!(renewed.status, 200, "{}", renewed.text());
     let second = renewed.json()["token"].as_str().unwrap().to_owned();
     assert_ne!(first, second);
+    // A renewal says its life in seconds as the exchange does.
+    let left = renewed.json()["expires_in"]
+        .as_u64()
+        .expect("an expires_in");
+    assert!((1..=3600).contains(&left), "{}", renewed.text());
     assert_eq!(call(&hub, "GET", "/api/v1/users/me", &second).status, 200);
     assert_eq!(call(&hub, "GET", "/api/v1/users/me", &first).status, 200);
     // DB-27 (3): a second renewal of one token, even inside the grace, is

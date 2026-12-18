@@ -31,8 +31,8 @@ use openseat_auth::admin::UserChange;
 use openseat_auth::proof::ReviewProof;
 use openseat_store::model::Review as Row;
 use openseat_store::repo::{
-    AccessRepo, BackendRepo, GroupRepo, IntegrationRepo, NotifyRepo, ReviewRepo, SessionRepo,
-    SpaceRepo, UserRepo,
+    AccessRepo, BackendRepo, DeploymentRepo, GroupRepo, IntegrationRepo, NotifyRepo, ReviewRepo,
+    SessionRepo, SpaceRepo, UserRepo,
 };
 use openseat_types::api::Timestamp;
 use openseat_types::api::access::AccessRule;
@@ -53,6 +53,7 @@ use openseat_types::api::secrets::PutSecret;
 use openseat_types::api::sources::SetSource;
 use openseat_types::api::spaces::UpdateSpace;
 use openseat_types::api::tokens::Needed;
+use openseat_types::api::versions::ActivateVersion;
 use openseat_types::api::{PrincipalKind, ServerRole};
 use openseat_types::id::SpaceName;
 use openseat_types::project::Visibility;
@@ -138,6 +139,18 @@ pub enum Stored {
         changed: Vec<StateChange>,
     },
     DeleteSpace,
+    /// An earlier version made the active one again: the version asked for
+    /// by number, its id and the number of the version that serves now (and
+    /// its id), as noted when the review was prepared.
+    Rollback {
+        version: u32,
+        version_id: String,
+        #[serde(default)]
+        was: Option<u32>,
+        #[serde(default)]
+        was_id: Option<String>,
+        keep_settings: bool,
+    },
     SecretSet {
         name: String,
         sealed: String,
@@ -800,6 +813,9 @@ pub fn strength_of(stored: &[Stored]) -> Strength {
             // add or replace one is as strong as `launch.env` (DB-30 (1)).
             Stored::SecretSet { .. } => Strength::Strong,
             Stored::SecretDelete { .. } => Strength::Confirm,
+            // A rollback runs code the space has already run (a kept
+            // version): the first strength (design §7, "Versions").
+            Stored::Rollback { .. } => Strength::Confirm,
             // A schedule starts runs of the code the space already has, at
             // times: the first strength (design §5).
             Stored::ScheduleSet { .. } | Stored::ScheduleClear { .. } => Strength::Confirm,
@@ -1328,6 +1344,14 @@ pub async fn create(
     {
         return Err(bad("the deletion of a space is the only change of its review").into());
     }
+    if body
+        .changes
+        .iter()
+        .any(|c| matches!(c, ReviewChange::Rollback { .. }))
+        && body.changes.len() != 1
+    {
+        return Err(bad("a rollback is the only change of its review").into());
+    }
     let id = app.auth.new_review_id()?;
     let existing: Vec<String> = app
         .store
@@ -1350,6 +1374,7 @@ pub async fn create(
     let mut mail: Option<Stored> = None;
     let mut notify: Option<Stored> = None;
     let mut delete = false;
+    let mut rollback: Option<Stored> = None;
     let mut named: Vec<String> = Vec::new();
     for change in &body.changes {
         match change {
@@ -1441,6 +1466,37 @@ pub async fn create(
                 });
             }
             ReviewChange::DeleteSpace {} => delete = true,
+            ReviewChange::Rollback {
+                version,
+                keep_settings,
+            } => {
+                // Refused now where the route would refuse it (a number
+                // the space does not keep, a version of another backend or
+                // one this release cannot read), and where it changes
+                // nothing.
+                let target = app
+                    .deployer
+                    .rollback_target(space.id, caller.user_id(), *version)
+                    .await?;
+                if space.active_version_id == Some(target.id) {
+                    return Err(bad(format!(
+                        "version {version} is the version the space serves: there is nothing to \
+                         roll back"
+                    ))
+                    .into());
+                }
+                let versions = app.store.list_versions(space.id).await?;
+                let now = versions
+                    .iter()
+                    .find(|v| Some(v.id) == space.active_version_id);
+                rollback = Some(Stored::Rollback {
+                    version: *version,
+                    version_id: target.id.to_string(),
+                    was: now.and_then(|v| u32::try_from(v.number).ok()),
+                    was_id: now.map(|v| v.id.to_string()),
+                    keep_settings: *keep_settings,
+                });
+            }
             ReviewChange::ScheduleSet {
                 schedule: fields,
                 timezone,
@@ -1660,6 +1716,7 @@ pub async fn create(
     if delete {
         stored.push(Stored::DeleteSpace);
     }
+    stored.extend(rollback);
     if stored.iter().any(needs_owner) {
         space_for(
             &app,
@@ -2705,6 +2762,26 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 visible(state),
                 approval_words(changed)
             )),
+            Stored::Rollback {
+                version,
+                was,
+                keep_settings,
+                ..
+            } => lines.push(format!(
+                "The space goes back to version {version}{}. The instances are replaced by those \
+                 of that version. {} If the space follows its Git source, following stops. A \
+                 schedule the version's settings hold comes back with them.",
+                match was {
+                    Some(was) => format!(", which serves instead of version {was}"),
+                    None => String::new(),
+                },
+                if *keep_settings {
+                    "The space keeps the settings it has now."
+                } else {
+                    "The settings the version was deployed with come back, in place of the \
+                     settings the space has now."
+                }
+            )),
             Stored::DeleteSpace => lines.push(
                 "The space is deleted, with its versions, its secrets, its data and its \
                  addresses. It cannot be brought back."
@@ -3649,6 +3726,34 @@ pub async fn perform(
             ));
         }
     }
+    // A rollback is made on the versions as the review showed them: the number
+    // still stands for that version, and the one that serves is the one the
+    // words give as the old.
+    for change in &stored {
+        if let Stored::Rollback {
+            version,
+            version_id,
+            was_id,
+            ..
+        } = change
+        {
+            let target = app
+                .store
+                .version_by_number(space.id, i64::from(*version))
+                .await
+                .map_err(|e| stopped(e.into(), 0))?;
+            let serves = space.active_version_id.map(|id| id.to_string());
+            if target.map(|v| v.id.to_string()).as_ref() != Some(version_id) || serves != *was_id {
+                return Err(stopped(
+                    changed(&format!(
+                        "The versions of the space {}",
+                        visible(&row.space_name)
+                    )),
+                    0,
+                ));
+            }
+        }
+    }
     // A strong review is made on the space as it was shown: the access, the
     // addresses and the integrations it names are those of that revision.
     if strong && space.revision != row.space_revision {
@@ -3957,6 +4062,19 @@ pub async fn perform(
                     .await
                     .map_err(error_of)
             }
+            // The deployer takes a rollback and makes it: it is begun.
+            Stored::Rollback {
+                version,
+                keep_settings,
+                ..
+            } => super::versions::activate(
+                State(app.clone()),
+                caller(),
+                Path((row.space_name.clone(), version.to_string())),
+                Json(ActivateVersion { keep_settings }),
+            )
+            .await
+            .map_err(error_of),
             // Made by `perform_admin`, before the space is looked for.
             Stored::UserCreate { .. }
             | Stored::UserRole { .. }
@@ -4103,6 +4221,7 @@ mod tests {
             ReviewChange::IntegrationDetach { .. } => "integration_detach",
             ReviewChange::OwnerApprove { .. } => "owner_approve",
             ReviewChange::DeleteSpace {} => "delete_space",
+            ReviewChange::Rollback { .. } => "rollback",
             ReviewChange::ScheduleSet { .. } => "schedule_set",
             ReviewChange::ScheduleClear {} => "schedule_clear",
             ReviewChange::SourceSet { .. } => "source_set",
@@ -4126,7 +4245,7 @@ mod tests {
         }
     }
 
-    const ALL_KINDS: [&str; 32] = [
+    const ALL_KINDS: [&str; 33] = [
         "settings",
         "secret_set",
         "secret_delete",
@@ -4139,6 +4258,7 @@ mod tests {
         "integration_detach",
         "owner_approve",
         "delete_space",
+        "rollback",
         "schedule_set",
         "schedule_clear",
         "source_set",
@@ -4183,10 +4303,7 @@ mod tests {
                 "t_deployments::CREATE",
                 none("a deployment runs code of someone's choosing"),
             ),
-            (
-                "t_versions::ACTIVATE",
-                none("a version is activated with the client"),
-            ),
+            ("t_versions::ACTIVATE", Words::Of(Confirm, &["rollback"])),
             ("t_schedules::PUT", Words::Of(Confirm, &["schedule_set"])),
             (
                 "t_schedules::DELETE",
@@ -4767,6 +4884,13 @@ mod tests {
                         exists: true,
                     },
                     "delete_space" => Stored::DeleteSpace,
+                    "rollback" => Stored::Rollback {
+                        version: 2,
+                        version_id: "v".into(),
+                        was: Some(3),
+                        was_id: Some("w".into()),
+                        keep_settings: false,
+                    },
                     "access" => Stored::Access {
                         visibility: Visibility::Private,
                         rules: Vec::new(),
@@ -4957,6 +5081,27 @@ mod tests {
             kind(&ReviewChange::SelfAccess { enabled: true }),
             "self_access"
         );
+    }
+
+    #[test]
+    fn a_rollback_is_worded_with_the_version_it_replaces_and_the_settings_it_does_with() {
+        let rollback = |keep_settings, was| Stored::Rollback {
+            version: 2,
+            version_id: "v".into(),
+            was,
+            was_id: None,
+            keep_settings,
+        };
+        let back = words(&[rollback(false, Some(5))]).join(" ");
+        assert!(
+            back.contains("goes back to version 2, which serves instead of version 5"),
+            "{back}"
+        );
+        assert!(back.contains("deployed with come back"), "{back}");
+        let kept = words(&[rollback(true, None)]).join(" ");
+        assert!(kept.contains("keeps the settings it has now"), "{kept}");
+        assert!(!kept.contains("instead of version"), "{kept}");
+        assert_eq!(strength_of(&[rollback(false, None)]), Strength::Confirm);
     }
 
     /// The keys of one table of settings, from the error a deserialiser

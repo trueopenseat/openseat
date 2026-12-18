@@ -8,11 +8,13 @@ undone.
 
 ## A space's page
 
-A space's page has a part for each of: Status, Versions, Deployments, Logs,
-Runs, Schedule, Parameters, Addresses, Source, Mail and Notifications, of which
+A space's page has a part for each of: Status, Versions, Settings, Secrets,
+Access, Integrations, Deployments, Logs, Runs, Schedule, Parameters,
+Addresses, Source, Mail and Notifications, of which
 it shows the parts of the space's kind: a service has no Runs, Schedule or
-Parameters; a script or a document has them. Notifications is shown to
-collaborators and owners of a space of any kind, and not to a viewer. Every part has an address of its own
+Parameters; a script or a document has them. Notifications, Settings, Secrets
+and Integrations are shown to collaborators and owners of a space of any kind,
+and not to a viewer; Access is shown to the owner alone. Every part has an address of its own
 (`#/spaces/<name>/runs`), so that it can be linked and reloaded. The page
 shows what the API answers for the signed-in person, and does nothing the API
 would refuse them: a button is shown only to a collaborator or an owner of the space (a
@@ -133,6 +135,88 @@ dashboard never sees one; the part shows the commands (`openseat notify -s
 the Hub (`notifications.enabled`), the part says so: a stored notification is
 still shown and Clear still works, and nothing is sent.
 
+### Versions and rolling back
+
+The versions the space keeps, newest first: number, whether it serves, when
+it was made, how (a request, a followed source, a rebuild), its source and
+its interpreter. A collaborator or an owner has **Roll back** on each version
+that does not serve and that this release can read. A rollback is a review of
+the first strength ([reviews.md](reviews.md)): the Hub's page says which
+version the space goes back to, that the instances are replaced, and whether
+the settings the version was deployed with come back or the space keeps the
+ones it has now (the box under the table, "Keep the settings the space has
+now", chooses; the command line's `--keep-settings`). If the space follows its
+Git source, a rollback stops the following. The Hub refuses when the review is
+prepared what the rollback route would (a version the space does not keep, one
+built on another backend, one this release cannot read, a backend that does not
+admit the person) and the version that serves already; the dashboard shows the
+code and message. The Hub makes the rollback as a change of the space, which
+the review's outcome says is begun, not made: its end is on the Deployments
+part. The review is the only change of its page.
+
+### Settings
+
+What the space has set, as the API stores it (a setting left out has its
+default), and a row for each setting the Hub has words for: the value now, a
+box for a new one, and **Review the change** and **Return to default**; a
+setting that is a switch has **Turn on** and **Turn off**. The dashboard types
+the value for the Hub (a whole number, a number of cores, or the text
+typed: a time such as `30s`, a size such as `512MiB`, a word such as `deny`)
+and refuses an empty or malformed one before it asks; the Hub's refusal of a
+value (`settings.invalid`) is shown as it is. Settings of the first strength
+(capacity, retention, the limits of a session, the cpu, memory and number of
+processes, a job's timeout, concurrency and retries) are confirmed with the
+button on the Hub's page; those marked with a star in the table (the network,
+the identity given to the process, passing on the authorization header, the
+connect identity) and the variables of the launch environment need the
+password and the name of the space typed. The launch environment is listed
+apart, with **Remove** for each variable and **Set a variable**. The launch
+command, a job's schedule (the Schedule part has it) and the settings of
+variants are not changed here: the command line and the project file have
+them. Collaborators and owners may change settings; the Hub's review refuses
+a key its words do not cover.
+
+### Secrets
+
+The names of the space's secrets and when each was changed: never a value,
+because the API never gives one back. **Delete** is a review of the first
+strength. **Set a secret** takes a name and a value and is a strong review
+(a secret reaches the instances as an environment variable, as `launch.env`
+does): the person gives the password and the name of the space on the Hub's
+page. The value is typed into a password field, sent once to prepare the
+review (where the Hub seals it, and empties it when the review ends or runs
+out) and the field is emptied at the same moment. It is never drawn on a
+screen, written to the session storage or kept in any variable of the page,
+and the dashboard's token cannot read it back.
+
+### Access
+
+For the owner alone: who may open the space (private, all users, public) and
+the rules that give a user or a group the role of viewer or collaborator. The
+owner has every role with no rule. Each button prepares a review that carries
+the whole list as it would be, so that **Make it public**, **Make a
+collaborator**, **Take away** and **Give a user or a group a role** (a name and
+whether it is a group) are each a strong review: the Hub's page lists the
+visibility and each rule given, replaced or lost, each person by name, kind and
+id, and asks for the password and the name of the space. The review is made on
+the revision the space had when it was prepared, and refused if the space, or
+the account a name stood for, changed meanwhile. Giving the role of owner is
+not offered.
+
+### Integrations
+
+The integrations attached to the space, as whom each acts (viewers, the
+service, the owner) and who attached it. Collaborators and owners see the
+list; the owner has **Detach** and **Attach an integration**, a name with a
+button for each way of acting. Each is a strong review: the Hub's page names
+the integration by name, kind and id, and for an attachment as the owner's the
+parts of the space that changed since the owner last approved it. An
+attachment as the owner's carries the state of the space the owner saw, which
+the dashboard takes from the space's own answer (`owner_approval`); the Hub
+refuses it with `conflict.revision` if the state moved. An attachment for the
+service needs an administrator, as the route does, and the Hub's refusal is
+shown. Registering an integration is an administrator's change (Administration).
+
 ## Administration
 
 An administrator sees **Administration** in the frame, with **Users** and
@@ -245,16 +329,10 @@ reloading, detecting and checking a content type stay with the command line
 
 ## Owed
 
-*   **Reviews, for the other screens.** The screens of a space make a review
-    only for a schedule, addresses, a source, mail and the clearing of a notification. A change of a setting, a secret, access or
-    an integration still shows "This change needs a review, which this screen
-    does not make"; the Hub has words for them, and the screens for them (and
-    for rolling back) are not built. The Hub's own page of a review returns to
-    the dashboard's one page (`/`): a path with no fragment cannot name a
-    screen, so the dashboard keeps the screen in the tab's session storage for
-    the trip and puts it back.
-*   **The Hub's `Date` header and an `expires_in`.** The dashboard counts a
-    token's life from its arrival. The Hub does not expose `Date` to the
-    dashboard's origin and its answer has no `expires_in`, so the dashboard
-    assumes five minutes. Either, from the Hub, makes it exact.
+*   **The Hub's `Date` header.** The dashboard counts a token's life from
+    the arrival of the answer, by the answer's `expires_in`
+    ([dashboard-token.md](dashboard-token.md)). A Hub older than `expires_in`
+    does not send it, and does not expose `Date` to the dashboard's origin, so
+    the dashboard then assumes five minutes. Exposing `Date` is not owed
+    while `expires_in` is sent.
 *   **Firefox and WebKit** for the browser tests (DB-21).
