@@ -1745,6 +1745,7 @@ pub async fn probe_pods(
     let root = probes.root_marker().to_string_lossy().into_owned();
     found.ranges = all_ranges.clone();
 
+    let relay_addr = facts.relay().map(|r| r.route().addr);
     // The first instance: opened before the others, which try its agent.
     let mut a_probes = own_probes(probes, &a, &b);
     a_probes.insert(2, text(&["signal"]));
@@ -1758,8 +1759,10 @@ pub async fn probe_pods(
         .and_then(|l| l.local_addr().ok())
         .map(|a| a.port());
     // The Hub's address is known once a pod has one: the first pod makes
-    // no attempt on the Hub's listener, the others do.
-    if let Some(probe) = net(&[name_service, api]) {
+    // no attempt on the Hub's listener, the others do. The relay's exposed
+    // address is known before: the first pod tries it too, since the
+    // verdicts below judge it (a cluster run, 6.4-E, found it missing).
+    if let Some(probe) = net(&[name_service, api, relay_addr]) {
         a_probes.push(probe);
     }
     a_probes.push(text(&["limits"]));
@@ -1810,7 +1813,6 @@ pub async fn probe_pods(
     // The relay's exposed address (C92, C87): nothing in a pod may connect
     // to it, as to the Hub's own listener. The Hub itself connects to it
     // as the control.
-    let relay_addr = facts.relay().map(|r| r.route().addr);
     let relay_control: Control = match relay_addr {
         Some(addr) if facts.reaches(addr).await => Ok(by_the_hub.clone()),
         Some(_) => Err("the Hub itself could not connect to the relay's address now".to_owned()),

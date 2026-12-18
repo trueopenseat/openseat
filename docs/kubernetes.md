@@ -2114,6 +2114,28 @@ Things to know:
   it is a check against forgetting, not a protection.
 - **Ranges.** The pod range must be what the cluster really uses; a pod
   outside it is unreachable by the relay and so by the Hub.
+- **`LoadBalancer` needs a load balancer.** On a k3s whose service load
+  balancer is off (`--disable servicelb`) the Service stays `<pending>` and
+  nothing answers on its port. Use `type: NodePort`, give it a fixed
+  `nodePort` (`outside.relay.service.nodePort`), and write
+  `relay_address = "<node address>:<nodePort>"`.
+- **What the first cluster run showed** (one-node k3s with kube-router, a
+  `NodePort` Service, two relay replicas on the one node). The relay's pods
+  ran under restricted pod security. `check` from the Hub's host showed the
+  relay, got the three refusals with the codes above, and reached the
+  agents of all five probe pods through it. A deployment, a one-off run and
+  a space that speaks the Hub socket worked through it. The Hub holds one
+  link for each running instance; both of two instances' links went to the
+  same replica, and `kubectl rollout restart` of the relay ended them, and
+  the Hub opened new ones (none of the original connections survived)
+  within the next seconds; a request in flight at that moment can time out.
+  Whether links survive behind a real load balancer was not tried: with
+  several nodes and `externalTrafficPolicy: Local` the links through the
+  replicas on the other nodes are not touched by a rolling update of one.
+  On kube-router a connection that starts on the node itself (the Hub's
+  host being the node) reaches the agent's port whatever the rule says; the
+  rule is shown by pods of the Hub's namespace that are not the relay, and
+  by pods of other namespaces, which are refused.
 
 #### What `check` says of the relay
 
@@ -2417,7 +2439,22 @@ the export for the Hub's host:
   pod with `failed to prepare subPath`. Export the parent
   (`/export`) and give `storage.nfs.path` the sub-directory
   (`/export/openseat`), as `tests/cluster/kubernetes/run-all.sh` does, which
-  also keeps the export's own root `root`-owned.
+  also keeps the export's own root `root`-owned. The relay's cluster run
+  (6.4-E, one-node k3s on a Linux 7.0 kernel) found that this alone did not
+  always let root in: with the parent exported, `no_root_squash`, and the
+  mount options `vers=4.2,hard,nosuid,nodev`, the node's root was refused on
+  the volume's root (mode 2770, the Hub's user and the volume's group) and
+  every pod failed with `failed to prepare subPath`, while a mount with
+  `actimeo=1` (or `noac`) opened it. Where `check` names the sub-path, add `actimeo=1`
+  to `storage.nfs.mountOptions` (the chart's volumes take it from there) and
+  to the Hub's own mount.
+- **A Hub on the node's own machine** (a test rig, not an installation)
+  shares one NFS client with the kubelet's mounts, since NFS 4.1 and later
+  recognise the two addresses as one server: the connection the Hub's mount
+  made is the one the kubelet's mount uses, so the export's rule for the
+  Hub's address (`root_squash`) is what the node's root gets. Give that
+  rule `no_root_squash` on such a rig; with the Hub on its own host the
+  rules are as above.
 - **`secure`**: requests only from privileged ports, so that an ordinary user
   of the Hub's host cannot run an NFS client of its own with any user id.
 - **`root_squash`** for the Hub's host (the nodes keep `no_root_squash` for

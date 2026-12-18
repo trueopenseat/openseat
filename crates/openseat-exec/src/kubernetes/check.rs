@@ -1042,7 +1042,10 @@ fn volume(seen: &Seen, attempts: &[ProbeCheck], mounts: &mut Vec<SeenMount>) -> 
              node could not prepare the sub-path. On NFS the cause is root squashing: the \
              node's root is not root on the export, and no pod of this kind can start. The \
              export must not squash root for the cluster's nodes (`no_root_squash` for the \
-             nodes' addresses, and no other client). The cluster said: {text}"
+             nodes' addresses, and no other client). With root not squashed, a mount with \
+             the client's default attribute caching has refused root on the volume's root \
+             all the same: `actimeo=1` in `storage.nfs.mountOptions` let it in. The cluster \
+             said: {text}"
         ));
     }
     if seen.pods.is_empty() {
