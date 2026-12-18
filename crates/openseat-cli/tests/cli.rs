@@ -3921,6 +3921,7 @@ fn backend_info(
         },
         sweep: None,
         api_token: None,
+        kubernetes: None,
     }
 }
 

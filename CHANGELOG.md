@@ -17,6 +17,23 @@ See the status and the known limitations in the [README](./README.md).
   and a test keeps it so. A build pod on Kubernetes no longer gets the Hub's
   own `SSL_CERT_FILE`, a path on the Hub's machine.
 
+### Dashboard: the Kubernetes views
+
+- **Administration, Backends and Status show a `kubernetes` backend:** the
+  namespace; whether the Hub is in the cluster or outside it, and the route
+  (direct or relay) and the relay's address; when the Hub last read the
+  cluster's pods; the credential (kind, how near its end, never its value);
+  the protections with their state and reason; `hub.lock` (mode, gate, last
+  confirmation); and the sweep of pods without a row. **A space's Status**
+  lists the pods of its instances (name, phase, restarts, age, and the node
+  for an administrator). Nothing is asked of the cluster when a page is read.
+- `GET /api/v1/admin/backends` has `kubernetes` for a `kubernetes` entry, and
+  `GET /spaces/{name}/instances` has `pod` for an instance whose pod the Hub
+  has listed (the node only for an administrator with the `admin` scope, or a
+  dashboard token of one with a fresh sign-in; `stale` when the list is more
+  than ten rounds old); the Hub keeps the last
+  complete list of each backend's pods for it.
+
 ### Dashboard: reviews for settings, secrets, access, integrations and rolling back; the token's exact life
 
 - **A space's page has four parts more**, Settings, Secrets, Access and

@@ -1084,6 +1084,127 @@ fn the_dashboard_asks_an_administrator_to_sign_in_again_and_changes_users_and_gr
     }
 }
 
+/// The Kubernetes views (dashboard): the Administration's Backends part shows
+/// the namespace, mode, route, credential, protections, `hub.lock` and sweep
+/// of a `kubernetes` entry, and a space's Status shows its pods, with the node
+/// for an administrator only; the cluster's words reach the page as text.
+///
+/// No cluster runs here (a Hub with a `kubernetes` backend needs the cluster's
+/// API), so the browser takes the Hub's answers for the backends and for the
+/// instances and gives them what a Kubernetes backend adds, as the Hub words
+/// it (`crates/openseat-hub/src/api/backends.rs` and `instances.rs` prove the
+/// Hub's side, and who may read what). What this proves is the page.
+#[test]
+fn the_dashboard_shows_a_kubernetes_backend_and_the_pods_of_a_space_as_text() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("web", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_kube.cjs",
+        &json!({
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "admin": hub.cookie_of("admin"),
+            "owner": alice.cookie,
+            "space": "web",
+            "hostile": TITLE,
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let text = |key: &str| seen[key].as_str().unwrap_or_default().to_owned();
+    let backends = text("backends");
+    for words in [
+        "Outside the cluster",
+        "Route to the pods",
+        "relay",
+        "192.0.2.30:30444",
+        "a client certificate",
+        "below seven days",
+        "gate shut, last confirmed 45 s ago",
+        "Sweep of pods without a row",
+        "openseat-pod-zzz",
+        "fs_isolation",
+        "network_policy",
+        "pending",
+    ] {
+        assert!(backends.contains(words), "{words}: {backends}");
+    }
+    // The cluster's and the configuration's words are text: the markup is
+    // there to read, nothing ran, and the control character is made visible.
+    assert!(backends.contains("<img src=x"), "{backends}");
+    assert!(!backends.contains('\u{1b}'), "{backends}");
+    assert_eq!(seen["pwned_after_backends"], true, "{seen}");
+    assert_eq!(seen["injected_elements"], 0, "{seen}");
+    let admin = text("pods_admin");
+    assert!(admin.contains("openseat-pod-k3v7abcd2345"), "{admin}");
+    assert!(admin.contains("Running") && admin.contains('3'), "{admin}");
+    // A pod without a phase says unknown, and a stale list says so.
+    assert!(admin.contains("Unknown"), "{admin}");
+    assert!(
+        admin.contains("As last seen at 2026-12-05 10:01:00 UTC"),
+        "{admin}"
+    );
+    assert!(
+        admin.contains("as last seen at the time it gives"),
+        "{admin}"
+    );
+    assert!(
+        admin.contains("<img src=x"),
+        "the node is shown to an administrator: {admin}"
+    );
+    let headings = |key: &str| -> Vec<String> {
+        seen[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(
+        headings("pods_admin_headings").contains(&"Node".to_owned()),
+        "{seen}"
+    );
+    let owner = text("pods_owner");
+    assert!(owner.contains("openseat-pod-k3v7abcd2345"), "{owner}");
+    assert!(
+        !headings("pods_owner_headings").contains(&"Node".to_owned()),
+        "{seen}"
+    );
+    assert!(
+        !owner.contains("<img src=x"),
+        "no node for the owner: {owner}"
+    );
+    assert_eq!(seen["pwned_after_pods"], true, "{seen}");
+    assert_eq!(
+        seen["posts"].as_array().unwrap().len(),
+        seen["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| {
+                let p = p.as_str().unwrap();
+                p.ends_with("/dashboard-token") || p.ends_with("/dashboard-token/renew")
+            })
+            .count(),
+        "nothing but the token's own exchange is sent: {seen}"
+    );
+    for error in seen["console_errors"].as_array().unwrap() {
+        assert!(
+            error
+                .as_str()
+                .unwrap()
+                .starts_with("Failed to load resource: the server responded with a status of 4"),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn the_dashboard_changes_integrations_and_backends_by_reviews_and_reads_the_servers_parts() {
     if skipped() {

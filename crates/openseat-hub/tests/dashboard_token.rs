@@ -310,7 +310,7 @@ fn the_table_decides_what_the_token_may_do() {
                 // Open to the table, but the handler itself refuses a dashboard token.
                 assert_eq!(code, "auth.review_required", "{method} {path}");
             }
-            Rule::Read | Rule::Allow(_) | Rule::Open => {
+            Rule::Read | Rule::ReadAsAdmin | Rule::Allow(_) | Rule::Open => {
                 assert_ne!(code, "auth.review_required", "{method} {path}");
                 assert_ne!(code, "auth.fresh_signin_required", "{method} {path}");
             }

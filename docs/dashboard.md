@@ -308,6 +308,29 @@ plain reads of the Hub and need none; their changes are reviews all the same.
     was written fails, the review page says the state was written and the stop
     is incomplete, and what to do (prepare a stop again, or `openseat admin
     backends`).
+
+    For a backend of the `kubernetes` kind the part shows, under the list,
+    what the Hub knows of how it reaches the cluster, as it last found it
+    (read only; the page asks the cluster nothing, and no `check` runs from
+    it): the namespace of content pods; whether the Hub runs in the cluster or
+    outside it, and for a Hub outside the route to the pods, direct or relay,
+    with the relay's address; when the Hub last read a complete list of the
+    cluster's pods, which is the last time it found the API to answer (none
+    since the Hub started is said as such); the credential the Hub reaches the
+    API with, its kind, how near its end it is and when it ends, never its
+    value; the protections for instances, builds and runs, each present,
+    partial, missing or pending with the reason the Hub records, and when each
+    was decided; `hub.lock` (its mode, whether its gate is open or shut, how
+    long ago it was last confirmed, and why it is shut: that text can name the
+path of `hub.lock` and the error the file system gave, as `admin status` does,
+and is read by an administrator with a fresh sign-in only); why the Hub's machine
+    for the backend stood down, if it has; and the sweep of pods without a row.
+    All of it is in the answer of `GET /api/v1/admin/backends`
+    (`kubernetes`, `api_token`, `sweep`, `established_at`), which the dashboard's
+    token reads as it reads the other administrator's reads; the namespace,
+    relay address and the cluster's words are foreign text and reach the page as
+    text. **Status** shows the same for each such backend. Other kinds show
+    nothing more than before.
 *   **Nodes.** The members of the cluster, with each node's state in words:
     for a node that drains, since when (`drained_at`), its deadline, or that
     it has none, and whether nothing is left on it; and the versions it lists
@@ -333,6 +356,25 @@ plain reads of the Hub and need none; their changes are reviews all the same.
     client address is never shown in an event's detail, and an event of a space
     that has been deleted says "A space since deleted" (`space_gone`) where the
     Hub's own events show no space.
+
+A space's **Status** lists, for an instance on a `kubernetes` backend, its pod:
+the name, the phase, the restarts of its containers, when the cluster made it,
+when the Hub saw it, and a **Node** column where the Hub gave a node. The Hub
+gives the node to an administrator whose token has the `admin` scope, and to a
+dashboard token of an administrator whose sign-in by proof is within fifteen
+minutes (as for the administrator's reads); to anyone else it leaves it out,
+and the page shows the column only when a row has a node. A phase or restarts
+the cluster's status did not give is shown as "Unknown", never made up.
+
+The Hub has these from the last complete list of the pods of each backend, which
+it reads about once a minute. It asks the cluster nothing when the page is read,
+so a pod the Hub has not listed yet shows no row. A list that was cut, or an API
+that did not answer, leaves the earlier list in place with the time it was read:
+once that time is more than ten rounds (ten minutes) old the Hub marks the pods `stale`, and
+the page says "As last seen at" that time. The pod is looked for on every
+backend's list by its name, which carries the instance's id, so an instance left
+on the backend its space moved from still shows its pod. The phase, the node and
+the restarts are the cluster's words and reach the page as text.
 
 **Not here.** Caches have no API and are left out. Rebuilding images and
 reloading, detecting and checking a content type stay with the command line
