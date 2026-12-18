@@ -10,12 +10,12 @@ pod), and a Hub that starts alone in its copy of the state raises the floor
 in the ConfigMap below to its own epoch. The policy `-epoch-fence` refuses,
 for the Hub's account only (the kubelet and everyone else are not touched):
 
-  1. a pod create or update whose epoch is missing or below the floor (the
-     message names "openseat epoch floor", which the Hub reads as "stand
+  1. a pod create or update whose epoch is missing (its own message: the
+     Hub waits and tries again), whose floor cannot be read (the same), or
+     is below the floor (the message names "below the openseat epoch
+     floor", which the Hub reads, from this policy's own name, as "stand
      down", as it does on `agent.epoch_lower`);
-  2. an update that lowers the epoch the pod carries (a later Hub claimed
-     it: the message names "below the openseat epoch the pod carries");
-  3. an update that changes anything of the pod but the two annotations
+  2. an update that changes anything of the pod but the two annotations
      `openseat.io/epoch` and `openseat.io/claim`: the Hub's right to `patch`
      pods is that and no more.
 
@@ -33,6 +33,7 @@ ConfigMap is not there, the Hub's account may change no pod.
 {{- $full := include "openseat.fullname" . -}}
 {{- $name := include "openseat.epochFloorName" . -}}
 {{- $hub := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "openseat.hubAccount" .) -}}
+{{- if .Values.epochFence.createConfigMap }}
 {{- $floor := "0" -}}
 {{- $existing := lookup "v1" "ConfigMap" $c.namespace $name -}}
 {{- if and $existing $existing.data (index $existing.data "floor") -}}
@@ -49,6 +50,7 @@ metadata:
     helm.sh/resource-policy: keep
 data:
   floor: {{ $floor | quote }}
+{{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
@@ -82,31 +84,53 @@ spec:
       expression: |-
         has(params.data) && 'floor' in params.data && params.data['floor'].matches('^[0-9]{1,18}$') ?
           int(params.data['floor']) : -1
-    - name: oldEpoch
+    - name: oldAnnotations
       expression: |-
-        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&
-        'openseat.io/epoch' in oldObject.metadata.annotations &&
-        oldObject.metadata.annotations['openseat.io/epoch'].matches('^[1-9][0-9]{0,17}$') ?
-          int(oldObject.metadata.annotations['openseat.io/epoch']) : 0
+        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}
+    - name: newAnnotations
+      expression: |-
+        has(object.metadata.annotations) ? object.metadata.annotations : {}
+    - name: oldLabels
+      expression: |-
+        request.operation == 'UPDATE' && has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}
+    - name: newLabels
+      expression: |-
+        has(object.metadata.labels) ? object.metadata.labels : {}
+    - name: oldFinalizers
+      expression: |-
+        request.operation == 'UPDATE' && has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []
+    - name: newFinalizers
+      expression: |-
+        has(object.metadata.finalizers) ? object.metadata.finalizers : []
+    - name: oldOwners
+      expression: |-
+        request.operation == 'UPDATE' && has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []
+    - name: newOwners
+      expression: |-
+        has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []
   validations:
     - expression: |-
-        variables.floor >= 0 && variables.epoch >= variables.floor
-      message: "the pod's epoch is missing or below the openseat epoch floor of {{ $name }}: this Hub is behind another Hub of the installation, or the floor cannot be read (C96)"
+        variables.epoch >= 0
+      message: "the pod carries no valid openseat epoch annotation: the Hub that makes or claims a pod sets it first (C96)"
       reason: Forbidden
     - expression: |-
-        variables.epoch >= variables.oldEpoch
-      message: "the pod's epoch is below the openseat epoch the pod carries: a later Hub claimed it (C96)"
+        variables.floor >= 0
+      message: "the ConfigMap {{ $name }} holds no floor the policy can read: while it does not, the Hub's account changes no pod (C96)"
+      reason: Forbidden
+    - expression: |-
+        variables.epoch >= variables.floor
+      message: "the pod's epoch is below the openseat epoch floor of {{ $name }}: this Hub is behind another Hub of the installation (C96)"
       reason: Forbidden
     - expression: |-
         request.operation != 'UPDATE' || (
           object.spec == oldObject.spec &&
-          has(object.metadata.labels) == has(oldObject.metadata.labels) &&
-          (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels) &&
-          has(oldObject.metadata.annotations) &&
-          object.metadata.annotations.all(k, k == 'openseat.io/epoch' || k == 'openseat.io/claim' ||
-            (k in oldObject.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k])) &&
-          oldObject.metadata.annotations.all(k, k == 'openseat.io/epoch' || k == 'openseat.io/claim' ||
-            k in object.metadata.annotations))
+          variables.newLabels == variables.oldLabels &&
+          variables.newFinalizers == variables.oldFinalizers &&
+          variables.newOwners == variables.oldOwners &&
+          variables.newAnnotations.all(k, k == 'openseat.io/epoch' || k == 'openseat.io/claim' ||
+            (k in variables.oldAnnotations && variables.oldAnnotations[k] == variables.newAnnotations[k])) &&
+          variables.oldAnnotations.all(k, k == 'openseat.io/epoch' || k == 'openseat.io/claim' ||
+            k in variables.newAnnotations))
       message: "the Hub's account may change a pod's epoch and claim annotations and nothing else of it (C96)"
       reason: Forbidden
 ---
@@ -152,7 +176,7 @@ spec:
           'floor' in object.data && 'floor' in oldObject.data &&
           object.data['floor'].matches('^[0-9]{1,18}$') && oldObject.data['floor'].matches('^[0-9]{1,18}$') &&
           int(object.data['floor']) >= int(oldObject.data['floor']))
-      message: "the openseat epoch floor is changed by the Hub's account only, and only raised (C96)"
+      message: "the epoch-floor ConfigMap is changed by the Hub's account only, and only raised (C96)"
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

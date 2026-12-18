@@ -268,12 +268,23 @@ mod judged {
     const NOW: i64 = 1_800_000_000_000;
 
     fn refused(by_policy: bool) -> DryRun {
-        DryRun::Refused(if by_policy {
-            "denied request: the pod's epoch is missing or below the openseat epoch floor of x"
-                .to_owned()
+        if by_policy {
+            by(openseat_exec::kubernetes::fence::FLOOR_MARK)
         } else {
-            "denied request: another rule".to_owned()
-        })
+            DryRun::Refused(
+                "pods \"p\" is forbidden: ValidatingAdmissionPolicy 'x-content' with binding \
+                 'x-content' denied request: another rule"
+                    .to_owned(),
+            )
+        }
+    }
+
+    /// The API's report of a denial by the fence's policy, with its words.
+    fn by(words: &str) -> DryRun {
+        DryRun::Refused(format!(
+            "pods \"p\" is forbidden: ValidatingAdmissionPolicy 'x-epoch-fence' with binding \
+             'x-epoch-fence' denied request: the pod {words} of x"
+        ))
     }
 
     fn admitted() -> DryRun {
@@ -286,7 +297,7 @@ mod judged {
             floor: Ok(NOW - 5_000),
             epoch: None,
             below: Some(refused(true)),
-            missing: Some(refused(true)),
+            missing: Some(by(openseat_exec::kubernetes::fence::NO_EPOCH_MARK)),
             own: Some(admitted()),
             objects: vec![("policy `openseat-epoch-fence`".to_owned(), Ok(()))],
         }

@@ -301,7 +301,11 @@ pub struct SweepGates(Arc<Mutex<std::collections::BTreeMap<String, Gates>>>);
 
 /// What [`SweepGates`] keeps of one backend: its sweep's gate, and why it
 /// stood down, once it has.
-type Gates = (Arc<Mutex<SweepGate>>, Arc<Mutex<Option<String>>>);
+type Gates = (
+    Arc<Mutex<SweepGate>>,
+    Arc<Mutex<Option<String>>>,
+    Arc<Shared>,
+);
 
 impl std::fmt::Debug for SweepGates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -317,15 +321,37 @@ impl SweepGates {
             (
                 Arc::clone(&remote.sh.gate),
                 Arc::clone(&remote.sh.stood_down),
+                Arc::clone(&remote.sh),
             ),
         );
+    }
+
+    /// Computes the epoch of every backend with the fence at the API on,
+    /// which raises the floor where this Hub started alone (C96 (3)), and
+    /// says each that failed, with why. A Hub does it while it still holds
+    /// admission, so that a Hub that starts after it computes its epoch
+    /// from the floor this one raised.
+    pub async fn settle_epochs(&self) -> Vec<(String, String)> {
+        let all: Vec<(String, Arc<Shared>)> = lock(&self.0)
+            .iter()
+            .map(|(name, (_, _, sh))| (name.clone(), Arc::clone(sh)))
+            .collect();
+        let mut failed = Vec::new();
+        for (name, sh) in all {
+            if sh.cluster.fence_on()
+                && let Err(e) = sh.epoch().await
+            {
+                failed.push((name, e.to_string()));
+            }
+        }
+        failed
     }
 
     /// Each backend whose machine stood down, with why (C96 (2)).
     pub fn all_stood_down(&self) -> Vec<(String, String)> {
         lock(&self.0)
             .iter()
-            .filter_map(|(name, (_, why))| Some((name.clone(), lock(why).clone()?)))
+            .filter_map(|(name, (_, why, _))| Some((name.clone(), lock(why).clone()?)))
             .collect()
     }
 
@@ -333,7 +359,7 @@ impl SweepGates {
     pub fn stood_down(&self, backend: &str) -> Option<String> {
         lock(&self.0)
             .get(backend)
-            .and_then(|(_, why)| lock(why).clone())
+            .and_then(|(_, why, _)| lock(why).clone())
     }
 
     /// The gate of a backend as it is now; `None` for a backend that has
@@ -341,7 +367,7 @@ impl SweepGates {
     pub fn get(&self, backend: &str) -> Option<SweepGate> {
         lock(&self.0)
             .get(backend)
-            .map(|(gate, _)| lock(gate).clone())
+            .map(|(gate, _, _)| lock(gate).clone())
     }
 }
 

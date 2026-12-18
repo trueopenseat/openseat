@@ -1518,7 +1518,7 @@ fn check_hub_lock(out: &mut String, config: &HubConfig, problems: &mut u32) {
     }
     let layout = config::layout(config);
     let outside = config.kubernetes_outside();
-    let (scope, mode) = crate::hub_lock::scope_for(outside, &config.database);
+    let (scope, mode) = crate::hub_lock::scope_for(outside, &config.database, "");
     let _ = writeln!(
         out,
         "  hub.lock: {} on the shared volume, taken {} by the Hub at its start and \
@@ -1526,18 +1526,28 @@ fn check_hub_lock(out: &mut String, config: &HubConfig, problems: &mut u32) {
         scope.file(layout.data_dir()).display(),
         mode.as_str()
     );
-    if let crate::hub_lock::Scope::Copy(id) = &scope {
+    if let crate::hub_lock::Scope::Copy(_) = &scope {
         let _ = writeln!(
             out,
-            "  the Hubs that name the database as this one does (copy `{id}`: {} port {}, \
-             `{}`, schema `{}`) share that file: they are the members of one copy of the state. \
-             A Hub that names the database otherwise, one on SQLite, a member inside the \
-             cluster and a Hub on a restored copy are refused while a member of this copy \
-             runs; so are this copy's members while one of those runs (6.4-J, C96)",
+            "  the Hubs that name the database as this one does ({} port {}, `{}`, schema `{}`) \
+             and reach the same server (its `system_identifier`, which a restore under the same \
+             name does not keep) are the members of one copy of the state: they share that file, \
+             and `{}` records the copy's id. A Hub that names the database otherwise, one on \
+             SQLite, a member inside the cluster and a Hub on a restored copy are refused while \
+             a member of this copy runs; so are this copy's members while one of those runs. \
+             Each Hub takes `{}` while it starts (6.4-J, C96)",
             config.database.host.as_deref().unwrap_or("?"),
             config.database.port,
             config.database.name,
-            config.database.schema
+            config.database.schema,
+            layout
+                .data_dir()
+                .join(crate::hub_lock::COPY_RECORD_NAME)
+                .display(),
+            layout
+                .data_dir()
+                .join(crate::hub_lock::ADMIT_NAME)
+                .display(),
         );
     }
     if !outside {

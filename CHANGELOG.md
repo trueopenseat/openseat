@@ -119,6 +119,16 @@ See the status and the known limitations in the [README](./README.md).
   block. The policy's expressions were applied to a real API server
   (Kubernetes 1.37) with the account impersonated: create below and at
   the floor, claim, lowering, other changes, the guard.
+- Review of 6.4-J: the policy has no rule on the epoch a pod carries
+  (members of one database differ, and one must adopt the other's pods);
+  admission (`hub.lock.admit`) serializes starts, so only the first Hub of a
+  copy is alone and it raises the floor before the next computes its epoch;
+  locks have fixed file names, the copy's id is recorded in `hub.lock.copy`
+  and includes the PostgreSQL `system_identifier`; every probe error refuses
+  the start; the fence's refusals are recognised by the API's own report of
+  `<release>-epoch-fence` (a 403) and a missing epoch or unreadable floor is
+  "try later"; a delete that cannot settle is `Unavailable`;
+  `epochFence.createConfigMap` for GitOps.
 - `check` reports the fence: the floor, the epoch, three dry runs, the
   policies by name, the rights, and what is not verified.
 - Not done: no cluster run of the Hub against the policy, no `chart-tests.sh`

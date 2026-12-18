@@ -170,6 +170,22 @@ fn unreadable() -> ClusterError {
     ClusterError::Unavailable(ApiError::Transport("the answer is not a pod".into()).to_string())
 }
 
+impl KubeCluster {
+    /// With the fence at the API on, a call that changes a pod waits until
+    /// this process's epoch is known: a pod without it would be refused
+    /// by the policy, and a delete without the claim is no delete of the
+    /// fence's.
+    fn epoch_needed(&self, what: &str) -> Result<(), ClusterError> {
+        if self.fence_on() && self.client.epoch_cell().get().is_none() {
+            return Err(ClusterError::Unavailable(format!(
+                "this Hub's epoch is not computed yet, so it does not {what}: the fence at the \
+                 API needs it. Tried again later"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Cluster for KubeCluster {
     /// The pod of §2 for the plan, with the settings as they are now. A
     /// plan that cannot become a pod is refused here: nothing was asked
@@ -184,6 +200,10 @@ impl Cluster for KubeCluster {
         sent: &'a Value,
     ) -> BoxFuture<'a, Result<Pod, ClusterError>> {
         Box::pin(async move {
+            // The fence at the API is on: a pod is never sent without the
+            // epoch (the policy would refuse it, and a refusal for it is
+            // no stand-down). Until the epoch is computed, try later.
+            self.epoch_needed("make a pod")?;
             // The object the row holds is the one that is sent: nothing
             // is built again between the record and the call.
             let admitted = self
@@ -241,6 +261,13 @@ impl Cluster for KubeCluster {
         uid: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ClusterError>> {
         Box::pin(async move {
+            if !self.fence_on() {
+                // The fence is not configured: the delete is the UID's
+                // alone, as it was before 6.4-J.
+                return self.client.delete_pod(name, uid).await.map_err(call_error);
+            }
+            self.epoch_needed("delete a pod")?;
+            let epoch = self.client.epoch_cell().get().unwrap_or_default();
             for _ in 0..DELETE_TRIES {
                 let Some(object) = self.client.get_pod(name).await.map_err(call_error)? else {
                     return Ok(());
@@ -249,30 +276,32 @@ impl Cluster for KubeCluster {
                 if uid.is_some_and(|wanted| found != Some(wanted)) {
                     return Err(ClusterError::Changed);
                 }
-                let Some(mut version) = version_of(&object) else {
+                let Some(version) = version_of(&object) else {
                     return Err(unreadable());
                 };
-                if let (true, Some(epoch)) = (self.fence_on(), self.client.epoch_cell().get()) {
-                    match self
-                        .client
-                        .claim_pod(name, epoch, &claim_value(epoch), &version)
-                        .await
-                    {
-                        Ok(claimed) => match version_of(&claimed) {
-                            Some(v) => version = v,
-                            None => return Err(unreadable()),
-                        },
-                        Err(e) if conflict(&e) => continue,
-                        Err(e) => return Err(call_error(e)),
-                    }
-                }
+                let claimed = match self
+                    .client
+                    .claim_pod(name, epoch, &claim_value(epoch), &version)
+                    .await
+                {
+                    Ok(claimed) => claimed,
+                    Err(e) if conflict(&e) => continue,
+                    Err(e) => return Err(call_error(e)),
+                };
+                let Some(version) = version_of(&claimed) else {
+                    return Err(unreadable());
+                };
                 match self.client.delete_pod_at(name, uid, Some(&version)).await {
                     Ok(()) => return Ok(()),
                     Err(e) if conflict(&e) => {}
                     Err(e) => return Err(call_error(e)),
                 }
             }
-            Err(ClusterError::Changed)
+            // The pod kept changing: not deleted, and not a pod that is
+            // another's. Asked again later.
+            Err(ClusterError::Unavailable(format!(
+                "the pod {name} changed under the claim {DELETE_TRIES} times; it was not deleted"
+            )))
         })
     }
 
@@ -328,9 +357,11 @@ impl Cluster for KubeCluster {
         uid: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ClusterError>> {
         Box::pin(async move {
-            let (true, Some(epoch)) = (self.fence_on(), self.client.epoch_cell().get()) else {
+            if !self.fence_on() {
                 return Ok(());
-            };
+            }
+            self.epoch_needed("claim a pod")?;
+            let epoch = self.client.epoch_cell().get().unwrap_or_default();
             for _ in 0..DELETE_TRIES {
                 let Some(object) = self.client.get_pod(name).await.map_err(call_error)? else {
                     return Ok(());

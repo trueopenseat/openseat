@@ -848,14 +848,6 @@ impl ApiClient {
         Arc::clone(&self.epoch)
     }
 
-    /// The same client sharing `cell` as its epoch: for the clients of one
-    /// process that must stamp the same epoch.
-    #[must_use]
-    pub fn with_epoch_cell(mut self, cell: Arc<super::fence::EpochCell>) -> ApiClient {
-        self.epoch = cell;
-        self
-    }
-
     /// The client, with every request that changes something asked of
     /// the gate of `hub.lock` before it is sent (C89).
     pub fn with_fence(mut self, fence: Option<openseat_types::fence::Fence>) -> ApiClient {

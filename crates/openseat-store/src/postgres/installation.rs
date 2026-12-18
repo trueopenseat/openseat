@@ -14,6 +14,18 @@ impl PgStore {
             .await
     }
 
+    /// The server's `system_identifier` (`pg_control_system()`): the id
+    /// `initdb` gave the cluster, which a restore into another cluster does
+    /// not keep. It names the copy of the state that the Hubs outside the
+    /// cluster share (stage 6, 6.4-J).
+    pub async fn system_identifier(&self) -> StoreResult<String> {
+        self.fetch_one(
+            sql("SELECT system_identifier::text AS id FROM pg_control_system()"),
+            |row| get(row, "id"),
+        )
+        .await
+    }
+
     /// Whether the database records that the installation's Hubs take
     /// `hub.lock` (migration 38; stage 6, C94).
     pub async fn hub_lock_recorded(&self) -> StoreResult<bool> {

@@ -253,6 +253,13 @@ epochFence:
   # The ConfigMap's name; empty is `<fullname>-epoch-floor`. The Hub's
   # `epoch_floor` must be this name.
   configMapName: ""
+  # Whether the chart makes the ConfigMap. Set false where the objects are
+  # rendered without a cluster to ask (`helm template`, a GitOps tool: the
+  # chart cannot read the floor the Hub raised, and would send `0`, which
+  # the policy refuses to anyone but the Hub) and for a kept ConfigMap of an
+  # earlier release; make it once: `kubectl -n <content namespace> create
+  # configmap <name> --from-literal=floor=0` (docs/kubernetes.md).
+  createConfigMap: true
 
 outside:
   enabled: false

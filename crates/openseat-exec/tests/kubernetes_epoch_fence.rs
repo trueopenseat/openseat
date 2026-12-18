@@ -1,9 +1,10 @@
 //! The fence at the API (stage 6, piece 6.4-J; C96 (3)), against a model
 //! of the cluster that holds pods with `resourceVersion`s, the floor's
 //! ConfigMap, and the chart's policy as the chart writes it: for the Hub's
-//! account, an epoch below the floor refuses a create or an update, an
-//! update may not lower the epoch a pod carries, and a delete holds only
-//! with the UID and the version it names. What is proven is the Hub's
+//! account, an epoch below the floor or none refuses a create or an update,
+//! an update may change nothing but the two annotations (members of one
+//! database have different epochs and may claim each other's pods), and a
+//! delete holds only with the UID and the version it names. What is proven is the Hub's
 //! side: what it sends, in which order, and what it does with each
 //! refusal. That the real API server evaluates the chart's CEL as the model
 //! does is shown by `tests/cluster/kubernetes/chart-tests.sh` on a cluster.
@@ -18,7 +19,7 @@ use kube_api::{Api, Asked, Reply};
 use openseat_exec::kubernetes::KubeCluster;
 use openseat_exec::kubernetes::client::{ApiClient, ApiConfig};
 use openseat_exec::kubernetes::fence::{
-    ANNOTATION_CLAIM, ANNOTATION_EPOCH, BEHIND_MARK, FLOOR_MARK, pod_epoch,
+    ANNOTATION_CLAIM, ANNOTATION_EPOCH, FLOOR_MARK, NO_EPOCH_MARK, pod_epoch,
 };
 use openseat_exec::remote::cluster::{Cluster, ClusterError};
 use serde_json::{Value, json};
@@ -64,7 +65,7 @@ fn not_found(name: &str) -> Reply {
 
 fn forbidden(w: &mut World, message: &str) -> Reply {
     let text = format!(
-        "pods is forbidden: ValidatingAdmissionPolicy 'x-epoch-fence' with binding 'x-epoch-fence' \
+        "pods \"p\" is forbidden: ValidatingAdmissionPolicy 'x-epoch-fence' with binding 'x-epoch-fence' \
          denied request: {message}"
     );
     w.refused.push(text.clone());
@@ -78,17 +79,11 @@ fn epoch_text(pod: &Value) -> Option<i64> {
 /// The model of the chart's policy for a create or an update of a pod by
 /// the Hub's account: `None` admits it.
 fn policy(w: &World, new: &Value, old: Option<&Value>) -> Option<String> {
-    let epoch = epoch_text(new)?;
+    let Some(epoch) = epoch_text(new) else {
+        return Some(format!("the pod {NO_EPOCH_MARK}"));
+    };
     if epoch < w.floor {
-        return Some(format!(
-            "the pod's epoch is below the {FLOOR_MARK} of {FLOOR_NAME}"
-        ));
-    }
-    if let Some(old) = old
-        && let Some(was) = epoch_text(old)
-        && epoch < was
-    {
-        return Some(format!("the pod's epoch is {BEHIND_MARK}"));
+        return Some(format!("the pod's epoch is {FLOOR_MARK} of {FLOOR_NAME}"));
     }
     if let Some(old) = old
         && (new["spec"] != old["spec"] || new["metadata"]["labels"] != old["metadata"]["labels"])
@@ -141,11 +136,7 @@ fn model(world: Shared) -> impl Fn(&Asked, usize) -> Reply + Send + Sync + 'stat
         }
         if asked.method == "POST" && path == pods {
             let pod = asked.json();
-            if let Some(why) = policy(&w, &pod, None).or_else(|| {
-                epoch_text(&pod).is_none().then(|| {
-                    format!("the pod's epoch is missing: below the {FLOOR_MARK} of {FLOOR_NAME}")
-                })
-            }) {
+            if let Some(why) = policy(&w, &pod, None) {
                 return forbidden(&mut w, &why);
             }
             if asked.query("dryRun").is_some() {
@@ -267,7 +258,7 @@ async fn a_pod_the_hub_makes_carries_its_epoch() {
     let h = hub(&api, Some(FLOOR_NAME));
     // Not known yet: nothing is stamped (and the policy would refuse it).
     let err = h.client.create_pod(&pod("a"), false).await.unwrap_err();
-    assert!(err.to_string().contains("epoch is missing"), "{err}");
+    assert!(err.to_string().contains(NO_EPOCH_MARK), "{err}");
     h.cluster.epoch_known(5_000);
     h.cluster.epoch_known(4_000);
     let made = h.client.create_pod(&pod("a"), false).await.unwrap();
@@ -324,35 +315,35 @@ async fn a_delete_claims_the_pod_and_names_the_version_the_claim_answered() {
     );
 }
 
-/// [6.4-J, C96 (3)] Without the fence on the entry a delete is
-/// conditioned on the UID and on the version as read, and nothing is
-/// patched: the rights of a chart without the fence do not include it.
+/// [6.4-J, C96 (3)] Without the fence on the entry a delete is what it was
+/// before the fence: conditioned on the UID alone, one DELETE, nothing read
+/// or patched, whatever the epoch is.
 #[tokio::test]
-async fn a_delete_without_the_fence_names_the_version_as_read_and_patches_nothing() {
+async fn a_delete_without_the_fence_names_the_uid_alone_and_asks_nothing_else() {
     let w = world(0);
     let api = Api::plain(model(w.clone())).await;
     let h = hub(&api, None);
     h.cluster.epoch_known(5_000);
     let made = h.client.create_pod(&pod("a"), false).await.unwrap();
     let uid = made["metadata"]["uid"].as_str().unwrap().to_owned();
+    let before = api.asked().len();
     h.cluster.delete("a", Some(&uid)).await.unwrap();
-    assert!(api.asked().iter().all(|a| a.method != "PATCH"));
+    let asked = api.asked();
+    let after: Vec<&str> = asked[before..].iter().map(|a| a.method.as_str()).collect();
+    assert_eq!(after, ["DELETE"]);
     let w = w.lock().unwrap();
-    assert_eq!(
-        w.deleted[0].2.as_deref(),
-        made["metadata"]["resourceVersion"].as_str(),
-        "the version as read"
-    );
+    assert_eq!(w.deleted[0].1.as_deref(), Some(uid.as_str()));
+    assert_eq!(w.deleted[0].2, None, "no version: the UID alone");
 }
 
 /// [6.4-J, C96 (3)] A pod that changed between the read and the delete (the
 /// kubelet's status) is read again; a pod that keeps changing is not
-/// deleted and the Hub is told it changed.
+/// deleted and the Hub is told to try later (not that the pod is another's).
 #[tokio::test]
-async fn a_pod_that_keeps_changing_is_not_deleted() {
+async fn a_pod_that_keeps_changing_is_not_deleted_and_is_tried_again_later() {
     let w = world(0);
     let api = Api::plain(model(w.clone())).await;
-    let h = hub(&api, None);
+    let h = hub(&api, Some(FLOOR_NAME));
     h.cluster.epoch_known(5_000);
     let made = h.client.create_pod(&pod("a"), false).await.unwrap();
     let uid = made["metadata"]["uid"].as_str().unwrap().to_owned();
@@ -372,9 +363,13 @@ async fn a_pod_that_keeps_changing_is_not_deleted() {
         model(w2.clone())(asked, n)
     })
     .await;
-    let h2 = hub(&api2, None);
+    let h2 = hub(&api2, Some(FLOOR_NAME));
+    h2.cluster.epoch_known(5_000);
     let err = h2.cluster.delete("a", Some(&uid)).await.unwrap_err();
-    assert_eq!(err, ClusterError::Changed);
+    assert!(
+        matches!(&err, ClusterError::Unavailable(m) if m.contains("changed under")),
+        "{err:?}"
+    );
     assert!(w.lock().unwrap().pods.contains_key("a"));
     drop(h);
 }
@@ -419,29 +414,102 @@ async fn a_hub_below_the_floor_can_neither_make_nor_delete_a_pod() {
     assert_eq!(pod_epoch(&w.pods["a"]), Some(9_000), "still the live Hub's");
 }
 
-/// [6.4-J, C96 (3)] A Hub that holds a pod with an older epoch than a later
-/// Hub's claim cannot lower it: its claim is refused, the pod is the later
-/// Hub's, and that is a pod that changed, not a stand-down.
+/// [6.4-J, C96 (3)] Members of one database have different epochs (a joiner
+/// is always later than the member that began): the one that outlives the
+/// other claims its pods and stops them. The policy does not judge a claim
+/// by the epoch the pod carries; only the floor fences.
 #[tokio::test]
-async fn a_claim_below_the_epoch_a_pod_carries_is_a_pod_that_changed() {
+async fn a_member_adopts_and_stops_the_pods_of_another_member_with_a_higher_epoch() {
+    let w = world(5_000);
+    let api = Api::plain(model(w.clone())).await;
+    let a = hub(&api, Some(FLOOR_NAME));
+    let b = hub(&api, Some(FLOOR_NAME));
+    a.cluster.epoch_known(5_000);
+    b.cluster.epoch_known(9_000);
+    // B joined later and made the pod; B is gone, and A takes its row.
+    let made = b.client.create_pod(&pod("a"), false).await.unwrap();
+    let uid = made["metadata"]["uid"].as_str().unwrap().to_owned();
+    a.cluster.claim("a", Some(&uid)).await.unwrap();
+    assert_eq!(pod_epoch(&w.lock().unwrap().pods["a"]), Some(5_000));
+    a.cluster.delete("a", Some(&uid)).await.unwrap();
+    let w = w.lock().unwrap();
+    assert!(w.pods.is_empty(), "the pod was stopped");
+    assert!(w.refused.is_empty(), "{:?}", w.refused);
+}
+
+/// [6.4-J, C96 (3)] With the fence on and the epoch not computed yet, no
+/// pod is made, claimed or deleted, and nothing is sent: it is `Unavailable`
+/// (try later), not a stand-down.
+#[tokio::test]
+async fn without_an_epoch_nothing_is_sent_and_nothing_stands_down() {
     let w = world(0);
     let api = Api::plain(model(w.clone())).await;
-    let later = hub(&api, Some(FLOOR_NAME));
-    let earlier = hub(&api, Some(FLOOR_NAME));
-    later.cluster.epoch_known(9_000);
-    earlier.cluster.epoch_known(5_000);
-    let made = later.client.create_pod(&pod("a"), false).await.unwrap();
-    let uid = made["metadata"]["uid"].as_str().unwrap().to_owned();
-    let err = earlier.cluster.delete("a", Some(&uid)).await.unwrap_err();
-    assert_eq!(err, ClusterError::Changed);
+    let h = hub(&api, Some(FLOOR_NAME));
+    let made = h
+        .cluster
+        .create(
+            &kube::plan(openseat_exec::kubernetes::pod::PodKind::Service),
+            &pod("a"),
+        )
+        .await
+        .unwrap_err();
     assert!(
-        w.lock()
-            .unwrap()
-            .refused
-            .iter()
-            .any(|m| m.contains(BEHIND_MARK))
+        matches!(&made, ClusterError::Unavailable(m) if m.contains("epoch")),
+        "{made:?}"
     );
-    assert!(w.lock().unwrap().pods.contains_key("a"));
+    let deleted = h.cluster.delete("a", Some("u")).await.unwrap_err();
+    assert!(
+        matches!(&deleted, ClusterError::Unavailable(_)),
+        "{deleted:?}"
+    );
+    let claimed = h.cluster.claim("a", Some("u")).await.unwrap_err();
+    assert!(
+        matches!(&claimed, ClusterError::Unavailable(_)),
+        "{claimed:?}"
+    );
+    assert!(api.asked().is_empty(), "no request was sent");
+    // A pod that did reach the policy without an epoch is refused in the
+    // policy's own words, and that is no floor: not a stand-down.
+    let direct = h.client.create_pod(&pod("b"), false).await.unwrap_err();
+    assert!(matches!(
+        openseat_exec::kubernetes::mapping::create_error(direct),
+        ClusterError::Unavailable(m) if m.contains(NO_EPOCH_MARK)
+    ));
+}
+
+/// [6.4-J, C96 (3)] Only the policy `*-epoch-fence`'s own report, as a 403,
+/// is the fence: a 422 that echoes the words, and the floor guard's refusal
+/// of a ConfigMap, stand nothing down.
+#[tokio::test]
+async fn a_refusal_that_only_says_the_words_stands_nothing_down() {
+    use openseat_exec::kubernetes::mapping::{call_error, create_error};
+    let api = Api::plain(|asked, _| {
+        if asked.method == "POST" {
+            return status(
+                422,
+                "Invalid",
+                &format!("metadata.name: Invalid value: \"{FLOOR_MARK}\""),
+            );
+        }
+        status(
+            403,
+            "Forbidden",
+            "configmaps is forbidden: ValidatingAdmissionPolicy 'x-epoch-floor-guard' with \
+             binding 'x-epoch-floor-guard' denied request: the epoch-floor ConfigMap is changed by \
+             the Hub's account only",
+        )
+    })
+    .await;
+    let h = hub(&api, Some(FLOOR_NAME));
+    h.cluster.epoch_known(5_000);
+    let made = h.client.create_pod(&pod("a"), false).await.unwrap_err();
+    assert!(!matches!(create_error(made), ClusterError::Fenced(_)));
+    let raise = h
+        .client
+        .raise_floor(FLOOR_NAME, 6_000, "1")
+        .await
+        .unwrap_err();
+    assert!(!matches!(call_error(raise), ClusterError::Fenced(_)));
 }
 
 /// [6.4-J, C96 (3)] Taking a pod with its row is claiming it: the epoch of

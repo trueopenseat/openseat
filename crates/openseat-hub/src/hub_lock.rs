@@ -15,26 +15,34 @@
 //! The lock is a fence between **copies of the state** (C98): a host
 //! started from a backup or a copied state directory while the first
 //! still runs. It is not a fence between members of one database, which
-//! the database fences. What is locked is chosen by [`Scope`] (6.4-J):
+//! the database fences. What is locked is chosen by [`Scope`] (6.4-J), in
+//! files of fixed names (no directory is listed: an NFS client may show a
+//! stale listing):
 //!
 //! * [`Scope::Installation`], `hub.lock`: a Hub on SQLite (exclusive,
 //!   inside or outside) and the members of a PostgreSQL database inside
 //!   the cluster (shared).
-//! * [`Scope::Copy`], `hub.lock.copy-<id>`: the members of one
-//!   PostgreSQL database **outside** the cluster, shared, where `<id>` is
-//!   made of how the database is named ([`copy_id`]). Members that name
-//!   it alike are one copy; a Hub that names another database, or a
-//!   restored copy, is another and is refused while the first copy has a
-//!   member.
+//! * [`Scope::Copy`], `hub.lock.outside`: the members of one PostgreSQL
+//!   database **outside** the cluster, shared. `hub.lock.copy` records the
+//!   id of the copy that runs ([`copy_id`]: how the database is named and
+//!   its `system_identifier`, so that a restored database under the same
+//!   name is another copy). A Hub of another copy is refused while a
+//!   member of the recorded one holds the shared lock.
 //!
-//! Every scope, once its own file is held, **probes the others** (the
-//! installation's file and every `hub.lock.copy-*`) by a non-blocking
-//! exclusive lock that it lets go at once; one that is held refuses the
-//! start. Each side locks its own file before it probes, so of two Hubs
-//! that start together at least one sees the other and refuses (both may:
-//! then the operator starts one again). A Hub of the shared modes that
-//! finds its file free is the first of its copy ([`HubLock::alone`]): it
-//! then raises the epoch floor of the fence at the API (C96 (3)).
+//! **Admission.** Every Hub that takes a lock first takes `hub.lock.admit`
+//! exclusive, a short-held file, and keeps it until it has settled its
+//! epoch (see [`HubLock::release_admission`]). Under it, and only under it,
+//! a Hub reads the record, probes the other scope's file with a
+//! non-blocking exclusive lock that it lets go at once (any answer but
+//! "free" or "no such file" refuses the start, the error named), decides
+//! whether it is **alone** (its own file is free) or joins others, writes
+//! the record when alone, and takes its own file in its mode. A lock is
+//! never converted between modes. So two Hubs that start together are
+//! served one after the other: only the first is alone, it computes its
+//! epoch and raises the epoch floor of the fence at the API (C96 (3))
+//! before the second computes its own, which is then at least the floor.
+//! A Hub of release 6.4-D inside the cluster does not take admission or
+//! look at the files of 6.4-J: it is not mixed with members outside.
 //!
 //! An NFS 4 lock is leased: a host cut off from the server loses it after
 //! the server's lease time, and another Hub may take it. So the lock is
@@ -90,72 +98,92 @@ pub enum Scope {
     Copy(String),
 }
 
-/// The start of the name of a copy's lock file.
-pub const COPY_PREFIX: &str = "hub.lock.copy-";
+/// The admission lock: held by a Hub while it takes its lock and settles
+/// its epoch.
+pub const ADMIT_NAME: &str = "hub.lock.admit";
+/// The lock of the members outside the cluster of one copy.
+pub const OUTSIDE_NAME: &str = "hub.lock.outside";
+/// The record of the id of the copy whose members run outside.
+pub const COPY_RECORD_NAME: &str = "hub.lock.copy";
+
+/// How long a Hub waits for admission while another settles.
+pub const ADMIT_WAIT: Duration = Duration::from_secs(120);
 
 impl Scope {
     /// The lock's file for the scope, under the data directory.
     pub fn file(&self, data_dir: &Path) -> PathBuf {
         match self {
             Scope::Installation => data_dir.join(LOCK_NAME),
-            Scope::Copy(id) => data_dir.join(format!("{COPY_PREFIX}{id}")),
+            Scope::Copy(_) => data_dir.join(OUTSIDE_NAME),
         }
     }
 
-    /// The files of the other scopes that exist under `data_dir`: those a
-    /// Hub of this scope must find free.
-    pub fn rivals(&self, data_dir: &Path) -> Vec<PathBuf> {
-        let own = self.file(data_dir);
-        let mut found = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(data_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if (name == LOCK_NAME || name.starts_with(COPY_PREFIX))
-                    && entry.path() != own
-                    && entry.file_type().is_ok_and(|t| t.is_file())
-                {
-                    found.push(entry.path());
-                }
-            }
+    /// The file of the other scope, which a Hub of this one must find free.
+    pub fn rival(&self, data_dir: &Path) -> PathBuf {
+        match self {
+            Scope::Installation => data_dir.join(OUTSIDE_NAME),
+            Scope::Copy(_) => data_dir.join(LOCK_NAME),
         }
-        found.sort();
-        found
     }
 }
 
 /// The id of a copy of the database's members: sixteen hexadecimal digits
 /// of a hash of how the database is named (its kind, host, port, name and
-/// schema). Members that name the database alike share a copy; a host
-/// named by its address in one configuration and by its name in another
-/// is two copies, which the lock refuses: the safe error (6.4-J).
-pub fn copy_id(database: &openseat_types::config::DatabaseConfig) -> String {
+/// schema) and of the server's `system_identifier`, which `initdb` makes
+/// and a restore under the same name does not keep (it is a new cluster's).
+/// Members that name the database alike share a copy; a host named by its
+/// address in one configuration and by its name in another is two copies,
+/// which the lock refuses: the safe error (6.4-J).
+pub fn copy_id(
+    database: &openseat_types::config::DatabaseConfig,
+    system_identifier: &str,
+) -> String {
     use sha2::{Digest, Sha256};
     let text = format!(
-        "{}\0{}\0{}\0{}\0{}",
+        "{}\0{}\0{}\0{}\0{}\0{}",
         database.kind.as_str(),
         database.host.as_deref().unwrap_or("").to_ascii_lowercase(),
         database.port,
         database.name,
-        database.schema
+        database.schema,
+        system_identifier
     );
     let digest = Sha256::digest(text.as_bytes());
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 /// The scope and mode of a Hub's lock (6.4-J): the members of a
-/// PostgreSQL database outside the cluster share their copy's scope;
+/// PostgreSQL database outside the cluster share their copy's scope
+/// (`system_identifier` is the server's, read before: [`scope_of`]);
 /// every other Hub takes the installation's, exclusive on SQLite and
 /// shared among the members of a PostgreSQL database inside the cluster.
 pub fn scope_for(
     outside: bool,
     database: &openseat_types::config::DatabaseConfig,
+    system_identifier: &str,
 ) -> (Scope, Mode) {
     let sqlite = database.kind == openseat_types::config::DatabaseKind::Sqlite;
     match (outside, sqlite) {
-        (true, false) => (Scope::Copy(copy_id(database)), Mode::Shared),
+        (true, false) => (
+            Scope::Copy(copy_id(database, system_identifier)),
+            Mode::Shared,
+        ),
         _ => (Scope::Installation, mode_for(outside, sqlite)),
     }
+}
+
+/// [`scope_for`] for a configuration: a Hub outside on PostgreSQL asks the
+/// server for its `system_identifier` first (`pg_control_system()`), and
+/// is refused with the grant it needs where its role may not.
+pub async fn scope_of(config: &openseat_types::config::HubConfig) -> Result<(Scope, Mode), String> {
+    let outside = config.kubernetes_outside();
+    let sqlite = config.database.kind == openseat_types::config::DatabaseKind::Sqlite;
+    let system = if outside && !sqlite {
+        crate::database::system_identifier(config).await?
+    } else {
+        String::new()
+    };
+    Ok(scope_for(outside, &config.database, &system))
 }
 
 /// The lock's mode for a Hub of the installation's scope: exclusive on
@@ -168,6 +196,148 @@ pub fn mode_for(_outside: bool, sqlite: bool) -> Mode {
     } else {
         Mode::Shared
     }
+}
+
+/// What a Hub of this scope wrote in a lock file, for the refusal that
+/// names the holder.
+fn holder_of(file: &File) -> String {
+    let mut found = vec![0u8; RECORD_BYTES];
+    let read = file.read_at(&mut found, 0).unwrap_or(0);
+    found.truncate(read);
+    let found = String::from_utf8_lossy(&found).trim().to_owned();
+    if found.is_empty() {
+        String::new()
+    } else {
+        format!(" (it wrote: {found})")
+    }
+}
+
+/// `O_NOFOLLOW | O_CLOEXEC`: a lock's file is never a link and never
+/// reaches a child process.
+fn open_flags() -> i32 {
+    i32::try_from((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits()).unwrap_or(0)
+}
+
+/// Opens a lock's file for reading and writing (a lock on a descriptor
+/// opened read-only may be refused by an NFS client), made if `create`.
+fn open_lock(path: &Path, create: bool) -> io::Result<File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .mode(0o640)
+        .custom_flags(open_flags())
+        .open(path)
+}
+
+/// What a probe of another scope's file found.
+enum Probed {
+    /// No such file: no Hub of that scope ever ran here.
+    Absent,
+    /// Nobody holds it.
+    Free,
+    /// Someone holds it: what it wrote.
+    Held(String),
+}
+
+/// Tries `file` with an exclusive lock that is let go at once. Any answer
+/// that is not "got it" or "held" is an error, never "free": a probe that
+/// cannot be made proves nothing.
+fn try_exclusive(file: &File, path: &Path) -> Result<bool, String> {
+    match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            rustix::fs::flock(file, rustix::fs::FlockOperation::Unlock).map_err(|e| {
+                format!("{} was probed but cannot be unlocked: {e}", path.display())
+            })?;
+            Ok(true)
+        }
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Ok(false),
+        Err(e) => Err(format!(
+            "{} cannot be probed for another Hub's lock ({e}): the Hub does not start, since a \
+             probe that cannot be made proves nothing (C89, 6.4-J)",
+            path.display()
+        )),
+    }
+}
+
+fn probe(path: &Path) -> Result<Probed, String> {
+    let file = match open_lock(path, false) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Probed::Absent),
+        Err(e) => {
+            return Err(format!(
+                "{} cannot be opened to look for another Hub's lock ({e}): the Hub does not \
+                 start (C89, 6.4-J)",
+                path.display()
+            ));
+        }
+    };
+    Ok(if try_exclusive(&file, path)? {
+        Probed::Free
+    } else {
+        Probed::Held(holder_of(&file))
+    })
+}
+
+/// The copy's record, read from a file opened afresh (so that the NFS
+/// client revalidates it): `None` where there is none.
+fn read_record(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text.trim().to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "{} cannot be read ({e}): the Hub does not start (6.4-J)",
+            path.display()
+        )),
+    }
+}
+
+fn write_record(path: &Path, id: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o640)
+        .custom_flags(open_flags())
+        .open(path)
+        .map_err(|e| format!("{} cannot be written: {e}", path.display()))?;
+    file.write_all(id.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("{} cannot be written: {e}", path.display()))
+}
+
+/// The admission lock: exclusive on `hub.lock.admit`, taken by polling for
+/// up to `wait`.
+fn admit(data_dir: &Path, holder: &str, wait: Duration) -> Result<File, String> {
+    let path = data_dir.join(ADMIT_NAME);
+    let file =
+        open_lock(&path, true).map_err(|e| format!("{} cannot be opened: {e}", path.display()))?;
+    let end = std::time::Instant::now() + wait;
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => break,
+            Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
+                if std::time::Instant::now() >= end {
+                    return Err(format!(
+                        "{} is held by a Hub that is starting{}, and did not let go within {} s: \
+                         this Hub does not start. A Hub that starts holds it until it has settled \
+                         its epoch; if that Hub is stuck, stop it",
+                        path.display(),
+                        holder_of(&file),
+                        wait.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("{} cannot be locked: {e}", path.display())),
+        }
+    }
+    let mut text = format!("{holder}, starting").into_bytes();
+    text.truncate(RECORD_BYTES);
+    let _ = file.set_len(0);
+    let _ = file.write_all_at(&text, 0);
+    Ok(file)
 }
 
 /// One confirmation: in the Hub, a write and a sync on the lock's own
@@ -263,6 +433,8 @@ pub struct HubLock {
     /// The lock's open file, unlocked when the lock is let go. `None`
     /// for a lock of the tests that has no file.
     file: Option<Arc<File>>,
+    /// Admission, while this Hub still holds it ([`HubLock::release_admission`]).
+    admission: Mutex<Option<File>>,
 }
 
 impl std::fmt::Debug for HubLock {
@@ -276,11 +448,8 @@ impl std::fmt::Debug for HubLock {
 }
 
 impl HubLock {
-    /// Takes the scope's lock under `data_dir` in `mode`, without waiting,
-    /// confirms it once and keeps confirming it every 5 s in a thread of
-    /// its own. `holder` is written in the file for whoever finds it held
-    /// (the member's name and the process). A lock another process holds
-    /// refuses: the answer names the file and what its holder wrote.
+    /// [`HubLock::take_admitted`], with admission let go at once: for a
+    /// Hub that settles no epoch (an offline sweep, a test).
     pub fn take(
         data_dir: &Path,
         scope: &Scope,
@@ -288,113 +457,105 @@ impl HubLock {
         holder: &str,
         on_lost: OnLost,
     ) -> Result<HubLock, String> {
+        let lock = HubLock::take_admitted(data_dir, scope, mode, holder, on_lost)?;
+        lock.release_admission();
+        Ok(lock)
+    }
+
+    /// Takes the scope's lock under `data_dir` in `mode`, without waiting
+    /// for it, confirms it once and keeps confirming it every 5 s in a
+    /// thread of its own. `holder` is written in the file for whoever
+    /// finds it held (the member's name and the process). A lock another
+    /// process holds refuses: the answer names the file and what its
+    /// holder wrote.
+    ///
+    /// It is all done **under admission** (see the module's text), which
+    /// the returned lock still holds: the caller settles its epoch (the
+    /// floor of the fence at the API is raised by a Hub that is
+    /// [`alone`](HubLock::alone)) and then calls
+    /// [`HubLock::release_admission`]. Until it does, no other Hub on the
+    /// volume starts.
+    pub fn take_admitted(
+        data_dir: &Path,
+        scope: &Scope,
+        mode: Mode,
+        holder: &str,
+        on_lost: OnLost,
+    ) -> Result<HubLock, String> {
+        HubLock::take_waiting(data_dir, scope, mode, holder, on_lost, ADMIT_WAIT)
+    }
+
+    /// [`HubLock::take_admitted`], waiting up to `wait` for admission.
+    pub fn take_waiting(
+        data_dir: &Path,
+        scope: &Scope,
+        mode: Mode,
+        holder: &str,
+        on_lost: OnLost,
+        wait: Duration,
+    ) -> Result<HubLock, String> {
+        let admission = admit(data_dir, holder, wait)?;
         let path = scope.file(data_dir);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o640)
-            .custom_flags(libc_nofollow())
-            .open(&path)
+        let file = open_lock(&path, true)
             .map_err(|e| format!("{} cannot be opened: {e}", path.display()))?;
-        let held = |e: rustix::io::Errno, file: &File| -> String {
-            let mut found = vec![0u8; RECORD_BYTES];
-            let read = file.read_at(&mut found, 0).unwrap_or(0);
-            found.truncate(read);
-            let found = String::from_utf8_lossy(&found).trim().to_owned();
-            let _ = e;
-            if found.is_empty() {
-                String::new()
-            } else {
-                format!(" (it wrote: {found})")
+        // Alone: no one holds this scope's file (asked with an exclusive
+        // lock that is let go at once; under admission no one can take it
+        // between this and the take below).
+        let alone = try_exclusive(&file, &path)?;
+        if mode == Mode::Exclusive && !alone {
+            return Err(held_text(&path, &file, mode));
+        }
+        let record = data_dir.join(COPY_RECORD_NAME);
+        if let Scope::Copy(id) = scope {
+            let recorded = read_record(&record)?;
+            if !alone && recorded.as_deref() != Some(id.as_str()) {
+                return Err(format!(
+                    "{} is held by members of another copy of the state{}: the copy recorded in \
+                     {} is `{}`, this Hub's is `{id}` (how its database is named and its \
+                     system identifier). Two copies of the state never run beside each other \
+                     (C96, C97). Stop the other Hubs first, and fence their host if it holds a \
+                     copy of the state",
+                    path.display(),
+                    holder_of(&file),
+                    record.display(),
+                    recorded.as_deref().unwrap_or("none readable")
+                ));
             }
+        }
+        // The other scope's file must be free (or never made).
+        if let Probed::Held(found) = probe(&scope.rival(data_dir))? {
+            return Err(format!(
+                "{} is held by a Hub of another copy of the state{found}: this Hub's scope is {} \
+                 and does not start. Hubs that share a PostgreSQL database outside the cluster \
+                 name it alike and share one file; a Hub on SQLite, a member inside the cluster \
+                 and a Hub on a restored copy never run beside them (C89, C96, C97). Stop the \
+                 other Hubs first, and fence their host if it holds a copy of the state",
+                scope.rival(data_dir).display(),
+                path.display()
+            ));
+        }
+        if let (Scope::Copy(id), true) = (scope, alone) {
+            write_record(&record, id)?;
+        }
+        // The take, a few times over: a Hub of release 6.4-D inside the
+        // cluster probes nothing, but one that is leaving may hold the file
+        // for an instant.
+        let operation = match mode {
+            Mode::Exclusive => rustix::fs::FlockOperation::NonBlockingLockExclusive,
+            Mode::Shared => rustix::fs::FlockOperation::NonBlockingLockShared,
         };
-        // The first of the copy finds its file free: asked with an
-        // exclusive lock that a shared one replaces at once.
-        let mut alone = true;
         let mut tries = 0;
         loop {
-            let result = match mode {
-                Mode::Exclusive => {
-                    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                }
-                Mode::Shared => {
-                    match rustix::fs::flock(
-                        &file,
-                        rustix::fs::FlockOperation::NonBlockingLockExclusive,
-                    ) {
-                        Ok(()) => {
-                            alone = true;
-                            rustix::fs::flock(
-                                &file,
-                                rustix::fs::FlockOperation::NonBlockingLockShared,
-                            )
-                        }
-                        Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                            alone = false;
-                            rustix::fs::flock(
-                                &file,
-                                rustix::fs::FlockOperation::NonBlockingLockShared,
-                            )
-                        }
-                        Err(e) => Err(e),
-                    }
-                }
-            };
-            match result {
+            match rustix::fs::flock(&file, operation) {
                 Ok(()) => break,
-                // A rival's probe holds the file for an instant: a shared
-                // start tries again a few times before it refuses.
-                Err(e)
-                    if e == rustix::io::Errno::WOULDBLOCK && mode == Mode::Shared && tries < 3 =>
-                {
+                Err(e) if e == rustix::io::Errno::WOULDBLOCK && tries < 3 => {
                     tries += 1;
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                    return Err(format!(
-                        "{} is held by another Hub{}: this Hub takes it {} and does not start. A \
-                         second Hub on the same volume, inside or outside the cluster, never runs \
-                         beside the first (C89). Stop the other Hub first, and fence its host if \
-                         it holds a copy of the state (C97)",
-                        path.display(),
-                        held(e, &file),
-                        mode.as_str()
-                    ));
+                    return Err(held_text(&path, &file, mode));
                 }
                 Err(e) => return Err(format!("{} cannot be locked: {e}", path.display())),
-            }
-        }
-        // This scope's file is held: now the other scopes' files must be
-        // free (6.4-J). Each side locks before it probes, so of two Hubs
-        // starting together one at least sees the other.
-        for rival in scope.rivals(data_dir) {
-            let Ok(probe) = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc_nofollow())
-                .open(&rival)
-            else {
-                continue;
-            };
-            match rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    let _ = rustix::fs::flock(&probe, rustix::fs::FlockOperation::Unlock);
-                }
-                Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                    let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
-                    return Err(format!(
-                        "{} is held by a Hub of another copy of the state{}: this Hub's scope is \
-                         {} and does not start. Hubs that share a PostgreSQL database outside \
-                         the cluster name it alike (host, port, name and schema) and share one \
-                         file; a Hub on SQLite, a member inside the cluster and a Hub on a \
-                         restored copy never run beside them (C89, C96, C97). Stop the other \
-                         Hubs first, and fence their host if it holds a copy of the state",
-                        rival.display(),
-                        held(e, &probe),
-                        path.display()
-                    ));
-                }
-                Err(_) => {}
             }
         }
         let file = Arc::new(file);
@@ -406,7 +567,17 @@ impl HubLock {
         lock.file = Some(file);
         lock.alone = alone;
         lock.scope = scope.clone();
+        *lock_of(&lock.admission) = Some(admission);
         Ok(lock)
+    }
+
+    /// Lets go of admission: the next Hub on the volume may start. A Hub
+    /// calls it once its epoch is settled, or at once if it settles none;
+    /// the lock's drop does it too.
+    pub fn release_admission(&self) {
+        if let Some(file) = lock_of(&self.admission).take() {
+            let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
+        }
     }
 
     /// Confirms with `confirm` once, then every `every` in a thread of its
@@ -438,6 +609,7 @@ impl HubLock {
             fence,
             stop,
             file: None,
+            admission: Mutex::new(None),
         })
     }
 
@@ -483,15 +655,27 @@ impl Drop for HubLock {
         // for the rest of its window (C89).
         self.fence.lose("the lock was released");
         self.stop.set();
+        self.release_admission();
         if let Some(file) = &self.file {
             let _ = rustix::fs::flock(&**file, rustix::fs::FlockOperation::Unlock);
         }
     }
 }
 
-/// `O_NOFOLLOW`: the lock's file is never a link.
-fn libc_nofollow() -> i32 {
-    i32::try_from(rustix::fs::OFlags::NOFOLLOW.bits()).unwrap_or(0)
+fn lock_of<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The refusal of a lock that another Hub holds.
+fn held_text(path: &Path, file: &File, mode: Mode) -> String {
+    format!(
+        "{} is held by another Hub{}: this Hub takes it {} and does not start. A second Hub on \
+         the same volume, inside or outside the cluster, never runs beside the first (C89). Stop \
+         the other Hub first, and fence its host if it holds a copy of the state (C97)",
+        path.display(),
+        holder_of(file),
+        mode.as_str()
+    )
 }
 
 /// The thread of the confirmations: one every `every` from the issue of
@@ -789,14 +973,20 @@ mod tests {
         }
     }
 
+    const SYSTEM: &str = "7301234567890123456";
+
+    fn copy(host: &str, system: &str) -> (Scope, Mode) {
+        scope_for(true, &postgres(host, "openseat"), system)
+    }
+
     /// [6.4-J, C98] Hubs outside the cluster that name one PostgreSQL
     /// database alike share a lock, the first of them says it was alone
-    /// and the rest say they were not.
+    /// and the rest say they were not; the copy's id is recorded.
     #[test]
     fn members_outside_that_name_a_database_alike_share_its_lock() {
         let dir = tempfile::tempdir().unwrap();
         let database = postgres("db.example.org", "openseat");
-        let (scope, mode) = scope_for(true, &database);
+        let (scope, mode) = scope_for(true, &database, SYSTEM);
         assert!(matches!(scope, Scope::Copy(_)));
         assert_eq!(mode, Mode::Shared);
         let one = HubLock::take(dir.path(), &scope, mode, "member a", none()).unwrap();
@@ -805,9 +995,10 @@ mod tests {
         assert!(one.alone(), "the first of its copy");
         assert!(!two.alone() && !three.alone(), "the others join");
         assert_eq!(one.scope(), &scope);
-        assert!(
-            one.path()
-                .ends_with(format!("{COPY_PREFIX}{}", copy_id(&database)))
+        assert!(one.path().ends_with(OUTSIDE_NAME));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(COPY_RECORD_NAME)).unwrap(),
+            copy_id(&database, SYSTEM)
         );
         // A member that leaves and one that comes back while another is
         // there is not alone; the last one's successor is.
@@ -820,36 +1011,43 @@ mod tests {
     }
 
     /// [6.4-J, C98, C96] A Hub on another copy (the database named
-    /// otherwise, or a restored copy of it) is refused while the first
-    /// copy has a member, and refuses the first copy's members in turn.
+    /// otherwise, or a restored database under the same name, which has
+    /// another system identifier) is refused while the first copy has a
+    /// member, and refuses the first copy's members in turn. The record
+    /// of a copy that has no member is stale and is overwritten.
     #[test]
     fn a_hub_on_another_copy_of_the_state_is_refused_while_a_member_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let (a, mode) = scope_for(true, &postgres("db1.example.org", "openseat"));
-        let (b, _) = scope_for(true, &postgres("db2.example.org", "openseat"));
-        assert_ne!(a, b);
-        let first = HubLock::take(dir.path(), &a, mode, "member a", none()).unwrap();
-        let refused = HubLock::take(dir.path(), &b, mode, "member x", none()).unwrap_err();
-        assert!(refused.contains("another copy of the state"), "{refused}");
-        assert!(refused.contains("member a, shared lock"), "{refused}");
-        // The refused Hub left nothing behind: its own file is free.
-        drop(first);
-        let second = HubLock::take(dir.path(), &b, mode, "member x", none()).unwrap();
-        let refused = HubLock::take(dir.path(), &a, mode, "member a", none()).unwrap_err();
-        assert!(refused.contains("another copy of the state"), "{refused}");
-        drop(second);
+        let (a, mode) = copy("db1.example.org", SYSTEM);
+        let (named, _) = copy("db2.example.org", SYSTEM);
+        let (restored, _) = copy("db1.example.org", "7399999999999999999");
+        assert_ne!(a, named);
+        assert_ne!(a, restored);
+        for other in [&named, &restored] {
+            let first = HubLock::take(dir.path(), &a, mode, "member a", none()).unwrap();
+            let refused = HubLock::take(dir.path(), other, mode, "member x", none()).unwrap_err();
+            assert!(refused.contains("another copy of the state"), "{refused}");
+            assert!(refused.contains("member a, shared lock"), "{refused}");
+            assert!(refused.contains("hub.lock.copy"), "{refused}");
+            // The refused Hub left nothing behind: it is not in the lock.
+            drop(first);
+            let second = HubLock::take(dir.path(), other, mode, "member x", none()).unwrap();
+            assert!(second.alone(), "a stale record names no copy that runs");
+            let refused = HubLock::take(dir.path(), &a, mode, "member a", none()).unwrap_err();
+            assert!(refused.contains("another copy of the state"), "{refused}");
+            drop(second);
+        }
         HubLock::take(dir.path(), &a, mode, "member a", none()).unwrap();
     }
 
     /// [6.4-J, C89, C104] `hub.lock` stays exclusive between a Hub on SQLite
-    /// and any copy of the members: the installation's file and the
-    /// copies' files keep each other out, in both orders, whether the one
-    /// in the installation's scope is exclusive (SQLite) or shared (a
-    /// member inside the cluster).
+    /// and the members of a copy, and a member inside the cluster (6.4-D,
+    /// shared) is kept out by them too: the installation's file and the
+    /// copy's keep each other out, in both orders of start.
     #[test]
-    fn the_installations_lock_and_a_copys_keep_each_other_out() {
+    fn the_installations_lock_and_a_copys_keep_each_other_out_in_both_orders() {
         let dir = tempfile::tempdir().unwrap();
-        let (copy, shared) = scope_for(true, &postgres("db.example.org", "openseat"));
+        let (copy, shared) = copy("db.example.org", SYSTEM);
         for mode in [Mode::Exclusive, Mode::Shared] {
             let installation =
                 HubLock::take(dir.path(), &Scope::Installation, mode, "inst", none()).unwrap();
@@ -862,22 +1060,28 @@ mod tests {
             let member = HubLock::take(dir.path(), &copy, shared, "outside", none()).unwrap();
             let refused =
                 HubLock::take(dir.path(), &Scope::Installation, mode, "inst", none()).unwrap_err();
-            assert!(refused.contains("hub.lock.copy-"), "{refused}");
+            assert!(refused.contains(OUTSIDE_NAME), "{refused}");
             assert!(refused.contains("outside, shared lock"), "{refused}");
             drop(member);
         }
-        // The same on SQLite outside: exclusive, in the installation's
-        // scope (6.4-D), and so refused beside the copy's members.
-        let (scope, mode) = scope_for(true, &openseat_types::config::DatabaseConfig::default());
+        // A member inside, on PostgreSQL, is shared among its replicas and
+        // refused beside the members outside, and they beside it.
+        let (inside, mode) = scope_for(false, &postgres("db.example.org", "openseat"), "");
+        assert_eq!((inside.clone(), mode), (Scope::Installation, Mode::Shared));
+        let replica = HubLock::take(dir.path(), &inside, mode, "pod 0", none()).unwrap();
+        let other = HubLock::take(dir.path(), &inside, mode, "pod 1", none()).unwrap();
+        assert!(replica.alone() && !other.alone());
+        assert!(HubLock::take(dir.path(), &copy, shared, "outside", none()).is_err());
+        drop((replica, other));
+        // SQLite outside: exclusive, installation: refused beside members.
+        let (scope, mode) = scope_for(true, &openseat_types::config::DatabaseConfig::default(), "");
         assert_eq!(
             (scope.clone(), mode),
             (Scope::Installation, Mode::Exclusive)
         );
         let member = HubLock::take(dir.path(), &copy, shared, "outside", none()).unwrap();
         assert!(HubLock::take(dir.path(), &scope, mode, "sqlite", none()).is_err());
-        drop(member);
         // An offline sweep (exclusive, installation) is refused too.
-        let member = HubLock::take(dir.path(), &copy, shared, "outside", none()).unwrap();
         assert!(
             HubLock::take(
                 dir.path(),
@@ -891,28 +1095,150 @@ mod tests {
         drop(member);
     }
 
-    /// [6.4-J] The copy's id is made of how the database is named: the
-    /// same names give the same id, any difference a different one, and
-    /// the host's case does not matter.
+    /// [6.4-J] A probe that cannot be made refuses the start and names the
+    /// error: a rival file that is a link, or is no file a lock can be
+    /// taken on, is never taken for free.
     #[test]
-    fn a_copys_id_follows_how_the_database_is_named() {
+    fn a_probe_that_cannot_be_made_refuses_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (copy, shared) = copy("db.example.org", SYSTEM);
+        // A directory in the place of hub.lock.
+        std::fs::create_dir(dir.path().join(LOCK_NAME)).unwrap();
+        let refused = HubLock::take(dir.path(), &copy, shared, "outside", none()).unwrap_err();
+        assert!(refused.contains("hub.lock"), "{refused}");
+        assert!(refused.contains("the Hub does not"), "{refused}");
+        std::fs::remove_dir(dir.path().join(LOCK_NAME)).unwrap();
+        // A link in the place of the other file.
+        let _ = std::fs::remove_file(dir.path().join(OUTSIDE_NAME));
+        std::fs::write(dir.path().join("elsewhere"), b"").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join(OUTSIDE_NAME))
+            .unwrap();
+        let refused = HubLock::take(
+            dir.path(),
+            &Scope::Installation,
+            Mode::Exclusive,
+            "i",
+            none(),
+        )
+        .unwrap_err();
+        assert!(refused.contains(OUTSIDE_NAME), "{refused}");
+        assert!(refused.contains("the Hub does not"), "{refused}");
+    }
+
+    /// [6.4-J] Admission is one Hub at a time: while a Hub holds it (it is
+    /// settling its epoch) another waits, and refuses naming the holder when
+    /// it waits too long; once it is let go the other is admitted.
+    #[test]
+    fn admission_lets_one_hub_start_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (copy, shared) = copy("db.example.org", SYSTEM);
+        let first = HubLock::take_admitted(dir.path(), &copy, shared, "member a", none()).unwrap();
+        let refused = HubLock::take_waiting(
+            dir.path(),
+            &copy,
+            shared,
+            "member b",
+            none(),
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(refused.contains("hub.lock.admit"), "{refused}");
+        assert!(refused.contains("member a"), "{refused}");
+        first.release_admission();
+        first.release_admission();
+        let second = HubLock::take_waiting(
+            dir.path(),
+            &copy,
+            shared,
+            "member b",
+            none(),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert!(!second.alone());
+    }
+
+    /// [6.4-J, C96 (3)] Members started together: each takes its lock under
+    /// admission and settles its epoch before the next is admitted. Only
+    /// the first is alone, it raises the floor to its epoch, and every
+    /// later member takes at least the floor: none is below the floor
+    /// that is there at the end.
+    #[test]
+    fn members_started_together_have_one_alone_and_none_below_the_floor() {
+        for round in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let (copy, shared) = copy("db.example.org", SYSTEM);
+            let floor = Arc::new(Mutex::new(0i64));
+            let clock = Arc::new(AtomicU64::new(1_000));
+            let mut threads = Vec::new();
+            for member in 0..4 {
+                let (path, copy, floor, clock) = (
+                    dir.path().to_owned(),
+                    copy.clone(),
+                    Arc::clone(&floor),
+                    Arc::clone(&clock),
+                );
+                threads.push(std::thread::spawn(move || {
+                    let lock = HubLock::take_waiting(
+                        &path,
+                        &copy,
+                        shared,
+                        &format!("member {member}"),
+                        none(),
+                        WAIT,
+                    )
+                    .unwrap();
+                    // The epoch follows the clock, and a clock that is
+                    // behind the floor is lifted to it by a joiner.
+                    let own = i64::try_from(clock.fetch_add(10, Ordering::SeqCst)).unwrap();
+                    let epoch = {
+                        let mut floor = floor.lock().unwrap();
+                        if lock.alone() {
+                            *floor = (*floor).max(own);
+                            own
+                        } else {
+                            own.max(*floor)
+                        }
+                    };
+                    std::thread::sleep(Duration::from_millis(30));
+                    lock.release_admission();
+                    (lock, epoch)
+                }));
+            }
+            let held: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let final_floor = *floor.lock().unwrap();
+            assert_eq!(
+                held.iter().filter(|(l, _)| l.alone()).count(),
+                1,
+                "round {round}: exactly one is alone"
+            );
+            for (_, epoch) in &held {
+                assert!(
+                    *epoch >= final_floor,
+                    "round {round}: {epoch} < {final_floor}"
+                );
+            }
+        }
+    }
+
+    /// [6.4-J] The copy's id is made of how the database is named and of the
+    /// server's system identifier: the same give the same id, any
+    /// difference a different one, and the host's case does not matter.
+    #[test]
+    fn a_copys_id_follows_how_the_database_is_named_and_the_server() {
         let base = postgres("db.example.org", "openseat");
-        assert_eq!(
-            copy_id(&base),
-            copy_id(&postgres("DB.example.org", "openseat"))
-        );
-        assert_eq!(copy_id(&base).len(), 16);
-        assert_ne!(
-            copy_id(&base),
-            copy_id(&postgres("db.example.org", "other"))
-        );
-        assert_ne!(copy_id(&base), copy_id(&postgres("192.0.2.10", "openseat")));
+        let id = |d: &openseat_types::config::DatabaseConfig| copy_id(d, SYSTEM);
+        assert_eq!(id(&base), id(&postgres("DB.example.org", "openseat")));
+        assert_eq!(id(&base).len(), 16);
+        assert_ne!(id(&base), id(&postgres("db.example.org", "other")));
+        assert_ne!(id(&base), id(&postgres("192.0.2.10", "openseat")));
+        assert_ne!(id(&base), copy_id(&base, "7399999999999999999"));
         let mut port = base.clone();
         port.port = 6543;
-        assert_ne!(copy_id(&base), copy_id(&port));
+        assert_ne!(id(&base), id(&port));
         let mut schema = base.clone();
         schema.schema = "other".to_owned();
-        assert_ne!(copy_id(&base), copy_id(&schema));
+        assert_ne!(id(&base), id(&schema));
     }
 
     /// [6.4-J] What a Hub takes follows where it runs and its database.
@@ -921,49 +1247,32 @@ mod tests {
         let sqlite = openseat_types::config::DatabaseConfig::default();
         let pg = postgres("db.example.org", "openseat");
         assert_eq!(
-            scope_for(false, &sqlite),
+            scope_for(false, &sqlite, ""),
             (Scope::Installation, Mode::Exclusive)
         );
         assert_eq!(
-            scope_for(true, &sqlite),
+            scope_for(true, &sqlite, ""),
             (Scope::Installation, Mode::Exclusive)
         );
-        assert_eq!(scope_for(false, &pg), (Scope::Installation, Mode::Shared));
         assert_eq!(
-            scope_for(true, &pg),
-            (Scope::Copy(copy_id(&pg)), Mode::Shared)
+            scope_for(false, &pg, ""),
+            (Scope::Installation, Mode::Shared)
+        );
+        assert_eq!(
+            scope_for(true, &pg, SYSTEM),
+            (Scope::Copy(copy_id(&pg, SYSTEM)), Mode::Shared)
         );
     }
 
-    /// [6.4-J] Files that are not locks, a lock file that is not a file and
-    /// the Hub's own file are not rivals.
+    /// [6.4-J] A scope names one file and the other scope's file by fixed
+    /// names: no directory is listed to find a rival.
     #[test]
-    fn only_the_other_scopes_lock_files_are_rivals() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in [
-            LOCK_NAME,
-            "hub.lock.copy-aaaa",
-            "hub.lock.copy-bbbb",
-            "hub.lock.old",
-            "other",
-        ] {
-            std::fs::write(dir.path().join(name), b"").unwrap();
-        }
-        std::fs::create_dir(dir.path().join("hub.lock.copy-dir")).unwrap();
-        let names = |scope: Scope| -> Vec<String> {
-            scope
-                .rivals(dir.path())
-                .iter()
-                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-                .collect()
-        };
-        assert_eq!(
-            names(Scope::Installation),
-            ["hub.lock.copy-aaaa", "hub.lock.copy-bbbb"]
-        );
-        assert_eq!(
-            names(Scope::Copy("aaaa".to_owned())),
-            ["hub.lock", "hub.lock.copy-bbbb"]
-        );
+    fn each_scope_names_its_file_and_its_rival_by_fixed_names() {
+        let dir = Path::new("/data");
+        assert_eq!(Scope::Installation.file(dir), dir.join("hub.lock"));
+        assert_eq!(Scope::Installation.rival(dir), dir.join("hub.lock.outside"));
+        let scope = Scope::Copy("aaaa".to_owned());
+        assert_eq!(scope.file(dir), dir.join("hub.lock.outside"));
+        assert_eq!(scope.rival(dir), dir.join("hub.lock"));
     }
 }

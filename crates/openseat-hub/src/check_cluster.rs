@@ -83,7 +83,9 @@ impl RemoteRecords for ReadRows {
         Box::pin(async { stores_nothing() })
     }
     fn highest_epoch(&self) -> BoxFuture<'_, Result<i64>> {
-        Box::pin(async { stores_nothing() })
+        // A read: the epoch `check` would stamp its probe pods with when the
+        // fence at the API is on (6.4-J) comes from the rows it was given.
+        Box::pin(async move { Ok(self.0.iter().map(|r| r.owner_epoch).max().unwrap_or(0)) })
     }
     fn delete_ended(&self, _ended_before: i64) -> BoxFuture<'_, Result<u64>> {
         Box::pin(async { stores_nothing() })

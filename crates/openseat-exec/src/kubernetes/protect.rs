@@ -3932,6 +3932,9 @@ impl Facts for KubeFacts {
             };
             let mut asked = asked;
             if let Some(floor) = &self.settings.epoch_floor {
+                // With the fence the account may patch pods (to claim
+                // them): the base list's refusal of `patch` on pods goes.
+                asked.retain(|r| !(r.resource == "pods" && r.verb == "patch" && !r.given));
                 asked.extend(fence_rights(&self.settings.namespace, floor));
             }
             let total = asked.len();

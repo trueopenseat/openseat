@@ -858,7 +858,7 @@ async fn admission(examiner: &Examiner, seen: &Seen, set_aside: &mut Vec<String>
 /// and to one at the epoch a Hub started now would stamp, and the chart's
 /// policies. `now` is the Hub's clock in milliseconds.
 pub fn judge_fence(s: &mut ReportSection, seen: &FenceSeen, now: i64) {
-    use super::fence::FLOOR_MARK;
+    use super::fence::{FLOOR_MARK, NO_EPOCH_MARK};
     let name = &seen.config_map;
     let floor = match &seen.floor {
         Ok(floor) => {
@@ -894,23 +894,36 @@ pub fn judge_fence(s: &mut ReportSection, seen: &FenceSeen, now: i64) {
              none"
         )),
     }
-    let by_policy = |answer: &DryRun| match answer {
-        DryRun::Refused(m) if m.contains(FLOOR_MARK) => Some(true),
+    // The policy's own words, in the API's report of a denial by the
+    // policy `*-epoch-fence` and not in any other refusal's.
+    let by_policy = |answer: &DryRun, mark: &str| match answer {
+        DryRun::Refused(m)
+            if m.contains("ValidatingAdmissionPolicy '")
+                && m.contains(super::fence::POLICY_SUFFIX)
+                && m.contains(mark) =>
+        {
+            Some(true)
+        }
         DryRun::Refused(_) => Some(false),
         _ => None,
     };
-    for (what, answer, must_refuse) in [
+    for (what, answer, mark) in [
         (
             format!(
                 "a pod with the epoch {}",
                 floor.map_or(0, |f| f.saturating_sub(1))
             ),
             &seen.below,
-            true,
+            Some(FLOOR_MARK),
         ),
-        ("a pod with no epoch".to_owned(), &seen.missing, true),
-        ("a pod with this host's epoch".to_owned(), &seen.own, false),
+        (
+            "a pod with no epoch".to_owned(),
+            &seen.missing,
+            Some(NO_EPOCH_MARK),
+        ),
+        ("a pod with this host's epoch".to_owned(), &seen.own, None),
     ] {
+        let must_refuse = mark.is_some();
         let Some(answer) = answer else {
             if must_refuse && what.starts_with("a pod with the epoch") {
                 s.not_probed(
@@ -920,13 +933,15 @@ pub fn judge_fence(s: &mut ReportSection, seen: &FenceSeen, now: i64) {
             continue;
         };
         match (must_refuse, answer) {
-            (true, answer) if by_policy(answer) == Some(true) => s.shown(format!(
-                "a dry run of {what} was refused by the policy, as it must be: the policy is \
+            (true, answer) if by_policy(answer, mark.unwrap_or_default()) == Some(true) => {
+                s.shown(format!(
+                    "a dry run of {what} was refused by the policy, as it must be: the policy is \
                  there and binds the Hub's account"
-            )),
+                ))
+            }
             (true, DryRun::Refused(m)) => s.problem(format!(
-                "a dry run of {what} was refused, but not by the epoch fence (its message does \
-                 not name the floor): {m}"
+                "a dry run of {what} was refused, but not by the epoch fence (its message is not \
+                 the policy `*-epoch-fence`'s report of its own words): {m}"
             )),
             (true, DryRun::Admitted(_)) => s.problem(format!(
                 "a dry run of {what} was admitted: the policy `epoch-fence` is missing, not \

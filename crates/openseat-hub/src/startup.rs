@@ -831,20 +831,22 @@ async fn remote_parts(
 /// scope of their copy outside it ([`crate::hub_lock::scope_for`]). Its gate is the one every call on
 /// the data directory asks. `None` for a Hub of the other kinds alone. A
 /// lock found lost later ends the process.
-pub fn take_hub_lock(
+pub async fn take_hub_lock(
     config: &HubConfig,
     layout: &Layout,
     on_lost: crate::hub_lock::OnLost,
 ) -> Result<Option<Arc<crate::hub_lock::HubLock>>, String> {
-    use crate::hub_lock::{HubLock, scope_for};
+    use crate::hub_lock::{HubLock, scope_of};
     if !kinds::entries(config)
         .into_iter()
         .any(kinds::runs_elsewhere)
     {
         return Ok(None);
     }
-    let (scope, mode) = scope_for(config.kubernetes_outside(), &config.database);
-    let lock = HubLock::take(
+    let (scope, mode) = scope_of(config).await?;
+    // Under admission, which the caller lets go once the Hub's epoch is
+    // settled (`HubLock::release_admission`): see the module `hub_lock`.
+    let lock = HubLock::take_admitted(
         layout.data_dir(),
         &scope,
         mode,
@@ -1191,7 +1193,7 @@ async fn build_app(
     // C89: before the database is opened, `hub.lock`; a second Hub on
     // the volume, in either mode, is refused here. A command takes none.
     let hub_lock = match opening {
-        Opening::Hub => take_hub_lock(&config, &layout, end_on_lost_lock())?,
+        Opening::Hub => take_hub_lock(&config, &layout, end_on_lost_lock()).await?,
         Opening::Command => None,
     };
     // In the order of C44 on PostgreSQL: checked, migrated when new, held,
@@ -1332,6 +1334,32 @@ async fn build_app(
         // run elsewhere are made, and neither probed nor asked for their
         // images, which would each be pods of a cluster and minutes.
         let apart = left_apart(&config, opening);
+        // 6.4-J, C96 (3): the epoch is settled while this Hub still holds
+        // admission. The Hub that started alone raises the floor here, so a
+        // Hub admitted after it takes an epoch of at least that floor; one
+        // that could not settle it does not start (its floor might come
+        // late and fence a member that joined meanwhile).
+        if let Some(lock) = &hub_lock {
+            let failed = sweep_gates.settle_epochs().await;
+            if lock.alone()
+                && let Some((backend, why)) = failed.first()
+            {
+                return Err(format!(
+                    "the epoch of this Hub for the backend `{backend}` cannot be settled ({why}): \
+                     this Hub started alone in its copy of the state, and the floor of the fence \
+                     at the API must be raised before another Hub starts. Fix the cluster's API \
+                     and start the Hub again"
+                ));
+            }
+            for (backend, why) in &failed {
+                tracing::warn!(
+                    %backend,
+                    "the epoch of this Hub cannot be computed yet ({why}); it is tried again at \
+                     the next establishment"
+                );
+            }
+            lock.release_admission();
+        }
         establish_at_start(
             &backends,
             &observer,

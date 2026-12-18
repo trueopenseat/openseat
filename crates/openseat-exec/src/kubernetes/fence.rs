@@ -25,13 +25,20 @@
 //!   starts alone in its copy of the state ([`crate::remote::machine`]).
 //! * **The chart's policy** `*-epoch-fence` refuses, for the Hub's
 //!   account only, a pod create or update whose epoch is below the floor
-//!   ([`FLOOR_MARK`]), an update that lowers the pod's epoch
-//!   ([`BEHIND_MARK`]) and an update that changes anything but the two
-//!   annotations. Other users and the kubelet are not touched by it.
+//!   ([`FLOOR_MARK`]), one with no epoch ([`NO_EPOCH_MARK`]), one while
+//!   the floor cannot be read ([`UNREADABLE_MARK`]) and an update that
+//!   changes anything but the two annotations. Other users and the
+//!   kubelet are not touched by it. It does not choose between members of
+//!   one database: they have different epochs, and the database fences
+//!   them; the floor fences copies.
 //!
-//! A Hub that is refused for [`FLOOR_MARK`] stands down, as it does on
-//! `agent.epoch_lower` (C96 (2), `Halting`): it makes and deletes no pod
-//! until it is restarted.
+//! A refusal is the fence's only when it is a 403 whose message is the
+//! API's own report of the policy `*-epoch-fence` ([`fenced`]): a 422 that
+//! echoes the words, or another policy's refusal (the floor's guard), is
+//! not. A Hub that is refused for [`FLOOR_MARK`] stands down, as it does
+//! on `agent.epoch_lower` (C96 (2), `Halting`): it makes and deletes no
+//! pod until it is restarted. The other two refusals mean "not yet": the
+//! call is `Unavailable` and is tried again, and nothing stands down.
 
 use super::client::{ApiError, Refusal};
 use serde_json::{Value, json};
@@ -44,12 +51,15 @@ pub const ANNOTATION_EPOCH: &str = "openseat.io/epoch";
 pub const ANNOTATION_CLAIM: &str = "openseat.io/claim";
 /// The key of the floor in its ConfigMap's data.
 pub const FLOOR_KEY: &str = "floor";
-/// What the policy's message says when the epoch is below the floor. The
-/// client reads it; a refusal without it is any other refusal.
-pub const FLOOR_MARK: &str = "openseat epoch floor";
-/// What the policy's message says when an update would lower the pod's
-/// epoch: the pod was claimed by a later Hub.
-pub const BEHIND_MARK: &str = "below the openseat epoch the pod carries";
+/// What the policy's message says when the epoch is below the floor.
+pub const FLOOR_MARK: &str = "below the openseat epoch floor";
+/// What the policy's message says of a pod with no epoch annotation.
+pub const NO_EPOCH_MARK: &str = "carries no valid openseat epoch annotation";
+/// What the policy's message says while the floor cannot be read.
+pub const UNREADABLE_MARK: &str = "holds no floor the policy can read";
+/// The end of the name of the chart's policy (`<fullname>-epoch-fence`),
+/// as the API names it in a refusal.
+pub const POLICY_SUFFIX: &str = "-epoch-fence";
 
 /// The epoch of this process, shared by the client that stamps it and the
 /// machine that computes it (C32). `0` until it is known: nothing is
@@ -134,28 +144,43 @@ pub fn floor_patch(to: i64, version: &str) -> Value {
 pub enum Fenced {
     /// This Hub's epoch is below the floor: it is behind, and stands down.
     BelowFloor(String),
-    /// The pod carries a later epoch than this Hub's: another Hub claimed
-    /// it. The pod is that Hub's; nothing is stood down.
-    PodIsLater(String),
+    /// The pod had no epoch, or the floor cannot be read: not yet, and no
+    /// stand-down.
+    NotYet(String),
 }
 
-/// Whether `error` is the epoch fence's refusal.
+/// Whether `error` is the epoch fence's refusal: a 403 whose message is
+/// the API's own report of a denial by the policy `*-epoch-fence`
+/// (`pods "<name>" is forbidden: ValidatingAdmissionPolicy '<name>' with
+/// binding '<name>' denied request: <the policy's message>`), the policy's words after it. A
+/// refusal of another status, of another policy (the floor's guard, the
+/// content policy) or that merely says the words is not.
 pub fn fenced(error: &ApiError) -> Option<Fenced> {
-    match error {
-        ApiError::Refused {
-            refusal: Refusal::Forbidden | Refusal::Invalid,
-            message,
-            ..
-        } => {
-            if message.contains(FLOOR_MARK) {
-                Some(Fenced::BelowFloor(message.clone()))
-            } else if message.contains(BEHIND_MARK) {
-                Some(Fenced::PodIsLater(message.clone()))
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let ApiError::Refused {
+        refusal: Refusal::Forbidden,
+        status: 403,
+        message,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    // The API's text is `pods "<name>" is forbidden: ValidatingAdmissionPolicy
+    // '<policy>' with binding '<binding>' denied request: <message>`.
+    const REPORT: &str = " is forbidden: ValidatingAdmissionPolicy '";
+    let at = message.find(REPORT)?;
+    let rest = &message[at + REPORT.len()..];
+    let (policy, rest) = rest.split_once('\'')?;
+    if !policy.ends_with(POLICY_SUFFIX) {
+        return None;
+    }
+    let (_, said) = rest.split_once("denied request: ")?;
+    if said.contains(FLOOR_MARK) {
+        Some(Fenced::BelowFloor(message.clone()))
+    } else if said.contains(NO_EPOCH_MARK) || said.contains(UNREADABLE_MARK) {
+        Some(Fenced::NotYet(message.clone()))
+    } else {
+        None
     }
 }
 
@@ -251,25 +276,46 @@ mod tests {
         assert_eq!(patch["metadata"]["resourceVersion"], "3");
     }
 
+    fn said(policy: &str, words: &str) -> String {
+        format!(
+            "pods \"p\" is forbidden: ValidatingAdmissionPolicy '{policy}' with binding \
+             '{policy}' denied request: {words}"
+        )
+    }
+
     #[test]
-    fn only_the_policys_own_words_are_the_fence() {
-        let floor =
-            format!("ValidatingAdmissionPolicy 'x' denied request: below the {FLOOR_MARK} of c");
-        let behind = format!("denied request: the pod's epoch is {BEHIND_MARK} (C96)");
+    fn only_the_policys_own_report_is_the_fence() {
+        let floor = said(
+            "rel-epoch-fence",
+            &format!("the pod's epoch is {FLOOR_MARK} of c"),
+        );
         assert_eq!(
             fenced(&refused(403, Refusal::Forbidden, &floor)),
             Some(Fenced::BelowFloor(floor.clone()))
         );
-        assert_eq!(
-            fenced(&refused(403, Refusal::Forbidden, &behind)),
-            Some(Fenced::PodIsLater(behind))
-        );
-        // Any other refusal, of the same status, is not the fence.
+        for words in [NO_EPOCH_MARK, UNREADABLE_MARK] {
+            let m = floor.replace(FLOOR_MARK, words);
+            assert_eq!(
+                fenced(&refused(403, Refusal::Forbidden, &m)),
+                Some(Fenced::NotYet(m.clone())),
+                "{words}"
+            );
+        }
+        // The same words from another policy (the floor's guard, the content
+        // policy), without the API's report, or at another status, are not it.
+        let other = floor.replace("rel-epoch-fence", "rel-epoch-floor-guard");
+        assert_eq!(fenced(&refused(403, Refusal::Forbidden, &other)), None);
+        let content = floor.replace("rel-epoch-fence", "rel-content");
+        assert_eq!(fenced(&refused(403, Refusal::Forbidden, &content)), None);
+        let echoed = format!("spec.containers: Invalid value: \"{FLOOR_MARK}\"");
+        assert_eq!(fenced(&refused(422, Refusal::Invalid, &echoed)), None);
+        assert_eq!(fenced(&refused(422, Refusal::Invalid, &floor)), None);
+        assert_eq!(fenced(&refused(403, Refusal::Forbidden, &echoed)), None);
         assert_eq!(
             fenced(&refused(
                 403,
                 Refusal::Forbidden,
-                "denied request: another rule"
+                "ValidatingAdmissionPolicy 'rel-epoch-fence' with binding 'b' denied request: another rule"
             )),
             None
         );

@@ -850,6 +850,19 @@ impl KubernetesBackend {
         }
     }
 
+    /// With the fence at the API on, every pod the probes and the checks
+    /// make carries this process's epoch (a command takes the floor or its
+    /// clock, and raises nothing): it is computed before any of them. One
+    /// that cannot be computed now leaves them to be refused for it, and
+    /// the next call tries again.
+    async fn ensure_epoch(&self) {
+        if self.remote.cluster().fence_on()
+            && let Err(e) = self.remote.epoch().await
+        {
+            tracing::warn!("the epoch of this Hub cannot be computed yet: {e}");
+        }
+    }
+
     fn client(&self) -> Option<&Arc<ApiClient>> {
         match &self.mode {
             Mode::Cluster(on) => Some(on.cluster.client()),
@@ -1015,11 +1028,7 @@ impl Backend for KubernetesBackend {
         // carries this process's epoch, so it is computed first. A cluster
         // that cannot say the floor now leaves the probes to be refused
         // for it, and the next establishment tries again.
-        if self.remote.cluster().fence_on()
-            && let Err(e) = self.remote.epoch().await
-        {
-            tracing::warn!("the epoch of this Hub cannot be computed yet: {e}");
-        }
+        self.ensure_epoch().await;
         if let Some(examiner) = &self.examiner {
             // C46: the admission rules always, the probe pods unless a
             // record was taken.
@@ -1070,6 +1079,7 @@ impl Backend for KubernetesBackend {
         }
     }
     async fn establish_needed(&self, last: Option<LastEstablished>) -> bool {
+        self.ensure_epoch().await;
         match &self.examiner {
             Some(examiner) => {
                 if last.is_none() && self.observe {
@@ -1087,6 +1097,7 @@ impl Backend for KubernetesBackend {
         self.examiner.as_ref()?.protect.attempts()
     }
     async fn images(&self) -> Result<Vec<FoundImage>> {
+        self.ensure_epoch().await;
         match &self.examiner {
             Some(examiner) => {
                 let held = examiner.held_build_uids(&self.remote).await;
@@ -1106,6 +1117,7 @@ impl Backend for KubernetesBackend {
         Vec::new()
     }
     async fn check_report(&self) -> crate::backend::KindReport {
+        self.ensure_epoch().await;
         let Some(examiner) = &self.examiner else {
             return crate::backend::KindReport::default();
         };

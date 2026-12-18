@@ -536,12 +536,17 @@ else
     pol=$(printf '%s' "$fence" | named ValidatingAdmissionPolicy "$rel-epoch-fence")
     if printf '%s' "$pol" | grep -q -F "request.userInfo.username == 'system:serviceaccount:$ns_hub:$rel-hub-outside'" &&
         printf '%s' "$pol" | grep -q -F 'failurePolicy: Fail' &&
-        printf '%s' "$pol" | grep -q -F 'openseat epoch floor' &&
-        printf '%s' "$pol" | grep -q -F 'below the openseat epoch the pod carries' &&
+        printf '%s' "$pol" | grep -q -F 'below the openseat epoch floor' &&
+        printf '%s' "$pol" | grep -q -F 'carries no valid openseat epoch annotation' &&
+        printf '%s' "$pol" | grep -q -F 'holds no floor the policy can read' &&
+        ! printf '%s' "$pol" | grep -q -F 'oldEpoch' &&
+        ! printf '%s' "$pol" | grep -q -F 'epoch the pod carries' &&
+        printf '%s' "$pol" | grep -q -F 'finalizers' &&
+        printf '%s' "$pol" | grep -q -F 'ownerReferences' &&
         printf '%s' "$pol" | grep -q -F 'kind: ConfigMap'; then
-        ok "the policy judges the Hub's account only, fails closed, and says the words the Hub reads"
+        ok "the policy judges the Hub's account only, fails closed, has no rule on the epoch a pod carries, and says the words the Hub reads"
     else
-        bad "the policy judges the Hub's account only, fails closed, and says the words the Hub reads" "$(first_line "$pol")"
+        bad "the policy judges the Hub's account only, fails closed, has no rule on the epoch a pod carries, and says the words the Hub reads" "$(first_line "$pol")"
     fi
     bnd=$(printf '%s' "$fence" | named ValidatingAdmissionPolicyBinding "$rel-epoch-fence")
     if printf '%s' "$bnd" | grep -q -F 'parameterNotFoundAction: Deny' &&
@@ -556,7 +561,8 @@ else
     gb=$(printf '%s' "$fence" | named ValidatingAdmissionPolicyBinding "$rel-epoch-floor-guard")
     if printf '%s' "$gd" | grep -q -F "request.name == '$rel-epoch-floor'" &&
         printf '%s' "$gd" | grep -q -F "request.userInfo.username == 'system:serviceaccount:$ns_hub:$rel-hub-outside'" &&
-        printf '%s' "$gd" | grep -q -F '>=' && [ -n "$gb" ]; then
+        printf '%s' "$gd" | grep -q -F '>=' && [ -n "$gb" ] &&
+        ! printf '%s' "$gd" | grep -q -F 'openseat epoch floor'; then
         ok "the floor's guard lets only the Hub's account change it, and only upward"
     else
         bad "the floor's guard lets only the Hub's account change it, and only upward" "$(first_line "$gd")"
@@ -582,6 +588,15 @@ else
     else
         bad "the fence adds rules to the content Role and takes none away" "no more rules"
     fi
+fi
+# Where the objects are rendered without a cluster to ask (GitOps), the
+# chart does not make the floor's ConfigMap: it would send 0.
+nocm=$(render "${fk[@]}" --set epochFence.enabled=true --set epochFence.createConfigMap=false)
+if [ -z "$(printf '%s' "$nocm" | named ConfigMap "$rel-epoch-floor")" ] &&
+    [ -n "$(printf '%s' "$nocm" | named ValidatingAdmissionPolicy "$rel-epoch-fence")" ]; then
+    ok "epochFence.createConfigMap false renders the policies and not the ConfigMap"
+else
+    bad "epochFence.createConfigMap false renders the policies and not the ConfigMap" "$(first_line "$nocm")"
 fi
 named_map=$(render "${fk[@]}" --set epochFence.enabled=true --set epochFence.configMapName=my-floor)
 if printf '%s' "$named_map" | named ConfigMap my-floor | grep -q -F 'floor: "0"' &&

@@ -2276,29 +2276,44 @@ the cluster on **one PostgreSQL database** and one volume, as the replicas of
 a Hub inside do. Three things make that safe, and a fourth, the fence, makes
 a stale copy harmless to the pods.
 
-**The lock has a scope.** `hub.lock` is the lock of the *installation*. A
-Hub on SQLite takes it exclusive. A member outside on PostgreSQL takes a
-lock of its **copy** instead: the file `hub.lock.copy-<16 hex>` beside it,
-shared among the members of the copy, and named by a digest of the
-database's kind, host (lower case), port, name and schema. Each lock, once
-held, tries the other locks' files for an exclusive lock and lets it go at
-once; a rival that is held refuses the start and says who holds it. So:
+**The lock has a scope, and admission.** `hub.lock` is the lock of the
+*installation*: a Hub on SQLite takes it exclusive, and the replicas of a
+Hub inside on PostgreSQL take it shared. A member outside on PostgreSQL takes
+the lock of its **copy** instead: `hub.lock.outside`, shared among the
+members. `hub.lock.copy` records the id of the copy that runs: a digest of
+the database's kind, host (lower case), port, name and schema **and of the
+server's `system_identifier`** (`pg_control_system()`, read on a connection
+of its own before the lock; any role may call it unless an administrator
+revoked that, and then the Hub refuses the start naming the `GRANT EXECUTE`
+it needs), so that a database restored under the same name is another copy.
+All files have fixed names; no directory is listed (an NFS client may show a
+stale listing).
 
-- members outside that name one database alike share the lock of their
-  copy;
-- a Hub on SQLite, a Hub inside and a member of **another copy** are
-  refused, in whichever order they start. Two spellings of one database
-  (another host name) are two copies and are refused too: that is the
-  safe direction, and the fix is to spell it alike;
-- a Hub inside on PostgreSQL still takes `hub.lock` shared and is
-  refused beside a member outside. Moving between the modes is a stop and
-  a start, as before. A Hub of release 6.4-D inside does not look for the
-  copy files, so a Hub of that release must not be mixed with members
-  outside: upgrade first.
+Every Hub that takes a lock first takes **admission**, `hub.lock.admit`
+exclusive, and keeps it until it has settled its epoch. Under it, and only
+under it, a Hub reads the record, probes the other scope's file (a
+non-blocking exclusive lock, let go at once: a file that does not exist is
+free, and any error but "held" or "free" refuses the start and names the
+error), finds out whether it is **alone** (its own file is free) or
+**joins** others, writes the record when alone, and takes its own file. A
+lock is never converted between modes. So Hubs that start together start one
+after another: the first is alone, computes its epoch and raises the floor
+(below) before the next computes its own. A Hub that cannot be admitted in
+two minutes refuses, naming the holder. So:
 
-The Hub that takes the lock **first of its copy** (it got it exclusive, for
-a moment, before it made it shared) is *alone*; a Hub that finds others
-holding it *joins*.
+- members outside that name one database alike, on one server, share the
+  lock of their copy;
+- a Hub on SQLite, a Hub inside and a member of **another copy** (the
+  record names another id while a member of the recorded one holds the
+  shared lock) are refused, in whichever order they start. Two spellings of
+  one database (another host name) are two copies and are refused too: that
+  is the safe direction, and the fix is to spell it alike. A record whose
+  copy has no member is stale and is overwritten by the Hub that is alone;
+- a Hub inside on PostgreSQL still takes `hub.lock` shared, takes admission
+  and probes `hub.lock.outside`, so it is refused beside members outside and
+  they beside it. A Hub of release 6.4-D inside takes no admission and
+  probes nothing of 6.4-J: **do not mix it with members outside**; upgrade
+  every Hub first.
 
 **Take-over and the count of C37** need nothing outside-specific: rows and
 heartbeats are in the database, a member outside takes a row of a member
@@ -2308,13 +2323,17 @@ number from the database, whichever member started them.
 
 **The epoch on the pods.** Every pod the Hub makes, and every pod it adopts
 on taking a row over, carries `openseat.io/epoch` (the Hub's epoch for the
-process). A delete is made in three steps: read the pod; *claim* it (a merge
-patch of the epoch and of `openseat.io/claim`, a new value each time, made
-only if the pod's `resourceVersion` is the one read: a patch that changes
-nothing is not judged by the API, so the claim always changes); then delete
-with the preconditions UID and the `resourceVersion` the claim answered. A
-pod that changed in between (the agent's pod was claimed by a later Hub, or
-the pod was replaced) is `Changed`, not deleted. It retries three times.
+process). With the fence on, a delete is made in three steps: read the pod; *claim* it
+(a merge patch of the epoch and of `openseat.io/claim`, a new value each time,
+made only if the pod's `resourceVersion` is the one read: a patch that
+changes nothing is not judged by the API, so the claim always changes); then
+delete with the preconditions UID and the `resourceVersion` the claim
+answered. A pod that was replaced (another UID) is `Changed`; one that
+changed under the claim three times is not deleted and the delete is
+`Unavailable`, tried again later. Without `epoch_floor` the delete is the
+UID's alone, as before 6.4-J. While the epoch is not computed yet, no pod is
+made, claimed or deleted: `Unavailable`, never an un-annotated pod, and no
+stand-down.
 
 **The floor, and who raises it.** The entry's `epoch_floor` names a
 ConfigMap of the content namespace (the chart makes it with
@@ -2334,24 +2353,32 @@ the epoch of the Hub that began the copy's generation:
   chart's `-epoch-floor-guard`).
 
 A member below the floor **stands down as the Halting of C104 does**: it
-makes no pod, deletes none, claims none, and says why in `admin status`; a
-refusal by the policy with the words "openseat epoch floor" does the same. A
-member outside stands down on `agent.epoch_lower` too, as it already did.
-The refusal "below the openseat epoch the pod carries" is not a stand-down:
-it is a pod that a later Hub holds, answered as a conflict.
+makes no pod, deletes none, claims none, and says why in `admin status`. So
+does a Hub refused by the policy: only a **403 whose message is the API's own
+report of a denial by `<release>-epoch-fence`** with the words "below the
+openseat epoch floor" counts; a 422 that echoes the words, or the refusal of
+another policy (the floor's guard), does not. The policy's refusals of a pod
+with no epoch, or of an unreadable floor, are `Unavailable` (try again) and
+stand nothing down. A member outside stands down on `agent.epoch_lower` too,
+as it already did. The policy does **not** compare a claim with the epoch the
+pod carries: members of one database have different epochs (a joiner's is
+higher), so each must be able to adopt and stop the pods of one that left;
+the floor fences copies, the database fences members.
 
 **The policy.** With `epochFence.enabled` the chart makes (Kubernetes 1.30 or
 later) the ConfigMap, the policy `<release>-epoch-fence` with its binding,
 and `<release>-epoch-floor-guard` with its binding. For the Hub's account
 only (`system:serviceaccount:<namespace>:<account>`; the kubelet, the
 cluster's controllers and every other user are not matched) the policy refuses
-a pod create or update whose epoch is missing or below the floor, an update
-that lowers the epoch a pod carries, and an update that changes anything of a
-pod but the two annotations. The binding has `parameterNotFoundAction: Deny`
+a pod create or update whose epoch is missing, whose floor cannot be read, or
+whose epoch is below the floor (three messages, three marks), and an update
+that changes anything of a pod but the two annotations (spec, labels,
+finalizers, owner references, any other annotation). A pod with no annotations
+at all may be claimed. The binding has `parameterNotFoundAction: Deny`
 and the policy `failurePolicy: Fail`: **while the floor's ConfigMap is not
 there, the Hub's account may change no pod.** The ConfigMap carries
 `helm.sh/resource-policy: keep` and keeps its value when the chart is
-upgraded. The account's rights grow by `patch` on pods, `get` and `patch` on
+upgraded (see below for `helm template` and GitOps). The account's rights grow by `patch` on pods, `get` and `patch` on
 the one ConfigMap by its name, and `get` of the policies and bindings by name
 (a ClusterRole).
 
@@ -2360,6 +2387,20 @@ the one ConfigMap by its name, and `get` of the policies and bindings by name
 `epochFence` block). It is **required** of a Hub outside on PostgreSQL: a
 configuration of such a Hub without it is refused. Elsewhere it is optional,
 and without it nothing of the fence is done or asked.
+
+**`helm template`, GitOps, and a kept ConfigMap.** The chart reads the floor
+the Hub raised with `lookup`, which a render without a cluster
+(`helm template`, a GitOps tool) cannot: it would send `0`, and the floor's
+guard refuses that to everyone but the Hub, so the sync fails and the floor
+stays. For such installs set `epochFence.createConfigMap: false` and make the
+ConfigMap once: `kubectl -n <content namespace> create configmap
+<release>-epoch-floor --from-literal=floor=0`. The same adopts a ConfigMap
+that an uninstall kept (it has `helm.sh/resource-policy: keep`, and a new
+install would refuse to make an object it does not own): either install with
+`createConfigMap: false`, or give it Helm's ownership (the labels and
+annotations `app.kubernetes.io/managed-by: Helm`,
+`meta.helm.sh/release-name`, `meta.helm.sh/release-namespace`). Its value
+stays either way.
 
 **What `check` reports** (section "the fence at the API"): the floor, this
 process's epoch or what a Hub started now would take, three dry-run creates
@@ -2387,6 +2428,11 @@ not exercise the claim's update rule, and a custom name hides the objects.
   would not be refused by the policy (it does not match DELETE). The code
   of the Hub claims, and the delete carries the UID and `resourceVersion`
   preconditions in any case.
+- Epochs of members differ by design, so the policy does not order claims
+  between them.
+- Admission is held while a Hub starts (until its epoch is settled): a Hub
+  that starts while another is stuck there waits up to two minutes and then
+  refuses, naming the holder.
 
 ### When an agent has seen a higher epoch: the Hub stands down
 
