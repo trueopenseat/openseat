@@ -512,5 +512,92 @@ else
     fi
 fi
 
+# --- The fence at the API (6.4-J, C96 (3)) ------------------------------------------
+# Off by default: no policy, no floor, no right to patch a pod.
+if ! printf '%s' "$base" | grep -q -F 'epoch' && ! printf '%s' "$base" | grep -q -E '"patch"'; then
+    ok "without epochFence.enabled no fence object, patch right or epoch name is rendered"
+else
+    bad "without epochFence.enabled no fence object, patch right or epoch name is rendered" "$(printf '%s' "$base" | grep -c epoch)"
+fi
+fk=(--kube-version 1.33.0)
+fence=$(render "${fk[@]}" --set epochFence.enabled=true)
+if [ $? -ne 0 ]; then
+    bad "epochFence.enabled renders" "$(first_line "$fence")"
+else
+    ok "epochFence.enabled renders"
+    cmf=$(printf '%s' "$fence" | named ConfigMap "$rel-epoch-floor")
+    if printf '%s' "$cmf" | grep -q -F "namespace: $ns_content" &&
+        printf '%s' "$cmf" | grep -q -F 'floor: "0"' &&
+        printf '%s' "$cmf" | grep -q -F 'helm.sh/resource-policy: keep'; then
+        ok "the floor is a ConfigMap of the content namespace, 0 at first, kept when the chart goes"
+    else
+        bad "the floor is a ConfigMap of the content namespace, 0 at first, kept when the chart goes" "$(first_line "$cmf")"
+    fi
+    pol=$(printf '%s' "$fence" | named ValidatingAdmissionPolicy "$rel-epoch-fence")
+    if printf '%s' "$pol" | grep -q -F "request.userInfo.username == 'system:serviceaccount:$ns_hub:$rel-hub-outside'" &&
+        printf '%s' "$pol" | grep -q -F 'failurePolicy: Fail' &&
+        printf '%s' "$pol" | grep -q -F 'openseat epoch floor' &&
+        printf '%s' "$pol" | grep -q -F 'below the openseat epoch the pod carries' &&
+        printf '%s' "$pol" | grep -q -F 'kind: ConfigMap'; then
+        ok "the policy judges the Hub's account only, fails closed, and says the words the Hub reads"
+    else
+        bad "the policy judges the Hub's account only, fails closed, and says the words the Hub reads" "$(first_line "$pol")"
+    fi
+    bnd=$(printf '%s' "$fence" | named ValidatingAdmissionPolicyBinding "$rel-epoch-fence")
+    if printf '%s' "$bnd" | grep -q -F 'parameterNotFoundAction: Deny' &&
+        printf '%s' "$bnd" | grep -q -F "name: $rel-epoch-floor" &&
+        printf '%s' "$bnd" | grep -q -F "kubernetes.io/metadata.name: $ns_content" &&
+        printf '%s' "$bnd" | grep -q -F 'validationActions: ["Deny"]'; then
+        ok "the binding denies, binds the content namespace, and denies while the floor is missing"
+    else
+        bad "the binding denies, binds the content namespace, and denies while the floor is missing" "$(first_line "$bnd")"
+    fi
+    gd=$(printf '%s' "$fence" | named ValidatingAdmissionPolicy "$rel-epoch-floor-guard")
+    gb=$(printf '%s' "$fence" | named ValidatingAdmissionPolicyBinding "$rel-epoch-floor-guard")
+    if printf '%s' "$gd" | grep -q -F "request.name == '$rel-epoch-floor'" &&
+        printf '%s' "$gd" | grep -q -F "request.userInfo.username == 'system:serviceaccount:$ns_hub:$rel-hub-outside'" &&
+        printf '%s' "$gd" | grep -q -F '>=' && [ -n "$gb" ]; then
+        ok "the floor's guard lets only the Hub's account change it, and only upward"
+    else
+        bad "the floor's guard lets only the Hub's account change it, and only upward" "$(first_line "$gd")"
+    fi
+    role=$(printf '%s' "$fence" | named Role "$rel-content")
+    if printf '%s' "$role" | grep -q -E '"patch"' &&
+        printf '%s' "$role" | grep -q -F "resourceNames: [\"$rel-epoch-floor\"]" &&
+        [ "$(printf '%s' "$role" | grep -c 'configmaps')" = 1 ]; then
+        ok "the Role adds patch on pods and get and patch on the one ConfigMap, by its name"
+    else
+        bad "the Role adds patch on pods and get and patch on the one ConfigMap, by its name" "$(first_line "$role")"
+    fi
+    fcr=$(printf '%s' "$fence" | named ClusterRole "$rel-$ns_hub-fence")
+    if printf '%s' "$fcr" | grep -q -F "$rel-epoch-fence" && printf '%s' "$fcr" | grep -q -E 'verbs: \["get"\]'; then
+        ok "a ClusterRole lets the account read the two policies and their bindings, by name"
+    else
+        bad "a ClusterRole lets the account read the two policies and their bindings, by name" "$(first_line "$fcr")"
+    fi
+    # The same render with the fence off has the same Role, less the
+    # fence's rights: the content Role's other rules did not change.
+    if [ "$(printf '%s' "$fence" | named Role "$rel-content" | grep -c 'resources:')" -gt "$(printf '%s' "$base" | named Role "$rel-content" | grep -c 'resources:')" ]; then
+        ok "the fence adds rules to the content Role and takes none away"
+    else
+        bad "the fence adds rules to the content Role and takes none away" "no more rules"
+    fi
+fi
+named_map=$(render "${fk[@]}" --set epochFence.enabled=true --set epochFence.configMapName=my-floor)
+if printf '%s' "$named_map" | named ConfigMap my-floor | grep -q -F 'floor: "0"' &&
+    printf '%s' "$named_map" | grep -q -F 'resourceNames: ["my-floor"]'; then
+    ok "epochFence.configMapName names the floor's ConfigMap, in the objects and the rights"
+else
+    bad "epochFence.configMapName names the floor's ConfigMap, in the objects and the rights" "$(first_line "$named_map")"
+fi
+refused "epochFence.configMapName without epochFence.enabled is refused" 'epochFence.configMapName is set without epochFence.enabled' \
+    --set epochFence.configMapName=my-floor
+# The chart as a whole needs 1.30 (Chart.yaml), which is what the policy's
+# parameter needs too: the refusal is the chart's own.
+refused "epochFence.enabled on Kubernetes before 1.30 is refused" 'requires kubeVersion' \
+    --kube-version 1.29.0 --set epochFence.enabled=true
+refused "an epochFence.configMapName that is no name is refused" 'epochFence.configMapName is not a name' \
+    "${fk[@]}" --set epochFence.enabled=true --set 'epochFence.configMapName=Bad_Name'
+
 echo "SUMMARY: $pass passed, $fail failed, 0 skipped"
 [ "$fail" -eq 0 ]

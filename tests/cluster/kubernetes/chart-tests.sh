@@ -1434,6 +1434,67 @@ if [ "$out_installed" = yes ]; then
     else
         bad "an upgrade with the Hub's workload on beside outside.enabled is refused" "$(first_line "$out")"
     fi
+    # The fence at the API (6.4-J, C96 (3)): the same install with
+    # `epochFence.enabled`, judged as the Hub's account (impersonated). The
+    # cases that make a pod look at the fence's words only: the chart's other
+    # rules may refuse the same pod for their own reasons.
+    if out=$(helm upgrade "$out_rel" "$chart" -n "$out_hub" -f "$work/outside-values.yaml" --set epochFence.enabled=true 2>&1); then
+        ok "helm upgrade with epochFence.enabled"
+        fl="$out_rel-epoch-floor"
+        fpod() { # NAME EPOCH-OR-NONE
+            local ann=""
+            [ "$2" != none ] && ann=", annotations: {openseat.io/epoch: \"$2\"}"
+            printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: %s%s}\nspec: {containers: [{name: c, image: "%s"}]}\n' "$1" "$out_content" "$ann" "$image"
+        }
+        for _ in $(seq 30); do
+            got=$(fpod fence-a none | kc --as="$out_sa" create --dry-run=server -f - 2>&1)
+            case "$got" in *'openseat epoch floor'*) break ;; esac
+            sleep 2
+        done
+        case "$got" in
+        *'openseat epoch floor'*) ok "the fence refuses the Hub's account a pod with no epoch, in the words the Hub reads" ;;
+        *) bad "the fence refuses the Hub's account a pod with no epoch, in the words the Hub reads" "$(first_line "$got")" ;;
+        esac
+        got=$(fpod fence-b 1 | kc --as="$out_sa" create --dry-run=server -f - 2>&1)
+        case "$got" in
+        *'openseat epoch floor'*) bad "an epoch at or above the floor is not refused by the fence" "$(first_line "$got")" ;;
+        *) ok "an epoch at or above the floor is not refused by the fence" ;;
+        esac
+        # The floor: raised by the account, not lowered, not raised by others.
+        got=$(kc --as="$out_sa" -n "$out_content" patch configmap "$fl" --type merge -p '{"data":{"floor":"1000"}}' 2>&1)
+        case "$got" in *patched*) ok "the Hub's account raises the floor" ;; *) bad "the Hub's account raises the floor" "$(first_line "$got")" ;; esac
+        got=$(kc --as="$out_sa" -n "$out_content" patch configmap "$fl" --type merge -p '{"data":{"floor":"999"}}' 2>&1)
+        case "$got" in *'changed by the Hub'*) ok "the Hub's account cannot lower the floor" ;; *) bad "the Hub's account cannot lower the floor" "$(first_line "$got")" ;; esac
+        got=$(kc --as=system:serviceaccount:default:other --as-group=system:masters -n "$out_content" patch configmap "$fl" --type merge -p '{"data":{"floor":"5000"}}' 2>&1)
+        case "$got" in *'changed by the Hub'*) ok "another user, an administrator among them, cannot raise the floor" ;; *) bad "another user, an administrator among them, cannot raise the floor" "$(first_line "$got")" ;; esac
+        got=$(fpod fence-c 999 | kc --as="$out_sa" create --dry-run=server -f - 2>&1)
+        case "$got" in
+        *'openseat epoch floor'*) ok "an epoch below the raised floor is refused by the fence" ;;
+        *) bad "an epoch below the raised floor is refused by the fence" "$(first_line "$got")" ;;
+        esac
+        # `helm upgrade` keeps the floor.
+        helm upgrade "$out_rel" "$chart" -n "$out_hub" -f "$work/outside-values.yaml" --set epochFence.enabled=true >/dev/null 2>&1
+        got=$(kc -n "$out_content" get configmap "$fl" -o jsonpath='{.data.floor}' 2>&1)
+        if [ "$got" = 1000 ]; then
+            ok "a helm upgrade keeps the floor the Hub raised"
+        else
+            bad "a helm upgrade keeps the floor the Hub raised" "$(first_line "$got")"
+        fi
+        # The Hub's account may read the two policies and may not read other ConfigMaps.
+        got=$(kc --as="$out_sa" get validatingadmissionpolicy "$out_rel-epoch-fence" -o name 2>&1)
+        case "$got" in *epoch-fence*) ok "the Hub's account reads the policy by its name" ;; *) bad "the Hub's account reads the policy by its name" "$(first_line "$got")" ;; esac
+        got=$(kc --as="$out_sa" -n "$out_content" get configmaps 2>&1)
+        case "$got" in *forbidden*) ok "the Hub's account may not list ConfigMaps" ;; *) bad "the Hub's account may not list ConfigMaps" "$(first_line "$got")" ;; esac
+        # The ConfigMap is kept when the release goes.
+        helm uninstall "$out_rel" -n "$out_hub" >/dev/null 2>&1
+        if kc -n "$out_content" get configmap "$fl" >/dev/null 2>&1; then
+            ok "the floor's ConfigMap is kept when the release is uninstalled"
+        else
+            bad "the floor's ConfigMap is kept when the release is uninstalled" "it is gone"
+        fi
+    else
+        bad "helm upgrade with epochFence.enabled" "$(first_line "$out")"
+    fi
     helm uninstall "$out_rel" -n "$out_hub" >/dev/null 2>&1
 fi
 kc delete namespace "$out_hub" "$out_content" "$out_probe" --wait=true --timeout=120s >/dev/null 2>&1

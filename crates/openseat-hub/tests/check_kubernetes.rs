@@ -433,6 +433,11 @@ struct Outside {
     annotated: &'static str,
     /// Whether the entry names the cluster's name service (`name_service`).
     name_service: bool,
+    /// The epoch floor the ConfigMap holds, when the stand-in has the
+    /// fence at the API (6.4-J): its policy refuses a pod with an epoch
+    /// below it, or with none, and the account may patch pods and read
+    /// and patch the one ConfigMap.
+    floor: Option<i64>,
 }
 
 impl Default for Outside {
@@ -443,7 +448,32 @@ impl Default for Outside {
             admin: false,
             annotated: HUB_ACCOUNT,
             name_service: true,
+            floor: None,
         }
+    }
+}
+
+/// The ConfigMap the entries of these tests name as the floor's.
+const FLOOR_MAP: &str = "openseat-epoch-floor";
+
+/// What the chart's policy answers on a dry run of a pod with an epoch:
+/// admitted at or above the floor, and below it refused in the words
+/// `check` knows the policy by.
+fn fenced_pod(pod: &Value, floor: i64) -> Reply {
+    let epoch = pod
+        .pointer("/metadata/annotations/openseat.io~1epoch")
+        .and_then(Value::as_str)
+        .and_then(|e| e.parse::<i64>().ok());
+    match epoch {
+        Some(e) if e >= floor => Reply::Json(201, pod.to_string()),
+        _ => status(
+            403,
+            "Forbidden",
+            &format!(
+                "ValidatingAdmissionPolicy 'openseat-epoch-fence' denied request: the pod's \
+                 epoch is below the openseat epoch floor of {floor}"
+            ),
+        ),
     }
 }
 
@@ -468,6 +498,45 @@ async fn outside_cluster(outside: Outside) -> (String, Api) {
                 json!({"gitVersion": "v1.37.3"}).to_string(),
                 vec![("Date".to_owned(), kube_api::http_date(at))],
             );
+        }
+        if let Some(floor) = outside.floor {
+            let maps = format!("/api/v1/namespaces/{NAMESPACE}/configmaps/{FLOOR_MAP}");
+            if path == maps && asked.method == "GET" {
+                return Reply::Json(
+                    200,
+                    json!({"kind": "ConfigMap", "metadata": {"name": FLOOR_MAP},
+                        "data": {"floor": floor.to_string()}})
+                    .to_string(),
+                );
+            }
+            if path.starts_with("/apis/admissionregistration.k8s.io/v1/") && asked.method == "GET"
+            {
+                return Reply::Json(200, json!({"metadata": {"name": "x"}}).to_string());
+            }
+            if is_dry_run(asked) {
+                let pod = asked.json();
+                if pod
+                    .pointer("/metadata/annotations/openseat.io~1epoch")
+                    .is_some()
+                {
+                    return fenced_pod(&pod, floor);
+                }
+            }
+            if path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+                && asked.method == "POST"
+            {
+                let mut review = asked.json();
+                let a = review["spec"]["resourceAttributes"].clone();
+                let of = |key: &str| a[key].as_str().unwrap_or("").to_owned();
+                let resource = of("resource");
+                if (resource == "pods" && of("verb") == "patch") || resource == "configmaps" {
+                    let name = if resource == "pods" { "" } else { FLOOR_MAP };
+                    review["status"] = json!({"allowed": of("namespace") == NAMESPACE
+                        && of("name") == name
+                        && ["get", "patch"].contains(&of("verb").as_str())});
+                    return Reply::Json(201, review.to_string());
+                }
+            }
         }
         if path == "/apis/authentication.k8s.io/v1/selfsubjectreviews" {
             return Reply::Json(
@@ -1787,4 +1856,70 @@ async fn what_the_kind_sets_aside_is_not_counted_as_not_attempted() {
     let (text, ok) = said_of(KindReport::default(), attempts).await;
     assert!(text.contains("1 more were NOT ATTEMPTED"), "{text}");
     assert!(!ok, "{text}");
+}
+
+/// [6.4-J, C96 (3)] `check` on a Hub outside the cluster whose entry names
+/// the floor's ConfigMap shows the fence at the API: the floor, a pod below
+/// it refused by the policy and one with the host's epoch admitted, and the
+/// policies by name, and no write to the floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_shows_the_fence_at_the_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let floor = 1_700_000_000_000_i64;
+    let (authority, api) = outside_cluster(Outside {
+        floor: Some(floor),
+        ..Outside::default()
+    })
+    .await;
+    let mut config = outside_config(dir.path(), &authority, &api, MONTH, true);
+    config.backends.first_mut().unwrap().epoch_floor = Some(FLOOR_MAP.to_owned());
+    database(&config).await;
+    let (text, _) = openseat_hub::check::report(&config).await;
+    let lines = section(&text, FENCE);
+    let has = |what: &str| lines.iter().any(|l| l.contains(what));
+    assert!(has(&format!("the epoch floor is {floor}")), "{text}");
+    assert!(
+        has(&format!(
+            "a pod with the epoch {} was refused by the policy",
+            floor - 1
+        )),
+        "{text}"
+    );
+    assert!(has("a pod with this host's epoch was admitted"), "{text}");
+    assert!(has("is there"), "{text}");
+    // The fence's part of `check` changes nothing: it reads the floor and
+    // the policies and dry-runs, and never patches, replaces or deletes.
+    for asked in api.asked() {
+        assert!(
+            !["PATCH", "PUT", "DELETE"].contains(&asked.method.as_str()),
+            "{} {}",
+            asked.method,
+            asked.target
+        );
+    }
+}
+
+const FENCE: &str = "the fence at the API (several Hubs, a stale copy of the state)";
+
+/// [6.4-J] Where the floor cannot be read, `check` fails and says that no
+/// instance would start; an entry without `epoch_floor` has no such
+/// section at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_from_outside_fails_an_unreadable_floor_and_skips_the_fence_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (authority, api) = outside_cluster(Outside::default()).await;
+    let mut config = outside_config(dir.path(), &authority, &api, MONTH, true);
+    database(&config).await;
+    let (text, _) = openseat_hub::check::report(&config).await;
+    assert!(!text.contains("the fence at the API"), "{text}");
+    config.backends.first_mut().unwrap().epoch_floor = Some(FLOOR_MAP.to_owned());
+    let (text, ok) = openseat_hub::check::report(&config).await;
+    assert!(!ok, "{text}");
+    let lines = section(&text, FENCE);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("PROBLEM") && l.contains("the epoch floor cannot be read")),
+        "{text}"
+    );
 }

@@ -2190,19 +2190,23 @@ has root on the host are preconditions, not verified.
 
 A Hub with a `kubernetes` backend takes **`hub.lock`** at the root of its
 data directory (the shared volume) before it opens its database, and holds
-it for its life. A Hub outside takes it **exclusive**. So does a Hub inside
-the cluster on SQLite (one replica); the replicas of a Hub inside on
-PostgreSQL take it **shared**. A Hub that cannot take it refuses to start,
-names the file and what its holder wrote there (its member and its
-process), and says to stop the other Hub first. So two Hubs outside, or a
-Hub outside and a Hub inside, never run at once on one volume.
+it for its life. A Hub on SQLite, outside or inside, takes it **exclusive**.
+A Hub on PostgreSQL takes it **shared**: the replicas of a Hub inside, and,
+since 6.4-J, the members of a PostgreSQL installation outside. A Hub that
+cannot take it refuses to start, names the file and what its holder wrote
+there (its member and its process), and says to stop the other Hub first.
+So a Hub on SQLite never runs beside another Hub on one volume, and a Hub
+outside never runs beside a Hub inside. How members outside share it, and
+what stops a copy, is [below](#several-hubs-outside-the-cluster-the-fence-at-the-api).
 
 The lock is the fence between **copies of the Hub's state**: a second
 host started from a backup or a copied state directory while the first
-still runs. Epochs do not fence two copies: each copy takes an epoch above
-its own rows and the clock, and they would overtake each other at every
-pod; the cluster's API is not fenced by epochs at all. The lock is not
-the fence between the members of one database, which the database fences.
+still runs. Epochs alone do not fence two copies: each copy takes an epoch
+above its own rows and the clock, and they would overtake each other at
+every pod. The lock is not the fence between the members of one database,
+which the database fences; and where the lock is not enough (a copy that
+was stopped and is started again, a host that kept running while cut off),
+the fence at the API below is.
 
 An NFS 4 lock is leased: a host cut off from the server loses it after the
 server's lease time, and another Hub may then take it. So:
@@ -2264,6 +2268,125 @@ server's lease time, and another Hub may then take it. So:
   began inside the window can stall on a hard mount and reach the server
   after it. Such a request or call, already in flight, is closed only by
   fencing the host ([below](#fencing-the-old-host)).
+
+### Several Hubs outside the cluster: the fence at the API
+
+*(Stage 6, piece 6.4-J; C96 (3), C82-C107.)* Several Hubs may run outside
+the cluster on **one PostgreSQL database** and one volume, as the replicas of
+a Hub inside do. Three things make that safe, and a fourth, the fence, makes
+a stale copy harmless to the pods.
+
+**The lock has a scope.** `hub.lock` is the lock of the *installation*. A
+Hub on SQLite takes it exclusive. A member outside on PostgreSQL takes a
+lock of its **copy** instead: the file `hub.lock.copy-<16 hex>` beside it,
+shared among the members of the copy, and named by a digest of the
+database's kind, host (lower case), port, name and schema. Each lock, once
+held, tries the other locks' files for an exclusive lock and lets it go at
+once; a rival that is held refuses the start and says who holds it. So:
+
+- members outside that name one database alike share the lock of their
+  copy;
+- a Hub on SQLite, a Hub inside and a member of **another copy** are
+  refused, in whichever order they start. Two spellings of one database
+  (another host name) are two copies and are refused too: that is the
+  safe direction, and the fix is to spell it alike;
+- a Hub inside on PostgreSQL still takes `hub.lock` shared and is
+  refused beside a member outside. Moving between the modes is a stop and
+  a start, as before. A Hub of release 6.4-D inside does not look for the
+  copy files, so a Hub of that release must not be mixed with members
+  outside: upgrade first.
+
+The Hub that takes the lock **first of its copy** (it got it exclusive, for
+a moment, before it made it shared) is *alone*; a Hub that finds others
+holding it *joins*.
+
+**Take-over and the count of C37** need nothing outside-specific: rows and
+heartbeats are in the database, a member outside takes a row of a member
+that stopped by the rules of 6.3-A (a stale heartbeat, since it has no pod
+of its own to look at), and the count of instances of a backend is one
+number from the database, whichever member started them.
+
+**The epoch on the pods.** Every pod the Hub makes, and every pod it adopts
+on taking a row over, carries `openseat.io/epoch` (the Hub's epoch for the
+process). A delete is made in three steps: read the pod; *claim* it (a merge
+patch of the epoch and of `openseat.io/claim`, a new value each time, made
+only if the pod's `resourceVersion` is the one read: a patch that changes
+nothing is not judged by the API, so the claim always changes); then delete
+with the preconditions UID and the `resourceVersion` the claim answered. A
+pod that changed in between (the agent's pod was claimed by a later Hub, or
+the pod was replaced) is `Changed`, not deleted. It retries three times.
+
+**The floor, and who raises it.** The entry's `epoch_floor` names a
+ConfigMap of the content namespace (the chart makes it with
+`epochFence.enabled`; the key `floor` holds a whole number). Its value is
+the epoch of the Hub that began the copy's generation:
+
+- a Hub that starts **alone** in its copy raises the floor to its own
+  epoch, by a patch conditioned on the version it read;
+- a Hub that **joins** takes an epoch of at least the floor, whatever its
+  host's clock says, and raises nothing (a floor equal to the highest epoch
+  would fence legitimate members of one database, since epochs follow the
+  clock);
+- a Hub **alone** whose own epoch is below the floor stands down: another
+  Hub has started on a copy since, or its host's clock is behind that Hub's.
+  The commands and `check` hold no lock, so they never raise it;
+- only the Hub's account may change the ConfigMap, and only upward (the
+  chart's `-epoch-floor-guard`).
+
+A member below the floor **stands down as the Halting of C104 does**: it
+makes no pod, deletes none, claims none, and says why in `admin status`; a
+refusal by the policy with the words "openseat epoch floor" does the same. A
+member outside stands down on `agent.epoch_lower` too, as it already did.
+The refusal "below the openseat epoch the pod carries" is not a stand-down:
+it is a pod that a later Hub holds, answered as a conflict.
+
+**The policy.** With `epochFence.enabled` the chart makes (Kubernetes 1.30 or
+later) the ConfigMap, the policy `<release>-epoch-fence` with its binding,
+and `<release>-epoch-floor-guard` with its binding. For the Hub's account
+only (`system:serviceaccount:<namespace>:<account>`; the kubelet, the
+cluster's controllers and every other user are not matched) the policy refuses
+a pod create or update whose epoch is missing or below the floor, an update
+that lowers the epoch a pod carries, and an update that changes anything of a
+pod but the two annotations. The binding has `parameterNotFoundAction: Deny`
+and the policy `failurePolicy: Fail`: **while the floor's ConfigMap is not
+there, the Hub's account may change no pod.** The ConfigMap carries
+`helm.sh/resource-policy: keep` and keeps its value when the chart is
+upgraded. The account's rights grow by `patch` on pods, `get` and `patch` on
+the one ConfigMap by its name, and `get` of the policies and bindings by name
+(a ClusterRole).
+
+**Configuration.** `epoch_floor = "<release>-epoch-floor"` in the entry
+(a DNS subdomain name; `kubernetes outside-values` prints the matching
+`epochFence` block). It is **required** of a Hub outside on PostgreSQL: a
+configuration of such a Hub without it is refused. Elsewhere it is optional,
+and without it nothing of the fence is done or asked.
+
+**What `check` reports** (section "the fence at the API"): the floor, this
+process's epoch or what a Hub started now would take, three dry-run creates
+(an epoch one below the floor and none, which the policy must refuse in its
+words, and an epoch at the floor, which it must admit), the four objects by
+name when the floor's name is the chart's, and the rights above (including
+that the account may not read, update or delete ConfigMaps by anything but
+the one name). What it cannot verify is said as not verified: a dry run does
+not exercise the claim's update rule, and a custom name hides the objects.
+
+**What the fence does not do.**
+
+- It fences a *running* zombie: a Hub that kept running while another
+  started. A copy that was **stopped and started again later** takes an
+  epoch above the floor, and is stopped by `hub.lock` and by
+  [fencing the old host](#fencing-the-old-host), not by the policy.
+- A host whose clock is far ahead raises the floor far ahead, and a Hub on
+  a normal clock then stands down until its clock passes the floor: the
+  floor is clock-based, and `check` says so (the floor above this host's
+  clock). Keep clocks within a second, as `check` from outside already asks.
+- The cluster's administrators are not fenced: deleting a policy removes
+  the fence, and an administrator may delete the ConfigMap and make it
+  again. A Hub's account cannot.
+- A Hub deletes by claiming first; a process that deleted without claiming
+  would not be refused by the policy (it does not match DELETE). The code
+  of the Hub claims, and the delete carries the UID and `resourceVersion`
+  preconditions in any case.
 
 ### When an agent has seen a higher epoch: the Hub stands down
 
@@ -2482,9 +2605,11 @@ verified. `check` verifies the Hub's mount from the Hub's side from piece
 
 The database, the keys, the installation id and the volume are the same in
 both modes; only where the Hub runs changes. Pods keep running across a move.
-**Two Hubs on copies of one state are the danger of this mode**: epochs do not
-fence them, and nothing at the API does yet (C96). `hub.lock` is the fence
-between Hubs that take it, which an older Hub or a forgotten copy does not,
+**Two Hubs on copies of one state are the danger of this mode**: epochs alone
+do not fence them. `hub.lock` is the fence between Hubs that take it, which an
+older Hub or a forgotten copy does not; with `epochFence.enabled` the cluster
+refuses a Hub that is behind
+([the fence at the API](#several-hubs-outside-the-cluster-the-fence-at-the-api)),
 and [fencing the old host](#fencing-the-old-host) is yours.
 
 *Inside to outside.*
