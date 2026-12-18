@@ -18,7 +18,8 @@ pub async fn list(
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
     let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
-    let items = listed(&app, &granted.space, caller.is_admin());
+    let mut items = instances_of(&app, granted.space.id);
+    attach_pods(&app, &mut items, caller.is_admin(), app.now());
     Ok(ok(&page(
         items,
         |i| i.id.to_string(),
@@ -40,34 +41,41 @@ pub async fn restart(
     Ok(accepted(&change_out(&app, change, &granted.space.name)))
 }
 
-/// [`instances_of`] for the list: on a `kubernetes` backend each instance
-/// has its pod as the Hub last saw it in a complete list of the cluster's
-/// pods (nothing is asked of the cluster here); the node is given only
-/// when `with_node`, for an administrator.
-fn listed(app: &App, space: &openseat_store::model::Space, with_node: bool) -> Vec<Instance> {
-    let backend = app.backend_of(space);
-    let seen = app
-        .sweep_gates
-        .pods(&backend)
-        .and_then(|seen| Some((seen.at_ms?, seen.pods)));
-    let mut items = instances_of(app, space.id);
-    if let Some((at, pods)) = seen {
-        for item in &mut items {
-            let name = openseat_exec::remote::cluster::pod_name(item.id.as_str());
-            item.pod = pods.get(&name).map(|seen| pod_info(seen, at, with_node));
-        }
+/// What the Hub has not read for this long, a pod is shown as stale:
+/// three of the rounds in which it lists the cluster's pods.
+pub const STALE_AFTER_MS: i64 = 3 * crate::startup::PODS_PASS.as_millis() as i64;
+
+/// Gives each instance its pod, as the Hub last saw it in a complete list
+/// of the cluster's pods (nothing is asked of the cluster here). A pod's
+/// name carries its instance's id, so the pod is looked for on every
+/// backend's list: an instance left on the backend its space moved from
+/// is found there. The node is given only when `with_node`; `now_ms`
+/// is when a list older than [`STALE_AFTER_MS`] is shown stale.
+pub fn attach_pods(app: &App, items: &mut [Instance], with_node: bool, now_ms: i64) {
+    let names: Vec<String> = items
+        .iter()
+        .map(|i| openseat_exec::remote::cluster::pod_name(i.id.as_str()))
+        .collect();
+    let found = app.sweep_gates.find_pods(&names);
+    if found.is_empty() {
+        return;
     }
-    items
+    for (item, name) in items.iter_mut().zip(&names) {
+        item.pod = found
+            .get(name)
+            .map(|(at, seen)| pod_info(seen, *at, with_node, now_ms));
+    }
 }
 
 /// A pod as the API shows it: the node only when `with_node`.
-fn pod_info(seen: &PodSeen, at_ms: i64, with_node: bool) -> PodInfo {
+fn pod_info(seen: &PodSeen, at_ms: i64, with_node: bool, now_ms: i64) -> PodInfo {
     PodInfo {
         name: seen.name.clone(),
         phase: seen.phase.clone(),
         restarts: seen.restarts,
         created_at: Timestamp::from_millis(seen.created_ms),
         seen_at: Timestamp::from_millis(at_ms),
+        stale: now_ms.saturating_sub(at_ms) > STALE_AFTER_MS,
         node: seen.node.clone().filter(|_| with_node),
     }
 }
@@ -99,23 +107,38 @@ pub fn instances_of(app: &App, space: openseat_types::id::SpaceId) -> Vec<Instan
 mod tests {
     use super::*;
 
+    fn seen(node: Option<&str>) -> PodSeen {
+        PodSeen {
+            name: "openseat-pod-k3v7abcd2345".into(),
+            phase: Some("Running".into()),
+            restarts: Some(2),
+            created_ms: 1_000,
+            node: node.map(str::to_owned),
+        }
+    }
+
     /// The node of a pod is the administrator's: everyone else who may
     /// read the instances reads the rest and not where it runs.
     #[test]
     fn a_pod_shows_its_node_to_an_administrator_only() {
-        let seen = PodSeen {
-            name: "openseat-pod-k3v7abcd2345".into(),
-            phase: "Running".into(),
-            restarts: 2,
-            created_ms: 1_000,
-            node: Some("worker-1".into()),
-        };
-        let admin = pod_info(&seen, 9_000, true);
+        let admin = pod_info(&seen(Some("worker-1")), 9_000, true, 9_000);
         assert_eq!(admin.node.as_deref(), Some("worker-1"));
-        assert_eq!((admin.restarts, admin.phase.as_str()), (2, "Running"));
+        assert_eq!(
+            (admin.restarts, admin.phase.as_deref()),
+            (Some(2), Some("Running"))
+        );
         assert_eq!(admin.seen_at, Timestamp::from_millis(9_000));
-        let other = pod_info(&seen, 9_000, false);
+        let other = pod_info(&seen(Some("worker-1")), 9_000, false, 9_000);
         assert_eq!(other.node, None);
         assert!(!serde_json::to_string(&other).unwrap().contains("worker-1"));
+    }
+
+    /// A list read more than three rounds ago is shown stale; a list read
+    /// within them is not.
+    #[test]
+    fn a_pod_of_a_list_older_than_three_rounds_is_stale() {
+        let round = STALE_AFTER_MS / 3;
+        assert!(!pod_info(&seen(None), 0, false, 3 * round).stale);
+        assert!(pod_info(&seen(None), 0, false, 3 * round + 1).stale);
     }
 }

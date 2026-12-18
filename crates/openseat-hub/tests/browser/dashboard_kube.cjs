@@ -36,18 +36,20 @@ const protection = (name, state) => ({
   required: true,
   decided_at: '2026-12-05T09:00:00.000Z',
 });
-const pod = (name, node) => ({
+// The Hub gives `node` to an administrator with a fresh sign-in and to no one
+// else; the script does not add it, it adds only what the Hub says of a pod
+// for `withNode`.
+const pod = (name, withNode, extra) => Object.assign({
   name,
   phase: 'Running',
   restarts: 3,
   created_at: '2026-12-05T10:00:00.000Z',
   seen_at: '2026-12-05T10:01:00.000Z',
-  node,
-});
+}, withNode ? { node: input.hostile } : {}, extra);
 
 run([], async (browser, out, step) => {
   out.posts = [];
-  const open = async (cookie) => {
+  const open = async (cookie, withNode) => {
     const context = await browser.newContext({ viewport: { width: 1000, height: 800 } });
     context.setDefaultTimeout(30000);
     const eq = cookie.indexOf('=');
@@ -81,7 +83,11 @@ run([], async (browser, out, step) => {
       const rows = Array.isArray(list) ? list : list.items;
       rows.push(
         { id: 'k3v7abcd2345', version: 1, state: 'ready', slots_in_use: 1, slots: 4, started_at: '2026-12-05T10:00:00.000Z', spec_current: true,
-          pod: pod('openseat-pod-k3v7abcd2345', input.hostile) },
+          pod: pod('openseat-pod-k3v7abcd2345', withNode, {}) },
+        // A pod of a list the Hub has not read again for a while, and one
+        // whose phase and restarts the cluster gave nothing of.
+        { id: 'k3v7abcd2346', version: 1, state: 'ready', slots_in_use: 0, slots: 4, started_at: '2026-12-05T10:00:00.000Z', spec_current: true,
+          pod: pod('openseat-pod-k3v7abcd2346', withNode, { stale: true, phase: undefined, restarts: undefined }) },
       );
       await route.fulfill({ response, json: list });
     });
@@ -90,7 +96,7 @@ run([], async (browser, out, step) => {
   const view = (page) => page.evaluate(() => document.getElementById('view').innerText);
   const loaded = (page) => page.waitForFunction(() => document.querySelector('#view [aria-busy]') === null);
 
-  const admin = await open(input.admin);
+  const admin = await open(input.admin, true);
   await admin.goto(input.dashboard + '/#/admin/backends');
   await admin.getByRole('heading', { name: /^Kubernetes: /, level: 3 }).waitFor();
   await loaded(admin);
@@ -107,7 +113,7 @@ run([], async (browser, out, step) => {
     Array.from(document.querySelectorAll('#view th')).map((th) => th.textContent));
   step('an administrator sees the pod with its node');
 
-  const owner = await open(input.owner);
+  const owner = await open(input.owner, false);
   await owner.goto(input.dashboard + '/#/spaces/' + input.space);
   await owner.getByRole('heading', { name: 'Pods', level: 2 }).waitFor();
   await loaded(owner);

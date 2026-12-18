@@ -321,7 +321,9 @@ plain reads of the Hub and need none; their changes are reviews all the same.
     value; the protections for instances, builds and runs, each present,
     partial, missing or pending with the reason the Hub records, and when each
     was decided; `hub.lock` (its mode, whether its gate is open or shut, how
-    long ago it was last confirmed, and why it is shut); why the Hub's machine
+    long ago it was last confirmed, and why it is shut: that text can name the
+path of `hub.lock` and the error the file system gave, as `admin status` does,
+and is read by an administrator with a fresh sign-in only); why the Hub's machine
     for the backend stood down, if it has; and the sweep of pods without a row.
     All of it is in the answer of `GET /api/v1/admin/backends`
     (`kubernetes`, `api_token`, `sweep`, `established_at`), which the dashboard's
@@ -357,13 +359,22 @@ plain reads of the Hub and need none; their changes are reviews all the same.
 
 A space's **Status** lists, for an instance on a `kubernetes` backend, its pod:
 the name, the phase, the restarts of its containers, when the cluster made it,
-when the Hub saw it, and for an administrator the node it runs on (the Hub
-leaves the node out of the answer for anyone else). The Hub has these from the
-last complete list of the backend's pods, which it reads about every minute.
-It asks the cluster nothing when the page is read, so a pod the Hub has not
-listed yet, or a list the API did not complete, shows no row. The
-phase, the node and the restarts are the cluster's words and reach the page as
-text.
+when the Hub saw it, and a **Node** column where the Hub gave a node. The Hub
+gives the node to an administrator whose token has the `admin` scope, and to a
+dashboard token of an administrator whose sign-in by proof is within fifteen
+minutes (as for the administrator's reads); to anyone else it leaves it out,
+and the page shows the column only when a row has a node. A phase or restarts
+the cluster's status did not give is shown as "Unknown", never made up.
+
+The Hub has these from the last complete list of the pods of each backend, which
+it reads about once a minute. It asks the cluster nothing when the page is read,
+so a pod the Hub has not listed yet shows no row. A list that was cut, or an API
+that did not answer, leaves the earlier list in place with the time it was read:
+once that time is more than three rounds old the Hub marks the pods `stale`, and
+the page says "As last seen at" that time. The pod is looked for on every
+backend's list by its name, which carries the instance's id, so an instance left
+on the backend its space moved from still shows its pod. The phase, the node and
+the restarts are the cluster's words and reach the page as text.
 
 **Not here.** Caches have no API and are left out. Rebuilding images and
 reloading, detecting and checking a content type stay with the command line

@@ -558,7 +558,8 @@ mod tests {
     /// A Hub outside shows its route, the relay's address, when it last
     /// read the pods, why its machine stood down and `hub.lock`: open
     /// while confirmed, shut with the reason once the window has passed. It
-    /// shows no token, no key and no path of the files it reads.
+    /// shows no token, no key and no address of the API; a shut gate's reason
+    /// does name the lock's path, as `admin status` does.
     #[test]
     fn a_hub_outside_shows_its_route_its_lock_and_when_it_last_read_the_pods() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -600,7 +601,11 @@ mod tests {
             .hub_lock
             .unwrap();
         assert_eq!(shut.gate, LockGate::Shut);
-        assert!(shut.why.unwrap().contains("last confirmed"));
+        let why = shut.why.unwrap();
+        assert!(
+            why.contains("last confirmed") && why.contains("hub.lock"),
+            "{why}"
+        );
         // What the answer never holds: the token file, the authority file,
         // the API's address.
         let text = serde_json::to_string(&info).unwrap();

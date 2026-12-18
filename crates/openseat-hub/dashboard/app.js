@@ -929,17 +929,20 @@ function podsTable(rows) {
     if (withPod.length === 0) {
         return null;
     }
-    const admin = mayAdminister();
-    return h("div", null, h("h2", null, "Pods"), table(["Pod", "Phase", "Restarts", "Created", "Seen"].concat(admin ? ["Node"] : []), withPod.map((i) => {
+    const nodes = withPod.some((i) => i.pod?.node !== undefined);
+    const stale = withPod.some((i) => i.pod?.stale === true);
+    return h("div", null, h("h2", null, "Pods"), stale
+        ? h("p", { role: "alert", class: "problem" }, "The Hub has read no complete list of the pods for a while: a row below is as last seen at the time it gives.")
+        : null, table(["Pod", "Phase", "Restarts", "Created", "Seen"].concat(nodes ? ["Node"] : []), withPod.map((i) => {
         const p = i.pod;
         const cells = [
             bdi(visible(cut(p?.name ?? "", 120))),
-            words(p?.phase ?? ""),
-            String(p?.restarts ?? 0),
+            p?.phase === undefined ? "Unknown" : words(p.phase),
+            p?.restarts === undefined ? "Unknown" : String(p.restarts),
             when(p?.created_at),
-            when(p?.seen_at),
+            (p?.stale === true ? "As last seen at " : "") + when(p?.seen_at),
         ];
-        if (admin) {
+        if (nodes) {
             cells.push(p?.node === undefined ? "" : bdi(visible(cut(p.node, 120))));
         }
         return cells;

@@ -1144,6 +1144,16 @@ fn the_dashboard_shows_a_kubernetes_backend_and_the_pods_of_a_space_as_text() {
     let admin = text("pods_admin");
     assert!(admin.contains("openseat-pod-k3v7abcd2345"), "{admin}");
     assert!(admin.contains("Running") && admin.contains('3'), "{admin}");
+    // A pod without a phase says unknown, and a stale list says so.
+    assert!(admin.contains("Unknown"), "{admin}");
+    assert!(
+        admin.contains("As last seen at 2026-12-05 10:01:00 UTC"),
+        "{admin}"
+    );
+    assert!(
+        admin.contains("as last seen at the time it gives"),
+        "{admin}"
+    );
     assert!(
         admin.contains("<img src=x"),
         "the node is shown to an administrator: {admin}"

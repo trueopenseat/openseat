@@ -29,7 +29,7 @@ interface InstanceRow {
   slots_in_use: number;
   slots: number;
   started_at: string;
-  pod?: { name: string; phase: string; restarts: number; created_at: string; seen_at: string; node?: string };
+  pod?: { name: string; phase?: string; restarts?: number; created_at: string; seen_at: string; stale?: boolean; node?: string };
 }
 
 interface VersionRow {
@@ -418,30 +418,36 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
 }
 
 // The pods of the instances on a Kubernetes backend, as the Hub last saw them
-// in a list of the cluster's pods: its name, phase, restarts, age and, for an
-// administrator, the node. Words of the cluster are foreign text.
+// in a list of the cluster's pods: its name, phase, restarts, age and, where
+// the Hub gave one (it does for an administrator with a fresh sign-in only),
+// the node. A pod the Hub has not seen in a complete list for three of its
+// rounds is said to be as last seen. Words of the cluster are foreign text.
 function podsTable(rows: InstanceRow[]): Kid {
   const withPod = rows.filter((i) => i.pod !== undefined);
   if (withPod.length === 0) {
     return null;
   }
-  const admin = mayAdminister();
+  const nodes = withPod.some((i) => i.pod?.node !== undefined);
+  const stale = withPod.some((i) => i.pod?.stale === true);
   return h(
     "div",
     null,
     h("h2", null, "Pods"),
+    stale
+      ? h("p", { role: "alert", class: "problem" }, "The Hub has read no complete list of the pods for a while: a row below is as last seen at the time it gives.")
+      : null,
     table(
-      ["Pod", "Phase", "Restarts", "Created", "Seen"].concat(admin ? ["Node"] : []),
+      ["Pod", "Phase", "Restarts", "Created", "Seen"].concat(nodes ? ["Node"] : []),
       withPod.map((i) => {
         const p = i.pod;
         const cells: Kid[] = [
           bdi(visible(cut(p?.name ?? "", 120))),
-          words(p?.phase ?? ""),
-          String(p?.restarts ?? 0),
+          p?.phase === undefined ? "Unknown" : words(p.phase),
+          p?.restarts === undefined ? "Unknown" : String(p.restarts),
           when(p?.created_at),
-          when(p?.seen_at),
+          (p?.stale === true ? "As last seen at " : "") + when(p?.seen_at),
         ];
-        if (admin) {
+        if (nodes) {
           cells.push(p?.node === undefined ? "" : bdi(visible(cut(p.node, 120))));
         }
         return cells;

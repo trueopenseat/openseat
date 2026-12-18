@@ -29,7 +29,9 @@ See the status and the known limitations in the [README](./README.md).
   for an administrator). Nothing is asked of the cluster when a page is read.
 - `GET /api/v1/admin/backends` has `kubernetes` for a `kubernetes` entry, and
   `GET /spaces/{name}/instances` has `pod` for an instance whose pod the Hub
-  has listed (the node only for an administrator); the Hub keeps the last
+  has listed (the node only for an administrator with the `admin` scope, or a
+  dashboard token of one with a fresh sign-in; `stale` when the list is more
+  than three rounds old); the Hub keeps the last
   complete list of each backend's pods for it.
 
 ### Dashboard: reviews for settings, secrets, access, integrations and rolling back; the token's exact life
