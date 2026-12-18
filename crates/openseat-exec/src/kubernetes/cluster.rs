@@ -130,8 +130,60 @@ impl KubeCluster {
     }
 }
 
+/// How many times a delete, a claim or a raise of the floor reads the
+/// object again when it changed since it was read.
+const DELETE_TRIES: usize = 3;
+
+/// The object's `resourceVersion` as the API answered it.
+fn version_of(object: &Value) -> Option<String> {
+    object
+        .pointer("/metadata/resourceVersion")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+/// Whether the API refused because the object is not the one that was
+/// read (`409 Conflict`).
+fn conflict(error: &ApiError) -> bool {
+    matches!(
+        error,
+        ApiError::Refused {
+            refusal: super::client::Refusal::Conflict,
+            ..
+        }
+    )
+}
+
+/// A value of `openseat.io/claim` that no other claim has: the epoch, the
+/// time and a counter of this process.
+fn claim_value(epoch: i64) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{epoch}-{nanos}-{}", COUNT.fetch_add(1, Ordering::SeqCst))
+}
+
 fn unreadable() -> ClusterError {
     ClusterError::Unavailable(ApiError::Transport("the answer is not a pod".into()).to_string())
+}
+
+impl KubeCluster {
+    /// With the fence at the API on, a call that changes a pod waits until
+    /// this process's epoch is known: a pod without it would be refused
+    /// by the policy, and a delete without the claim is no delete of the
+    /// fence's.
+    fn epoch_needed(&self, what: &str) -> Result<(), ClusterError> {
+        if self.fence_on() && self.client.epoch_cell().get().is_none() {
+            return Err(ClusterError::Unavailable(format!(
+                "this Hub's epoch is not computed yet, so it does not {what}: the fence at the \
+                 API needs it. Tried again later"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Cluster for KubeCluster {
@@ -148,6 +200,10 @@ impl Cluster for KubeCluster {
         sent: &'a Value,
     ) -> BoxFuture<'a, Result<Pod, ClusterError>> {
         Box::pin(async move {
+            // The fence at the API is on: a pod is never sent without the
+            // epoch (the policy would refuse it, and a refusal for it is
+            // no stand-down). Until the epoch is computed, try later.
+            self.epoch_needed("make a pod")?;
             // The object the row holds is the one that is sent: nothing
             // is built again between the record and the call.
             let admitted = self
@@ -192,12 +248,144 @@ impl Cluster for KubeCluster {
         })
     }
 
+    /// Deletes the pod if it is `uid` and has not changed since it was
+    /// read: its `resourceVersion` is the delete's condition. With the
+    /// fence at the API configured, the pod is claimed first, and the
+    /// version the claim answers is the condition: a Hub that is behind
+    /// the floor cannot make the claim, so it holds no version to delete
+    /// with (C96 (3)). A pod that changed meanwhile is read again, up to
+    /// three times.
     fn delete<'a>(
         &'a self,
         name: &'a str,
         uid: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ClusterError>> {
-        Box::pin(async move { self.client.delete_pod(name, uid).await.map_err(call_error) })
+        Box::pin(async move {
+            if !self.fence_on() {
+                // The fence is not configured: the delete is the UID's
+                // alone, as it was before 6.4-J.
+                return self.client.delete_pod(name, uid).await.map_err(call_error);
+            }
+            self.epoch_needed("delete a pod")?;
+            let epoch = self.client.epoch_cell().get().unwrap_or_default();
+            for _ in 0..DELETE_TRIES {
+                let Some(object) = self.client.get_pod(name).await.map_err(call_error)? else {
+                    return Ok(());
+                };
+                let found = object.pointer("/metadata/uid").and_then(Value::as_str);
+                if uid.is_some_and(|wanted| found != Some(wanted)) {
+                    return Err(ClusterError::Changed);
+                }
+                let Some(version) = version_of(&object) else {
+                    return Err(unreadable());
+                };
+                let claimed = match self
+                    .client
+                    .claim_pod(name, epoch, &claim_value(epoch), &version)
+                    .await
+                {
+                    Ok(claimed) => claimed,
+                    Err(e) if conflict(&e) => continue,
+                    Err(e) => return Err(call_error(e)),
+                };
+                let Some(version) = version_of(&claimed) else {
+                    return Err(unreadable());
+                };
+                match self.client.delete_pod_at(name, uid, Some(&version)).await {
+                    Ok(()) => return Ok(()),
+                    Err(e) if conflict(&e) => {}
+                    Err(e) => return Err(call_error(e)),
+                }
+            }
+            // The pod kept changing: not deleted, and not a pod that is
+            // another's. Asked again later.
+            Err(ClusterError::Unavailable(format!(
+                "the pod {name} changed under the claim {DELETE_TRIES} times; it was not deleted"
+            )))
+        })
+    }
+
+    fn epoch_known(&self, epoch: i64) {
+        self.client.epoch_cell().set(epoch);
+    }
+
+    fn fence_on(&self) -> bool {
+        self.settings.epoch_floor.is_some()
+    }
+
+    fn floor(&self) -> BoxFuture<'_, Result<Option<i64>, ClusterError>> {
+        Box::pin(async move {
+            let Some(name) = &self.settings.epoch_floor else {
+                return Ok(None);
+            };
+            let map = self.client.get_floor(name).await.map_err(call_error)?;
+            super::fence::floor_of(&map)
+                .map(Some)
+                .map_err(|why| ClusterError::Unavailable(format!("the floor `{name}`: {why}")))
+        })
+    }
+
+    fn raise_floor(&self, epoch: i64) -> BoxFuture<'_, Result<Option<i64>, ClusterError>> {
+        Box::pin(async move {
+            let Some(name) = &self.settings.epoch_floor else {
+                return Ok(None);
+            };
+            for _ in 0..DELETE_TRIES {
+                let map = self.client.get_floor(name).await.map_err(call_error)?;
+                let floor = super::fence::floor_of(&map).map_err(|why| {
+                    ClusterError::Unavailable(format!("the floor `{name}`: {why}"))
+                })?;
+                if floor >= epoch {
+                    return Ok(Some(floor));
+                }
+                let Some(version) = version_of(&map) else {
+                    return Err(unreadable());
+                };
+                match self.client.raise_floor(name, epoch, &version).await {
+                    Ok(()) => return Ok(Some(epoch)),
+                    Err(e) if conflict(&e) => {}
+                    Err(e) => return Err(call_error(e)),
+                }
+            }
+            Err(ClusterError::Changed)
+        })
+    }
+
+    fn claim<'a>(
+        &'a self,
+        name: &'a str,
+        uid: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), ClusterError>> {
+        Box::pin(async move {
+            if !self.fence_on() {
+                return Ok(());
+            }
+            self.epoch_needed("claim a pod")?;
+            let epoch = self.client.epoch_cell().get().unwrap_or_default();
+            for _ in 0..DELETE_TRIES {
+                let Some(object) = self.client.get_pod(name).await.map_err(call_error)? else {
+                    return Ok(());
+                };
+                if uid.is_some_and(|wanted| {
+                    object.pointer("/metadata/uid").and_then(Value::as_str) != Some(wanted)
+                }) {
+                    return Ok(());
+                }
+                let Some(version) = version_of(&object) else {
+                    return Err(unreadable());
+                };
+                match self
+                    .client
+                    .claim_pod(name, epoch, &claim_value(epoch), &version)
+                    .await
+                {
+                    Ok(_) => return Ok(()),
+                    Err(e) if conflict(&e) => {}
+                    Err(e) => return Err(call_error(e)),
+                }
+            }
+            Err(ClusterError::Changed)
+        })
     }
 
     /// Against the object that was sent, whatever the settings are now:

@@ -361,3 +361,33 @@ fn what_the_relay_lacks_is_said_and_a_bad_range_is_refused() {
     );
     assert_eq!(parsed(&direct)["outside"]["route"].as_str(), Some("direct"));
 }
+
+/// [6.4-J] An entry with `epoch_floor` gets the chart's `epochFence` block
+/// naming the same ConfigMap, and its keys are keys of the chart's values;
+/// an entry without one gets a note and no block.
+#[test]
+fn an_epoch_floor_in_the_entry_becomes_the_charts_fence_block() {
+    let chart = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/kubernetes/openseat-hub/values.yaml"),
+    )
+    .unwrap();
+    let chart = parsed(&chart);
+    let text = values(
+        &format!("{OUTSIDE}\nepoch_floor = \"openseat-epoch-floor\""),
+        &["192.0.2.20"],
+    )
+    .unwrap();
+    let y = parsed(&text);
+    assert_eq!(y["epochFence"]["enabled"].as_bool(), Some(true));
+    assert_eq!(
+        y["epochFence"]["configMapName"].as_str(),
+        Some("openseat-epoch-floor")
+    );
+    assert!(!chart["epochFence"]["enabled"].is_badvalue());
+    assert!(!chart["epochFence"]["configMapName"].is_badvalue());
+    assert_eq!(chart["epochFence"]["enabled"].as_bool(), Some(false));
+    let text = values(OUTSIDE, &["192.0.2.20"]).unwrap();
+    assert!(parsed(&text)["epochFence"].is_badvalue(), "{text}");
+    assert!(text.contains("No `epoch_floor` in the entry"), "{text}");
+}

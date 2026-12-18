@@ -207,6 +207,23 @@ pub fn outside_values_with(
              # route, name the node's address and read \"What the rules do not cover\".\n",
         );
     }
+    match &entry.epoch_floor {
+        Some(name) => {
+            // The fence at the API (6.4-J, C96 (3)): the chart makes the
+            // ConfigMap the entry names, and its two policies.
+            let _ = write!(
+                out,
+                "# The fence at the API: the entry's `epoch_floor` names the ConfigMap of the epoch\n\
+                 # floor, which the chart makes with its two policies (docs/kubernetes.md, \"Several\n\
+                 # Hubs outside the cluster\").\nepochFence:\n  enabled: true\n  configMapName: {}\n",
+                quote(name)
+            );
+        }
+        None => out.push_str(
+            "# No `epoch_floor` in the entry: no fence at the API. A Hub outside on PostgreSQL, which\n\
+             # several Hubs may share, refuses to start without it.\n",
+        ),
+    }
     Ok(out)
 }
 

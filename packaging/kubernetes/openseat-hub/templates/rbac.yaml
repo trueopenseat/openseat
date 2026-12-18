@@ -30,7 +30,16 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["create", "get", "list", "watch", "delete"]
+    verbs: ["create", "get", "list", "watch", "delete"{{ if .Values.epochFence.enabled }}, "patch"{{ end }}]
+{{- if .Values.epochFence.enabled }}
+  # The fence at the API (6.4-J, C96 (3)): the floor, read and raised, and
+  # nothing else of any ConfigMap. `patch` on pods is limited by the policy
+  # `-epoch-fence` to the two annotations of a claim.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "patch"]
+    resourceNames: [{{ include "openseat.epochFloorName" . | quote }}]
+{{- end }}
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["list"]
@@ -149,6 +158,44 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: {{ include "openseat.fullname" . }}-{{ .Release.Namespace }}-volumes
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "openseat.hubAccount" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- if .Values.epochFence.enabled }}
+---
+# `check` reads the two policies and their bindings by name (6.4-J).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "openseat.fullname" . }}-{{ .Release.Namespace }}-fence
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicies"]
+    verbs: ["get"]
+    resourceNames:
+      - {{ include "openseat.fullname" . }}-epoch-fence
+      - {{ include "openseat.fullname" . }}-epoch-floor-guard
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingadmissionpolicybindings"]
+    verbs: ["get"]
+    resourceNames:
+      - {{ include "openseat.fullname" . }}-epoch-fence
+      - {{ include "openseat.fullname" . }}-epoch-floor-guard
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "openseat.fullname" . }}-{{ .Release.Namespace }}-fence
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "openseat.fullname" . }}-{{ .Release.Namespace }}-fence
 subjects:
   - kind: ServiceAccount
     name: {{ include "openseat.hubAccount" . }}

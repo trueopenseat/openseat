@@ -187,6 +187,11 @@ fn may_be_added(path: &str, found: &Value) -> bool {
     if let Some(key) = path.strip_prefix("metadata.annotations.") {
         // An annotation of the earlier way to name an AppArmor profile is
         // never another's to add (C49), and none of the Hub's own is.
+        // The fence's two annotations are set after the create call, by
+        // claims (6.4-J, C96 (3)): never a difference.
+        if key == super::fence::ANNOTATION_EPOCH || key == super::fence::ANNOTATION_CLAIM {
+            return true;
+        }
         return !key.starts_with("container.apparmor.security.beta.kubernetes.io/")
             && !hub_key(key);
     }

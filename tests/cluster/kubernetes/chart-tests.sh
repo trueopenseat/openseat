@@ -1434,6 +1434,98 @@ if [ "$out_installed" = yes ]; then
     else
         bad "an upgrade with the Hub's workload on beside outside.enabled is refused" "$(first_line "$out")"
     fi
+    # The fence at the API (6.4-J, C96 (3)): the same install with
+    # `epochFence.enabled`, judged as the Hub's account (impersonated). The
+    # cases that make a pod look at the fence's words only: the chart's other
+    # rules may refuse the same pod for their own reasons.
+    if out=$(helm upgrade "$out_rel" "$chart" -n "$out_hub" -f "$work/outside-values.yaml" --set epochFence.enabled=true 2>&1); then
+        ok "helm upgrade with epochFence.enabled"
+        fl="$out_rel-epoch-floor"
+        fpod() { # NAME EPOCH-OR-NONE
+            local ann=""
+            [ "$2" != none ] && ann=", annotations: {openseat.io/epoch: \"$2\"}"
+            printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: %s%s}\nspec: {containers: [{name: c, image: "%s"}]}\n' "$1" "$out_content" "$ann" "$image"
+        }
+        for _ in $(seq 30); do
+            got=$(fpod fence-a none | kc --as="$out_sa" create --dry-run=server -f - 2>&1)
+            case "$got" in *'carries no valid openseat epoch annotation'*) break ;; esac
+            sleep 2
+        done
+        case "$got" in
+        *'carries no valid openseat epoch annotation'*) ok "the fence refuses the Hub's account a pod with no epoch, in the words the Hub reads" ;;
+        *) bad "the fence refuses the Hub's account a pod with no epoch, in the words the Hub reads" "$(first_line "$got")" ;;
+        esac
+        got=$(fpod fence-b 1 | kc --as="$out_sa" create --dry-run=server -f - 2>&1)
+        case "$got" in
+        *'epoch floor'* | *'valid openseat epoch'*) bad "an epoch at or above the floor is not refused by the fence" "$(first_line "$got")" ;;
+        *) ok "an epoch at or above the floor is not refused by the fence" ;;
+        esac
+        # The floor: raised by the account, not lowered, not raised by others.
+        got=$(kc --as="$out_sa" -n "$out_content" patch configmap "$fl" --type merge -p '{"data":{"floor":"1000"}}' 2>&1)
+        case "$got" in *patched*) ok "the Hub's account raises the floor" ;; *) bad "the Hub's account raises the floor" "$(first_line "$got")" ;; esac
+        got=$(kc --as="$out_sa" -n "$out_content" patch configmap "$fl" --type merge -p '{"data":{"floor":"999"}}' 2>&1)
+        case "$got" in *'changed by the Hub'*) ok "the Hub's account cannot lower the floor" ;; *) bad "the Hub's account cannot lower the floor" "$(first_line "$got")" ;; esac
+        got=$(kc --as=system:serviceaccount:default:other --as-group=system:masters -n "$out_content" patch configmap "$fl" --type merge -p '{"data":{"floor":"5000"}}' 2>&1)
+        case "$got" in *'changed by the Hub'*) ok "another user, an administrator among them, cannot raise the floor" ;; *) bad "another user, an administrator among them, cannot raise the floor" "$(first_line "$got")" ;; esac
+        got=$(fpod fence-c 999 | kc --as="$out_sa" create --dry-run=server -f - 2>&1)
+        case "$got" in
+        *'below the openseat epoch floor'*) ok "an epoch below the raised floor is refused by the fence" ;;
+        *) bad "an epoch below the raised floor is refused by the fence" "$(first_line "$got")" ;;
+        esac
+        # The claim rules (made by the Hub's account on a pod it made): the
+        # members of one database have different epochs, so a claim is not
+        # judged by the epoch the pod carries, only by the floor; and a claim
+        # changes the two annotations and nothing else. The pods are made by
+        # an administrator with an epoch of the floor, as a Hub would.
+        fa() { kc --as="$out_sa" -n "$out_content" annotate pod "$1" --overwrite "$2" 2>&1; }
+        for pn in fence-d fence-e; do
+            fpod "$pn" 1000 | kc create -f - >/dev/null 2>&1
+        done
+        got=$(fa fence-d openseat.io/epoch=1500 openseat.io/claim=a)
+        case "$got" in *annotated*) ok "a claim raises the epoch a pod carries" ;; *) bad "a claim raises the epoch a pod carries" "$(first_line "$got")" ;; esac
+        got=$(fa fence-d openseat.io/epoch=1200 openseat.io/claim=b)
+        case "$got" in *annotated*) ok "a claim at a lower epoch than the pod carries, above the floor, is admitted (members of one database differ)" ;; *) bad "a claim at a lower epoch than the pod carries, above the floor, is admitted (members of one database differ)" "$(first_line "$got")" ;; esac
+        got=$(fa fence-d openseat.io/epoch=900 openseat.io/claim=c)
+        case "$got" in *'below the openseat epoch floor'*) ok "a claim below the floor is refused" ;; *) bad "a claim below the floor is refused" "$(first_line "$got")" ;; esac
+        got=$(fa fence-d other=1)
+        case "$got" in *'nothing else of it'*) ok "the Hub's account cannot add an annotation of its own to a pod" ;; *) bad "the Hub's account cannot add an annotation of its own to a pod" "$(first_line "$got")" ;; esac
+        got=$(kc --as="$out_sa" -n "$out_content" label pod fence-d x=y 2>&1)
+        case "$got" in *'nothing else of it'*) ok "the Hub's account cannot change a pod's labels" ;; *) bad "the Hub's account cannot change a pod's labels" "$(first_line "$got")" ;; esac
+        got=$(kc --as="$out_sa" -n "$out_content" patch pod fence-d --type merge -p '{"metadata":{"finalizers":["example.com/x"],"annotations":{"openseat.io/epoch":"1500"}}}' 2>&1)
+        case "$got" in *'nothing else of it'*) ok "the Hub's account cannot add a finalizer" ;; *) bad "the Hub's account cannot add a finalizer" "$(first_line "$got")" ;; esac
+        got=$(kc --as="$out_sa" -n "$out_content" patch pod fence-d --type merge -p '{"metadata":{"ownerReferences":[{"apiVersion":"v1","kind":"ConfigMap","name":"x","uid":"00000000-0000-0000-0000-000000000000"}],"annotations":{"openseat.io/epoch":"1500"}}}' 2>&1)
+        case "$got" in *'nothing else of it'*) ok "the Hub's account cannot add an owner reference" ;; *) bad "the Hub's account cannot add an owner reference" "$(first_line "$got")" ;; esac
+        # A pod with no annotations at all is claimable (an administrator's
+        # pod of the same name space, made without any).
+        kc -n "$out_content" run fence-f --image="$image" --restart=Never --dry-run=none >/dev/null 2>&1
+        got=$(fa fence-f openseat.io/epoch=1500 openseat.io/claim=a)
+        case "$got" in *annotated*) ok "a pod with no annotations is claimable" ;; *) skipped "a pod with no annotations is claimable" "the pod could not be made: $(first_line "$got")" ;; esac
+        # A deletion by the Hub's account is not judged by the policy.
+        got=$(kc --as="$out_sa" -n "$out_content" delete pod fence-d fence-e --wait=false 2>&1)
+        case "$got" in *deleted*) ok "the Hub's account deletes a claimed pod (the delete is not matched by the policy)" ;; *) bad "the Hub's account deletes a claimed pod (the delete is not matched by the policy)" "$(first_line "$got")" ;; esac
+        # `helm upgrade` keeps the floor.
+        helm upgrade "$out_rel" "$chart" -n "$out_hub" -f "$work/outside-values.yaml" --set epochFence.enabled=true >/dev/null 2>&1
+        got=$(kc -n "$out_content" get configmap "$fl" -o jsonpath='{.data.floor}' 2>&1)
+        if [ "$got" = 1000 ]; then
+            ok "a helm upgrade keeps the floor the Hub raised"
+        else
+            bad "a helm upgrade keeps the floor the Hub raised" "$(first_line "$got")"
+        fi
+        # The Hub's account may read the two policies and may not read other ConfigMaps.
+        got=$(kc --as="$out_sa" get validatingadmissionpolicy "$out_rel-epoch-fence" -o name 2>&1)
+        case "$got" in *epoch-fence*) ok "the Hub's account reads the policy by its name" ;; *) bad "the Hub's account reads the policy by its name" "$(first_line "$got")" ;; esac
+        got=$(kc --as="$out_sa" -n "$out_content" get configmaps 2>&1)
+        case "$got" in *forbidden*) ok "the Hub's account may not list ConfigMaps" ;; *) bad "the Hub's account may not list ConfigMaps" "$(first_line "$got")" ;; esac
+        # The ConfigMap is kept when the release goes.
+        helm uninstall "$out_rel" -n "$out_hub" >/dev/null 2>&1
+        if kc -n "$out_content" get configmap "$fl" >/dev/null 2>&1; then
+            ok "the floor's ConfigMap is kept when the release is uninstalled"
+        else
+            bad "the floor's ConfigMap is kept when the release is uninstalled" "it is gone"
+        fi
+    else
+        bad "helm upgrade with epochFence.enabled" "$(first_line "$out")"
+    fi
     helm uninstall "$out_rel" -n "$out_hub" >/dev/null 2>&1
 fi
 kc delete namespace "$out_hub" "$out_content" "$out_probe" --wait=true --timeout=120s >/dev/null 2>&1

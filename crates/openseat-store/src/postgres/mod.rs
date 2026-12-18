@@ -527,6 +527,9 @@ impl PgStore {
     /// The number of the newest migration this release knows; the same as
     /// SQLite's.
     pub const SCHEMA_VERSION: i64 = migrate::SCHEMA_VERSION;
+    /// The number of the record that a Hub outside the cluster uses the
+    /// database (stage 6, 6.4-J).
+    pub const OUTSIDE_RECORD: i64 = migrate::OUTSIDE_RECORD;
 
     /// The numbers of the migrations this release applies, in order.
     pub fn migration_numbers() -> Vec<i64> {

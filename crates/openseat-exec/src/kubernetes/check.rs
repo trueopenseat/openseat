@@ -22,8 +22,8 @@
 use super::client::Clock;
 use super::pod::{NODE_PROFILE_LOADED, NODE_PROFILE_PREFIX, RUNTIME_DEFAULT, Settings};
 use super::protect::{
-    Admission, DryRun, Examiner, NamespaceSeen, OutsideSeen, RightAnswer, Seen, not_askable,
-    not_constrained, same_profile, service_account,
+    Admission, DryRun, Examiner, FenceSeen, NamespaceSeen, OutsideSeen, RightAnswer, Seen,
+    not_askable, not_constrained, same_profile, service_account,
 };
 use crate::backend::{KindReport, OperatorVolume, ReportSection, SeenMount};
 use crate::remote::machine::reason;
@@ -853,6 +853,147 @@ async fn admission(examiner: &Examiner, seen: &Seen, set_aside: &mut Vec<String>
     s
 }
 
+/// The fence at the API (6.4-J, C96 (3)): the floor, this Hub's epoch,
+/// what the cluster answered to a pod below the floor, to one with no epoch
+/// and to one at the epoch a Hub started now would stamp, and the chart's
+/// policies. `now` is the Hub's clock in milliseconds.
+pub fn judge_fence(s: &mut ReportSection, seen: &FenceSeen, now: i64) {
+    use super::fence::{FLOOR_MARK, NO_EPOCH_MARK};
+    let name = &seen.config_map;
+    let floor = match &seen.floor {
+        Ok(floor) => {
+            s.shown(format!(
+                "the epoch floor is {floor}, in the ConfigMap `{name}`: only the Hub's account \
+                 may raise it, and a Hub raises it only when it starts alone in its copy of the \
+                 state; a Hub whose epoch is below it stands down"
+            ));
+            Some(*floor)
+        }
+        Err(why) => {
+            s.problem(format!(
+                "the epoch floor cannot be read from the ConfigMap `{name}` ({why}): the Hub \
+                 cannot compute its epoch, so no instance starts, and the policy refuses every \
+                 change to a pod by the Hub's account while the floor is unreadable"
+            ));
+            None
+        }
+    };
+    match (seen.epoch, floor) {
+        (Some(epoch), Some(floor)) if epoch < floor => s.problem(format!(
+            "this process's epoch {epoch} is below the floor {floor}: it would stand down"
+        )),
+        (Some(epoch), _) => s.shown(format!("this process stamps the epoch {epoch}")),
+        (None, Some(floor)) if floor > now => s.problem(format!(
+            "the floor {floor} is above this host's clock ({now}): a Hub that started here now \
+             would take an epoch below it and stand down. The clock of this host is behind the \
+             clock of the host of the Hub that raised the floor"
+        )),
+        (None, _) => s.shown(format!(
+            "a Hub started now takes an epoch of at least {now}, its host's clock in \
+             milliseconds (and at least the floor when it joins other members); `check` makes \
+             none"
+        )),
+    }
+    // The policy's own words, in the API's report of a denial by the
+    // policy `*-epoch-fence` and not in any other refusal's.
+    let by_policy = |answer: &DryRun, mark: &str| match answer {
+        DryRun::Refused(m)
+            if m.contains("ValidatingAdmissionPolicy '")
+                && m.contains(super::fence::POLICY_SUFFIX)
+                && m.contains(mark) =>
+        {
+            Some(true)
+        }
+        DryRun::Refused(_) => Some(false),
+        _ => None,
+    };
+    for (what, answer, mark) in [
+        (
+            format!(
+                "a pod with the epoch {}",
+                floor.map_or(0, |f| f.saturating_sub(1))
+            ),
+            &seen.below,
+            Some(FLOOR_MARK),
+        ),
+        (
+            "a pod with no epoch".to_owned(),
+            &seen.missing,
+            Some(NO_EPOCH_MARK),
+        ),
+        ("a pod with this host's epoch".to_owned(), &seen.own, None),
+    ] {
+        let must_refuse = mark.is_some();
+        let Some(answer) = answer else {
+            if must_refuse && what.starts_with("a pod with the epoch") {
+                s.not_probed(
+                    "a pod below the floor: the floor is 0 or unread, so none is below it",
+                );
+            }
+            continue;
+        };
+        match (must_refuse, answer) {
+            (true, answer) if by_policy(answer, mark.unwrap_or_default()) == Some(true) => {
+                s.shown(format!(
+                    "a dry run of {what} was refused by the policy, as it must be: the policy is \
+                 there and binds the Hub's account"
+                ))
+            }
+            (true, DryRun::Refused(m)) => s.problem(format!(
+                "a dry run of {what} was refused, but not by the epoch fence (its message is not \
+                 the policy `*-epoch-fence`'s report of its own words): {m}"
+            )),
+            (true, DryRun::Admitted(_)) => s.problem(format!(
+                "a dry run of {what} was admitted: the policy `epoch-fence` is missing, not \
+                 bound to the content namespace, or does not match the Hub's account, so a Hub \
+                 on a stale copy of the state is not refused by the cluster"
+            )),
+            (false, DryRun::Admitted(_)) => s.shown(format!("a dry run of {what} was admitted")),
+            (false, DryRun::Refused(m)) => s.problem(format!(
+                "a dry run of {what} was refused: {m}. A Hub started here would not make pods"
+            )),
+            (_, DryRun::Unknown(m)) => s.problem(format!(
+                "a dry run of {what} was not answered ({m}): the fence was not probed"
+            )),
+        }
+    }
+    for (what, found) in &seen.objects {
+        match found {
+            Ok(()) => s.shown(format!("the {what} is there")),
+            Err(why) if why.to_ascii_lowercase().contains("forbidden") => s.not_probed(format!(
+                "the {what}: the Hub's account may not read it (the chart's `-fence` role gives \
+                 that right); the dry runs above show it at work"
+            )),
+            Err(why) => s.problem(format!("the {what} cannot be read: {why}")),
+        }
+    }
+    if seen.objects.is_empty() {
+        s.not_probed(format!(
+            "the policies by name: the ConfigMap `{name}` is not named `<release>-openseat-hub-epoch-floor`, \
+             so the chart's names are not known; the dry runs above show them at work"
+        ));
+    }
+    s.not_probed(
+        "that no other Hub of this installation runs with a copy of the state and an epoch \
+         above this one's: nothing here can see it; `hub.lock` and the host's fencing do (C97)",
+    );
+}
+
+async fn fence(examiner: &Examiner, entry: &Entry<'_>) -> Option<ReportSection> {
+    let facts = examiner.protect.facts();
+    let uid = examiner.claims().range().0;
+    let good = facts.good_pod(uid).ok()?;
+    let seen = facts.fence(&good).await?;
+    let _ = entry;
+    let mut s =
+        ReportSection::new("the fence at the API (several Hubs, a stale copy of the state)");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    judge_fence(&mut s, &seen, now);
+    Some(s)
+}
+
 async fn namespace(examiner: &Examiner, entry: &Entry<'_>) -> ReportSection {
     let ns = entry
         .settings
@@ -1270,6 +1411,9 @@ pub async fn report(examiner: &Examiner, entry: &Entry<'_>) -> KindReport {
     out.sections
         .push(admission(examiner, &seen, &mut out.set_aside).await);
     out.sections.push(namespace(examiner, entry).await);
+    if let Some(section) = fence(examiner, entry).await {
+        out.sections.push(section);
+    }
     out.sections.push(apparmor(examiner, &seen));
     out.sections.push(volume(&seen, &attempts, &mut out.mounts));
     out.sections.push(uids(examiner, entry));

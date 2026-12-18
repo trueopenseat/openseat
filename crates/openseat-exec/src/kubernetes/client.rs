@@ -704,6 +704,9 @@ pub struct ApiClient {
     /// The gate of `hub.lock` (C89): asked before every request that
     /// changes something. `None` in a command, which holds no lock.
     fence: Option<openseat_types::fence::Fence>,
+    /// The epoch of this process, stamped on every pod made (6.4-J, C96
+    /// (3)); empty until the machine has computed it.
+    epoch: Arc<super::fence::EpochCell>,
 }
 
 /// Whether a request changes something in the cluster: anything but a
@@ -835,7 +838,14 @@ impl ApiClient {
             idle: Mutex::new(Vec::new()),
             kube,
             fence: None,
+            epoch: Arc::new(super::fence::EpochCell::default()),
         }
+    }
+
+    /// The cell that holds this process's epoch, for the machine to fill
+    /// and for the pods this client makes to carry (C96 (3)).
+    pub fn epoch_cell(&self) -> Arc<super::fence::EpochCell> {
+        Arc::clone(&self.epoch)
     }
 
     /// The client, with every request that changes something asked of
@@ -1071,7 +1081,13 @@ impl ApiClient {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
         if body.is_some() {
-            request = request.header(CONTENT_TYPE, "application/json");
+            // A claim and a floor are merge patches (6.4-J).
+            let kind = if *method == Method::PATCH {
+                "application/merge-patch+json"
+            } else {
+                "application/json"
+            };
+            request = request.header(CONTENT_TYPE, kind);
         }
         request
             .body(Full::new(Bytes::copy_from_slice(body.unwrap_or(&[]))))
@@ -1297,7 +1313,100 @@ impl ApiClient {
         if dry_run {
             target.push_str("?dryRun=All");
         }
-        self.object(Method::POST, &target, Some(pod)).await
+        // C96 (3): the pod carries this Hub's epoch, which the chart's
+        // policy compares with the floor. The object the row records is
+        // the one that was planned; this annotation is no difference of
+        // C28 (`compare`).
+        match self.epoch.get() {
+            Some(epoch) => {
+                let stamped = super::fence::stamped(pod, epoch);
+                self.object(Method::POST, &target, Some(&stamped)).await
+            }
+            None => self.object(Method::POST, &target, Some(pod)).await,
+        }
+    }
+
+    /// A dry-run create of `pod` with exactly the epoch `epoch` in its
+    /// annotation (none when `None`): what `check` asks of the fence at
+    /// the API (6.4-J). Nothing is kept.
+    pub async fn dry_run_as(&self, pod: &Value, epoch: Option<i64>) -> Result<Value, ApiError> {
+        let target = format!("{}?dryRun=All", self.pods_path());
+        match epoch {
+            Some(epoch) => {
+                let stamped = super::fence::stamped(pod, epoch);
+                self.object(Method::POST, &target, Some(&stamped)).await
+            }
+            None => self.object(Method::POST, &target, Some(pod)).await,
+        }
+    }
+
+    /// Claims the pod `name` for the epoch `epoch` (C96 (3)): a merge
+    /// patch of the epoch annotation and a new claim value, made only if
+    /// the pod still has the `resourceVersion` it was read with. The
+    /// pod as patched, with the version a delete is conditioned on.
+    pub async fn claim_pod(
+        &self,
+        name: &str,
+        epoch: i64,
+        claim: &str,
+        version: &str,
+    ) -> Result<Value, ApiError> {
+        let target = format!("{}/{}", self.pods_path(), encode(name));
+        let patch = super::fence::claim_patch(epoch, claim, version);
+        self.object(Method::PATCH, &target, Some(&patch)).await
+    }
+
+    /// Deletes the pod if its UID is `uid` and its `resourceVersion` is
+    /// `version`: whatever changed the pod since it was read, the delete
+    /// is refused as [`Refusal::Conflict`] (C96 (3)).
+    pub async fn delete_pod_at(
+        &self,
+        name: &str,
+        uid: Option<&str>,
+        version: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let target = format!("{}/{}", self.pods_path(), encode(name));
+        let mut options = json!({ "apiVersion": "v1", "kind": "DeleteOptions" });
+        let mut preconditions = serde_json::Map::new();
+        if let Some(uid) = uid {
+            preconditions.insert("uid".to_owned(), json!(uid));
+        }
+        if let Some(version) = version {
+            preconditions.insert("resourceVersion".to_owned(), json!(version));
+        }
+        if !preconditions.is_empty() {
+            options["preconditions"] = Value::Object(preconditions);
+        }
+        let (status, bytes) = self
+            .send(Method::DELETE, &target, Some(&options), self.cfg.max_object)
+            .await?;
+        if (200..300).contains(&status) || (status == 404 && pod_not_found(&bytes, name)) {
+            return Ok(());
+        }
+        Err(not_the_pods_word(ApiError::of_status(status, &bytes)))
+    }
+
+    fn config_map_path(&self, name: &str) -> String {
+        format!(
+            "/api/v1/namespaces/{}/configmaps/{}",
+            encode(&self.cfg.namespace),
+            encode(name)
+        )
+    }
+
+    /// The floor ConfigMap of the content namespace (C96 (3)).
+    pub async fn get_floor(&self, name: &str) -> Result<Value, ApiError> {
+        self.object(Method::GET, &self.config_map_path(name), None)
+            .await
+    }
+
+    /// Raises the floor to `to` on the ConfigMap as it was read: refused
+    /// as a conflict when it changed since.
+    pub async fn raise_floor(&self, name: &str, to: i64, version: &str) -> Result<(), ApiError> {
+        let patch = super::fence::floor_patch(to, version);
+        self.object(Method::PATCH, &self.config_map_path(name), Some(&patch))
+            .await
+            .map(drop)
     }
 
     /// The pod of that name, or `None` when the API says there is none.

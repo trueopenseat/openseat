@@ -289,6 +289,10 @@ pub enum ClusterError {
     Changed,
     /// The namespace's quota has no room for the pod.
     Quota(String),
+    /// The cluster's API refused this Hub for an epoch below the floor
+    /// (6.4-J, C96 (3)): another Hub has started since, and this one is
+    /// behind. The machine stands down.
+    Fenced(String),
 }
 
 impl std::fmt::Display for ClusterError {
@@ -299,6 +303,7 @@ impl std::fmt::Display for ClusterError {
             ClusterError::Unavailable(m) => write!(f, "the cluster does not answer: {m}"),
             ClusterError::Changed => f.write_str("the pod is not the one asked for"),
             ClusterError::Quota(m) => write!(f, "the cluster's quota has no room: {m}"),
+            ClusterError::Fenced(m) => write!(f, "the cluster's fence refused this Hub: {m}"),
         }
     }
 }
@@ -336,6 +341,37 @@ pub trait Cluster: Send + Sync + 'static {
         name: &'a str,
         uid: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), ClusterError>>;
+    /// The epoch this process has computed (C32): a cluster that stamps
+    /// its pods with it (6.4-J, C96 (3)) takes it here.
+    fn epoch_known(&self, _epoch: i64) {}
+    /// Whether the cluster has the fence at its API configured for this
+    /// backend.
+    fn fence_on(&self) -> bool {
+        false
+    }
+    /// The floor of the fence at the API (C96 (3)): `None` where there is
+    /// none.
+    fn floor(&self) -> BoxFuture<'_, Result<Option<i64>, ClusterError>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Raises the floor to `epoch` where the cluster has one, never
+    /// lowers it; answers the floor as it is.
+    fn raise_floor(&self, epoch: i64) -> BoxFuture<'_, Result<Option<i64>, ClusterError>> {
+        let _ = epoch;
+        Box::pin(async { Ok(None) })
+    }
+    /// Claims the pod for this Hub's epoch (C96 (3)): the epoch annotation
+    /// and a new `resourceVersion`, which the API judges against the
+    /// floor. A pod that is not there or not `uid` is not claimed and is
+    /// no error. A cluster without the fence claims nothing.
+    fn claim<'a>(
+        &'a self,
+        name: &'a str,
+        uid: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), ClusterError>> {
+        let _ = (name, uid);
+        Box::pin(async { Ok(()) })
+    }
     /// C28: every field in which the pod differs from the one that was
     /// sent, by name; none when it is as sent. `sent` is what
     /// [`Cluster::planned`] gave when the pod was made, from the

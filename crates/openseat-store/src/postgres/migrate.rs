@@ -115,7 +115,8 @@ const CREATE_RECORD: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at bigint NOT NULL
 )";
 
-const RECORDED: &str = "SELECT number FROM schema_migrations ORDER BY number";
+const RECORDED: &str =
+    "SELECT number FROM schema_migrations WHERE number <> 1000000 ORDER BY number";
 
 const RECORD: &str = "INSERT INTO schema_migrations (number, applied_at) VALUES ($1, $2)";
 
@@ -126,8 +127,8 @@ const RECORD_RELEASE: &str =
 
 /// The migrations a database has that this release does not know, with the
 /// release that added each.
-const UNKNOWN: &str =
-    "SELECT number, release_serial FROM schema_migrations WHERE number > $1 ORDER BY number";
+const UNKNOWN: &str = "SELECT number, release_serial FROM schema_migrations
+     WHERE number > $1 AND number <> 1000000 ORDER BY number";
 
 /// How long a store that opens waits for another to finish a migration:
 /// the migration lock's own wait, longer than the role's `lock_timeout`.
@@ -156,6 +157,47 @@ const LOCK_HOLDER: &str = "SELECT pid FROM pg_locks
       AND classid::bigint = (($1::bigint >> 32) & 4294967295)
       AND objid::bigint = ($1::bigint & 4294967295) AND objsubid = 1
     LIMIT 1";
+
+/// The number the record of Hubs outside the cluster has in
+/// `schema_migrations` (stage 6, 6.4-J). It is no migration: it is
+/// written by a Hub outside only, with the serial no binary's own reaches
+/// ([`crate::releases::MUST_KNOW_SERIAL`]), so that every Hub of release
+/// 6.4-D, which knows no such record, finds a migration it does not know
+/// from a release more than one ahead and refuses the database (C104 (4)).
+/// A Hub that knows it leaves it out of every reading of the record. No
+/// migration may ever be numbered 1000000.
+pub const OUTSIDE_RECORD: i64 = 1_000_000;
+
+/// Records that a Hub outside the cluster uses the database.
+const RECORD_OUTSIDE: &str = "INSERT INTO schema_migrations (number, applied_at, release_serial)
+    VALUES (1000000, $1, 4294967295) ON CONFLICT (number) DO NOTHING";
+
+/// Whether the record of Hubs outside is made.
+const OUTSIDE_RECORDED: &str =
+    "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE number = 1000000)";
+
+/// Makes the record of Hubs outside (see [`OUTSIDE_RECORD`]); once made, it
+/// stays.
+pub(crate) async fn record_outside(conn: &mut PgConnection, now: Millis) -> StoreResult<()> {
+    let mut tx = conn
+        .begin_with(super::tx::BEGIN_WRITING)
+        .await
+        .map_err(map_error)?;
+    sqlx::query(RECORD_OUTSIDE)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_error)?;
+    tx.commit().await.map_err(map_error)
+}
+
+/// Whether the record of Hubs outside is made.
+pub(crate) async fn outside_recorded(conn: &mut PgConnection) -> StoreResult<bool> {
+    sqlx::query_scalar(OUTSIDE_RECORDED)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(map_error)
+}
 
 /// The migration that makes the installation's id (C45).
 pub(crate) const INSTALLATION_MIGRATION: i64 = 20;
@@ -326,7 +368,7 @@ const TABLES_IN_SCHEMA: &str = "SELECT count(*) FROM pg_tables WHERE schemaname 
 /// Whether the schema has the record of migrations.
 const HAS_RECORD: &str = "SELECT to_regclass('schema_migrations') IS NOT NULL";
 
-const NEWEST: &str = "SELECT max(number) FROM schema_migrations";
+const NEWEST: &str = "SELECT max(number) FROM schema_migrations WHERE number <> 1000000";
 
 /// The newest migration the schema has; `None` for a schema without the
 /// record or with nothing in it.
@@ -382,9 +424,15 @@ pub(crate) async fn recorded_with_releases(
         .await
         .map_err(map_error)?;
     let rows: Vec<(i64, i64)> = if with_release {
-        sqlx::query_as("SELECT number, release_serial FROM schema_migrations ORDER BY number")
+        sqlx::query_as(
+            "SELECT number, release_serial FROM schema_migrations
+             WHERE number <> 1000000 ORDER BY number",
+        )
     } else {
-        sqlx::query_as("SELECT number, 1::bigint FROM schema_migrations ORDER BY number")
+        sqlx::query_as(
+            "SELECT number, 1::bigint FROM schema_migrations
+             WHERE number <> 1000000 ORDER BY number",
+        )
     }
     .fetch_all(&mut *conn)
     .await
