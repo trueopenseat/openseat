@@ -30,6 +30,9 @@
     "src/source.ts",
     "src/mail.ts",
     "src/notify.ts",
+    "src/settings.ts",
+    "src/access.ts",
+    "src/integrations.ts",
     "src/admin.ts",
     "src/server.ts",
     "src/main.ts"

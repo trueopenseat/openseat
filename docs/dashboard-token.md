@@ -29,7 +29,8 @@ dashboard need none of it.
    `{"code": ..., "secret": ...}` and no credential. The Hub checks that
    the digest of the secret is the challenge the code was made for, uses the
    code up (whatever the outcome), and answers `{"token": "osd_...",
-   "expires_at": ...}`.
+   "expires_at": ..., "expires_in": ...}`: `expires_in` is the seconds the
+   token has left by the Hub's own clock.
 
 A code is useless without the secret, which never left the browser (only its
 digest went to the Hub). The call
@@ -66,7 +67,7 @@ exchange has. Calls the Hub refuses together start one trip, not one each.
 | Bound to | The sign-in session the code was issued for. |
 | Lives | Ten minutes, and never past the end of its session. |
 | Renewal | `POST /api/v1/auth/dashboard-token/renew` with the current token as the bearer token gives a successor, which replaces it. Renewing is not activity of the session: a tab left open does not keep a session alive past its idle limit. The dashboard renews a token once: it remembers which token it sent, and after any failure (a refusal, an answer lost on the way, an answer that is not a token) it forgets the token and goes back through the Hub, once, rather than send the same token again (a second renewal of one token is taken for a theft). Calls that come during a renewal wait for it. |
-| Its life | The dashboard counts it from the arrival of the answer, on the page's own clock, not against the browser's calendar: the answer's `expires_in` (seconds) if it has one, else `expires_at` less the time in the answer's `Date` header, else a fixed five minutes. It renews two minutes before the end. The Hub's `Date` header is not readable from the dashboard's origin unless the Hub exposes it (`Access-Control-Expose-Headers`), and the answer has no `expires_in` yet: both are owed to the Hub, and until then the dashboard renews on the fixed five minutes. |
+| Its life | The dashboard counts it from the arrival of the answer, on the page's own clock, not against the browser's calendar: the answer's `expires_in` (seconds; the exchange and the renewal both give it, rounded down) if it has one, else `expires_at` less the time in the answer's `Date` header, else a fixed five minutes. It renews two minutes before the end. The Hub sends `expires_in`, so the dashboard counts the token's real life; the fixed five minutes, and the `Date` header (which the dashboard's origin cannot read unless the Hub exposes it), are fallbacks for an answer that has no `expires_in`. |
 | Kept | By the dashboard, in the page's memory only. A reload goes through the exchange again, without the person noticing if they are still signed in. |
 | Never | Counts as a sign-in in person for the actions that need one; makes a token; changes a password; is accepted by an API extension (Posit Connect's routes). |
 

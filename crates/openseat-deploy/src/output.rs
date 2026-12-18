@@ -404,6 +404,15 @@ impl<S: Store + 'static> Deployer<S> {
         Ok(published)
     }
 
+    /// Whether a version has a kept output of its default rendering.
+    pub async fn has_kept_output(
+        &self,
+        space: SpaceId,
+        version: openseat_types::id::VersionId,
+    ) -> Result<bool> {
+        Ok(self.kept_output_of(space, version).await?.is_some())
+    }
+
     /// The most recent output of the default rendering of a version that is
     /// still kept.
     pub(crate) async fn kept_output_of(

@@ -113,10 +113,7 @@ pub async fn dashboard_token(
     zeroize::Zeroize::zeroize(&mut request.secret);
     let _ = &ctx;
     let issued = issued?;
-    Ok(ok(&DashboardTokenResponse {
-        token: issued.value,
-        expires_at: Timestamp::from_millis(issued.expires_at),
-    }))
+    Ok(ok(&dashboard_token_answer(&app, issued)))
 }
 
 /// `POST /auth/dashboard-token/renew`: a successor for the dashboard token
@@ -140,8 +137,20 @@ pub async fn dashboard_renew(
         .auth
         .renew_dashboard_token(token, Some(ctx.client))
         .await?;
-    Ok(ok(&DashboardTokenResponse {
+    Ok(ok(&dashboard_token_answer(&app, issued)))
+}
+
+/// The answer for a dashboard token just issued: the token, when it ends,
+/// and how many seconds it has left by the Hub's clock (rounded down, so that
+/// a client never counts a token alive that the Hub has ended).
+fn dashboard_token_answer(
+    app: &App,
+    issued: openseat_auth::dashboard::IssuedDashboard,
+) -> DashboardTokenResponse {
+    let left = issued.expires_at.saturating_sub(app.auth.now()).max(0);
+    DashboardTokenResponse {
         token: issued.value,
         expires_at: Timestamp::from_millis(issued.expires_at),
-    }))
+        expires_in: Some(u64::try_from(left / 1000).unwrap_or(0)),
+    }
 }

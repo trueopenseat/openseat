@@ -64,12 +64,19 @@ pub struct DashboardTokenResponse {
     /// The token value. It is not shown again.
     pub token: String,
     pub expires_at: Timestamp,
+    /// How many seconds the token lives from the moment the Hub answered,
+    /// by the Hub's own clock, so that a client counts the token's life from
+    /// the arrival of the answer and never compares its clock with the
+    /// Hub's. A server older than this field does not send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
 }
 
 impl std::fmt::Debug for DashboardTokenResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DashboardTokenResponse")
             .field("expires_at", &self.expires_at)
+            .field("expires_in", &self.expires_in)
             .finish_non_exhaustive()
     }
 }
@@ -237,6 +244,29 @@ mod tests {
                 change_token: "osc_x".into(),
             },
             json!({"change_token": "osc_x"}),
+        );
+    }
+
+    #[test]
+    fn a_dashboard_token_response_says_its_life_in_seconds_and_an_older_one_does_not() {
+        round_trip(
+            &DashboardTokenResponse {
+                token: "osd_abc".into(),
+                expires_at: ts("2026-12-30T00:00:00Z"),
+                expires_in: Some(600),
+            },
+            json!({
+                "token": "osd_abc", "expires_at": "2026-12-30T00:00:00.000Z",
+                "expires_in": 600
+            }),
+        );
+        round_trip(
+            &DashboardTokenResponse {
+                token: "osd_abc".into(),
+                expires_at: ts("2026-12-30T00:00:00Z"),
+                expires_in: None,
+            },
+            json!({"token": "osd_abc", "expires_at": "2026-12-30T00:00:00.000Z"}),
         );
     }
 
