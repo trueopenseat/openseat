@@ -231,6 +231,89 @@ pub struct ApiTokenInfo {
     pub credential: Option<String>,
 }
 
+/// Where the Hub runs in relation to the cluster of a `kubernetes` entry
+/// (stage 6, C82).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KubernetesMode {
+    /// In the cluster, reaching its API as its pod does.
+    Inside,
+    /// Outside it, by `api_server` or `api_kubeconfig`.
+    Outside,
+    /// A value this program does not know, from a newer Hub.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How a Hub outside the cluster reaches the agents of its pods (C85).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KubernetesRoute {
+    Direct,
+    Relay,
+    /// A value this program does not know, from a newer Hub.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The gate of `hub.lock` as the Hub holds it now (stage 6, C89).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockGate {
+    /// Confirmed within its window: what changes the installation may begin.
+    Open,
+    /// Not confirmed in time, or lost: nothing that changes the
+    /// installation begins.
+    Shut,
+    /// A value this program does not know, from a newer Hub.
+    #[serde(other)]
+    Unknown,
+}
+
+/// `hub.lock` as the Hub holds it (stage 6, C89): its mode, whether its
+/// gate is open and how long ago it was last confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubLockInfo {
+    /// `exclusive` or `shared`.
+    pub mode: String,
+    pub gate: LockGate,
+    /// Seconds since the last confirmation that succeeded; left out before
+    /// the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_secs_ago: Option<u64>,
+    /// Why the gate is shut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+}
+
+/// What the Hub knows of how it reaches a `kubernetes` entry, as it last
+/// found it: nothing here is read from the cluster when the answer is
+/// made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KubernetesInfo {
+    /// The namespace of content pods.
+    pub namespace: String,
+    pub mode: KubernetesMode,
+    /// For a Hub outside: `direct` or `relay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<KubernetesRoute>,
+    /// For a relay: the relay's address, as the entry names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_address: Option<String>,
+    /// When the Hub last read a complete list of its pods from the
+    /// cluster's API: the last time it was found to answer. Left out until
+    /// one was read since the Hub started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_read_at: Option<Timestamp>,
+    /// `hub.lock`, for a Hub that holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_lock: Option<HubLockInfo>,
+    /// Why this Hub's machine for the backend stood down (C96): it creates
+    /// and deletes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stood_down: Option<String>,
+}
+
 /// One backend.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendInfo {
@@ -270,6 +353,9 @@ pub struct BackendInfo {
     /// the cluster); left out for any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token: Option<ApiTokenInfo>,
+    /// How the Hub reaches a `kubernetes` entry; left out for any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubernetes: Option<KubernetesInfo>,
 }
 
 #[cfg(test)]
@@ -321,6 +407,7 @@ mod tests {
                 publishers: vec![],
                 sweep: None,
                 api_token: None,
+                kubernetes: None,
             },
             json!({
                 "name": "default", "kind": "systemd", "state": "open", "default": true,
@@ -364,6 +451,43 @@ mod tests {
         assert_eq!(info.protections[0].runs, ProtectionLevel::Unknown);
         assert_eq!(BackendState::parse("unknown"), None);
         assert!(serde_json::from_value::<SetBackendState>(json!({"state": "draining"})).is_err());
+    }
+
+    /// Stage 6, dashboard: how a Hub reaches a `kubernetes` entry
+    /// round-trips, a value of a newer Hub is read as unknown, and an
+    /// entry of another kind has none.
+    #[test]
+    fn how_the_hub_reaches_a_kubernetes_entry_round_trips() {
+        round_trip(
+            &KubernetesInfo {
+                namespace: "content".into(),
+                mode: KubernetesMode::Outside,
+                route: Some(KubernetesRoute::Relay),
+                relay_address: Some("192.0.2.30:30444".into()),
+                api_read_at: Some(ts("2026-12-05T10:00:00Z")),
+                hub_lock: Some(HubLockInfo {
+                    mode: "exclusive".into(),
+                    gate: LockGate::Open,
+                    confirmed_secs_ago: Some(3),
+                    why: None,
+                }),
+                stood_down: None,
+            },
+            json!({
+                "namespace": "content", "mode": "outside", "route": "relay",
+                "relay_address": "192.0.2.30:30444",
+                "api_read_at": "2026-12-05T10:00:00.000Z",
+                "hub_lock": {"mode": "exclusive", "gate": "open", "confirmed_secs_ago": 3}
+            }),
+        );
+        let newer: KubernetesInfo = serde_json::from_value(json!({
+            "namespace": "c", "mode": "beside", "route": "tunnel",
+            "hub_lock": {"mode": "exclusive", "gate": "ajar"}
+        }))
+        .unwrap();
+        assert_eq!(newer.mode, KubernetesMode::Unknown);
+        assert_eq!(newer.route, Some(KubernetesRoute::Unknown));
+        assert_eq!(newer.hub_lock.unwrap().gate, LockGate::Unknown);
     }
 
     #[test]

@@ -29,6 +29,7 @@ interface InstanceRow {
   slots_in_use: number;
   slots: number;
   started_at: string;
+  pod?: { name: string; phase: string; restarts: number; created_at: string; seen_at: string; node?: string };
 }
 
 interface VersionRow {
@@ -407,12 +408,46 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
               when(i.started_at),
             ]),
           ),
+      podsTable(rows),
     );
   } catch (e) {
     if (!stale(mine)) {
       mount(body, facts, h("h2", null, "Instances"), failed(e));
     }
   }
+}
+
+// The pods of the instances on a Kubernetes backend, as the Hub last saw them
+// in a list of the cluster's pods: its name, phase, restarts, age and, for an
+// administrator, the node. Words of the cluster are foreign text.
+function podsTable(rows: InstanceRow[]): Kid {
+  const withPod = rows.filter((i) => i.pod !== undefined);
+  if (withPod.length === 0) {
+    return null;
+  }
+  const admin = mayAdminister();
+  return h(
+    "div",
+    null,
+    h("h2", null, "Pods"),
+    table(
+      ["Pod", "Phase", "Restarts", "Created", "Seen"].concat(admin ? ["Node"] : []),
+      withPod.map((i) => {
+        const p = i.pod;
+        const cells: Kid[] = [
+          bdi(visible(cut(p?.name ?? "", 120))),
+          words(p?.phase ?? ""),
+          String(p?.restarts ?? 0),
+          when(p?.created_at),
+          when(p?.seen_at),
+        ];
+        if (admin) {
+          cells.push(p?.node === undefined ? "" : bdi(visible(cut(p.node, 120))));
+        }
+        return cells;
+      }),
+    ),
+  );
 }
 
 async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {

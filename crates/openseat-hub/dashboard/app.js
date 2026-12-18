@@ -916,13 +916,34 @@ async function statusTab(mine, body, space, name) {
                 stateMark(i.state),
                 String(i.slots_in_use) + " of " + String(i.slots),
                 when(i.started_at),
-            ])));
+            ])), podsTable(rows));
     }
     catch (e) {
         if (!stale(mine)) {
             mount(body, facts, h("h2", null, "Instances"), failed(e));
         }
     }
+}
+function podsTable(rows) {
+    const withPod = rows.filter((i) => i.pod !== undefined);
+    if (withPod.length === 0) {
+        return null;
+    }
+    const admin = mayAdminister();
+    return h("div", null, h("h2", null, "Pods"), table(["Pod", "Phase", "Restarts", "Created", "Seen"].concat(admin ? ["Node"] : []), withPod.map((i) => {
+        const p = i.pod;
+        const cells = [
+            bdi(visible(cut(p?.name ?? "", 120))),
+            words(p?.phase ?? ""),
+            String(p?.restarts ?? 0),
+            when(p?.created_at),
+            when(p?.seen_at),
+        ];
+        if (admin) {
+            cells.push(p?.node === undefined ? "" : bdi(visible(cut(p.node, 120))));
+        }
+        return cells;
+    })));
 }
 async function versionsTab(mine, body, space, name) {
     const at = route("spaces", name, "versions");
@@ -2711,7 +2732,7 @@ async function backendsScreen(mine, body) {
         if (stale(mine)) {
             return;
         }
-        mount(holder, rows.length === 0 ? h("p", null, "There are no backends.") : backendsTable(rows, at, message));
+        mount(holder, rows.length === 0 ? h("p", null, "There are no backends.") : backendsTable(rows, at, message), ...rows.map((b) => kubernetesPanel(b)));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -2754,7 +2775,65 @@ function protectionsOf(b) {
     if (b.protections.length === 0) {
         return h("span", null, "None known");
     }
-    return h("details", null, h("summary", null, String(b.protections.length) + " protections"), h("ul", null, ...b.protections.map((p) => h("li", null, bdi(p.name), p.required ? " (required)" : "", ": instances " + levelWords(p.instances) + "; builds " + levelWords(p.builds) + "; runs " + levelWords(p.runs)))));
+    return h("details", null, h("summary", null, String(b.protections.length) + " protections"), h("ul", null, ...b.protections.map((p) => h("li", null, bdi(p.name), p.required ? " (required)" : "", ": instances " + levelWords(p.instances) + "; builds " + levelWords(p.builds) + "; runs " + levelWords(p.runs), p.decided_at === undefined ? "" : "; decided " + when(p.decided_at)))));
+}
+function ago(seconds) {
+    if (seconds < 120) {
+        return String(seconds) + " s ago";
+    }
+    if (seconds < 7200) {
+        return String(Math.floor(seconds / 60)) + " min ago";
+    }
+    return String(Math.floor(seconds / 3600)) + " h ago";
+}
+function kubernetesPanel(b) {
+    const k = b.kubernetes;
+    if (k === undefined) {
+        return null;
+    }
+    const pair = (name, value) => [name, value];
+    const text = (value, max) => bdi(visible(cut(value, max)));
+    const rows = [
+        pair("Namespace", text(k.namespace, 120)),
+        pair("Hub", k.mode === "outside" ? "Outside the cluster" : k.mode === "inside" ? "In the cluster" : words(k.mode)),
+    ];
+    if (k.route !== undefined) {
+        rows.push(pair("Route to the pods", words(k.route)));
+    }
+    if (k.relay_address !== undefined) {
+        rows.push(pair("Relay address", text(k.relay_address, 120)));
+    }
+    rows.push(pair("The API", k.api_read_at === undefined
+        ? "No complete list of pods was read since the Hub started."
+        : "Answered when the Hub last read the pods, " + when(k.api_read_at) + "."));
+    const t = b.api_token;
+    if (t !== undefined) {
+        rows.push(pair("Credential", h("span", null, t.credential === undefined ? "A token" : text(t.credential, 80), t.context === undefined ? "" : ", context ", t.context === undefined ? null : text(t.context, 80), ": " + words(t.level) + ". ", text(t.text, 300), t.ends_at === undefined ? "" : " Ends " + when(t.ends_at) + ".")));
+    }
+    const l = k.hub_lock;
+    if (l !== undefined) {
+        rows.push(pair("hub.lock", h("span", null, words(l.mode) + ", gate " + (l.gate === "open" ? "open" : l.gate === "shut" ? "shut" : "not known"), l.confirmed_secs_ago === undefined ? ", not confirmed yet" : ", last confirmed " + ago(l.confirmed_secs_ago), l.why === undefined ? "" : ": ", l.why === undefined ? null : text(l.why, 300))));
+    }
+    if (k.stood_down !== undefined) {
+        rows.push(pair("Stood down", text(k.stood_down, 300)));
+    }
+    const sweep = b.sweep;
+    if (sweep !== undefined) {
+        rows.push(pair("Sweep of pods without a row", h("span", null, words(sweep.state), sweep.why === undefined ? "" : ": ", sweep.why === undefined ? null : text(sweep.why, 300), sweep.unknown_pods === undefined || sweep.unknown_pods.length === 0
+            ? ""
+            : " Found: " + sweep.unknown_pods.slice(0, 20).map((p) => visible(cut(p, 80))).join(", ") + ".", sweep.to_open === undefined ? "" : " To turn it on: ", sweep.to_open === undefined ? null : text(sweep.to_open, 300))));
+    }
+    rows.push(pair("Protections examined", b.established_at === undefined ? "Not yet" : when(b.established_at)));
+    return h("div", null, h("h3", null, "Kubernetes: " + visible(cut(b.name, 60))), table(["Part", "Value"], rows), b.protections.length === 0
+        ? h("p", null, "No protection is known yet.")
+        : table(["Protection", "Required", "Instances", "Builds", "Runs", "Decided"], b.protections.map((p) => [
+            bdi(p.name),
+            p.required ? "Yes" : "No",
+            levelWords(p.instances),
+            levelWords(p.builds),
+            levelWords(p.runs),
+            p.decided_at === undefined ? "" : when(p.decided_at),
+        ])));
 }
 function backendActions(b, at, message) {
     const button = (label, state) => on(h("button", { type: "button", "aria-label": label + " " + visible(cut(b.name, 60)) }, label), {
@@ -3032,7 +3111,7 @@ async function statusScreen(mine, body) {
             p.present ? "Yes" : p.pending === true ? "Pending" : "No",
             p.required ? "Yes" : "No",
             p.held_missing === undefined ? "" : visible(cut(p.held_missing, 200)),
-        ])), (s.environments_held ?? []).length === 0
+        ])), ...(s.backends ?? []).map((b) => kubernetesPanel(b)), (s.environments_held ?? []).length === 0
             ? null
             : h("div", null, h("h3", null, "Environments held back"), table(["Environment", "Backend", "Why", "Since", "Tries"], (s.environments_held ?? []).map((e) => [
                 bdi(e.key),

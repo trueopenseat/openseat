@@ -11,8 +11,8 @@ use openseat_exec::remote::machine::SweepGate;
 use openseat_store::repo::BackendRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::backends::{
-    BackendInfo, BackendState, ProtectionInfo, ProtectionLevel, SetBackendState, SweepInfo,
-    SweepState,
+    BackendInfo, BackendState, HubLockInfo, KubernetesInfo, KubernetesMode, KubernetesRoute,
+    LockGate, ProtectionInfo, ProtectionLevel, SetBackendState, SweepInfo, SweepState,
 };
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
@@ -165,6 +165,7 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
             publishers: entry.publishers.clone(),
             sweep: sweep_info(app, &name),
             api_token: api_token_info_async(entry, &app.config.server.keys_dir).await,
+            kubernetes: kubernetes_info(app, entry),
             name,
         });
     }
@@ -194,9 +195,83 @@ async fn infos(app: &App, strict: bool) -> Result<Vec<BackendInfo>, ApiError> {
             publishers: Vec::new(),
             sweep: None,
             api_token: None,
+            kubernetes: None,
         });
     }
     Ok(infos)
+}
+
+/// What the Hub knows of how it reaches a `kubernetes` entry, as it last
+/// found it: from the entry, from `hub.lock` and from the last complete
+/// list of pods. Nothing is read from the cluster here; `None` for any
+/// other kind.
+fn kubernetes_info(
+    app: &App,
+    entry: &openseat_types::config::BackendConfig,
+) -> Option<KubernetesInfo> {
+    if !app
+        .config
+        .kubernetes_entries()
+        .iter()
+        .any(|kube| kube.name == entry.name)
+    {
+        return None;
+    }
+    Some(kubernetes_info_of(
+        entry,
+        app.hub_lock.as_deref(),
+        app.sweep_gates
+            .pods(&entry.name)
+            .and_then(|seen| seen.at_ms),
+        app.sweep_gates.stood_down(&entry.name),
+    ))
+}
+
+/// [`kubernetes_info`] from its parts: the entry, `hub.lock` if the Hub
+/// holds it, when the last complete list of pods was read, and why the
+/// machine stood down.
+pub(crate) fn kubernetes_info_of(
+    entry: &openseat_types::config::BackendConfig,
+    lock: Option<&crate::hub_lock::HubLock>,
+    listed_at_ms: Option<i64>,
+    stood_down: Option<String>,
+) -> KubernetesInfo {
+    use openseat_types::config::AgentRoute;
+    let outside = entry.api_outside();
+    let route = outside.then(|| match entry.kubernetes_agent_route() {
+        AgentRoute::Direct => KubernetesRoute::Direct,
+        AgentRoute::Relay => KubernetesRoute::Relay,
+    });
+    let hub_lock = lock.map(|lock| {
+        let fence = lock.fence();
+        let why = fence.check().err().map(|shut| shut.to_string());
+        HubLockInfo {
+            mode: lock.mode().as_str().to_owned(),
+            gate: if why.is_some() {
+                LockGate::Shut
+            } else {
+                LockGate::Open
+            },
+            confirmed_secs_ago: fence.age().map(|age| age.as_secs()),
+            why,
+        }
+    });
+    KubernetesInfo {
+        namespace: entry.namespace.clone().unwrap_or_default(),
+        mode: if outside {
+            KubernetesMode::Outside
+        } else {
+            KubernetesMode::Inside
+        },
+        relay_address: entry
+            .kubernetes_relay()
+            .map(|_| entry.relay_address.clone().unwrap_or_default())
+            .filter(|address| !address.is_empty()),
+        route,
+        api_read_at: listed_at_ms.map(Timestamp::from_millis),
+        hub_lock,
+        stood_down,
+    }
 }
 
 /// Now, in seconds since the epoch.
@@ -423,6 +498,114 @@ mod tests {
             publishers: Vec::new(),
             sweep,
             api_token: None,
+            kubernetes: None,
+        }
+    }
+
+    /// A configuration with one `kubernetes` entry and `more` keys.
+    fn kube_entry(more: &str) -> openseat_types::config::BackendConfig {
+        let text = format!(
+            "[server]\nhub_host = \"hub.example.com\"\n\n\
+             [content]\nmode = \"subdomain\"\ndomain = \"example-apps.com\"\n\n\
+             [[interpreters.python]]\nversion = \"3.12\"\npath = \"/usr/bin/python3.12\"\n\n\
+             [[backends]]\nname = \"k8s\"\nkind = \"kubernetes\"\ndefault = true\n\
+             namespace = \"openseat-content\"\nvolume_claim = \"openseat-data\"\n\
+             agent_image = \"registry.example.com/openseat/agent@sha256:{}\"\n\
+             architecture = \"amd64\"\nmax_instances = 200\nmax_memory = \"512GiB\"\n{more}\n",
+            "0".repeat(64)
+        );
+        let config = openseat_types::config::HubConfig::parse(&text).unwrap();
+        config.backends.into_iter().next().unwrap()
+    }
+
+    struct Confirmed;
+
+    impl crate::hub_lock::Confirm for Confirmed {
+        fn confirm(&mut self, _: u64) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn lock_in(
+        dir: &std::path::Path,
+        mode: crate::hub_lock::Mode,
+        clock: openseat_types::fence::BootClock,
+    ) -> crate::hub_lock::HubLock {
+        crate::hub_lock::HubLock::start(
+            &dir.join("hub.lock"),
+            mode,
+            Confirmed,
+            clock,
+            std::time::Duration::from_secs(3600),
+            Box::new(|_| {}),
+        )
+        .unwrap()
+    }
+
+    /// A Hub in the cluster has its namespace and mode and no route.
+    #[test]
+    fn a_hub_inside_shows_its_namespace_and_no_route() {
+        let info = kubernetes_info_of(&kube_entry(""), None, None, None);
+        assert_eq!(info.namespace, "openseat-content");
+        assert_eq!(info.mode, KubernetesMode::Inside);
+        assert_eq!((info.route, info.relay_address), (None, None));
+        assert_eq!(
+            (info.api_read_at, info.hub_lock, info.stood_down),
+            (None, None, None)
+        );
+    }
+
+    /// A Hub outside shows its route, the relay's address, when it last
+    /// read the pods, why its machine stood down and `hub.lock`: open
+    /// while confirmed, shut with the reason once the window has passed. It
+    /// shows no token, no key and no path of the files it reads.
+    #[test]
+    fn a_hub_outside_shows_its_route_its_lock_and_when_it_last_read_the_pods() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let outside = "api_server = \"https://192.0.2.20:6443\"\n\
+                       api_ca_file = \"kubernetes-ca.crt\"\n\
+                       api_token_file = \"kubernetes-token\"\n";
+        let direct = kubernetes_info_of(&kube_entry(outside), None, Some(5_000), None);
+        assert_eq!(direct.mode, KubernetesMode::Outside);
+        assert_eq!(direct.route, Some(KubernetesRoute::Direct));
+        assert_eq!(direct.relay_address, None);
+        assert_eq!(direct.api_read_at, Some(Timestamp::from_millis(5_000)));
+        let relay = kube_entry(&format!(
+            "{outside}agent_route = \"relay\"\nrelay_address = \"192.0.2.30:30444\"\n"
+        ));
+        let now = std::sync::Arc::new(AtomicU64::new(1_000_000));
+        let read = std::sync::Arc::clone(&now);
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock_in(
+            dir.path(),
+            crate::hub_lock::Mode::Exclusive,
+            std::sync::Arc::new(move || {
+                std::time::Duration::from_millis(read.load(Ordering::SeqCst))
+            }),
+        );
+        now.fetch_add(4_000, Ordering::SeqCst);
+        let info = kubernetes_info_of(&relay, Some(&lock), None, Some("an epoch above".into()));
+        assert_eq!(info.route, Some(KubernetesRoute::Relay));
+        assert_eq!(info.relay_address.as_deref(), Some("192.0.2.30:30444"));
+        assert_eq!(info.stood_down.as_deref(), Some("an epoch above"));
+        let held = info.hub_lock.clone().unwrap();
+        assert_eq!(
+            (held.mode.as_str(), held.gate),
+            ("exclusive", LockGate::Open)
+        );
+        assert_eq!((held.confirmed_secs_ago, held.why), (Some(4), None));
+        // Past the window with no confirmation, the gate is shut.
+        now.fetch_add(3_600_000, Ordering::SeqCst);
+        let shut = kubernetes_info_of(&relay, Some(&lock), None, None)
+            .hub_lock
+            .unwrap();
+        assert_eq!(shut.gate, LockGate::Shut);
+        assert!(shut.why.unwrap().contains("last confirmed"));
+        // What the answer never holds: the token file, the authority file,
+        // the API's address.
+        let text = serde_json::to_string(&info).unwrap();
+        for never in ["kubernetes-token", "kubernetes-ca", "192.0.2.20", "6443"] {
+            assert!(!text.contains(never), "{never} in {text}");
         }
     }
 
