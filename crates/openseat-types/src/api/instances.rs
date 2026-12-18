@@ -47,6 +47,35 @@ impl InstanceState {
     }
 }
 
+/// The pod of an instance on a `kubernetes` backend, as the Hub last saw it
+/// in a complete list of the cluster's pods (up to about a minute old). Its words
+/// are the cluster's: foreign text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodInfo {
+    pub name: String,
+    /// The pod's phase: `Pending`, `Running`, `Succeeded`, `Failed` or
+    /// `Unknown`; any other word is left as the cluster gave it. Left out
+    /// where the cluster gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// The restarts of its containers, added up; left out where the
+    /// cluster's status listed no container.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarts: Option<u32>,
+    /// When the cluster made the pod.
+    pub created_at: Timestamp,
+    /// When the Hub saw it.
+    pub seen_at: Timestamp,
+    /// Whether the Hub has read no complete list of the pods for three
+    /// of its rounds: what is shown is as last seen at `seen_at`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
+    /// The node it runs on, for an administrator only; left out for anyone
+    /// else and for a pod no node has taken yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+}
+
 /// An instance. Its socket path is not exposed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
@@ -59,6 +88,9 @@ pub struct Instance {
     pub started_at: Timestamp,
     /// Whether it matches the spec the space currently wants.
     pub spec_current: bool,
+    /// Its pod, on a `kubernetes` backend, once the Hub has seen it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<PodInfo>,
 }
 
 #[cfg(test)]
@@ -78,12 +110,45 @@ mod tests {
                 slots: 20,
                 started_at: ts("2026-11-29T12:00:00Z"),
                 spec_current: true,
+                pod: None,
             },
             json!({
                 "id": "k3v7abcd2345", "version": 4, "state": "ready", "slots_in_use": 3,
                 "slots": 20, "started_at": "2026-11-29T12:00:00.000Z", "spec_current": true
             }),
         );
+    }
+
+    #[test]
+    fn the_pod_of_an_instance_is_shown_with_its_node_for_an_administrator_only() {
+        let pod = |node: Option<&str>| PodInfo {
+            name: "openseat-pod-k3v7abcd2345".into(),
+            phase: Some("Running".into()),
+            restarts: Some(2),
+            created_at: ts("2026-11-29T12:00:00Z"),
+            seen_at: ts("2026-11-29T12:05:00Z"),
+            stale: false,
+            node: node.map(str::to_owned),
+        };
+        round_trip(
+            &pod(Some("worker-1")),
+            json!({
+                "name": "openseat-pod-k3v7abcd2345", "phase": "Running", "restarts": 2,
+                "created_at": "2026-11-29T12:00:00.000Z",
+                "seen_at": "2026-11-29T12:05:00.000Z", "node": "worker-1"
+            }),
+        );
+        let without = serde_json::to_value(pod(None)).unwrap();
+        assert!(without.get("node").is_none() && without.get("stale").is_none());
+        let unknown = PodInfo {
+            phase: None,
+            restarts: None,
+            stale: true,
+            ..pod(None)
+        };
+        let unknown = serde_json::to_value(unknown).unwrap();
+        assert!(unknown.get("phase").is_none() && unknown.get("restarts").is_none());
+        assert_eq!(unknown["stale"], true);
     }
 
     #[test]
