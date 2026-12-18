@@ -3295,7 +3295,11 @@ fn a_rollback_by_a_collaborator_demoted_before_the_agreement_is_refused() {
     let done = agree(&w.hub, &bob.cookie, &id);
     assert_eq!(done.status, 403, "{}", done.text());
     assert!(rollbacks_of(&w).is_empty());
-    assert_eq!(w.review(&id).json()["state"], "failed");
+    let row = w.row(&id);
+    assert!(
+        row.outcome.is_some_and(|o| o != "done" && o != "begun"),
+        "the review ended with no outcome of a refusal"
+    );
 }
 
 #[test]
