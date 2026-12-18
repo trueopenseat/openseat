@@ -164,7 +164,8 @@ const LOCK_HOLDER: &str = "SELECT pid FROM pg_locks
 /// ([`crate::releases::MUST_KNOW_SERIAL`]), so that every Hub of release
 /// 6.4-D, which knows no such record, finds a migration it does not know
 /// from a release more than one ahead and refuses the database (C104 (4)).
-/// A Hub that knows it leaves it out of every reading of the record.
+/// A Hub that knows it leaves it out of every reading of the record. No
+/// migration may ever be numbered 1000000.
 pub const OUTSIDE_RECORD: i64 = 1_000_000;
 
 /// Records that a Hub outside the cluster uses the database.

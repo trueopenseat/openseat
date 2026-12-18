@@ -2773,6 +2773,14 @@ and [fencing the old host](#fencing-the-old-host) is yours.
 SQLite file on the host the same way, copy the state into the chart's state
 volume with the chart's command Job (or the pod of step 3, with the copy the
 other way), and upgrade with `hub.enabled: true` and `outside.enabled: false`.
+On PostgreSQL the database keeps the record that members outside used it
+(the row `1000000` of `schema_migrations`, serial `4294967295`, piece 6.4-J):
+Hubs inside of 6.4-J and later pass over it and keep working, and a Hub of
+6.4-D or earlier refuses the database for good, which is the point. Nothing
+needs to clear it; only a deliberate downgrade to 6.4-D does, by hand:
+`DELETE FROM schema_migrations WHERE number = 1000000`, with every Hub of the
+installation stopped. A move by `openseat-hub db copy` makes a database
+without it.
 
 *What happens to the Hub's volume and claim in a move.* The chart makes the
 Hub's persistent volume and claim (`<fullname>-hub` and `<fullname>-shared`,
