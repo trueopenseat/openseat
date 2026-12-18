@@ -462,20 +462,36 @@ pub(crate) fn refuse_with_dashboard_off(app: &App) -> ApiResult<()> {
 /// runs. What is allowed runs with the scopes of its rule alone: the
 /// token's own never include more.
 fn apply_dashboard_table(p: &mut Principal, parts: &Parts, now: i64) -> ApiResult<()> {
-    use dashboard_table::Rule;
-    use openseat_types::api::tokens::TokenScope;
     let template = parts
         .extensions
         .get::<axum::extract::MatchedPath>()
         .map_or("", |m| m.as_str());
+    apply_rule(
+        p,
+        dashboard_table::rule_of(parts.method.as_str(), template),
+        now,
+    )
+}
+
+/// [`apply_dashboard_table`] for a rule already looked up.
+fn apply_rule(p: &mut Principal, rule: dashboard_table::Rule, now: i64) -> ApiResult<()> {
+    use dashboard_table::Rule;
+    use openseat_types::api::tokens::TokenScope;
     let mut scopes = vec![TokenScope::Read];
-    match dashboard_table::rule_of(parts.method.as_str(), template) {
+    match rule {
         Rule::Open | Rule::Read => {}
         Rule::Allow(Needed::Run) => scopes.push(TokenScope::RUN),
         Rule::Allow(Needed::Deploy) => scopes.push(TokenScope::DEPLOY),
         Rule::Allow(Needed::Read) => {}
         Rule::Allow(Needed::Admin) | Rule::Refuse => {
             return Err(openseat_auth::dashboard::review_required().into());
+        }
+        Rule::ReadAsAdmin => {
+            // A read that shows an administrator more (the node of a pod):
+            // the admin scope only with a fresh sign-in; nothing is refused.
+            if rules::may_administer(&p.subject()) && p.has_fresh_dashboard_sign_in(now) {
+                scopes.push(TokenScope::Admin);
+            }
         }
         Rule::AdminRead => {
             // An administrator's read: only for a session that signed in by
@@ -948,6 +964,65 @@ pub fn router(app: Arc<App>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A principal as the router authenticates one.
+    fn principal(
+        role: openseat_store::model::ServerRole,
+        scopes: Option<Vec<openseat_types::api::tokens::TokenScope>>,
+        signed_in_at: Option<i64>,
+    ) -> Principal {
+        let mut user = openseat_store::conformance::user("someone");
+        user.role = role;
+        Principal {
+            user,
+            role,
+            groups: Vec::new(),
+            scopes,
+            session: None,
+            token: None,
+            signed_in_at: None,
+            session_signed_in_at: None,
+            session_started_at: None,
+            dashboard: signed_in_at.map(|_| openseat_auth::DashboardSession {
+                session: openseat_types::id::SessionId::new(),
+                signed_in_at,
+                replaced_at: None,
+            }),
+            source_addr: None,
+        }
+    }
+
+    /// The node of a pod (`GET /spaces/{name}/instances`) is shown to what
+    /// `Caller::is_admin` says is an administrator with the `admin` scope:
+    /// an owner (no), an administrator's token without the scope (no), with
+    /// it (yes), a dashboard token of an administrator with a fresh sign-in
+    /// (yes), one with a stale sign-in or none (no, and nothing is refused),
+    /// and a dashboard token of an owner (no).
+    #[test]
+    fn the_node_of_a_pod_is_for_an_administrator_with_the_scope_or_a_fresh_dashboard_sign_in() {
+        use openseat_store::model::ServerRole::{Admin, Publisher};
+        use openseat_types::api::tokens::TokenScope::{Admin as AdminScope, Read};
+        let shows =
+            |p: &Principal| rules::may_administer(&p.subject()) && p.allows(Needed::Admin, None);
+        let now = 10_000_000_000;
+        assert!(!shows(&principal(Publisher, Some(vec![Read]), None)));
+        assert!(!shows(&principal(Admin, Some(vec![Read]), None)));
+        assert!(shows(&principal(Admin, Some(vec![Read, AdminScope]), None)));
+        assert!(shows(&principal(Admin, None, None)));
+        let rule = dashboard_table::Rule::ReadAsAdmin;
+        let through = |role, signed_in_at| {
+            let mut p = principal(role, None, signed_in_at);
+            apply_rule(&mut p, rule, now).expect("a read is never refused for freshness");
+            shows(&p)
+        };
+        assert!(through(Admin, Some(now - 60_000)));
+        assert!(!through(Admin, Some(now - 16 * 60_000)));
+        assert!(!through(Admin, None));
+        assert!(!through(Publisher, Some(now - 60_000)));
+        // The rule of an administrator's read still refuses the stale one.
+        let mut stale = principal(Admin, None, Some(now - 16 * 60_000));
+        assert!(apply_rule(&mut stale, dashboard_table::Rule::AdminRead, now).is_err());
+    }
 
     #[test]
     fn a_list_is_cut_into_pages_that_join_without_gaps() {

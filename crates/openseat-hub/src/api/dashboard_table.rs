@@ -11,6 +11,7 @@
 //! | --- | --- |
 //! | `Open` | The route takes no token of its own (or does its own check). |
 //! | `Read` | Answers what the user's role allows. |
+//! | `ReadAsAdmin` | A `Read` that also carries the `admin` scope for an administrator whose sign-in by proof is within fifteen minutes (C7), for what only an administrator is shown in it; for anyone else it is a plain `Read`, never a refusal. |
 //! | `AdminRead` | The same, but an administrator's read needs a sign-in by proof within fifteen minutes (C7). |
 //! | `Allow(needed)` | Performs it, with the one scope it takes. |
 //! | `Refuse` | `403 auth.review_required`. |
@@ -22,6 +23,7 @@ use openseat_types::api::{self as types, Route};
 pub enum Rule {
     Open,
     Read,
+    ReadAsAdmin,
     AdminRead,
     Allow(Needed),
     Refuse,
@@ -80,7 +82,6 @@ pub fn table() -> &'static [Entry] {
             t_runs::LOG,
             t_runs::OUTPUTS,
             t_schedules::GET,
-            t_instances::LIST,
             t_logs::LOGS,
             t_logs::EVENTS,
             t_access::GET,
@@ -99,6 +100,7 @@ pub fn table() -> &'static [Entry] {
             t_hooks::NOTIFY_GET,
             types::reviews::GET,
         ],
+        Rule::ReadAsAdmin => [t_instances::LIST],
         Rule::AdminRead => [
             t_users::LIST,
             t_users::GET,
@@ -292,7 +294,7 @@ mod tests {
     #[test]
     fn nothing_that_is_not_a_read_is_read() {
         for e in table() {
-            if matches!(e.rule, Rule::Read | Rule::AdminRead) {
+            if matches!(e.rule, Rule::Read | Rule::ReadAsAdmin | Rule::AdminRead) {
                 assert_eq!(
                     e.route.method,
                     Method::Get,

@@ -202,10 +202,44 @@ interface ProtectionLevelData {
 
 interface ProtectionData {
   name: string;
+  decided_at?: string;
   instances: ProtectionLevelData;
   builds: ProtectionLevelData;
   runs: ProtectionLevelData;
   required: boolean;
+}
+
+interface SweepData {
+  state: string;
+  why?: string;
+  unknown_pods?: string[];
+  to_open?: string;
+}
+
+interface ApiTokenData {
+  level: string;
+  ends_at?: string;
+  text: string;
+  context?: string;
+  server?: string;
+  credential?: string;
+}
+
+interface HubLockData {
+  mode: string;
+  gate: string;
+  confirmed_secs_ago?: number;
+  why?: string;
+}
+
+interface KubernetesData {
+  namespace: string;
+  mode: string;
+  route?: string;
+  relay_address?: string;
+  api_read_at?: string;
+  hub_lock?: HubLockData;
+  stood_down?: string;
 }
 
 interface BackendData {
@@ -217,9 +251,13 @@ interface BackendData {
   unprotected: boolean;
   warning?: string;
   protections: ProtectionData[];
+  established_at?: string;
   spaces: number;
   instances: number;
   publishers: string[];
+  sweep?: SweepData;
+  api_token?: ApiTokenData;
+  kubernetes?: KubernetesData;
 }
 
 function levelWords(level: ProtectionLevelData): string {
@@ -244,7 +282,11 @@ async function backendsScreen(mine: number, body: HTMLElement): Promise<void> {
     if (stale(mine)) {
       return;
     }
-    mount(holder, rows.length === 0 ? h("p", null, "There are no backends.") : backendsTable(rows, at, message));
+    mount(
+      holder,
+      rows.length === 0 ? h("p", null, "There are no backends.") : backendsTable(rows, at, message),
+      ...rows.map((b) => kubernetesPanel(b)),
+    );
   } catch (e) {
     if (!stale(mine)) {
       mount(holder, failed(e));
@@ -306,9 +348,131 @@ function protectionsOf(b: BackendData): HTMLElement {
           bdi(p.name),
           p.required ? " (required)" : "",
           ": instances " + levelWords(p.instances) + "; builds " + levelWords(p.builds) + "; runs " + levelWords(p.runs),
+          p.decided_at === undefined ? "" : "; decided " + when(p.decided_at),
         ),
       ),
     ),
+  );
+}
+
+// How long ago, in the units a person reads.
+function ago(seconds: number): string {
+  if (seconds < 120) {
+    return String(seconds) + " s ago";
+  }
+  if (seconds < 7200) {
+    return String(Math.floor(seconds / 60)) + " min ago";
+  }
+  return String(Math.floor(seconds / 3600)) + " h ago";
+}
+
+// What the Hub knows of how it reaches a `kubernetes` backend, as it last
+// found it (read only; the Hub asks the cluster nothing for this page):
+// the namespace, whether the Hub is in the cluster or outside it and by
+// which route, the credential, the protections, `hub.lock` and the sweep of
+// pods without a row. Text of the cluster and of the configuration is
+// foreign text.
+function kubernetesPanel(b: BackendData): Kid {
+  const k = b.kubernetes;
+  if (k === undefined) {
+    return null;
+  }
+  const pair = (name: string, value: Kid): Kid[] => [name, value];
+  const text = (value: string, max: number): HTMLElement => bdi(visible(cut(value, max)));
+  const rows: Kid[][] = [
+    pair("Namespace", text(k.namespace, 120)),
+    pair("Hub", k.mode === "outside" ? "Outside the cluster" : k.mode === "inside" ? "In the cluster" : words(k.mode)),
+  ];
+  if (k.route !== undefined) {
+    rows.push(pair("Route to the pods", words(k.route)));
+  }
+  if (k.relay_address !== undefined) {
+    rows.push(pair("Relay address", text(k.relay_address, 120)));
+  }
+  rows.push(
+    pair(
+      "The API",
+      k.api_read_at === undefined
+        ? "No complete list of pods was read since the Hub started."
+        : "Answered when the Hub last read the pods, " + when(k.api_read_at) + ".",
+    ),
+  );
+  const t = b.api_token;
+  if (t !== undefined) {
+    rows.push(
+      pair(
+        "Credential",
+        h(
+          "span",
+          null,
+          t.credential === undefined ? "A token" : text(t.credential, 80),
+          t.context === undefined ? "" : ", context ",
+          t.context === undefined ? null : text(t.context, 80),
+          ": " + words(t.level) + ". ",
+          text(t.text, 300),
+          t.ends_at === undefined ? "" : " Ends " + when(t.ends_at) + ".",
+        ),
+      ),
+    );
+  }
+  const l = k.hub_lock;
+  if (l !== undefined) {
+    rows.push(
+      pair(
+        "hub.lock",
+        h(
+          "span",
+          null,
+          words(l.mode) + ", gate " + (l.gate === "open" ? "open" : l.gate === "shut" ? "shut" : "not known"),
+          l.confirmed_secs_ago === undefined ? ", not confirmed yet" : ", last confirmed " + ago(l.confirmed_secs_ago),
+          l.why === undefined ? "" : ": ",
+          l.why === undefined ? null : text(l.why, 300),
+        ),
+      ),
+    );
+  }
+  if (k.stood_down !== undefined) {
+    rows.push(pair("Stood down", text(k.stood_down, 300)));
+  }
+  const sweep = b.sweep;
+  if (sweep !== undefined) {
+    rows.push(
+      pair(
+        "Sweep of pods without a row",
+        h(
+          "span",
+          null,
+          words(sweep.state),
+          sweep.why === undefined ? "" : ": ",
+          sweep.why === undefined ? null : text(sweep.why, 300),
+          sweep.unknown_pods === undefined || sweep.unknown_pods.length === 0
+            ? ""
+            : " Found: " + sweep.unknown_pods.slice(0, 20).map((p) => visible(cut(p, 80))).join(", ") + ".",
+          sweep.to_open === undefined ? "" : " To turn it on: ",
+          sweep.to_open === undefined ? null : text(sweep.to_open, 300),
+        ),
+      ),
+    );
+  }
+  rows.push(pair("Protections examined", b.established_at === undefined ? "Not yet" : when(b.established_at)));
+  return h(
+    "div",
+    null,
+    h("h3", null, "Kubernetes: " + visible(cut(b.name, 60))),
+    table(["Part", "Value"], rows),
+    b.protections.length === 0
+      ? h("p", null, "No protection is known yet.")
+      : table(
+          ["Protection", "Required", "Instances", "Builds", "Runs", "Decided"],
+          b.protections.map((p) => [
+            bdi(p.name),
+            p.required ? "Yes" : "No",
+            levelWords(p.instances),
+            levelWords(p.builds),
+            levelWords(p.runs),
+            p.decided_at === undefined ? "" : when(p.decided_at),
+          ]),
+        ),
   );
 }
 
@@ -730,6 +894,7 @@ interface StatusData {
   host_budget: { instances: number; max_instances: number; memory: string | number; max_memory: string | number | null };
   content_mode: string;
   warnings: string[];
+  backends?: BackendData[];
   environments_held?: { key: string; backend: string | null; code: string; message: string; since: string; tries: number }[];
 }
 
@@ -775,6 +940,7 @@ async function statusScreen(mine: number, body: HTMLElement): Promise<void> {
           p.held_missing === undefined ? "" : visible(cut(p.held_missing, 200)),
         ]),
       ),
+      ...(s.backends ?? []).map((b) => kubernetesPanel(b)),
       (s.environments_held ?? []).length === 0
         ? null
         : h(

@@ -46,7 +46,7 @@ const HELD_PASS: Duration = Duration::from_secs(15);
 /// admission rules every five minutes and removes its check pods after a
 /// quarter of an hour, and each of its parts keeps its own time, so a
 /// pass that finds nothing due does little.
-const PODS_PASS: Duration = Duration::from_secs(60);
+pub const PODS_PASS: Duration = Duration::from_secs(60);
 /// How long to wait before adoption is tried again after it failed.
 const ADOPT_RETRY: Duration = Duration::from_secs(10);
 /// How often the instances are looked at for log files to export.

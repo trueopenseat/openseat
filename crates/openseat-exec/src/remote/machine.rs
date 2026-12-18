@@ -304,8 +304,70 @@ pub struct SweepGates(Arc<Mutex<std::collections::BTreeMap<String, Gates>>>);
 type Gates = (
     Arc<Mutex<SweepGate>>,
     Arc<Mutex<Option<String>>>,
-    Arc<Shared>,
+    Arc<Mutex<Arc<PodsSeen>>>,
+    // The machine's shared state, for the epoch (6.4-J); `None` for a
+    // backend given a list of pods by the tests alone.
+    Option<Arc<Shared>>,
 );
+
+/// What the Hub saw of one pod in the last complete list of the cluster's
+/// pods: the words of the cluster, for whoever shows them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodSeen {
+    pub name: String,
+    /// The pod's phase, as its status says; `None` where the cluster gave
+    /// no object or no phase: nothing is made up.
+    pub phase: Option<String>,
+    /// The restarts of its containers, added up; `None` where the status
+    /// lists no container.
+    pub restarts: Option<u32>,
+    pub created_ms: i64,
+    pub node: Option<String>,
+}
+
+/// The pods of the last complete list, by name, and when it was read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PodsSeen {
+    pub at_ms: Option<i64>,
+    pub pods: HashMap<String, PodSeen>,
+}
+
+impl PodSeen {
+    fn of(pod: &Pod) -> PodSeen {
+        let clean = |text: &str, to: usize| -> String {
+            text.chars().filter(|c| !c.is_control()).take(to).collect()
+        };
+        let object = pod.object.as_deref();
+        let phase = object
+            .and_then(|o| o.pointer("/status/phase"))
+            .and_then(Value::as_str)
+            .map(|p| clean(p, 32))
+            .filter(|p| !p.is_empty());
+        let statuses: Vec<&Value> = object
+            .map(|o| {
+                ["/status/initContainerStatuses", "/status/containerStatuses"]
+                    .iter()
+                    .filter_map(|list| o.pointer(list).and_then(Value::as_array))
+                    .flatten()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let restarts = (!statuses.is_empty()).then(|| {
+            let sum: u64 = statuses
+                .iter()
+                .filter_map(|c| c.get("restartCount").and_then(Value::as_u64))
+                .sum();
+            u32::try_from(sum).unwrap_or(u32::MAX)
+        });
+        PodSeen {
+            name: pod.name.clone(),
+            phase,
+            restarts,
+            created_ms: pod.created_ms,
+            node: pod.node.as_deref().map(|n| clean(n, 253)),
+        }
+    }
+}
 
 impl std::fmt::Debug for SweepGates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -321,7 +383,8 @@ impl SweepGates {
             (
                 Arc::clone(&remote.sh.gate),
                 Arc::clone(&remote.sh.stood_down),
-                Arc::clone(&remote.sh),
+                Arc::clone(&remote.sh.seen),
+                Some(Arc::clone(&remote.sh)),
             ),
         );
     }
@@ -334,7 +397,7 @@ impl SweepGates {
     pub async fn settle_epochs(&self) -> Vec<(String, String)> {
         let all: Vec<(String, Arc<Shared>)> = lock(&self.0)
             .iter()
-            .map(|(name, (_, _, sh))| (name.clone(), Arc::clone(sh)))
+            .filter_map(|(name, (_, _, _, sh))| Some((name.clone(), Arc::clone(sh.as_ref()?))))
             .collect();
         let mut failed = Vec::new();
         for (name, sh) in all {
@@ -351,7 +414,7 @@ impl SweepGates {
     pub fn all_stood_down(&self) -> Vec<(String, String)> {
         lock(&self.0)
             .iter()
-            .filter_map(|(name, (_, why, _))| Some((name.clone(), lock(why).clone()?)))
+            .filter_map(|(name, (_, why, _, _))| Some((name.clone(), lock(why).clone()?)))
             .collect()
     }
 
@@ -359,7 +422,55 @@ impl SweepGates {
     pub fn stood_down(&self, backend: &str) -> Option<String> {
         lock(&self.0)
             .get(backend)
-            .and_then(|(_, why, _)| lock(why).clone())
+            .and_then(|(_, why, _, _)| lock(why).clone())
+    }
+
+    /// The pods of the last complete list of a backend; `None` for a
+    /// backend that has none. Nothing is asked of the cluster, and the
+    /// list is shared, not copied.
+    pub fn pods(&self, backend: &str) -> Option<Arc<PodsSeen>> {
+        let seen = lock(&self.0)
+            .get(backend)
+            .map(|(_, _, seen, _)| Arc::clone(seen))?;
+        let list = lock(&seen).clone();
+        Some(list)
+    }
+
+    /// The pods of these names in the last complete list of any backend,
+    /// with when that list was read: a pod's name carries its instance's
+    /// id, which no two backends share, so an instance left on the
+    /// backend a space moved from is found there. Only the rows asked
+    /// for are copied.
+    pub fn find_pods(&self, names: &[String]) -> HashMap<String, (i64, PodSeen)> {
+        let lists: Vec<Arc<PodsSeen>> = lock(&self.0)
+            .values()
+            .map(|(_, _, seen, _)| lock(seen).clone())
+            .collect();
+        let mut found = HashMap::new();
+        for list in lists {
+            let Some(at) = list.at_ms else { continue };
+            for name in names {
+                if let Some(pod) = list.pods.get(name) {
+                    found.insert(name.clone(), (at, pod.clone()));
+                }
+            }
+        }
+        found
+    }
+
+    /// Gives a backend the list of pods the Hub last read, as `settle`
+    /// does: for the tests of what shows a pod, which have no cluster.
+    pub fn record_pods(&self, backend: &str, seen: PodsSeen) {
+        let mut all = lock(&self.0);
+        let entry = all.entry(backend.to_owned()).or_insert_with(|| {
+            (
+                Arc::new(Mutex::new(SweepGate::Waiting)),
+                Arc::default(),
+                Arc::default(),
+                None,
+            )
+        });
+        *lock(&entry.2) = Arc::new(seen);
     }
 
     /// The gate of a backend as it is now; `None` for a backend that has
@@ -367,7 +478,7 @@ impl SweepGates {
     pub fn get(&self, backend: &str) -> Option<SweepGate> {
         lock(&self.0)
             .get(backend)
-            .map(|(gate, _, _)| lock(gate).clone())
+            .map(|(gate, _, _, _)| lock(gate).clone())
     }
 }
 
@@ -771,6 +882,8 @@ struct Shared {
     nudge: Notify,
     orphans: Mutex<HashMap<String, (String, Instant)>>,
     gate: Arc<Mutex<SweepGate>>,
+    /// The pods of the last complete list, for what shows a pod.
+    seen: Arc<Mutex<Arc<PodsSeen>>>,
     /// Why this machine stood down, once it has (C96 (2)): creates and
     /// deletes on the backend stop ([`Halting`]).
     stood_down: Arc<Mutex<Option<String>>>,
@@ -969,6 +1082,7 @@ impl Remote {
                 nudge: Notify::new(),
                 orphans: Mutex::new(HashMap::new()),
                 gate: Arc::new(Mutex::new(SweepGate::Waiting)),
+                seen: Arc::default(),
                 stood_down,
                 starting: Mutex::new(std::collections::HashSet::new()),
                 crash: Mutex::new(None),
@@ -3891,6 +4005,15 @@ impl Shared {
         };
         let pods: HashMap<String, Pod> =
             list.pods.into_iter().map(|p| (p.name.clone(), p)).collect();
+        // A list that was not complete returned above and leaves the
+        // snapshot of the last complete one, with its own time.
+        *lock(&self.seen) = Arc::new(PodsSeen {
+            at_ms: Some(now_ms()),
+            pods: pods
+                .iter()
+                .map(|(name, pod)| (name.clone(), PodSeen::of(pod)))
+                .collect(),
+        });
         let all = self.records.list(Some(&self.cfg.backend), false).await?;
         for row in all.iter().filter(|r| r.state != RemoteState::Closed) {
             let Ok(row) = self.held(&row.id).await else {
@@ -4131,6 +4254,38 @@ fn differs_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the Hub keeps of a pod it listed: the phase and the restarts
+    /// of the cluster's own object, added over its containers, and the
+    /// node; control characters and length are cut off words of the
+    /// cluster.
+    #[test]
+    fn a_listed_pod_is_kept_as_its_phase_its_restarts_and_its_node() {
+        let object = json!({
+            "metadata": {"name": "openseat-pod-k3v7abcd2345", "uid": "u-1",
+                "creationTimestamp": "2026-12-05T10:00:00Z", "labels": {}},
+            "spec": {"nodeName": "worker\u{7}-1", "containers": [{"name": "app"}]},
+            "status": {"phase": "Running",
+                "initContainerStatuses": [{"name": "i", "restartCount": 1}],
+                "containerStatuses": [{"name": "app", "restartCount": 2},
+                                      {"name": "agent", "restartCount": 3}]}
+        });
+        let pod = crate::kubernetes::mapping::pod_of(&object, 7000).unwrap();
+        let seen = PodSeen::of(&pod);
+        assert_eq!(seen.name, "openseat-pod-k3v7abcd2345");
+        assert_eq!(
+            (seen.phase.as_deref(), seen.restarts),
+            (Some("Running"), Some(6))
+        );
+        assert_eq!(seen.node.as_deref(), Some("worker-1"));
+        assert!(seen.created_ms > 0);
+        let bare = json!({"metadata": {"name": "p", "uid": "u"}, "spec": {}, "status": {}});
+        let pending = PodSeen::of(&crate::kubernetes::mapping::pod_of(&bare, 7000).unwrap());
+        assert_eq!(
+            (pending.phase, pending.restarts, pending.node),
+            (None, None, None)
+        );
+    }
 
     /// [6.2-B, L3] The Hub asks for the Hub socket only of an agent whose
     /// report offers one; an agent of an earlier release is not asked, the
