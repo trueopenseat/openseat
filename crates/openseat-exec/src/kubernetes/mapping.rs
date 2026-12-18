@@ -534,6 +534,9 @@ pub fn api_reason(error: &ApiError) -> &'static str {
 
 /// A failed create, as the machine reads it.
 pub fn create_error(error: ApiError) -> ClusterError {
+    if let Some(super::fence::Fenced::BelowFloor(why)) = super::fence::fenced(&error) {
+        return ClusterError::Fenced(why);
+    }
     match &error {
         ApiError::Refused {
             refusal, message, ..
@@ -551,6 +554,11 @@ pub fn create_error(error: ApiError) -> ClusterError {
 
 /// A failed get, list or delete, as the machine reads it.
 pub fn call_error(error: ApiError) -> ClusterError {
+    match super::fence::fenced(&error) {
+        Some(super::fence::Fenced::BelowFloor(why)) => return ClusterError::Fenced(why),
+        Some(super::fence::Fenced::PodIsLater(_)) => return ClusterError::Changed,
+        None => {}
+    }
     match &error {
         ApiError::Refused {
             refusal: Refusal::Conflict,

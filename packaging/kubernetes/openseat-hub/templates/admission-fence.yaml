@@ -1,0 +1,171 @@
+{{- /*
+The fence at the cluster's API (stage 6, piece 6.4-J, design C96 (3)). Made
+only with `epochFence.enabled`.
+
+Two Hubs that hold copies of the database overtake each other, and an epoch
+alone does not choose between them (C96). So the cluster refuses the Hub that
+is behind. The Hub puts its epoch in the annotation `openseat.io/epoch` of
+every pod it makes and claims (a merge patch before it deletes or adopts a
+pod), and a Hub that starts alone in its copy of the state raises the floor
+in the ConfigMap below to its own epoch. The policy `-epoch-fence` refuses,
+for the Hub's account only (the kubelet and everyone else are not touched):
+
+  1. a pod create or update whose epoch is missing or below the floor (the
+     message names "openseat epoch floor", which the Hub reads as "stand
+     down", as it does on `agent.epoch_lower`);
+  2. an update that lowers the epoch the pod carries (a later Hub claimed
+     it: the message names "below the openseat epoch the pod carries");
+  3. an update that changes anything of the pod but the two annotations
+     `openseat.io/epoch` and `openseat.io/claim`: the Hub's right to `patch`
+     pods is that and no more.
+
+The policy `-epoch-floor-guard` keeps the floor: a change to the ConfigMap's
+data is refused unless it is made by the Hub's account and does not lower
+the floor. The ConfigMap is kept at its value when the chart is upgraded
+(`lookup`), and is kept when it is uninstalled; an administrator who
+deletes it and makes it again with another floor, or who deletes either
+policy, removes the fence: the cluster's own administrators are not fenced.
+`failurePolicy: Fail` with `parameterNotFoundAction: Deny`: while the
+ConfigMap is not there, the Hub's account may change no pod.
+*/ -}}
+{{- if .Values.epochFence.enabled }}
+{{- $c := .Values.content -}}
+{{- $full := include "openseat.fullname" . -}}
+{{- $name := include "openseat.epochFloorName" . -}}
+{{- $hub := printf "system:serviceaccount:%s:%s" .Release.Namespace (include "openseat.hubAccount" .) -}}
+{{- $floor := "0" -}}
+{{- $existing := lookup "v1" "ConfigMap" $c.namespace $name -}}
+{{- if and $existing $existing.data (index $existing.data "floor") -}}
+{{- $floor = index $existing.data "floor" -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ $c.namespace }}
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+data:
+  floor: {{ $floor | quote }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $full }}-epoch-fence
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: the-hubs-account
+      expression: "request.userInfo.username == '{{ $hub }}'"
+  variables:
+    - name: epochText
+      expression: |-
+        has(object.metadata.annotations) && 'openseat.io/epoch' in object.metadata.annotations ?
+          object.metadata.annotations['openseat.io/epoch'] : ''
+    - name: epoch
+      expression: |-
+        variables.epochText.matches('^[1-9][0-9]{0,17}$') ? int(variables.epochText) : -1
+    - name: floor
+      expression: |-
+        has(params.data) && 'floor' in params.data && params.data['floor'].matches('^[0-9]{1,18}$') ?
+          int(params.data['floor']) : -1
+    - name: oldEpoch
+      expression: |-
+        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&
+        'openseat.io/epoch' in oldObject.metadata.annotations &&
+        oldObject.metadata.annotations['openseat.io/epoch'].matches('^[1-9][0-9]{0,17}$') ?
+          int(oldObject.metadata.annotations['openseat.io/epoch']) : 0
+  validations:
+    - expression: |-
+        variables.floor >= 0 && variables.epoch >= variables.floor
+      message: "the pod's epoch is missing or below the openseat epoch floor of {{ $name }}: this Hub is behind another Hub of the installation, or the floor cannot be read (C96)"
+      reason: Forbidden
+    - expression: |-
+        variables.epoch >= variables.oldEpoch
+      message: "the pod's epoch is below the openseat epoch the pod carries: a later Hub claimed it (C96)"
+      reason: Forbidden
+    - expression: |-
+        request.operation != 'UPDATE' || (
+          object.spec == oldObject.spec &&
+          has(object.metadata.labels) == has(oldObject.metadata.labels) &&
+          (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels) &&
+          has(oldObject.metadata.annotations) &&
+          object.metadata.annotations.all(k, k == 'openseat.io/epoch' || k == 'openseat.io/claim' ||
+            (k in oldObject.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k])) &&
+          oldObject.metadata.annotations.all(k, k == 'openseat.io/epoch' || k == 'openseat.io/claim' ||
+            k in object.metadata.annotations))
+      message: "the Hub's account may change a pod's epoch and claim annotations and nothing else of it (C96)"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $full }}-epoch-fence
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $full }}-epoch-fence
+  validationActions: ["Deny"]
+  paramRef:
+    name: {{ $name }}
+    namespace: {{ $c.namespace }}
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $c.namespace }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $full }}-epoch-floor-guard
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["configmaps"]
+  matchConditions:
+    - name: the-floor
+      expression: "request.name == '{{ $name }}'"
+  validations:
+    - expression: |-
+        (has(object.data) && has(oldObject.data) && object.data == oldObject.data) ||
+        (request.userInfo.username == '{{ $hub }}' && has(object.data) && has(oldObject.data) &&
+          'floor' in object.data && 'floor' in oldObject.data &&
+          object.data['floor'].matches('^[0-9]{1,18}$') && oldObject.data['floor'].matches('^[0-9]{1,18}$') &&
+          int(object.data['floor']) >= int(oldObject.data['floor']))
+      message: "the openseat epoch floor is changed by the Hub's account only, and only raised (C96)"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $full }}-epoch-floor-guard
+  labels:
+    {{- include "openseat.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $full }}-epoch-floor-guard
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $c.namespace }}
+{{- end }}

@@ -1517,18 +1517,29 @@ fn check_hub_lock(out: &mut String, config: &HubConfig, problems: &mut u32) {
         return;
     }
     let layout = config::layout(config);
-    let sqlite = config.database.kind == openseat_types::config::DatabaseKind::Sqlite;
     let outside = config.kubernetes_outside();
-    let mode = crate::hub_lock::mode_for(outside, sqlite);
+    let (scope, mode) = crate::hub_lock::scope_for(outside, &config.database);
     let _ = writeln!(
         out,
         "  hub.lock: {} on the shared volume, taken {} by the Hub at its start and \
          confirmed every 5 s; changes to the installation wait for it (C89)",
-        crate::hub_lock::Scope::Installation
-            .file(layout.data_dir())
-            .display(),
+        scope.file(layout.data_dir()).display(),
         mode.as_str()
     );
+    if let crate::hub_lock::Scope::Copy(id) = &scope {
+        let _ = writeln!(
+            out,
+            "  the Hubs that name the database as this one does (copy `{id}`: {} port {}, \
+             `{}`, schema `{}`) share that file: they are the members of one copy of the state. \
+             A Hub that names the database otherwise, one on SQLite, a member inside the \
+             cluster and a Hub on a restored copy are refused while a member of this copy \
+             runs; so are this copy's members while one of those runs (6.4-J, C96)",
+            config.database.host.as_deref().unwrap_or("?"),
+            config.database.port,
+            config.database.name,
+            config.database.schema
+        );
+    }
     if !outside {
         return;
     }

@@ -1011,6 +1011,15 @@ impl Backend for KubernetesBackend {
         error
     }
     async fn establish(&self) -> Result<Capabilities> {
+        // The fence at the API (6.4-J, C96 (3)): every pod the probes make
+        // carries this process's epoch, so it is computed first. A cluster
+        // that cannot say the floor now leaves the probes to be refused
+        // for it, and the next establishment tries again.
+        if self.remote.cluster().fence_on()
+            && let Err(e) = self.remote.epoch().await
+        {
+            tracing::warn!("the epoch of this Hub cannot be computed yet: {e}");
+        }
         if let Some(examiner) = &self.examiner {
             // C46: the admission rules always, the probe pods unless a
             // record was taken.

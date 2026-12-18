@@ -813,13 +813,22 @@ async fn remote_parts(
         // C89: the API's changes, `env` and `stop` wait for `hub.lock`;
         // C96 (2): an exclusive lock stands down on `agent.epoch_lower`.
         fence: hub_lock.map(|lock| lock.fence().clone()),
-        stand_down: hub_lock.is_some_and(|lock| lock.mode() == crate::hub_lock::Mode::Exclusive),
+        // 6.4-J: the members of a database outside the cluster stand down
+        // too: they are the Hubs a stale copy of it may overtake, and the
+        // database fences only the members that share it.
+        stand_down: hub_lock.is_some_and(|lock| {
+            lock.mode() == crate::hub_lock::Mode::Exclusive
+                || matches!(lock.scope(), crate::hub_lock::Scope::Copy(_))
+        }),
+        // C96 (3): only the first of a copy raises the epoch floor.
+        alone: hub_lock.is_some_and(crate::hub_lock::HubLock::alone),
     }))
 }
 
-/// Takes `hub.lock` for a Hub with a `kubernetes` backend (stage 6, C89):
-/// exclusive outside the cluster and on SQLite, shared for the members
-/// of a PostgreSQL database inside it. Its gate is the one every call on
+/// Takes `hub.lock` for a Hub with a `kubernetes` backend (stage 6, C89,
+/// 6.4-J): exclusive on SQLite; shared for the members of a PostgreSQL
+/// database, in the installation's scope inside the cluster and in the
+/// scope of their copy outside it ([`crate::hub_lock::scope_for`]). Its gate is the one every call on
 /// the data directory asks. `None` for a Hub of the other kinds alone. A
 /// lock found lost later ends the process.
 pub fn take_hub_lock(
@@ -827,18 +836,17 @@ pub fn take_hub_lock(
     layout: &Layout,
     on_lost: crate::hub_lock::OnLost,
 ) -> Result<Option<Arc<crate::hub_lock::HubLock>>, String> {
-    use crate::hub_lock::{HubLock, Scope, mode_for};
+    use crate::hub_lock::{HubLock, scope_for};
     if !kinds::entries(config)
         .into_iter()
         .any(kinds::runs_elsewhere)
     {
         return Ok(None);
     }
-    let sqlite = config.database.kind == openseat_types::config::DatabaseKind::Sqlite;
-    let mode = mode_for(config.kubernetes_outside(), sqlite);
+    let (scope, mode) = scope_for(config.kubernetes_outside(), &config.database);
     let lock = HubLock::take(
         layout.data_dir(),
-        &Scope::Installation,
+        &scope,
         mode,
         &crate::database::holder("hub"),
         on_lost,
@@ -847,6 +855,7 @@ pub fn take_hub_lock(
     tracing::info!(
         lock = %lock.path().display(),
         mode = lock.mode().as_str(),
+        alone = lock.alone(),
         "hub.lock is held and confirmed every 5 s (C89)"
     );
     Ok(Some(Arc::new(lock)))

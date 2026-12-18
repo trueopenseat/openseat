@@ -487,6 +487,28 @@ pub struct OutsideSeen {
     pub credential: Option<Result<super::kubeconfig::CredentialSeen, String>>,
 }
 
+/// What `check` found of the fence at the API (6.4-J, C96 (3)): the floor
+/// and what dry-run creates of a pod with other epochs were answered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FenceSeen {
+    /// The floor's ConfigMap (the entry's `epoch_floor`).
+    pub config_map: String,
+    /// The floor it holds, or why it could not be read.
+    pub floor: Result<i64, String>,
+    /// The epoch this process stamps, once known.
+    pub epoch: Option<i64>,
+    /// A pod one below the floor; `None` where the floor is 0 or unread.
+    pub below: Option<DryRun>,
+    /// A pod with no epoch.
+    pub missing: Option<DryRun>,
+    /// A pod with the greater of the floor and the clock: what a Hub
+    /// started now would stamp.
+    pub own: Option<DryRun>,
+    /// The policies and bindings of the chart, each by name where the
+    /// floor's name gives it: `Ok` is found and as it must be.
+    pub objects: Vec<(String, Result<(), String>)>,
+}
+
 /// The content namespace's own object, as far as the Hub may read it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NamespaceSeen {
@@ -537,6 +559,13 @@ pub trait Facts: Send + Sync + 'static {
     /// For a Hub outside the cluster, what `check` asks of the API beside
     /// (C84); `None` for a Hub in the cluster, and for a stand-in.
     fn outside(&self) -> BoxFuture<'_, Option<OutsideSeen>> {
+        Box::pin(async { None })
+    }
+    /// The fence at the API (6.4-J, C96 (3)), for `check`: `good` is a pod
+    /// that breaks no rule. `None` where the entry has no `epoch_floor`,
+    /// and for a stand-in.
+    fn fence<'a>(&'a self, good: &'a Value) -> BoxFuture<'a, Option<FenceSeen>> {
+        let _ = good;
         Box::pin(async { None })
     }
     /// The content namespace's own object, for its labels and
@@ -3963,6 +3992,80 @@ impl Facts for KubeFacts {
                 token_end,
                 clock,
                 credential,
+            })
+        })
+    }
+
+    fn fence<'a>(&'a self, good: &'a Value) -> BoxFuture<'a, Option<FenceSeen>> {
+        Box::pin(async move {
+            let name = self.settings.epoch_floor.clone()?;
+            let floor = match self.client.get_floor(&name).await {
+                Ok(map) => super::fence::floor_of(&map),
+                Err(e) => Err(e.to_string()),
+            };
+            let try_with = |epoch: Option<i64>| async move {
+                match self.client.dry_run_as(good, epoch).await {
+                    Ok(admitted) => DryRun::Admitted(admitted),
+                    Err(ApiError::Refused {
+                        refusal: Refusal::Forbidden | Refusal::Invalid,
+                        message,
+                        ..
+                    }) => DryRun::Refused(message),
+                    Err(e) => DryRun::Unknown(e.to_string()),
+                }
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+            let (mut below, mut missing, mut own) = (None, None, None);
+            if let Ok(floor) = &floor {
+                if *floor >= 1 {
+                    below = Some(try_with(Some(*floor - 1)).await);
+                }
+                missing = Some(try_with(None).await);
+                own = Some(try_with(Some(now.max(*floor))).await);
+            }
+            // The chart's objects, by the names the floor's name gives
+            // (`<fullname>-epoch-floor`): what a custom name hides is not
+            // looked for.
+            let mut objects = Vec::new();
+            if let Some(full) = name.strip_suffix("-epoch-floor") {
+                for (what, kind, object) in [
+                    ("policy", "validatingadmissionpolicies", "epoch-fence"),
+                    (
+                        "binding",
+                        "validatingadmissionpolicybindings",
+                        "epoch-fence",
+                    ),
+                    (
+                        "floor guard policy",
+                        "validatingadmissionpolicies",
+                        "epoch-floor-guard",
+                    ),
+                    (
+                        "floor guard binding",
+                        "validatingadmissionpolicybindings",
+                        "epoch-floor-guard",
+                    ),
+                ] {
+                    let object_name = format!("{full}-{object}");
+                    let target =
+                        format!("/apis/admissionregistration.k8s.io/v1/{kind}/{object_name}");
+                    let seen = match self.client.get_object(&target).await {
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    objects.push((format!("{what} `{object_name}`"), seen));
+                }
+            }
+            Some(FenceSeen {
+                config_map: name,
+                floor,
+                epoch: self.client.epoch_cell().get(),
+                below,
+                missing,
+                own,
+                objects,
             })
         })
     }

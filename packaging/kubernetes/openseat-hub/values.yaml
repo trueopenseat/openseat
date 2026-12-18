@@ -234,6 +234,26 @@ content:
 # token`, docs/kubernetes.md, "A Hub outside the cluster"). Print the
 # values from the Hub's own configuration with `openseat-hub kubernetes
 # outside-values`.
+# The fence at the cluster's API (stage 6, piece 6.4-J, design C96 (3)): a
+# ConfigMap in the content namespace that holds an epoch floor, and a
+# ValidatingAdmissionPolicy that refuses the Hub's account a pod whose
+# epoch (the annotation `openseat.io/epoch` the Hub sets) is below it, an
+# update that lowers a pod's epoch, and an update of a pod that changes
+# more than the two annotations of a claim. The Hub's account may also
+# change the floor, and only raise it; no other account may change it
+# (the policy `<fullname>-epoch-floor-guard`). It is what lets several Hubs
+# outside the cluster share one PostgreSQL database while a Hub on a stale
+# copy of it is refused by the cluster (docs/kubernetes.md, "Several Hubs
+# outside the cluster"). Needed for a Hub outside on PostgreSQL; the Hub's
+# entry names the ConfigMap in `epoch_floor`. It adds `patch` on pods and on
+# this one ConfigMap to the Hub's rights, and needs Kubernetes 1.30 or
+# later (ValidatingAdmissionPolicy with parameters is stable there).
+epochFence:
+  enabled: false
+  # The ConfigMap's name; empty is `<fullname>-epoch-floor`. The Hub's
+  # `epoch_floor` must be this name.
+  configMapName: ""
+
 outside:
   enabled: false
   # How the Hub reaches the agents. `direct`: the Hub dials the pod's

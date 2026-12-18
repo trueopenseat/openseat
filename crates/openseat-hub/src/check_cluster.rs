@@ -236,6 +236,7 @@ pub async fn parts(
         // `check` holds no lock and changes nothing (C112).
         fence: None,
         stand_down: false,
+        alone: false,
     }))
 }
 

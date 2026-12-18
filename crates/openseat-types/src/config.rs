@@ -1107,6 +1107,16 @@ pub struct BackendConfig {
     /// the name service) cannot be made without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_service: Option<String>,
+    /// The name of the ConfigMap in the content namespace that holds the
+    /// epoch floor of the fence at the API (stage 6, piece 6.4-J, C96
+    /// (3)): the chart's `<fullname>-epoch-floor`. With it, every pod the
+    /// Hub makes carries its epoch, a Hub that starts alone in its copy of
+    /// the state raises the floor to its own epoch, every delete claims
+    /// the pod first, and the API refuses a Hub whose epoch is below the
+    /// floor. Required of a Hub outside the cluster on PostgreSQL, whose
+    /// members several Hubs may be; optional elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_floor: Option<String>,
     /// A Hub outside the cluster only (stage 6, §10.2, C85, piece 6.4-E):
     /// how the Hub reaches the agents. `direct` (the default): it dials the
     /// pod's address, which the operator's network routes to its host.
@@ -1283,6 +1293,18 @@ pub fn parse_api_server(text: &str) -> Result<(String, u16), String> {
     Ok((host, port))
 }
 
+/// Whether `name` is a Kubernetes object name of the DNS-subdomain form.
+fn is_dns_subdomain(name: &str) -> bool {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    !name.is_empty()
+        && name.len() <= 253
+        && edge(name.chars().next())
+        && edge(name.chars().last())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+}
+
 /// Whether `path` is a file under the keys directory as written: relative,
 /// not empty, and with no `..`.
 fn under_keys_dir(path: &Path) -> bool {
@@ -1348,6 +1370,7 @@ impl BackendConfig {
             api_kubeconfig: None,
             api_context: None,
             name_service: None,
+            epoch_floor: None,
             agent_route: None,
             relay_address: None,
             relay_connect_timeout: None,
@@ -1452,6 +1475,7 @@ impl BackendConfig {
             ("api_kubeconfig", self.api_kubeconfig.is_some()),
             ("api_context", self.api_context.is_some()),
             ("name_service", self.name_service.is_some()),
+            ("epoch_floor", self.epoch_floor.is_some()),
             ("agent_route", self.agent_route.is_some()),
             ("relay_address", self.relay_address.is_some()),
             (
@@ -4677,6 +4701,26 @@ impl HubConfig {
                 "must be set (or `api_kubeconfig`) on every `kubernetes` backend of this Hub or on none: a Hub runs inside the cluster or outside it",
             )?;
         }
+        // Several Hubs outside the cluster may be members of one PostgreSQL
+        // database (6.4-J, C98): then the API must fence them from a Hub on
+        // a stale copy of it (C96 (3)), which needs the floor's ConfigMap.
+        if api_outside == Some(true) && self.database.kind == DatabaseKind::Postgres {
+            for backend in self
+                .backends
+                .iter()
+                .filter(|b| b.kind == BackendKind::Kubernetes)
+            {
+                ensure(
+                    backend.epoch_floor.is_some(),
+                    &format!("backends[{}].epoch_floor", backend.name),
+                    "is required of a Hub outside the cluster on PostgreSQL, which may be one of \
+                     several members: the name of the ConfigMap of the chart's epoch fence, \
+                     `<release>-openseat-hub-epoch-floor` (`openseat-hub kubernetes \
+                     outside-values` prints it); see the Kubernetes guide, \"Several Hubs \
+                     outside the cluster\"",
+                )?;
+            }
+        }
         // A Hub outside the cluster serves `kubernetes` entries only (stage
         // 6, C88, Q116): the helper of the host kinds runs as root on the
         // data directory, which the export for the Hub's host, root-squashed,
@@ -4705,6 +4749,14 @@ impl HubConfig {
     /// directory.
     fn validate_kubernetes_api(backend: &BackendConfig, key: &str) -> Check {
         Self::validate_kubernetes_route(backend, key)?;
+        if let Some(name) = &backend.epoch_floor {
+            ensure(
+                is_dns_subdomain(name),
+                &format!("{key}.epoch_floor"),
+                "must be the name of a ConfigMap: lower-case letters, digits, `-` and `.`, \
+                 beginning and ending with a letter or digit, at most 253 characters",
+            )?;
+        }
         if let Some(service) = &backend.name_service {
             ensure(
                 backend.api_outside(),
@@ -5391,6 +5443,7 @@ static FALLBACK_BACKEND: BackendConfig = BackendConfig {
     api_kubeconfig: None,
     api_context: None,
     name_service: None,
+    epoch_floor: None,
     agent_route: None,
     relay_address: None,
     relay_connect_timeout: None,
