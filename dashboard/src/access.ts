@@ -2,8 +2,10 @@
 // and groups a role. Shown to the owner, who alone changes it, by a strong
 // review (design §5): the Hub's page lists each rule given, replaced or lost,
 // each person by name and kind, and asks for the password and the name of the
-// space typed. The review replaces the whole list, so each button here sends
-// the list as it would be.
+// space typed. The review replaces the whole list, so each button reads the
+// list again from the Hub when it is clicked, applies the one action that was
+// clicked to it, and sends the list as it would be: a rule another person gave
+// since the tab was shown is not taken away by it.
 
 interface AccessRuleData {
   principal_kind: string;
@@ -16,6 +18,10 @@ interface AccessData {
   rules: AccessRuleData[];
   revision: number;
 }
+
+// What one click does to the access as the Hub holds it just then.
+type AccessEdit = (data: AccessData) => { visibility: string; rules: AccessRuleData[] };
+type Ask = (edit: AccessEdit) => void;
 
 const VISIBILITIES: [string, string, string][] = [
   ["private", "Private", "Only the owner and the people and groups below open it."],
@@ -42,8 +48,16 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     if (stale(mine)) {
       return;
     }
-    const ask = (visibility: string, rules: AccessRuleData[]): void => {
-      void reviewChange(name, { kind: "access", visibility, rules }, at, message);
+    const ask: Ask = (edit) => {
+      void (async () => {
+        try {
+          const fresh = await call<AccessData>("/api/v1/spaces/" + encodeURIComponent(name) + "/access");
+          const next = edit(fresh);
+          await reviewChange(name, { kind: "access", visibility: next.visibility, rules: next.rules }, at, message);
+        } catch (e) {
+          mount(message, failed(e));
+        }
+      })();
     };
     mount(
       holder,
@@ -60,7 +74,7 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
         { class: "actions" },
         ...VISIBILITIES.filter(([key]) => key !== data.visibility).map(([key, label]) =>
           on(h("button", { type: "button", "aria-label": "Review making the space " + label }, "Make it " + label.toLowerCase()), {
-            click: () => ask(key, data.rules),
+            click: () => ask((now) => ({ visibility: key, rules: now.rules })),
           }),
         ),
       ),
@@ -73,10 +87,10 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
               bdi(rule.principal),
               words(rule.principal_kind),
               words(rule.role),
-              ruleActions(rule, data, ask),
+              ruleActions(rule, ask),
             ]),
           ),
-      ruleForm(data, ask, message),
+      ruleForm(ask, message),
     );
   } catch (e) {
     if (!stale(mine)) {
@@ -91,27 +105,24 @@ function sameRule(a: AccessRuleData, b: AccessRuleData): boolean {
 
 // The buttons of one rule: another role for the same person or group, or the
 // rule taken away.
-function ruleActions(rule: AccessRuleData, data: AccessData, ask: (visibility: string, rules: AccessRuleData[]) => void): HTMLElement {
+function ruleActions(rule: AccessRuleData, ask: Ask): HTMLElement {
   const label = visible(cut(rule.principal, 60));
   const buttons: Kid[] = ["viewer", "collaborator"]
     .filter((role) => role !== rule.role)
     .map((role) =>
       on(h("button", { type: "button", "aria-label": "Review making " + label + " a " + role }, "Make " + role), {
         click: () => {
-          ask(
-            data.visibility,
-            data.rules.map((r) => (sameRule(r, rule) ? { principal_kind: r.principal_kind, principal: r.principal, role } : r)),
-          );
+          ask((now) => ({
+            visibility: now.visibility,
+            rules: now.rules.map((r) => (sameRule(r, rule) ? { principal_kind: r.principal_kind, principal: r.principal, role } : r)),
+          }));
         },
       }),
     );
   buttons.push(
     on(h("button", { type: "button", "aria-label": "Review taking away the rule of " + label }, "Take away"), {
       click: () => {
-        ask(
-          data.visibility,
-          data.rules.filter((r) => !sameRule(r, rule)),
-        );
+        ask((now) => ({ visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) }));
       },
     }),
   );
@@ -120,7 +131,7 @@ function ruleActions(rule: AccessRuleData, data: AccessData, ask: (visibility: s
 
 // The form that gives a user or a group a role. A person or group that has a
 // rule already gets the new role in its place.
-function ruleForm(data: AccessData, ask: (visibility: string, rules: AccessRuleData[]) => void, message: HTMLElement): HTMLElement {
+function ruleForm(ask: Ask, message: HTMLElement): HTMLElement {
   const who = h("input", { type: "text", id: "access-who", placeholder: "bob", "aria-label": "User or group name" });
   const group = h("input", { type: "checkbox", id: "access-group" });
   const give = (role: string): void => {
@@ -134,7 +145,7 @@ function ruleForm(data: AccessData, ask: (visibility: string, rules: AccessRuleD
       principal,
       role,
     };
-    ask(data.visibility, [...data.rules.filter((r) => !sameRule(r, rule)), rule]);
+    ask((now) => ({ visibility: now.visibility, rules: [...now.rules.filter((r) => !sameRule(r, rule)), rule] }));
   };
   return h(
     "details",

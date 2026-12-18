@@ -1750,18 +1750,54 @@ fn the_dashboard_changes_settings_secrets_access_integrations_and_rolls_back_by_
         "{review}"
     );
     assert!(!review.contains(SECRET_VALUE), "{review}");
+    // A password manager is asked to leave both fields alone.
+    let fields = seen["secret_fields"].as_array().unwrap();
+    assert_eq!(fields[0]["autocomplete"], "off", "{seen}");
+    assert_eq!(fields[1]["autocomplete"], "new-password", "{seen}");
+    for field in fields {
+        assert_eq!(field["onep"], true, "{seen}");
+        assert_eq!(field["lp"], "true", "{seen}");
+    }
     let leaks = &seen["secret_leaks"];
     for place in ["page", "session", "local", "url"] {
         assert_eq!(leaks[place], false, "{place}: {seen}");
     }
     assert!(!text("secrets_after").contains(SECRET_VALUE), "{seen}");
+    // Nor is it in the HTML of the Hub's page of the review, nor of the one
+    // that waits unagreed; and the row the Hub keeps for that one holds it
+    // sealed, not as typed.
+    for key in [
+        "secret_review_html",
+        "unsent_review_html",
+        "unsent_review_text",
+    ] {
+        assert!(!text(key).contains(SECRET_VALUE), "{key}");
+    }
+    assert!(text("unsent_review_text").contains("UNSENT_KEY"), "{seen}");
+    let row = hub.runtime.block_on(async {
+        use openseat_store::repo::ReviewRepo;
+        hub.app
+            .store
+            .review(&text("unsent_review_id"))
+            .await
+            .unwrap()
+            .expect("the review waits")
+    });
+    assert!(row.used_at.is_none() && row.outcome.is_none());
+    assert!(row.changes.contains("UNSENT_KEY"), "{}", row.changes);
+    assert!(
+        !row.changes.contains(SECRET_VALUE),
+        "the review row holds the value as typed"
+    );
+    assert!(row.changes.contains("sealed"), "{}", row.changes);
     let carriers = seen["posts"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|p| p["body"].as_str().unwrap().contains(SECRET_VALUE))
         .count();
-    assert_eq!(carriers, 1, "{}", seen["posts"]);
+    // The call of each of the two reviews, and no other.
+    assert_eq!(carriers, 2, "{}", seen["posts"]);
     assert!(
         text("secret_delete_review").contains("API_KEY")
             && !text("secret_delete_review").contains("Type your password again"),

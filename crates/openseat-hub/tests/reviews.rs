@@ -3018,6 +3018,16 @@ fn a_notification_cleared_and_set_again_between_the_check_and_the_clearing_is_no
 /// serving; a third built on no backend, which cannot be activated. Answers
 /// the ids of the three.
 fn kept_versions(w: &World) -> [openseat_types::id::VersionId; 3] {
+    kept_versions_with(w, json!({}), json!({}))
+}
+
+/// As `kept_versions`, with the settings the first version was deployed with
+/// and the settings the space has now (as the JSON of `SpaceSettings`).
+fn kept_versions_with(
+    w: &World,
+    of_version: Value,
+    of_space: Value,
+) -> [openseat_types::id::VersionId; 3] {
     use openseat_store::conformance::{bundle, version};
     use openseat_store::repo::{BackendRepo, DeploymentRepo, SpaceRepo};
     w.hub.runtime.block_on(async {
@@ -3030,13 +3040,20 @@ fn kept_versions(w: &World) -> [openseat_types::id::VersionId; 3] {
         let bundle = bundle(&space, &"a".repeat(64));
         store.insert_bundle(&bundle).await.unwrap();
         let mut ids = Vec::new();
-        for backend in [Some("testing"), Some("testing"), None] {
+        for (n, backend) in [Some("testing"), Some("testing"), None]
+            .into_iter()
+            .enumerate()
+        {
             let mut made = version(&bundle);
             made.backend = backend.map(str::to_owned);
+            if n == 0 {
+                made.settings = serde_json::from_value(of_version.clone()).expect("settings");
+            }
             store.insert_version(&made).await.unwrap();
             ids.push(made.id);
         }
         space.active_version_id = Some(ids[1]);
+        space.settings = serde_json::from_value(of_space.clone()).expect("settings");
         store.update_space(&space).await.unwrap();
         store
             .record_space_backend(space.id, "testing")
@@ -3069,13 +3086,41 @@ fn a_rollback_is_a_review_of_the_first_strength_by_itself_in_words() {
     let done = agree(&w.hub, &w.alice.cookie, &id);
     assert_eq!(done.status, 303, "{}", done.text());
     assert_eq!(w.review(&id).json()["state"], "begun");
-    let changes = w.hub.api(
-        "GET",
-        "/api/v1/spaces/report/deployments",
-        Some(&w.alice.token),
-        None,
+    // The deployer was given a rollback of the space, to version 1 by its id
+    // (it has no environment here, so it ends as a failed change; what a
+    // rollback makes is the deployer's own tests').
+    let changes = rollbacks_of(&w);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(
+        changes[0].user_id,
+        w.hub.runtime.block_on(async {
+            use openseat_store::repo::UserRepo;
+            w.hub
+                .app
+                .store
+                .user_by_name("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .id
+        })
     );
-    assert_eq!(changes.status, 200, "{}", changes.text());
+}
+
+/// The changes of the space `report` that are rollbacks.
+fn rollbacks_of(w: &World) -> Vec<openseat_store::model::Change> {
+    use openseat_store::repo::{DeploymentRepo, SpaceRepo};
+    w.hub.runtime.block_on(async {
+        let store = &w.hub.app.store;
+        let space = store.space_by_name("report").await.unwrap().unwrap();
+        store
+            .list_changes(space.id, None, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.kind == openseat_store::model::ChangeKind::Rollback)
+            .collect()
+    })
 }
 
 #[test]
@@ -3157,4 +3202,137 @@ fn a_rollback_whose_versions_moved_since_is_refused_and_makes_nothing() {
     let review = w.review(&id).json();
     assert_eq!(review["state"], "failed");
     assert_eq!(review["error"], "review.object_changed");
+}
+
+#[test]
+fn a_rollback_names_each_setting_it_changes_and_what_it_keeps() {
+    let w = world();
+    kept_versions_with(
+        &w,
+        json!({ "capacity": { "max_instances": 2 } }),
+        json!({ "capacity": { "max_instances": 4 } }),
+    );
+    let restored = w.prepare(json!([{ "kind": "rollback", "version": 1 }]));
+    assert_eq!(restored.status, 201, "{}", restored.text());
+    assert_eq!(
+        restored.json()["strength"],
+        "confirm",
+        "{}",
+        restored.text()
+    );
+    let id = restored.json()["id"].as_str().unwrap().to_owned();
+    let page = w.page(&id).text();
+    assert!(
+        page.contains("The setting capacity.max_instances changes from 4 to 2."),
+        "{page}"
+    );
+    assert!(!page.contains("keeps the settings it has now"), "{page}");
+    assert!(!page.contains("Git source"), "{page}");
+    let kept = w.prepared(json!([{ "kind": "rollback", "version": 1, "keep_settings": true }]));
+    let page = w.page(&kept).text();
+    assert!(page.contains("keeps the settings it has now"), "{page}");
+    assert!(!page.contains("max_instances"), "{page}");
+}
+
+#[test]
+fn a_rollback_that_restores_a_strong_key_is_strong_and_names_the_key() {
+    let w = world();
+    kept_versions_with(
+        &w,
+        json!({ "launch": { "env": { "GREETING": "one" } } }),
+        json!({}),
+    );
+    let reply = w.prepare(json!([{ "kind": "rollback", "version": 1 }]));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    assert_eq!(reply.json()["strength"], "strong", "{}", reply.text());
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    let page = w.page(&id).text();
+    assert!(
+        page.contains("The setting launch.env.GREETING changes from the default to one."),
+        "{page}"
+    );
+    assert!(page.contains("name=\"password\""), "{page}");
+    // The button alone does not make it.
+    let bare = agree_bare(&w.hub, &w.alice.cookie, &id);
+    assert_ne!(bare.status, 303, "{}", bare.text());
+    assert!(rollbacks_of(&w).is_empty());
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 303, "{}", done.text());
+    assert_eq!(rollbacks_of(&w).len(), 1);
+    // Keeping the settings leaves the key where it is: the first strength.
+    let kept = w.prepare(json!([{ "kind": "rollback", "version": 1, "keep_settings": true }]));
+    assert_eq!(kept.json()["strength"], "confirm", "{}", kept.text());
+}
+
+#[test]
+fn a_rollback_by_a_collaborator_demoted_before_the_agreement_is_refused() {
+    let w = world();
+    kept_versions(&w);
+    let bob = w.hub.person("bob", "publisher");
+    let space = w.hub.runtime.block_on(async {
+        use openseat_store::repo::SpaceRepo;
+        w.hub
+            .app
+            .store
+            .space_by_name("report")
+            .await
+            .unwrap()
+            .unwrap()
+            .id
+    });
+    w.hub
+        .grant_user(space, "bob", openseat_store::model::SpaceRole::Collaborator);
+    let bob_token = token_of(&w.hub, &bob.cookie);
+    let body = json!({
+        "space": "report", "changes": [{ "kind": "rollback", "version": 1 }], "return_to": "/"
+    });
+    let reply = call(&w.hub, "POST", "/api/v1/reviews", &bob_token, Some(&body));
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    let id = reply.json()["id"].as_str().unwrap().to_owned();
+    // Demoted to viewer before the button.
+    w.hub
+        .grant_user(space, "bob", openseat_store::model::SpaceRole::Viewer);
+    let done = agree(&w.hub, &bob.cookie, &id);
+    assert_eq!(done.status, 403, "{}", done.text());
+    assert!(rollbacks_of(&w).is_empty());
+    assert_eq!(w.review(&id).json()["state"], "failed");
+}
+
+#[test]
+fn a_rollback_is_refused_when_another_change_of_the_space_is_not_over() {
+    let w = world();
+    kept_versions(&w);
+    let id = w.prepared(json!([{ "kind": "rollback", "version": 1 }]));
+    w.hub.runtime.block_on(async {
+        use openseat_store::model::{ChangeKind, ChangeState};
+        use openseat_store::repo::{DeploymentRepo, SpaceRepo, UserRepo};
+        let store = &w.hub.app.store;
+        let space = store.space_by_name("report").await.unwrap().unwrap();
+        let alice = store.user_by_name("alice").await.unwrap().unwrap();
+        let mut pending = openseat_store::conformance::change(&space, &alice, ChangeKind::Restart);
+        pending.state = ChangeState::Pending;
+        store.insert_change(&pending).await.unwrap();
+    });
+    let done = agree(&w.hub, &w.alice.cookie, &id);
+    assert_eq!(done.status, 409, "{}", done.text());
+    let review = w.review(&id).json();
+    assert_eq!(review["state"], "failed");
+    assert_eq!(review["error"], "review.object_changed");
+    assert!(rollbacks_of(&w).is_empty());
+}
+
+#[test]
+fn the_dashboards_token_may_not_activate_a_version_itself() {
+    let w = world();
+    kept_versions(&w);
+    let reply = call(
+        &w.hub,
+        "POST",
+        "/api/v1/spaces/report/versions/1/activate",
+        &w.token,
+        Some(&json!({})),
+    );
+    assert_eq!(reply.status, 403, "{}", reply.text());
+    assert_eq!(code_of(&reply), "auth.review_required");
+    assert!(rollbacks_of(&w).is_empty());
 }

@@ -27,6 +27,32 @@ pub async fn list(
     )?))
 }
 
+/// A rollback as a review showed it: the version by its id and the one that
+/// serves as the review gave it, by the same rules as [`activate`], with the
+/// role and the token's reach asked of the person now.
+pub async fn activate_shown(
+    app: &Arc<App>,
+    caller: &Caller,
+    name: &str,
+    version: openseat_types::id::VersionId,
+    serving: Option<openseat_types::id::VersionId>,
+    keep_settings: bool,
+) -> ApiResult<Response> {
+    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
+    let change = app
+        .deployer
+        .activate_version_shown(
+            granted.space.id,
+            caller.user_id(),
+            version,
+            serving,
+            keep_settings,
+        )
+        .await?;
+    app.space_changed(&granted.space);
+    Ok(accepted(&change_out(app, change, &granted.space.name)))
+}
+
 pub async fn activate(
     State(app): State<Arc<App>>,
     caller: Caller,

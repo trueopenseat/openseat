@@ -53,7 +53,6 @@ use openseat_types::api::secrets::PutSecret;
 use openseat_types::api::sources::SetSource;
 use openseat_types::api::spaces::UpdateSpace;
 use openseat_types::api::tokens::Needed;
-use openseat_types::api::versions::ActivateVersion;
 use openseat_types::api::{PrincipalKind, ServerRole};
 use openseat_types::id::SpaceName;
 use openseat_types::project::Visibility;
@@ -150,6 +149,25 @@ pub enum Stored {
         #[serde(default)]
         was_id: Option<String>,
         keep_settings: bool,
+        /// The settings that change when the version's own come back
+        /// (none when the space keeps its own), old to new. The schedule
+        /// is not among them: it has its own words.
+        #[serde(default)]
+        shown: Vec<Shown>,
+        /// What the schedule becomes, when the version's settings come back
+        /// and it differs.
+        #[serde(default)]
+        schedule: Option<ScheduleMove>,
+        /// The kind of the space.
+        #[serde(default)]
+        space: RollbackSpace,
+        /// A document of that version has no kept output: it is rendered
+        /// first, as a deployment would.
+        #[serde(default)]
+        renders: bool,
+        /// The space follows its Git source now: following stops.
+        #[serde(default)]
+        following: bool,
     },
     SecretSet {
         name: String,
@@ -501,6 +519,27 @@ fn schedule_facts(
     }))
 }
 
+/// The schedule a rollback changes: the one the space has now and the one the
+/// version's settings hold, either of them none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleMove {
+    pub was: Option<ScheduleFacts>,
+    pub new: Option<ScheduleFacts>,
+}
+
+/// What a rollback does to a space, by its kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackSpace {
+    /// A service: its instances are replaced.
+    #[default]
+    Service,
+    /// A job: it runs the version's code from now on.
+    Job,
+    /// A document: a job that renders its page when it is deployed.
+    Document,
+}
+
 /// A user or group a review names, with the id the name stood for.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Noted {
@@ -678,6 +717,42 @@ fn settings_diff(current: &SpaceSettings, update: &UpdateSpace) -> Result<Vec<Di
     Ok(changes)
 }
 
+/// What the settings a version was deployed with change in the space when they
+/// replace its own: every key that differs, old to new, and the schedule when
+/// it differs (a job only).
+fn rollback_settings(
+    space: &openseat_store::model::Space,
+    target: &openseat_store::model::Version,
+) -> Result<(Vec<Shown>, Option<ScheduleMove>), Error> {
+    const SCHEDULE_KEYS: [&str; 3] = ["job.schedule", "job.timezone", "job.missed"];
+    let (before, after) = (leaves(&space.settings), leaves(&target.settings));
+    let mut keys: Vec<&String> = before.keys().chain(after.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    let mut shown = Vec::new();
+    for key in keys {
+        let (old, new) = (before.get(key), after.get(key));
+        if SCHEDULE_KEYS.contains(&key.as_str()) || (is_unset(old) && is_unset(new)) || old == new {
+            continue;
+        }
+        shown.push(Shown {
+            key: key.clone(),
+            old: shown_value(old),
+            new: shown_value(new),
+        });
+    }
+    let schedule = if space.kind == openseat_store::model::SpaceKind::Job {
+        let (was, new) = (
+            schedule_facts(&space.settings.job)?,
+            schedule_facts(&target.settings.job)?,
+        );
+        (was != new).then_some(ScheduleMove { was, new })
+    } else {
+        None
+    };
+    Ok((shown, schedule))
+}
+
 fn put_path(tree: &mut serde_json::Value, key: &str, value: serde_json::Value) {
     let mut node = tree;
     let parts: Vec<&str> = key.split('.').collect();
@@ -814,8 +889,20 @@ pub fn strength_of(stored: &[Stored]) -> Strength {
             Stored::SecretSet { .. } => Strength::Strong,
             Stored::SecretDelete { .. } => Strength::Confirm,
             // A rollback runs code the space has already run (a kept
-            // version): the first strength (design §7, "Versions").
-            Stored::Rollback { .. } => Strength::Confirm,
+            // version): the first strength (design §7, "Versions"), unless
+            // the settings that come back with it are strong.
+            // `launch.env`, the command or the network among the settings that
+            // come back is as strong as setting it (DB-30 (1)).
+            Stored::Rollback { shown, .. } => {
+                if shown
+                    .iter()
+                    .any(|s| key_strength(&s.key) != Ok(Strength::Confirm))
+                {
+                    Strength::Strong
+                } else {
+                    Strength::Confirm
+                }
+            }
             // A schedule starts runs of the code the space already has, at
             // times: the first strength (design §5).
             Stored::ScheduleSet { .. } | Stored::ScheduleClear { .. } => Strength::Confirm,
@@ -1489,12 +1576,36 @@ pub async fn create(
                 let now = versions
                     .iter()
                     .find(|v| Some(v.id) == space.active_version_id);
+                let (shown, schedule) = if *keep_settings {
+                    (Vec::new(), None)
+                } else {
+                    rollback_settings(&space, &target)?
+                };
+                let job = target.plan.job();
+                let renders = match job {
+                    Some(job) if job.run_on_deploy => {
+                        !app.deployer.has_kept_output(space.id, target.id).await?
+                    }
+                    _ => false,
+                };
+                let following = source_facts(&app, &space)
+                    .await?
+                    .is_some_and(|source| source.follow);
                 rollback = Some(Stored::Rollback {
                     version: *version,
                     version_id: target.id.to_string(),
                     was: now.and_then(|v| u32::try_from(v.number).ok()),
                     was_id: now.map(|v| v.id.to_string()),
                     keep_settings: *keep_settings,
+                    shown,
+                    schedule,
+                    space: match job {
+                        None => RollbackSpace::Service,
+                        Some(job) if job.run_on_deploy => RollbackSpace::Document,
+                        Some(_) => RollbackSpace::Job,
+                    },
+                    renders,
+                    following,
                 });
             }
             ReviewChange::ScheduleSet {
@@ -2683,6 +2794,83 @@ pub fn stored_of(row: &Row) -> Result<Vec<Stored>, Error> {
     })
 }
 
+/// The words of a rollback: what serves, what runs, which settings change and
+/// how, and what follows from it.
+#[allow(clippy::too_many_arguments)]
+fn rollback_words(
+    version: u32,
+    was: Option<u32>,
+    keep_settings: bool,
+    shown: &[Shown],
+    schedule: Option<&ScheduleMove>,
+    space: RollbackSpace,
+    renders: bool,
+    following: bool,
+) -> String {
+    let mut text = format!(
+        "The space goes back to version {version}{}.",
+        match was {
+            Some(was) => format!(", which serves instead of version {was}"),
+            None => String::new(),
+        }
+    );
+    text.push_str(match space {
+        RollbackSpace::Service => " The instances are replaced by those of that version.",
+        RollbackSpace::Job | RollbackSpace::Document => {
+            " The space runs the code of that version from now on; no instance is replaced."
+        }
+    });
+    match (space, renders) {
+        (RollbackSpace::Document, true) => text.push_str(
+            " The version has no kept output, so it is rendered once first, as a deployment \
+             would, and that output is served.",
+        ),
+        (RollbackSpace::Document | RollbackSpace::Job, false) => {
+            text.push_str(" Its most recent kept output, if it has one, is served again.");
+        }
+        _ => {}
+    }
+    if keep_settings {
+        text.push_str(" The space keeps the settings it has now.");
+    } else if shown.is_empty() && schedule.is_none() {
+        text.push_str(
+            " The settings the version was deployed with come back; they are the settings the \
+             space has now.",
+        );
+    } else {
+        text.push_str(
+            " The settings the version was deployed with come back, in place of the settings the \
+             space has now.",
+        );
+        for s in shown {
+            text.push_str(&format!(
+                " The setting {} changes from {} to {}.",
+                s.key, s.old, s.new
+            ));
+        }
+        if let Some(moved) = schedule {
+            text.push_str(&match (&moved.was, &moved.new) {
+                (Some(was), Some(new)) => format!(
+                    " The schedule changes from {} to {}.",
+                    schedule_text(was),
+                    schedule_text(new)
+                ),
+                (None, Some(new)) => {
+                    format!(" The schedule {} is given.", schedule_text(new))
+                }
+                (Some(was), None) => {
+                    format!(" The schedule {} is removed.", schedule_text(was))
+                }
+                (None, None) => String::new(),
+            });
+        }
+    }
+    if following {
+        text.push_str(" The space follows its Git source now; following stops.");
+    }
+    text
+}
+
 /// The words of each change, as plain text: the page escapes them.
 pub fn words(stored: &[Stored]) -> Vec<String> {
     let mut lines = Vec::new();
@@ -2766,21 +2954,21 @@ pub fn words(stored: &[Stored]) -> Vec<String> {
                 version,
                 was,
                 keep_settings,
+                shown,
+                schedule,
+                space,
+                renders,
+                following,
                 ..
-            } => lines.push(format!(
-                "The space goes back to version {version}{}. The instances are replaced by those \
-                 of that version. {} If the space follows its Git source, following stops. A \
-                 schedule the version's settings hold comes back with them.",
-                match was {
-                    Some(was) => format!(", which serves instead of version {was}"),
-                    None => String::new(),
-                },
-                if *keep_settings {
-                    "The space keeps the settings it has now."
-                } else {
-                    "The settings the version was deployed with come back, in place of the \
-                     settings the space has now."
-                }
+            } => lines.push(rollback_words(
+                *version,
+                *was,
+                *keep_settings,
+                shown,
+                schedule.as_ref(),
+                *space,
+                *renders,
+                *following,
             )),
             Stored::DeleteSpace => lines.push(
                 "The space is deleted, with its versions, its secrets, its data and its \
@@ -4064,17 +4252,37 @@ pub async fn perform(
             }
             // The deployer takes a rollback and makes it: it is begun.
             Stored::Rollback {
-                version,
+                version_id,
+                was_id,
                 keep_settings,
                 ..
-            } => super::versions::activate(
-                State(app.clone()),
-                caller(),
-                Path((row.space_name.clone(), version.to_string())),
-                Json(ActivateVersion { keep_settings }),
-            )
-            .await
-            .map_err(error_of),
+            } => {
+                // By id, and only if no change of the space is not over and
+                // the versions are as shown (checked under the space's gate).
+                let ids = version_id
+                    .parse::<openseat_types::id::VersionId>()
+                    .ok()
+                    .zip(match was_id {
+                        Some(id) => id.parse::<openseat_types::id::VersionId>().ok().map(Some),
+                        None => Some(None),
+                    });
+                match ids {
+                    Some((version, serving)) => super::versions::activate_shown(
+                        app,
+                        &caller(),
+                        &row.space_name,
+                        version,
+                        serving,
+                        keep_settings,
+                    )
+                    .await
+                    .map_err(error_of),
+                    None => Err(changed(&format!(
+                        "The versions of the space {}",
+                        visible(&row.space_name)
+                    ))),
+                }
+            }
             // Made by `perform_admin`, before the space is looked for.
             Stored::UserCreate { .. }
             | Stored::UserRole { .. }
@@ -4890,6 +5098,11 @@ mod tests {
                         was: Some(3),
                         was_id: Some("w".into()),
                         keep_settings: false,
+                        shown: Vec::new(),
+                        schedule: None,
+                        space: RollbackSpace::Service,
+                        renders: false,
+                        following: false,
                     },
                     "access" => Stored::Access {
                         visibility: Visibility::Private,
@@ -5091,6 +5304,11 @@ mod tests {
             was,
             was_id: None,
             keep_settings,
+            shown: Vec::new(),
+            schedule: None,
+            space: RollbackSpace::Service,
+            renders: false,
+            following: false,
         };
         let back = words(&[rollback(false, Some(5))]).join(" ");
         assert!(
@@ -5098,10 +5316,104 @@ mod tests {
             "{back}"
         );
         assert!(back.contains("deployed with come back"), "{back}");
+        assert!(back.contains("instances are replaced"), "{back}");
+        assert!(!back.contains("Git"), "{back}");
+        assert!(!back.contains("schedule"), "{back}");
         let kept = words(&[rollback(true, None)]).join(" ");
         assert!(kept.contains("keeps the settings it has now"), "{kept}");
         assert!(!kept.contains("instead of version"), "{kept}");
         assert_eq!(strength_of(&[rollback(false, None)]), Strength::Confirm);
+    }
+
+    #[test]
+    fn a_rollback_names_every_setting_and_the_schedule_it_changes_and_is_as_strong_as_they_are() {
+        let facts = |fields: &str| ScheduleFacts {
+            schedule: fields.into(),
+            timezone: "UTC".into(),
+            missed: Missed::Skip,
+        };
+        let rollback =
+            |keys: &[(&str, &str, &str)], schedule, space, renders, following| Stored::Rollback {
+                version: 1,
+                version_id: "v".into(),
+                was: Some(2),
+                was_id: None,
+                keep_settings: false,
+                shown: keys
+                    .iter()
+                    .map(|(key, old, new)| Shown {
+                        key: (*key).into(),
+                        old: (*old).into(),
+                        new: (*new).into(),
+                    })
+                    .collect(),
+                schedule,
+                space,
+                renders,
+                following,
+            };
+        let plain = rollback(
+            &[("capacity.max_instances", "2", "4")],
+            None,
+            RollbackSpace::Service,
+            false,
+            true,
+        );
+        let text = words(std::slice::from_ref(&plain)).join(" ");
+        assert!(
+            text.contains("The setting capacity.max_instances changes from 2 to 4."),
+            "{text}"
+        );
+        assert!(
+            text.contains("follows its Git source now; following stops"),
+            "{text}"
+        );
+        assert_eq!(strength_of(&[plain]), Strength::Confirm);
+        let strong = rollback(
+            &[("launch.env.TOKEN", "the default", "abc")],
+            None,
+            RollbackSpace::Service,
+            false,
+            false,
+        );
+        assert_eq!(strength_of(&[strong]), Strength::Strong);
+        // A key with no review is not a first-strength change either.
+        let odd = rollback(
+            &[("job.variants.a", "1", "2")],
+            None,
+            RollbackSpace::Service,
+            false,
+            false,
+        );
+        assert_eq!(strength_of(&[odd]), Strength::Strong);
+        let removed = rollback(
+            &[],
+            Some(ScheduleMove {
+                was: Some(facts("0 3 * * *")),
+                new: None,
+            }),
+            RollbackSpace::Job,
+            false,
+            false,
+        );
+        let text = words(&[removed]).join(" ");
+        assert!(text.contains("is removed"), "{text}");
+        assert!(text.contains("no instance is replaced"), "{text}");
+        assert!(!text.contains("instances are replaced"), "{text}");
+        let doc = rollback(&[], None, RollbackSpace::Document, true, false);
+        let text = words(&[doc]).join(" ");
+        assert!(text.contains("rendered once first"), "{text}");
+        let given = rollback(
+            &[],
+            Some(ScheduleMove {
+                was: None,
+                new: Some(facts("0 3 * * *")),
+            }),
+            RollbackSpace::Job,
+            false,
+            false,
+        );
+        assert!(words(&[given]).join(" ").contains("is given"));
     }
 
     /// The keys of one table of settings, from the error a deserialiser

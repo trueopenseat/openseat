@@ -24,7 +24,7 @@ use openseat_types::api::addresses::AddressKind;
 use openseat_types::api::runs::RunTrigger;
 use openseat_types::domain::DomainName;
 use openseat_types::error::{Error, ErrorCode, Result};
-use openseat_types::id::{AddressId, ChangeId, SpaceId, SpaceName, UserId};
+use openseat_types::id::{AddressId, ChangeId, SpaceId, SpaceName, UserId, VersionId};
 use openseat_types::plan::{PLAN_VERSION, Plan, Readiness, Routing, SlotUnit};
 use openseat_types::project::Visibility;
 use openseat_types::settings::{Identity, SettingsPatch, SpaceSettings, check_env_name, resolve};
@@ -1513,6 +1513,58 @@ impl<S: Store + 'static> Deployer<S> {
             ChangeKind::Rollback,
             Work::Rollback {
                 version: Box::new(version),
+                keep_settings,
+            },
+        )
+        .await
+    }
+
+    /// As [`Deployer::activate_version`], for a rollback a review showed:
+    /// the version by its id, and the version that serves as the review
+    /// gave it. It is refused (`review.object_changed`) when either is not
+    /// as shown, or when another change of the space is not over, so that a
+    /// rollback never runs on versions other than those it was shown on. The
+    /// check and the beginning are made under the space's gate.
+    pub async fn activate_version_shown(
+        &self,
+        space_id: SpaceId,
+        user: UserId,
+        version: VersionId,
+        serving: Option<VersionId>,
+        keep_settings: bool,
+    ) -> Result<Change> {
+        let changed = || {
+            Error::new(
+                ErrorCode::ReviewObjectChanged,
+                "The versions of the space changed after this review was prepared, so the \
+                 review makes nothing of what it shows. Prepare the change again.",
+            )
+        };
+        let gate = self.gate(space_id);
+        let _held = gate.lock().await;
+        let space = self.space(space_id).await?;
+        let Some(shown) = self.inner.store.version(version).await? else {
+            return Err(changed());
+        };
+        if shown.space_id != space_id || space.active_version_id != serving {
+            return Err(changed());
+        }
+        let pending = self.inner.store.list_unfinished_changes().await?;
+        if pending.iter().any(|c| c.space_id == space_id) {
+            return Err(changed());
+        }
+        let target = self
+            .rollback_target(space_id, user, u32::try_from(shown.number).unwrap_or(0))
+            .await?;
+        if target.id != version {
+            return Err(changed());
+        }
+        self.begin_change(
+            space_id,
+            user,
+            ChangeKind::Rollback,
+            Work::Rollback {
+                version: Box::new(target),
                 keep_settings,
             },
         )

@@ -31,7 +31,7 @@ dashboard's token, and no review can be made for it.
 | `integration_attach`, `integration_detach` | The integration by name, kind and id, and as whom it acts (viewers, the service, the owner); for the owner, what changed in the space since the last approval | Strong |
 | `owner_approve` | That the owner approves the whole state, and what changed since the last approval: which part, who changed it, the version's number, the names | Strong |
 | `delete_space` | That the space is deleted with its versions, secrets, data and addresses, and cannot be brought back | Strong |
-| `rollback` | The version the space goes back to and the one that serves now; that the instances are replaced; whether the version's own settings come back or the current ones are kept; that following a Git source stops | Confirm |
+| `rollback` | The version the space goes back to and the one that serves now; what it does by the kind of space (instances replaced; a job or document runs its code; a document rendered first); whether the version's own settings come back (each key that differs, old to new, and the schedule changed, given or removed) or the current ones are kept; that following a Git source stops, when it follows now | Confirm; Strong when a key that comes back is not of the first strength |
 | `schedule_set` | The schedule's fields, its time zone and what becomes of missed firings, as old and new (or as given, if there was none), and that it lasts until the next deployment takes the schedule from the project file | Confirm |
 | `schedule_clear` | The schedule that goes, and that the space no longer starts runs by itself | Confirm |
 | `source_set` | The Git source as old and new (or as given): repository, ref, directory, the integration by name, kind and id, and whether the space follows the ref (the Hub then deploys with the account of the person who agrees) | Strong |
@@ -122,8 +122,14 @@ Hub's key, and the row's changes are emptied once the review ends.
   the person (`backend.not_allowed`), and the version that serves already
   (`request.invalid`, nothing to change). At the agreement it refuses the
   review (`review.object_changed`) if the number stands for another version or
-  another version serves than when the words were written. The rollback is
-  begun, not made, when the review ends: its end is a change of the space.
+  another version serves than when the words were written, or if another
+  change of the space is not over; the deployer checks both again, under the
+  space's gate, as it begins the rollback (by the version's id). A rollback
+  whose settings come back (`keep_settings` false) is the first strength only
+  when every key that differs is (as in a settings review); one that restores a
+  strong key, or one the Hub has no review for, takes the password, like a
+  change of that key. The rollback is begun, not made, when the review ends: its
+  end is a change of the space.
 - A space's notification is cleared once in a review (`notify_clear`), beside
   any other change, since it is stored apart from the settings. It is the owner's to clear, as the route is: a
   collaborator or a viewer is refused when they prepare it. The Hub refuses at

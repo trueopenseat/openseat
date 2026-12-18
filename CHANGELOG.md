@@ -31,7 +31,10 @@ See the status and the known limitations in the [README](./README.md).
   sent once to prepare the review and emptied at that moment; it is never
   drawn, logged or stored by the browser); Access (the owner's alone) changes
   who may open the space and gives, changes and takes away the roles of users
-  and groups by strong reviews that carry the whole list; Integrations lists
+  and groups by strong reviews that carry the whole list (read again from the
+  Hub when a button is clicked, so only that button's action is applied to
+  it); the secret's fields ask a password manager to leave them alone
+  (`autocomplete`, `data-1p-ignore`, `data-lpignore`); Integrations lists
   the attachments and the owner attaches (for viewers, as the service, as the
   owner's, with the state the owner saw) and detaches by strong reviews.
   Buttons are shown to collaborators and owners as elsewhere (Access and the
@@ -40,13 +43,17 @@ See the status and the known limitations in the [README](./README.md).
 - **A rollback is a review** (`rollback`, the Confirm strength: new in the
   Hub, `t_versions::ACTIVATE` had no words). The review is the only change of
   its page and says which version the space goes back to, which serves now,
-  that the instances are replaced, whether the version's settings come back or
-  the current ones are kept (`keep_settings`), and that following a Git source
-  stops. The Hub refuses when it is prepared what the route refuses (a number
+  what it does by the kind of space, whether the version's settings come back
+  (each key that differs old to new, the schedule changed, given or removed)
+  or the current ones are kept (`keep_settings`), and that following a Git
+  source stops when it follows. A rollback that restores a strong key takes the
+  password (a strong review). The Hub refuses when it is prepared what the route refuses (a number
   the space does not keep, another backend's version, one this release cannot
   read, a backend that does not admit the person) and the version that serves
   already; at the agreement it refuses with `review.object_changed` if the
-  number stands for another version or another serves. The deployer's checks
+  number stands for another version, another serves, or another change of the
+  space is not over (`Deployer::activate_version_shown`, by the version's id,
+  under the space's gate). The deployer's checks
   are one function, `Deployer::rollback_target`, which the route and the
   review share.
 - **`expires_in` on the dashboard token's answer.** The exchange

@@ -7,10 +7,10 @@ use common::*;
 use openseat_deploy::SettingsOutcome;
 use openseat_dispatch::InstanceState;
 use openseat_exec::fake::Behaviour;
-use openseat_store::model::{ChangeKind, ChangeState, Space, Version};
+use openseat_store::model::{Change, ChangeKind, ChangeState, Space, Version};
 use openseat_store::repo::{AccessRepo, DeploymentRepo, IntegrationRepo, PlacementRepo};
 use openseat_types::error::ErrorCode;
-use openseat_types::id::InstanceId;
+use openseat_types::id::{ChangeId, InstanceId, VersionId};
 use openseat_types::settings::SpaceSettings;
 use openseat_types::units::Duration as SettingDuration;
 
@@ -1108,6 +1108,76 @@ async fn a_rollback_restores_the_versions_settings_unless_they_are_kept() {
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::RequestNotFound);
+}
+
+/// A rollback a review showed is made on the versions as shown: by the id of
+/// the version, with the version that serves as it was, and with no change of
+/// the space that is not over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rollback_as_shown_is_refused_when_the_versions_or_the_changes_are_not_as_shown() {
+    let hub = Hub::new().await;
+    let space = hub.space("sales").await;
+    let one = project("sales", "[capacity]\nmax_instances = 2\n");
+    let two = project("sales", "[capacity]\nmax_instances = 4\n");
+    hub.deploy(space.id, &fastapi_files(&one, MAIN_PY)).await;
+    let v1 = hub.active_version(space.id).await;
+    hub.deploy(space.id, &fastapi_files(&two, "# two\n")).await;
+    let v2 = hub.active_version(space.id).await;
+
+    // Another version serves than the one the review gave.
+    let error = hub
+        .deployer
+        .activate_version_shown(space.id, hub.user, v1.id, Some(v1.id), false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ReviewObjectChanged);
+    // A version of no space of this name.
+    let error = hub
+        .deployer
+        .activate_version_shown(space.id, hub.user, VersionId::new(), Some(v2.id), false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ReviewObjectChanged);
+    // A change of the space that is not over.
+    let pending = Change {
+        id: ChangeId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        space_id: space.id,
+        user_id: hub.user,
+        kind: ChangeKind::Settings,
+        state: ChangeState::Pending,
+        error_code: None,
+        finished_at: None,
+        note: None,
+    };
+    hub.store.insert_change(&pending).await.unwrap();
+    let error = hub
+        .deployer
+        .activate_version_shown(space.id, hub.user, v1.id, Some(v2.id), false)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ReviewObjectChanged);
+    assert_eq!(hub.reload(space.id).await.active_version_id, Some(v2.id));
+    let mut over = pending;
+    over.state = ChangeState::Failed;
+    hub.store
+        .update_change(&over, ChangeState::Pending)
+        .await
+        .unwrap();
+
+    // As shown: version 1 comes back, with its settings.
+    let change = hub
+        .deployer
+        .activate_version_shown(space.id, hub.user, v1.id, Some(v2.id), false)
+        .await
+        .unwrap();
+    assert_eq!(change.kind, ChangeKind::Rollback);
+    hub.succeeded(&change).await;
+    let stored = hub.reload(space.id).await;
+    assert_eq!(stored.active_version_id, Some(v1.id));
+    assert_eq!(stored.settings.capacity.max_instances, Some(2));
 }
 
 /// A rollback whose version is deleted after it was asked for, as the

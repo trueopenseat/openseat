@@ -95,6 +95,7 @@ run([], async (browser, out, step) => {
   const agree = async (key, strong, outcome) => {
     await page.waitForURL(/\/auth\/review\//);
     out[key] = await page.evaluate(() => document.body.innerText);
+    out[key + '_html'] = await page.evaluate(() => document.documentElement.outerHTML);
     if (strong) {
       await page.locator('input[name=password]').fill(input.password);
       await page.locator('input[name=confirm]').fill(current);
@@ -175,6 +176,10 @@ run([], async (browser, out, step) => {
   await until('secrets', async () => true);
   out.secrets_before = await text();
   await page.getByText('Set a secret', { exact: true }).click();
+  out.secret_fields = await page.evaluate(() => ['secret-name', 'secret-value'].map((id) => {
+    const el = document.getElementById(id);
+    return { id, autocomplete: el.getAttribute('autocomplete'), onep: el.hasAttribute('data-1p-ignore'), lp: el.getAttribute('data-lpignore') };
+  }));
   await page.locator('#secret-name').fill('API_KEY');
   await page.locator('#secret-value').fill(input.secret);
   await page.getByRole('button', { name: 'Review the change' }).click();
@@ -241,5 +246,17 @@ run([], async (browser, out, step) => {
   await page.setViewportSize({ width: 320, height: 700 });
   out.overflow_at_320 = await page.evaluate(() => document.documentElement.scrollWidth - 320);
   out.final_storage = await page.evaluate(() => JSON.stringify(Object.assign({}, window.sessionStorage)));
+  // A review of a secret that is not agreed to: the row the Hub keeps while it
+  // waits is read by the test once the browser is done.
+  await until('secrets', async () => true);
+  await page.getByText('Set a secret', { exact: true }).click();
+  await page.locator('#secret-name').fill('UNSENT_KEY');
+  await page.locator('#secret-value').fill(input.secret);
+  await page.getByRole('button', { name: 'Review the change', exact: true }).click();
+  await page.waitForURL(/\/auth\/review\//);
+  out.unsent_review_id = page.url().split('/auth/review/')[1].split(/[?#]/)[0];
+  out.unsent_review_text = await page.evaluate(() => document.body.innerText);
+  out.unsent_review_html = await page.evaluate(() => document.documentElement.outerHTML);
+  step('a review of a secret waits on the Hub with the value sealed');
   await context.close();
 });

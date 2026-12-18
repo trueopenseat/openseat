@@ -7,7 +7,7 @@ const TAGS = [
 const ATTRIBUTES = [
     "aria-busy", "aria-current", "aria-label", "aria-live", "aria-selected", "class", "disabled",
     "hidden", "href", "id", "open", "placeholder", "rel", "role", "scope", "tabindex", "title",
-    "type", "value", "data-state",
+    "type", "value", "data-state", "autocomplete", "data-1p-ignore", "data-lpignore",
 ];
 const ADDRESSES = new Set(["http:", "https:"]);
 function checkedHref(href) {
@@ -2156,8 +2156,8 @@ async function secretsTab(mine, body, space, name) {
     }
 }
 function secretForm(name, at, message) {
-    const secret = h("input", { type: "text", id: "secret-name", placeholder: "DATABASE_URL", "aria-label": "Name of the secret" });
-    const value = h("input", { type: "password", id: "secret-value", "aria-label": "Value of the secret" });
+    const secret = h("input", { type: "text", id: "secret-name", autocomplete: "off", "data-1p-ignore": "true", "data-lpignore": "true", placeholder: "DATABASE_URL", "aria-label": "Name of the secret" });
+    const value = h("input", { type: "password", id: "secret-value", autocomplete: "new-password", "data-1p-ignore": "true", "data-lpignore": "true", "aria-label": "Value of the secret" });
     const review = on(h("button", { type: "button" }, "Review the change"), {
         click: () => {
             const key = secret.value.trim();
@@ -2199,19 +2199,28 @@ async function accessTab(mine, body, space, name) {
         if (stale(mine)) {
             return;
         }
-        const ask = (visibility, rules) => {
-            void reviewChange(name, { kind: "access", visibility, rules }, at, message);
+        const ask = (edit) => {
+            void (async () => {
+                try {
+                    const fresh = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/access");
+                    const next = edit(fresh);
+                    await reviewChange(name, { kind: "access", visibility: next.visibility, rules: next.rules }, at, message);
+                }
+                catch (e) {
+                    mount(message, failed(e));
+                }
+            })();
         };
         mount(holder, h("dl", null, h("dt", null, "Who may open it"), h("dd", null, visibilityWords(data.visibility)), h("dt", null, "The owner"), h("dd", null, bdi(space.owner), " has every role, with no rule.")), h("div", { class: "actions" }, ...VISIBILITIES.filter(([key]) => key !== data.visibility).map(([key, label]) => on(h("button", { type: "button", "aria-label": "Review making the space " + label }, "Make it " + label.toLowerCase()), {
-            click: () => ask(key, data.rules),
+            click: () => ask((now) => ({ visibility: key, rules: now.rules })),
         }))), h("h3", null, "Rules"), data.rules.length === 0
             ? h("p", null, "No rule gives a user or a group a role.")
             : table(["Who", "Kind", "Role", "Action"], data.rules.map((rule) => [
                 bdi(rule.principal),
                 words(rule.principal_kind),
                 words(rule.role),
-                ruleActions(rule, data, ask),
-            ])), ruleForm(data, ask, message));
+                ruleActions(rule, ask),
+            ])), ruleForm(ask, message));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -2222,23 +2231,26 @@ async function accessTab(mine, body, space, name) {
 function sameRule(a, b) {
     return a.principal_kind === b.principal_kind && a.principal === b.principal;
 }
-function ruleActions(rule, data, ask) {
+function ruleActions(rule, ask) {
     const label = visible(cut(rule.principal, 60));
     const buttons = ["viewer", "collaborator"]
         .filter((role) => role !== rule.role)
         .map((role) => on(h("button", { type: "button", "aria-label": "Review making " + label + " a " + role }, "Make " + role), {
         click: () => {
-            ask(data.visibility, data.rules.map((r) => (sameRule(r, rule) ? { principal_kind: r.principal_kind, principal: r.principal, role } : r)));
+            ask((now) => ({
+                visibility: now.visibility,
+                rules: now.rules.map((r) => (sameRule(r, rule) ? { principal_kind: r.principal_kind, principal: r.principal, role } : r)),
+            }));
         },
     }));
     buttons.push(on(h("button", { type: "button", "aria-label": "Review taking away the rule of " + label }, "Take away"), {
         click: () => {
-            ask(data.visibility, data.rules.filter((r) => !sameRule(r, rule)));
+            ask((now) => ({ visibility: now.visibility, rules: now.rules.filter((r) => !sameRule(r, rule)) }));
         },
     }));
     return h("div", { class: "actions" }, ...buttons);
 }
-function ruleForm(data, ask, message) {
+function ruleForm(ask, message) {
     const who = h("input", { type: "text", id: "access-who", placeholder: "bob", "aria-label": "User or group name" });
     const group = h("input", { type: "checkbox", id: "access-group" });
     const give = (role) => {
@@ -2252,7 +2264,7 @@ function ruleForm(data, ask, message) {
             principal,
             role,
         };
-        ask(data.visibility, [...data.rules.filter((r) => !sameRule(r, rule)), rule]);
+        ask((now) => ({ visibility: now.visibility, rules: [...now.rules.filter((r) => !sameRule(r, rule)), rule] }));
     };
     return h("details", null, h("summary", null, "Give a user or a group a role"), h("p", null, "A viewer opens the space. A collaborator also deploys, rolls back, and changes its settings and secrets. The change is agreed to on a page of the Hub, with your password and the name of the space typed."), h("div", { class: "field" }, h("label", null, "Name ", who)), h("div", { class: "field" }, h("label", null, group, " It is a group")), h("p", null, on(h("button", { type: "button" }, "Review making a viewer"), { click: () => give("viewer") }), " ", on(h("button", { type: "button" }, "Review making a collaborator"), { click: () => give("collaborator") })));
 }

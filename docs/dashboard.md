@@ -141,18 +141,27 @@ The versions the space keeps, newest first: number, whether it serves, when
 it was made, how (a request, a followed source, a rebuild), its source and
 its interpreter. A collaborator or an owner has **Roll back** on each version
 that does not serve and that this release can read. A rollback is a review of
-the first strength ([reviews.md](reviews.md)): the Hub's page says which
-version the space goes back to, that the instances are replaced, and whether
-the settings the version was deployed with come back or the space keeps the
-ones it has now (the box under the table, "Keep the settings the space has
-now", chooses; the command line's `--keep-settings`). If the space follows its
-Git source, a rollback stops the following. The Hub refuses when the review is
+the first strength ([reviews.md](reviews.md)) unless it brings back a strong
+setting: the Hub's page says which version the space goes back to, what that
+does by the kind of space (a service's instances are replaced; a job or a
+document runs that version's code from now on, a document with no kept output
+is rendered first), and whether the settings the version was deployed with come
+back or the space keeps the ones it has now (the box under the table, "Keep the
+settings the space has now", chooses; the command line's `--keep-settings`).
+When they come back, each setting that differs is listed, old to new, and so is
+the schedule (changed, given or removed). A rollback that restores a strong key
+(`launch.env.*`, `launch.command`, `resources.network`, the identity settings,
+or a key the Hub has no review for) is a strong review and takes the password
+and the name of the space, as a change of that setting would. If the space
+follows its Git source now, the words say that following stops. The Hub refuses when the review is
 prepared what the rollback route would (a version the space does not keep, one
 built on another backend, one this release cannot read, a backend that does not
 admit the person) and the version that serves already; the dashboard shows the
 code and message. The Hub makes the rollback as a change of the space, which
 the review's outcome says is begun, not made: its end is on the Deployments
-part. The review is the only change of its page.
+part. It is refused with `review.object_changed` when another change of the
+space is not over. The Access tab reads the rules again when a button is
+clicked and applies only that button's action to them. The review is the only change of its page.
 
 ### Settings
 
