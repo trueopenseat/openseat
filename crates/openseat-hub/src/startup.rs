@@ -1242,6 +1242,16 @@ async fn build_app(
         // record that its Hubs take `hub.lock`.
         if config.kubernetes_outside() && hub_lock.is_some() {
             crate::database::refuse_without_hub_lock(&store).await?;
+            // 6.4-J: a Hub of release 6.4-D, which takes no admission and
+            // knows no 6.4-J lock, refuses a database that a Hub outside
+            // uses (C104 (4)). Made by Hubs outside only, so that inside
+            // Hubs are upgraded as before.
+            store
+                .record_outside(crate::state::now_ms())
+                .await
+                .map_err(|e| {
+                    format!("the use of the database by a Hub outside cannot be recorded: {e}")
+                })?;
         }
         let remote = remote_parts(&config, &layout, &store, &holding, hub_lock.as_deref()).await?;
         let sweep_gates = remote

@@ -1868,12 +1868,18 @@ async fn what_the_kind_sets_aside_is_not_counted_as_not_attempted() {
 async fn check_from_outside_shows_the_fence_at_the_api() {
     // Not under /tmp: the probe pods mount their own /tmp, and a data
     // directory beneath it cannot be planned into them.
-    let base = std::env::temp_dir();
-    let dir = if base.starts_with("/tmp") {
-        tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap()
-    } else {
-        tempfile::tempdir_in(base).unwrap()
-    };
+    // The first place that is writable: the temporary directory unless it
+    // is `/tmp`, the target directory's, `/var/tmp`. Never the worktree: a
+    // killed run would leave files in it.
+    let dir = [
+        std::env::temp_dir(),
+        std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")),
+        std::path::PathBuf::from("/var/tmp"),
+    ]
+    .into_iter()
+    .filter(|base| !base.starts_with("/tmp"))
+    .find_map(|base| tempfile::tempdir_in(base).ok())
+    .expect("a writable directory outside /tmp");
     let floor = 1_700_000_000_000_i64;
     let (authority, api) = outside_cluster(Outside {
         floor: Some(floor),

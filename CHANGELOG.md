@@ -133,8 +133,15 @@ See the status and the known limitations in the [README](./README.md).
   policies by name, the rights, and what is not verified.
 - Not done: no cluster run of the Hub against the policy, no `chart-tests.sh`
   run on a cluster (cases are written); the floor is clock-based, so a host
-  whose clock is far ahead stands the others down; a Hub of 6.4-D inside does
-  not look for the copy files.
+  whose clock is far ahead stands the others down. A physical restore
+  (`pg_basebackup`, point-in-time recovery, a snapshot, a promoted standby)
+  keeps the `system_identifier`, so it is the same copy to the Hub: only
+  `hub.lock` and fencing the host stop it.
+- A Hub of 6.4-D inside the cluster is kept from members outside: a member
+  outside records its use of the database (a record that every 6.4-D Hub
+  refuses, C104 (4); written by members outside only), and its confirmations
+  look at `hub.lock`, so that an inside Hub of another database on the
+  volume ends it (exit 75).
 
 ### The `kubernetes` kind: the lock, the gate and the stand-down (stage 6, 6.4-D; in progress)
 

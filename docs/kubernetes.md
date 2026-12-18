@@ -2285,7 +2285,11 @@ the database's kind, host (lower case), port, name and schema **and of the
 server's `system_identifier`** (`pg_control_system()`, read on a connection
 of its own before the lock; any role may call it unless an administrator
 revoked that, and then the Hub refuses the start naming the `GRANT EXECUTE`
-it needs), so that a database restored under the same name is another copy.
+it needs), so that a database **logically** restored (`pg_dump`, `db copy`)
+into another cluster under the same name is another copy. A **physical**
+restore (`pg_basebackup`, point-in-time recovery, a volume snapshot, a
+promoted standby) keeps the `system_identifier` and is taken for the **same**
+copy: it is caught only by `hub.lock` and by fencing the host (C97).
 All files have fixed names; no directory is listed (an NFS client may show a
 stale listing).
 
@@ -2312,8 +2316,16 @@ two minutes refuses, naming the holder. So:
 - a Hub inside on PostgreSQL still takes `hub.lock` shared, takes admission
   and probes `hub.lock.outside`, so it is refused beside members outside and
   they beside it. A Hub of release 6.4-D inside takes no admission and
-  probes nothing of 6.4-J: **do not mix it with members outside**; upgrade
-  every Hub first.
+  probes nothing of 6.4-J; two checks of the members outside keep it away.
+  **On the same database**, a member outside records its use of the database
+  at its start (`schema_migrations`, a number far above the migrations and
+  a serial no binary reaches, written by members outside only, so that
+  inside Hubs are upgraded as before): every Hub of 6.4-D finds a migration
+  it does not know, of a release more than one ahead, and refuses the
+  database (C104 (4)). **On another database on the same volume**, each
+  confirmation of a member outside (every 5 s) also looks, under admission,
+  at `hub.lock`: if it is held, the member is lost and ends (exit 75),
+  naming a Hub that is not of its copy.
 
 **Take-over and the count of C37** need nothing outside-specific: rows and
 heartbeats are in the database, a member outside takes a row of a member

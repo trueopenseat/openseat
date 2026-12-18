@@ -26,6 +26,20 @@ impl PgStore {
         .await
     }
 
+    /// Records that a Hub outside the cluster uses the database, so that
+    /// a Hub of release 6.4-D, which does not know the record, refuses it
+    /// (stage 6, 6.4-J; see `migrate::OUTSIDE_RECORD`).
+    pub async fn record_outside(&self, now: crate::model::Millis) -> StoreResult<()> {
+        let mut conn = self.connection().await?;
+        migrate::record_outside(&mut conn, now).await
+    }
+
+    /// Whether a Hub outside the cluster recorded its use of the database.
+    pub async fn outside_recorded(&self) -> StoreResult<bool> {
+        let mut conn = self.connection().await?;
+        migrate::outside_recorded(&mut conn).await
+    }
+
     /// Whether the database records that the installation's Hubs take
     /// `hub.lock` (migration 38; stage 6, C94).
     pub async fn hub_lock_recorded(&self) -> StoreResult<bool> {

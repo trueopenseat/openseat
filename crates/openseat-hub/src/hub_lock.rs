@@ -41,8 +41,15 @@
 //! served one after the other: only the first is alone, it computes its
 //! epoch and raises the epoch floor of the fence at the API (C96 (3))
 //! before the second computes its own, which is then at least the floor.
-//! A Hub of release 6.4-D inside the cluster does not take admission or
-//! look at the files of 6.4-J: it is not mixed with members outside.
+//!
+//! **A Hub of release 6.4-D inside the cluster** takes no admission and
+//! looks at no file of 6.4-J. Members outside keep it from their database
+//! and their volume by two checks. On the same database, a Hub outside
+//! records its use in `schema_migrations` with a serial no binary reaches,
+//! so that every 6.4-D Hub refuses the database (C104 (4)). On another
+//! database on the same volume, each confirmation of a member outside also
+//! looks, under admission, at `hub.lock`: held, it is lost, and the Hub
+//! ends (`InsideHub`).
 //!
 //! An NFS 4 lock is leased: a host cut off from the server loses it after
 //! the server's lease time, and another Hub may take it. So the lock is
@@ -129,8 +136,11 @@ impl Scope {
 
 /// The id of a copy of the database's members: sixteen hexadecimal digits
 /// of a hash of how the database is named (its kind, host, port, name and
-/// schema) and of the server's `system_identifier`, which `initdb` makes
-/// and a restore under the same name does not keep (it is a new cluster's).
+/// schema) and of the server's `system_identifier`, which `initdb` makes.
+/// A logical restore (`pg_dump`, `db copy`) into another cluster is another
+/// copy. A physical one (`pg_basebackup`, point-in-time recovery, a volume
+/// snapshot, a promoted standby) keeps the identifier and is taken for the
+/// same copy: only `hub.lock` and fencing the host (C97) stop it.
 /// Members that name the database alike share a copy; a host named by its
 /// address in one configuration and by its name in another is two copies,
 /// which the lock refuses: the safe error (6.4-J).
@@ -356,10 +366,61 @@ pub type OnLost = Box<dyn Fn(&str) + Send + Sync + 'static>;
 pub struct OnFile {
     file: Arc<File>,
     holder: String,
+    /// For a lock of a copy of the state: the data directory, whose
+    /// `hub.lock` is looked at with every confirmation after the first.
+    watch: Option<PathBuf>,
+}
+
+/// What a confirmation found of `hub.lock` held beside a copy's members.
+#[derive(Debug)]
+struct InsideHub(String);
+
+impl std::fmt::Display for InsideHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InsideHub {}
+
+/// Looks, under admission, at the installation lock beside a copy's
+/// members: a Hub inside the cluster of another database on the same volume
+/// holds it, and takes no admission and probes nothing (release 6.4-D), so
+/// that only this look finds it. Under admission, so that two members'
+/// looks never meet: each is an exclusive take. A start in progress holds
+/// admission, and the look waits for the next confirmation.
+fn watch_installation_lock(data_dir: &Path) -> io::Result<()> {
+    let admit_path = data_dir.join(ADMIT_NAME);
+    let admission = open_lock(&admit_path, true)?;
+    match rustix::fs::flock(
+        &admission,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    ) {
+        Ok(()) => {}
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let found = probe(&data_dir.join(LOCK_NAME));
+    let _ = rustix::fs::flock(&admission, rustix::fs::FlockOperation::Unlock);
+    match found {
+        Ok(Probed::Absent | Probed::Free) => Ok(()),
+        Ok(Probed::Held(by)) => Err(io::Error::other(InsideHub(format!(
+            "{} is held by a Hub that is not a member of this copy{by}: a Hub inside the \
+             cluster of another database, or on SQLite, started on this volume while the \
+             members outside ran. Members of a copy and such a Hub never run beside each \
+             other (C89, C96). Stop the other Hub first, and fence its host if it holds a \
+             copy of the state (C97)",
+            data_dir.join(LOCK_NAME).display()
+        )))),
+        Err(e) => Err(io::Error::other(e)),
+    }
 }
 
 impl Confirm for OnFile {
     fn confirm(&mut self, count: u64) -> io::Result<()> {
+        if let (Some(dir), true) = (&self.watch, count > 0) {
+            watch_installation_lock(dir)?;
+        }
         let mut record = format!("{} confirmation {count}", self.holder).into_bytes();
         record.resize(RECORD_BYTES - 1, b' ');
         record.push(b'\n');
@@ -370,6 +431,9 @@ impl Confirm for OnFile {
 
 /// Why a confirmation failed, in words: `EIO` is the lost lock.
 fn failure_text(what: &Path, e: &io::Error) -> String {
+    if let Some(inside) = e.get_ref().and_then(|x| x.downcast_ref::<InsideHub>()) {
+        return inside.0.clone();
+    }
     if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) {
         format!(
             "{} is lost: its confirmation failed with EIO, which is how the NFS client says \
@@ -562,6 +626,7 @@ impl HubLock {
         let confirm = OnFile {
             file: Arc::clone(&file),
             holder: format!("{holder}, {} lock", mode.as_str()),
+            watch: matches!(scope, Scope::Copy(_)).then(|| data_dir.to_owned()),
         };
         let mut lock = HubLock::start(&path, mode, confirm, boot_clock(), CONFIRM_EVERY, on_lost)?;
         lock.file = Some(file);
@@ -1123,6 +1188,77 @@ mod tests {
         .unwrap_err();
         assert!(refused.contains(OUTSIDE_NAME), "{refused}");
         assert!(refused.contains("the Hub does not"), "{refused}");
+    }
+
+    /// [6.4-J] A Hub of release 6.4-D inside the cluster, on another
+    /// database on the same volume, takes `hub.lock` shared and no
+    /// admission. A member outside that is already running finds it at its
+    /// next confirmation and ends; with `hub.lock` free, or admission held
+    /// by a Hub that is starting, it goes on.
+    #[test]
+    fn a_member_outside_ends_when_an_inside_hub_of_another_database_takes_hub_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (copy, shared) = copy("db.example.org", SYSTEM);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let member = HubLock::take_admitted(
+            dir.path(),
+            &copy,
+            shared,
+            "member outside",
+            lost_into(&seen),
+        )
+        .unwrap();
+        assert!(watch_installation_lock(dir.path()).is_ok(), "hub.lock free");
+        // The 6.4-D Hub: shared, no admission, no look at 6.4-J's files.
+        let inside = open_lock(&dir.path().join(LOCK_NAME), true).unwrap();
+        rustix::fs::flock(&inside, rustix::fs::FlockOperation::NonBlockingLockShared).unwrap();
+        // A Hub that is starting holds admission: the look is for next time.
+        member.release_admission();
+        let starting = admit(dir.path(), "another, starting", Duration::from_secs(1)).unwrap();
+        assert!(watch_installation_lock(dir.path()).is_ok(), "skipped");
+        drop(starting);
+        let found = watch_installation_lock(dir.path()).unwrap_err();
+        let text = failure_text(&dir.path().join(OUTSIDE_NAME), &found);
+        assert!(text.contains("not a member of this copy"), "{text}");
+        assert!(text.contains(LOCK_NAME), "{text}");
+        // As the confirmations run it: the gate shuts and the Hub ends.
+        let confirm = OnFile {
+            file: Arc::new(open_lock(&dir.path().join(OUTSIDE_NAME), true).unwrap()),
+            holder: "member outside".to_owned(),
+            watch: Some(dir.path().to_owned()),
+        };
+        let lost = HubLock::start(
+            &dir.path().join(OUTSIDE_NAME),
+            Mode::Shared,
+            confirm,
+            boot_clock(),
+            Duration::from_millis(20),
+            lost_into(&seen),
+        );
+        // The first confirmation looks at nothing; a later one does.
+        let lost = lost.unwrap();
+        let end = std::time::Instant::now() + WAIT;
+        while seen.lock().unwrap().is_empty() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ended = seen.lock().unwrap().clone();
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert!(ended[0].contains("not a member of this copy"), "{ended:?}");
+        assert!(lost.fence().check().is_err());
+        // Let go: the look finds hub.lock free again.
+        rustix::fs::flock(&inside, rustix::fs::FlockOperation::Unlock).unwrap();
+        assert!(watch_installation_lock(dir.path()).is_ok());
+    }
+
+    /// [6.4-J] A look at `hub.lock` that cannot be made ends the Hub, as a
+    /// confirmation that cannot be made does.
+    #[test]
+    fn a_look_at_hub_lock_that_cannot_be_made_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(LOCK_NAME)).unwrap();
+        let found = watch_installation_lock(dir.path()).unwrap_err();
+        let text = failure_text(&dir.path().join(OUTSIDE_NAME), &found);
+        assert!(text.contains("cannot be"), "{text}");
     }
 
     /// [6.4-J] Admission is one Hub at a time: while a Hub holds it (it is
