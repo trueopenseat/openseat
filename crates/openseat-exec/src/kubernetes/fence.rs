@@ -209,7 +209,11 @@ mod tests {
         let stamped = stamped(&pod, 7);
         assert_eq!(stamped["metadata"]["annotations"]["x"], "y");
         assert_eq!(stamped["metadata"]["annotations"][ANNOTATION_EPOCH], "7");
-        assert!(pod["metadata"]["annotations"].get(ANNOTATION_EPOCH).is_none());
+        assert!(
+            pod["metadata"]["annotations"]
+                .get(ANNOTATION_EPOCH)
+                .is_none()
+        );
     }
 
     #[test]
@@ -218,7 +222,10 @@ mod tests {
         assert_eq!(patch["metadata"]["resourceVersion"], "412");
         assert_eq!(patch["metadata"]["annotations"][ANNOTATION_EPOCH], "9");
         assert_eq!(patch["metadata"]["annotations"][ANNOTATION_CLAIM], "c-1");
-        assert_eq!(patch["metadata"]["annotations"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            patch["metadata"]["annotations"].as_object().unwrap().len(),
+            2
+        );
         assert!(patch.get("spec").is_none());
     }
 
@@ -226,8 +233,16 @@ mod tests {
     fn a_floor_is_a_non_negative_whole_number_in_the_data_and_nothing_else() {
         let map = |data: Value| json!({"kind": "ConfigMap", "data": data});
         assert_eq!(floor_of(&map(json!({FLOOR_KEY: "0"}))), Ok(0));
-        assert_eq!(floor_of(&map(json!({FLOOR_KEY: "1700000000000"}))), Ok(1_700_000_000_000));
-        for bad in [json!({}), json!({FLOOR_KEY: "-1"}), json!({FLOOR_KEY: "x"}), json!({FLOOR_KEY: 5})] {
+        assert_eq!(
+            floor_of(&map(json!({FLOOR_KEY: "1700000000000"}))),
+            Ok(1_700_000_000_000)
+        );
+        for bad in [
+            json!({}),
+            json!({FLOOR_KEY: "-1"}),
+            json!({FLOOR_KEY: "x"}),
+            json!({FLOOR_KEY: 5}),
+        ] {
             assert!(floor_of(&map(bad.clone())).is_err(), "{bad}");
         }
         assert!(floor_of(&json!({"kind": "ConfigMap"})).is_err());
@@ -238,7 +253,8 @@ mod tests {
 
     #[test]
     fn only_the_policys_own_words_are_the_fence() {
-        let floor = format!("ValidatingAdmissionPolicy 'x' denied request: below the {FLOOR_MARK} of c");
+        let floor =
+            format!("ValidatingAdmissionPolicy 'x' denied request: below the {FLOOR_MARK} of c");
         let behind = format!("denied request: the pod's epoch is {BEHIND_MARK} (C96)");
         assert_eq!(
             fenced(&refused(403, Refusal::Forbidden, &floor)),
@@ -249,7 +265,14 @@ mod tests {
             Some(Fenced::PodIsLater(behind))
         );
         // Any other refusal, of the same status, is not the fence.
-        assert_eq!(fenced(&refused(403, Refusal::Forbidden, "denied request: another rule")), None);
+        assert_eq!(
+            fenced(&refused(
+                403,
+                Refusal::Forbidden,
+                "denied request: another rule"
+            )),
+            None
+        );
         assert_eq!(fenced(&refused(409, Refusal::Conflict, &floor)), None);
         assert_eq!(fenced(&ApiError::Transport(floor)), None);
     }

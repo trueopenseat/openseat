@@ -312,14 +312,32 @@ mod judged {
     fn a_sound_fence_is_shown_with_its_floor_and_what_is_not_verified() {
         let lines = judged(&sound());
         assert!(problems(&lines).is_empty(), "{lines:?}");
-        let text: String = lines.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(text.contains(&format!("epoch floor is {}", NOW - 5_000)), "{text}");
-        assert!(text.contains("a Hub started now takes an epoch of at least"), "{text}");
-        assert!(text.contains("refused by the policy, as it must be"), "{text}");
-        assert!(text.contains("the policy `openseat-epoch-fence` is there"), "{text}");
+        let text: String = lines
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            lines.iter().any(|(level, t)| *level == ReportLevel::NotProbed
-                && t.contains("no other Hub of this installation runs")),
+            text.contains(&format!("epoch floor is {}", NOW - 5_000)),
+            "{text}"
+        );
+        assert!(
+            text.contains("a Hub started now takes an epoch of at least"),
+            "{text}"
+        );
+        assert!(
+            text.contains("refused by the policy, as it must be"),
+            "{text}"
+        );
+        assert!(
+            text.contains("the policy `openseat-epoch-fence` is there"),
+            "{text}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(level, t)| *level == ReportLevel::NotProbed
+                    && t.contains("no other Hub of this installation runs")),
             "{text}"
         );
     }
@@ -334,7 +352,10 @@ mod judged {
         let found = problems(&lines);
         assert_eq!(found.len(), 1, "{lines:?}");
         assert!(found[0].contains("was admitted"), "{found:?}");
-        assert!(found[0].contains("is not refused by the cluster"), "{found:?}");
+        assert!(
+            found[0].contains("is not refused by the cluster"),
+            "{found:?}"
+        );
         let mut seen = sound();
         seen.missing = Some(admitted());
         assert!(problems(&judged(&seen))[0].contains("a pod with no epoch was admitted"));
@@ -347,7 +368,10 @@ mod judged {
         let mut seen = sound();
         seen.below = Some(refused(false));
         let lines = judged(&seen);
-        assert!(problems(&lines)[0].contains("not by the epoch fence"), "{lines:?}");
+        assert!(
+            problems(&lines)[0].contains("not by the epoch fence"),
+            "{lines:?}"
+        );
     }
 
     /// [6.4-J, C96 (3)] An unreadable floor, a floor above the clock, an
@@ -361,12 +385,17 @@ mod judged {
         seen.missing = None;
         seen.own = None;
         let lines = judged(&seen);
-        assert!(problems(&lines)[0].contains("cannot be read from the ConfigMap"), "{lines:?}");
+        assert!(
+            problems(&lines)[0].contains("cannot be read from the ConfigMap"),
+            "{lines:?}"
+        );
         let mut seen = sound();
         seen.floor = Ok(NOW + 60_000);
         let lines = judged(&seen);
         assert!(
-            problems(&lines).iter().any(|p| p.contains("above this host's clock")),
+            problems(&lines)
+                .iter()
+                .any(|p| p.contains("above this host's clock")),
             "{lines:?}"
         );
         let mut seen = sound();
@@ -398,8 +427,10 @@ mod judged {
         ];
         let lines = judged(&seen);
         assert!(
-            lines.iter().any(|(level, t)| *level == ReportLevel::NotProbed
-                && t.contains("the floor is 0 or unread")),
+            lines
+                .iter()
+                .any(|(level, t)| *level == ReportLevel::NotProbed
+                    && t.contains("the floor is 0 or unread")),
             "{lines:?}"
         );
         assert!(lines.iter().any(|(level, t)| *level == ReportLevel::NotProbed && t.contains("may not read it")));
@@ -409,6 +440,10 @@ mod judged {
         // A custom ConfigMap name hides the policies' names.
         let mut seen = sound();
         seen.objects.clear();
-        assert!(judged(&seen).iter().any(|(_, t)| t.contains("the policies by name")));
+        assert!(
+            judged(&seen)
+                .iter()
+                .any(|(_, t)| t.contains("the policies by name"))
+        );
     }
 }

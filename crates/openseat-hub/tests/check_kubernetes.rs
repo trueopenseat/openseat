@@ -509,8 +509,7 @@ async fn outside_cluster(outside: Outside) -> (String, Api) {
                     .to_string(),
                 );
             }
-            if path.starts_with("/apis/admissionregistration.k8s.io/v1/") && asked.method == "GET"
-            {
+            if path.starts_with("/apis/admissionregistration.k8s.io/v1/") && asked.method == "GET" {
                 return Reply::Json(200, json!({"metadata": {"name": "x"}}).to_string());
             }
             if is_dry_run(asked) {
