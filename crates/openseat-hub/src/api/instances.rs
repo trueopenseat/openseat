@@ -41,9 +41,11 @@ pub async fn restart(
     Ok(accepted(&change_out(&app, change, &granted.space.name)))
 }
 
-/// What the Hub has not read for this long, a pod is shown as stale:
-/// three of the rounds in which it lists the cluster's pods.
-pub const STALE_AFTER_MS: i64 = 3 * crate::startup::PODS_PASS.as_millis() as i64;
+/// What the Hub has not read for this long, a pod is shown as stale: ten
+/// of the rounds in which it lists the cluster's pods. The round shares its
+/// loop with housekeeping, which may wait minutes on what a build left, so
+/// a healthy cluster's list can be a few rounds old.
+pub const STALE_AFTER_MS: i64 = 10 * crate::startup::PODS_PASS.as_millis() as i64;
 
 /// Gives each instance its pod, as the Hub last saw it in a complete list
 /// of the cluster's pods (nothing is asked of the cluster here). A pod's
@@ -133,12 +135,12 @@ mod tests {
         assert!(!serde_json::to_string(&other).unwrap().contains("worker-1"));
     }
 
-    /// A list read more than three rounds ago is shown stale; a list read
+    /// A list read more than ten rounds ago is shown stale; a list read
     /// within them is not.
     #[test]
-    fn a_pod_of_a_list_older_than_three_rounds_is_stale() {
-        let round = STALE_AFTER_MS / 3;
-        assert!(!pod_info(&seen(None), 0, false, 3 * round).stale);
-        assert!(pod_info(&seen(None), 0, false, 3 * round + 1).stale);
+    fn a_pod_of_a_list_older_than_ten_rounds_is_stale() {
+        let round = STALE_AFTER_MS / 10;
+        assert!(!pod_info(&seen(None), 0, false, 10 * round).stale);
+        assert!(pod_info(&seen(None), 0, false, 10 * round + 1).stale);
     }
 }

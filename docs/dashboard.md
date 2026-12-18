@@ -370,7 +370,7 @@ The Hub has these from the last complete list of the pods of each backend, which
 it reads about once a minute. It asks the cluster nothing when the page is read,
 so a pod the Hub has not listed yet shows no row. A list that was cut, or an API
 that did not answer, leaves the earlier list in place with the time it was read:
-once that time is more than three rounds old the Hub marks the pods `stale`, and
+once that time is more than ten rounds (ten minutes) old the Hub marks the pods `stale`, and
 the page says "As last seen at" that time. The pod is looked for on every
 backend's list by its name, which carries the instance's id, so an instance left
 on the backend its space moved from still shows its pod. The phase, the node and

@@ -31,7 +31,7 @@ See the status and the known limitations in the [README](./README.md).
   `GET /spaces/{name}/instances` has `pod` for an instance whose pod the Hub
   has listed (the node only for an administrator with the `admin` scope, or a
   dashboard token of one with a fresh sign-in; `stale` when the list is more
-  than three rounds old); the Hub keeps the last
+  than ten rounds old); the Hub keeps the last
   complete list of each backend's pods for it.
 
 ### Dashboard: reviews for settings, secrets, access, integrations and rolling back; the token's exact life
