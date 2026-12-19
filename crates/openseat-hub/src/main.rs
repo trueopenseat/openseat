@@ -226,7 +226,11 @@ enum KubernetesCommand {
             value_delimiter = ','
         )]
         hub_address: Vec<String>,
-        /// With `agent_route = "relay"`: a range of the cluster's pods (a
+        /// The route of the values: `relay` (the default of an entry
+        /// outside) or `direct`, in place of the entry's own `agent_route`.
+        #[arg(long, value_name = "ROUTE", value_parser = ["direct", "relay"])]
+        route: Option<String>,
+        /// With the relay route: a range of the cluster's pods (a
         /// CIDR or an address). The relay opens connections only to
         /// these. Repeat it, or separate several with commas.
         #[arg(long = "pod-range", value_name = "CIDR", value_delimiter = ',')]
@@ -487,6 +491,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     config,
                     backend,
                     hub_address,
+                    route,
                     pod_range,
                     service_range,
                     node_range,
@@ -498,6 +503,13 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 backend.as_deref(),
                 &hub_address,
                 kubernetes_outside::RelayFacts {
+                    route: route.map(|r| {
+                        if r == "direct" {
+                            openseat_types::config::AgentRoute::Direct
+                        } else {
+                            openseat_types::config::AgentRoute::Relay
+                        }
+                    }),
                     pod_ranges: pod_range,
                     service_ranges: service_range,
                     node_ranges: node_range,

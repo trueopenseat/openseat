@@ -21,6 +21,9 @@ use std::path::Path;
 /// installation id and authority certificates when they could be read.
 #[derive(Debug, Default, Clone)]
 pub struct RelayFacts {
+    /// `--route`: the values' route in place of the entry's own (which, for
+    /// a Hub outside, is the relay unless the entry says `direct`).
+    pub route: Option<AgentRoute>,
     pub installation: Option<String>,
     pub authorities: Vec<String>,
     /// Why one of the two above is missing, for the comment that says so.
@@ -31,7 +34,8 @@ pub struct RelayFacts {
 }
 
 /// `openseat-hub kubernetes outside-values [--backend <name>]
-/// --hub-address <address>...`. For an entry with `agent_route = "relay"`
+/// [--route direct|relay] --hub-address <address>...`. For a relay route (the
+/// default of an entry outside)
 /// the Hub's installation id is read from its database and its authorities
 /// from its keys, as `rotate-keys` reads them (the Hub stopped, or its
 /// database open to a second process); what cannot be read is a comment.
@@ -44,7 +48,11 @@ pub async fn print_outside_values(
     let config = crate::config::load(config_path)?;
     let mut facts = ranges;
     let entry = pick_entry(&config, backend)?;
-    if entry.kubernetes_agent_route() == AgentRoute::Relay {
+    if facts
+        .route
+        .unwrap_or_else(|| entry.kubernetes_agent_route())
+        == AgentRoute::Relay
+    {
         match crate::agent_authority::load(&config.server.keys_dir) {
             Ok(Some(set)) => facts.authorities = set.pems(),
             Ok(None) => facts
@@ -93,7 +101,10 @@ pub fn outside_values_with(
 ) -> Result<String, String> {
     let entry = pick_entry(config, backend)?;
     let hub_addresses = normalize_addresses(addresses)?;
-    let relay = entry.kubernetes_agent_route() == AgentRoute::Relay;
+    let relay = facts
+        .route
+        .unwrap_or_else(|| entry.kubernetes_agent_route())
+        == AgentRoute::Relay;
     let mut out = String::new();
     let _ = write!(
         out,

@@ -1985,10 +1985,29 @@ The way to the agents is a section of its own ([the relay](#what-check-says-of-t
 
 ### The relay
 
-`agent_route = "relay"` (chart `outside.route: relay`, C87, piece 6.4-E) is
-the second way for a Hub outside the cluster to reach its agents. With the
-direct route the Hub's host needs a route to every pod's address; with the
-relay it needs a route to one address, the relay's Service. The relay runs
+`agent_route = "relay"` (chart `outside.route: relay`, C85, C87, piece
+6.4-E) is **the default** way for a Hub outside the cluster to reach its
+agents; `agent_route = "direct"` (chart `outside.route: direct`) is the
+other. With the direct route the Hub's host needs a route to every pod's
+address; with the relay it needs a route to one address, the relay's
+Service.
+
+**Upgrading from a preview in which the default was `direct`.** An entry of
+a Hub outside (`api_server` or `api_kubeconfig`) that names neither
+`agent_route` nor `relay_address` no longer loads: the Hub refuses to start,
+and `check` and `outside-values` refuse the file, with a message that says
+the default is now the relay, names `relay_address`, and says that
+`agent_route = "direct"` keeps the old way. To go on as before, add that one
+line to the entry and set `outside.route: direct` in the chart's values (the
+chart's own default is now `relay`; a release whose values leave the route
+out would ask for the relay's installation id, ranges and authorities, and
+refuse to render without them). To take the relay, make its values with
+`openseat-hub kubernetes outside-values` (it now prints the relay's;
+`--route direct` prints the direct ones), upgrade the release, and write the
+relay's address as `relay_address`. An entry that says `agent_route`
+explicitly, and a Hub inside the cluster (which always dials the pods), are
+as they were. `check` says in its section which route is in use and, for
+`direct`, that the relay is the default. The relay runs
 in the Hub's namespace as the agent's image (`openseat-agent relay`), two
 replicas behind a Service, with a disruption budget of one.
 
@@ -2026,7 +2045,7 @@ a link. Its list of authorities in `opened` is advisory.
 The entry:
 
 ```toml
-agent_route = "relay"                 # default "direct"
+agent_route = "relay"                 # the default of a Hub outside; "direct" keeps the pods' own addresses
 relay_address = "192.0.2.30:30444"    # the Service as the Hub's host reaches it: an address and a port, no name
 # relay_connect_timeout = "10s"       # for the relay's answer to a request to open; at most 120s
 ```
@@ -2051,8 +2070,8 @@ outside:
     service: {type: NodePort}         # or LoadBalancer; externalTrafficPolicy is always Local
 ```
 
-`openseat-hub kubernetes outside-values --hub-address ADDR --pod-range CIDR
---service-range CIDR --node-range CIDR` prints these values from the entry,
+`openseat-hub kubernetes outside-values [--route direct] --hub-address ADDR
+--pod-range CIDR --service-range CIDR --node-range CIDR` prints these values from the entry,
 reading the installation id from the database and the authorities from the
 keys directory (what it cannot read is a comment that says so).
 

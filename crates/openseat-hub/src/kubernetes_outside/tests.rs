@@ -23,6 +23,11 @@ const OUTSIDE: &str = "api_server = \"https://192.0.2.20:6443\"\n\
                        api_ca_file = \"kubernetes-ca.crt\"\n\
                        api_token_file = \"kubernetes-token\"";
 
+/// The same, on the earlier way: the pods' own addresses.
+const DIRECT: &str = "api_server = \"https://192.0.2.20:6443\"\n\
+                      api_ca_file = \"kubernetes-ca.crt\"\n\
+                      api_token_file = \"kubernetes-token\"\nagent_route = \"direct\"";
+
 fn values(more: &str, addresses: &[&str]) -> Result<String, String> {
     let config = HubConfig::parse(&config_text(more)).unwrap();
     let addresses: Vec<String> = addresses.iter().map(|a| (*a).to_owned()).collect();
@@ -39,7 +44,7 @@ fn parsed(text: &str) -> Yaml {
 fn the_values_are_the_entry_s_and_the_addresses_given() {
     let text = values(
         &format!(
-            "{OUTSIDE}\nspace_uids = [200000, 200100]\nbuild_uids = [300000, 300009]\n\
+            "{DIRECT}\nspace_uids = [200000, 200100]\nbuild_uids = [300000, 300009]\n\
              image_pull_secrets = [\"regcred\"]\nagent_cpu_limit = \"2\""
         ),
         &["192.0.2.20", "198.51.100.0/28", "2001:DB8::20"],
@@ -96,7 +101,7 @@ fn every_key_printed_is_a_key_of_the_charts_values() {
     .unwrap();
     let chart = parsed(&chart);
     let text = values(
-        &format!("{OUTSIDE}\nimage_pull_secrets = [\"regcred\"]\nagent_cpu_limit = \"2\""),
+        &format!("{DIRECT}\nimage_pull_secrets = [\"regcred\"]\nagent_cpu_limit = \"2\""),
         &["192.0.2.20"],
     )
     .unwrap();
@@ -118,7 +123,7 @@ fn every_key_printed_is_a_key_of_the_charts_values() {
     assert!(checked >= 15, "{checked}");
     assert_eq!(chart["hub"]["enabled"].as_bool(), Some(true));
     assert_eq!(chart["outside"]["enabled"].as_bool(), Some(false));
-    assert_eq!(chart["outside"]["route"].as_str(), Some("direct"));
+    assert_eq!(chart["outside"]["route"].as_str(), Some("relay"));
 }
 
 /// An entry that is not outside gets the values with a note, and a size or a
@@ -132,7 +137,7 @@ fn an_entry_inside_the_cluster_is_noted_and_what_is_missing_is_said() {
     );
     let y = parsed(&text);
     assert_eq!(y["outside"]["hubAddresses"][0].as_str(), Some("192.0.2.20"));
-    let mut config = HubConfig::parse(&config_text(OUTSIDE)).unwrap();
+    let mut config = HubConfig::parse(&config_text(DIRECT)).unwrap();
     for entry in &mut config.backends {
         entry.max_instances = None;
         entry.max_memory = None;
@@ -156,7 +161,7 @@ fn an_entry_inside_the_cluster_is_noted_and_what_is_missing_is_said() {
 /// (chart-outside-tests.sh runs the same file through `helm template`).
 #[test]
 fn the_addresses_are_required_and_checked_as_the_chart_checks_them() {
-    let none = values(OUTSIDE, &[]).unwrap_err();
+    let none = values(DIRECT, &[]).unwrap_err();
     assert!(none.contains("`--hub-address` is required"), "{none}");
     let cases = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -170,7 +175,7 @@ fn the_addresses_are_required_and_checked_as_the_chart_checks_them() {
     {
         let (class, input) = line.split_once('|').expect("CLASS|INPUT");
         *seen.entry(class).or_insert(0) += 1;
-        let got = values(OUTSIDE, &[input]);
+        let got = values(DIRECT, &[input]);
         let want = match class {
             "ok" => {
                 got.as_ref().unwrap_or_else(|e| panic!("{input}: {e}"));
@@ -189,10 +194,10 @@ fn the_addresses_are_required_and_checked_as_the_chart_checks_them() {
         assert!(seen.get(class).copied().unwrap_or(0) > 0, "no {class} case");
     }
     // The network form is named.
-    let e = values(OUTSIDE, &["192.0.2.20/24"]).unwrap_err();
+    let e = values(DIRECT, &["192.0.2.20/24"]).unwrap_err();
     assert!(e.contains("write the network form 192.0.2.0/24"), "{e}");
     // The same address twice is one, and a CIDR keeps its prefix.
-    let text = values(OUTSIDE, &["192.0.2.20", "192.0.2.20", "2001:db8::/32"]).unwrap();
+    let text = values(DIRECT, &["192.0.2.20", "192.0.2.20", "2001:db8::/32"]).unwrap();
     let y = parsed(&text);
     assert_eq!(y["outside"]["hubAddresses"].as_vec().unwrap().len(), 2);
     assert_eq!(
@@ -204,13 +209,13 @@ fn the_addresses_are_required_and_checked_as_the_chart_checks_them() {
 /// Which entry: the only one, the one named, and a refusal otherwise.
 #[test]
 fn the_entry_is_the_only_one_or_the_one_named() {
-    let two = config_text(OUTSIDE)
+    let two = config_text(DIRECT)
         + "\n[[backends]]\nname = \"k8s2\"\nkind = \"kubernetes\"\nnamespace = \"other\"\n\
            volume_claim = \"openseat-data\"\n\
            agent_image = \"registry.example.com/openseat/agent@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n\
            architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"8GiB\"\n\
            api_server = \"https://192.0.2.20:6443\"\napi_ca_file = \"kubernetes-ca.crt\"\n\
-           api_token_file = \"kubernetes-token\"\n";
+           api_token_file = \"kubernetes-token\"\nagent_route = \"direct\"\n";
     let config = HubConfig::parse(&two).unwrap();
     let addresses = ["192.0.2.20".to_owned()];
     let e = outside_values(&config, None, &addresses).unwrap_err();
@@ -246,7 +251,7 @@ fn the_entry_is_the_only_one_or_the_one_named() {
 async fn the_command_reads_the_configuration_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hub.toml");
-    std::fs::write(&path, config_text(OUTSIDE)).unwrap();
+    std::fs::write(&path, config_text(DIRECT)).unwrap();
     let text = print_outside_values(
         &path,
         Some("k8s"),
@@ -290,6 +295,7 @@ fn an_entry_that_goes_by_the_relay_gets_the_relay_s_values() {
         pod_ranges: vec!["10.42.0.0/16".to_owned()],
         service_ranges: vec!["10.43.0.0/16".to_owned()],
         node_ranges: vec!["192.0.2.0/24".to_owned(), "198.51.100.7".to_owned()],
+        route: None,
     };
     let text = relay_values_with(&facts).unwrap();
     let y = parsed(&text);
@@ -354,7 +360,7 @@ fn what_the_relay_lacks_is_said_and_a_bad_range_is_refused() {
         "{e}"
     );
     // A direct entry has none of it.
-    let direct = values(OUTSIDE, &["192.0.2.20"]).unwrap();
+    let direct = values(DIRECT, &["192.0.2.20"]).unwrap();
     assert!(
         !direct.contains("podRanges") && !direct.contains("relay"),
         "{direct}"
@@ -374,7 +380,7 @@ fn an_epoch_floor_in_the_entry_becomes_the_charts_fence_block() {
     .unwrap();
     let chart = parsed(&chart);
     let text = values(
-        &format!("{OUTSIDE}\nepoch_floor = \"openseat-epoch-floor\""),
+        &format!("{DIRECT}\nepoch_floor = \"openseat-epoch-floor\""),
         &["192.0.2.20"],
     )
     .unwrap();
@@ -387,7 +393,39 @@ fn an_epoch_floor_in_the_entry_becomes_the_charts_fence_block() {
     assert!(!chart["epochFence"]["enabled"].is_badvalue());
     assert!(!chart["epochFence"]["configMapName"].is_badvalue());
     assert_eq!(chart["epochFence"]["enabled"].as_bool(), Some(false));
-    let text = values(OUTSIDE, &["192.0.2.20"]).unwrap();
+    let text = values(DIRECT, &["192.0.2.20"]).unwrap();
     assert!(parsed(&text)["epochFence"].is_badvalue(), "{text}");
     assert!(text.contains("No `epoch_floor` in the entry"), "{text}");
+}
+
+/// [6.4-E] The default of a Hub outside is the relay: values made from an
+/// entry that names only the relay's address are the relay's; `--route
+/// direct` makes the direct ones of the same entry, and an entry that says
+/// `direct` gets them without the flag.
+#[test]
+fn the_values_are_the_relay_s_by_default_and_the_direct_ones_by_choice() {
+    let by_default = HubConfig::parse(&config_text(&format!(
+        "{OUTSIDE}\nrelay_address = \"192.0.2.30:30444\""
+    )))
+    .unwrap();
+    let addresses = ["192.0.2.20".to_owned()];
+    let text = outside_values(&by_default, None, &addresses).unwrap();
+    assert!(text.contains("`outside.route: relay`"), "{text}");
+    assert_eq!(parsed(&text)["outside"]["route"].as_str(), Some("relay"));
+    let facts = RelayFacts {
+        route: Some(AgentRoute::Direct),
+        ..RelayFacts::default()
+    };
+    let text = outside_values_with(&by_default, None, &addresses, &facts).unwrap();
+    assert_eq!(parsed(&text)["outside"]["route"].as_str(), Some("direct"));
+    assert!(parsed(&text)["outside"]["installation"].is_badvalue());
+    let direct = HubConfig::parse(&config_text(DIRECT)).unwrap();
+    let text = outside_values(&direct, None, &addresses).unwrap();
+    assert_eq!(parsed(&text)["outside"]["route"].as_str(), Some("direct"));
+    let facts = RelayFacts {
+        route: Some(AgentRoute::Relay),
+        ..RelayFacts::default()
+    };
+    let text = outside_values_with(&direct, None, &addresses, &facts).unwrap();
+    assert_eq!(parsed(&text)["outside"]["route"].as_str(), Some("relay"));
 }

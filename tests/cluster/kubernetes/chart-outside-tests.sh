@@ -86,6 +86,20 @@ refused "outside.enabled without outside.hubAddresses is refused" 'outside.hubAd
     --set 'outside.hubAddresses=null'
 refused "outside.enabled with an empty outside.hubAddresses is refused" 'outside.hubAddresses is required' \
     --set-json 'outside.hubAddresses=[]'
+# The default route is the relay (6.4-E): with outside.route left unset a render
+# asks for the relay's values, and the chart's own default says `relay`.
+sed '/^  route: direct$/d' "$work/values.yaml" >"$work/no-route.yaml"
+out=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/no-route.yaml" 2>&1)
+if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'outside.installation is required with outside.route: relay'; then
+    ok "outside.enabled with no outside.route is the relay and asks for its installation id"
+else
+    bad "outside.enabled with no outside.route is the relay and asks for its installation id" "$(first_line "$out")"
+fi
+if [ "$(helm show values "$chart" 2>/dev/null | awk '/^outside:/ { in_o = 1; next } in_o && /^  route:/ { print $2; exit }')" = relay ]; then
+    ok "the chart's default outside.route is relay"
+else
+    bad "the chart's default outside.route is relay" "$(helm show values "$chart" 2>&1 | grep -n '^  route:')"
+fi
 refused "an unknown outside.route is refused" 'it is direct or relay' --set outside.route=tunnel
 # Every address of hub-address-cases.txt, which the CLI's unit test reads too
 # (crates/openseat-hub, `kubernetes outside-values`): the same verdict, and

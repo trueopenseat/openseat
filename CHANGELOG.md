@@ -97,6 +97,25 @@ See the status and the known limitations in the [README](./README.md).
   the five minutes it assumed (kept only for an answer that has none). The
   `Date` header is no longer owed.
 
+### The `kubernetes` kind: the relay is the default way for a Hub outside (stage 6, 6.4-E, C85, C95)
+
+- **Changed (upgrade note for preview users):** for a Hub outside the
+  cluster `agent_route` now defaults to `relay`, and the chart's
+  `outside.route` too. An entry with `api_server` or `api_kubeconfig` that
+  names neither `agent_route` nor `relay_address` is refused at the load,
+  with a message that says the default is now the relay, names
+  `relay_address`, and says that `agent_route = "direct"` keeps the earlier
+  way. A release of the chart that leaves `outside.route` out is the relay's
+  and asks for its values. An entry that says `agent_route = "direct"`, and a
+  Hub inside the cluster, work as before.
+- `openseat-hub kubernetes outside-values` prints the relay's values by
+  default; `--route direct` prints the direct ones.
+- `openseat-hub check` says which route is in use; for `direct` it adds that
+  the relay is the default.
+- The relay's latency, throughput, a WebSocket held an hour and a replica
+  deleted under traffic are measured on a one-node cluster and recorded in
+  [the Kubernetes guide](./docs/kubernetes.md#what-the-relay-costs-u-e11).
+
 ### The `kubernetes` kind: the chart's content-only install for a Hub outside the cluster (stage 6, 6.4-F, C92, C93; in progress)
 
 - **`outside.enabled` with `outside.route: direct`** installs the content
