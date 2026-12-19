@@ -82,6 +82,16 @@ pub fn entries(config: &HubConfig) -> Vec<&BackendConfig> {
     }
 }
 
+/// Whether a backend of the configuration keeps notes of what it did in
+/// files of the data directory (a `podman` backend does; the others keep
+/// theirs in the database, or none). What `admin status` reads of the volume
+/// for them is read only then.
+pub fn keeps_notes_in_files(config: &HubConfig) -> bool {
+    entries(config)
+        .into_iter()
+        .any(|entry| entry.kind == BackendKind::Podman)
+}
+
 /// Where the Hub keeps its files. The helper serves the host's runtime
 /// directory, `/run/P` of the configuration's prefix (C156(5)), so a Hub
 /// with a `systemd` backend uses it; any other keeps its runtime files

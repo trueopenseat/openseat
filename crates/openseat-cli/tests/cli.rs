@@ -4166,3 +4166,45 @@ fn status_and_versions_show_the_backend() {
     let ran = run(home.signed_in(&mock).args(["status", "-s", "demo"]), "").expect(0);
     assert!(ran.stdout.contains("backend:  b"), "{ran:#?}");
 }
+
+/// [6.4-D] `admin status` while the gate of `hub.lock` is shut (C89,
+/// C105): the parts the Hub did not read are said unknown, never as if
+/// they were found absent, and the warnings say why.
+#[test]
+fn admin_status_says_what_it_did_not_read() {
+    let status = serde_json::json!({
+        "node": {"id": "local", "host": "hub", "platform": "linux"},
+        "backend": {"name": "k8s", "kind": "kubernetes", "protections": [], "ready": true},
+        "database": {"kind": "sqlite", "available": false, "schema_version": 1},
+        "versions": {"hub": "0.1.0", "api": ["v1"], "project_schema": [1], "plan": 1,
+            "uv": null, "renv": null},
+        "host_budget": {"instances": 0, "max_instances": 10, "memory": "0B",
+            "max_memory": null},
+        "content_mode": "subdomain",
+        "warnings": [
+            "hub.lock: PROBLEM: hub.lock was last confirmed 25 s ago, more than 20 s",
+            "status: the gate of hub.lock is shut, so the database is not read (the volume \
+             does not answer); shown as unknown: database, host_budget.memory"
+        ],
+        "backends": [],
+        "unknown": ["database", "host_budget.memory", "backends"],
+    });
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/admin/status") {
+            return json(200, &status);
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["admin", "status"]), "").expect(0);
+    for expected in [
+        "database: sqlite, UNKNOWN (not read), schema 1",
+        "0 of 10 instances, UNKNOWN of unchecked memory",
+        "backends: UNKNOWN (not read)",
+        "warning:  hub.lock: PROBLEM: hub.lock was last confirmed 25 s ago",
+        "warning:  status: the gate of hub.lock is shut, so the database is not read",
+    ] {
+        assert!(ran.stdout.contains(expected), "{expected}: {ran:#?}");
+    }
+    assert!(!ran.stdout.contains("NOT available"), "{ran:#?}");
+}

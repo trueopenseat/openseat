@@ -36,6 +36,7 @@ pub mod secrets;
 pub mod sources;
 pub mod spaces;
 pub mod sse;
+pub mod status_reads;
 pub mod tokens;
 pub mod uploads;
 pub mod users;

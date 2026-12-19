@@ -106,6 +106,13 @@ pub struct AdminStatus {
     /// (C129(1), (3)).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub environments_held: Vec<HeldEnvironment>,
+    /// The parts of this answer that could not be read: the gate of
+    /// `hub.lock` was shut, or the read did not answer in time (C89, C105). Each
+    /// is named by its place in the answer (`database`, `host_budget.memory`,
+    /// `versions.uv`, `backends`, `warnings`); what such a part shows is not
+    /// known, and a warning says why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<String>,
 }
 
 /// An environment key held because it could not be put right.
@@ -184,6 +191,7 @@ mod tests {
             warnings: vec!["isolation.require does not list network_policy".into()],
             backends: Vec::new(),
             environments_held: Vec::new(),
+            unknown: Vec::new(),
         };
         round_trip(
             &status,
@@ -223,6 +231,15 @@ mod tests {
                 "message": "the note is not understood",
                 "since": "2023-11-14T22:13:20.000Z", "tries": 3}),
         );
+        // The parts that could not be read are named, and only then.
+        let unread = AdminStatus {
+            unknown: vec!["database".into()],
+            ..status
+        };
+        let said = serde_json::to_value(&unread).unwrap();
+        assert_eq!(said["unknown"], json!(["database"]));
+        let back: AdminStatus = serde_json::from_value(said).unwrap();
+        assert_eq!(back, unread);
         assert_eq!(STATUS.path, "/api/v1/admin/status");
     }
 }

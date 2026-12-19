@@ -460,6 +460,7 @@ impl SweepGates {
 
     /// Gives a backend the list of pods the Hub last read, as `settle`
     /// does: for the tests of what shows a pod, which have no cluster.
+    #[doc(hidden)] // `pub` only for the tests of other crates.
     pub fn record_pods(&self, backend: &str, seen: PodsSeen) {
         let mut all = lock(&self.0);
         let entry = all.entry(backend.to_owned()).or_insert_with(|| {

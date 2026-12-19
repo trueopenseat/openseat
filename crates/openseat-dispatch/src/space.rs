@@ -633,6 +633,7 @@ impl SpaceCore {
                 .current
                 .as_ref()
                 .and_then(|s| s.environment_tree.clone()),
+            memory: self.current.as_ref().map(|s| s.settings.memory),
             instances,
             slots_in_use: in_use,
             slots_total,
@@ -663,6 +664,7 @@ impl SpaceCore {
             spec_current: i.generation == self.generation,
             user: i.user,
             environment_tree: i.spec.as_ref().and_then(|s| s.environment_tree.clone()),
+            memory: i.spec.as_ref().map(|s| s.settings.memory),
         }
     }
 

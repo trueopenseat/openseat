@@ -632,7 +632,7 @@ fn lacks_and_platform_changed_read_the_shared_directory_through_the_guarded_call
 #[test]
 fn the_number_is_read_before_the_settings_and_the_tree() {
     let lib = source_of("openseat-deploy/src/lib.rs");
-    let wanted = body_of(&lib, "pub async fn wanted_spec(");
+    let wanted = body_of(&lib, "async fn wanted_spec_numbered(");
     let number = wanted
         .find("self.wanted_number(")
         .expect("the number is read");
