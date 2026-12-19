@@ -409,7 +409,7 @@ initContainers:
 {{- $v := .Values -}}
 {{- $o := $v.outside -}}
 {{- if not (regexMatch "^[A-Za-z0-9._-]{1,64}$" (toString $o.installation)) -}}
-{{- fail "outside.installation is required with outside.route: relay: the Hub's installation id (openseat-hub kubernetes outside-values prints it)" -}}
+{{- fail "outside.installation is required with outside.route: relay, which is the chart's default since piece 6.4-E (outside.route: direct keeps the earlier way): the Hub's installation id (openseat-hub kubernetes outside-values prints it)" -}}
 {{- end -}}
 {{- if not (contains "-----BEGIN CERTIFICATE-----" (toString $o.relay.hubAuthorities)) -}}
 {{- fail "outside.relay.hubAuthorities is required with outside.route: relay: the certificates of the Hub's authorities, in PEM (openseat-hub kubernetes outside-values prints them)" -}}

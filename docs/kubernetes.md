@@ -1811,7 +1811,7 @@ the lock on the shared volume with its gate, the stand-down of a Hub that
 may hold a copy of the state, and `check`'s lines for the Hub's own mount
 (6.4-D); and the chart's content-only install for the direct route
 (6.4-F, [below](#the-charts-content-only-install)); and the relay, the
-second way to the agents (6.4-E, [below](#the-relay)). Until the cluster run, a Hub outside is not a supported
+way to the agents, the default (6.4-E, [below](#the-relay)). Until the cluster run, a Hub outside is not a supported
 installation.
 
 A Hub outside (by `api_server` or by `api_kubeconfig`) serves `kubernetes`
@@ -1985,10 +1985,31 @@ The way to the agents is a section of its own ([the relay](#what-check-says-of-t
 
 ### The relay
 
-`agent_route = "relay"` (chart `outside.route: relay`, C87, piece 6.4-E) is
-the second way for a Hub outside the cluster to reach its agents. With the
-direct route the Hub's host needs a route to every pod's address; with the
-relay it needs a route to one address, the relay's Service. The relay runs
+`agent_route = "relay"` (chart `outside.route: relay`, C85, C87, piece
+6.4-E) is **the default** way for a Hub outside the cluster to reach its
+agents; `agent_route = "direct"` (chart `outside.route: direct`) is the
+other. With the direct route the Hub's host needs a route to every pod's
+address; with the relay it needs a route to one address, the relay's
+Service.
+
+**Upgrading from a preview in which the default was `direct`.** An entry of
+a Hub outside (`api_server` or `api_kubeconfig`) that names neither
+`agent_route` nor `relay_address` no longer loads: the Hub refuses to start,
+and `check` and `outside-values` refuse the file, with a message that says
+the default is now the relay, names `relay_address`, and says that
+`agent_route = "direct"` keeps the old way. To go on as before, add that one
+line to the entry and set `outside.route: direct` in the chart's values (the
+chart's own default is now `relay`; a release whose values leave the route
+out would ask for the relay's installation id, ranges and authorities, and
+refuse to render without them). To take the relay, make its values with
+`openseat-hub kubernetes outside-values` (it now prints the relay's;
+`--route direct` prints the direct ones), upgrade the release, and write the
+relay's address as `relay_address`. An entry that says `agent_route`
+explicitly, and a Hub inside the cluster (which always dials the pods), are
+as they were. `check` says in its section which route is in use and, for
+`direct`, that the relay is the default.
+
+The relay runs
 in the Hub's namespace as the agent's image (`openseat-agent relay`), two
 replicas behind a Service, with a disruption budget of one.
 
@@ -2026,7 +2047,7 @@ a link. Its list of authorities in `opened` is advisory.
 The entry:
 
 ```toml
-agent_route = "relay"                 # default "direct"
+agent_route = "relay"                 # the default of a Hub outside; "direct" keeps the pods' own addresses
 relay_address = "192.0.2.30:30444"    # the Service as the Hub's host reaches it: an address and a port, no name
 # relay_connect_timeout = "10s"       # for the relay's answer to a request to open; at most 120s
 ```
@@ -2051,8 +2072,8 @@ outside:
     service: {type: NodePort}         # or LoadBalancer; externalTrafficPolicy is always Local
 ```
 
-`openseat-hub kubernetes outside-values --hub-address ADDR --pod-range CIDR
---service-range CIDR --node-range CIDR` prints these values from the entry,
+`openseat-hub kubernetes outside-values [--route direct] --hub-address ADDR
+--pod-range CIDR --service-range CIDR --node-range CIDR` prints these values from the entry,
 reading the installation id from the database and the authorities from the
 keys directory (what it cannot read is a comment that says so).
 
@@ -2150,6 +2171,158 @@ is a problem. The check pods are reached through the
 relay: where a pod cannot be reached through it, that is a problem. The
 source address the relay's rule sees on a load balancer cannot be seen from
 the Hub and is said as not verified.
+
+#### What the relay costs (U-E11)
+
+*(Stage 6, piece 6.4-E; C85, C95, C106, C107.)* C95 asks of a Hub outside,
+before it leaves preview, the relay's latency and throughput against the
+direct route, a WebSocket held for an hour, and a relay replica deleted
+under traffic. This is one run of them, made when the relay became the
+default.
+
+**The rig, and what it cannot show.** One machine did everything: a one-node
+k3s 1.37 with kube-router (no service load balancer: the relay was a
+`NodePort` with `externalTrafficPolicy: Local`, two replicas, both on the
+node), an NFS 4.2 export served by the same machine, PostgreSQL 18 on a Unix
+socket, the Hub as a systemd unit of a user outside the content ranges
+(release build of this tree), and the load generator (`oha` 1.17, and two
+small Python programs for the WebSocket and the steady traffic, which are in
+the repository: `tests/cluster/kubernetes/relay-ws-hold.py` and
+`relay-steady-probe.py`; the application is `relay-fixture/`, deployed as a
+`fastapi` space after `uv lock`). Six virtual cores for all of it. The
+application is the smallest ASGI program (uvicorn, one instance, 100
+slots): a short answer, a streamed answer of a given size, an upload that is
+read and counted, and a WebSocket that echoes. The same release served both
+routes in turn: `agent_route = "direct"` and the chart's direct values, then
+the entry without any route key but `relay_address` and the chart's relay
+values (the Hub stopped and started between them; the instance went on, and
+the Hub adopted it). The Hub's address, the relay and the pod were all on one
+host, so **the "network" between them is the machine's own: loopback and a
+bridge, with no wire, no real latency, no loss and no limit but the CPU.**
+The numbers say what the relay adds in work and in copies; they do not say
+what it adds across a network, where a wire or a load balancer in the path
+would add its own latency and cap the throughput before the relay's copy
+does.
+
+**Latency** (a request to the instance through the Hub; milliseconds; the
+median of the runs; "n" is all requests of the runs):
+
+| Load | Route | n | p50 | p95 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| 1 connection, as fast as it goes | direct | 9,000 | 1.79 | 2.49 | 3.41 |
+| | relay | 9,000 | 2.17 | 3.12 | 4.17 |
+| 1 connection, 150 a second | direct | 6,000 | 2.20 | 3.29 | 4.74 |
+| | relay | 6,000 | 2.54 | 3.59 | 4.66 |
+| 16 connections, 400 a second | direct | 16,000 | 1.86 | 2.68 | 3.69 |
+| | relay | 16,000 | 2.19 | 3.32 | 4.56 |
+| 16 connections, as fast as they go | direct | 30,000 | 10.95 | 17.96 | 21.57 |
+| | relay | 30,000 | 10.87 | 17.67 | 21.52 |
+
+Every request was answered `200`. At a fixed rate the relay adds about 0.3
+to 0.4 ms at the median. At the 99th percentile it adds 0.76 ms with one
+connection going as fast as it can and 0.87 ms with 16 at 400 a second; at
+150 a second on one connection the relay's 99th percentile (4.66) was a
+little below direct's (4.74), which is within the runs' spread; one connection going as fast as it can does 534 requests a
+second direct and 440 through the relay. With 16 connections going as fast as
+they can, the one instance is the limit (about 1,370 requests a second on
+both routes), and the two are the same within the runs' spread: there the
+application, not the route, is measured.
+
+**Throughput** (100 MB, 104,857,600 bytes, streamed by the application or
+sent as the body of a `POST` the application reads; decimal MB a second;
+the median of the runs):
+
+| Load | Direction | direct | relay | relay / direct |
+| --- | --- | --- | --- | --- |
+| 1 request at a time (12 requests) | download | 117 | 77 | 0.66 |
+| | upload | 184 | 107 | 0.58 |
+| 4 at a time (8 requests; the run's aggregate) | download | 139 | 88 | 0.63 |
+| | upload | 204 | 129 | 0.63 |
+
+Downloads and uploads were separate runs. All answered `200`, the upload counted at 104,857,600 bytes. On this
+machine the relay carries a bulk transfer at about 58 to 66% of the direct
+route's speed: an extra process, an extra loopback connection, and two
+copies of every byte through user space, which the CPU pays for, not a wire.
+
+**The relay's own cost**, from the container runtime's counters over each
+load (the replica that held the Hub's links; the other replica stayed at
+0 CPU and 0.5 MiB):
+
+| Load | CPU of the relay replica | its memory (peak) | Hub CPU, memory | the application |
+| --- | --- | --- | --- | --- |
+| idle | 0.00 core | 1.0 MiB | 0.00, 81 MiB | |
+| 16 connections, small requests, 20 s | 0.37 core | 1.8 MiB | 1.00 core, 81 MiB | 1.00 core (its limit) |
+| 8 downloads of 100 MB, 4 at a time | 0.50 core | 1.9 MiB | 0.77 core, 81 MiB | 0.10 core |
+| 8 uploads of 100 MB, 4 at a time | 0.49 core | 1.7 MiB | 0.62 core, 83 MiB | 0.70 core |
+
+A relay replica copying about 90 to 130 MB a second in each direction used
+half a core and under two MiB. One replica held all the Hub's links in every
+run (the Hub holds one link for each running instance, and a connection to a
+`NodePort` with `Local` goes to a pod on the node it reached), so the second
+replica is for replacement, not for sharing the load. The Hub's own
+figures are for the relay route; they were not measured on the direct route.
+
+**A WebSocket held for an hour.** One WebSocket through the Hub and the
+relay, from 02:29:00 to 03:31:01 (3,721 s), a text message of its own every
+30 s that the application echoed: 124 messages, all echoed, none lost, none
+out of order; round trip 0.91 ms at the least, 1.60 ms at the median, 5.85 ms
+at the most. The Hub also carried the benchmarks above (about ten minutes of
+heavy traffic) during that hour, and the socket was not touched by them. It
+did not drop, and nothing in the Hub's or the relay's log said anything of it.
+
+**A relay replica deleted under traffic.** 20 requests a second (new
+connection each, 1,800 over 90 s), and at the 30th second one replica was
+deleted with `kubectl delete pod`; the replica that held the links was told
+apart from the other by the established connections in each pod's network
+namespace.
+
+| What was deleted | Failed of 1,800 | What the clients saw | The pair of replicas again |
+| --- | --- | --- | --- |
+| the replica with the links, graceful (2 runs) | 0, 0 | slowest request in the next 10 s: 34 ms, 14 ms | ready 1.1 s, 2.2 s after |
+| the replica with the links, `--grace-period=0 --force` (2 runs) | 0, 0 | the requests that began in the first 150 ms waited about 5.0 s (the longest 5.01 s and 5.03 s), then were answered `200` | ready 1.6 s, 1.7 s after |
+| the other replica, forced | 0 | 9 ms | 1.6 s |
+
+So steady traffic lost nothing, and the worst case was a stall of about
+five seconds with a replica killed without a grace period. That is
+consistent with the Hub's five-second connect wait (a new connection to the
+relay's port while the Service still named the pod that was gone); it was not
+separated further. A **request that is in flight when the
+replica that carries it ends does fail**: a 2 GB download cut five seconds
+in ended with curl's exit 18 at 401,856,640 bytes, and a **WebSocket on that
+replica is closed** (the Hub's end saw the peer close; in both in-flight runs it ended
+at the second of the deletion). The download was in flight in the second of
+those two runs only (in the first, a fault of the script let it finish before
+the deletion; only its WebSocket was cut). In that second run the first
+request after was answered in 2.2
+s (the Hub opening its link again, now to the new replica), and the next
+ones as before. Applications that hold a WebSocket must reconnect, as they
+must when the Hub restarts.
+
+**What the comparison shows.** For ordinary requests the relay is cheap: a
+third of a millisecond at the median on a request of two milliseconds, no
+difference where the application is the limit, half a core and a couple of
+MiB for what the application can serve. For bulk transfers it costs about
+34 to 42% of the direct speed on this rig, because every byte is copied once
+more in a user-space process. Losing a replica costs the links through it:
+nothing for idle ones, the transfers and sockets in flight for busy ones,
+and, for a replica killed hard, a few seconds before the next request.
+What it buys is the point of the route: the Hub's host needs one address and
+no route to the pods, and the Hub's TLS to each agent is unchanged (no
+middlebox holds a key). That, and not speed, is why it is the default.
+
+**What this run did not show.** A cluster with more than one node, a real
+network (the latencies and the loss of a wire; the MTU of an overlay), a
+load balancer in front of the relay (a proxying one changes the source
+address the relay's rule sees; failover between nodes, which a `NodePort`
+with `Local` does not give), more than one instance and many links at a
+time, a WebSocket held longer than an hour or with more traffic on it, the
+direct route's Hub resource use, a Hub host that is not a node (the
+export's `secure` and root squashing for the Hub's own address, which this
+rig, with the Hub on the node's own machine, had to turn off: U-E11 still
+owes that run), and the cost of the TLS inside the link on
+its own (it is the same on both routes). The figures are those of one run
+each, on a machine whose six cores the Hub, the relay, the application and
+the load generator shared.
 
 ### The Hub's own mount of the shared volume
 
@@ -2647,7 +2820,8 @@ them twice:
 
 ```bash
 openseat-hub kubernetes outside-values --config /etc/openseat/hub.toml \
-    --hub-address 192.0.2.20 --hub-address 198.51.100.0/28 > outside-values.yaml
+    --route direct --hub-address 192.0.2.20 --hub-address 198.51.100.0/28 \
+    > outside-values.yaml
 helm upgrade --install openseat ./openseat-hub --namespace openseat \
     -f outside-values.yaml --set storage.nfs.server=192.0.2.10 \
     --set storage.nfs.path=/export/openseat
@@ -2659,7 +2833,10 @@ know what the entry does not hold, and says so in comments: the export's
 address and path (`storage.nfs.*`) and the volume's group
 (`content.volumeGroup`, the group the Hub's user belongs to on its host).
 The addresses are required: they are the source of the Hub's connections as
-the pods see it, which the configuration cannot tell.
+the pods see it, which the configuration cannot tell. The example asks for
+the direct values (`--route direct`); without it the command prints the
+relay's, which also need `--pod-range`, `--service-range` and `--node-range`
+(see [the relay](#the-relay)).
 
 ### The token and its renewal
 
@@ -2873,7 +3050,9 @@ and [fencing the old host](#fencing-the-old-host) is yours.
    Mount the export on the host at `server.data_dir` ([above](#the-hubs-host-and-the-shared-volume)),
    write the host's `hub.toml` with `api_server` and the route, make the token,
    and upgrade the chart with `outside.enabled: true`
-   (`openseat-hub kubernetes outside-values` makes the values).
+   (`openseat-hub kubernetes outside-values` makes the values: with
+   `--route direct` for `agent_route = "direct"`, or by default the relay's,
+   which also need `--pod-range`, `--service-range` and `--node-range`).
 5. Run `openseat-hub check` on the host, then start the Hub. Its runtime
    directory is new, so it takes the slow path of a Hub on a new host once; its
    first contact raises every pod's epoch.

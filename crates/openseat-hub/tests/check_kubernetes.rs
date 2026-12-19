@@ -608,6 +608,9 @@ fn outside_config(
     entry.api_ca_file = Some("kubernetes-ca.crt".into());
     entry.api_token_file = Some("kubernetes-token".into());
     entry.name_service = name_service.then(|| "10.43.0.10".to_owned());
+    // The default of a Hub outside is the relay; these tests are of the
+    // pods' own addresses unless one sets the relay itself.
+    entry.agent_route = Some(openseat_types::config::AgentRoute::Direct);
     config
 }
 
@@ -647,12 +650,15 @@ async fn check_from_outside_names_the_way_to_the_agents() {
     let (authority, api) = outside_cluster(Outside::default()).await;
     let mut config = outside_config(dir.path(), &authority, &api, MONTH, true);
     database(&config).await;
+    config.backends.first_mut().unwrap().agent_route =
+        Some(openseat_types::config::AgentRoute::Direct);
     let (text, _) = openseat_hub::check::report(&config).await;
     let lines = section(&text, OUTSIDE);
     assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("the direct route (`agent_route = \"direct\"`)")),
+        lines.iter().any(
+            |l| l.contains("the direct route (`agent_route = \"direct\"`")
+                && l.contains("the relay is the default")
+        ),
         "{lines:#?}"
     );
     let entry = config.backends.first_mut().unwrap();
@@ -663,10 +669,9 @@ async fn check_from_outside_names_the_way_to_the_agents() {
     assert!(!ok, "{text}");
     let lines = section(&text, OUTSIDE);
     assert!(
-        lines.iter().any(
-            |l| l.contains("the relay (`agent_route = \"relay\"`) at 127.0.0.1:1")
-                && l.contains("end to end")
-        ),
+        lines.iter().any(|l| l.contains(
+            "the relay (`agent_route = \"relay\"`, the default of a Hub outside) at 127.0.0.1:1"
+        ) && l.contains("end to end")),
         "{lines:#?}"
     );
     assert!(
@@ -804,6 +809,7 @@ async fn check_from_outside_by_a_kubeconfig_names_the_context_the_server_and_the
     let mut config = config(dir.path());
     let entry = config.backends.first_mut().unwrap();
     entry.api_kubeconfig = Some("kubeconfig".into());
+    entry.agent_route = Some(openseat_types::config::AgentRoute::Direct);
     database(&config).await;
     let (text, _) = openseat_hub::check::report(&config).await;
     let lines = section(&text, OUTSIDE);

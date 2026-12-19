@@ -513,7 +513,7 @@ mod tests {
         // The direct route asks nothing.
         let mut direct = relay_config("127.0.0.1:1");
         let entry = direct.backends.first_mut().unwrap();
-        entry.agent_route = None;
+        entry.agent_route = Some(openseat_types::config::AgentRoute::Direct);
         entry.relay_address = None;
         entry.relay_connect_timeout = None;
         assert_eq!(

@@ -1125,11 +1125,13 @@ pub struct BackendConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch_floor: Option<String>,
     /// A Hub outside the cluster only (stage 6, §10.2, C85, piece 6.4-E):
-    /// how the Hub reaches the agents. `direct` (the default): it dials the
-    /// pod's address, which the operator's network routes to its host.
-    /// `relay`: it dials the relay in the cluster (`relay_address`), which
-    /// joins its connection to the pod's agent; the agent's TLS, its
-    /// certificate and its epoch pass through unchanged.
+    /// how the Hub reaches the agents. `relay` (the default of a Hub
+    /// outside, piece 6.4-E): it dials the relay in the cluster
+    /// (`relay_address`), which joins its connection to the pod's agent; the
+    /// agent's TLS, its certificate and its epoch pass through unchanged.
+    /// `direct`: it dials the pod's address, which the operator's network
+    /// routes to its host (the way of the earlier previews; name it to keep
+    /// it). A Hub inside always dials the pods itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_route: Option<AgentRoute>,
     /// With `agent_route = "relay"`: the relay's exposed address, an IP
@@ -1146,11 +1148,14 @@ pub struct BackendConfig {
 }
 
 /// The way a Hub outside the cluster reaches the agents (stage 6, C85).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// There is no `Default`: the default of a Hub outside is the relay and of a
+/// Hub inside the pods' addresses, and [`BackendConfig::kubernetes_agent_route`]
+/// is the one place that says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRoute {
     /// The pod's address, routed to the Hub's host by the operator.
-    #[default]
     Direct,
     /// Through the relay (C87).
     Relay,
@@ -1421,9 +1426,14 @@ impl BackendConfig {
     }
 
     /// The way a Hub outside reaches the agents of this entry (C85): its
-    /// own `agent_route`, or `direct`.
+    /// own `agent_route`, or, for a Hub outside, the relay (piece 6.4-E);
+    /// a Hub inside dials the pods (`direct`).
     pub fn kubernetes_agent_route(&self) -> AgentRoute {
-        self.agent_route.unwrap_or_default()
+        match self.agent_route {
+            Some(route) => route,
+            None if self.api_outside() => AgentRoute::Relay,
+            None => AgentRoute::Direct,
+        }
     }
 
     /// The relay of an entry with `agent_route = "relay"`; `None` for
@@ -4852,12 +4862,16 @@ impl HubConfig {
         let route = backend.kubernetes_agent_route();
         if route == AgentRoute::Relay {
             let Some(address) = &backend.relay_address else {
-                return Err(fail(
-                    &format!("{key}.relay_address"),
+                let why = if backend.agent_route.is_some() {
                     "is required with `agent_route = \"relay\"`: the relay's exposed address, \
                      `<address>:<port>`"
-                        .to_owned(),
-                ));
+                } else {
+                    "is required: the way of a Hub outside to the agents is now the relay by \
+                     default (set `relay_address`, the relay's exposed address, \
+                     `<address>:<port>`); `agent_route = \"direct\"` keeps the earlier way, \
+                     the pods' own addresses"
+                };
+                return Err(fail(&format!("{key}.relay_address"), why.to_owned()));
             };
             rule(
                 &format!("{key}.relay_address"),
@@ -7905,7 +7919,7 @@ path = "/usr/bin/python3.12"
     #[test]
     fn the_epoch_floor_names_a_config_map_and_a_hub_outside_on_postgresql_needs_it() {
         let outside = "api_server = \"https://192.0.2.20:6443\"\n\
-                       api_ca_file = \"ca\"\napi_token_file = \"t\"";
+                       api_ca_file = \"ca\"\napi_token_file = \"t\"\nagent_route = \"direct\"";
         let with = format!("{outside}\nepoch_floor = \"openseat-epoch-floor\"");
         let config = HubConfig::parse(&kubernetes_alone(&kubernetes(&with))).unwrap();
         assert_eq!(
@@ -7965,7 +7979,8 @@ path = "/usr/bin/python3.12"
     fn a_hub_outside_the_cluster_serves_kubernetes_entries_only() {
         let outside = "api_server = \"https://192.0.2.20:6443\"\n\
                        api_ca_file = \"kubernetes-ca.crt\"\n\
-                       api_token_file = \"kubernetes-token\"";
+                       api_token_file = \"kubernetes-token\"\n\
+                       agent_route = \"direct\"";
         refused(
             &kubernetes(outside),
             "backends[default].kind",
@@ -7976,12 +7991,12 @@ path = "/usr/bin/python3.12"
         assert_eq!(alone.backends.len(), 1);
         // The same by a kubeconfig (6.4-I): the rule knows both forms.
         refused(
-            &kubernetes("api_kubeconfig = \"kubeconfig\""),
+            &kubernetes("api_kubeconfig = \"kubeconfig\"\nagent_route = \"direct\""),
             "backends[default].kind",
             "serves `kubernetes` backends only",
         );
         let alone = HubConfig::parse(&kubernetes_alone(&kubernetes(
-            "api_kubeconfig = \"kubeconfig\"",
+            "api_kubeconfig = \"kubeconfig\"\nagent_route = \"direct\"",
         )))
         .unwrap();
         assert!(alone.kubernetes_outside());
@@ -8130,7 +8145,8 @@ path = "/usr/bin/python3.12"
         let kubernetes = |more: &str| kubernetes_alone(&kubernetes(more));
         let outside = "api_server = \"https://192.0.2.20:6443\"\n\
                        api_ca_file = \"kubernetes-ca.crt\"\n\
-                       api_token_file = \"kubernetes-token\"";
+                       api_token_file = \"kubernetes-token\"\n\
+                       agent_route = \"direct\"";
         let config = HubConfig::parse(&kubernetes(outside)).unwrap();
         let entry = config.backend("k8s").unwrap();
         let api = entry
@@ -8264,7 +8280,7 @@ path = "/usr/bin/python3.12"
     #[test]
     fn a_hub_outside_names_the_clusters_name_service() {
         let by_token = "api_server = \"https://192.0.2.20:6443\"\napi_ca_file = \"ca\"\n\
-                        api_token_file = \"t\"";
+                        api_token_file = \"t\"\nagent_route = \"direct\"";
         let config = HubConfig::parse(&kubernetes_alone(&kubernetes(&format!(
             "{by_token}\nname_service = \"10.43.0.10\""
         ))))
@@ -8278,7 +8294,7 @@ path = "/usr/bin/python3.12"
         assert_eq!(HubConfig::parse(&text).unwrap(), config);
         // By a kubeconfig, and of version 6.
         let by_file = HubConfig::parse(&kubernetes_alone(&kubernetes(
-            "api_kubeconfig = \"kubeconfig\"\nname_service = \"fd00:10:43::a\"",
+            "api_kubeconfig = \"kubeconfig\"\nagent_route = \"direct\"\nname_service = \"fd00:10:43::a\"",
         )))
         .unwrap();
         assert_eq!(
@@ -8321,8 +8337,8 @@ path = "/usr/bin/python3.12"
         }
     }
 
-    /// [6.4-E] A Hub outside reaches the agents `direct` (the default) or
-    /// through the relay (C85, C87): the relay's address is an IP address
+    /// [6.4-E] A Hub outside reaches the agents through the relay (the
+    /// default) or `direct` (C85, C87): the relay's address is an IP address
     /// and a port, required with `relay` and refused without it, and none
     /// of the three keys is for a Hub inside.
     #[test]
@@ -8334,13 +8350,60 @@ path = "/usr/bin/python3.12"
                 "{by_token}\n{extra}"
             ))))
         };
-        // The default is direct.
-        let plain = parse("").unwrap();
-        let entry = plain.backend("k8s").unwrap();
+        // The default of a Hub outside is the relay (6.4-E): with its address
+        // alone the route is the relay; with none the entry is refused, and the
+        // words say the default changed, name `relay_address` and the old way.
+        let by_default = parse("relay_address = \"192.0.2.30:7444\"").unwrap();
+        let entry = by_default.backend("k8s").unwrap();
+        assert_eq!(entry.kubernetes_agent_route(), AgentRoute::Relay);
+        assert_eq!(
+            entry.kubernetes_relay().map(|r| r.address),
+            Some("192.0.2.30:7444".parse().unwrap())
+        );
+        parse("relay_connect_timeout = \"5s\"\nrelay_address = \"192.0.2.30:7444\"").unwrap();
+        let plain = kubernetes(by_token);
+        for part in [
+            "relay by default",
+            "`relay_address`",
+            "`agent_route = \"direct\"` keeps the earlier way",
+        ] {
+            refused(&plain, "backends[k8s].relay_address", part);
+        }
+        refused(
+            &kubernetes(&format!("{by_token}\nrelay_connect_timeout = \"5s\"")),
+            "backends[k8s].relay_address",
+            "relay by default",
+        );
+        // A kubeconfig-only entry outside with no route is refused as well.
+        refused(
+            &kubernetes("api_kubeconfig = \"kubeconfig\""),
+            "backends[k8s].relay_address",
+            "relay by default",
+        );
+        // With several entries, the refusal names the one that lacks a route.
+        let two = format!(
+            "{}\n[[backends]]\nname = \"k8s-two\"\nkind = \"kubernetes\"\nnamespace = \"two\"\n\
+             volume_claim = \"two\"\nagent_image = \"registry.example.com/a@sha256:{DIGEST}\"\n\
+             architecture = \"arm64\"\nmax_instances = 5\nmax_memory = \"1GiB\"\n{by_token}\n",
+            kubernetes(&format!("{by_token}\nrelay_address = \"192.0.2.30:7444\""))
+        );
+        let message = error_of(&kubernetes_alone(&two));
+        assert!(
+            message.contains("backends[k8s-two].relay_address")
+                && !message.contains("backends[k8s].relay_address"),
+            "{message}"
+        );
+        // A Hub inside loads with no route key at all, and dials the pods.
+        let inside = HubConfig::parse(&kubernetes("")).unwrap();
+        assert_eq!(
+            inside.backend("k8s").unwrap().kubernetes_agent_route(),
+            AgentRoute::Direct
+        );
+        // An explicit `direct` keeps working unchanged.
+        let direct = parse("agent_route = \"direct\"").unwrap();
+        let entry = direct.backend("k8s").unwrap();
         assert_eq!(entry.kubernetes_agent_route(), AgentRoute::Direct);
         assert_eq!(entry.kubernetes_relay(), None);
-        let direct = parse("agent_route = \"direct\"").unwrap();
-        assert_eq!(direct.backend("k8s").unwrap().kubernetes_relay(), None);
         // The relay, with its address and the default wait.
         let relay = parse("agent_route = \"relay\"\nrelay_address = \"192.0.2.30:7444\"").unwrap();
         let entry = relay.backend("k8s").unwrap();
@@ -8392,18 +8455,17 @@ path = "/usr/bin/python3.12"
             );
         }
         // The address and the wait mean nothing for `direct`.
-        for extra in [
-            "relay_address = \"192.0.2.30:7444\"",
-            "agent_route = \"direct\"\nrelay_address = \"192.0.2.30:7444\"",
-        ] {
-            refused(
-                &kubernetes(&format!("{by_token}\n{extra}")),
-                "backends[k8s].relay_address",
-                "only with `agent_route = \"relay\"`",
-            );
-        }
         refused(
-            &kubernetes(&format!("{by_token}\nrelay_connect_timeout = \"5s\"")),
+            &kubernetes(&format!(
+                "{by_token}\nagent_route = \"direct\"\nrelay_address = \"192.0.2.30:7444\""
+            )),
+            "backends[k8s].relay_address",
+            "only with `agent_route = \"relay\"`",
+        );
+        refused(
+            &kubernetes(&format!(
+                "{by_token}\nagent_route = \"direct\"\nrelay_connect_timeout = \"5s\""
+            )),
             "backends[k8s].relay_connect_timeout",
             "only with `agent_route = \"relay\"`",
         );
@@ -8453,7 +8515,7 @@ path = "/usr/bin/python3.12"
     /// not taken without it, and either form makes the Hub outside.
     #[test]
     fn a_hub_outside_may_name_a_kubeconfig_in_place_of_the_three_keys() {
-        let by_file = "api_kubeconfig = \"kubeconfig\"";
+        let by_file = "api_kubeconfig = \"kubeconfig\"\nagent_route = \"direct\"";
         let config = HubConfig::parse(&kubernetes_alone(&kubernetes(by_file))).unwrap();
         let entry = config.backend("k8s").unwrap();
         assert!(entry.api_outside());
@@ -8510,14 +8572,16 @@ path = "/usr/bin/python3.12"
         refused(
             &kubernetes(
                 "api_server = \"https://192.0.2.20:6443\"\napi_ca_file = \"ca\"\n\
-                 api_token_file = \"t\"\napi_context = \"c\"",
+                 api_token_file = \"t\"\napi_context = \"c\"\nagent_route = \"direct\"",
             ),
             "backends[k8s].api_context",
             "api_kubeconfig",
         );
         for bad in ["/etc/kubeconfig", "../kubeconfig", "a/../../kubeconfig", ""] {
             refused(
-                &kubernetes(&format!("api_kubeconfig = \"{bad}\"")),
+                &kubernetes(&format!(
+                    "api_kubeconfig = \"{bad}\"\nagent_route = \"direct\""
+                )),
                 "backends[k8s].api_kubeconfig",
                 "keys directory",
             );
@@ -8551,7 +8615,7 @@ path = "/usr/bin/python3.12"
         );
         HubConfig::parse(&kubernetes_alone(&format!(
             "{second}api_server = \"https://192.0.2.20:6443\"\napi_ca_file = \"ca\"\n\
-             api_token_file = \"t\"\n"
+             api_token_file = \"t\"\nagent_route = \"direct\"\n"
         )))
         .unwrap();
     }

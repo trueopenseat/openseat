@@ -3,8 +3,8 @@
 {{- $r := $o.relay }}
 {{- $full := include "openseat.fullname" . }}
 # The relay of a Hub outside the cluster (stage 6, C87, piece 6.4-E): the
-# second way (`outside.route: relay`) for the Hub to reach the agents in
-# the content pods. It runs the agent's image as `openseat-agent relay`: it
+# way (`outside.route: relay`, the default; `direct` is the other) for the
+# Hub to reach the agents in the content pods. It runs the agent's image as `openseat-agent relay`: it
 # takes one TLS connection from the Hub (a certificate of the Hub's
 # authorities and this installation, nothing else), one request to open the
 # address of a pod in `outside.podRanges`, and then copies bytes. It holds
