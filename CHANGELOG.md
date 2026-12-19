@@ -118,8 +118,8 @@ See the status and the known limitations in the [README](./README.md).
 
 - **Several Hubs outside the cluster on one PostgreSQL database** (C96 (3)).
   `hub.lock` has a scope: the installation's file, exclusive for a Hub on
-  SQLite, and `hub.lock.copy-<id>` for the members outside that share one
-  database, shared among them. Every lock probes the others' files, so a
+  SQLite, and `hub.lock.outside` for the members outside that share one
+  database, shared among them (the copy's id is in `hub.lock.copy`). Every lock probes the others' files, so a
   Hub on SQLite, a Hub inside and a member of another copy are refused,
   in either order of start. Take-over and the count of C37 work for members
   outside through the database, as inside.
@@ -148,8 +148,14 @@ See the status and the known limitations in the [README](./README.md).
   `epochFence.createConfigMap` for GitOps.
 - `check` reports the fence: the floor, the epoch, three dry runs, the
   policies by name, the rights, and what is not verified.
-- Not done: no cluster run of the Hub against the policy, no `chart-tests.sh`
-  run on a cluster (cases are written); the floor is clock-based, so a host
+- A cluster run (one-node k3s 1.37, two members on one host, one PostgreSQL
+  database, the policy on) showed the members, the take-over, the count, a
+  copy refused, the fence's refusals of a create and a claim, and the
+  stand-down, and `chart-tests.sh` passed in full once the fixture pods of
+  its fence cases fitted Pod Security `restricted`
+  ([the run](./docs/kubernetes.md#what-a-cluster-run-of-several-hubs-outside-showed-piece-6-4-j)).
+  Not done: a second host, a physical restore, a lease lost on a real
+  network; the floor is clock-based, so a host
   whose clock is far ahead stands the others down. A physical restore
   (`pg_basebackup`, point-in-time recovery, a snapshot, a promoted standby)
   keeps the `system_identifier`, so it is the same copy to the Hub: only
