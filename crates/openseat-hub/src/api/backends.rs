@@ -659,14 +659,17 @@ mod tests {
         let outside = "api_server = \"https://192.0.2.20:6443\"\n\
                        api_ca_file = \"kubernetes-ca.crt\"\n\
                        api_token_file = \"kubernetes-token\"\n";
-        let direct = kubernetes_info_of(&kube_entry(outside), None, Some(5_000), None);
+        let direct = kubernetes_info_of(
+            &kube_entry(&format!("{outside}agent_route = \"direct\"\n")),
+            None,
+            Some(5_000),
+            None,
+        );
         assert_eq!(direct.mode, KubernetesMode::Outside);
         assert_eq!(direct.route, Some(KubernetesRoute::Direct));
         assert_eq!(direct.relay_address, None);
         assert_eq!(direct.api_read_at, Some(Timestamp::from_millis(5_000)));
-        let relay = kube_entry(&format!(
-            "{outside}agent_route = \"relay\"\nrelay_address = \"192.0.2.30:30444\"\n"
-        ));
+        let relay = kube_entry(&format!("{outside}relay_address = \"192.0.2.30:30444\"\n"));
         let now = std::sync::Arc::new(AtomicU64::new(1_000_000));
         let read = std::sync::Arc::clone(&now);
         let dir = tempfile::tempdir().unwrap();

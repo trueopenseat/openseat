@@ -436,12 +436,23 @@ fn kubernetes(
     cfg.outside = cluster.client().config().outside;
     // `agent_route = "relay"` (C85, C87): every link to an agent goes
     // through the relay named, and the Hub never dials a pod's address.
-    cfg.route = entry.kubernetes_relay().map(|relay| {
-        crate::remote::relay::RelayRoute::new(
-            relay.address,
-            std::time::Duration::from_millis(relay.connect_timeout.as_millis()),
-        )
-    });
+    // The route is never a silent fallback to `direct`: a relay entry with no
+    // usable relay is an error.
+    cfg.route = match entry.kubernetes_agent_route() {
+        openseat_types::config::AgentRoute::Direct => None,
+        openseat_types::config::AgentRoute::Relay => {
+            let relay = entry.kubernetes_relay().ok_or_else(|| {
+                format!(
+                    "the backend `{name}` goes by the relay (the default of a Hub outside) and \
+                     has no usable `relay_address`; set it, or set `agent_route = \"direct\"`"
+                )
+            })?;
+            Some(crate::remote::relay::RelayRoute::new(
+                relay.address,
+                std::time::Duration::from_millis(relay.connect_timeout.as_millis()),
+            ))
+        }
+    };
     // The time a pod has to be pulled and to answer is the least a space
     // may ask for on this backend.
     cfg.startup_timeout = std::time::Duration::from_millis(
@@ -979,7 +990,8 @@ mod tests {
         config.server.keys_dir = keys.clone();
         let entry: BackendConfig = toml::from_str(&format!(
             "{KUBERNETES}\napi_server = \"https://192.0.2.20:6443\"\n\
-             api_ca_file = \"ca.crt\"\napi_token_file = \"token\""
+             api_ca_file = \"ca.crt\"\napi_token_file = \"token\"\n\
+             agent_route = \"direct\""
         ))
         .unwrap();
         let parts = RemoteParts {
@@ -1062,8 +1074,10 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut config = HubConfig::default();
         config.server.keys_dir = keys.clone();
-        let entry: BackendConfig =
-            toml::from_str(&format!("{KUBERNETES}\napi_kubeconfig = \"kubeconfig\"")).unwrap();
+        let entry: BackendConfig = toml::from_str(&format!(
+            "{KUBERNETES}\napi_kubeconfig = \"kubeconfig\"\nagent_route = \"direct\""
+        ))
+        .unwrap();
         let parts = RemoteParts {
             api: None,
             ..remote_parts()
@@ -1214,7 +1228,8 @@ mod tests {
         // Outside: the entry's own API, whatever the parts give.
         let outside_entry: BackendConfig = toml::from_str(&format!(
             "{KUBERNETES}\napi_server = \"https://192.0.2.20:6443\"\n\
-             api_ca_file = \"ca.crt\"\napi_token_file = \"token\""
+             api_ca_file = \"ca.crt\"\napi_token_file = \"token\"\n\
+             agent_route = \"direct\""
         ))
         .unwrap();
         let outside = build(
@@ -1253,8 +1268,8 @@ mod tests {
 
     /// [6.4-E] C87 through the configuration: an outside entry with
     /// `agent_route = "relay"` makes a backend whose links go through the
-    /// relay at `relay_address` with its answer time; the default and
-    /// `direct` make none.
+    /// relay at `relay_address` with its answer time; `direct` makes none, and
+    /// the default with no address is an error.
     #[tokio::test]
     async fn an_entry_that_goes_by_the_relay_makes_a_backend_with_its_route() {
         use std::os::unix::fs::PermissionsExt;
@@ -1273,9 +1288,9 @@ mod tests {
             "{KUBERNETES}\napi_server = \"https://192.0.2.20:6443\"\n\
              api_ca_file = \"ca.crt\"\napi_token_file = \"token\""
         );
-        let route_of = |more: &str| {
+        let route_result = |more: &str| {
             let entry: BackendConfig = toml::from_str(&format!("{outside}\n{more}")).unwrap();
-            let backend = kubernetes(
+            kubernetes(
                 &config,
                 &entry,
                 &layout,
@@ -1283,10 +1298,19 @@ mod tests {
                 false,
                 Some(&remote_parts()),
             )
-            .unwrap();
-            backend.remote().config().route.clone()
+            .map(|backend| backend.remote().config().route.clone())
         };
-        assert!(route_of("").is_none());
+        let route_of = |more: &str| route_result(more).unwrap();
+        // The default of a Hub outside is the relay, and with no address it
+        // is an error, never a quiet fall back to the pods' addresses (the
+        // load refuses it earlier; a configuration built by hand is refused
+        // here).
+        let refused = route_result("").map(drop).unwrap_err();
+        assert!(refused.contains("relay_address"), "{refused}");
+        assert!(
+            route_of("relay_connect_timeout = \"3s\"\nrelay_address = \"192.0.2.30:30444\"")
+                .is_some()
+        );
         assert!(route_of("agent_route = \"direct\"").is_none());
         let route = route_of(
             "agent_route = \"relay\"\nrelay_address = \"192.0.2.30:30444\"\n\

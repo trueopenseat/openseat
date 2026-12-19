@@ -675,8 +675,9 @@ async fn route(s: &mut ReportSection, examiner: &Examiner, entry: &Entry<'_>, se
     let facts = examiner.protect.facts();
     let Some(relay) = facts.relay() else {
         s.shown(
-            "the way to the agents is the direct route (`agent_route = \"direct\"`): the Hub \
-             dials the pods' addresses, which the operator's network routes to its host. The \
+            "the way to the agents is the direct route (`agent_route = \"direct\"`; the relay is the default of a Hub outside, `agent_route = \"relay\"` \
+             with `relay_address`): the Hub dials the pods' addresses, which the operator's \
+             network routes to its host. The \
              chart's base rule admits `outside.hubAddresses` on the agent's port by `ipBlock`; \
              where a node masquerades the route the rule does not select the Hub, and the \
              agent's certificate is what protects the port (C62, C85)",
@@ -685,7 +686,8 @@ async fn route(s: &mut ReportSection, examiner: &Examiner, entry: &Entry<'_>, se
     };
     let port = entry.settings.map_or(7443, |s| s.agent_port);
     s.shown(format!(
-        "the way to the agents is the relay (`agent_route = \"relay\"`) at {}: the Hub dials \
+        "the way to the agents is the relay (`agent_route = \"relay\"`, the default of a Hub \
+         outside) at {}: the Hub dials \
          the relay and never a pod's address; the TLS to each agent, its certificate bound to \
          the one-time value, its pin and its epoch are judged by the Hub and the agent \
          end to end, over the bytes the relay copies (C85, C87)",

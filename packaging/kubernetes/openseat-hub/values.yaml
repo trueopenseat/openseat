@@ -263,15 +263,16 @@ epochFence:
 
 outside:
   enabled: false
-  # How the Hub reaches the agents. `direct`: the Hub dials the pod's
-  # address, which the operator's network routes to the Hub's host. `relay`
-  # (C87, piece 6.4-E): the chart runs a relay in the Hub's namespace, the
-  # Hub connects to it and it passes the bytes of each link to one pod; the
-  # Hub's host then needs a route to the relay only, never to the pods.
+  # How the Hub reaches the agents. `relay` (the default, C85, C87, piece
+  # 6.4-E): the chart runs a relay in the Hub's namespace, the Hub connects
+  # to it and it passes the bytes of each link to one pod; the Hub's host
+  # then needs a route to the relay only, never to the pods. `direct`: the
+  # Hub dials the pod's address, which the operator's network routes to the
+  # Hub's host (the way of the earlier previews; set it to keep it).
   # With `relay`, `installation`, `podRanges`, `serviceRanges`, `nodeRanges`
   # and `relay.hubAuthorities` are required (set with `route: direct` they
   # are refused).
-  route: direct
+  route: relay
   # The Hub's installation id (`openseat-hub kubernetes outside-values`
   # prints it): the relay accepts only a certificate of this installation.
   installation: ""

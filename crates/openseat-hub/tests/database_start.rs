@@ -380,7 +380,7 @@ fn a_hub_outside_the_cluster_on_sqlite_starts_whatever_pod_variables_it_has() {
              agent_image = \"registry.example.com/openseat/agent@sha256:{1}\"\n\
              architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"\n\
              api_server = \"https://192.0.2.20:6443\"\n\
-             api_ca_file = \"kubernetes-ca.crt\"\napi_token_file = \"kubernetes-token\"\n\
+             api_ca_file = \"kubernetes-ca.crt\"\napi_token_file = \"kubernetes-token\"\nagent_route = \"direct\"\n\
              [[images]]\nname = \"py\"\nreference = \"registry.example.com/py@sha256:{2}\"\n",
             dir.path().display(),
             "0".repeat(64),
