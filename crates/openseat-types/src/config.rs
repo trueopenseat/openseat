@@ -1148,11 +1148,14 @@ pub struct BackendConfig {
 }
 
 /// The way a Hub outside the cluster reaches the agents (stage 6, C85).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// There is no `Default`: the default of a Hub outside is the relay and of a
+/// Hub inside the pods' addresses, and [`BackendConfig::kubernetes_agent_route`]
+/// is the one place that says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentRoute {
     /// The pod's address, routed to the Hub's host by the operator.
-    #[default]
     Direct,
     /// Through the relay (C87).
     Relay,
@@ -8334,8 +8337,8 @@ path = "/usr/bin/python3.12"
         }
     }
 
-    /// [6.4-E] A Hub outside reaches the agents `direct` (the default) or
-    /// through the relay (C85, C87): the relay's address is an IP address
+    /// [6.4-E] A Hub outside reaches the agents through the relay (the
+    /// default) or `direct` (C85, C87): the relay's address is an IP address
     /// and a port, required with `relay` and refused without it, and none
     /// of the three keys is for a Hub inside.
     #[test]
@@ -8370,6 +8373,31 @@ path = "/usr/bin/python3.12"
             &kubernetes(&format!("{by_token}\nrelay_connect_timeout = \"5s\"")),
             "backends[k8s].relay_address",
             "relay by default",
+        );
+        // A kubeconfig-only entry outside with no route is refused as well.
+        refused(
+            &kubernetes("api_kubeconfig = \"kubeconfig\""),
+            "backends[k8s].relay_address",
+            "relay by default",
+        );
+        // With several entries, the refusal names the one that lacks a route.
+        let two = format!(
+            "{}\n[[backends]]\nname = \"k8s-two\"\nkind = \"kubernetes\"\nnamespace = \"two\"\n\
+             volume_claim = \"two\"\nagent_image = \"registry.example.com/a@sha256:{DIGEST}\"\n\
+             architecture = \"arm64\"\nmax_instances = 5\nmax_memory = \"1GiB\"\n{by_token}\n",
+            kubernetes(&format!("{by_token}\nrelay_address = \"192.0.2.30:7444\""))
+        );
+        let message = error_of(&kubernetes_alone(&two));
+        assert!(
+            message.contains("backends[k8s-two].relay_address")
+                && !message.contains("backends[k8s].relay_address"),
+            "{message}"
+        );
+        // A Hub inside loads with no route key at all, and dials the pods.
+        let inside = HubConfig::parse(&kubernetes("")).unwrap();
+        assert_eq!(
+            inside.backend("k8s").unwrap().kubernetes_agent_route(),
+            AgentRoute::Direct
         );
         // An explicit `direct` keeps working unchanged.
         let direct = parse("agent_route = \"direct\"").unwrap();

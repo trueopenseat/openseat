@@ -48,6 +48,14 @@ pub async fn print_outside_values(
     let config = crate::config::load(config_path)?;
     let mut facts = ranges;
     let entry = pick_entry(&config, backend)?;
+    if facts.route == Some(AgentRoute::Relay) && !entry.api_outside() {
+        eprintln!(
+            "warning: `--route relay` for the entry `{}`, which runs inside the cluster: a Hub \
+             inside dials the pods itself and has no relay; the values are for the host's \
+             configuration you write when the Hub moves out",
+            entry.name
+        );
+    }
     if facts
         .route
         .unwrap_or_else(|| entry.kubernetes_agent_route())

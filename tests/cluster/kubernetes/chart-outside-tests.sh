@@ -90,7 +90,7 @@ refused "outside.enabled with an empty outside.hubAddresses is refused" 'outside
 # asks for the relay's values, and the chart's own default says `relay`.
 sed '/^  route: direct$/d' "$work/values.yaml" >"$work/no-route.yaml"
 out=$(helm template "$rel" "$chart" -n "$ns_hub" -f "$work/no-route.yaml" 2>&1)
-if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'outside.installation is required with outside.route: relay'; then
+if [ $? -ne 0 ] && printf '%s' "$out" | grep -q -F 'outside.route: direct keeps the earlier way'; then
     ok "outside.enabled with no outside.route is the relay and asks for its installation id"
 else
     bad "outside.enabled with no outside.route is the relay and asks for its installation id" "$(first_line "$out")"

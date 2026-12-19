@@ -675,8 +675,7 @@ async fn route(s: &mut ReportSection, examiner: &Examiner, entry: &Entry<'_>, se
     let facts = examiner.protect.facts();
     let Some(relay) = facts.relay() else {
         s.shown(
-            "the way to the agents is the direct route (`agent_route = \"direct\"`, set on \
-             this entry; the relay is the default of a Hub outside, `agent_route = \"relay\"` \
+            "the way to the agents is the direct route (`agent_route = \"direct\"`; the relay is the default of a Hub outside, `agent_route = \"relay\"` \
              with `relay_address`): the Hub dials the pods' addresses, which the operator's \
              network routes to its host. The \
              chart's base rule admits `outside.hubAddresses` on the agent's port by `ipBlock`; \

@@ -202,6 +202,13 @@ enum DbCommand {
     },
 }
 
+/// `--route`: the two routes, and nothing else is taken.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RouteArg {
+    Direct,
+    Relay,
+}
+
 #[derive(Subcommand)]
 enum KubernetesCommand {
     /// The values of the chart `openseat-hub` for a Hub outside the cluster
@@ -228,8 +235,8 @@ enum KubernetesCommand {
         hub_address: Vec<String>,
         /// The route of the values: `relay` (the default of an entry
         /// outside) or `direct`, in place of the entry's own `agent_route`.
-        #[arg(long, value_name = "ROUTE", value_parser = ["direct", "relay"])]
-        route: Option<String>,
+        #[arg(long, value_name = "ROUTE", value_enum)]
+        route: Option<RouteArg>,
         /// With the relay route: a range of the cluster's pods (a
         /// CIDR or an address). The relay opens connections only to
         /// these. Repeat it, or separate several with commas.
@@ -503,12 +510,9 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 backend.as_deref(),
                 &hub_address,
                 kubernetes_outside::RelayFacts {
-                    route: route.map(|r| {
-                        if r == "direct" {
-                            openseat_types::config::AgentRoute::Direct
-                        } else {
-                            openseat_types::config::AgentRoute::Relay
-                        }
+                    route: route.map(|r| match r {
+                        RouteArg::Direct => openseat_types::config::AgentRoute::Direct,
+                        RouteArg::Relay => openseat_types::config::AgentRoute::Relay,
                     }),
                     pod_ranges: pod_range,
                     service_ranges: service_range,
