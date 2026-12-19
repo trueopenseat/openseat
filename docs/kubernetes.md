@@ -2482,6 +2482,79 @@ not exercise the claim's update rule, and a custom name hides the objects.
   that starts while another is stuck there waits up to two minutes and then
   refuses, naming the holder.
 
+### What a cluster run of several Hubs outside showed (piece 6.4-J)
+
+Two members ran on one host as two systemd units (ports 18481 and 18482),
+each mounting the same NFS 4.2 export at the same path in a mount namespace
+of its own, on one PostgreSQL 18 database over a Unix socket, with the
+chart's content-only install and `epochFence.enabled`, the direct route, on
+a one-node k3s 1.37.3 (kube-router, a local NFS server, Linux 7.0).
+
+- **Start.** The first member was alone and raised the floor once, to its
+  epoch; the second joined (`alone=false`), left the floor as it was, and
+  stayed `joining` until `openseat admin nodes confirm --yes`. `check` from
+  each showed the fence section with the floor, this process's epoch, the
+  dry runs (one below the floor and none refused in the policy's words, one
+  at the floor admitted) and the four objects, and no problem.
+- **Work through either member.** An application deployed through one
+  member, one through the other, and a run asked of the second for a space
+  deployed on the first, all worked. A member killed with `SIGKILL` was
+  declared gone by the other after about 30 s, which adopted its two pods
+  (the pods' `openseat.io/epoch` became the survivor's epoch, and each got a
+  new `openseat.io/claim`); `openseat.io/owner`, a label, keeps the first
+  member's name, since a claim changes the two annotations and nothing else,
+  and the database holds the owner. A space deleted through the survivor
+  stopped its pod (claim, then delete). With `max_instances = 2` and both
+  places taken by one member, an instance of the other, which had none, was
+  refused with `node.at_capacity`: the count is the database's.
+- **A copy.** A Hub started on a `pg_dump` restore in another PostgreSQL
+  cluster was refused at its start, with both copy ids and the holder's
+  words, in `hub.lock.outside`.
+- **The fence at the API.** As the Hub's account: a pod created with an epoch
+  one below the floor, and a claim at that epoch on a running pod, were
+  refused in the policy's words and changed nothing; a claim that also
+  changed a label was refused; a claim at the floor was admitted; a pod with
+  no annotations, and one with another annotation, could be claimed, and a
+  claim that dropped that annotation was refused; a delete without a claim
+  was **not** refused (the policy does not match `DELETE`, as above). With
+  the floor then raised, by the account itself, above the epochs of both
+  running members, each stood down at its next act: the first member's claim
+  (to stop a pod) and the second's create (a run) were refused, the pods
+  were left as they were, the log held one refusal in the minute that
+  followed, and `openseat admin status` named the refusal. A restart after
+  the floor's time had passed started alone and raised the floor again.
+- **A Hub inside** of this release beside the members: its pod ended with
+  the lock's message while they ran; a member started while `hub.lock` was
+  held as an inside Hub holds it was refused with the same file's holder.
+- `tests/cluster/kubernetes/chart-tests.sh` passed in full, the fence's
+  cases included, once its fixture pods fitted Pod Security `restricted`
+  (they had been refused for that, and not by the fence).
+
+What the run showed about the cluster and its host, which may cost an hour:
+
+- **The policy's floor.** Once, after a release was uninstalled and its
+  namespaces deleted and made again, the policy judged against the floor of
+  an earlier incarnation of the ConfigMap for as long as the release's names
+  were used: `check` said so ("a dry run of a pod with the epoch ... was
+  admitted") while the ConfigMap read right. It was not reproduced with a
+  plain policy and ConfigMap made and deleted the same way, and it went away
+  with new names. Read `check`'s fence section after any such change.
+- **A second chart release shares the cluster-wide NFS rule.** The volumes
+  of another release on the same export (a Hub inside, beside the members)
+  were refused by the first release's `-nfs-volumes` rule until their names
+  were in `nfsGuard.allowedVolumes` of the first.
+- **Imported images and disk.** At more than 85% of the disk used the kubelet
+  removed the imported agent image, and pods stayed in `ImagePullBackOff`;
+  labelling the image `io.cri-containerd.pinned=pinned`
+  (`k3s ctr -n k8s.io images label <name> io.cri-containerd.pinned=pinned`)
+  keeps it from that. A member that started while the image was missing
+  showed it `absent` until it was started again (images are examined once for
+  each start).
+- **A new NFS export beside an old one.** A node whose NFS 4.2 client already
+  mounts an export of the same server could not mount a *new* export of that
+  server (`No such file or directory`, though 4.1 and 3 could), until the
+  volume was made a directory of the old export.
+
 ### When an agent has seen a higher epoch: the Hub stands down
 
 An agent that answers `agent.epoch_lower` for an instance this Hub holds
