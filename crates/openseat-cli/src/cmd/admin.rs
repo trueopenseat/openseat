@@ -838,10 +838,15 @@ fn status(ctx: &Ctx) -> Result<()> {
                 if p.required { ", required" } else { "" }
             );
         }
+        // A part that was not read is said unknown, never as if it were
+        // found absent; the warnings below say why.
+        let unread = |part: &str| s.unknown.iter().any(|u| u == part);
         println!(
             "database: {}, {}, schema {}",
             output::clean(&s.database.kind),
-            if s.database.available {
+            if unread("database") {
+                "UNKNOWN (not read)"
+            } else if s.database.available {
                 "available"
             } else {
                 "NOT available"
@@ -854,19 +859,30 @@ fn status(ctx: &Ctx) -> Result<()> {
             output::clean(&s.versions.api.join(",")),
             s.versions.project_schema,
             s.versions.plan,
-            output::clean(&opt(s.versions.uv.as_ref())),
+            if unread("versions.uv") {
+                "UNKNOWN".to_owned()
+            } else {
+                output::clean(&opt(s.versions.uv.as_ref()))
+            },
             output::clean(&opt(s.versions.renv.as_ref())),
         );
         println!(
             "budget:   {} of {} instances, {} of {} memory",
             s.host_budget.instances,
             s.host_budget.max_instances,
-            s.host_budget.memory,
+            if unread("host_budget.memory") {
+                "UNKNOWN".to_owned()
+            } else {
+                s.host_budget.memory.to_string()
+            },
             s.host_budget
                 .max_memory
                 .map_or_else(|| "unchecked".to_owned(), |m| m.to_string()),
         );
         println!("content:  {}", word(&s.content_mode));
+        if unread("backends") {
+            println!("backends: UNKNOWN (not read)");
+        }
         print_status_backends(&s.backends);
         // Held because they could not be put right (C129(1), (3)).
         for held in &s.environments_held {

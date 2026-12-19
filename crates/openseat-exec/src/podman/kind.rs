@@ -4114,7 +4114,12 @@ impl Backend for PodmanBackend {
             .unwrap_or_else(|e| vec![format!("the notes of runs cannot be looked at: {e}")]);
         // The notes of builds are few small files, read as the housekeeping
         // reads them.
-        out.extend(self.unreadable_build_notes());
+        let records = self.build_records_dir();
+        out.extend(
+            maint::blocking(move || build::unreadable_build_notes_in(&records))
+                .await
+                .unwrap_or_else(|e| vec![format!("the notes of builds cannot be looked at: {e}")]),
+        );
         out.extend(self.move_notes_to_name().await);
         out
     }

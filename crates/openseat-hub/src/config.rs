@@ -140,6 +140,22 @@ pub fn content_origin(config: &HubConfig) -> Option<String> {
     })
 }
 
+/// How long a read of the database for the access cache may take
+/// (`access.fetch_timeout`): the setting if there is one (`0s`: no limit);
+/// else 2 seconds when the database is the SQLite file under the data
+/// directory, which a volume that stalls would hold, and no limit
+/// otherwise (PostgreSQL, or a file kept elsewhere by `server.state_dir`).
+pub fn access_fetch_timeout(config: &HubConfig) -> Option<std::time::Duration> {
+    if let Some(set) = config.access.fetch_timeout {
+        let set = set.as_std();
+        return (!set.is_zero()).then_some(set);
+    }
+    let layout = layout(config);
+    (config.database.kind == openseat_types::config::DatabaseKind::Sqlite
+        && layout.database().starts_with(layout.data_dir()))
+    .then_some(std::time::Duration::from_secs(2))
+}
+
 pub fn auth_config(config: &HubConfig) -> AuthConfig {
     let space_origins = SpaceOrigins {
         scheme: scheme(config).to_owned(),
@@ -151,6 +167,7 @@ pub fn auth_config(config: &HubConfig) -> AuthConfig {
     auth.allow_insecure_cookies = config.server.allow_insecure_cookies;
     auth.cache_ttl = config.access.cache_ttl.as_std();
     auth.max_stale = config.access.max_stale.as_std();
+    auth.fetch_timeout = access_fetch_timeout(config);
     auth.local = config.auth.local;
     auth.session_max = config.auth.session_max.as_std();
     auth.token_max_lifetime = config.auth.token_max_lifetime.as_std();
@@ -576,6 +593,61 @@ mod tests {
              path = \"/usr/bin/python3\"\n"
         ))
         .unwrap()
+    }
+
+    fn access_text(server: &str, tail: &str) -> HubConfig {
+        HubConfig::parse(&format!(
+            "[server]\nhub_host = \"hub.example.com\"\n{server}\n[content]\nmode = \"subdomain\"\n\
+             domain = \"apps.example.com\"\n[[interpreters.python]]\nversion = \"3.13\"\n\
+             path = \"/usr/bin/python3\"\n{tail}"
+        ))
+        .unwrap()
+    }
+
+    /// `access.fetch_timeout`: unset, it is 2 s for the SQLite file under
+    /// the data directory and none for PostgreSQL or a file kept elsewhere;
+    /// a value is taken as given and `0s` is none.
+    #[test]
+    fn the_access_cache_is_bounded_by_default_only_for_a_database_on_the_volume() {
+        let two = Some(std::time::Duration::from_secs(2));
+        assert_eq!(access_fetch_timeout(&access_text("", "")), two);
+        assert_eq!(auth_config(&access_text("", "")).fetch_timeout, two);
+        // PostgreSQL: no limit.
+        let postgres = access_text(
+            "",
+            "[database]\nkind = \"postgres\"\nhost = \"db.example.com\"\n",
+        );
+        assert_eq!(access_fetch_timeout(&postgres), None);
+        // A SQLite file kept off the data directory: no limit.
+        let elsewhere = access_text("state_dir = \"/var/lib/openseat-state\"", "");
+        assert_eq!(access_fetch_timeout(&elsewhere), None);
+        // A value is taken as given, `0s` is no limit, on either database.
+        let set = access_text("", "[access]\nfetch_timeout = \"750ms\"\n");
+        assert_eq!(
+            access_fetch_timeout(&set),
+            Some(std::time::Duration::from_millis(750))
+        );
+        let off = access_text("", "[access]\nfetch_timeout = \"0s\"\n");
+        assert_eq!(access_fetch_timeout(&off), None);
+        let on_postgres = access_text(
+            "",
+            "[database]\nkind = \"postgres\"\nhost = \"db.example.com\"\n\
+             [access]\nfetch_timeout = \"3s\"\n",
+        );
+        assert_eq!(
+            access_fetch_timeout(&on_postgres),
+            Some(std::time::Duration::from_secs(3))
+        );
+        // Validated: not below 100 ms, not above 5 m.
+        for bad in ["10ms", "10m"] {
+            let text = format!(
+                "[server]\nhub_host = \"h.example.com\"\n[content]\nmode = \"subdomain\"\n\
+                 domain = \"a.example.com\"\n[[interpreters.python]]\nversion = \"3.13\"\n\
+                 path = \"/usr/bin/python3\"\n[access]\nfetch_timeout = \"{bad}\"\n"
+            );
+            let error = HubConfig::parse(&text).expect_err("refused").message;
+            assert!(error.contains("access.fetch_timeout"), "{error}");
+        }
     }
 
     #[test]

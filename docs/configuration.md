@@ -525,7 +525,8 @@ no other tool. Restart it after a change.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `cache_ttl` | duration | `"30s"` | A revoked session, token or access rule stops working within this time. |
-| `max_stale` | duration | `"5m"` | How long cached entries are trusted while the database cannot be reached. Not shorter than `cache_ttl`. |
+| `max_stale` | duration | `"5m"` | How long cached entries are trusted while the database cannot be reached. Not shorter than `cache_ttl`. While the database is slow beyond `fetch_timeout`, this rule admits an entry younger than `max_stale`: a token revoked through another node can still be admitted here for up to `max_stale` (a change made through this node removes the entry at once). |
+| `fetch_timeout` | duration | unset | How long one read of the database for this cache may take before it counts as a database that does not answer (then `max_stale` applies as above, and a token with no entry is refused as unavailable). Unset: `"2s"` when the database is SQLite and its file is under `server.data_dir` (a volume that stalls would hold every request), no limit with PostgreSQL or a file kept elsewhere by `server.state_dir`. `"0s"` sets no limit. Otherwise from `"100ms"` to `"5m"`. |
 
 ## `[auth]`
 

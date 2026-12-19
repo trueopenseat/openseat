@@ -99,6 +99,9 @@ pub struct App {
     /// C89): a Hub with a `kubernetes` backend has it, and its gate is
     /// what every change to the installation asks first.
     pub hub_lock: Option<Arc<crate::hub_lock::HubLock>>,
+    /// The reads of `admin status` that were cut off and have not ended
+    /// yet, so that asking again leaves no more waiting behind.
+    pub status_busy: Arc<crate::api::status_reads::Busy>,
     /// What the poll for spaces below their minimum and the comparison of
     /// places use; set where places are asked for among the nodes of a
     /// cluster.

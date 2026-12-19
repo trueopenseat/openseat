@@ -77,6 +77,20 @@ run([], async (browser, out, step) => {
       });
       await route.fulfill({ response, json: list });
     });
+    // The status as the Hub words it while the gate of `hub.lock` is shut:
+    // the parts it did not read are named in `unknown`, with warnings.
+    await page.route(input.hub + '/api/v1/admin/status', async (route) => {
+      const response = await route.fetch();
+      const status = await response.json();
+      status.database.available = false;
+      status.warnings = [
+        'hub.lock: PROBLEM: hub.lock was last confirmed 45 s ago, more than 20 s',
+        'status: the gate of hub.lock is shut, so the database is not read (the volume does not answer); shown as unknown: database, host_budget.memory, backends',
+        input.hostile,
+      ];
+      status.unknown = ['database', 'host_budget.memory', 'backends', 'versions.uv'];
+      await route.fulfill({ response, json: status });
+    });
     await page.route(input.hub + '/api/v1/spaces/' + input.space + '/instances*', async (route) => {
       const response = await route.fetch();
       const list = await response.json();
@@ -104,6 +118,15 @@ run([], async (browser, out, step) => {
   out.pwned_after_backends = await admin.evaluate(() => window.__pwned === undefined);
   out.injected_elements = await admin.evaluate(() => document.querySelectorAll('#view img, #view script').length);
   step('the backends part shows the Kubernetes backend');
+
+  await admin.goto(input.dashboard + '/#/admin/status');
+  await admin.getByRole('heading', { name: 'The Hub', level: 3 }).waitFor();
+  await loaded(admin);
+  out.status_unread = await view(admin);
+  out.status_rows = await admin.evaluate(() =>
+    Array.from(document.querySelectorAll('#view tr')).map((tr) => tr.innerText.replace(/\s+/g, ' ').trim()));
+  out.pwned_after_status = await admin.evaluate(() => window.__pwned === undefined);
+  step('the status shows what was not read as unknown');
 
   await admin.goto(input.dashboard + '/#/spaces/' + input.space);
   await admin.getByRole('heading', { name: 'Pods', level: 2 }).waitFor();

@@ -1141,6 +1141,32 @@ fn the_dashboard_shows_a_kubernetes_backend_and_the_pods_of_a_space_as_text() {
     assert!(!backends.contains('\u{1b}'), "{backends}");
     assert_eq!(seen["pwned_after_backends"], true, "{seen}");
     assert_eq!(seen["injected_elements"], 0, "{seen}");
+    // The status says what the Hub did not read as unknown, never as absent,
+    // and its warnings say why; the hostile warning is text.
+    let status = text("status_unread");
+    for words in [
+        "was last confirmed 45 s ago",
+        "shown as unknown: database, host_budget.memory, backends",
+        "The backends were not read: what they show is not known.",
+        "<img src=x",
+    ] {
+        assert!(status.contains(words), "{words}: {status}");
+    }
+    let rows: Vec<String> = seen["status_rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap().to_owned())
+        .collect();
+    let row = |name: &str| rows.iter().find(|r| r.starts_with(name)).cloned();
+    assert_eq!(row("uv").as_deref(), Some("uv Unknown"), "{rows:?}");
+    assert_eq!(row("Memory").as_deref(), Some("Memory Unknown"), "{rows:?}");
+    let database = row("Database").unwrap();
+    assert!(
+        database.contains("unknown") && !database.contains("not available"),
+        "{database}"
+    );
+    assert_eq!(seen["pwned_after_status"], true, "{seen}");
     let admin = text("pods_admin");
     assert!(admin.contains("openseat-pod-k3v7abcd2345"), "{admin}");
     assert!(admin.contains("Running") && admin.contains('3'), "{admin}");

@@ -252,6 +252,7 @@ renv_version = "1.1.5"
 [access]
 cache_ttl = "30s"
 max_stale = "5m"
+# fetch_timeout = "2s"
 
 [dispatch]
 crash_threshold = 3
