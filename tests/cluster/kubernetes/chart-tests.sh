@@ -1444,7 +1444,12 @@ if [ "$out_installed" = yes ]; then
         fpod() { # NAME EPOCH-OR-NONE
             local ann=""
             [ "$2" != none ] && ann=", annotations: {openseat.io/epoch: \"$2\"}"
-            printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: %s%s}\nspec: {containers: [{name: c, image: "%s"}]}\n' "$1" "$out_content" "$ann" "$image"
+            # A pod the content namespace's Pod Security level (restricted) and the
+            # chart's rules for content pods (no token, a user of the spaces' range,
+            # the runtime's profiles) have nothing to refuse, so that the fence's
+            # own words are the ones that come back: Pod Security answers first
+            # otherwise, and a pod that is refused for another reason proves nothing.
+            printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: %s%s}\nspec:\n  automountServiceAccountToken: false\n  securityContext: {runAsNonRoot: true, runAsUser: 100001, seccompProfile: {type: RuntimeDefault}, appArmorProfile: {type: RuntimeDefault}}\n  containers: [{name: c, image: "%s", securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}}]\n' "$1" "$out_content" "$ann" "$image"
         }
         for _ in $(seq 30); do
             got=$(fpod fence-a none | kc --as="$out_sa" create --dry-run=server -f - 2>&1)
@@ -1497,7 +1502,7 @@ if [ "$out_installed" = yes ]; then
         case "$got" in *'nothing else of it'*) ok "the Hub's account cannot add an owner reference" ;; *) bad "the Hub's account cannot add an owner reference" "$(first_line "$got")" ;; esac
         # A pod with no annotations at all is claimable (an administrator's
         # pod of the same name space, made without any).
-        kc -n "$out_content" run fence-f --image="$image" --restart=Never --dry-run=none >/dev/null 2>&1
+        fpod fence-f none | kc create -f - >/dev/null 2>&1
         got=$(fa fence-f openseat.io/epoch=1500 openseat.io/claim=a)
         case "$got" in *annotated*) ok "a pod with no annotations is claimable" ;; *) skipped "a pod with no annotations is claimable" "the pod could not be made: $(first_line "$got")" ;; esac
         # A deletion by the Hub's account is not judged by the policy.
