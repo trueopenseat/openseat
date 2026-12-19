@@ -3095,6 +3095,7 @@ async function statusScreen(mine, body) {
             return;
         }
         const pair = (name, value) => [name, value];
+        const unread = (part) => (s.unknown ?? []).includes(part);
         mount(holder, s.warnings.length === 0
             ? h("p", null, "No warnings.")
             : h("ul", { role: "alert", class: "problem" }, ...s.warnings.map((w) => h("li", null, visible(cut(w, 400))))), h("h3", null, "The Hub"), table(["Part", "Value"], [
@@ -3102,19 +3103,19 @@ async function statusScreen(mine, body) {
             pair("Api versions", bdi(s.versions.api.join(", "))),
             pair("Project schemas", bdi(s.versions.project_schema.join(", "))),
             pair("Plan version", String(s.versions.plan)),
-            pair("uv", s.versions.uv === null ? "Not found" : bdi(s.versions.uv)),
+            pair("uv", unread("versions.uv") ? "Unknown" : s.versions.uv === null ? "Not found" : bdi(s.versions.uv)),
             pair("renv", s.versions.renv === null ? "Not found" : bdi(s.versions.renv)),
             pair("Content mode", bdi(s.content_mode)),
-            pair("Database", h("span", null, bdi(s.database.kind), s.database.available ? ", available" : ", not available", ", schema " + String(s.database.schema_version))),
+            pair("Database", unread("database") ? h("span", null, bdi(s.database.kind), ", unknown, schema " + String(s.database.schema_version)) : h("span", null, bdi(s.database.kind), s.database.available ? ", available" : ", not available", ", schema " + String(s.database.schema_version))),
             pair("This node", h("span", null, bdi(s.node.id), " on ", bdi(s.node.host), ", ", bdi(s.node.platform))),
             pair("Instances", String(s.host_budget.instances) + " of at most " + String(s.host_budget.max_instances)),
-            pair("Memory", h("span", null, bdi(String(s.host_budget.memory)), s.host_budget.max_memory === null ? "" : " of at most ", s.host_budget.max_memory === null ? null : bdi(String(s.host_budget.max_memory)))),
+            pair("Memory", unread("host_budget.memory") ? "Unknown" : h("span", null, bdi(String(s.host_budget.memory)), s.host_budget.max_memory === null ? "" : " of at most ", s.host_budget.max_memory === null ? null : bdi(String(s.host_budget.max_memory)))),
         ]), h("h3", null, "The default backend " + visible(cut(s.backend.name, 60)) + " (" + visible(cut(s.backend.kind, 60)) + ")"), h("p", null, s.backend.ready ? "It can start instances." : "It cannot start instances: a required protection is missing."), table(["Protection", "In effect", "Required", "Notes"], s.backend.protections.map((p) => [
             bdi(p.name),
             p.present ? "Yes" : p.pending === true ? "Pending" : "No",
             p.required ? "Yes" : "No",
             p.held_missing === undefined ? "" : visible(cut(p.held_missing, 200)),
-        ])), ...(s.backends ?? []).map((b) => kubernetesPanel(b)), (s.environments_held ?? []).length === 0
+        ])), unread("backends") ? h("p", null, "The backends were not read: what they show is not known.") : null, ...(s.backends ?? []).map((b) => kubernetesPanel(b)), (s.environments_held ?? []).length === 0
             ? null
             : h("div", null, h("h3", null, "Environments held back"), table(["Environment", "Backend", "Why", "Since", "Tries"], (s.environments_held ?? []).map((e) => [
                 bdi(e.key),

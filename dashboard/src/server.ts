@@ -894,6 +894,9 @@ interface StatusData {
   host_budget: { instances: number; max_instances: number; memory: string | number; max_memory: string | number | null };
   content_mode: string;
   warnings: string[];
+  // The parts the Hub did not read (the gate of hub.lock was shut, or the read did not answer in time): their
+  // values below are not known, and the warnings say why.
+  unknown?: string[];
   backends?: BackendData[];
   environments_held?: { key: string; backend: string | null; code: string; message: string; since: string; tries: number }[];
 }
@@ -907,6 +910,7 @@ async function statusScreen(mine: number, body: HTMLElement): Promise<void> {
       return;
     }
     const pair = (name: string, value: Kid): Kid[] => [name, value];
+    const unread = (part: string): boolean => (s.unknown ?? []).includes(part);
     mount(
       holder,
       s.warnings.length === 0
@@ -920,13 +924,13 @@ async function statusScreen(mine: number, body: HTMLElement): Promise<void> {
           pair("Api versions", bdi(s.versions.api.join(", "))),
           pair("Project schemas", bdi(s.versions.project_schema.join(", "))),
           pair("Plan version", String(s.versions.plan)),
-          pair("uv", s.versions.uv === null ? "Not found" : bdi(s.versions.uv)),
+          pair("uv", unread("versions.uv") ? "Unknown" : s.versions.uv === null ? "Not found" : bdi(s.versions.uv)),
           pair("renv", s.versions.renv === null ? "Not found" : bdi(s.versions.renv)),
           pair("Content mode", bdi(s.content_mode)),
-          pair("Database", h("span", null, bdi(s.database.kind), s.database.available ? ", available" : ", not available", ", schema " + String(s.database.schema_version))),
+          pair("Database", unread("database") ? h("span", null, bdi(s.database.kind), ", unknown, schema " + String(s.database.schema_version)) : h("span", null, bdi(s.database.kind), s.database.available ? ", available" : ", not available", ", schema " + String(s.database.schema_version))),
           pair("This node", h("span", null, bdi(s.node.id), " on ", bdi(s.node.host), ", ", bdi(s.node.platform))),
           pair("Instances", String(s.host_budget.instances) + " of at most " + String(s.host_budget.max_instances)),
-          pair("Memory", h("span", null, bdi(String(s.host_budget.memory)), s.host_budget.max_memory === null ? "" : " of at most ", s.host_budget.max_memory === null ? null : bdi(String(s.host_budget.max_memory)))),
+          pair("Memory", unread("host_budget.memory") ? "Unknown" : h("span", null, bdi(String(s.host_budget.memory)), s.host_budget.max_memory === null ? "" : " of at most ", s.host_budget.max_memory === null ? null : bdi(String(s.host_budget.max_memory)))),
         ],
       ),
       h("h3", null, "The default backend " + visible(cut(s.backend.name, 60)) + " (" + visible(cut(s.backend.kind, 60)) + ")"),
@@ -940,6 +944,7 @@ async function statusScreen(mine: number, body: HTMLElement): Promise<void> {
           p.held_missing === undefined ? "" : visible(cut(p.held_missing, 200)),
         ]),
       ),
+      unread("backends") ? h("p", null, "The backends were not read: what they show is not known.") : null,
       ...(s.backends ?? []).map((b) => kubernetesPanel(b)),
       (s.environments_held ?? []).length === 0
         ? null

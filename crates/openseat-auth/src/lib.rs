@@ -141,6 +141,9 @@ pub struct AuthConfig {
     pub cache_ttl: Duration,
     /// `access.max_stale`.
     pub max_stale: Duration,
+    /// `access.fetch_timeout`, as the Hub decided it: how long a read of
+    /// the database for the access cache may take; `None`: no limit.
+    pub fetch_timeout: Option<Duration>,
     /// The most entries each part of the access cache holds.
     pub cache_capacity: usize,
     /// The cost of a password hash.
@@ -185,6 +188,7 @@ impl AuthConfig {
             allow_insecure_cookies: false,
             cache_ttl: Duration::from_secs(30),
             max_stale: Duration::from_secs(300),
+            fetch_timeout: None,
             cache_capacity: 10_000,
             hash: HashParams::default(),
             hash_parallelism: default_hash_parallelism(),
@@ -457,6 +461,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             config.max_stale,
             config.cache_capacity,
         )
+        .with_fetch_cap(config.fetch_timeout)
         .with_session_max(config.session_max)
         .with_host_wide_sessions(config.space_origins.host_wide_sessions());
         let pam = pam::Host::build(config.providers.iter().map(|s| &s.config));

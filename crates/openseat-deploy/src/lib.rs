@@ -297,6 +297,17 @@ pub struct Deployer<S> {
     pub(crate) inner: Arc<Inner<S>>,
 }
 
+/// Where the space's `wanted` number of a spec comes from.
+#[derive(Clone, Copy)]
+enum Number {
+    /// The caller read it already.
+    Given(i64),
+    /// Read here when places are numbered.
+    Ask,
+    /// Not read, and nothing is written for it: the spec has none.
+    Never,
+}
+
 impl<S> Clone for Deployer<S> {
     fn clone(&self) -> Self {
         Self {
@@ -672,7 +683,7 @@ impl<S: Store + 'static> Deployer<S> {
         settings: &SpaceSettings,
         secrets: BTreeMap<String, String>,
         secrets_revision: i64,
-        wanted: Option<i64>,
+        wanted: Number,
     ) -> Result<WantedSpec> {
         let address = self.primary_address(space).await?;
         self.spec_with(
@@ -707,7 +718,7 @@ impl<S: Store + 'static> Deployer<S> {
             secrets_revision,
             address,
             false,
-            None,
+            Number::Ask,
         )
         .await
     }
@@ -731,14 +742,15 @@ impl<S: Store + 'static> Deployer<S> {
             secrets_revision,
             address,
             true,
-            None,
+            Number::Ask,
         )
         .await
     }
 
     /// `served`: the tree is the one the environment serves, the proved
-    /// one; else the current one. `wanted`: the space's number as the
-    /// caller read it, before it read the settings; `None` reads it here.
+    /// one; else the current one. `number`: the space's number as the
+    /// caller read it, before it read the settings, or read here, or not
+    /// at all ([`Number`]).
     #[allow(clippy::too_many_arguments)]
     async fn spec_with(
         &self,
@@ -749,7 +761,7 @@ impl<S: Store + 'static> Deployer<S> {
         secrets_revision: i64,
         address: PrimaryAddress,
         served: bool,
-        number: Option<i64>,
+        number: Number,
     ) -> Result<WantedSpec> {
         let inner = &self.inner;
         let gone = || {
@@ -782,11 +794,12 @@ impl<S: Store + 'static> Deployer<S> {
         // order leaves an old tree with the new minimum, which no poll
         // moves (C150(2)).
         let wanted = match number {
-            Some(number) => Some(number),
-            None if inner.numbering.load(std::sync::atomic::Ordering::SeqCst) => {
+            Number::Given(number) => Some(number),
+            Number::Ask if inner.numbering.load(std::sync::atomic::Ordering::SeqCst) => {
                 Some(self.wanted_number(space.id).await?)
             }
-            None => None,
+            // Never read here: reading the number may make the space's row.
+            Number::Ask | Number::Never => None,
         };
         let tree = if served {
             self.served_tree_of(&environment).await?
@@ -839,19 +852,37 @@ impl<S: Store + 'static> Deployer<S> {
     /// with its stored settings and secrets. `None` for a space that was
     /// never deployed.
     pub async fn wanted_spec(&self, space: SpaceId) -> Result<Option<WantedSpec>> {
+        self.wanted_spec_numbered(space, true).await
+    }
+
+    /// [`Deployer::wanted_spec`] that only reads, for a look such as `admin
+    /// status` that must not write: the space's place is never made or
+    /// read (`wanted_spec` makes it when it has none, a write), so the spec
+    /// carries no number.
+    pub async fn wanted_spec_read_only(&self, space: SpaceId) -> Result<Option<WantedSpec>> {
+        self.wanted_spec_numbered(space, false).await
+    }
+
+    async fn wanted_spec_numbered(
+        &self,
+        space: SpaceId,
+        numbered: bool,
+    ) -> Result<Option<WantedSpec>> {
         // The number is read before the settings (C126(1), C144(2)): a
         // write of another node between the two reads then leaves new
         // settings with the old number, which the next poll finds stale,
         // and never old settings with the new number, which nothing
         // would move.
-        let wanted = if self
+        let wanted = if !numbered {
+            Number::Never
+        } else if self
             .inner
             .numbering
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            Some(self.wanted_number(space).await?)
+            Number::Given(self.wanted_number(space).await?)
         } else {
-            None
+            Number::Ask
         };
         let space = self.space(space).await?;
         let Some(version_id) = space.active_version_id else {

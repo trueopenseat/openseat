@@ -239,7 +239,7 @@ pub struct CacheSizes {
 
 /// The cache over the database that answers the proxy's questions.
 pub struct AccessCache<D> {
-    source: D,
+    source: Arc<D>,
     clock: Arc<dyn Clock>,
     ttl: Millis,
     max_stale: Millis,
@@ -259,6 +259,13 @@ pub struct AccessCache<D> {
     /// is good at every address. In the other modes there is no such
     /// session, and one that turns up is good nowhere.
     host_wide_sessions: bool,
+    /// How long a read of the database may take before the cache goes on
+    /// as it does when the database does not answer.
+    fetch_cap: Option<Duration>,
+    /// For the tests: how long each read waits before it begins.
+    fetch_delay: Mutex<Option<Duration>>,
+    /// The tokens whose use is being recorded, one write each at most.
+    touching: Arc<Mutex<std::collections::HashSet<TokenId>>>,
 }
 
 fn millis(d: Duration) -> Millis {
@@ -275,7 +282,7 @@ impl<D: AccessSource> AccessCache<D> {
     ) -> Self {
         let ttl = millis(ttl);
         Self {
-            source,
+            source: Arc::new(source),
             clock,
             ttl,
             // An entry is never trusted for less long without the database
@@ -289,6 +296,9 @@ impl<D: AccessSource> AccessCache<D> {
             spaces: Entries::new(capacity),
             database_down: AtomicBool::new(false),
             host_wide_sessions: false,
+            fetch_cap: None,
+            fetch_delay: Mutex::new(None),
+            touching: Arc::default(),
         }
     }
 
@@ -300,6 +310,43 @@ impl<D: AccessSource> AccessCache<D> {
     }
 
     /// Sets the longest a sign-in session lasts: `auth.session_max`.
+    /// Makes every read of the database wait `delay` first, or no longer
+    /// (`None`): a stand-in for a database that answers slowly. For tests.
+    #[doc(hidden)]
+    pub fn set_fetch_delay_for_tests(&self, delay: Option<Duration>) {
+        *self.fetch_delay.lock().unwrap_or_else(|e| e.into_inner()) = delay;
+    }
+
+    /// Cuts every read of the database at `cap` (`None`: never): a
+    /// database on a volume that does not answer would hold every request.
+    pub fn with_fetch_cap(mut self, cap: Option<Duration>) -> Self {
+        self.fetch_cap = cap;
+        self
+    }
+
+    /// A read of the database, cut at the cap if there is one: one that does not
+    /// answer in time is as one that failed, so that an entry that was
+    /// good a short while ago is served as it is without the database
+    /// (`access.max_stale`), and an unknown token is never admitted.
+    async fn capped<T>(&self, fetch: impl Future<Output = StoreResult<T>>) -> StoreResult<T> {
+        let delay = *self.fetch_delay.lock().unwrap_or_else(|e| e.into_inner());
+        let work = async {
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            fetch.await
+        };
+        let Some(cap) = self.fetch_cap else {
+            return work.await;
+        };
+        match tokio::time::timeout(cap, work).await {
+            Ok(done) => done,
+            Err(_) => Err(openseat_store::repo::StoreError::Unavailable(
+                "the database did not answer in time".to_owned(),
+            )),
+        }
+    }
+
     pub fn with_session_max(mut self, session_max: Duration) -> Self {
         self.session_max = millis(session_max);
         self
@@ -333,7 +380,7 @@ impl<D: AccessSource> AccessCache<D> {
     {
         let now = self.clock.now();
         let cached = entries.get(&key);
-        match fetch.await {
+        match self.capped(fetch).await {
             Ok(Some(value)) => {
                 self.database_down.store(false, Ordering::Relaxed);
                 entries.put(key, value.clone(), now);
@@ -543,7 +590,28 @@ impl<D: AccessSource> AccessCache<D> {
             self.tokens
                 .modify(&hash, |e| e.token.last_used_at = Some(now));
             token.last_used_at = Some(now);
-            let _ = self.source.touch_token(token.id, now).await;
+            // Recorded on a task of its own, one write for a token at a
+            // time: a write that waits on a database that does not answer
+            // holds nothing of the request.
+            if self
+                .touching
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(token.id)
+            {
+                let (source, touching, id) = (
+                    Arc::clone(&self.source),
+                    Arc::clone(&self.touching),
+                    token.id,
+                );
+                tokio::spawn(async move {
+                    let _ = source.touch_token(id, now).await;
+                    touching
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                });
+            }
         }
         TokenLookup::Found(Box::new(FoundToken {
             token,
