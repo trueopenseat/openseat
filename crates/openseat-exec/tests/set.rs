@@ -927,6 +927,13 @@ async fn drive(op: &str, set: &Backends, route: &Route) -> Answer {
         }
         // Asked of the backend of a run found gone (C151(3)).
         "start_record_lasts" => answer(set.start_record_lasts(&run).await),
+        // Asked whether the backend of the space arms the deadline of an
+        // instance it starts (6.3-B); a backend this Hub does not have
+        // arms nothing.
+        "arms_new_instances" => {
+            assert!(!set.arms_new_instances(route.named));
+            Answer::Nothing
+        }
         other => panic!(
             "the operation `{other}` of the backend interface is not driven through `Backends`: \
              route it in `set.rs` and add it here"
@@ -1025,6 +1032,7 @@ async fn no_operation_of_the_interface_falls_through_to_another_backend() {
         if op == "move_run_deadline"
             || op == "move_instance_deadline"
             || op == "deadline_before_start"
+            || op == "arms_new_instances"
         {
             assert_eq!(got, Answer::Nothing, "{op}");
             continue;

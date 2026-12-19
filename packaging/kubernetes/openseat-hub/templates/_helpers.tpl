@@ -75,6 +75,7 @@ apparmor.openseat.io/{{ .Values.content.apparmorProfile }}
 {{/* Refuse a configuration the chart cannot make sense of, naming it. */}}
 {{- define "openseat.validate" -}}
 {{- $v := .Values -}}
+{{- include "openseat.validateEpochFence" . -}}
 {{- if eq .Release.Namespace $v.content.namespace -}}
 {{- fail "content.namespace must not be the release's namespace: content pods run in a namespace of their own (C28)" -}}
 {{- end -}}
@@ -573,4 +574,24 @@ IPv4-mapped address; never the whole address space; no host bits set.
 {{- end -}}
 {{- end -}}
 {{- $err -}}
+{{- end -}}
+
+{{/* The epoch floor's ConfigMap (stage 6, piece 6.4-J, C96 (3)). */}}
+{{- define "openseat.epochFloorName" -}}
+{{- default (printf "%s-epoch-floor" (include "openseat.fullname" .)) .Values.epochFence.configMapName -}}
+{{- end -}}
+
+{{/* Refuses an epoch fence the chart cannot make. */}}
+{{- define "openseat.validateEpochFence" -}}
+{{- $f := .Values.epochFence -}}
+{{- if $f.enabled -}}
+{{- if not (regexMatch "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$" (include "openseat.epochFloorName" .)) -}}
+{{- fail "epochFence.configMapName is not a name a ConfigMap can have (DNS-1123)" -}}
+{{- end -}}
+{{- if not (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail "epochFence.enabled needs Kubernetes 1.30 or later: the policy takes the floor as a parameter, which is stable from then" -}}
+{{- end -}}
+{{- else if $f.configMapName -}}
+{{- fail "epochFence.configMapName is set without epochFence.enabled: it means nothing then" -}}
+{{- end -}}
 {{- end -}}

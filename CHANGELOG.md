@@ -129,14 +129,60 @@ See the status and the known limitations in the [README](./README.md).
   `tests/cluster/kubernetes/chart-outside-tests.sh` (renders, needs `helm`
   only), and a release of the mode in `chart-tests.sh` (a cluster).
 
+### The `kubernetes` kind: several Hubs outside and the fence at the API (stage 6, 6.4-J)
+
+- **Several Hubs outside the cluster on one PostgreSQL database** (C96 (3)).
+  `hub.lock` has a scope: the installation's file, exclusive for a Hub on
+  SQLite, and `hub.lock.copy-<id>` for the members outside that share one
+  database, shared among them. Every lock probes the others' files, so a
+  Hub on SQLite, a Hub inside and a member of another copy are refused,
+  in either order of start. Take-over and the count of C37 work for members
+  outside through the database, as inside.
+- **The fence at the API.** Pods the Hub makes or adopts carry the epoch
+  (`openseat.io/epoch`); a delete claims the pod first and deletes with
+  UID and `resourceVersion` preconditions. The entry's `epoch_floor`
+  names a ConfigMap holding the floor, raised by the Hub that starts alone
+  in its copy; a joiner takes an epoch of at least the floor; a Hub below
+  it, or refused by the policy with its words, stands down as the Halting
+  of C104 does. `epoch_floor` is required of a Hub outside on PostgreSQL.
+- **The chart's policy** (`epochFence.enabled`): `-epoch-fence` and
+  `-epoch-floor-guard` with bindings, a kept ConfigMap, the extra rights
+  for the Hub's account, and `kubernetes outside-values` printing the
+  block. The policy's expressions were applied to a real API server
+  (Kubernetes 1.37) with the account impersonated: create below and at
+  the floor, claim, lowering, other changes, the guard.
+- Review of 6.4-J: the policy has no rule on the epoch a pod carries
+  (members of one database differ, and one must adopt the other's pods);
+  admission (`hub.lock.admit`) serializes starts, so only the first Hub of a
+  copy is alone and it raises the floor before the next computes its epoch;
+  locks have fixed file names, the copy's id is recorded in `hub.lock.copy`
+  and includes the PostgreSQL `system_identifier`; every probe error refuses
+  the start; the fence's refusals are recognised by the API's own report of
+  `<release>-epoch-fence` (a 403) and a missing epoch or unreadable floor is
+  "try later"; a delete that cannot settle is `Unavailable`;
+  `epochFence.createConfigMap` for GitOps.
+- `check` reports the fence: the floor, the epoch, three dry runs, the
+  policies by name, the rights, and what is not verified.
+- Not done: no cluster run of the Hub against the policy, no `chart-tests.sh`
+  run on a cluster (cases are written); the floor is clock-based, so a host
+  whose clock is far ahead stands the others down. A physical restore
+  (`pg_basebackup`, point-in-time recovery, a snapshot, a promoted standby)
+  keeps the `system_identifier`, so it is the same copy to the Hub: only
+  `hub.lock` and fencing the host stop it.
+- A Hub of 6.4-D inside the cluster is kept from members outside: a member
+  outside records its use of the database (a record that every 6.4-D Hub
+  refuses, C104 (4); written by members outside only), and its confirmations
+  look at `hub.lock`, so that an inside Hub of another database on the
+  volume ends it (exit 75).
+
 ### The `kubernetes` kind: the lock, the gate and the stand-down (stage 6, 6.4-D; in progress)
 
 - **`hub.lock`** (C89). A Hub that serves a `kubernetes` entry takes
   `hub.lock` at the root of the data directory at the start: exclusive
   for a Hub outside the cluster and for a Hub on SQLite, shared among the
   members of a PostgreSQL installation inside it. A second Hub on the same
-  volume, or a second member outside, is refused and told what the holder
-  wrote in the file.
+  volume is refused and told what the holder wrote in the file (several
+  members outside on PostgreSQL are allowed since 6.4-J, below).
 - **The lock is confirmed every 5 s** by a write and an fsync on its
   descriptor, timed from the moment each is issued on the boot clock. A
   failed confirmation (EIO once an NFS lease is lost) ends the Hub with
