@@ -2243,26 +2243,33 @@ server's lease time, and another Hub may then take it. So:
   `kubernetes` backend keeps its notes in the database, so a Hub with
   `kubernetes` backends only says nothing of them); and the credential
   files and the tool (uv) when their paths are under the data directory.
-  The answer's `unknown` names the parts (`database`, `host_budget.memory`,
+  The answer's `unknown` names the parts (`database`,
   `versions.uv`, `backends`, `warnings`), and the CLI and the dashboard
   show them as unknown and never as absent. The check of the caller's
-  token before the handler is bounded too: a read of the database that
-  does not answer in 2 seconds is as a database that is down, so a token
-  whose cached entry is past `access.cache_ttl` but within
-  `access.max_stale` is let in on it and a token with no entry is refused
+  token before the handler reads the database too: with the database on
+  SQLite under the data directory it is bounded by `access.fetch_timeout`
+  (2 seconds unless set; no limit by default with PostgreSQL). A read that
+  does not answer in time is as a database that is down: a token whose
+  cached entry is past `access.cache_ttl` but within `access.max_stale`
+  is let in on it (so a token revoked through another node can still be
+  admitted here for up to `access.max_stale`; one revoked through this
+  node has no entry and is refused) and a token with no entry is refused
   as unavailable, never admitted; the write of a token's last use is made
   on a task of its own. While the gate is open the answer's reads of the
-  database (one task for all of them, 2 seconds in all), of the notes, of
-  the credential files and of uv each wait at most 2 seconds: one that does
-  not answer leaves its part unknown, with a `status:` warning that names
-  what was not read (`the database`, `the notes the backends keep on the
-  data directory`, `the credential files of the backends`, `the tools whose
+  database (on one task; each read within 2 seconds of the one before
+  making progress, all within 10 seconds), of the notes, of the credential
+  files and of uv each wait that long at most: one that does not answer
+  leaves its part unknown, with a `status:` warning that names what was
+  not read (`the database`, `the notes the backends keep on the data
+  directory`, `the credential files of the backends`, `the tools whose
   version is shown`; never a path) and says it did not answer within the
-  2 seconds (or that reading it failed). A read cut off is left to end on
-  its own task, and no other read of its kind begins until it has; reads
-  that end in time never hold each other up. Asking for the status takes
-  no lock of the Hub and writes nothing (it does not make a space's place).
-  Hub. **What is outside the gate**:
+  limit (or that reading it failed). A read cut off is left to end on its
+  own task, and no other read of its kind begins until it has; reads that
+  end in time never hold each other up, and a part that answered is shown
+  whatever another did. The memory total comes from the specs the
+  dispatcher holds, not from the database. Asking for the status takes no
+  lock of the Hub and writes nothing (it does not make a space's place).
+  **What is outside the gate**:
   the work that the helper-based kinds (`podman`, `systemd`) do on their
   own directories (a Hub outside serves `kubernetes` entries only), the
   `backup` and `db copy` commands, and the steps inside an environment

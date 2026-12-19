@@ -102,9 +102,11 @@ pub struct StoreFacts {
 }
 
 impl StoreFacts {
-    pub async fn read(app: &App) -> StoreFacts {
+    pub async fn read(app: &App, progress: impl Fn()) -> StoreFacts {
         let recorded = app.store.backends().await.unwrap_or_default();
+        progress();
         let counts = app.store.space_counts().await.unwrap_or_default();
+        progress();
         let mut names: Vec<String> = openseat_exec::kinds::entries(&app.config)
             .into_iter()
             .map(|entry| entry.name.clone())
@@ -117,15 +119,19 @@ impl StoreFacts {
             checked: Default::default(),
             instances: Default::default(),
         };
+        progress();
         for name in names {
+            progress();
             if let Ok(state) = app.backends.state_of(&name).await {
                 facts.states.insert(name.clone(), state);
             }
+            progress();
             if let Ok(Some(check)) = app.store.protections(&name).await {
                 facts
                     .checked
                     .insert(name.clone(), Timestamp::from_millis(check.checked_at));
             }
+            progress();
             if let Ok(count) = instances_on(app, &name).await {
                 facts.instances.insert(name, count);
             }

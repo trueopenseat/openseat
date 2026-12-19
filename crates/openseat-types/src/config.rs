@@ -789,6 +789,12 @@ pub struct AccessConfig {
     /// How long cached entries are trusted while the database is
     /// unreachable.
     pub max_stale: Duration,
+    /// How long one read of the database for the access cache may take
+    /// before it counts as a database that does not answer. Unset: 2
+    /// seconds for a SQLite file under the data directory (a volume that
+    /// stalls would hold every request), no limit otherwise. `0s`: no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetch_timeout: Option<Duration>,
 }
 
 impl Default for AccessConfig {
@@ -796,6 +802,7 @@ impl Default for AccessConfig {
         Self {
             cache_ttl: Duration::from_secs(30),
             max_stale: Duration::from_mins(5),
+            fetch_timeout: None,
         }
     }
 }
@@ -3961,6 +3968,14 @@ impl HubConfig {
             "must be greater than 0",
         )?;
         ensure(
+            a.fetch_timeout.is_none_or(|t| {
+                t.as_millis() == 0
+                    || (t >= Duration::from_millis(100) && t <= Duration::from_mins(5))
+            }),
+            "access.fetch_timeout",
+            "must be 0s, or between 100ms and 5m",
+        )?;
+        ensure(
             a.max_stale >= a.cache_ttl,
             "access.max_stale",
             "must not be shorter than access.cache_ttl",
@@ -6053,8 +6068,8 @@ path = "/usr/bin/python3.12"
             enabled += 1;
         }
         assert_eq!(
-            enabled, 10,
-            "host_memory, TZ, r, otlp_endpoint, state_dir, outbound_proxy, ca_file twice, port and from"
+            enabled, 11,
+            "host_memory, TZ, r, otlp_endpoint, state_dir, outbound_proxy, ca_file twice, port, from and fetch_timeout"
         );
 
         let both = EXAMPLE

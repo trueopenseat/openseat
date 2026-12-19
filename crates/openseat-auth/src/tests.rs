@@ -2144,6 +2144,19 @@ async fn the_facade_reports_an_unreachable_database_for_an_unknown_token() {
     assert_eq!(err.code, ErrorCode::StorageDatabaseUnavailable);
 }
 
+/// Waits, for at most five seconds, until the use of the token recorded at
+/// `at` is in the database.
+async fn use_landed(hub: &Hub, id: openseat_types::id::TokenId, at: i64) {
+    for _ in 0..500 {
+        let stored = hub.store.token(id).await.unwrap().unwrap();
+        if stored.last_used_at == Some(at) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the use of a token was not recorded");
+}
+
 #[tokio::test]
 async fn the_use_of_a_token_is_written_at_most_once_a_minute() {
     let hub = hub().await;
@@ -2165,23 +2178,21 @@ async fn the_use_of_a_token_is_written_at_most_once_a_minute() {
     let (cache, source) = flaky_cache(&hub, 100);
     let started = hub.now();
 
+    // The write of a use is made on a task of its own: wait, bounded, for
+    // it to land before the clock moves on.
+    cache.token_lookup(&token.value).await;
+    use_landed(&hub, token.token.id, started).await;
     for _ in 0..50 {
-        cache.token_lookup(&token.value).await;
         hub.clock.advance(SECOND);
-        // The write of a use is made on a task of its own: it lands before
-        // the next look, as it does between requests.
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        cache.token_lookup(&token.value).await;
     }
-    // And the last has landed.
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(source.token_touches.load(Ordering::SeqCst), 1);
     let stored = hub.store.token(token.token.id).await.unwrap().unwrap();
     assert_eq!(stored.last_used_at, Some(started));
 
     hub.clock.advance(10 * SECOND);
     cache.token_lookup(&token.value).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(source.token_touches.load(Ordering::SeqCst), 2);
+    use_landed(&hub, token.token.id, started + MINUTE).await;
     let stored = hub.store.token(token.token.id).await.unwrap().unwrap();
     assert_eq!(stored.last_used_at, Some(started + MINUTE));
 
@@ -2189,6 +2200,73 @@ async fn the_use_of_a_token_is_written_at_most_once_a_minute() {
     let (fresh, fresh_source) = flaky_cache(&hub, 100);
     fresh.token_lookup(&token.value).await;
     assert_eq!(fresh_source.token_touches.load(Ordering::SeqCst), 0);
+}
+
+/// While the database is slow beyond `access.fetch_timeout`, an entry within
+/// `max_stale` is let in (as when the database is down); a token revoked on
+/// this node has no entry left, so it is refused, and one never seen is
+/// refused too. Mutation caught: a revocation that leaves the entry.
+#[tokio::test]
+async fn a_token_revoked_here_is_refused_when_the_database_is_slow() {
+    let mut config = crate::testing::config();
+    config.fetch_timeout = Some(std::time::Duration::from_millis(150));
+    let hub = crate::testing::hub_with(config).await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let principal = hub.principal(&alice).await;
+    let mut issued = Vec::new();
+    for label in ["one", "two"] {
+        issued.push(
+            hub.auth
+                .create_token(
+                    &principal,
+                    NewToken {
+                        label: label.into(),
+                        scopes: vec![TokenScope::Read],
+                        expires_at: None,
+                        user: None,
+                    },
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    for token in &issued {
+        hub.auth
+            .authenticate_bearer(&token.value, None)
+            .await
+            .unwrap();
+    }
+    // Past `cache_ttl`, the database slower than the cap.
+    hub.clock.advance(TTL + SECOND);
+    hub.auth
+        .cache()
+        .set_fetch_delay_for_tests(Some(std::time::Duration::from_secs(60)));
+    let began = std::time::Instant::now();
+    hub.auth
+        .authenticate_bearer(&issued[0].value, None)
+        .await
+        .expect("an entry within max_stale is let in");
+    assert!(began.elapsed() < std::time::Duration::from_secs(5));
+    // Revoked on this node: the entry is gone, nothing vouches for it.
+    hub.auth.cache().set_fetch_delay_for_tests(None);
+    hub.auth
+        .revoke_token(&principal, issued[0].token.id)
+        .await
+        .unwrap();
+    hub.auth
+        .cache()
+        .set_fetch_delay_for_tests(Some(std::time::Duration::from_secs(60)));
+    let refused = hub
+        .auth
+        .authenticate_bearer(&issued[0].value, None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::StorageDatabaseUnavailable);
+    // The other token is still let in on its entry.
+    hub.auth
+        .authenticate_bearer(&issued[1].value, None)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

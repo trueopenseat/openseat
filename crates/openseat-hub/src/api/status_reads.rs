@@ -19,11 +19,15 @@ use crate::state::App;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// How long one read may take before the answer goes on without it.
 pub const READ_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long the reads of the database for one answer may take in all, each
+/// of them within [`READ_LIMIT`] of the one before making progress.
+pub const TOTAL_LIMIT: Duration = Duration::from_secs(10);
 
 /// What a read looks at: each kind is skipped, bounded and left alone as
 /// a whole.
@@ -64,30 +68,89 @@ impl Role {
     }
 }
 
-/// Which kinds of read have one that was cut off and has not ended yet.
-/// Kept by the Hub. A read that ends in time never sets it, so answers
-/// asked together do not hold each other up.
+/// How many reads of each kind were cut off and have not ended yet. Kept
+/// by the Hub. A read that ends in time never counts, so answers asked
+/// together do not hold each other up, and a read that ends does not
+/// clear what another's stuck read counts.
 #[derive(Default)]
-pub struct Busy([AtomicBool; 4]);
+pub struct Busy([AtomicUsize; 4]);
 
-/// Ends a read: frees its kind once the task of a read that was cut off
-/// has ended.
+/// How far a read is: running, cut off (and counted in [`Busy`]), or ended.
+const RUNNING: u8 = 0;
+const CUT: u8 = 1;
+const ENDED: u8 = 2;
+
+/// Ends a read: once its task has ended, a read that was cut off stops
+/// counting.
 struct Free {
     busy: Arc<Busy>,
     role: Role,
-    done: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
 }
 
 impl Drop for Free {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::SeqCst);
-        self.busy.0[self.role.index()].store(false, Ordering::SeqCst);
+        if self.state.swap(ENDED, Ordering::SeqCst) == CUT {
+            self.busy.0[self.role.index()].fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
 /// Makes a read wait before it begins: a stand-in for a mount that is
-/// slow, for the tests. Gives the delay for a kind of read, if any.
-pub type Slow = Arc<dyn Fn(Role) -> Option<Duration> + Send + Sync>;
+/// slow, for the tests. Gives the delay for a kind of read (and, for the
+/// reads of the database, for its part: `""` is the task as a whole), if any.
+pub type Slow = Arc<dyn Fn(Role, &str) -> Option<Duration> + Send + Sync>;
+
+/// The parts of an answer that a task fills as it reads, for [`Reads::staged`].
+pub trait Staging: Send + Sync {
+    /// The parts not answered yet, each with the time its read last made
+    /// progress.
+    fn waiting(&self) -> Vec<(&'static str, std::time::Instant)>;
+}
+
+/// One part of an answer, put by the task that reads it.
+pub struct Slot<T> {
+    part: &'static str,
+    value: Mutex<Option<T>>,
+    beat: Mutex<std::time::Instant>,
+}
+
+impl<T> Slot<T> {
+    pub fn new(part: &'static str) -> Slot<T> {
+        Slot {
+            part,
+            value: Mutex::new(None),
+            beat: Mutex::new(std::time::Instant::now()),
+        }
+    }
+
+    /// The read made progress.
+    pub fn beat(&self) {
+        *self.beat.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+    }
+
+    pub fn put(&self, value: T) {
+        *self.value.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+    }
+
+    pub fn take(&self) -> Option<T> {
+        self.value.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub fn waiting(&self) -> Option<(&'static str, std::time::Instant)> {
+        let answered = self
+            .value
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        (!answered).then(|| {
+            (
+                self.part,
+                *self.beat.lock().unwrap_or_else(|e| e.into_inner()),
+            )
+        })
+    }
+}
 
 /// What an answer is made with: the lock whose gate decides what is read,
 /// how long a read may take and, for the tests, which reads are slow.
@@ -95,6 +158,8 @@ pub type Slow = Arc<dyn Fn(Role) -> Option<Duration> + Send + Sync>;
 pub struct Probe {
     pub lock: Option<Arc<HubLock>>,
     pub limit: Duration,
+    /// How long the reads of the database take in all.
+    pub total: Duration,
     pub slow: Option<Slow>,
 }
 
@@ -105,6 +170,7 @@ impl Probe {
         Probe {
             lock: app.hub_lock.clone(),
             limit: READ_LIMIT,
+            total: TOTAL_LIMIT,
             slow: None,
         }
     }
@@ -132,6 +198,7 @@ struct Loss {
 pub struct Reads {
     shut: bool,
     limit: Duration,
+    total: Duration,
     slow: Option<Slow>,
     busy: Arc<Busy>,
     /// Whether each kind of read is of the volume: only those are skipped
@@ -166,6 +233,7 @@ impl Reads {
                 .as_ref()
                 .is_some_and(|lock| lock.fence().check().is_err()),
             limit: probe.limit,
+            total: probe.total,
             slow: probe.slow.clone(),
             busy: app.status_busy.clone(),
             on_volume,
@@ -194,9 +262,7 @@ impl Reads {
         if self.shut && self.on_volume[role.index()] {
             return Some(Why::Shut);
         }
-        self.busy.0[role.index()]
-            .load(Ordering::SeqCst)
-            .then_some(Why::Waiting)
+        (self.busy.0[role.index()].load(Ordering::SeqCst) > 0).then_some(Why::Waiting)
     }
 
     /// A read of `role`, for the `parts` of the answer, on a task of its
@@ -216,15 +282,15 @@ impl Reads {
             return None;
         }
         let slow = self.slow.clone();
-        let done = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AtomicU8::new(RUNNING));
         let ended = Free {
             busy: self.busy.clone(),
             role,
-            done: done.clone(),
+            state: state.clone(),
         };
         let mut task = tokio::spawn(async move {
             let _ended = ended;
-            if let Some(delay) = slow.and_then(|slow| slow(role)) {
+            if let Some(delay) = slow.and_then(|slow| slow(role, "")) {
                 tokio::time::sleep(delay).await;
             }
             read.await
@@ -236,16 +302,97 @@ impl Reads {
                 None
             }
             Err(_) => {
-                // Cut off: the kind is busy until the task ends.
-                let flag = &self.busy.0[role.index()];
-                flag.store(true, Ordering::SeqCst);
-                if done.load(Ordering::SeqCst) {
-                    flag.store(false, Ordering::SeqCst);
-                }
+                self.cut(role, &state);
                 self.lose(role, Why::Slow, parts);
                 None
             }
         }
+    }
+
+    /// The stand-in for a slow mount, for the reads inside a task.
+    pub fn slow_hook(&self) -> Option<Slow> {
+        self.slow.clone()
+    }
+
+    /// A read that is given up while its task goes on: it counts as busy
+    /// until the task ends.
+    fn cut(&self, role: Role, state: &AtomicU8) {
+        if state
+            .compare_exchange(RUNNING, CUT, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.busy.0[role.index()].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Reads of `role` that answer a part each, on one task: `task` fills
+    /// the slots of `staging` as each read ends. A part that has made no
+    /// progress for the limit is given up (unknown), the others are waited
+    /// for, and the whole is waited for at most the answer's total; what answered is
+    /// shown. The task is left to end by itself, counted in [`Busy`] while
+    /// it has not.
+    pub async fn staged(
+        &self,
+        role: Role,
+        staging: Arc<dyn Staging>,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        if let Some(why) = self.refused(role) {
+            for (part, _) in staging.waiting() {
+                self.lose(role, why, &[part]);
+            }
+            return;
+        }
+        let state = Arc::new(AtomicU8::new(RUNNING));
+        let ended = Free {
+            busy: self.busy.clone(),
+            role,
+            state: state.clone(),
+        };
+        let slow = self.slow.clone();
+        let handle = tokio::spawn(async move {
+            let _ended = ended;
+            if let Some(delay) = slow.and_then(|slow| slow(role, "")) {
+                tokio::time::sleep(delay).await;
+            }
+            task.await;
+        });
+        let mut handle = handle;
+        let began = std::time::Instant::now();
+        // `Some(failed)` once the task has ended.
+        let mut ended_with: Option<bool> = None;
+        loop {
+            if handle.is_finished() {
+                ended_with = Some((&mut handle).await.is_err());
+                break;
+            }
+            let waiting = staging.waiting();
+            if waiting.is_empty() {
+                // All answered: the task is about to end.
+                if let Ok(done) =
+                    tokio::time::timeout(Duration::from_millis(200), &mut handle).await
+                {
+                    ended_with = Some(done.is_err());
+                }
+                break;
+            }
+            let live = waiting.iter().any(|(_, beat)| beat.elapsed() < self.limit);
+            if !live || began.elapsed() >= self.total {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Whatever the task did not answer is unknown (as failed when the
+        // task did).
+        for (part, _) in staging.waiting() {
+            let why = if ended_with == Some(true) {
+                Why::Failed
+            } else {
+                Why::Slow
+            };
+            self.lose(role, why, &[part]);
+        }
+        self.cut(role, &state);
     }
 
     /// The parts of the answer that were not read, in the order they were

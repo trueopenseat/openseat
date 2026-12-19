@@ -1783,6 +1783,27 @@ mod unread {
         Probe {
             lock: Some(Arc::clone(lock)),
             limit,
+            total: Duration::from_secs(10),
+            // For the task as a whole (`part` is empty).
+            slow: Some(Arc::new(
+                move |role, part| {
+                    if part.is_empty() { slow(role) } else { None }
+                },
+            )),
+        }
+    }
+
+    /// As [`probe`], for the parts of the database's reads too.
+    pub fn probe_parts(
+        lock: &Arc<HubLock>,
+        limit: Duration,
+        total: Duration,
+        slow: impl Fn(Role, &str) -> Option<Duration> + Send + Sync + 'static,
+    ) -> Probe {
+        Probe {
+            lock: Some(Arc::clone(lock)),
+            limit,
+            total,
             slow: Some(Arc::new(slow)),
         }
     }
@@ -2092,4 +2113,97 @@ fn answers_asked_together_know_everything_and_a_failed_read_is_said_failed() {
         failed.warnings
     );
     assert_eq!(failed.unknown, vec!["versions.uv".to_owned()]);
+}
+
+/// [C89, C105] The reads of the database of one answer are each within their
+/// own limit: one that does not answer leaves its part unknown and the parts
+/// that answered are shown, the whole answer within the total. The memory
+/// total comes from the dispatcher's own specs, so it shows while the
+/// database does not answer at all.
+/// Mutation caught: one limit over all reads; the memory read from the store.
+#[test]
+fn a_database_part_that_does_not_answer_leaves_the_others_shown() {
+    use openseat_hub::api::admin::status_with;
+    use openseat_hub::api::status_reads::Role;
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::build(runtime(), &fakes, config(dir.path(), false, ""), false).unwrap();
+    let service_space = hub.space("sales", "fastapi", None);
+    hub.deploy(
+        service_space.id,
+        &service(&project("sales", "fastapi"), UV_LOCK),
+    )
+    .unwrap();
+    let (lock, _now) = unread::lock(dir.path());
+    // Only the backends' part is slow: the others answer.
+    let one = unread::probe_parts(
+        &lock,
+        Duration::from_millis(300),
+        Duration::from_secs(10),
+        |role, part| {
+            (role == Role::Database && part == "backends").then_some(Duration::from_secs(4))
+        },
+    );
+    let began = std::time::Instant::now();
+    let status = hub.on(status_with(&hub.app, &one));
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(status.unknown, vec!["backends".to_owned()], "{status:#?}");
+    assert!(status.database.available);
+    // The memory is the dispatcher's own: shown also when the database
+    // answers nothing.
+    assert!(status.host_budget.instances >= 1, "{status:#?}");
+    assert!(status.host_budget.memory.as_bytes() > 0, "{status:#?}");
+    let all_slow = unread::probe_parts(
+        &lock,
+        Duration::from_millis(300),
+        Duration::from_secs(10),
+        |role, part| (role == Role::Database && !part.is_empty()).then_some(Duration::from_secs(4)),
+    );
+    let none = hub.on(status_with(&hub.app, &all_slow));
+    assert!(none.unknown.contains(&"database".to_owned()), "{none:#?}");
+    assert!(
+        !none.unknown.contains(&"host_budget.memory".to_owned()),
+        "{none:#?}"
+    );
+    assert_eq!(none.host_budget.memory, status.host_budget.memory);
+}
+
+/// [C89, C105] A read that ends does not clear what another's stuck read
+/// counts: while a read of a kind that was cut off goes on, a fast read of
+/// the kind that ends meanwhile leaves the kind busy. Mutation caught: a
+/// flag that the end of any read clears.
+#[test]
+fn a_fast_read_ending_does_not_free_a_kind_whose_other_read_is_stuck() {
+    use openseat_hub::api::admin::status_with;
+    use openseat_hub::api::status_reads::Role;
+    let dir = temp();
+    let fakes = Fakes::new();
+    let hub = Hub::build(runtime(), &fakes, config(dir.path(), false, ""), false).unwrap();
+    let (lock, _now) = unread::lock(dir.path());
+    // A: cut off at 150 ms, its task goes on to 1.5 s. B: begun with it, it
+    // ends at 400 ms, in time for its own limit.
+    let stuck = unread::probe(&lock, Duration::from_millis(150), |role| {
+        (role == Role::Notes).then_some(Duration::from_millis(1500))
+    });
+    let fast = unread::probe(&lock, Duration::from_secs(5), |role| {
+        (role == Role::Notes).then_some(Duration::from_millis(400))
+    });
+    let (a, b) =
+        hub.on(async { tokio::join!(status_with(&hub.app, &stuck), status_with(&hub.app, &fast)) });
+    assert!(a.unknown.contains(&"warnings".to_owned()), "{a:#?}");
+    assert!(b.unknown.is_empty(), "{b:#?}");
+    // A's task is still going: the kind is still busy after B's end.
+    let after = unread::probe(&lock, Duration::from_secs(5), |_| None);
+    let c = hub.on(status_with(&hub.app, &after));
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| w.contains("did not answer to an earlier look that still waits")),
+        "{:#?}",
+        c.warnings
+    );
 }

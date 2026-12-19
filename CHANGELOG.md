@@ -18,10 +18,12 @@ See the status and the known limitations in the [README](./README.md).
   files waits at most 2 seconds. A part that was not read is named in the
   answer's new `unknown` list, shown as unknown by the CLI and the
   dashboard, with a warning that names its role and not its path. The
-  check of the caller's token before the handler is bounded to 2 seconds
-  too (a cached entry still within `access.max_stale` is let in, an unknown
-  token is refused as unavailable), and the write of a token's last use no
-  longer holds the request.
+  check of the caller's token before the handler is bounded by the new
+  `access.fetch_timeout` (2 seconds by default for SQLite under the data
+  directory, none with PostgreSQL; a cached entry still within
+  `access.max_stale` is let in, an unknown token is refused as
+  unavailable), and the write of a token's last use no longer holds the
+  request.
 
 - Error messages that were written with a long run of spaces where a line
   continuation was meant (the image without `uv`, a tool the server no

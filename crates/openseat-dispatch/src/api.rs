@@ -437,6 +437,9 @@ pub struct InstanceStatus {
     /// The tree the instance runs from, where its spec is known; `None`
     /// for an adopted instance of a spec the space no longer wants.
     pub environment_tree: Option<String>,
+    /// The memory its spec limits it to; `None` for an adopted instance of
+    /// a spec the space no longer wants.
+    pub memory: Option<openseat_types::units::ByteSize>,
 }
 
 /// One space, as the API shows it.
@@ -448,6 +451,8 @@ pub struct SpaceStatus {
     pub version_id: Option<VersionId>,
     /// The tree the space's spec names (`WantedSpec::environment_tree`).
     pub environment_tree: Option<String>,
+    /// The memory each instance of the spec the space wants may use.
+    pub memory: Option<openseat_types::units::ByteSize>,
     /// Live instances first, then the most recent ones that have ended.
     pub instances: Vec<InstanceStatus>,
     pub slots_in_use: u32,

@@ -261,16 +261,12 @@ pub struct AccessCache<D> {
     host_wide_sessions: bool,
     /// How long a read of the database may take before the cache goes on
     /// as it does when the database does not answer.
-    fetch_cap: Duration,
+    fetch_cap: Option<Duration>,
     /// For the tests: how long each read waits before it begins.
     fetch_delay: Mutex<Option<Duration>>,
     /// The tokens whose use is being recorded, one write each at most.
     touching: Arc<Mutex<std::collections::HashSet<TokenId>>>,
 }
-
-/// The longest a read of the database for the access cache may take: a
-/// database on a volume that does not answer would hold every request.
-pub const FETCH_CAP: Duration = Duration::from_secs(2);
 
 fn millis(d: Duration) -> Millis {
     Millis::try_from(d.as_millis()).unwrap_or(Millis::MAX)
@@ -300,7 +296,7 @@ impl<D: AccessSource> AccessCache<D> {
             spaces: Entries::new(capacity),
             database_down: AtomicBool::new(false),
             host_wide_sessions: false,
-            fetch_cap: FETCH_CAP,
+            fetch_cap: None,
             fetch_delay: Mutex::new(None),
             touching: Arc::default(),
         }
@@ -321,7 +317,14 @@ impl<D: AccessSource> AccessCache<D> {
         *self.fetch_delay.lock().unwrap_or_else(|e| e.into_inner()) = delay;
     }
 
-    /// A read of the database, cut at [`FETCH_CAP`]: one that does not
+    /// Cuts every read of the database at `cap` (`None`: never): a
+    /// database on a volume that does not answer would hold every request.
+    pub fn with_fetch_cap(mut self, cap: Option<Duration>) -> Self {
+        self.fetch_cap = cap;
+        self
+    }
+
+    /// A read of the database, cut at the cap if there is one: one that does not
     /// answer in time is as one that failed, so that an entry that was
     /// good a short while ago is served as it is without the database
     /// (`access.max_stale`), and an unknown token is never admitted.
@@ -333,7 +336,10 @@ impl<D: AccessSource> AccessCache<D> {
             }
             fetch.await
         };
-        match tokio::time::timeout(self.fetch_cap, work).await {
+        let Some(cap) = self.fetch_cap else {
+            return work.await;
+        };
+        match tokio::time::timeout(cap, work).await {
             Ok(done) => done,
             Err(_) => Err(openseat_store::repo::StoreError::Unavailable(
                 "the database did not answer in time".to_owned(),
