@@ -2204,6 +2204,18 @@ what it adds across a network, where a wire or a load balancer in the path
 would add its own latency and cap the throughput before the relay's copy
 does.
 
+The two programs use the Python standard library only. Each prints its usage
+and exits with 2 when an argument is missing. The bearer token is not an
+argument, which `ps` would show: it is read from the environment variable
+`OPENSEAT_RELAY_TOKEN`, or from the first line of the file that
+`OPENSEAT_RELAY_TOKEN_FILE` names.
+
+```text
+export OPENSEAT_RELAY_TOKEN_FILE=~/relay-token
+python3 relay-ws-hold.py HOST_HEADER PORT PATH DURATION INTERVAL LOG
+python3 relay-steady-probe.py HOST_HEADER PORT PATH RATE DURATION THREADS OUT
+```
+
 **Latency** (a request to the instance through the Hub; milliseconds; the
 median of the runs; "n" is all requests of the runs):
 

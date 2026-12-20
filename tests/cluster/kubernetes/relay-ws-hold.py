@@ -2,11 +2,50 @@
 """Holds one WebSocket through the Hub for DURATION seconds; one text message
 every INTERVAL seconds, each answered by the echo. One line per message to
 the log: wall time, number, round trip in ms, ok. Ends at the first failure
-and says when and why."""
+and says when and why.
+
+The bearer token is not an argument (`ps` would show it): it is in the
+environment variable OPENSEAT_RELAY_TOKEN, or in the first line of the file
+that OPENSEAT_RELAY_TOKEN_FILE names."""
 import base64, os, socket, struct, sys, time
 
-host_header, port, path, token, duration, interval, log = sys.argv[1:8]
-port, duration, interval = int(port), float(duration), float(interval)
+USAGE = ("usage: relay-ws-hold.py HOST_HEADER PORT PATH DURATION INTERVAL LOG\n"
+         "  HOST_HEADER  the Host header of the request (the space's address)\n"
+         "  PORT         the Hub's port on 127.0.0.1\n"
+         "  PATH         the path of the WebSocket, such as /ws\n"
+         "  DURATION     seconds to hold the connection\n"
+         "  INTERVAL     seconds between two messages\n"
+         "  LOG          file the lines are appended to\n"
+         "  the token: OPENSEAT_RELAY_TOKEN or OPENSEAT_RELAY_TOKEN_FILE\n")
+
+def token_from_env():
+    """The bearer token: the variable OPENSEAT_RELAY_TOKEN, or the first line
+    of the file that OPENSEAT_RELAY_TOKEN_FILE names. Never an argument, so
+    that `ps` cannot show it."""
+    token = os.environ.get("OPENSEAT_RELAY_TOKEN", "").strip()
+    path = os.environ.get("OPENSEAT_RELAY_TOKEN_FILE", "")
+    if not token and path:
+        try:
+            with open(path) as f:
+                token = f.readline().strip()
+        except OSError as e:
+            sys.stderr.write(f"cannot read OPENSEAT_RELAY_TOKEN_FILE: {e.strerror}\n")
+            sys.exit(2)
+    if not token:
+        sys.stderr.write("set OPENSEAT_RELAY_TOKEN or OPENSEAT_RELAY_TOKEN_FILE\n" + USAGE)
+        sys.exit(2)
+    return token
+
+if len(sys.argv) != 7:
+    sys.stderr.write(USAGE)
+    sys.exit(2)
+host_header, port, path, duration, interval, log = sys.argv[1:7]
+try:
+    port, duration, interval = int(port), float(duration), float(interval)
+except ValueError:
+    sys.stderr.write(USAGE)
+    sys.exit(2)
+token = token_from_env()
 out = open(log, "a", buffering=1)
 
 def say(*a):
