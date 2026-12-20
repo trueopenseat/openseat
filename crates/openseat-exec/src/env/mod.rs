@@ -3651,6 +3651,10 @@ mod tests {
         /// The discard of this build waits for the gate, as the helper's
         /// does: the clean-up of a cancel then runs from a task.
         waits: Option<(BuildId, Arc<tokio::sync::Notify>)>,
+        /// Told, as the discard of the build in `waits` begins to wait, so
+        /// that a test cuts the call off at that point and not after a
+        /// time that a loaded machine may not keep.
+        reached: Option<Arc<tokio::sync::Notify>>,
         /// While set, each discard fails and removes nothing.
         failing: Option<Arc<std::sync::atomic::AtomicBool>>,
     }
@@ -3698,9 +3702,18 @@ mod tests {
                 .filter(|(id, _)| *id == build)
                 .map(|(_, gate)| Arc::clone(gate));
             let failing = self.failing.clone();
+            let reached = self.reached.clone();
             Box::pin(async move {
                 if let Some(gate) = gate {
-                    gate.notified().await;
+                    let wait = gate.notified();
+                    tokio::pin!(wait);
+                    // Registered with the gate before the test is told, so
+                    // that its release is not missed either way.
+                    wait.as_mut().enable();
+                    if let Some(reached) = reached {
+                        reached.notify_one();
+                    }
+                    wait.await;
                 }
                 if failing.is_some_and(|failing| failing.load(Ordering::SeqCst)) {
                     return Err(Error::new(
@@ -3790,6 +3803,7 @@ mod tests {
             plants: false,
             discarded: Arc::clone(&discarded),
             waits: None,
+            reached: None,
             failing: None,
         };
         let untouched = |builder: &EnvBuilder| {
@@ -3863,6 +3877,7 @@ mod tests {
             plants: true,
             discarded: Arc::clone(&discarded),
             waits: Some((build, Arc::clone(&gate))),
+            reached: None,
             failing: None,
         };
         let cut = tokio::time::timeout(
@@ -3908,6 +3923,7 @@ mod tests {
         let starts = Arc::new(tokio::sync::RwLock::new(()));
         let held = Arc::new(crate::backend::HeldKey::default());
         let gate = Arc::new(tokio::sync::Notify::new());
+        let reached = Arc::new(tokio::sync::Notify::new());
         let mut spec = in_place_spec(dir.path());
         spec.key = key.clone();
         let build = spec.build_id;
@@ -3924,14 +3940,17 @@ mod tests {
             plants: false,
             discarded: Arc::new(Mutex::new(Vec::new())),
             waits: Some((build, Arc::clone(&gate))),
+            reached: Some(Arc::clone(&reached)),
             failing: None,
         };
-        let cut = tokio::time::timeout(
-            Duration::from_millis(300),
-            builder.prepare(spec, LogSink::discard(), &unit),
-        )
-        .await;
-        assert!(cut.is_err(), "the heal waited for the discard");
+        // Cut off as the discard begins to wait for the gate: after the
+        // build has failed and the heal has begun, however long that took.
+        let prepare = builder.prepare(spec, LogSink::discard(), &unit);
+        let cut = tokio::select! {
+            ended = prepare => Some(ended),
+            () = reached.notified() => None,
+        };
+        assert!(cut.is_none(), "the heal waited for the discard");
         assert!(aside.exists(), "the earlier one is not back");
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(starts.try_read().is_err(), "starts are still held");
@@ -4017,6 +4036,7 @@ mod tests {
             plants: false,
             discarded: Arc::new(Mutex::new(Vec::new())),
             waits: Some((build, Arc::clone(&gate))),
+            reached: None,
             failing: None,
         };
         let cut = tokio::time::timeout(
@@ -4128,6 +4148,7 @@ mod tests {
             plants: false,
             discarded: Arc::clone(&discarded),
             waits: None,
+            reached: None,
             failing: None,
         };
         let stopped = |key: &str| {
@@ -4279,6 +4300,7 @@ mod tests {
             plants: false,
             discarded: Arc::new(Mutex::new(Vec::new())),
             waits: None,
+            reached: None,
             failing: Some(Arc::clone(&failing)),
         };
         let failed = builder
@@ -4386,6 +4408,7 @@ mod tests {
             plants: false,
             discarded: Arc::new(Mutex::new(Vec::new())),
             waits: None,
+            reached: None,
             failing: None,
         };
         let spec = |key: &str, row: &Arc<Mutex<Row>>| EnvironmentSpec {
@@ -4494,6 +4517,7 @@ mod tests {
             plants: false,
             discarded: Arc::clone(&discarded),
             waits: None,
+            reached: None,
             failing: None,
         };
         let key = "5".repeat(64);
@@ -4557,6 +4581,7 @@ mod tests {
                 plants: true,
                 discarded: Arc::clone(&discarded),
                 waits: Some((build, Arc::clone(gate))),
+                reached: None,
                 failing: None,
             };
             let builder = Arc::clone(&builder);
@@ -4624,6 +4649,7 @@ mod tests {
             plants: true,
             discarded: Arc::clone(&discarded),
             waits: None,
+            reached: None,
             failing: None,
         };
         let earlier_is_back = |builder: &EnvBuilder| {

@@ -304,8 +304,6 @@ enum Number {
     Given(i64),
     /// Read here when places are numbered.
     Ask,
-    /// Not read, and nothing is written for it: the spec has none.
-    Never,
 }
 
 impl<S> Clone for Deployer<S> {
@@ -798,8 +796,8 @@ impl<S: Store + 'static> Deployer<S> {
             Number::Ask if inner.numbering.load(std::sync::atomic::Ordering::SeqCst) => {
                 Some(self.wanted_number(space.id).await?)
             }
-            // Never read here: reading the number may make the space's row.
-            Number::Ask | Number::Never => None,
+            // Places are not numbered: the spec has no number.
+            Number::Ask => None,
         };
         let tree = if served {
             self.served_tree_of(&environment).await?
@@ -852,30 +850,12 @@ impl<S: Store + 'static> Deployer<S> {
     /// with its stored settings and secrets. `None` for a space that was
     /// never deployed.
     pub async fn wanted_spec(&self, space: SpaceId) -> Result<Option<WantedSpec>> {
-        self.wanted_spec_numbered(space, true).await
-    }
-
-    /// [`Deployer::wanted_spec`] that only reads, for a look such as `admin
-    /// status` that must not write: the space's place is never made or
-    /// read (`wanted_spec` makes it when it has none, a write), so the spec
-    /// carries no number.
-    pub async fn wanted_spec_read_only(&self, space: SpaceId) -> Result<Option<WantedSpec>> {
-        self.wanted_spec_numbered(space, false).await
-    }
-
-    async fn wanted_spec_numbered(
-        &self,
-        space: SpaceId,
-        numbered: bool,
-    ) -> Result<Option<WantedSpec>> {
         // The number is read before the settings (C126(1), C144(2)): a
         // write of another node between the two reads then leaves new
         // settings with the old number, which the next poll finds stale,
         // and never old settings with the new number, which nothing
         // would move.
-        let wanted = if !numbered {
-            Number::Never
-        } else if self
+        let wanted = if self
             .inner
             .numbering
             .load(std::sync::atomic::Ordering::SeqCst)

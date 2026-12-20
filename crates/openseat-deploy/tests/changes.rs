@@ -1540,30 +1540,3 @@ async fn a_settings_change_is_refused_while_the_active_version_is_not_understood
     assert_eq!(hub.starts(), starts);
     assert_eq!(only_ready(&hub, &space), instance);
 }
-
-/// `wanted_spec_read_only` is what `admin status` may use: with places
-/// numbered it makes no row for a space that has none, where `wanted_spec`
-/// makes it. Mutation caught: a read-only look that asks for the number.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_read_only_look_at_the_wanted_spec_writes_no_place() {
-    let hub = Hub::new().await;
-    // A space whose place has no row yet, with numbering on.
-    let bare = hub.space("bare").await;
-    hub.deployer.number_specs();
-    let has_row = |hub: &Hub, id| {
-        let store = std::sync::Arc::clone(&hub.store);
-        async move { store.placement_of(id).await.unwrap().is_some() }
-    };
-    assert!(!has_row(&hub, bare.id).await);
-    assert!(
-        hub.deployer
-            .wanted_spec_read_only(bare.id)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(!has_row(&hub, bare.id).await, "the look made the place");
-    // The control: the look that numbers makes it.
-    hub.deployer.wanted_spec(bare.id).await.unwrap();
-    assert!(has_row(&hub, bare.id).await);
-}

@@ -3922,6 +3922,8 @@ fn backend_info(
         sweep: None,
         api_token: None,
         kubernetes: None,
+        unknown: Vec::new(),
+        unknown_why: Vec::new(),
     }
 }
 
@@ -4167,6 +4169,33 @@ fn status_and_versions_show_the_backend() {
     assert!(ran.stdout.contains("backend:  b"), "{ran:#?}");
 }
 
+/// `admin backends` says which parts of an entry the Hub did not read
+/// (a read of the database that did not answer in time): they are shown as
+/// not read, never as absent.
+#[test]
+fn admin_backends_says_what_it_did_not_read() {
+    use openseat_types::api::backends::BackendState as S;
+    let mut info = backend_info("main", S::Unknown, true);
+    info.unknown = vec!["database".to_owned()];
+    info.unknown_why = vec!["the database did not answer within 2 s".to_owned()];
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/admin/backends") {
+            return json(200, &vec![info.clone()]);
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["admin", "backends"]), "").expect(0);
+    assert!(
+        ran.stdout.contains("main: NOT READ (database)")
+            && ran
+                .stdout
+                .contains("the database did not answer within 2 s")
+            && ran.stdout.contains("may lack backends"),
+        "{ran:#?}"
+    );
+}
+
 /// [6.4-D] `admin status` while the gate of `hub.lock` is shut (C89,
 /// C105): the parts the Hub did not read are said unknown, never as if
 /// they were found absent, and the warnings say why.
@@ -4184,10 +4213,10 @@ fn admin_status_says_what_it_did_not_read() {
         "warnings": [
             "hub.lock: PROBLEM: hub.lock was last confirmed 25 s ago, more than 20 s",
             "status: the gate of hub.lock is shut, so the database is not read (the volume \
-             does not answer); shown as unknown: database, host_budget.memory"
+             does not answer); shown as unknown: database"
         ],
         "backends": [],
-        "unknown": ["database", "host_budget.memory", "backends"],
+        "unknown": ["database", "backends"],
     });
     let mock = Mock::start(move |r| {
         if r.is("GET", "/api/v1/admin/status") {
@@ -4199,7 +4228,7 @@ fn admin_status_says_what_it_did_not_read() {
     let ran = run(home.signed_in(&mock).args(["admin", "status"]), "").expect(0);
     for expected in [
         "database: sqlite, UNKNOWN (not read), schema 1",
-        "0 of 10 instances, UNKNOWN of unchecked memory",
+        "0 of 10 instances, 0B of unchecked memory",
         "backends: UNKNOWN (not read)",
         "warning:  hub.lock: PROBLEM: hub.lock was last confirmed 25 s ago",
         "warning:  status: the gate of hub.lock is shut, so the database is not read",

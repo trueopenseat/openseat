@@ -284,8 +284,19 @@ impl std::fmt::Debug for Outbound {
     }
 }
 
+/// Chooses the TLS provider (`ring`) that the clients of this crate are
+/// made with, unless one is chosen already. `reqwest` is built without a
+/// provider, and building a client without one panics; so this is called
+/// wherever a client is made, and no caller has to remember it. Idempotent,
+/// and it never replaces the provider a program chose.
+pub fn install_crypto_provider() {
+    let _ =
+        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+}
+
 impl Outbound {
     pub fn new(config: &OutboundConfig) -> Result<Outbound, String> {
+        install_crypto_provider();
         let allowed: BTreeSet<String> = config
             .allow_private_hosts
             .iter()
@@ -743,9 +754,6 @@ mod tests {
     }
 
     fn outbound(allow: &[&str]) -> Outbound {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
         Outbound::new(&OutboundConfig {
             allow_private_hosts: allow.iter().map(|h| (*h).to_owned()).collect(),
             private_hosts_key: None,
@@ -812,9 +820,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_proxy_host_is_not_a_listed_target() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
         let out = Outbound::new(&OutboundConfig {
             allow_private_hosts: Vec::new(),
             private_hosts_key: None,

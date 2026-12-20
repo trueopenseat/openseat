@@ -1,7 +1,7 @@
 //! `GET /admin/backends` and `POST /admin/backends/{name}/state`: the
 //! backends of the Hub, and their state (stage 4, C29, C31).
 
-use super::status_reads::{Reads, Role};
+use super::status_reads::{Probe, Reads, Role, Slot, Staging};
 use super::{ApiError, ApiResult, Caller, Json, ok};
 use crate::state::{App, config_protections};
 use axum::extract::{Path, State};
@@ -12,8 +12,9 @@ use openseat_exec::remote::machine::SweepGate;
 use openseat_store::repo::BackendRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::backends::{
-    BackendInfo, BackendState, HubLockInfo, KubernetesInfo, KubernetesMode, KubernetesRoute,
-    LockGate, ProtectionInfo, ProtectionLevel, SetBackendState, SweepInfo, SweepState,
+    ApiTokenInfo, BackendInfo, BackendState, HubLockInfo, KubernetesInfo, KubernetesMode,
+    KubernetesRoute, LockGate, ProtectionInfo, ProtectionLevel, SetBackendState, SweepInfo,
+    SweepState,
 };
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
@@ -21,8 +22,74 @@ use std::sync::Arc;
 /// `GET /api/v1/admin/backends`.
 pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
     caller.require_admin()?;
-    Ok(ok(&backend_infos(&app).await?))
+    Ok(ok(&list_with(&app, &Probe::of(&app)).await?))
 }
+
+/// What the list reads from the database: one part, put when its reads
+/// end.
+struct Listed {
+    facts: Slot<Result<StoreFacts, ApiError>>,
+}
+
+impl Staging for Listed {
+    fn waiting(&self) -> Vec<(&'static str, std::time::Instant)> {
+        self.facts.waiting().into_iter().collect()
+    }
+}
+
+/// The answer of `GET /admin/backends`, made with `probe` (see
+/// [`super::status_reads`]): while the gate of `hub.lock` is shut nothing
+/// of the volume is read, and while it is open each read of the database
+/// and of the credential files is bounded. What was not read is shown as
+/// not known and named in the entry's `unknown`, never as absent. An error
+/// of the store that answered is the answer's, as before.
+pub async fn list_with(app: &Arc<App>, probe: &Probe) -> Result<Vec<BackendInfo>, ApiError> {
+    let reads = Reads::new(app, probe);
+    let staging = Arc::new(Listed {
+        facts: Slot::new(PART_DATABASE),
+    });
+    let task = {
+        let (app, staging) = (Arc::clone(app), staging.clone());
+        let slow = reads.slow_hook();
+        async move {
+            if let Some(delay) = slow.and_then(|slow| slow(Role::Database, PART_DATABASE)) {
+                tokio::time::sleep(delay).await;
+            }
+            let facts = StoreFacts::try_read(&app, || staging.facts.beat()).await;
+            staging.facts.put(facts);
+        }
+    };
+    reads.staged(Role::Database, staging.clone(), task).await;
+    let facts = match staging.facts.take() {
+        Some(Ok(facts)) => Some(facts),
+        Some(Err(error)) => return Err(error),
+        None => None,
+    };
+    let source = Source::Status {
+        reads: &reads,
+        facts: facts.as_ref(),
+        credentials: PART_CREDENTIALS,
+    };
+    let mut infos = infos(app, source).await?;
+    // What the database did not give is unknown for every entry, and the
+    // `missing` entries, known only from the database, may be left out.
+    if facts.is_none() {
+        let why = reads.reason(Role::Database);
+        for info in &mut infos {
+            info.unknown.insert(0, PART_DATABASE.to_owned());
+            info.unknown_why.splice(0..0, why.clone());
+        }
+    }
+    Ok(infos)
+}
+
+/// The part of the answer of `GET /admin/backends` that the database's
+/// reads give.
+const PART_DATABASE: &str = "database";
+/// The part that the credential files give. `admin status` has no part of
+/// its own for them: they are of its part `backends`, which is the whole
+/// of the list there; here, in a list of entries, the part is the field.
+const PART_CREDENTIALS: &str = "api_token";
 
 /// `POST /api/v1/admin/backends/{name}/state`.
 pub async fn set_state(
@@ -85,9 +152,16 @@ pub async fn status_backend_infos(
     reads: &Reads,
     facts: Option<&StoreFacts>,
 ) -> Vec<BackendInfo> {
-    infos(app, Source::Status { reads, facts })
-        .await
-        .unwrap_or_default()
+    infos(
+        app,
+        Source::Status {
+            reads,
+            facts,
+            credentials: "backends",
+        },
+    )
+    .await
+    .unwrap_or_default()
 }
 
 /// What the store says of the backends, for `admin status`: read in one
@@ -102,6 +176,44 @@ pub struct StoreFacts {
 }
 
 impl StoreFacts {
+    /// [`StoreFacts::read`] for the list of backends, whose answer is the
+    /// store's error when it gives one.
+    pub async fn try_read(app: &App, progress: impl Fn()) -> Result<StoreFacts, ApiError> {
+        let recorded = app.store.backends().await?;
+        progress();
+        let counts = app.store.space_counts().await?;
+        progress();
+        let mut names: Vec<String> = openseat_exec::kinds::entries(&app.config)
+            .into_iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        names.extend(recorded.iter().map(|row| row.name.clone()));
+        let mut facts = StoreFacts {
+            recorded,
+            counts,
+            states: Default::default(),
+            checked: Default::default(),
+            instances: Default::default(),
+        };
+        for name in names {
+            progress();
+            facts
+                .states
+                .insert(name.clone(), app.backends.state_of(&name).await?);
+            progress();
+            if let Some(check) = app.store.protections(&name).await? {
+                facts
+                    .checked
+                    .insert(name.clone(), Timestamp::from_millis(check.checked_at));
+            }
+            progress();
+            facts
+                .instances
+                .insert(name.clone(), instances_on(app, &name).await?);
+        }
+        Ok(facts)
+    }
+
     pub async fn read(app: &App, progress: impl Fn()) -> StoreFacts {
         let recorded = app.store.backends().await.unwrap_or_default();
         progress();
@@ -150,6 +262,8 @@ enum Source<'a> {
     Status {
         reads: &'a Reads,
         facts: Option<&'a StoreFacts>,
+        /// What the part of the credential files is called in `unknown`.
+        credentials: &'static str,
     },
 }
 
@@ -220,6 +334,19 @@ async fn infos(app: &App, source: Source<'_>) -> Result<Vec<BackendInfo>, ApiErr
                 facts.and_then(|facts| facts.checked.get(&name).copied())
             }
         };
+        // The token of an entry that has a credential file, read within the
+        // limits; a read that was not made leaves this entry's part unknown
+        // and no other's.
+        let (api_token, unread, unread_why) = match source {
+            Source::Status {
+                reads, credentials, ..
+            } => token_read(reads, entry, &app.config.server.keys_dir, credentials).await,
+            Source::Strict => (
+                api_token_info_async(entry, &app.config.server.keys_dir).await,
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
         infos.push(BackendInfo {
             kind: entry.kind.as_str().to_owned(),
             state,
@@ -235,19 +362,10 @@ async fn infos(app: &App, source: Source<'_>) -> Result<Vec<BackendInfo>, ApiErr
             instances: instances_shown(app, source, &name).await?,
             publishers: entry.publishers.clone(),
             sweep: sweep_info(app, &name),
-            api_token: match source {
-                Source::Status { reads, .. } => {
-                    let (entry, keys_dir) = (entry.clone(), app.config.server.keys_dir.clone());
-                    reads
-                        .run(Role::Credentials, &["backends"], async move {
-                            api_token_info_async(&entry, &keys_dir).await
-                        })
-                        .await
-                        .flatten()
-                }
-                Source::Strict => api_token_info_async(entry, &app.config.server.keys_dir).await,
-            },
+            api_token,
             kubernetes: kubernetes_info(app, entry),
+            unknown: unread,
+            unknown_why: unread_why,
             name,
         });
     }
@@ -278,9 +396,39 @@ async fn infos(app: &App, source: Source<'_>) -> Result<Vec<BackendInfo>, ApiErr
             sweep: None,
             api_token: None,
             kubernetes: None,
+            unknown: Vec::new(),
+            unknown_why: Vec::new(),
         });
     }
     Ok(infos)
+}
+
+/// The token of `entry` for a list that is bounded: read when the entry has
+/// a credential file, on the task of its own. What was not read is named
+/// (`part`) with why, for this entry only.
+async fn token_read(
+    reads: &Reads,
+    entry: &openseat_types::config::BackendConfig,
+    keys_dir: &std::path::Path,
+    part: &'static str,
+) -> (Option<ApiTokenInfo>, Vec<String>, Vec<String>) {
+    if entry.kubernetes_api(keys_dir).is_none() && entry.kubernetes_kubeconfig(keys_dir).is_none() {
+        return (None, Vec::new(), Vec::new());
+    }
+    let (own, keys_dir) = (entry.clone(), keys_dir.to_owned());
+    match reads
+        .run_keyed(Role::Credentials, &entry.name, &[part], async move {
+            api_token_info_async(&own, &keys_dir).await
+        })
+        .await
+    {
+        Some(read) => (read, Vec::new(), Vec::new()),
+        None => (
+            None,
+            vec![part.to_owned()],
+            reads.reason(Role::Credentials).into_iter().collect(),
+        ),
+    }
 }
 
 /// What the Hub knows of how it reaches a `kubernetes` entry, as it last
@@ -386,7 +534,7 @@ pub fn api_token_info(
     now: i64,
 ) -> Option<openseat_types::api::backends::ApiTokenInfo> {
     use openseat_exec::kubernetes::check::{TokenLife, credential_life, token_life};
-    use openseat_types::api::backends::{ApiTokenInfo, TokenLevel};
+    use openseat_types::api::backends::TokenLevel;
     let (end, (life, text), seen) = match entry.kubernetes_api(keys_dir) {
         Some(api) => {
             let end = openseat_exec::kubernetes::client::token_file_end(&api.token_file);
@@ -592,6 +740,8 @@ mod tests {
             sweep,
             api_token: None,
             kubernetes: None,
+            unknown: Vec::new(),
+            unknown_why: Vec::new(),
         }
     }
 
@@ -955,5 +1105,84 @@ mod tests {
         );
         let warnings = sweep_warnings(&[info("k8s", Some(bare))]);
         assert!(warnings[0].contains("none was found"), "{warnings:?}");
+    }
+
+    /// [C89, C105] The credential file of an entry that is not read marks
+    /// that entry and no other: the entry read in time shows its token and
+    /// is not marked; an entry without a credential file is never read or
+    /// marked; the one whose read never answers is marked, with why.
+    /// Mutation caught: the unread part copied onto every entry.
+    #[tokio::test]
+    async fn only_the_entry_whose_credential_read_is_cut_off_is_marked() {
+        use super::super::status_reads::{Probe, Role};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        for n in ["one", "two"] {
+            std::fs::write(keys.join(format!("ca-{n}.crt")), "not read here").unwrap();
+            let token = keys.join(format!("token-{n}"));
+            std::fs::write(&token, "a-token\n").unwrap();
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let entry = |name: &str| {
+            let text = format!(
+                "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
+                 data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\n\
+                 [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+                 [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n\
+                 [[backends]]\nname = \"{name}\"\nkind = \"kubernetes\"\ndefault = true\n\
+                 namespace = \"content\"\nvolume_claim = \"data\"\n\
+                 agent_image = \"registry.example.com/openseat/agent@sha256:{1}\"\n\
+                 architecture = \"amd64\"\nmax_instances = 5\nmax_memory = \"4GiB\"\n\
+                 api_server = \"https://192.0.2.20:6443\"\n\
+                 api_ca_file = \"ca-{name}.crt\"\napi_token_file = \"token-{name}\"\n\
+                 agent_route = \"direct\"\n\
+                 [[images]]\nname = \"py\"\nreference = \"registry.example.com/py@sha256:{2}\"\n",
+                dir.path().display(),
+                "0".repeat(64),
+                "1".repeat(64)
+            );
+            let config = openseat_types::config::HubConfig::parse(&text)
+                .unwrap_or_else(|e| panic!("{e}\n{text}"));
+            config.default_backend().clone()
+        };
+        let (one, two) = (entry("one"), entry("two"));
+        // An entry of a kind that has no credential file.
+        let mut plain = one.clone();
+        plain.name = "plain".to_owned();
+        plain.api_server = None;
+        plain.api_ca_file = None;
+        plain.api_token_file = None;
+        let probe = Probe {
+            lock: None,
+            limit: std::time::Duration::from_millis(200),
+            total: std::time::Duration::from_secs(10),
+            slow: Some(std::sync::Arc::new(|role, key| {
+                (role == Role::Credentials && key == "two")
+                    .then(|| std::time::Duration::from_secs(3600))
+            })),
+        };
+        let reads = Reads::detached(&probe);
+        let began = std::time::Instant::now();
+        let none = token_read(&reads, &plain, &keys, "api_token").await;
+        let first = token_read(&reads, &one, &keys, "api_token").await;
+        let cut = token_read(&reads, &two, &keys, "api_token").await;
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            (none.0.is_none(), none.1.is_empty()),
+            (true, true),
+            "{none:?}"
+        );
+        assert!(
+            first.0.is_some() && first.1.is_empty() && first.2.is_empty(),
+            "{first:?}"
+        );
+        assert!(cut.0.is_none(), "{cut:?}");
+        assert_eq!(cut.1, vec!["api_token".to_owned()]);
+        assert!(
+            cut.2[0].contains("the credential files of the backends did not answer within 0.2 s"),
+            "{cut:?}"
+        );
     }
 }

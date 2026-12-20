@@ -163,9 +163,6 @@ mod tests {
     use openseat_integrations::http::OutboundConfig;
 
     fn poster(allow_hosts: &[&str]) -> HubPoster {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
         let outbound = Outbound::new(&OutboundConfig {
             allow_private_hosts: Vec::new(),
             private_hosts_key: Some("notifications.allow_private_hosts".to_owned()),

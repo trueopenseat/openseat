@@ -325,7 +325,8 @@ plain reads of the Hub and need none; their changes are reviews all the same.
 path of `hub.lock` and the error the file system gave, as `admin status` does,
 and is read by an administrator with a fresh sign-in only); why the Hub's machine
     for the backend stood down, if it has; and the sweep of pods without a row.
-    All of it is in the answer of `GET /api/v1/admin/backends`
+    All of it is in the answer of `GET /api/v1/admin/backends` (bounded as the
+    status is: a part it did not read is named in the entry's `unknown`)
     (`kubernetes`, `api_token`, `sweep`, `established_at`), which the dashboard's
     token reads as it reads the other administrator's reads; the namespace,
     relay address and the cluster's words are foreign text and reach the page as
