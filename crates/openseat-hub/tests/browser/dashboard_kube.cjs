@@ -85,10 +85,10 @@ run([], async (browser, out, step) => {
       status.database.available = false;
       status.warnings = [
         'hub.lock: PROBLEM: hub.lock was last confirmed 45 s ago, more than 20 s',
-        'status: the gate of hub.lock is shut, so the database is not read (the volume does not answer); shown as unknown: database, host_budget.memory, backends',
+        'status: the gate of hub.lock is shut, so the database is not read (the volume does not answer); shown as unknown: database, backends',
         input.hostile,
       ];
-      status.unknown = ['database', 'host_budget.memory', 'backends', 'versions.uv'];
+      status.unknown = ['database', 'backends', 'versions.uv'];
       await route.fulfill({ response, json: status });
     });
     await page.route(input.hub + '/api/v1/spaces/' + input.space + '/instances*', async (route) => {

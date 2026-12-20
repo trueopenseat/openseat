@@ -205,6 +205,9 @@ pub struct Reads {
     /// while the gate is shut.
     on_volume: [bool; 4],
     lost: Mutex<Vec<Loss>>,
+    /// How long the reads of each kind have taken so far for this answer:
+    /// together they are held to [`TOTAL_LIMIT`] (`total`).
+    spent: Mutex<[Duration; 4]>,
 }
 
 impl Reads {
@@ -238,6 +241,23 @@ impl Reads {
             busy: app.status_busy.clone(),
             on_volume,
             lost: Mutex::new(Vec::new()),
+            spent: Mutex::new([Duration::ZERO; 4]),
+        }
+    }
+
+    /// Reads of no Hub: nothing is on the volume, and no read is held back
+    /// by an earlier one. For the unit tests of the code that uses them.
+    #[cfg(test)]
+    pub(crate) fn detached(probe: &Probe) -> Reads {
+        Reads {
+            shut: false,
+            limit: probe.limit,
+            total: probe.total,
+            slow: probe.slow.clone(),
+            busy: Arc::default(),
+            on_volume: [false; 4],
+            lost: Mutex::new(Vec::new()),
+            spent: Mutex::new([Duration::ZERO; 4]),
         }
     }
 
@@ -277,11 +297,34 @@ impl Reads {
         parts: &[&'static str],
         read: impl Future<Output = T> + Send + 'static,
     ) -> Option<T> {
+        self.run_keyed(role, "", parts, read).await
+    }
+
+    /// [`Reads::run`] for one of several reads of a kind in an answer, told
+    /// apart by `key` for the stand-in of a slow mount (the second argument
+    /// of [`Slow`]). The reads of a kind take [`TOTAL_LIMIT`] in all: when
+    /// that is used up the rest are not made and are unknown (slow).
+    pub async fn run_keyed<T: Send + 'static>(
+        &self,
+        role: Role,
+        key: &str,
+        parts: &[&'static str],
+        read: impl Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
         if let Some(why) = self.refused(role) {
             self.lose(role, why, parts);
             return None;
         }
+        let left = self
+            .total
+            .saturating_sub(self.spent.lock().unwrap_or_else(|e| e.into_inner())[role.index()]);
+        if left.is_zero() {
+            self.lose(role, Why::Slow, parts);
+            return None;
+        }
+        let began = std::time::Instant::now();
         let slow = self.slow.clone();
+        let key = key.to_owned();
         let state = Arc::new(AtomicU8::new(RUNNING));
         let ended = Free {
             busy: self.busy.clone(),
@@ -290,12 +333,21 @@ impl Reads {
         };
         let mut task = tokio::spawn(async move {
             let _ended = ended;
-            if let Some(delay) = slow.and_then(|slow| slow(role, "")) {
-                tokio::time::sleep(delay).await;
+            if let Some(slow) = slow {
+                if let Some(delay) = slow(role, "") {
+                    tokio::time::sleep(delay).await;
+                }
+                if !key.is_empty()
+                    && let Some(delay) = slow(role, &key)
+                {
+                    tokio::time::sleep(delay).await;
+                }
             }
             read.await
         });
-        match tokio::time::timeout(self.limit, &mut task).await {
+        let outcome = tokio::time::timeout(self.limit.min(left), &mut task).await;
+        self.spent.lock().unwrap_or_else(|e| e.into_inner())[role.index()] += began.elapsed();
+        match outcome {
             Ok(Ok(value)) => Some(value),
             Ok(Err(_)) => {
                 self.lose(role, Why::Failed, parts);
@@ -395,6 +447,33 @@ impl Reads {
         self.cut(role, &state);
     }
 
+    fn reason_text(&self, role: Role, why: Why) -> String {
+        match why {
+            Why::Shut => format!(
+                "the gate of hub.lock is shut, so {} is not read (the volume does not answer)",
+                role.text()
+            ),
+            Why::Slow => format!(
+                "{} did not answer within {} s",
+                role.text(),
+                self.limit.as_secs_f64()
+            ),
+            Why::Waiting => format!(
+                "{} did not answer to an earlier look that still waits",
+                role.text()
+            ),
+            Why::Failed => format!("reading {} failed", role.text()),
+        }
+    }
+
+    /// Why the reads of `role` were not made or did not answer, in words
+    /// that name its role and never a path; `None` when all were read.
+    pub fn reason(&self, role: Role) -> Option<String> {
+        let lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
+        let first = lost.iter().find(|loss| loss.role == role)?;
+        Some(self.reason_text(role, first.why))
+    }
+
     /// The parts of the answer that were not read, in the order they were
     /// met, each once.
     pub fn unknown(&self) -> Vec<String> {
@@ -424,22 +503,7 @@ impl Reads {
                     parts.push(part);
                 }
             }
-            let reason = match first.why {
-                Why::Shut => format!(
-                    "the gate of hub.lock is shut, so {} is not read (the volume does not answer)",
-                    role.text()
-                ),
-                Why::Slow => format!(
-                    "{} did not answer within {} s",
-                    role.text(),
-                    self.limit.as_secs_f64()
-                ),
-                Why::Waiting => format!(
-                    "{} did not answer to an earlier look that still waits",
-                    role.text()
-                ),
-                Why::Failed => format!("reading {} failed", role.text()),
-            };
+            let reason = self.reason_text(role, first.why);
             out.push(format!(
                 "status: {reason}; shown as unknown: {}",
                 parts.join(", ")

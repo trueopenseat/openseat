@@ -1146,7 +1146,7 @@ fn the_dashboard_shows_a_kubernetes_backend_and_the_pods_of_a_space_as_text() {
     let status = text("status_unread");
     for words in [
         "was last confirmed 45 s ago",
-        "shown as unknown: database, host_budget.memory, backends",
+        "shown as unknown: database, backends",
         "The backends were not read: what they show is not known.",
         "<img src=x",
     ] {
@@ -1160,7 +1160,8 @@ fn the_dashboard_shows_a_kubernetes_backend_and_the_pods_of_a_space_as_text() {
         .collect();
     let row = |name: &str| rows.iter().find(|r| r.starts_with(name)).cloned();
     assert_eq!(row("uv").as_deref(), Some("uv Unknown"), "{rows:?}");
-    assert_eq!(row("Memory").as_deref(), Some("Memory Unknown"), "{rows:?}");
+    // The memory is the dispatcher's own: shown also when the database does not answer.
+    assert_eq!(row("Memory").as_deref(), Some("Memory 0B"), "{rows:?}");
     let database = row("Database").unwrap();
     assert!(
         database.contains("unknown") && !database.contains("not available"),

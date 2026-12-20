@@ -356,6 +356,23 @@ pub struct BackendInfo {
     /// How the Hub reaches a `kubernetes` entry; left out for any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kubernetes: Option<KubernetesInfo>,
+    /// The parts of this entry that the Hub did not read, because a read
+    /// of the data directory or the database did not answer in time or the
+    /// gate of `hub.lock` is shut (`database`: the state, the spaces, the
+    /// instances and when the protections were recorded; `api_token`: the
+    /// credential file). They are shown as not known (state `unknown`, 0
+    /// spaces) and never as absent. Left out when everything was read.
+    ///
+    /// When `database` is named, the list may also lack the entries the
+    /// database records and the configuration no longer has (state
+    /// `missing`): they are known only from the database. `admin status`
+    /// says the same with its part `backends`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<String>,
+    /// Why, for each kind of read that left a part of `unknown` unread: its
+    /// role and the cause, never a path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unknown_why: Vec<String>,
 }
 
 #[cfg(test)]
@@ -408,6 +425,8 @@ mod tests {
                 sweep: None,
                 api_token: None,
                 kubernetes: None,
+                unknown: Vec::new(),
+                unknown_why: Vec::new(),
             },
             json!({
                 "name": "default", "kind": "systemd", "state": "open", "default": true,

@@ -2188,9 +2188,10 @@ socket, the Hub as a systemd unit of a user outside the content ranges
 (release build of this tree), and the load generator (`oha` 1.17, and two
 small Python programs for the WebSocket and the steady traffic, which are in
 the repository: `tests/cluster/kubernetes/relay-ws-hold.py` and
-`relay-steady-probe.py`; the application is `relay-fixture/`, deployed as a
-`fastapi` space after `uv lock`). Six virtual cores for all of it. The
-application is the smallest ASGI program (uvicorn, one instance, 100
+`relay-steady-probe.py`; the application is `relay-fixture/`, deployed after
+`uv lock` as a space of type `fastapi`, which serves any ASGI application
+with uvicorn: the fixture uses no framework). Six virtual cores for all of
+it. The application is the smallest ASGI program (uvicorn, one instance, 100
 slots): a short answer, a streamed answer of a given size, an upload that is
 read and counted, and a WebSocket that echoes. The same release served both
 routes in turn: `agent_route = "direct"` and the chart's direct values, then
@@ -2203,6 +2204,18 @@ The numbers say what the relay adds in work and in copies; they do not say
 what it adds across a network, where a wire or a load balancer in the path
 would add its own latency and cap the throughput before the relay's copy
 does.
+
+The two programs use the Python standard library only. Each prints its usage
+and exits with 2 when an argument is missing. The bearer token is not an
+argument, which `ps` would show: it is read from the environment variable
+`OPENSEAT_RELAY_TOKEN`, or from the first line of the file that
+`OPENSEAT_RELAY_TOKEN_FILE` names.
+
+```text
+export OPENSEAT_RELAY_TOKEN_FILE=~/relay-token
+python3 relay-ws-hold.py HOST_HEADER PORT PATH DURATION INTERVAL LOG
+python3 relay-steady-probe.py HOST_HEADER PORT PATH RATE DURATION THREADS OUT
+```
 
 **Latency** (a request to the instance through the Hub; milliseconds; the
 median of the runs; "n" is all requests of the runs):
@@ -2446,6 +2459,28 @@ server's lease time, and another Hub may then take it. So:
   whatever another did. The memory total comes from the specs the
   dispatcher holds, not from the database. Asking for the status takes no
   lock of the Hub and writes nothing (it does not make a space's place).
+  `GET /api/v1/admin/backends` (`openseat admin backends`) is bounded the
+  same way, with the same limits and the same gate: its reads of the
+  database and of the credential files wait at most as above, and nothing
+  of the volume is read while the gate is shut. A part not read is shown
+  as unknown (state `unknown`, no spaces or instances counted, no token)
+  and named in the field `unknown` of the entry it concerns (`database`,
+  for every entry: the state, the spaces, the instances and when the
+  protections were recorded; `api_token`, for the entry whose credential
+  file was not read: no other entry is marked), with why in `unknown_why`
+  (its role and the cause, never a path); the CLI says `NOT READ`, and the
+  dashboard shows Unknown. While `database` is named the list may also
+  lack the entries the database records and the configuration no longer
+  has (state `missing`), which only the database tells; `admin status`
+  says the same with its part `backends`, which is also where it counts
+  the credential files (the list names them `api_token` because it names
+  the part of an entry). The reads of the credential files take 10
+  seconds in all, in `admin status` too; the rest are not made. A read of
+  the credential files that is cut off holds back the later reads of its
+  kind, so entries after it are unknown too. It shares the kinds of read
+  with `admin status`, so a read of the database that is cut off holds back
+  the next of either until it has ended. An error that the database itself
+  answers is still the answer's error.
   **What is outside the gate**:
   the work that the helper-based kinds (`podman`, `systemd`) do on their
   own directories (a Hub outside serves `kubernetes` entries only), the

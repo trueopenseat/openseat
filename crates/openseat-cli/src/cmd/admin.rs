@@ -870,11 +870,7 @@ fn status(ctx: &Ctx) -> Result<()> {
             "budget:   {} of {} instances, {} of {} memory",
             s.host_budget.instances,
             s.host_budget.max_instances,
-            if unread("host_budget.memory") {
-                "UNKNOWN".to_owned()
-            } else {
-                s.host_budget.memory.to_string()
-            },
+            s.host_budget.memory,
             s.host_budget
                 .max_memory
                 .map_or_else(|| "unchecked".to_owned(), |m| m.to_string()),
@@ -1525,6 +1521,15 @@ fn print_backends(list: &[BackendInfo]) {
         &["NAME", "KIND", "STATE", "SPACES", "INSTANCES", "PUBLISHERS"],
         &rows,
     );
+    if list
+        .iter()
+        .any(|b| b.unknown.iter().any(|part| part == "database"))
+    {
+        println!(
+            "The database was not read: the list may lack backends it records and the \
+             configuration no longer has (`missing`)."
+        );
+    }
     for b in list {
         if b.testing_only {
             println!("{}: for testing only.", output::clean(&b.name));
@@ -1537,6 +1542,17 @@ fn print_backends(list: &[BackendInfo]) {
         }
         if let Some(warning) = &b.warning {
             println!("{}: {}", output::clean(&b.name), output::clean(warning));
+        }
+        if !b.unknown.is_empty() {
+            let parts: Vec<String> = b.unknown.iter().map(|part| output::clean(part)).collect();
+            let why: Vec<String> = b.unknown_why.iter().map(|w| output::clean(w)).collect();
+            println!(
+                "{}: NOT READ ({}): what they show is not known, not absent{}{}",
+                output::clean(&b.name),
+                parts.join(", "),
+                if why.is_empty() { "." } else { "; " },
+                why.join("; ")
+            );
         }
         if let Some(sweep) = &b.sweep {
             for line in sweep_lines(sweep) {
