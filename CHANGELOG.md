@@ -10,6 +10,12 @@ See the status and the known limitations in the [README](./README.md).
 
 ### Fixes
 
+- A deployment from Git that names a branch, tag, repository or directory
+  that does not exist, or a repository the connected account cannot see,
+  fails with `source.not_found` whose fault is now `caller` (the request
+  needs a change) rather than `bundle`. The follower stops following on
+  it as before.
+
 - `admin status` (and `GET /api/v1/admin/status`, which the dashboard reads)
   no longer hangs when the data directory's NFS mount does not answer.
   While the gate of `hub.lock` is shut it reads nothing of the volume and
