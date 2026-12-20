@@ -2748,15 +2748,27 @@ function backendsTable(rows, at, message) {
         bdi(b.name),
         bdi(b.kind),
         words(b.state),
-        String(b.spaces),
-        String(b.instances),
+        unreadOf(b, "database") ? "Unknown" : String(b.spaces),
+        unreadOf(b, "database") ? "Unknown" : String(b.instances),
         backendNotes(b),
         protectionsOf(b),
         backendActions(b, at, message),
     ]));
 }
+function unreadOf(b, part) {
+    return b.unknown !== undefined && b.unknown.includes(part);
+}
 function backendNotes(b) {
     const notes = [];
+    if (b.unknown !== undefined && b.unknown.length > 0) {
+        notes.push("Not read: " +
+            b.unknown.map((p) => visible(cut(p, 40))).join(", ") +
+            (b.unknown_why === undefined || b.unknown_why.length === 0 ? "" : " (" + b.unknown_why.map((w) => visible(cut(w, 160))).join("; ") + ")") +
+            ".");
+        if (unreadOf(b, "database")) {
+            notes.push("Backends the configuration no longer has may be missing from this list.");
+        }
+    }
     if (b.default) {
         notes.push("The default backend.");
     }

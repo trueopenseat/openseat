@@ -16,7 +16,11 @@ See the status and the known limitations in the [README](./README.md).
   while the gate of `hub.lock` is shut; each read waits 2 seconds at most,
   10 seconds in all for the database). A part that was not read is shown
   as unknown, never as absent, and is named in the new `unknown` list of
-  each entry (`database`, `api_token`); the CLI says it as `NOT READ`. The
+  the entry it concerns (`database`, `api_token`) with its reason in
+  `unknown_why`; the CLI says it as `NOT READ` and the dashboard shows
+  Unknown. When the database was not read the list may lack `missing`
+  entries, and says so. The reads of the credential files, in `admin
+  status` too, take 10 seconds in all. The
   dashboard's Status no longer has a `host_budget.memory` part that can be
   unknown: the memory total always came from the dispatcher's own specs.
 

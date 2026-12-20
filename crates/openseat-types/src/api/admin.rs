@@ -109,7 +109,9 @@ pub struct AdminStatus {
     /// The parts of this answer that could not be read: the gate of
     /// `hub.lock` was shut, or the read did not answer in time (C89, C105). Each
     /// is named by its place in the answer (`database`, `versions.uv`,
-    /// `backends`, `warnings`); what such a part shows is not
+    /// `backends`, `warnings`; `backends` also covers the entries the
+    /// database records and the configuration no longer has, which are
+    /// left out); what such a part shows is not
     /// known, and a warning says why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unknown: Vec<String>,

@@ -3923,6 +3923,7 @@ fn backend_info(
         api_token: None,
         kubernetes: None,
         unknown: Vec::new(),
+        unknown_why: Vec::new(),
     }
 }
 
@@ -4176,6 +4177,7 @@ fn admin_backends_says_what_it_did_not_read() {
     use openseat_types::api::backends::BackendState as S;
     let mut info = backend_info("main", S::Unknown, true);
     info.unknown = vec!["database".to_owned()];
+    info.unknown_why = vec!["the database did not answer within 2 s".to_owned()];
     let mock = Mock::start(move |r| {
         if r.is("GET", "/api/v1/admin/backends") {
             return json(200, &vec![info.clone()]);
@@ -4184,7 +4186,14 @@ fn admin_backends_says_what_it_did_not_read() {
     });
     let home = Home::new();
     let ran = run(home.signed_in(&mock).args(["admin", "backends"]), "").expect(0);
-    assert!(ran.stdout.contains("main: NOT READ (database)"), "{ran:#?}");
+    assert!(
+        ran.stdout.contains("main: NOT READ (database)")
+            && ran
+                .stdout
+                .contains("the database did not answer within 2 s")
+            && ran.stdout.contains("may lack backends"),
+        "{ran:#?}"
+    );
 }
 
 /// [6.4-D] `admin status` while the gate of `hub.lock` is shut (C89,

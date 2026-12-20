@@ -258,6 +258,9 @@ interface BackendData {
   sweep?: SweepData;
   api_token?: ApiTokenData;
   kubernetes?: KubernetesData;
+  // The parts the Hub did not read (`database`, `api_token`) and why.
+  unknown?: string[];
+  unknown_why?: string[];
 }
 
 function levelWords(level: ProtectionLevelData): string {
@@ -301,8 +304,8 @@ function backendsTable(rows: BackendData[], at: string, message: HTMLElement): H
       bdi(b.name),
       bdi(b.kind),
       words(b.state),
-      String(b.spaces),
-      String(b.instances),
+      unreadOf(b, "database") ? "Unknown" : String(b.spaces),
+      unreadOf(b, "database") ? "Unknown" : String(b.instances),
       backendNotes(b),
       protectionsOf(b),
       backendActions(b, at, message),
@@ -310,8 +313,24 @@ function backendsTable(rows: BackendData[], at: string, message: HTMLElement): H
   );
 }
 
+function unreadOf(b: BackendData, part: string): boolean {
+  return b.unknown !== undefined && b.unknown.includes(part);
+}
+
 function backendNotes(b: BackendData): HTMLElement {
   const notes: string[] = [];
+  if (b.unknown !== undefined && b.unknown.length > 0) {
+    // Not read is not absent: the numbers and the token are not known.
+    notes.push(
+      "Not read: " +
+        b.unknown.map((p) => visible(cut(p, 40))).join(", ") +
+        (b.unknown_why === undefined || b.unknown_why.length === 0 ? "" : " (" + b.unknown_why.map((w) => visible(cut(w, 160))).join("; ") + ")") +
+        ".",
+    );
+    if (unreadOf(b, "database")) {
+      notes.push("Backends the configuration no longer has may be missing from this list.");
+    }
+  }
   if (b.default) {
     notes.push("The default backend.");
   }

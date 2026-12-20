@@ -2464,12 +2464,23 @@ server's lease time, and another Hub may then take it. So:
   database and of the credential files wait at most as above, and nothing
   of the volume is read while the gate is shut. A part not read is shown
   as unknown (state `unknown`, no spaces or instances counted, no token)
-  and named in the field `unknown` of each entry (`database`: the state,
-  the spaces, the instances and when the protections were recorded;
-  `api_token`: the credential file), which the CLI says as `NOT READ`. It
-  shares the kinds of read with `admin status`, so a read of the database
-  that is cut off holds back the next of either until it has ended. An
-  error that the database itself answers is still the answer's error.
+  and named in the field `unknown` of the entry it concerns (`database`,
+  for every entry: the state, the spaces, the instances and when the
+  protections were recorded; `api_token`, for the entry whose credential
+  file was not read: no other entry is marked), with why in `unknown_why`
+  (its role and the cause, never a path); the CLI says `NOT READ`, and the
+  dashboard shows Unknown. While `database` is named the list may also
+  lack the entries the database records and the configuration no longer
+  has (state `missing`), which only the database tells; `admin status`
+  says the same with its part `backends`, which is also where it counts
+  the credential files (the list names them `api_token` because it names
+  the part of an entry). The reads of the credential files take 10
+  seconds in all, in `admin status` too; the rest are not made. A read of
+  the credential files that is cut off holds back the later reads of its
+  kind, so entries after it are unknown too. It shares the kinds of read
+  with `admin status`, so a read of the database that is cut off holds back
+  the next of either until it has ended. An error that the database itself
+  answers is still the answer's error.
   **What is outside the gate**:
   the work that the helper-based kinds (`podman`, `systemd`) do on their
   own directories (a Hub outside serves `kubernetes` entries only), the

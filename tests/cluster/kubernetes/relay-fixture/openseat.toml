@@ -8,3 +8,9 @@ type = "fastapi"
 
 [runtime]
 entrypoint = "main:app"
+
+# As measured: one instance with 100 slots, that does not go away.
+[capacity]
+min_instances = 1
+max_instances = 1
+slots_per_instance = 100

@@ -197,12 +197,20 @@ impl Hub {
         config: HubConfig,
         with_b: bool,
     ) -> std::result::Result<Self, String> {
-        listener::install_crypto_provider();
         let mut given: Vec<(String, Arc<dyn KindBackend>)> =
             vec![("a".to_owned(), Arc::new(fakes.a.clone()))];
         if with_b {
             given.push(("b".to_owned(), Arc::new(fakes.b.clone())));
         }
+        Self::build_given(runtime, config, given)
+    }
+
+    fn build_given(
+        runtime: tokio::runtime::Runtime,
+        config: HubConfig,
+        given: Vec<(String, Arc<dyn KindBackend>)>,
+    ) -> std::result::Result<Self, String> {
+        listener::install_crypto_provider();
         let built = runtime.block_on(async {
             let app = startup::build_with_backends(
                 config,
@@ -1888,9 +1896,9 @@ fn admin_status_while_the_gate_is_shut_reads_nothing_of_the_volume_and_says_so()
 
 /// [C89, C105] `GET /admin/backends` is bounded as `admin status` is: a
 /// read of the database that never answers leaves the state, the spaces and
-/// the instances unknown, named in each entry's `unknown`, and the answer
-/// comes; while the gate of `hub.lock` is shut nothing of the volume is
-/// read. When everything answers, nothing is named.
+/// the instances unknown, named in each entry's `unknown` with why, and the
+/// answer comes; a read still waiting is not begun again. When everything
+/// answers, nothing is named.
 /// Mutation caught: a read of the list that is not bounded; a part that is
 /// shown as absent (state `open`, 0 spaces) and not as unknown.
 #[test]
@@ -1898,11 +1906,11 @@ fn admin_backends_bounds_its_reads_and_names_the_part_that_was_not_read() {
     use openseat_hub::api::backends::list_with;
     use openseat_hub::api::status_reads::Role;
     use openseat_types::api::backends::BackendState;
-    use std::sync::atomic::Ordering;
     let dir = temp();
     let fakes = Fakes::new();
     let hub = Hub::build(runtime(), &fakes, config(dir.path(), false, ""), false).unwrap();
     let token = hub.token();
+    let (lock, _now) = unread::lock(dir.path());
     // The route, with nothing slow, names nothing. First: a read that
     // is stuck (below) holds the kind of read back for the next answers.
     let answer = hub.api(&token, "GET", "/api/v1/admin/backends", None);
@@ -1910,7 +1918,6 @@ fn admin_backends_bounds_its_reads_and_names_the_part_that_was_not_read() {
     let first = &answer.body.as_array().unwrap()[0];
     assert!(first.get("unknown").is_none(), "{}", answer.body);
     assert_ne!(first["state"], "unknown", "{}", answer.body);
-    let (lock, now) = unread::lock(dir.path());
     // A read of the database that never answers.
     let stuck = unread::probe_parts(
         &lock,
@@ -1931,17 +1938,43 @@ fn admin_backends_bounds_its_reads_and_names_the_part_that_was_not_read() {
     for info in &infos {
         assert_eq!(info.unknown, vec!["database".to_owned()], "{info:#?}");
         assert_eq!(info.state, BackendState::Unknown, "{info:#?}");
-        assert_eq!(info.spaces, 0);
+        assert!(
+            info.unknown_why
+                .iter()
+                .any(|why| why.contains("the database did not answer within 0.15 s")),
+            "{info:#?}"
+        );
     }
     // The read still waits: it is not begun again, and the answer is the
-    // same at once.
+    // same at once, with its reason.
     let again = hub.on(list_with(&hub.app, &stuck)).unwrap();
     assert!(
         again.iter().all(|i| i.unknown == ["database"]),
         "{again:#?}"
     );
-    // A shut gate: the volume is not read at all, however long a read would
-    // take.
+    assert!(
+        again.iter().all(|i| i
+            .unknown_why
+            .iter()
+            .any(|why| why.contains("an earlier look that still waits"))),
+        "{again:#?}"
+    );
+}
+
+/// [C89, C105] While the gate of `hub.lock` is shut `GET /admin/backends`
+/// reads nothing of the volume, however long a read would take, and says
+/// that the gate is why.
+/// Mutation caught: a read made while the gate is shut.
+#[test]
+fn admin_backends_while_the_gate_is_shut_reads_nothing_of_the_volume() {
+    use openseat_hub::api::backends::list_with;
+    use openseat_hub::api::status_reads::Role;
+    use std::sync::atomic::Ordering;
+    let dir = temp();
+    let fakes = Fakes::new();
+    // A Hub of its own: no other leg's stuck read is held here.
+    let hub = Hub::build(runtime(), &fakes, config(dir.path(), false, ""), false).unwrap();
+    let (lock, now) = unread::lock(dir.path());
     now.fetch_add(25_000, Ordering::SeqCst);
     let shut = unread::probe(&lock, Duration::from_secs(30), |role| match role {
         Role::Database => Some(Duration::from_secs(3600)),
@@ -1950,12 +1983,16 @@ fn admin_backends_bounds_its_reads_and_names_the_part_that_was_not_read() {
     let began = std::time::Instant::now();
     let infos = hub.on(list_with(&hub.app, &shut)).unwrap();
     assert!(began.elapsed() < Duration::from_secs(5));
-    assert!(
-        infos
-            .iter()
-            .all(|i| i.unknown.contains(&"database".to_owned())),
-        "{infos:#?}"
-    );
+    assert!(!infos.is_empty());
+    for info in &infos {
+        assert_eq!(info.unknown, vec!["database".to_owned()], "{info:#?}");
+        assert!(
+            info.unknown_why
+                .iter()
+                .any(|why| why.contains("the gate of hub.lock is shut")),
+            "{info:#?}"
+        );
+    }
 }
 
 /// [C89, C105] While the gate is open, each read of the database or of
