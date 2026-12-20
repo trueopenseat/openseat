@@ -870,11 +870,7 @@ fn status(ctx: &Ctx) -> Result<()> {
             "budget:   {} of {} instances, {} of {} memory",
             s.host_budget.instances,
             s.host_budget.max_instances,
-            if unread("host_budget.memory") {
-                "UNKNOWN".to_owned()
-            } else {
-                s.host_budget.memory.to_string()
-            },
+            s.host_budget.memory,
             s.host_budget
                 .max_memory
                 .map_or_else(|| "unchecked".to_owned(), |m| m.to_string()),

@@ -4184,10 +4184,10 @@ fn admin_status_says_what_it_did_not_read() {
         "warnings": [
             "hub.lock: PROBLEM: hub.lock was last confirmed 25 s ago, more than 20 s",
             "status: the gate of hub.lock is shut, so the database is not read (the volume \
-             does not answer); shown as unknown: database, host_budget.memory"
+             does not answer); shown as unknown: database"
         ],
         "backends": [],
-        "unknown": ["database", "host_budget.memory", "backends"],
+        "unknown": ["database", "backends"],
     });
     let mock = Mock::start(move |r| {
         if r.is("GET", "/api/v1/admin/status") {
@@ -4199,7 +4199,7 @@ fn admin_status_says_what_it_did_not_read() {
     let ran = run(home.signed_in(&mock).args(["admin", "status"]), "").expect(0);
     for expected in [
         "database: sqlite, UNKNOWN (not read), schema 1",
-        "0 of 10 instances, UNKNOWN of unchecked memory",
+        "0 of 10 instances, 0B of unchecked memory",
         "backends: UNKNOWN (not read)",
         "warning:  hub.lock: PROBLEM: hub.lock was last confirmed 25 s ago",
         "warning:  status: the gate of hub.lock is shut, so the database is not read",
