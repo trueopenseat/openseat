@@ -1,7 +1,7 @@
 //! `GET /admin/backends` and `POST /admin/backends/{name}/state`: the
 //! backends of the Hub, and their state (stage 4, C29, C31).
 
-use super::status_reads::{Reads, Role};
+use super::status_reads::{Probe, Reads, Role, Slot, Staging};
 use super::{ApiError, ApiResult, Caller, Json, ok};
 use crate::state::{App, config_protections};
 use axum::extract::{Path, State};
@@ -21,8 +21,69 @@ use std::sync::Arc;
 /// `GET /api/v1/admin/backends`.
 pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
     caller.require_admin()?;
-    Ok(ok(&backend_infos(&app).await?))
+    Ok(ok(&list_with(&app, &Probe::of(&app)).await?))
 }
+
+/// What the list reads from the database: one part, put when its reads
+/// end.
+struct Listed {
+    facts: Slot<Result<StoreFacts, ApiError>>,
+}
+
+impl Staging for Listed {
+    fn waiting(&self) -> Vec<(&'static str, std::time::Instant)> {
+        self.facts.waiting().into_iter().collect()
+    }
+}
+
+/// The answer of `GET /admin/backends`, made with `probe` (see
+/// [`super::status_reads`]): while the gate of `hub.lock` is shut nothing
+/// of the volume is read, and while it is open each read of the database
+/// and of the credential files is bounded. What was not read is shown as
+/// not known and named in the entry's `unknown`, never as absent. An error
+/// of the store that answered is the answer's, as before.
+pub async fn list_with(app: &Arc<App>, probe: &Probe) -> Result<Vec<BackendInfo>, ApiError> {
+    let reads = Reads::new(app, probe);
+    let staging = Arc::new(Listed {
+        facts: Slot::new(PART_DATABASE),
+    });
+    let task = {
+        let (app, staging) = (Arc::clone(app), staging.clone());
+        let slow = reads.slow_hook();
+        async move {
+            if let Some(delay) = slow.and_then(|slow| slow(Role::Database, PART_DATABASE)) {
+                tokio::time::sleep(delay).await;
+            }
+            let facts = StoreFacts::try_read(&app, || staging.facts.beat()).await;
+            staging.facts.put(facts);
+        }
+    };
+    reads.staged(Role::Database, staging.clone(), task).await;
+    let facts = match staging.facts.take() {
+        Some(Ok(facts)) => Some(facts),
+        Some(Err(error)) => return Err(error),
+        None => None,
+    };
+    let source = Source::Status {
+        reads: &reads,
+        facts: facts.as_ref(),
+        credentials: PART_CREDENTIALS,
+    };
+    let mut infos = infos(app, source).await?;
+    let unknown = reads.unknown();
+    if !unknown.is_empty() {
+        for info in &mut infos {
+            info.unknown = unknown.clone();
+        }
+    }
+    Ok(infos)
+}
+
+/// The part of the answer of `GET /admin/backends` that the database's
+/// reads give.
+const PART_DATABASE: &str = "database";
+/// The part that the credential files give.
+const PART_CREDENTIALS: &str = "api_token";
 
 /// `POST /api/v1/admin/backends/{name}/state`.
 pub async fn set_state(
@@ -85,9 +146,16 @@ pub async fn status_backend_infos(
     reads: &Reads,
     facts: Option<&StoreFacts>,
 ) -> Vec<BackendInfo> {
-    infos(app, Source::Status { reads, facts })
-        .await
-        .unwrap_or_default()
+    infos(
+        app,
+        Source::Status {
+            reads,
+            facts,
+            credentials: "backends",
+        },
+    )
+    .await
+    .unwrap_or_default()
 }
 
 /// What the store says of the backends, for `admin status`: read in one
@@ -102,6 +170,44 @@ pub struct StoreFacts {
 }
 
 impl StoreFacts {
+    /// [`StoreFacts::read`] for the list of backends, whose answer is the
+    /// store's error when it gives one.
+    pub async fn try_read(app: &App, progress: impl Fn()) -> Result<StoreFacts, ApiError> {
+        let recorded = app.store.backends().await?;
+        progress();
+        let counts = app.store.space_counts().await?;
+        progress();
+        let mut names: Vec<String> = openseat_exec::kinds::entries(&app.config)
+            .into_iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        names.extend(recorded.iter().map(|row| row.name.clone()));
+        let mut facts = StoreFacts {
+            recorded,
+            counts,
+            states: Default::default(),
+            checked: Default::default(),
+            instances: Default::default(),
+        };
+        for name in names {
+            progress();
+            facts
+                .states
+                .insert(name.clone(), app.backends.state_of(&name).await?);
+            progress();
+            if let Some(check) = app.store.protections(&name).await? {
+                facts
+                    .checked
+                    .insert(name.clone(), Timestamp::from_millis(check.checked_at));
+            }
+            progress();
+            facts
+                .instances
+                .insert(name.clone(), instances_on(app, &name).await?);
+        }
+        Ok(facts)
+    }
+
     pub async fn read(app: &App, progress: impl Fn()) -> StoreFacts {
         let recorded = app.store.backends().await.unwrap_or_default();
         progress();
@@ -150,6 +256,8 @@ enum Source<'a> {
     Status {
         reads: &'a Reads,
         facts: Option<&'a StoreFacts>,
+        /// What the part of the credential files is called in `unknown`.
+        credentials: &'static str,
     },
 }
 
@@ -236,10 +344,12 @@ async fn infos(app: &App, source: Source<'_>) -> Result<Vec<BackendInfo>, ApiErr
             publishers: entry.publishers.clone(),
             sweep: sweep_info(app, &name),
             api_token: match source {
-                Source::Status { reads, .. } => {
+                Source::Status {
+                    reads, credentials, ..
+                } => {
                     let (entry, keys_dir) = (entry.clone(), app.config.server.keys_dir.clone());
                     reads
-                        .run(Role::Credentials, &["backends"], async move {
+                        .run(Role::Credentials, &[credentials], async move {
                             api_token_info_async(&entry, &keys_dir).await
                         })
                         .await
@@ -248,6 +358,7 @@ async fn infos(app: &App, source: Source<'_>) -> Result<Vec<BackendInfo>, ApiErr
                 Source::Strict => api_token_info_async(entry, &app.config.server.keys_dir).await,
             },
             kubernetes: kubernetes_info(app, entry),
+            unknown: Vec::new(),
             name,
         });
     }
@@ -278,6 +389,7 @@ async fn infos(app: &App, source: Source<'_>) -> Result<Vec<BackendInfo>, ApiErr
             sweep: None,
             api_token: None,
             kubernetes: None,
+            unknown: Vec::new(),
         });
     }
     Ok(infos)
@@ -592,6 +704,7 @@ mod tests {
             sweep,
             api_token: None,
             kubernetes: None,
+            unknown: Vec::new(),
         }
     }
 

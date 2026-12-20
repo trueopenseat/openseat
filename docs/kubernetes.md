@@ -2459,6 +2459,17 @@ server's lease time, and another Hub may then take it. So:
   whatever another did. The memory total comes from the specs the
   dispatcher holds, not from the database. Asking for the status takes no
   lock of the Hub and writes nothing (it does not make a space's place).
+  `GET /api/v1/admin/backends` (`openseat admin backends`) is bounded the
+  same way, with the same limits and the same gate: its reads of the
+  database and of the credential files wait at most as above, and nothing
+  of the volume is read while the gate is shut. A part not read is shown
+  as unknown (state `unknown`, no spaces or instances counted, no token)
+  and named in the field `unknown` of each entry (`database`: the state,
+  the spaces, the instances and when the protections were recorded;
+  `api_token`: the credential file), which the CLI says as `NOT READ`. It
+  shares the kinds of read with `admin status`, so a read of the database
+  that is cut off holds back the next of either until it has ended. An
+  error that the database itself answers is still the answer's error.
   **What is outside the gate**:
   the work that the helper-based kinds (`podman`, `systemd`) do on their
   own directories (a Hub outside serves `kubernetes` entries only), the

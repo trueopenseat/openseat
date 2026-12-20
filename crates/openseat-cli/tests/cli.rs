@@ -3922,6 +3922,7 @@ fn backend_info(
         sweep: None,
         api_token: None,
         kubernetes: None,
+        unknown: Vec::new(),
     }
 }
 
@@ -4165,6 +4166,25 @@ fn status_and_versions_show_the_backend() {
     );
     let ran = run(home.signed_in(&mock).args(["status", "-s", "demo"]), "").expect(0);
     assert!(ran.stdout.contains("backend:  b"), "{ran:#?}");
+}
+
+/// `admin backends` says which parts of an entry the Hub did not read
+/// (a read of the database that did not answer in time): they are shown as
+/// not read, never as absent.
+#[test]
+fn admin_backends_says_what_it_did_not_read() {
+    use openseat_types::api::backends::BackendState as S;
+    let mut info = backend_info("main", S::Unknown, true);
+    info.unknown = vec!["database".to_owned()];
+    let mock = Mock::start(move |r| {
+        if r.is("GET", "/api/v1/admin/backends") {
+            return json(200, &vec![info.clone()]);
+        }
+        None
+    });
+    let home = Home::new();
+    let ran = run(home.signed_in(&mock).args(["admin", "backends"]), "").expect(0);
+    assert!(ran.stdout.contains("main: NOT READ (database)"), "{ran:#?}");
 }
 
 /// [6.4-D] `admin status` while the gate of `hub.lock` is shut (C89,

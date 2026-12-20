@@ -1534,6 +1534,14 @@ fn print_backends(list: &[BackendInfo]) {
         if let Some(warning) = &b.warning {
             println!("{}: {}", output::clean(&b.name), output::clean(warning));
         }
+        if !b.unknown.is_empty() {
+            let parts: Vec<String> = b.unknown.iter().map(|part| output::clean(part)).collect();
+            println!(
+                "{}: NOT READ ({}): what these parts show is not known, not absent.",
+                output::clean(&b.name),
+                parts.join(", ")
+            );
+        }
         if let Some(sweep) = &b.sweep {
             for line in sweep_lines(sweep) {
                 println!("{}: {line}", output::clean(&b.name));
