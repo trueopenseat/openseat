@@ -2188,9 +2188,10 @@ socket, the Hub as a systemd unit of a user outside the content ranges
 (release build of this tree), and the load generator (`oha` 1.17, and two
 small Python programs for the WebSocket and the steady traffic, which are in
 the repository: `tests/cluster/kubernetes/relay-ws-hold.py` and
-`relay-steady-probe.py`; the application is `relay-fixture/`, deployed as a
-`fastapi` space after `uv lock`). Six virtual cores for all of it. The
-application is the smallest ASGI program (uvicorn, one instance, 100
+`relay-steady-probe.py`; the application is `relay-fixture/`, deployed after
+`uv lock` as a space of type `fastapi`, which serves any ASGI application
+with uvicorn: the fixture uses no framework). Six virtual cores for all of
+it. The application is the smallest ASGI program (uvicorn, one instance, 100
 slots): a short answer, a streamed answer of a given size, an upload that is
 read and counted, and a WebSocket that echoes. The same release served both
 routes in turn: `agent_route = "direct"` and the chart's direct values, then

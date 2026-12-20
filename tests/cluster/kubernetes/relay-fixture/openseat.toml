@@ -1,0 +1,10 @@
+schema_version = 1
+
+[space]
+name = "relay-fixture"
+# The type serves any ASGI application with uvicorn; this one uses no
+# framework. `uv lock` first: the type needs a lockfile that lists uvicorn.
+type = "fastapi"
+
+[runtime]
+entrypoint = "main:app"
