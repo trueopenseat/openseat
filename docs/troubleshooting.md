@@ -1797,11 +1797,13 @@ source always uses the connection of the person who asks for it.
 
 ### `source.not_found`
 
-HTTP 422. Fault: bundle.
+HTTP 422. Fault: caller.
 
 The service has no branch or tag of that name in the repository, the
 connected account cannot see the repository, or the directory `path` is not
 in it at the resolved commit. A branch is looked for first, then a tag.
+Check the repository name, the ref and the path, or connect an account
+that can see the repository.
 
 ### `source.too_large`
 

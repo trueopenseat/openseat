@@ -144,7 +144,7 @@ codes! {
     SourceNotSet => "source.not_set", Some(409), Caller;
     SourceChanged => "source.changed", Some(409), Caller;
     SourceConnectionMissing => "source.connection_missing", Some(409), Caller;
-    SourceNotFound => "source.not_found", Some(422), Bundle;
+    SourceNotFound => "source.not_found", Some(422), Caller;
     SourceTooLarge => "source.too_large", Some(413), Bundle;
     SourceRejected => "source.rejected", Some(422), Bundle;
     SourceUnavailable => "source.unavailable", Some(502), Operator;
