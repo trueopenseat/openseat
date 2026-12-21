@@ -13,6 +13,7 @@ pub mod interpreters;
 pub mod lock_hosts;
 pub mod python_uv;
 pub mod r_renv;
+pub mod toolchain;
 
 use crate::backend::{
     BoxFuture, EnvKind, EnvironmentRef, EnvironmentSpec, Interpreter, LogSink, io_error,

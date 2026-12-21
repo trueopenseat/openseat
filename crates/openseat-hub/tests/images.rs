@@ -58,6 +58,7 @@ fn current() -> FoundImage {
                 path: "/usr/bin/python3.12".into(),
             }],
             r: Vec::new(),
+            rust: Vec::new(),
         },
         tools: BTreeMap::new(),
         r_platform: None,

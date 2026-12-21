@@ -478,6 +478,7 @@ mod tests {
                     })
                     .collect(),
                 r: Vec::new(),
+                rust: Vec::new(),
             },
             tools: BTreeMap::new(),
             r_platform: None,

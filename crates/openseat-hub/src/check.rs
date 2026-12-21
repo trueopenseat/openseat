@@ -7,6 +7,7 @@ use crate::state::{established_text, has_protection, warnings};
 use crate::{config, listener, startup};
 use openseat_exec::Capabilities;
 use openseat_exec::backend::{Established, REUSED_FOR_RUNS};
+use openseat_exec::env::{elf, toolchain};
 use openseat_types::config::{BackendConfig, HubConfig, Interpreter, Protection};
 use openseat_types::helper_protocol::{ProbeCheck, ProbeOutcome};
 use openseat_types::paths::Layout;
@@ -448,6 +449,75 @@ async fn check_interpreters(
                     interpreter.version
                 );
             }
+        }
+    }
+}
+
+/// The Rust toolchains of `[[interpreters.rust]]`, the C linker a Rust build
+/// links with and the C library of this system. Prints nothing when no
+/// toolchain is listed.
+async fn check_rust(out: &mut String, list: &[Interpreter], problems: &mut u32) {
+    if list.is_empty() {
+        return;
+    }
+    for entry in list {
+        let cargo = entry.path.clone();
+        let probed = tokio::task::spawn_blocking(move || toolchain::probe(&cargo))
+            .await
+            .unwrap_or_else(|_| Err("the check did not finish".to_owned()));
+        match probed {
+            Ok(found) => {
+                let commit: String = found.commit.chars().take(9).collect();
+                let _ = writeln!(
+                    out,
+                    "  rust {}: {} ({commit}), host {}",
+                    entry.version, found.release, found.host
+                );
+                // Names such as `beta` and `nightly-<date>` are not compared.
+                let is_release = entry
+                    .version
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit);
+                if is_release && !found.release.starts_with(entry.version.as_str()) {
+                    *problems += 1;
+                    let _ = writeln!(
+                        out,
+                        "  rust {}: rustc reports {}, which is not this version; correct \
+                         `version` or `path` in [[interpreters.rust]]",
+                        entry.version, found.release
+                    );
+                }
+            }
+            Err(why) => {
+                *problems += 1;
+                let _ = writeln!(
+                    out,
+                    "  rust {}: NOT USABLE: {why}; correct `path` in [[interpreters.rust]]",
+                    entry.version
+                );
+            }
+        }
+    }
+    match toolchain::find_linker() {
+        Some(linker) => {
+            let _ = writeln!(out, "  C linker: {}", linker.display());
+        }
+        None => {
+            *problems += 1;
+            let _ = writeln!(
+                out,
+                "  C linker: NOT FOUND: a Rust build links with cc; install the distribution's C compiler"
+            );
+        }
+    }
+    let arch = std::env::consts::ARCH;
+    match elf::sandbox_glibc(Path::new("/"), arch) {
+        Some((_, version)) => {
+            let _ = writeln!(out, "  C library: glibc {version}");
+        }
+        None => {
+            let _ = writeln!(out, "  C library: not glibc, or not found");
         }
     }
 }
@@ -2440,6 +2510,7 @@ async fn report_and_identity(
     )
     .await;
     check_interpreters(&mut out, "r", &config.interpreters.r, &mut problems).await;
+    check_rust(&mut out, &config.interpreters.rust, &mut problems).await;
     let _ = writeln!(out, "tools:");
     match tool_version(&config.tools.uv).await {
         Some(version) => {
@@ -3688,6 +3759,73 @@ mod tests {
         assert!(said.contains("not as root"), "{said}");
         assert_eq!(root_refusal(&systemd, path, false), None);
         assert_eq!(root_refusal(&process, path, true), None);
+    }
+
+    #[tokio::test]
+    async fn check_reports_each_rust_toolchain_the_linker_and_the_c_library() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |path: &Path, body: &str| {
+            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let tc = dir.path().join("tc/bin");
+        std::fs::create_dir_all(&tc).unwrap();
+        script(&tc.join("cargo"), "echo 'cargo 1.97.0 (abc 2026-10-01)'");
+        script(
+            &tc.join("rustc"),
+            "printf 'rustc 1.97.0\\ncommit-hash: abc123def4567890\\nhost: x86_64-unknown-linux-gnu\\nrelease: 1.97.0\\n'",
+        );
+        let proxy = dir.path().join("proxy");
+        std::fs::create_dir_all(&proxy).unwrap();
+        script(&proxy.join("rustup"), "echo proxy");
+        std::fs::hard_link(proxy.join("rustup"), proxy.join("cargo")).unwrap();
+        std::fs::hard_link(proxy.join("rustup"), proxy.join("rustc")).unwrap();
+
+        let base = process_config(dir.path(), "/nonexistent/python3");
+        let (plain, _) = report(&base).await;
+        assert!(
+            !plain
+                .lines()
+                .any(|l| l.trim_start().starts_with("rust ") || l.contains("C linker")),
+            "{plain}"
+        );
+
+        let mut with = base.clone();
+        with.interpreters.rust.push(Interpreter {
+            version: "1.97.0".into(),
+            path: tc.join("cargo"),
+        });
+        let (one, _) = report(&with).await;
+        assert!(
+            one.contains("rust 1.97.0: 1.97.0 (abc123def), host x86_64-unknown-linux-gnu"),
+            "{one}"
+        );
+        assert!(one.contains("C linker:"), "{one}");
+        assert!(one.contains("C library:"), "{one}");
+
+        with.interpreters.rust.push(Interpreter {
+            version: "1.96.0".into(),
+            path: proxy.join("cargo"),
+        });
+        let (two, _) = report(&with).await;
+        assert!(two.contains("rust 1.96.0: NOT USABLE:"), "{two}");
+        assert!(two.contains("rustup proxy"), "{two}");
+        let count = |text: &str| text.lines().filter(|l| l.contains("NOT USABLE")).count();
+        assert_eq!(count(&two), count(&one) + 1);
+
+        // A toolchain that says another release than the listed one.
+        let mut wrong = base.clone();
+        wrong.interpreters.rust.push(Interpreter {
+            version: "1.95".into(),
+            path: tc.join("cargo"),
+        });
+        let (text, ok) = report(&wrong).await;
+        assert!(!ok);
+        assert!(
+            text.contains("rust 1.95: rustc reports 1.97.0, which is not this version"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -109,6 +109,11 @@ See the status and the known limitations in the [README](./README.md).
   running them: the machine, the linking, the libraries it needs and the
   glibc version it needs or defines. Nothing uses this yet; it is the first
   piece of Rust application hosting.
+- The configuration can list Rust toolchains, `[[interpreters.rust]]`
+  (each the path of a toolchain's own `cargo`; a rustup proxy is refused),
+  and name the Cargo registry, `repositories.cargo`. `openseat-hub check`
+  runs each toolchain and looks for the C linker and the C library. Without
+  these keys nothing changes.
 
 ### Dashboard: the Kubernetes views
 

@@ -691,6 +691,21 @@ pub struct RepositoriesConfig {
     pub r: Option<String>,
     /// The platform part of a binary repository path.
     pub r_platform: String,
+    /// The Cargo registry of a Rust build: `sparse+https://...` or
+    /// `registry+https://...`. Its host must be in `allowed_hosts` for a
+    /// Rust build to use it; that is checked when a build is planned.
+    #[serde(skip_serializing_if = "is_default_cargo_repository")]
+    pub cargo: String,
+}
+
+/// The Cargo registry a Rust build uses when none is named.
+pub const DEFAULT_CARGO_REPOSITORY: &str = "sparse+https://index.crates.io/";
+
+/// The hosts of crates.io: its index and its downloads.
+pub const CRATES_IO_HOSTS: [&str; 2] = ["index.crates.io", "static.crates.io"];
+
+fn is_default_cargo_repository(value: &String) -> bool {
+    value == DEFAULT_CARGO_REPOSITORY
 }
 
 impl Default for RepositoriesConfig {
@@ -699,6 +714,7 @@ impl Default for RepositoriesConfig {
             allowed_hosts: vec!["pypi.org".to_owned(), "files.pythonhosted.org".to_owned()],
             r: None,
             r_platform: "noble".to_owned(),
+            cargo: DEFAULT_CARGO_REPOSITORY.to_owned(),
         }
     }
 }
@@ -719,6 +735,10 @@ pub struct Interpreter {
 pub struct InterpretersConfig {
     pub python: Vec<Interpreter>,
     pub r: Vec<Interpreter>,
+    /// Rust toolchains: `path` is the toolchain's own `cargo`, with `rustc`
+    /// beside it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rust: Vec<Interpreter>,
 }
 
 /// The `[tools]` table.
@@ -2985,6 +3005,27 @@ fn is_http_url(url: &str) -> bool {
     })
 }
 
+/// A Rust toolchain's name in `[[interpreters.rust]]`: `1.97`, `1.97.0`,
+/// `beta` or `nightly-YYYY-MM-DD`.
+fn is_rust_version(version: &str) -> bool {
+    if version == "beta" {
+        return true;
+    }
+    if let Some(date) = version.strip_prefix("nightly-") {
+        let parts: Vec<&str> = date.split('-').collect();
+        return parts.len() == 3
+            && [4, 2, 2]
+                .iter()
+                .zip(&parts)
+                .all(|(n, p)| p.len() == *n && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let parts: Vec<&str> = version.split('.').collect();
+    (2..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 type Check = Result<(), ConfigError>;
 
 fn fail(key: &str, problem: impl fmt::Display) -> ConfigError {
@@ -3944,6 +3985,19 @@ impl HubConfig {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
             "repositories.r_platform",
             "must be one path segment, for example \"noble\"",
+        )?;
+        let cargo = self.repositories.cargo.as_str();
+        let host = cargo
+            .strip_prefix("sparse+https://")
+            .or_else(|| cargo.strip_prefix("registry+https://"))
+            .map(|rest| rest.split(['/', ':', '?', '#']).next().unwrap_or(""));
+        ensure(
+            host.is_some_and(is_host_name)
+                && !cargo
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()),
+            "repositories.cargo",
+            "must be a URL that begins with sparse+https:// or registry+https://, with a host name",
         )
     }
 
@@ -3990,6 +4044,39 @@ impl HubConfig {
                 versions.push(version);
                 absolute(key, &interpreter.path)?;
             }
+        }
+        let key = "interpreters.rust";
+        let mut versions: Vec<&str> = Vec::new();
+        for entry in &i.rust {
+            let version = entry.version.as_str();
+            ensure(
+                is_rust_version(version),
+                key,
+                &format!(
+                    "the version `{version}` must be a release such as \"1.97\" or \"1.97.0\", \"beta\", or \"nightly-YYYY-MM-DD\""
+                ),
+            )?;
+            ensure(
+                !versions.contains(&version),
+                key,
+                &format!("the version `{version}` is listed twice"),
+            )?;
+            versions.push(version);
+            absolute(key, &entry.path)?;
+            ensure(
+                entry.path.file_name().is_some_and(|n| n == "cargo")
+                    && entry.path.components().all(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::RootDir | std::path::Component::Normal(_)
+                        )
+                    }),
+                key,
+                &format!(
+                    "the path `{}` of version `{version}` must be a plain absolute path to a toolchain's own `cargo`",
+                    entry.path.display()
+                ),
+            )?;
         }
         Ok(())
     }
@@ -6747,6 +6834,105 @@ path = "/usr/bin/python3.12"
             "flags",
             "unknown field",
         );
+    }
+
+    #[test]
+    fn a_configuration_without_rust_keys_serialises_as_before() {
+        let config = HubConfig::parse(MINIMAL).unwrap();
+        let text = toml::to_string(&config).unwrap();
+        assert!(!text.contains("interpreters.rust"), "{text}");
+        assert!(!text.contains("cargo"), "{text}");
+        let table = toml::to_string(&HubConfig::default()).unwrap();
+        assert!(
+            !table.contains("interpreters.rust") && !table.contains("cargo"),
+            "{table}"
+        );
+        assert_eq!(
+            serde_json::to_string(&config.interpreters).unwrap(),
+            r#"{"python":[{"version":"3.12","path":"/usr/bin/python3.12"}],"r":[]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&InterpretersConfig::default()).unwrap(),
+            r#"{"python":[],"r":[]}"#
+        );
+        assert_eq!(config.repositories.cargo, DEFAULT_CARGO_REPOSITORY);
+        // A named repository is written back.
+        let named = HubConfig::parse(&with(
+            "repositories",
+            "cargo = \"registry+https://crates.example.test/index\"",
+        ))
+        .unwrap();
+        assert!(
+            toml::to_string(&named)
+                .unwrap()
+                .contains("registry+https://crates.example.test/index")
+        );
+    }
+
+    #[test]
+    fn a_rust_toolchain_entry_is_checked_when_the_file_is_read() {
+        let entry = |version: &str, path: &str| {
+            format!(
+                "{MINIMAL}\n[[interpreters.rust]]\nversion = \"{version}\"\npath = \"{path}\"\n"
+            )
+        };
+        let cargo = "/usr/lib/rust-toolchains/1.97.0/bin/cargo";
+        let config = HubConfig::parse(&entry("1.97.0", cargo)).unwrap();
+        assert_eq!(config.interpreters.rust[0].version, "1.97.0");
+        refused(
+            &entry("1.97.0", "/usr/lib/rust-toolchains/1.97.0/bin/rustc"),
+            "interpreters.rust",
+            "`cargo`",
+        );
+        refused(
+            &entry("1.97.0", "bin/cargo"),
+            "interpreters.rust",
+            "absolute path",
+        );
+        refused(
+            &entry("1.97.0", "/opt/a/../b/bin/cargo"),
+            "interpreters.rust",
+            "plain",
+        );
+        for bad in [
+            "1.97-beta",
+            "1",
+            "",
+            "stable",
+            "nightly",
+            "nightly-2026-1-01",
+            "1.97.0.1",
+        ] {
+            refused(&entry(bad, cargo), "interpreters.rust", "version");
+        }
+        for good in ["nightly-2026-11-01", "beta", "1.97"] {
+            HubConfig::parse(&entry(good, cargo)).unwrap();
+        }
+        refused(
+            &format!(
+                "{}\n[[interpreters.rust]]\nversion = \"1.97.0\"\npath = \"{cargo}\"\n",
+                entry("1.97.0", cargo)
+            ),
+            "interpreters.rust",
+            "listed twice",
+        );
+        for bad in [
+            "https://index.crates.io/",
+            "sparse+http://index.crates.io/",
+            "sparse+https://",
+            "sparse+https://Bad_Host/",
+        ] {
+            refused(
+                &with("repositories", &format!("cargo = \"{bad}\"")),
+                "repositories.cargo",
+                "sparse+https://",
+            );
+        }
+        HubConfig::parse(&with(
+            "repositories",
+            "cargo = \"sparse+https://crates.example.test/\"",
+        ))
+        .unwrap();
     }
 
     #[test]
