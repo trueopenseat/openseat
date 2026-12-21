@@ -35,6 +35,10 @@ pub struct Options {
     /// The built rustdoc of this version (`<crate>/index.html`, and a file
     /// `COMMIT`), or none: the Rust API page then says it is not built.
     pub rust_dir: Option<PathBuf>,
+    /// The version that holds the API documentation when this one does not
+    /// publish it (`dev` and the newest release only): the Rust API page
+    /// then says so and links there.
+    pub api_in: Option<String>,
 }
 
 /// The crates of the workspace whose rustdoc is in `dir`, as their
@@ -71,6 +75,17 @@ fn rustdoc_crates(repo: &Path, dir: &Path) -> Vec<String> {
 /// The body of the Rust API page: links to the crates' rustdoc, or why
 /// there is none.
 fn rust_api_text(o: &Options) -> String {
+    if let Some(home) = o.api_in.as_deref() {
+        let base = o.site_root.as_deref().unwrap_or("/").trim_end_matches('/');
+        let which = if home == "dev" {
+            "the development version".to_owned()
+        } else {
+            format!("the newest release, {home}")
+        };
+        return format!(
+            "API documentation is published only for the development version and the newest release, not for every version. Read the [API documentation of {which}]({base}/{home}/project/rust-api/). The types of the HTTP API are in the page on the HTTP routes, and the source of this version is in the repository.\n"
+        );
+    }
     let crates = o
         .rust_dir
         .as_deref()
@@ -888,6 +903,7 @@ pub fn main(args: impl Iterator<Item = String>) -> ExitCode {
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), Vec<String>> {
     let (mut version, mut commit, mut site_root) = ("dev".to_owned(), None, None);
     let mut rust_dir = None;
+    let mut api_in = None;
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
             args.next()
@@ -898,9 +914,10 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Vec<String>> {
             "--commit" => commit = Some(value("--commit")?),
             "--site-root" => site_root = Some(value("--site-root")?),
             "--rust-dir" => rust_dir = Some(PathBuf::from(value("--rust-dir")?)),
+            "--api-in" => api_in = Some(value("--api-in")?),
             other => {
                 return Err(vec![format!(
-                    "unknown argument {other}; usage: cargo xtask site [--version <v>] [--commit <sha>] [--site-root <url>] [--rust-dir <dir>]"
+                    "unknown argument {other}; usage: cargo xtask site [--version <v>] [--commit <sha>] [--site-root <url>] [--rust-dir <dir>] [--api-in <version>]"
                 )]);
             }
         }
@@ -922,6 +939,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Vec<String>> {
         site_root,
         changelog_budget: CHANGELOG_BUDGET,
         rust_dir,
+        api_in,
     })
 }
 

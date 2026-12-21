@@ -4,6 +4,8 @@
 #   SITE_TOOLS=<dir with zola and lychee> SITE_BASE_URL=<address> \
 #     site/build.sh <version> <out>
 #
+# `SITE_RUSTDOC_DIR` (the built rustdoc) and `SITE_API_IN` (set for a version
+# that publishes no API documentation: the version that does) are optional.
 # The pages of the version are written to <out>/<version>. `SITE_BASE_URL`
 # is the site's address, with or without a final slash.
 set -euo pipefail
@@ -27,10 +29,15 @@ urls="$(cargo xtask site-urls "$version")"
 eval "$urls"
 
 # The rustdoc of this version, if there is one (see site/rustdoc.sh). Its
-# absence is not a failure: the Rust API page says so.
+# absence is not a failure: the Rust API page says so. Only `dev` and the
+# newest release publish it: for another version the workflow sets
+# `SITE_API_IN` to the version that does, and the page says so and links
+# there; no rustdoc is used.
 rust_args=()
 rustdoc=""
-if [ -n "${SITE_RUSTDOC_DIR:-}" ] && [ -f "$SITE_RUSTDOC_DIR/COMMIT" ]; then
+if [ -n "${SITE_API_IN:-}" ]; then
+  rust_args=(--api-in "$SITE_API_IN")
+elif [ -n "${SITE_RUSTDOC_DIR:-}" ] && [ -f "$SITE_RUSTDOC_DIR/COMMIT" ]; then
   rustdoc="$(cd "$SITE_RUSTDOC_DIR" && pwd)"
   rust_args=(--rust-dir "$rustdoc")
 fi
