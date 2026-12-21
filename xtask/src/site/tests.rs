@@ -774,26 +774,27 @@ fn the_documents_of_the_repository_gather_with_no_broken_link() {
 }
 
 #[test]
-fn a_changelog_version_over_the_budget_is_cut_into_a_page_for_each_heading() {
+fn a_changelog_version_over_the_budget_is_packed_into_pages() {
     let repo = copy_fixture("split");
     let mut o = options(&repo, "dev");
+    // Nothing fits with another group: one page for each.
     o.changelog_budget = 0;
     gather(&o).unwrap();
     let read = |p: &str| std::fs::read_to_string(repo.join("site/content").join(p)).unwrap();
     let exists = |p: &str| repo.join("site/content").join(p).exists();
 
-    // A section for the version, a page for each heading, no single page.
     assert!(!exists("project/changelog/unreleased.md"));
     let index = read("project/changelog/unreleased/_index.md");
     assert!(index.contains("title = \"Unreleased\""), "{index}");
     assert!(index.contains("sort_by = \"weight\""));
-    let one = read("project/changelog/unreleased/one.md");
-    assert!(one.contains("title = \"One\""), "{one}");
+    let one = read("project/changelog/unreleased/part-1.md");
+    assert!(one.contains("title = \"Part 1\""), "{one}");
+    assert!(one.contains("description = \"One\""));
+    assert!(one.contains("## One {#one}"), "{one}");
     assert!(one.contains("generated = \"This page is made from CHANGELOG.md"));
     assert!(one.contains("[the README](@/_index.md#status)"));
-    assert!(read("project/changelog/unreleased/two.md").contains("weight = 20"));
-    assert!(read("project/changelog/0-1-0/older.md").contains("title = \"Older\""));
-    // The changelog's own index leads to the versions.
+    assert!(read("project/changelog/unreleased/part-2.md").contains("weight = 20"));
+    assert!(read("project/changelog/0-1-0/part-1.md").contains("description = \"Older\""));
     let list = read("project/changelog/_index.md");
     assert!(
         list.contains("- [Unreleased](@/project/changelog/unreleased/_index.md)"),
@@ -801,56 +802,150 @@ fn a_changelog_version_over_the_budget_is_cut_into_a_page_for_each_heading() {
     );
     assert!(list.contains("- [0.1.0](@/project/changelog/0-1-0/_index.md)"));
 
-    // A link to a heading of the changelog goes to its page; the id of the
-    // heading is the page, so there is no fragment.
+    // A link to a heading goes to the page that holds it.
     let known = read("start/known-limitations.md");
     assert!(
-        known.contains("[the changelog](@/project/changelog/unreleased/one.md)"),
+        known.contains("[the changelog](@/project/changelog/unreleased/part-1.md#one)"),
         "{known}"
     );
-    // The landing page's newest entries are those pages.
     let home = read("_index.md");
     assert!(
-        home.contains("path = \"@/project/changelog/unreleased/one.md\""),
+        home.contains("path = \"@/project/changelog/unreleased/part-1.md#one\""),
         "{home}"
+    );
+    assert!(
+        home.contains("path = \"@/project/changelog/unreleased/part-2.md#two\""),
+        "{home}"
+    );
+
+    // With room for both groups of "Unreleased", they share a page.
+    std::fs::remove_dir_all(repo.join("site/content")).unwrap();
+    o.changelog_budget = 1_500;
+
+    std::fs::write(
+        repo.join("CHANGELOG.md"),
+        format!(
+            "# Changelog\n\nIntro.\n\n## Unreleased\n\nWords.\n\n### One\n\n{a}\n### Two\n\n{a}\n### Three\n\n{b}\n### Four\n\nEnd.\n",
+            a = "- one\n",
+            b = (0..600).map(|n| format!("- line {n} with some words {}\n", n * 7919 % 1000)).collect::<String>()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("README.md"),
+        "# P\n\nLead.\n\n## Status\n\nx\n\n## Known limitations\n\nnone\n",
+    )
+    .unwrap();
+    gather(&o).unwrap();
+    let p1 = read("project/changelog/unreleased/part-1.md");
+    assert!(
+        p1.contains("## One {#one}") && p1.contains("## Two {#two}"),
+        "{p1}"
+    );
+    assert!(!p1.contains("## Three"));
+    assert!(read("project/changelog/unreleased/part-2.md").contains("## Three {#three}"));
+    assert!(read("project/changelog/unreleased/part-3.md").contains("## Four {#four}"));
+    assert!(
+        read("project/changelog/unreleased/part-1.md").contains("description = \"One to Two\"")
     );
     std::fs::remove_dir_all(&repo).unwrap();
 }
 
+/// A document that links every heading of a changelog by its GitHub id.
+fn links_to_every_heading(changelog: &str) -> String {
+    let mut doc = String::from("# B doc\n\n## First\n\n");
+    for h in headings(changelog) {
+        doc.push_str(&format!("- [{}](../CHANGELOG.md#{})\n", h.id, h.id));
+    }
+    doc.push_str("\n## Second\n\nText.\n");
+    doc
+}
+
 #[test]
-fn a_subheading_of_a_cut_version_keeps_its_anchor_on_its_page() {
-    let repo = copy_fixture("splitsub");
-    std::fs::write(
-        repo.join("CHANGELOG.md"),
-        "# Changelog\n\nIntro.\n\n## Unreleased\n\nWords.\n\n### One\n\n#### Part\n\nText, see [the part](#part).\n\n### Two\n\nSee [one](#one) and [the part](#part).\n",
-    )
-    .unwrap();
-    std::fs::write(
-        repo.join("docs/b.md"),
-        "# B doc\n\n## First\n\n[x](../CHANGELOG.md#part) [y](../CHANGELOG.md#two)\n\n## Second\n\nText.\n",
-    )
-    .unwrap();
-    let mut o = options(&repo, "dev");
-    o.changelog_budget = 0;
-    gather(&o).unwrap();
-    let read = |p: &str| std::fs::read_to_string(repo.join("site/content").join(p)).unwrap();
-    let one = read("project/changelog/unreleased/one.md");
-    assert!(one.contains("\n## Part {#part}\n"), "{one}");
-    assert!(one.contains("[the part](@/project/changelog/unreleased/one.md#part)"));
-    let two = read("project/changelog/unreleased/two.md");
-    assert!(
-        two.contains("[one](@/project/changelog/unreleased/one.md)"),
-        "{two}"
-    );
-    assert!(two.contains("[the part](@/project/changelog/unreleased/one.md#part)"));
-    let b = read("start/b.md");
-    assert!(
-        b.contains("[x](@/project/changelog/unreleased/one.md#part)"),
-        "{b}"
-    );
-    assert!(b.contains("[y](@/project/changelog/unreleased/two.md)"));
-    assert!(read("project/changelog/unreleased/_index.md").contains("Words."));
-    std::fs::remove_dir_all(&repo).unwrap();
+fn every_heading_of_the_changelog_is_linked_by_its_github_id() {
+    for budget in [1 << 20, 0] {
+        let repo = copy_fixture("ids");
+        // Repeated headings: GitHub numbers them across the whole file.
+        let changelog = "# Changelog\n\nIntro.\n\n## Unreleased\n\n### Fixes\n\n#### Detail\n\nx\n\n#### Detail\n\ny\n\n## 0.1.0\n\n### Fixes\n\n#### Detail\n\nz\n";
+        std::fs::write(repo.join("CHANGELOG.md"), changelog).unwrap();
+        std::fs::write(
+            repo.join("README.md"),
+            "# P\n\nLead.\n\n## Status\n\nx\n\n## Known limitations\n\nnone\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("docs/b.md"), links_to_every_heading(changelog)).unwrap();
+        let mut o = options(&repo, "dev");
+        o.changelog_budget = budget;
+        gather(&o).unwrap();
+        let all: Vec<String> = headings(changelog).into_iter().map(|h| h.id).collect();
+        for id in [
+            "changelog",
+            "unreleased",
+            "fixes",
+            "fixes-1",
+            "detail",
+            "detail-1",
+            "detail-2",
+        ] {
+            assert!(all.contains(&id.to_owned()), "{id}");
+        }
+        let read = |p: &str| std::fs::read_to_string(repo.join("site/content").join(p)).unwrap();
+        let pages = if budget == 0 {
+            read("project/changelog/0-1-0/part-1.md")
+        } else {
+            read("project/changelog/0-1-0.md")
+        };
+        // The second version's headings keep their numbers.
+        assert!(pages.contains("## Fixes {#fixes-1}"), "{pages}");
+        assert!(pages.contains("### Detail {#detail-2}"), "{pages}");
+        let b = read("start/b.md");
+        assert!(b.contains("(@/project/changelog/_index.md)"), "{b}");
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+}
+
+/// The repository's tree as links, with a `docs` of its own that holds one
+/// more document, and a `site/nav.toml` that places it.
+#[cfg(unix)]
+fn real_repository_with(name: &str, extra_doc: &str) -> PathBuf {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let dir = std::env::temp_dir().join(format!("xtask-site-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("site")).unwrap();
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    for e in std::fs::read_dir(repo).unwrap().flatten() {
+        let n = e.file_name();
+        if !matches!(n.to_str(), Some("site" | "target" | ".git" | "docs")) {
+            std::os::unix::fs::symlink(e.path(), dir.join(&n)).unwrap();
+        }
+    }
+    for e in std::fs::read_dir(repo.join("docs")).unwrap().flatten() {
+        std::os::unix::fs::symlink(e.path(), dir.join("docs").join(e.file_name())).unwrap();
+    }
+    std::fs::write(dir.join("docs/zz-links.md"), extra_doc).unwrap();
+    let nav = std::fs::read_to_string(repo.join("site/nav.toml"))
+        .unwrap()
+        .replace(
+            "  { readme = \"Known limitations\" },\n",
+            "  { readme = \"Known limitations\" },\n  { doc = \"docs/zz-links.md\" },\n",
+        );
+    std::fs::write(dir.join("site/nav.toml"), nav).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn every_heading_of_the_real_changelog_is_linked_by_its_github_id() {
+    let real =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../CHANGELOG.md"))
+            .unwrap();
+    for budget in [60 * 1024, 0] {
+        let dir = real_repository_with("realids", &links_to_every_heading(&real));
+        let mut o = options(&dir, "dev");
+        o.changelog_budget = budget;
+        gather(&o).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[test]

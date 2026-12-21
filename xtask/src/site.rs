@@ -118,6 +118,26 @@ struct Item {
     editable: bool,
 }
 
+/// The headings of a whole file with the ids GitHub gives them there, where
+/// a repeated heading is numbered across the file.
+struct GithubIds(Vec<markdown::Heading>);
+
+impl GithubIds {
+    /// The ids of the headings on the lines `from..to`, in order.
+    fn range(&self, from: usize, to: usize) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|h| h.line >= from && h.line < to)
+            .map(|h| h.id.clone())
+            .collect()
+    }
+
+    /// The id of the heading on `line`.
+    fn at(&self, line: usize) -> Option<String> {
+        self.0.iter().find(|h| h.line == line).map(|h| h.id.clone())
+    }
+}
+
 /// Text placed at the lines it has in its source: each part is a line
 /// number (from 0) and its text, in order. The lines between are blank.
 fn overlay(parts: &[(usize, &str)]) -> String {
@@ -214,6 +234,12 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
         }
     };
     let mut map = links::PageMap::new(&o.repo);
+    // The ids that headings have in the whole file they are cut from, for
+    // the pages that hold a part of it; and a description for a page.
+    let mut explicit_ids: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut descriptions: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     let mut items: Vec<Item> = Vec::new();
     let mut zola_paths = BTreeSet::new();
 
@@ -221,6 +247,12 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
     // README as a whole goes there.
     let readme_text = read_file(&o.repo, "README.md", &mut problems);
     let readme_path = PathBuf::from("README.md");
+    let readme_ids = GithubIds(
+        readme_text
+            .as_deref()
+            .map(markdown::headings)
+            .unwrap_or_default(),
+    );
     let readme_sections = readme_text
         .as_deref()
         .map(pages::sections)
@@ -229,14 +261,14 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
         let lead = pages::lead(text);
         let mut parts = vec![(lead.line, lead.text.as_str())];
         let status = readme_sections.iter().find(|p| p.heading == "Status");
-        let mut ids = BTreeSet::new();
+        let mut ids = Vec::new();
         if let Some(st) = status {
             parts.push((st.heading_line, "## Status"));
             parts.push((st.line, st.text.as_str()));
-            ids.extend(markdown::headings(&st.text).into_iter().map(|h| h.id));
-            ids.insert(markdown::github_id("Status"));
+            ids = readme_ids.range(st.heading_line, st.line + st.text.lines().count());
         }
-        map.insert(&readme_path, "_index.md", ids);
+        map.insert(&readme_path, "_index.md", ids.iter().cloned().collect());
+        explicit_ids.insert("_index.md".to_owned(), ids);
         items.push(Item {
             kind: Kind::Landing,
             source: readme_path.clone(),
@@ -332,11 +364,14 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
                     let text = pages::demote_headings(&overlay(&[(piece.line, &piece.text)]));
                     // The section's own heading is the page's title; its id is
                     // GitHub's id of the README, so a link to it still works.
-                    let ids = markdown::headings(&text)
-                        .into_iter()
-                        .map(|h| h.id)
-                        .collect();
-                    map.insert_titled(&readme_path, &zola_path, ids, pages::section_slug(heading));
+                    let ids = readme_ids.range(piece.line, piece.line + piece.text.lines().count());
+                    map.insert_titled(
+                        &readme_path,
+                        &zola_path,
+                        ids.iter().cloned().collect(),
+                        readme_ids.at(piece.heading_line).unwrap_or_default(),
+                    );
+                    explicit_ids.insert(zola_path.clone(), ids);
                     items.push(Item {
                         kind: Kind::Page,
                         source: readme_path.clone(),
@@ -357,14 +392,23 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
                     };
                     let dir = format!("{}/changelog", section.id);
                     let changelog = Path::new("CHANGELOG.md");
-                    if !claim(&format!("{dir}/_index.md"), changelog, &mut problems) {
+                    let index_path = format!("{dir}/_index.md");
+                    if !claim(&index_path, changelog, &mut problems) {
                         continue;
                     }
+                    // GitHub numbers repeated headings across the whole file.
+                    let gids = GithubIds(markdown::headings(text));
                     let lead = pages::lead(text);
+                    map.insert_titled(
+                        changelog,
+                        &index_path,
+                        BTreeSet::new(),
+                        gids.at(lead.heading_line).unwrap_or_default(),
+                    );
                     items.push(Item {
                         kind: Kind::Section,
                         source: changelog.to_path_buf(),
-                        zola_path: format!("{dir}/_index.md"),
+                        zola_path: index_path,
                         text: overlay(&[(lead.line, &lead.text)]),
                         title: "Changelog".to_owned(),
                         weight,
@@ -373,25 +417,30 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
                         generated: None,
                         editable: false,
                     });
-                    for (m, (page, line)) in pages::changelog_parts(text).into_iter().enumerate() {
+                    let generated = Some(
+                        "This page is made from CHANGELOG.md when the site is built. It has no edit link."
+                            .to_owned(),
+                    );
+                    for (m, (page, line, heading_line)) in
+                        pages::changelog_parts(text).into_iter().enumerate()
+                    {
                         let weight = (m + 1) * 10;
-                        let generated = Some(
-                            "This page is made from CHANGELOG.md when the site is built. It has no edit link."
-                                .to_owned(),
-                        );
-                        let split = pages::gzipped_len(&page.body) > o.changelog_budget;
+                        let version_id = gids.at(heading_line).unwrap_or_default();
+                        let count = page.body.lines().count();
                         let version_dir = format!("{dir}/{}", page.slug);
-                        if !split {
+                        if pages::gzipped_len(&page.body) <= o.changelog_budget {
                             let zola_path = format!("{dir}/{}.md", page.slug);
                             if !claim(&zola_path, changelog, &mut problems) {
                                 continue;
                             }
                             let body = pages::demote_headings(&overlay(&[(line, &page.body)]));
-                            let ids = markdown::headings(&body)
-                                .into_iter()
-                                .map(|h| h.id)
-                                .collect();
-                            map.insert(changelog, &zola_path, ids);
+                            let ids = gids.range(line, line + count);
+                            map.insert_titled(
+                                changelog,
+                                &zola_path,
+                                ids.iter().cloned().collect(),
+                                version_id,
+                            );
                             if m == 0 {
                                 newest_links = pages::newest(text, 5)
                                     .into_iter()
@@ -400,6 +449,7 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
                                     })
                                     .collect();
                             }
+                            explicit_ids.insert(zola_path.clone(), ids);
                             items.push(Item {
                                 kind: Kind::Page,
                                 source: changelog.to_path_buf(),
@@ -409,32 +459,35 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
                                 weight,
                                 nav_title: None,
                                 aliases: Vec::new(),
-                                generated,
+                                generated: generated.clone(),
                                 editable: false,
                             });
                             continue;
                         }
-                        // Too large for one page: a section for the version,
-                        // with a page for each `###` heading. The heading's id
-                        // stays the id of its page, so a link to it still works.
-                        let index_path = format!("{version_dir}/_index.md");
-                        if !claim(&index_path, changelog, &mut problems) {
+                        // Over the budget: a section for the version, with
+                        // pages that each hold the `###` groups that fit.
+                        let version_index = format!("{version_dir}/_index.md");
+                        if !claim(&version_index, changelog, &mut problems) {
                             continue;
                         }
                         tails
                             .entry(format!("{dir}/_index.md"))
                             .or_default()
-                            .push_str(&format!("\n- [{}](@/{index_path})", page.version));
-                        let (intro, subs) = pages::subsections(&page.body, line);
-                        let ids = markdown::headings(&overlay(&[(intro.line, &intro.text)]))
-                            .into_iter()
-                            .map(|h| h.id)
-                            .collect();
-                        map.insert(changelog, &index_path, ids);
+                            .push_str(&format!("\n- [{}](@/{version_index})", page.version));
+                        let (intro, groups) = pages::subsections(&page.body, line);
+                        let intro_ids =
+                            gids.range(intro.line, intro.line + intro.text.lines().count());
+                        map.insert_titled(
+                            changelog,
+                            &version_index,
+                            intro_ids.iter().cloned().collect(),
+                            version_id,
+                        );
+                        explicit_ids.insert(version_index.clone(), intro_ids);
                         items.push(Item {
                             kind: Kind::Section,
                             source: changelog.to_path_buf(),
-                            zola_path: index_path,
+                            zola_path: version_index,
                             text: overlay(&[(intro.line, &intro.text)]),
                             title: page.version.clone(),
                             weight,
@@ -443,45 +496,67 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
                             generated: None,
                             editable: false,
                         });
-                        // The ids of the headings of the whole version, as the
-                        // README's GitHub gives them, one for each subsection.
-                        let all = markdown::headings(&overlay(&[(line, &page.body)]));
-                        let h3: Vec<String> = all
-                            .iter()
-                            .filter(|h| h.level == 3)
-                            .map(|h| h.id.clone())
-                            .collect();
-                        for (k, (sub, id)) in subs.iter().zip(&h3).enumerate() {
-                            let zola_path = format!("{version_dir}/{id}.md");
+                        let body_lines: Vec<&str> = page.body.lines().collect();
+                        let slice = |a: usize, b: usize| body_lines[a - line..b - line].join("\n");
+                        // Pack the groups, in order, up to the budget; a group
+                        // over it has a page of its own.
+                        let mut chunks: Vec<(usize, usize, usize, usize)> = Vec::new();
+                        for (gi, g) in groups.iter().enumerate() {
+                            match chunks.last_mut() {
+                                Some((start, end, _, last))
+                                    if pages::gzipped_len(&slice(*start, g.end))
+                                        <= o.changelog_budget =>
+                                {
+                                    *end = g.end;
+                                    *last = gi;
+                                }
+                                _ => chunks.push((g.start, g.end, gi, gi)),
+                            }
+                        }
+                        let mut chunk_of = Vec::new();
+                        for (k, (start, end, first, last)) in chunks.iter().enumerate() {
+                            let zola_path = format!("{version_dir}/part-{}.md", k + 1);
                             if !claim(&zola_path, changelog, &mut problems) {
                                 continue;
                             }
-                            // Two levels up: the `###` is the title, a `####`
-                            // is a `##`.
-                            let body = pages::demote_headings(&pages::demote_headings(&overlay(
-                                &[(sub.line, &sub.text)],
-                            )));
-                            let ids = markdown::headings(&body)
-                                .into_iter()
-                                .map(|h| h.id)
-                                .collect();
-                            map.insert_titled(changelog, &zola_path, ids, id.clone());
-                            if m == 0 && k < 5 {
-                                newest_links
-                                    .push((sub.heading.replace('`', ""), format!("@/{zola_path}")));
-                            }
+                            chunk_of
+                                .extend(std::iter::repeat_n(zola_path.clone(), last - first + 1));
+                            let body =
+                                pages::demote_headings(&overlay(&[(*start, &slice(*start, *end))]));
+                            let ids = gids.range(*start, *end);
+                            map.insert(changelog, &zola_path, ids.iter().cloned().collect());
+                            explicit_ids.insert(zola_path.clone(), ids);
+                            let (a, b) = (&groups[*first].heading, &groups[*last].heading);
+                            descriptions.insert(
+                                zola_path.clone(),
+                                if first == last {
+                                    a.replace('`', "")
+                                } else {
+                                    format!("{} to {}", a.replace('`', ""), b.replace('`', ""))
+                                },
+                            );
                             items.push(Item {
                                 kind: Kind::Page,
                                 source: changelog.to_path_buf(),
                                 zola_path,
                                 text: body,
-                                title: sub.heading.replace('`', ""),
+                                title: format!("Part {}", k + 1),
                                 weight: (k + 1) * 10,
                                 nav_title: None,
                                 aliases: Vec::new(),
                                 generated: generated.clone(),
                                 editable: false,
                             });
+                        }
+                        if m == 0 {
+                            newest_links = pages::newest(text, 5)
+                                .into_iter()
+                                .enumerate()
+                                .filter_map(|(k, (title, id))| {
+                                    let at = chunk_of.get(k)?;
+                                    Some((title.replace('`', ""), format!("@/{at}#{id}")))
+                                })
+                                .collect();
                         }
                     }
                 }
@@ -585,7 +660,8 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
             }
         };
         let md = markdown::alerts_to_callouts(&md);
-        let md = markdown::with_ids(&md);
+        let md =
+            markdown::with_ids_using(&md, explicit_ids.get(&item.zola_path).map(Vec::as_slice));
         // The blank lines that kept the landing page's lines in place.
         let md = if item.kind == Kind::Landing {
             markdown::collapse_blank_lines(&md)
@@ -598,6 +674,9 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
         }
         if item.kind != Kind::Page {
             front.push_str("sort_by = \"weight\"\ninsert_anchor_links = \"right\"\n");
+        }
+        if let Some(d) = descriptions.get(&item.zola_path) {
+            front.push_str(&format!("description = {}\n", quote(d)));
         }
         if !item.aliases.is_empty() {
             let list: Vec<String> = item.aliases.iter().map(|a| quote(a)).collect();

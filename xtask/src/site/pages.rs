@@ -129,7 +129,7 @@ fn slug(heading: &str) -> String {
 }
 
 /// One page for each `## ` section of the changelog, each with its line.
-pub fn changelog_parts(md: &str) -> Vec<(ChangelogPage, usize)> {
+pub fn changelog_parts(md: &str) -> Vec<(ChangelogPage, usize, usize)> {
     sections(md)
         .into_iter()
         .map(|p| {
@@ -140,6 +140,7 @@ pub fn changelog_parts(md: &str) -> Vec<(ChangelogPage, usize)> {
                     body: p.text,
                 },
                 p.line,
+                p.heading_line,
             )
         })
         .collect()
@@ -147,13 +148,22 @@ pub fn changelog_parts(md: &str) -> Vec<(ChangelogPage, usize)> {
 
 #[cfg(test)]
 pub fn changelog(md: &str) -> Vec<ChangelogPage> {
-    changelog_parts(md).into_iter().map(|(p, _)| p).collect()
+    changelog_parts(md).into_iter().map(|(p, _, _)| p).collect()
+}
+
+/// A `### ` group of a changelog version: its title and its lines in the
+/// file, from the heading to the next group (`end` is exclusive).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub heading: String,
+    pub start: usize,
+    pub end: usize,
 }
 
 /// The text of one changelog version cut at its `### ` headings: what comes
-/// before the first one, and each subsection. `base` is the line of the
+/// before the first one, and each group. `base` is the line of the
 /// version's text in the file, so that each piece has its line there.
-pub fn subsections(body: &str, base: usize) -> (Piece, Vec<Piece>) {
+pub fn subsections(body: &str, base: usize) -> (Piece, Vec<Group>) {
     let lines: Vec<&str> = body.lines().collect();
     let fenced = fenced_lines(body);
     let starts: Vec<usize> = (0..lines.len())
@@ -166,18 +176,16 @@ pub fn subsections(body: &str, base: usize) -> (Piece, Vec<Piece>) {
         text,
         line: base + line,
     };
-    let mut subs = Vec::new();
-    for (i, at) in starts.iter().enumerate() {
-        let end = starts.get(i + 1).copied().unwrap_or(lines.len());
-        let (text, line) = trimmed(&lines, at + 1, end);
-        subs.push(Piece {
+    let groups = starts
+        .iter()
+        .enumerate()
+        .map(|(i, at)| Group {
             heading: lines[*at][4..].trim().to_owned(),
-            heading_line: base + at,
-            text,
-            line: base + line,
-        });
-    }
-    (intro, subs)
+            start: base + at,
+            end: base + starts.get(i + 1).copied().unwrap_or(lines.len()),
+        })
+        .collect();
+    (intro, groups)
 }
 
 /// The size of `text` gzipped, in bytes.
@@ -190,16 +198,18 @@ pub fn gzipped_len(text: &str) -> usize {
 }
 
 /// The first `n` `### ` titles of the first `## ` section, each with its id
-/// on the page of that section.
+/// as GitHub gives it in the whole file.
 pub fn newest(md: &str, n: usize) -> Vec<(String, String)> {
-    let Some(first) = sections(md).into_iter().next() else {
+    let all = headings(md);
+    let Some(first) = all.iter().position(|h| h.level == 2) else {
         return Vec::new();
     };
-    headings(&first.text)
-        .into_iter()
+    all[first + 1..]
+        .iter()
+        .take_while(|h| h.level != 2)
         .filter(|h| h.level == 3)
         .take(n)
-        .map(|h| (h.text, h.id))
+        .map(|h| (h.text.clone(), h.id.clone()))
         .collect()
 }
 

@@ -353,8 +353,15 @@ pub fn first_title(md: &str) -> Option<String> {
 
 /// The document with ` {#id}` after each heading. The first `# ` heading is
 /// removed: it becomes the page's title.
-pub fn with_ids(md: &str) -> String {
-    let hs = headings(md);
+/// With `given`, the ids are those, in order: the ids the headings have in a
+/// larger file, which `md` is a part of. Without it, GitHub's ids of `md`.
+pub fn with_ids_using(md: &str, given: Option<&[String]>) -> String {
+    let mut hs = headings(md);
+    if let Some(given) = given {
+        for (h, id) in hs.iter_mut().zip(given) {
+            h.id.clone_from(id);
+        }
+    }
     let first_h1 = hs.iter().find(|h| h.level == 1).map(|h| h.line);
     let mut out = String::with_capacity(md.len());
     for (n, line) in md.lines().enumerate() {
