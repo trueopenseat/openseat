@@ -124,6 +124,14 @@ See the status and the known limitations in the [README](./README.md).
   A definition can read `ctx.platform.rust`, the list of the listed Rust
   toolchains' versions; it is named among the unstable parts.
 
+- Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
+  socket it must serve on. No running instance is replaced for it.
+- The dashboard shows the log of one running instance. The Instances table
+  has a column with the instance's short id and a Log link, the Logs part has
+  a list to choose All instances or one instance (kept in the screen's
+  address, so it can be linked), and the merged log prefixes each line with
+  the short id of the instance that wrote it.
+
 ### Dashboard: the Kubernetes views
 
 - **Administration, Backends and Status show a `kubernetes` backend:** the

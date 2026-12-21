@@ -860,7 +860,7 @@ async function spaceScreen(mine, name, tab, id) {
             }
             break;
         case "logs":
-            logsTab(mine, body, name);
+            await logsTab(mine, body, name, id);
             break;
         case "runs":
             if (id === null) {
@@ -911,11 +911,13 @@ async function statusTab(mine, body, space, name) {
             : h("ul", null, ...Array.from(counts, ([label, n]) => h("li", null, String(n) + " × " + label)));
         mount(body, facts, h("h2", null, "Instances"), summary, rows.length === 0
             ? null
-            : table(["Version", "State", "Slots in use", "Started"], rows.map((i) => [
+            : table(["Instance", "Version", "State", "Slots in use", "Started", "Log"], rows.map((i) => [
+                h("span", { title: i.id }, shortId(i.id)),
                 String(i.version),
                 stateMark(i.state),
                 String(i.slots_in_use) + " of " + String(i.slots),
                 when(i.started_at),
+                link(route("spaces", name, "logs", i.id), "Log", h("span", { class: "visually-hidden" }, " of instance " + shortId(i.id))),
             ])), podsTable(rows));
     }
     catch (e) {
@@ -1114,11 +1116,24 @@ function logView(pre, cap, empty) {
 function lineText(text) {
     return visible(cut(text, LINE_CUT));
 }
-function logsTab(mine, body, name) {
+function shortId(id) {
+    return visible(id.slice(0, 8));
+}
+async function instancesOf(name) {
+    try {
+        return itemsOf(await call("/api/v1/spaces/" + encodeURIComponent(name) + "/instances"));
+    }
+    catch {
+        return null;
+    }
+}
+async function logsTab(mine, body, name, instance) {
+    mount(body, h("h2", null, "Logs"), h("p", { "aria-busy": "true" }, "Loading."));
+    const rows = await instancesOf(name);
     if (stale(mine)) {
         return;
     }
-    const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Instance log" });
+    const log = h("pre", { class: "log", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
     const note = h("p", { "aria-live": "polite" }, "Connecting.");
     const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
     const empty = h("p", null, "Nothing to show.");
@@ -1133,11 +1148,18 @@ function logsTab(mine, body, name) {
     const stop = on(h("button", { type: "button" }, "Stop following"), {
         click: () => controller.abort(),
     });
-    mount(body, h("h2", null, "Logs"), h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), note, empty, log);
+    const choice = (id, text) => h("li", null, h("a", { href: id === null ? route("spaces", name, "logs") : route("spaces", name, "logs", id), "aria-current": id === instance ? "true" : false, title: id ?? false }, text));
+    const options = (rows ?? []).map((i) => choice(i.id, shortId(i.id) + " \u00b7 version " + String(i.version) + " \u00b7 " + words(i.state)));
+    if (instance !== null && !(rows ?? []).some((i) => i.id === instance)) {
+        options.push(choice(instance, shortId(instance)));
+    }
+    const chooser = h("nav", { "aria-label": "Instance to read the log of" }, h("ul", null, choice(null, "All instances"), ...options));
+    mount(body, h("h2", null, "Logs"), chooser, h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), note, empty, log);
     const run = async () => {
         try {
             mount(note, "Following. The newest " + String(MAX_LINES) + " lines are kept.");
-            await follow("/api/v1/spaces/" + encodeURIComponent(name) + "/logs?follow=true&limit=200", controller.signal, (frame) => {
+            const wanted = instance === null ? "" : "&instance=" + encodeURIComponent(instance);
+            await follow("/api/v1/spaces/" + encodeURIComponent(name) + "/logs?follow=true&limit=200" + wanted, controller.signal, (frame) => {
                 if (frame.event !== "line") {
                     return;
                 }
@@ -1148,12 +1170,24 @@ function logsTab(mine, body, name) {
                 catch {
                     return;
                 }
-                lines.push(when(data.at) + " " + words(data.stream) + " " + lineText(data.text));
+                const prefix = instance === null ? shortId(String(data.instance)) + " " : "";
+                lines.push(prefix + when(data.at) + " " + words(data.stream) + " " + lineText(data.text));
             });
-            mount(note, "The stream ended.");
+            if (instance === null) {
+                mount(note, "The stream ended.");
+                return;
+            }
+            const now = await instancesOf(name);
+            const gone = now !== null && !now.some((i) => i.id === instance && !["exited", "crashed", "lost"].includes(i.state));
+            mount(note, gone ? "This instance has ended." : "The stream ended.");
         }
         catch (e) {
-            mount(note, controller.signal.aborted ? "Stopped following." : failureText(e));
+            if (controller.signal.aborted) {
+                mount(note, "Stopped following.");
+            }
+            else {
+                mount(note, failureText(e), " ", link(route("spaces", name, "logs"), "All instances"));
+            }
         }
     };
     void run();

@@ -58,6 +58,9 @@ them with the origin `operator`. See
 
 The two R types are described under [R types](#r-types).
 
+Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix socket
+the instance serves on; it is the same as `{socket}`.
+
 In a launch command, `{env}` is the environment's directory, `{socket}` the
 instance's socket, and `{base_path}` the path prefix of the space, which is
 empty in `subdomain` mode.
