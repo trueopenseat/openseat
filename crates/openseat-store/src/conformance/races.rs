@@ -1398,7 +1398,7 @@ pub async fn two_roles_made_at_once_at_the_limit_leave_sixty_four<S: Store + Clo
             .unwrap()
             .unwrap();
         store
-            .delete_role(RoleKind::Space, &won.key, won.revision, None)
+            .delete_role(RoleKind::Space, &won.key, won.revision, None, T0)
             .await
             .unwrap();
     }
@@ -1433,7 +1433,7 @@ pub async fn a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it<
             async move {
                 if n == 0 {
                     store
-                        .delete_role(RoleKind::Server, K4, key_revision, None)
+                        .delete_role(RoleKind::Server, K4, key_revision, None, T0)
                         .await
                         .map(|_| ())
                 } else {

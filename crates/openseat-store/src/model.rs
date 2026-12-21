@@ -238,6 +238,27 @@ impl RolePerms {
         RolePerms::Set(set)
     }
 
+    /// The text an update stores: the names of `self`, and every name of
+    /// `stored` that this release does not know (a newer release wrote
+    /// it), sorted and separated by one space.
+    pub fn to_stored_keeping(self, stored: &str) -> String {
+        let mut names: Vec<String> = match self {
+            RolePerms::All => return "*".to_owned(),
+            RolePerms::Set(set) => set.names().into_iter().map(str::to_owned).collect(),
+        };
+        for name in stored
+            .split(' ')
+            .filter(|name| !name.is_empty() && *name != "*")
+        {
+            if name.parse::<Perm>().is_err() {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        names.dedup();
+        names.join(" ")
+    }
+
     /// The text stored: `*`, or the sorted names separated by one space.
     pub fn to_stored(self) -> String {
         match self {
@@ -289,10 +310,25 @@ pub struct RoleUse {
 /// The refusals of a role's shape, which need no database: the same for
 /// both stores, and for an insert and an update.
 pub(crate) fn refuse_role_shape(role: &RoleRow) -> Result<(), crate::repo::StoreError> {
+    use crate::repo::StoreError::Invalid;
     if role.kind == RoleKind::Space && (role.reach.is_some() || role.every_space.is_some()) {
-        return Err(crate::repo::StoreError::Invalid(
-            "a space role has no reach and no every-space role",
-        ));
+        return Err(Invalid("a space role has no reach and no every-space role"));
+    }
+    if role.kind == RoleKind::Server && role.reach.is_none() {
+        return Err(Invalid("a server role has a reach"));
+    }
+    match role.permissions {
+        // `*` is what a locked role holds, and only the migration makes one.
+        RolePerms::All => return Err(Invalid("only a locked role holds every permission")),
+        RolePerms::Set(set) => {
+            let own = match role.kind {
+                RoleKind::Server => PermKind::Server,
+                RoleKind::Space => PermKind::Space,
+            };
+            if set.iter().any(|perm| perm.kind() != own) {
+                return Err(Invalid("a role holds only permissions of its own kind"));
+            }
+        }
     }
     Ok(())
 }

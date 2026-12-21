@@ -3087,6 +3087,13 @@ async fn a_role_this_release_cannot_fully_read_keeps_what_it_knows() {
 }
 
 #[tokio::test]
+async fn an_update_keeps_the_permissions_this_release_does_not_know() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    conformance::roles::an_update_keeps_the_permissions_this_release_does_not_know(&store).await;
+}
+
+#[tokio::test]
 async fn the_groups_that_hold_a_server_role_are_listed() {
     let dir = TempDir::new().unwrap();
     let store = hub_store(&dir).await;

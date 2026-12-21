@@ -322,3 +322,30 @@ pub async fn insert_raw_role(
         HubStore::Following(_) => Err(StoreError::Invalid("a following handle was not pinned")),
     }
 }
+
+/// The stored text of a role's permissions, as the database holds it.
+pub async fn raw_permissions(store: &HubStore, kind: &str, key: &str) -> StoreResult<String> {
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            sqlx::query("SELECT permissions AS p FROM roles WHERE kind = ? AND key = ?")
+                .bind(kind)
+                .bind(key)
+                .fetch_one(s.writer_pool())
+                .await
+                .map_err(failed)?
+                .try_get("p")
+                .map_err(failed)
+        }
+        HubStore::Postgres(s) => {
+            sqlx::query("SELECT permissions AS p FROM roles WHERE kind = $1 AND key = $2")
+                .bind(kind)
+                .bind(key)
+                .fetch_one(s.pool_for_tests())
+                .await
+                .map_err(failed)?
+                .try_get("p")
+                .map_err(failed)
+        }
+        HubStore::Following(_) => Err(StoreError::Invalid("a following handle was not pinned")),
+    }
+}

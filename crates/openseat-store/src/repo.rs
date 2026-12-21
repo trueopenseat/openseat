@@ -413,6 +413,7 @@ pub trait RoleRepo: Send + Sync {
         key: &str,
         revision: i64,
         replace_with: Option<&str>,
+        now: Millis,
     ) -> impl Future<Output = StoreResult<i64>> + Send;
     /// Gives a group a server role (a key and the revision read of the
     /// role), or none. `Written.revision` is the group's new revision.

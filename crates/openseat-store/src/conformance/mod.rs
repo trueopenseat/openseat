@@ -120,6 +120,7 @@ where
         &open().await,
     )
     .await;
+    boxed(roles::a_role_has_the_shape_of_the_design, &open().await).await;
     boxed(
         roles::a_group_holds_one_server_role_given_on_the_revisions_read,
         &open().await,

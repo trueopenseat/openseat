@@ -1140,7 +1140,7 @@ forward! {
         fn access_revision() -> StoreResult<i64>;
         fn insert_role(role: &RoleRow) -> StoreResult<Written>;
         fn update_role(role: &RoleRow) -> StoreResult<Written>;
-        fn delete_role(kind: RoleKind, key: &str, revision: i64, replace_with: Option<&str>) -> StoreResult<i64>;
+        fn delete_role(kind: RoleKind, key: &str, revision: i64, replace_with: Option<&str>, now: Millis) -> StoreResult<i64>;
         fn set_group_server_role(group: GroupId, group_revision: i64, role: Option<(&str, i64)>, now: Millis) -> StoreResult<Written>;
     }
     HostAccountRepo {

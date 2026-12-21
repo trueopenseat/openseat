@@ -146,18 +146,21 @@ pub async fn a_role_is_made_changed_and_deleted_and_each_write_moves_the_access_
     assert_eq!((read.name.as_str(), read.revision), ("auditor", 2));
     // A wrong revision deletes nothing.
     assert_eq!(
-        store.delete_role(RoleKind::Space, K2, 1, None).await,
+        store.delete_role(RoleKind::Space, K2, 1, None, T0).await,
         Err(StoreError::Conflict)
     );
     assert_eq!(
         store
-            .delete_role(RoleKind::Space, K2, w.revision, None)
+            .delete_role(RoleKind::Space, K2, w.revision, None, T0)
             .await,
         Ok(4)
     );
     assert_eq!(store.role(RoleKind::Space, K2).await.unwrap(), None);
     // Already gone: nothing moves.
-    assert_eq!(store.delete_role(RoleKind::Space, K2, 1, None).await, Ok(4));
+    assert_eq!(
+        store.delete_role(RoleKind::Space, K2, 1, None, T0).await,
+        Ok(4)
+    );
     assert_eq!(store.access_revision().await.unwrap(), 4);
 }
 
@@ -273,7 +276,7 @@ pub async fn a_locked_or_seeded_role_keeps_what_the_design_fixes<S: Store>(store
         let revision = store.role(kind, key).await.unwrap().unwrap().revision;
         assert!(
             matches!(
-                store.delete_role(kind, key, revision, None).await,
+                store.delete_role(kind, key, revision, None, T0).await,
                 Err(StoreError::Invalid(_))
             ),
             "{key}"
@@ -355,13 +358,15 @@ pub async fn references_between_roles_must_exist_and_hold_them_back<S: Store>(st
         .unwrap()
         .revision;
     assert_eq!(
-        store.delete_role(RoleKind::Space, K2, revision, None).await,
+        store
+            .delete_role(RoleKind::Space, K2, revision, None, T0)
+            .await,
         Err(StoreError::InUse)
     );
     // Not even with a replacement: the role that names it must change first.
     assert_eq!(
         store
-            .delete_role(RoleKind::Space, K2, revision, Some("viewer"))
+            .delete_role(RoleKind::Space, K2, revision, Some("viewer"), T0)
             .await,
         Err(StoreError::InUse)
     );
@@ -387,11 +392,49 @@ pub async fn references_between_roles_must_exist_and_hold_them_back<S: Store>(st
     store.update_role(&stored).await.unwrap();
     assert_eq!(
         store
-            .delete_role(RoleKind::Space, K2, revision, None)
+            .delete_role(RoleKind::Space, K2, revision, None, T0)
             .await
             .map(|_| ()),
         Ok(())
     );
+}
+
+/// A role has the shape of the design: no `*` unless locked, a server role
+/// has a reach, and its permissions are of its own kind. Refused on an
+/// insert and on an update.
+pub async fn a_role_has_the_shape_of_the_design<S: Store>(store: &S) {
+    let invalid = |r: Result<_, StoreError>| matches!(r, Err(StoreError::Invalid(_)));
+    // `*` is what a locked role holds.
+    let mut all = custom(RoleKind::Space, K2, "everything", &[]);
+    all.permissions = RolePerms::All;
+    assert!(invalid(store.insert_role(&all).await));
+    let mut publisher = store
+        .role(RoleKind::Server, "publisher")
+        .await
+        .unwrap()
+        .unwrap();
+    publisher.permissions = RolePerms::All;
+    assert!(invalid(store.update_role(&publisher).await));
+    // A server role has a reach.
+    let mut no_reach = custom(RoleKind::Server, K4, "reachless", &[Perm::ServerUsersRead]);
+    no_reach.reach = None;
+    assert!(invalid(store.insert_role(&no_reach).await));
+    publisher.permissions = RolePerms::Set(PermSet::of(&[Perm::ServerUsersRead]));
+    publisher.reach = None;
+    assert!(invalid(store.update_role(&publisher).await));
+    // Permissions of the other kind.
+    let space_perm_on_server = custom(RoleKind::Server, K4, "mixed", &[Perm::SpaceOpen]);
+    assert!(invalid(store.insert_role(&space_perm_on_server).await));
+    let server_perm_on_space = custom(RoleKind::Space, K2, "mixed", &[Perm::ServerUsersRead]);
+    assert!(invalid(store.insert_role(&server_perm_on_space).await));
+    publisher.reach = Some("viewer".to_owned());
+    publisher.permissions = RolePerms::Set(PermSet::of(&[Perm::SpaceOpen]));
+    assert!(invalid(store.update_role(&publisher).await));
+    // Nothing was written, and a role of the right shape still is.
+    assert_eq!(store.list_roles().await.unwrap().len(), 6);
+    let mut ok = custom(RoleKind::Space, K2, "reader", &[Perm::SpaceOpen]);
+    ok.permissions = RolePerms::Set(PermSet::of(&[Perm::SpaceOpen, Perm::SpaceLogsRead]));
+    store.insert_role(&ok).await.unwrap();
 }
 
 /// A group holds one server role, given on the revisions read.
@@ -522,7 +565,7 @@ mod with_raw_writes {
             .unwrap()
             .revision;
         assert_eq!(
-            store.delete_role(RoleKind::Space, K2, rev, None).await,
+            store.delete_role(RoleKind::Space, K2, rev, None, T0).await,
             Err(StoreError::InUse)
         );
         for rule in &rules {
@@ -545,14 +588,16 @@ mod with_raw_writes {
         // The replacement must be a role of the same kind, and another one.
         for bad in [K4, K2] {
             assert_eq!(
-                store.delete_role(RoleKind::Space, K2, rev, Some(bad)).await,
+                store
+                    .delete_role(RoleKind::Space, K2, rev, Some(bad), T0)
+                    .await,
                 Err(StoreError::NotFound),
                 "{bad}"
             );
         }
         let before = store.access_revision().await.unwrap();
         let after = store
-            .delete_role(RoleKind::Space, K2, rev, Some("viewer"))
+            .delete_role(RoleKind::Space, K2, rev, Some("viewer"), T0)
             .await
             .unwrap();
         assert_eq!(after, before + 1);
@@ -597,14 +642,29 @@ mod with_raw_writes {
         );
         assert_eq!(
             store
-                .delete_role(RoleKind::Server, K4, reviewer.revision, None)
+                .delete_role(RoleKind::Server, K4, reviewer.revision, None, T0)
                 .await,
             Err(StoreError::InUse)
         );
+        let carol_before = store.user(carol.id).await.unwrap().unwrap().revision;
+        let group_before = store.group(support.id).await.unwrap().unwrap().revision;
         store
-            .delete_role(RoleKind::Server, K4, reviewer.revision, Some("publisher"))
+            .delete_role(
+                RoleKind::Server,
+                K4,
+                reviewer.revision,
+                Some("publisher"),
+                T0 + 5,
+            )
             .await
             .unwrap();
+        // What was moved is changed: its revision moves, as its own updates do.
+        let carol_after = store.user(carol.id).await.unwrap().unwrap();
+        assert_eq!(carol_after.revision, carol_before + 1);
+        assert_eq!(carol_after.updated_at, T0 + 5);
+        let group_after = store.group(support.id).await.unwrap().unwrap();
+        assert_eq!(group_after.revision, group_before + 1);
+        assert_eq!(group_after.updated_at, T0 + 5);
         assert_eq!(
             testing_roles::stored_key(store, KeyAt::User(carol.id))
                 .await
@@ -615,6 +675,29 @@ mod with_raw_writes {
         assert_eq!(
             store.group_server_roles().await.unwrap(),
             [(support.id, "publisher".to_owned())]
+        );
+    }
+
+    /// An update keeps the permission names this release does not know: a
+    /// newer release wrote them.
+    pub async fn an_update_keeps_the_permissions_this_release_does_not_know(store: &HubStore) {
+        testing_roles::insert_raw_role(
+            store,
+            "space",
+            K2,
+            "log-reader",
+            "space.logs.read space.nope space.open",
+        )
+        .await
+        .unwrap();
+        let mut row = store.role(RoleKind::Space, K2).await.unwrap().unwrap();
+        row.permissions = RolePerms::Set(PermSet::of(&[Perm::SpaceOpen, Perm::SpaceRunsRead]));
+        store.update_role(&row).await.unwrap();
+        assert_eq!(
+            testing_roles::raw_permissions(store, "space", K2)
+                .await
+                .unwrap(),
+            "space.nope space.open space.runs.read"
         );
     }
 

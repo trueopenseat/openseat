@@ -374,6 +374,8 @@ cases! {
         conformance::roles::references_between_roles_must_exist_and_hold_them_back,
     roles_a_group_holds_one_server_role_given_on_the_revisions_read =>
         conformance::roles::a_group_holds_one_server_role_given_on_the_revisions_read,
+    roles_a_role_has_the_shape_of_the_design =>
+        conformance::roles::a_role_has_the_shape_of_the_design,
     races_two_roles_made_at_once_at_the_limit_leave_sixty_four =>
         conformance::races::two_roles_made_at_once_at_the_limit_leave_sixty_four,
     races_a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it =>
@@ -2450,7 +2452,7 @@ async fn call(store: &PgStore, method: &str) {
         "update_role" => ignore(store.update_role(&role).await.unwrap()),
         "delete_role" => ignore(
             store
-                .delete_role(RoleKind::Space, &role.key, role.revision, None)
+                .delete_role(RoleKind::Space, &role.key, role.revision, None, NOW)
                 .await
                 .unwrap(),
         ),
@@ -5044,6 +5046,13 @@ async fn a_role_this_release_cannot_fully_read_keeps_what_it_knows() {
     let Some(store) = fresh().await else { return };
     let store = openseat_store::HubStore::from(store);
     conformance::roles::a_role_this_release_cannot_fully_read_keeps_what_it_knows(&store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_keeps_the_permissions_this_release_does_not_know() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    conformance::roles::an_update_keeps_the_permissions_this_release_does_not_know(&store).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

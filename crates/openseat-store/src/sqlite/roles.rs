@@ -220,6 +220,13 @@ impl RoleRepo for SqliteStore {
             return Err(StoreError::NameTaken);
         }
         check_references(&mut tx, role).await?;
+        let raw: String =
+            sqlx::query_scalar("SELECT permissions FROM roles WHERE kind = ? AND key = ?")
+                .bind(kind)
+                .bind(&role.key)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_error)?;
         sqlx::query(
             "UPDATE roles SET name = ?, description = ?, permissions = ?, reach = ?,
                 every_space = ?, revision = revision + 1, updated_at = ?
@@ -227,7 +234,7 @@ impl RoleRepo for SqliteStore {
         )
         .bind(&role.name)
         .bind(&role.description)
-        .bind(role.permissions.to_stored())
+        .bind(role.permissions.to_stored_keeping(&raw))
         .bind(&role.reach)
         .bind(&role.every_space)
         .bind(role.updated_at)
@@ -250,6 +257,7 @@ impl RoleRepo for SqliteStore {
         key: &str,
         revision: i64,
         replace_with: Option<&str>,
+        now: Millis,
     ) -> StoreResult<i64> {
         let text = role_kind_text(kind);
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -311,11 +319,18 @@ impl RoleRepo for SqliteStore {
             Some(replacement) => match kind {
                 RoleKind::Server => {
                     for statement in [
-                        sqlx::query("UPDATE users SET role = ? WHERE role = ?"),
-                        sqlx::query("UPDATE groups SET server_role = ? WHERE server_role = ?"),
+                        sqlx::query(
+                            "UPDATE users SET role = ?, revision = revision + 1, updated_at = ?
+                             WHERE role = ?",
+                        ),
+                        sqlx::query(
+                            "UPDATE groups SET server_role = ?, revision = revision + 1,
+                                updated_at = ? WHERE server_role = ?",
+                        ),
                     ] {
                         statement
                             .bind(replacement)
+                            .bind(now)
                             .bind(key)
                             .execute(&mut *tx)
                             .await

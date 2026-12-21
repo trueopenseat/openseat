@@ -223,6 +223,14 @@ impl RoleRepo for PgStore {
                 return Err(StoreError::NameTaken.into());
             }
             check_references(tx, role).await?;
+            let raw = tx
+                .one(
+                    sql("SELECT permissions AS p FROM roles WHERE kind = $1 AND key = $2")
+                        .bind(kind)
+                        .bind(&role.key),
+                    |row| get::<String, _>(row, "p"),
+                )
+                .await?;
             tx.execute(
                 sql(
                     "UPDATE roles SET name = $1, description = $2, permissions = $3, reach = $4,
@@ -231,7 +239,7 @@ impl RoleRepo for PgStore {
                 )
                 .bind(&role.name)
                 .bind(&role.description)
-                .bind(role.permissions.to_stored())
+                .bind(role.permissions.to_stored_keeping(&raw))
                 .bind(&role.reach)
                 .bind(&role.every_space)
                 .bind(role.updated_at)
@@ -253,6 +261,7 @@ impl RoleRepo for PgStore {
         key: &str,
         revision: i64,
         replace_with: Option<&str>,
+        now: Millis,
     ) -> StoreResult<i64> {
         let text = role_kind_text(kind);
         with_retry!(self, "delete_role", |tx| {
@@ -318,15 +327,21 @@ impl RoleRepo for PgStore {
                 Some(replacement) => match kind {
                     RoleKind::Server => {
                         tx.execute(
-                            sql("UPDATE users SET role = $1 WHERE role = $2")
-                                .bind(replacement)
-                                .bind(key),
+                            sql("UPDATE users SET role = $1, revision = revision + 1,
+                                    updated_at = $2 WHERE role = $3")
+                            .bind(replacement)
+                            .bind(now)
+                            .bind(key),
                         )
                         .await?;
                         tx.execute(
-                            sql("UPDATE groups SET server_role = $1 WHERE server_role = $2")
-                                .bind(replacement)
-                                .bind(key),
+                            sql(
+                                "UPDATE groups SET server_role = $1, revision = revision + 1,
+                                    updated_at = $2 WHERE server_role = $3",
+                            )
+                            .bind(replacement)
+                            .bind(now)
+                            .bind(key),
                         )
                         .await?;
                     }
