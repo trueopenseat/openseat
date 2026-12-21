@@ -85,6 +85,10 @@ See the status and the known limitations in the [README](./README.md).
   minor releases, each built from its newest patch tag. The site's root
   sends to the newest release (to `dev` before the first), `versions.json`
   feeds the version switcher, and the site's 404 page names every version.
+- The site's front page shows three entry points (install, content types,
+  troubleshooting) and the newest changes. A job runs the theme's
+  accessibility checks over the built site in a browser: it blocks a
+  release tag and is reported on `main`.
 
 ### Dashboard: the Kubernetes views
 
