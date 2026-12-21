@@ -692,3 +692,84 @@ fn detaching_a_service_integration_is_also_the_owners_and_the_permission_alone_w
     );
     assert_eq!(other, 0, "no other answer would change");
 }
+
+/// The route table of the Hub, called with the production decision function,
+/// answers as the old checks did, for every route and case.
+#[test]
+fn the_route_table_decides_as_the_oracle_for_every_route_and_case() {
+    use super::route_table::check::{Facts, Refusal, Where, decide};
+    use super::route_table::{Need, row_for};
+    use openseat_auth::access;
+    let rows: Vec<Row> = rows()
+        .into_iter()
+        .filter(|r| !matches!(r.old, Old::Open | Old::DashboardOnly))
+        .collect();
+    let names: [SpaceName; 2] = [grid::IN.parse().unwrap(), grid::OTHER.parse().unwrap()];
+    let cases = grid::cases();
+    let sets = grid::scope_sets();
+    // The need of each row, as the handler checks it.
+    let needs: Vec<Need> = rows
+        .iter()
+        .map(|r| {
+            let table_row = row_for(&r.route);
+            if r.case.is_empty() {
+                table_row.need
+            } else {
+                table_row.case(r.case).unwrap_or(table_row.need)
+            }
+        })
+        .collect();
+    let (mut compared, mut found) = (0, Vec::new());
+    for case in &cases {
+        let s = &case.subject;
+        let held = access::space_permissions(s, &case.space.access());
+        let server = access::server_permissions(s);
+        for scopes in &sets {
+            for name in &names {
+                let old = OldFacts::of(case, scopes.as_deref(), name);
+                let facts = Facts {
+                    held,
+                    server,
+                    grant: ScopeGrant::of_scopes(scopes.as_deref()),
+                    is_owner: s.user_id == case.space.owner_id,
+                };
+                for (row, need) in rows.iter().zip(&needs) {
+                    let at = match row.old {
+                        Old::Admin | Old::Signed(_) | Old::Tokens => Where::Server,
+                        Old::CreateSpace => Where::Create(name),
+                        _ => Where::Space(name),
+                    };
+                    let got = match decide(*need, &facts, at) {
+                        Ok(()) => Outcome::Allowed,
+                        Err(Refusal::NotFound) => Outcome::NotFound,
+                        Err(_) => Outcome::Forbidden,
+                    };
+                    let was = old.outcome(row);
+                    compared += 1;
+                    if got != was {
+                        found.push(format!(
+                            "{} {} [{}] | {} | {} | {name} | {was:?} -> {got:?}",
+                            row.route.method,
+                            row.route.path,
+                            row.case,
+                            case.label,
+                            scope_text(scopes.as_deref()),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 1_000_000, "{compared} comparisons");
+    assert!(
+        found.is_empty(),
+        "{} differences, the first 20:\n{}",
+        found.len(),
+        found
+            .iter()
+            .take(20)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}

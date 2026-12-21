@@ -34,6 +34,7 @@ pub mod rebuilds;
 pub mod reviews;
 #[cfg(test)]
 mod route_scan;
+pub mod route_table;
 pub mod runs;
 pub mod schedules;
 pub mod secrets;

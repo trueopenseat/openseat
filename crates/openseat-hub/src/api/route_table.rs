@@ -1,0 +1,785 @@
+//! The route table: one row for every route of the API, naming what the
+//! route needs (design `roles.md`, §6). One layer checks the row before the
+//! handler runs ([`check::layer`]), and the handler asks the `Caller` for
+//! the rest. The check itself is [`check::decide`], a pure function.
+//!
+//! The `dashboard` column says what a token of the `dashboard` form may do
+//! there (design `dashboard.md`, §4). A route that has no row is refused,
+//! so that a route added later and not listed can never be reached; a test
+//! fails until the route is listed
+//! ([`tests::every_mounted_route_has_one_row_and_every_row_a_route`]).
+//!
+//! | `dashboard` | What the token does there |
+//! | --- | --- |
+//! | `Open` | The route takes no token of its own (or does its own check). |
+//! | `Read` | Answers what the user's role allows. For a route that needs a server permission, an administrator's read needs a sign-in by proof within fifteen minutes (C7). |
+//! | `Act` | Performs it, with the one scope it takes. |
+//! | `Review` | `403 auth.review_required`. |
+
+use openseat_types::api::{self as types, Route};
+use openseat_types::permissions::Perm;
+
+pub mod check;
+#[cfg(test)]
+mod old_dashboard;
+
+/// What a route needs from the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// The route takes no token of its own, or does its own check.
+    Open,
+    /// An account permission: every enabled account holds these three, and
+    /// the credential's scope limits them.
+    Account(Perm),
+    /// A server permission.
+    Server(Perm),
+    /// A permission in the space the route names.
+    Space(Perm),
+    /// The owner of the space, as a person, and a scope that gives the
+    /// permission there (AC-46).
+    OwnerPerson { scope: Perm },
+    /// The owner of the space, or a server permission.
+    OwnerOrServer { space: Perm, server: Perm },
+    /// Only the dashboard's token reaches it, and the handler asks the
+    /// permission itself (`Caller::space_with`).
+    DashboardOnly,
+}
+
+/// What a token of the `dashboard` form may do at a route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dash {
+    Open,
+    Read,
+    Act,
+    Review,
+}
+
+/// A route whose need follows its target: the need of that case takes the
+/// place of the row's need once the handler knows the case.
+#[derive(Debug)]
+pub struct Case {
+    pub name: &'static str,
+    pub need: Need,
+}
+
+#[derive(Debug)]
+pub struct Row {
+    /// The name in the router's source, for the test that every mounted
+    /// route is here.
+    pub name: &'static str,
+    pub route: Route,
+    /// What every case of the route shares.
+    pub need: Need,
+    pub cases: &'static [Case],
+    /// The permissions a handler may ask with `Caller::holds` or
+    /// `Caller::holds_in`, to decide what it shows, and nothing else.
+    pub also: &'static [Perm],
+    pub dashboard: Dash,
+}
+
+impl Row {
+    /// The need of a case of this row.
+    pub fn case(&self, name: &str) -> Option<Need> {
+        self.cases.iter().find(|c| c.name == name).map(|c| c.need)
+    }
+}
+
+macro_rules! row {
+    ($route:path, $need:expr, $dash:expr) => {
+        row!($route, $need, $dash, cases: &[], also: &[])
+    };
+    ($route:path, $need:expr, $dash:expr, also: $also:expr) => {
+        row!($route, $need, $dash, cases: &[], also: $also)
+    };
+    ($route:path, $need:expr, $dash:expr, cases: $cases:expr) => {
+        row!($route, $need, $dash, cases: $cases, also: &[])
+    };
+    ($route:path, $need:expr, $dash:expr, cases: $cases:expr, also: $also:expr) => {
+        Row {
+            name: stringify!($route),
+            route: $route,
+            need: $need,
+            cases: $cases,
+            also: $also,
+            dashboard: $dash,
+        }
+    };
+}
+
+/// The one route whose read shows an administrator more, and so gives the
+/// `admin` scope to an administrator with a fresh sign-in: the node of a
+/// pod. Kept from `dashboard_table.rs` (`ReadAsAdmin`) until AC4
+/// generalises the fresh sign-in (§3).
+pub const READ_AS_ADMIN: [Route; 1] = [types::instances::LIST];
+
+/// Every route of the API, with its row.
+pub fn table() -> &'static [Row] {
+    use types::{
+        access as t_access, addresses as t_addresses, admin as t_admin, auth as t_auth,
+        bundles as t_bundles, changes as t_changes, content_types as t_types,
+        deployments as t_deployments, device as t_device, foreign_bundles as t_foreign,
+        groups as t_groups, hooks as t_hooks, hub_socket as t_hub, identities as t_identities,
+        instances as t_instances, integrations as t_integrations, interpreters as t_interpreters,
+        logs as t_logs, mail as t_mail, meta as t_meta, params as t_params, runs as t_runs,
+        schedules as t_schedules, secrets as t_secrets, sources as t_sources, spaces as t_spaces,
+        tokens as t_tokens, users as t_users, variants as t_variants, versions as t_versions,
+    };
+    &[
+        row!(t_meta::GET, Need::Open, Dash::Open),
+        row!(t_auth::TOKEN, Need::Open, Dash::Open),
+        row!(t_auth::PASSWORD, Need::Open, Dash::Open),
+        row!(t_auth::DASHBOARD_TOKEN, Need::Open, Dash::Open),
+        row!(t_auth::DASHBOARD_RENEW, Need::Open, Dash::Open),
+        row!(t_device::START, Need::Open, Dash::Open),
+        row!(t_device::TOKEN, Need::Open, Dash::Open),
+        row!(types::reviews::CREATE, Need::DashboardOnly, Dash::Act, also: &[Perm::SpaceDeploy, Perm::SpaceAccessManage]),
+        row!(types::reviews::GET, Need::DashboardOnly, Dash::Read),
+        row!(t_users::ME, Need::Account(Perm::AccountRead), Dash::Read),
+        row!(t_spaces::LIST, Need::Account(Perm::AccountRead), Dash::Read),
+        row!(
+            t_interpreters::LIST,
+            Need::Account(Perm::AccountRead),
+            Dash::Read
+        ),
+        row!(t_types::LIST, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerStatusRead]),
+        row!(
+            t_types::DETECT,
+            Need::Account(Perm::AccountRead),
+            Dash::Review
+        ),
+        row!(t_integrations::LIST, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerIntegrationsManage]),
+        row!(t_integrations::GET, Need::Account(Perm::AccountRead), Dash::Read, also: &[Perm::ServerIntegrationsManage]),
+        row!(
+            t_integrations::MY_CONNECTIONS,
+            Need::Account(Perm::AccountRead),
+            Dash::Read
+        ),
+        row!(
+            t_hub::MY_GRANTS,
+            Need::Account(Perm::AccountRead),
+            Dash::Read
+        ),
+        row!(t_mail::ME, Need::Account(Perm::AccountEdit), Dash::Review),
+        row!(
+            t_integrations::DISCONNECT_MINE,
+            Need::Account(Perm::AccountEdit),
+            Dash::Review
+        ),
+        row!(
+            t_hub::WITHDRAW_GRANT,
+            Need::Account(Perm::AccountEdit),
+            Dash::Review
+        ),
+        row!(t_spaces::CREATE, Need::Server(Perm::ServerSpacesCreate), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_spaces::GET, Need::Space(Perm::SpaceOpen), Dash::Read, also: &[Perm::SpaceLogsRead, Perm::ServerStatusRead]),
+        row!(t_variants::LIST, Need::Space(Perm::SpaceOpen), Dash::Read),
+        row!(
+            t_params::GET,
+            Need::Space(Perm::SpaceSettingsRead),
+            Dash::Read
+        ),
+        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_spaces::DELETE, Need::Space(Perm::SpaceDelete), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(
+            t_bundles::UPLOAD,
+            Need::Space(Perm::SpaceDeploy),
+            Dash::Review
+        ),
+        row!(
+            t_foreign::UPLOAD,
+            Need::Space(Perm::SpaceDeploy),
+            Dash::Review
+        ),
+        row!(
+            t_deployments::CREATE,
+            Need::Space(Perm::SpaceDeploy),
+            Dash::Review
+        ),
+        row!(
+            t_deployments::LIST,
+            Need::Space(Perm::SpaceDeploymentsRead),
+            Dash::Read
+        ),
+        row!(
+            t_deployments::GET,
+            Need::Space(Perm::SpaceDeploymentsRead),
+            Dash::Read
+        ),
+        row!(
+            t_deployments::CANCEL,
+            Need::Space(Perm::SpaceDeploy),
+            Dash::Act
+        ),
+        row!(
+            t_deployments::LOG,
+            Need::Space(Perm::SpaceLogsRead),
+            Dash::Read
+        ),
+        row!(
+            t_versions::LIST,
+            Need::Space(Perm::SpaceDeploymentsRead),
+            Dash::Read
+        ),
+        row!(
+            t_versions::ACTIVATE,
+            Need::Space(Perm::SpaceDeploy),
+            Dash::Review
+        ),
+        row!(
+            t_changes::GET,
+            Need::Space(Perm::SpaceDeploymentsRead),
+            Dash::Read
+        ),
+        row!(t_runs::CREATE, Need::Space(Perm::SpaceRunsStart), Dash::Act),
+        row!(t_runs::LIST, Need::Space(Perm::SpaceRunsRead), Dash::Read, also: &[Perm::SpaceOutputsRead]),
+        row!(t_runs::GET, Need::Space(Perm::SpaceRunsRead), Dash::Read, also: &[Perm::SpaceOutputsRead]),
+        row!(t_runs::LOG, Need::Space(Perm::SpaceRunsRead), Dash::Read, also: &[Perm::SpaceOutputsRead]),
+        row!(
+            t_runs::OUTPUTS,
+            Need::Space(Perm::SpaceOutputsRead),
+            Dash::Read
+        ),
+        row!(
+            t_schedules::GET,
+            Need::Space(Perm::SpaceSettingsRead),
+            Dash::Read
+        ),
+        row!(
+            t_schedules::PUT,
+            Need::Space(Perm::SpaceScheduleEdit),
+            Dash::Review
+        ),
+        row!(
+            t_schedules::DELETE,
+            Need::Space(Perm::SpaceScheduleEdit),
+            Dash::Review
+        ),
+        row!(
+            t_schedules::PAUSE,
+            Need::Space(Perm::SpaceScheduleEdit),
+            Dash::Act
+        ),
+        row!(
+            t_schedules::RESUME,
+            Need::Space(Perm::SpaceScheduleEdit),
+            Dash::Act
+        ),
+        row!(t_instances::LIST, Need::Space(Perm::SpaceLogsRead), Dash::Read, also: &[Perm::ServerStatusRead]),
+        row!(
+            t_instances::RESTART,
+            Need::Space(Perm::SpaceDeploy),
+            Dash::Review
+        ),
+        row!(t_logs::LOGS, Need::Space(Perm::SpaceLogsRead), Dash::Read),
+        row!(t_logs::EVENTS, Need::Space(Perm::SpaceLogsRead), Dash::Read),
+        row!(
+            t_access::GET,
+            Need::Space(Perm::SpaceAccessRead),
+            Dash::Read
+        ),
+        row!(
+            t_access::PUT,
+            Need::Space(Perm::SpaceAccessManage),
+            Dash::Review
+        ),
+        row!(
+            t_addresses::LIST,
+            Need::Space(Perm::SpaceAccessRead),
+            Dash::Read
+        ),
+        row!(t_addresses::ADD, Need::Space(Perm::SpaceAddressesManage), Dash::Review, also: &[Perm::ServerDomainsAttach]),
+        row!(
+            t_addresses::REMOVE,
+            Need::Space(Perm::SpaceAddressesManage),
+            Dash::Review
+        ),
+        row!(
+            t_addresses::SET_PRIMARY,
+            Need::Space(Perm::SpaceAddressesManage),
+            Dash::Review
+        ),
+        row!(
+            t_sources::GET,
+            Need::Space(Perm::SpaceSettingsRead),
+            Dash::Read
+        ),
+        row!(t_sources::PUT, Need::Space(Perm::SpaceDeploy), Dash::Review),
+        row!(
+            t_sources::DELETE,
+            Need::Space(Perm::SpaceDeploy),
+            Dash::Review
+        ),
+        row!(
+            t_sources::UNFOLLOW,
+            Need::Space(Perm::SpaceDeploy),
+            Dash::Review
+        ),
+        row!(
+            t_secrets::LIST,
+            Need::Space(Perm::SpaceSettingsRead),
+            Dash::Read
+        ),
+        row!(
+            t_secrets::PUT,
+            Need::Space(Perm::SpaceSecretsEdit),
+            Dash::Review
+        ),
+        row!(
+            t_secrets::DELETE,
+            Need::Space(Perm::SpaceSecretsEdit),
+            Dash::Review
+        ),
+        row!(
+            t_secrets::BATCH,
+            Need::Space(Perm::SpaceSecretsEdit),
+            Dash::Review
+        ),
+        row!(
+            t_mail::GET,
+            Need::Space(Perm::SpaceSettingsRead),
+            Dash::Read
+        ),
+        row!(
+            t_mail::PUT,
+            Need::Space(Perm::SpaceNotificationsManage),
+            Dash::Review
+        ),
+        row!(
+            t_hooks::NOTIFY_GET,
+            Need::Space(Perm::SpaceSettingsRead),
+            Dash::Read
+        ),
+        row!(
+            t_hooks::NOTIFY_PUT,
+            Need::Space(Perm::SpaceNotificationsManage),
+            Dash::Review
+        ),
+        row!(
+            t_hooks::NOTIFY_ROTATE,
+            Need::Space(Perm::SpaceNotificationsManage),
+            Dash::Review
+        ),
+        row!(
+            t_hooks::NOTIFY_TEST,
+            Need::Space(Perm::SpaceNotificationsManage),
+            Dash::Review
+        ),
+        row!(
+            t_hooks::NOTIFY_DELETE,
+            Need::Space(Perm::SpaceNotificationsManage),
+            Dash::Review
+        ),
+        row!(
+            t_hub::LIST_ATTACHMENTS,
+            Need::Space(Perm::SpaceSettingsRead),
+            Dash::Read
+        ),
+        row!(
+            t_users::LIST,
+            Need::Server(Perm::ServerUsersRead),
+            Dash::Read
+        ),
+        row!(
+            t_users::GET,
+            Need::Server(Perm::ServerUsersRead),
+            Dash::Read
+        ),
+        row!(
+            t_users::CREATE,
+            Need::Server(Perm::ServerUsersManage),
+            Dash::Review
+        ),
+        row!(
+            t_users::UPDATE,
+            Need::Server(Perm::ServerUsersManage),
+            Dash::Review
+        ),
+        row!(
+            t_users::DELETE,
+            Need::Server(Perm::ServerUsersManage),
+            Dash::Review
+        ),
+        row!(
+            t_identities::LIST,
+            Need::Server(Perm::ServerUsersRead),
+            Dash::Read
+        ),
+        row!(
+            t_identities::CREATE,
+            Need::Server(Perm::ServerUsersManage),
+            Dash::Review
+        ),
+        row!(
+            t_identities::DELETE,
+            Need::Server(Perm::ServerUsersManage),
+            Dash::Review
+        ),
+        row!(
+            t_groups::LIST,
+            Need::Server(Perm::ServerGroupsRead),
+            Dash::Read
+        ),
+        row!(
+            t_groups::GET,
+            Need::Server(Perm::ServerGroupsRead),
+            Dash::Read
+        ),
+        row!(
+            t_groups::CREATE,
+            Need::Server(Perm::ServerGroupsManage),
+            Dash::Review
+        ),
+        row!(
+            t_groups::PUT,
+            Need::Server(Perm::ServerGroupsManage),
+            Dash::Review
+        ),
+        row!(
+            t_groups::DELETE,
+            Need::Server(Perm::ServerGroupsManage),
+            Dash::Review
+        ),
+        row!(
+            t_integrations::CREATE,
+            Need::Server(Perm::ServerIntegrationsManage),
+            Dash::Review
+        ),
+        row!(
+            t_integrations::UPDATE,
+            Need::Server(Perm::ServerIntegrationsManage),
+            Dash::Review
+        ),
+        row!(
+            t_integrations::DELETE,
+            Need::Server(Perm::ServerIntegrationsManage),
+            Dash::Review
+        ),
+        row!(
+            t_integrations::DISCONNECT_USER,
+            Need::Server(Perm::ServerIntegrationsManage),
+            Dash::Review
+        ),
+        row!(
+            t_admin::STATUS,
+            Need::Server(Perm::ServerStatusRead),
+            Dash::Read
+        ),
+        row!(
+            types::backends::LIST,
+            Need::Server(Perm::ServerStatusRead),
+            Dash::Read
+        ),
+        row!(
+            types::backends::SET_STATE,
+            Need::Server(Perm::ServerBackendsManage),
+            Dash::Review
+        ),
+        row!(
+            types::rebuilds::CREATE,
+            Need::Server(Perm::ServerRebuildsManage),
+            Dash::Review
+        ),
+        row!(
+            types::rebuilds::GET,
+            Need::Server(Perm::ServerStatusRead),
+            Dash::Read
+        ),
+        row!(
+            types::rebuilds::CANCEL,
+            Need::Server(Perm::ServerRebuildsManage),
+            Dash::Review
+        ),
+        row!(
+            types::nodes::LIST,
+            Need::Server(Perm::ServerStatusRead),
+            Dash::Read
+        ),
+        row!(
+            types::nodes::CONFIRMATION,
+            Need::Server(Perm::ServerStatusRead),
+            Dash::Read
+        ),
+        row!(
+            types::nodes::CONFIRM,
+            Need::Server(Perm::ServerNodesManage),
+            Dash::Review
+        ),
+        row!(
+            types::nodes::DRAIN,
+            Need::Server(Perm::ServerNodesManage),
+            Dash::Review
+        ),
+        row!(
+            types::images::LIST,
+            Need::Server(Perm::ServerStatusRead),
+            Dash::Read
+        ),
+        row!(
+            t_logs::HUB_EVENTS,
+            Need::Server(Perm::ServerEventsRead),
+            Dash::Read
+        ),
+        row!(
+            t_mail::TEST,
+            Need::Server(Perm::ServerMailTest),
+            Dash::Review
+        ),
+        row!(
+            t_types::CHECK,
+            Need::Server(Perm::ServerContentTypesManage),
+            Dash::Review
+        ),
+        row!(
+            t_types::RELOAD,
+            Need::Server(Perm::ServerContentTypesManage),
+            Dash::Review
+        ),
+        row!(t_tokens::LIST, Need::Account(Perm::AccountTokens), Dash::Read, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
+        row!(t_tokens::CREATE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
+        row!(t_tokens::DELETE, Need::Account(Perm::AccountTokens), Dash::Review, cases: &[Case { name: "another account's", need: Need::Server(Perm::ServerTokensManage) }]),
+        row!(t_hub::ATTACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case { name: "personal", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }, Case { name: "service", need: Need::Server(Perm::ServerIntegrationsManage) }]),
+        row!(t_hub::DETACH, Need::OwnerPerson { scope: Perm::SpaceDeploy }, Dash::Review, cases: &[Case { name: "personal", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }, Case { name: "service", need: Need::OwnerOrServer { space: Perm::SpaceDeploy, server: Perm::ServerIntegrationsManage } }]),
+        row!(
+            t_hub::APPROVE,
+            Need::OwnerPerson {
+                scope: Perm::SpaceDeploy
+            },
+            Dash::Review
+        ),
+        row!(t_runs::CANCEL, Need::Space(Perm::SpaceOpen), Dash::Act, cases: &[Case { name: "a deployment's run", need: Need::Space(Perm::SpaceDeploy) }, Case { name: "another run", need: Need::Space(Perm::SpaceRunsStart) }]),
+    ]
+}
+
+/// The row for a request: its method and the template of the route that
+/// matched.
+pub fn row_of(method: &str, template: &str) -> Option<&'static Row> {
+    table()
+        .iter()
+        .find(|r| r.route.method.as_str() == method && r.route.path == template)
+}
+
+/// The row of a route. Every route has one: the tests see to it.
+pub fn row_for(route: &Route) -> &'static Row {
+    row_of(route.method.as_str(), route.path).expect("every route has a row in the route table")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::old_dashboard::{self, Rule};
+    use super::*;
+    use crate::api::oracle::{self, New};
+    use crate::api::route_scan::{mounted, normal};
+    use openseat_types::api::Method;
+    use openseat_types::api::tokens::Needed;
+    use openseat_types::permissions::Class;
+    use std::collections::BTreeSet;
+
+    /// Every need of a row: the needs of its cases, or its own need for a
+    /// row with none. The need of a row with cases is only what they share.
+    fn needs(row: &Row) -> Vec<Need> {
+        if row.cases.is_empty() {
+            vec![row.need]
+        } else {
+            row.cases.iter().map(|c| c.need).collect()
+        }
+    }
+
+    fn perms_of(need: Need) -> Vec<Perm> {
+        match need {
+            Need::Open | Need::DashboardOnly => vec![],
+            Need::Account(p) | Need::Server(p) | Need::Space(p) => vec![p],
+            Need::OwnerPerson { scope } => vec![scope],
+            Need::OwnerOrServer { space, server } => vec![space, server],
+        }
+    }
+
+    #[test]
+    fn every_mounted_route_has_one_row_and_every_row_a_route() {
+        let listed: BTreeSet<String> = table().iter().map(|r| normal(r.name)).collect();
+        let mounted = mounted();
+        assert!(
+            mounted.len() > 80,
+            "the scan found {} routes",
+            mounted.len()
+        );
+        // The two routes of the dashboard's token are mounted by the
+        // dashboard's own module.
+        let open_but_not_mounted = ["t_auth::DASHBOARD_TOKEN", "t_auth::DASHBOARD_RENEW"];
+        let missing: Vec<_> = mounted.difference(&listed).collect();
+        assert!(
+            missing.is_empty(),
+            "routes of the router that the route table does not list (give each a row in \
+             api/route_table.rs): {missing:?}"
+        );
+        let unknown: Vec<_> = listed
+            .difference(&mounted)
+            .filter(|n| !open_but_not_mounted.contains(&n.as_str()))
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "rows of the table for routes the router does not mount: {unknown:?}"
+        );
+        let mut seen = BTreeSet::new();
+        for r in table() {
+            assert!(
+                seen.insert((r.route.method.as_str(), r.route.path)),
+                "{} {} has two rows",
+                r.route.method,
+                r.route.path
+            );
+        }
+    }
+
+    #[test]
+    fn every_read_row_and_every_row_of_a_read_permission_is_a_get() {
+        for row in table() {
+            let reads = row.dashboard == Dash::Read
+                || needs(row)
+                    .into_iter()
+                    .flat_map(perms_of)
+                    .any(|p| p.class() == Class::Read);
+            // The one exception: a POST that reads the files it is sent and
+            // stores nothing.
+            if row.route == types::content_types::DETECT {
+                assert_eq!(row.route.method, Method::Post);
+                continue;
+            }
+            if reads {
+                assert_eq!(
+                    row.route.method,
+                    Method::Get,
+                    "{} {} reads, and is not a GET",
+                    row.route.method,
+                    row.route.path
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_act_set_is_the_five_actions_and_a_review() {
+        let allowed: BTreeSet<_> = table()
+            .iter()
+            .filter(|r| r.dashboard == Dash::Act)
+            .map(|r| (r.route.method.as_str(), r.route.path))
+            .collect();
+        assert_eq!(
+            allowed,
+            BTreeSet::from([
+                ("POST", "/api/v1/spaces/{name}/runs"),
+                ("POST", "/api/v1/runs/{id}/cancel"),
+                ("POST", "/api/v1/deployments/{id}/cancel"),
+                ("POST", "/api/v1/spaces/{name}/schedule/pause"),
+                ("POST", "/api/v1/spaces/{name}/schedule/resume"),
+                // Prepares a review: changes nothing.
+                ("POST", "/api/v1/reviews"),
+            ])
+        );
+    }
+
+    fn runs_start(row: &Row) -> bool {
+        needs(row).contains(&Need::Space(Perm::SpaceRunsStart))
+    }
+
+    #[test]
+    fn the_dashboard_column_is_the_old_table() {
+        assert_eq!(old_dashboard::table().len(), table().len());
+        for e in old_dashboard::table() {
+            let row = row_for(&e.route);
+            let want = match e.rule {
+                Rule::Open => Dash::Open,
+                Rule::Read | Rule::ReadAsAdmin | Rule::AdminRead => Dash::Read,
+                Rule::Allow(_) => Dash::Act,
+                Rule::Refuse => Dash::Review,
+            };
+            assert_eq!(row.dashboard, want, "{}", e.name);
+            assert_eq!(
+                e.rule == Rule::AdminRead,
+                row.dashboard == Dash::Read && matches!(row.need, Need::Server(_)),
+                "{}",
+                e.name
+            );
+            assert_eq!(
+                e.rule == Rule::ReadAsAdmin,
+                READ_AS_ADMIN.contains(&e.route),
+                "{}",
+                e.name
+            );
+            assert_eq!(
+                e.rule == Rule::Allow(Needed::Run),
+                row.dashboard == Dash::Act && runs_start(row),
+                "{}",
+                e.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_cases_are_those_of_the_oracle() {
+        let with_cases: BTreeSet<String> = table()
+            .iter()
+            .filter(|r| !r.cases.is_empty())
+            .map(|r| normal(r.name))
+            .collect();
+        assert_eq!(
+            with_cases,
+            BTreeSet::from(
+                [
+                    "t_tokens::LIST",
+                    "t_tokens::CREATE",
+                    "t_tokens::DELETE",
+                    "t_hub::ATTACH",
+                    "t_hub::DETACH",
+                    "t_runs::CANCEL",
+                ]
+                .map(String::from)
+            )
+        );
+        let oracle_rows = oracle::rows();
+        for row in table().iter().filter(|r| !r.cases.is_empty()) {
+            for case in row.cases {
+                let found = oracle_rows
+                    .iter()
+                    .find(|o| o.route == row.route && o.case == case.name)
+                    .unwrap_or_else(|| panic!("{} has no case {}", row.name, case.name));
+                let same = match (found.new, case.need) {
+                    (New::Account(a), Need::Account(b))
+                    | (New::Server(a), Need::Server(b))
+                    | (New::ServerInSpace(a), Need::Server(b))
+                    | (New::Space(a), Need::Space(b)) => a == b,
+                    (New::OwnerPerson(a), Need::OwnerPerson { scope }) => a == scope,
+                    (New::OwnerOrServerInSpace(a, b), Need::OwnerOrServer { space, server }) => {
+                        a == space && b == server
+                    }
+                    _ => false,
+                };
+                assert!(same, "{} [{}]", row.name, case.name);
+            }
+        }
+    }
+
+    #[test]
+    fn also_names_only_what_a_handler_shows() {
+        use Perm::*;
+        let want: &[(Route, &[Perm])] = &[
+            (types::spaces::GET, &[SpaceLogsRead, ServerStatusRead]),
+            (types::spaces::CREATE, &[ServerStatusRead]),
+            (types::spaces::UPDATE, &[ServerStatusRead]),
+            (types::spaces::DELETE, &[ServerStatusRead]),
+            (types::instances::LIST, &[ServerStatusRead]),
+            (types::content_types::LIST, &[ServerStatusRead]),
+            (types::integrations::LIST, &[ServerIntegrationsManage]),
+            (types::integrations::GET, &[ServerIntegrationsManage]),
+            (types::addresses::ADD, &[ServerDomainsAttach]),
+            (types::runs::LIST, &[SpaceOutputsRead]),
+            (types::runs::GET, &[SpaceOutputsRead]),
+            (types::runs::LOG, &[SpaceOutputsRead]),
+            (types::reviews::CREATE, &[SpaceDeploy, SpaceAccessManage]),
+        ];
+        let with_also: Vec<_> = table().iter().filter(|r| !r.also.is_empty()).collect();
+        assert_eq!(with_also.len(), want.len());
+        for (route, also) in want {
+            assert_eq!(row_for(route).also, *also, "{}", route.path);
+        }
+    }
+}
