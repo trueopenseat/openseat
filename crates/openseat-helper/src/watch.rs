@@ -1,0 +1,465 @@
+//! `openseat-helper watch-disk BYTES DIRECTORY... -- COMMAND [ARGUMENT]...`:
+//! runs a command of a Rust build and stops it when the directories it
+//! writes to (the build's scratch directory and the environment) hold more
+//! than the limit together (`builds.rust.disk`), or when the disk they are
+//! on is nearly full.
+//!
+//! It runs inside the build's unit, as the build's user. The command runs
+//! in a process group of its own, which is ended when it is stopped. A
+//! command that starts a process of its own group, or one that leaves one
+//! behind, is not reached by this: on `systemd` the unit's stop ends every
+//! process of the unit's control group. The measure is a soft limit: the
+//! size is taken every 15 seconds, so a build may pass the limit a little
+//! before it is stopped. A directory the build's user cannot read counts as
+//! over the limit, because what it holds cannot be measured. The free-space
+//! check ([`reserve_for`]: 1 GiB or 5 % of the disk, whichever is smaller)
+//! also catches files that were deleted and are still open.
+
+use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+pub use openseat_types::helper_protocol::DISK_LIMIT_STATUS;
+
+/// How often the scratch directory is measured.
+pub const INTERVAL: Duration = Duration::from_secs(15);
+
+/// The status when the command could not be run.
+const NOT_RUN: u8 = 126;
+
+/// The most free space the check asks for: one GiB.
+pub const MAX_RESERVE: u64 = 1 << 30;
+
+/// The free space below which a build is stopped: 1 GiB or 5 % of the
+/// disk, whichever is smaller.
+pub fn reserve_for(total: u64) -> u64 {
+    MAX_RESERVE.min(total / 20)
+}
+
+/// The free bytes and the total of the disk `dir` is on.
+#[allow(clippy::useless_conversion)] // the field is not a `u64` on every platform
+fn disk_of(dir: &Path) -> Option<(u64, u64)> {
+    let stat = rustix::fs::statvfs(dir).ok()?;
+    let unit = u64::from(stat.f_frsize);
+    Some((
+        stat.f_bavail.saturating_mul(unit),
+        stat.f_blocks.saturating_mul(unit),
+    ))
+}
+
+/// Whether any disk the directories are on has less than `reserve` bytes
+/// free. A disk is looked at once, whatever number of directories is on it.
+fn low_on_space(dirs: &[PathBuf], reserve: u64) -> bool {
+    let mut seen = Vec::new();
+    for dir in dirs {
+        let Ok(meta) = std::fs::metadata(dir) else {
+            continue;
+        };
+        if seen.contains(&meta.dev()) {
+            continue;
+        }
+        seen.push(meta.dev());
+        if disk_of(dir).is_some_and(|(free, _)| free < reserve) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The reserve for the disk `dir` is on.
+pub fn default_reserve(dir: &Path) -> u64 {
+    disk_of(dir).map_or(MAX_RESERVE, |(_, total)| reserve_for(total))
+}
+
+/// The size of every file beneath `dir`, in bytes on the disk
+/// (`st_blocks * 512`). Links are not followed, and nothing on another
+/// file system is counted. The tree is walked by directory handle, so the
+/// length of a path never matters and a directory swapped for a link
+/// meanwhile is not followed. Every error but a name that is gone means the
+/// size cannot be known, and counts as `u64::MAX`, over any limit. A
+/// directory of the build's user without the modes to read it is given
+/// them (`u+rwx`) through its handle, as a dependency's own build may need
+/// its files again.
+pub fn measure_tree(dir: &Path) -> u64 {
+    use rustix::fs::CWD;
+    let me = rustix::process::geteuid().as_raw();
+    let root = match open_directory(CWD, dir.as_os_str(), me) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => return 0,
+        Err(()) => return u64::MAX,
+    };
+    let Ok(stat) = rustix::fs::fstat(&root) else {
+        return u64::MAX;
+    };
+    let mut total = 0u64;
+    match walk(root, stat.st_dev, me, &mut total) {
+        Ok(()) => total,
+        Err(()) => u64::MAX,
+    }
+}
+
+/// Opens a directory by name without following a link. `Ok(None)`: it is
+/// gone. `Err`: it cannot be opened, even after its own owner's modes were
+/// widened.
+fn open_directory(
+    parent: impl rustix::fd::AsFd,
+    name: &std::ffi::OsStr,
+    me: u32,
+) -> Result<Option<rustix::fd::OwnedFd>, ()> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use rustix::io::Errno;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(&parent, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::ACCESS) => {
+            // Its owner may widen it: look at it without reading it.
+            let path_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let held = openat(&parent, name, path_flags, Mode::empty()).map_err(|_| ())?;
+            let stat = rustix::fs::fstat(&held).map_err(|_| ())?;
+            if stat.st_uid != me {
+                return Err(());
+            }
+            let through = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&held));
+            let mode = Mode::from_raw_mode(stat.st_mode & 0o7777) | Mode::RWXU;
+            rustix::fs::chmodat(
+                rustix::fs::CWD,
+                through.as_str(),
+                mode,
+                rustix::fs::AtFlags::empty(),
+            )
+            .map_err(|_| ())?;
+            openat(&parent, name, flags, Mode::empty())
+                .map(Some)
+                .map_err(|_| ())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+/// Adds the size of everything beneath the open directory `fd`.
+fn walk(fd: rustix::fd::OwnedFd, device: u64, me: u32, total: &mut u64) -> Result<(), ()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, fchmod, fstat, statat};
+    use rustix::io::Errno;
+    let stat = fstat(&fd).map_err(|_| ())?;
+    if stat.st_uid == me && stat.st_mode & 0o700 != 0o700 {
+        let widened = Mode::from_raw_mode(stat.st_mode & 0o7777) | Mode::RWXU;
+        fchmod(&fd, widened).map_err(|_| ())?;
+    }
+    // The names first, so that one descriptor per level stays open.
+    let mut names = Vec::new();
+    {
+        let mut dir = Dir::read_from(&fd).map_err(|_| ())?;
+        while let Some(entry) = dir.read() {
+            let entry = entry.map_err(|_| ())?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(std::ffi::OsString::from(
+                    <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name),
+                ));
+            }
+        }
+    }
+    for name in names {
+        let stat = match statat(&fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(_) => return Err(()),
+        };
+        if stat.st_dev != device {
+            continue;
+        }
+        *total = total.saturating_add(
+            u64::try_from(stat.st_blocks)
+                .unwrap_or(0)
+                .saturating_mul(512),
+        );
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+            && let Some(child) = open_directory(&fd, name.as_os_str(), me)?
+        {
+            walk(child, device, me, total)?;
+        }
+    }
+    Ok(())
+}
+
+/// The limit as the message says it, in GiB.
+fn gib(bytes: u64) -> String {
+    const GIB: u64 = 1 << 30;
+    if bytes.is_multiple_of(GIB) {
+        (bytes / GIB).to_string()
+    } else {
+        format!("{:.1}", bytes as f64 / GIB as f64)
+    }
+}
+
+/// Runs `argv`, measuring `dirs` together every `interval`. Returns the
+/// status to end with: the command's own (a signal is `128 + n`), `126`
+/// when it could not be run, and [`DISK_LIMIT_STATUS`] when it was stopped
+/// for writing more than `limit` bytes, or because the disk of the first
+/// directory had less than `reserve` bytes free.
+pub fn watch_disk(
+    dirs: &[PathBuf],
+    limit: u64,
+    reserve: u64,
+    interval: Duration,
+    argv: &[OsString],
+) -> u8 {
+    let measure = || {
+        dirs.iter()
+            .fold(0u64, |sum, dir| sum.saturating_add(measure_tree(dir)))
+    };
+    let Some((program, arguments)) = argv.split_first() else {
+        eprintln!("openseat-helper: `watch-disk` needs a command");
+        return 2;
+    };
+    let mut child = match Command::new(program)
+        .args(arguments)
+        .process_group(0)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!(
+                "openseat-helper: cannot run `{}`: {e}",
+                Path::new(program).display()
+            );
+            return NOT_RUN;
+        }
+    };
+    let group = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw);
+    let mut peak = 0u64;
+    let mut next = Instant::now() + interval;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                break status
+                    .code()
+                    .map(|c| u8::try_from(c & 0xff).unwrap_or(1))
+                    .or_else(|| {
+                        status
+                            .signal()
+                            .map(|n| u8::try_from(128 + n).unwrap_or(255))
+                    })
+                    .unwrap_or(1);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("openseat-helper: cannot wait for the command: {e}");
+                break 1;
+            }
+        }
+        if Instant::now() >= next {
+            next = Instant::now() + interval;
+            let size = measure();
+            peak = peak.max(size);
+            let full = low_on_space(dirs, reserve);
+            if size > limit || full {
+                if full {
+                    eprintln!(
+                        "openseat: the disk has less than {} MiB free; the build is stopped",
+                        reserve >> 20
+                    );
+                } else if size == u64::MAX {
+                    eprintln!(
+                        "openseat: a directory of the build cannot be read, so its size is \
+                         not known; the build is stopped"
+                    );
+                } else {
+                    eprintln!(
+                        "openseat: the build wrote more than {} GiB (builds.rust.disk); it is \
+                         stopped",
+                        gib(limit)
+                    );
+                }
+                if let Some(pid) = group {
+                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                eprintln!("openseat: peak scratch {peak}");
+                return DISK_LIMIT_STATUS;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10).min(interval));
+    };
+    peak = peak.max(measure());
+    eprintln!("openseat: peak scratch {peak}");
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str, dirs: &[&Path]) -> Vec<OsString> {
+        let mut argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), script.into()];
+        argv.extend(dirs.iter().map(|d| d.as_os_str().to_owned()));
+        argv
+    }
+
+    fn paths(dirs: &[&Path]) -> Vec<PathBuf> {
+        dirs.iter().map(|d| d.to_path_buf()).collect()
+    }
+
+    const STEP: Duration = Duration::from_millis(50);
+
+    #[test]
+    fn a_command_that_writes_past_the_limit_is_stopped_with_the_disk_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "head -c 4000000 /dev/zero > \"$0/big\"; sleep 5";
+        let started = Instant::now();
+        let status = watch_disk(
+            &paths(&[dir.path()]),
+            1 << 20,
+            0,
+            STEP,
+            &sh(script, &[dir.path()]),
+        );
+        assert_eq!(status, DISK_LIMIT_STATUS);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Within the limit, the command's own status.
+        let dir = tempfile::tempdir().unwrap();
+        let run = |script: &str| {
+            watch_disk(
+                &paths(&[dir.path()]),
+                16 << 20,
+                0,
+                STEP,
+                &sh(script, &[dir.path()]),
+            )
+        };
+        assert_eq!(run("head -c 4000000 /dev/zero > \"$0/big\"; sleep 0.2"), 0);
+        assert_eq!(run("exit 7"), 7);
+        assert_eq!(run("kill -TERM $$"), 128 + 15);
+        let missing = ["/nonexistent/program".into()];
+        assert_eq!(
+            watch_disk(&paths(&[dir.path()]), 1, 0, STEP, &missing),
+            NOT_RUN
+        );
+    }
+
+    #[test]
+    fn a_file_written_under_the_environment_is_counted_with_the_scratch() {
+        let scratch = tempfile::tempdir().unwrap();
+        let env = tempfile::tempdir().unwrap();
+        // 3 MB in each: under 4 MB alone, over it together.
+        let script = "head -c 3000000 /dev/zero > \"$0/a\"; head -c 3000000 /dev/zero > \"$1/b\"; \
+                      sleep 5";
+        let status = watch_disk(
+            &paths(&[scratch.path(), env.path()]),
+            4_000_000,
+            0,
+            STEP,
+            &sh(script, &[scratch.path(), env.path()]),
+        );
+        assert_eq!(status, DISK_LIMIT_STATUS);
+        // Only the environment is written, and it is over the limit alone.
+        let status = watch_disk(
+            &paths(&[scratch.path(), env.path()]),
+            2_000_000,
+            0,
+            STEP,
+            &sh(
+                "head -c 4000000 /dev/zero > \"$1/c\"; sleep 5",
+                &[scratch.path(), env.path()],
+            ),
+        );
+        assert_eq!(status, DISK_LIMIT_STATUS);
+    }
+
+    #[test]
+    fn a_directory_with_odd_modes_of_the_build_user_is_widened_and_measured() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let odd = dir.path().join("odd");
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("a"), vec![1u8; 100_000]).unwrap();
+        std::fs::set_permissions(&odd, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let size = measure_tree(dir.path());
+        assert!((100_000..300_000).contains(&size), "{size}");
+        assert_eq!(
+            std::fs::metadata(&odd).unwrap().permissions().mode() & 0o700,
+            0o700
+        );
+    }
+
+    #[test]
+    fn a_tree_deeper_than_the_longest_path_is_measured_and_stopped() {
+        use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+        let dir = tempfile::tempdir().unwrap();
+        let mut fd = openat(
+            CWD,
+            dir.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let name = "d".repeat(200);
+        for _ in 0..25 {
+            mkdirat(&fd, name.as_str(), Mode::from_raw_mode(0o755)).unwrap();
+            fd = openat(
+                &fd,
+                name.as_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .unwrap();
+        }
+        let file = openat(
+            &fd,
+            "big",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut std::fs::File::from(file), &vec![1u8; 4_000_000]).unwrap();
+        let size = measure_tree(dir.path());
+        assert!((4_000_000..5_000_000).contains(&size), "{size}");
+        let started = Instant::now();
+        let status = watch_disk(
+            &paths(&[dir.path()]),
+            1 << 20,
+            0,
+            STEP,
+            &sh("sleep 5", &[dir.path()]),
+        );
+        assert_eq!(status, DISK_LIMIT_STATUS);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_disk_nearly_full_stops_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        // A reserve no disk has free.
+        let status = watch_disk(
+            &paths(&[dir.path()]),
+            u64::MAX - 1,
+            u64::MAX,
+            STEP,
+            &sh("sleep 5", &[dir.path()]),
+        );
+        assert_eq!(status, DISK_LIMIT_STATUS);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(reserve_for(100 << 30), 1 << 30);
+        assert_eq!(reserve_for(10 << 30), (10 << 30) / 20);
+        assert!(default_reserve(dir.path()) > 0);
+    }
+
+    #[test]
+    fn the_measure_counts_blocks_and_not_links() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), vec![1u8; 100_000]).unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/b"), vec![1u8; 100_000]).unwrap();
+        std::os::unix::fs::symlink("/usr", dir.path().join("link")).unwrap();
+        let size = measure_tree(dir.path());
+        assert!((200_000..400_000).contains(&size), "{size}");
+    }
+}

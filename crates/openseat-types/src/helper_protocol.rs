@@ -36,8 +36,14 @@ use std::path::{Component, Path, PathBuf};
 /// `space_data_empty`, `hand_over_space` and `take_space` (stage 4, C78).
 /// Version 5 added `probe_shared`, the trial as root on the data
 /// directory (stage 5, piece 5.2b1). Version 6 added `set_deadline`
-/// (stage 5, piece 5.2d2, C91).
-pub const PROTOCOL_VERSION: u32 = 6;
+/// (stage 5, piece 5.2d2, C91). Version 7 added the procedure `rust_cargo`
+/// with its phases, and instances and runs whose environment has no
+/// interpreter (Rust design, RS-10).
+pub const PROTOCOL_VERSION: u32 = 7;
+
+/// The version that added the procedure `rust_cargo`, and instances and
+/// runs without an interpreter.
+pub const RUST_PROTOCOL_VERSION: u32 = 7;
 
 /// The version that added `start_resolve`.
 pub const RESOLVE_PROTOCOL_VERSION: u32 = 3;
@@ -102,6 +108,123 @@ pub enum Procedure {
     PythonUvLock,
     PythonPylock,
     RRenv,
+    /// A Rust build in two phases (version 7): `RustStart` says which.
+    RustCargo,
+}
+
+/// The two phases of a Rust build, each a unit of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RustPhase {
+    /// `cargo fetch`, with the build's proxy.
+    Fetch,
+    /// `cargo build --frozen`, with no network.
+    Compile,
+}
+
+/// What a Rust build needs besides the common parts of `start_build`
+/// (version 7). The helper holds the commands and checks each text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustStart {
+    pub phase: RustPhase,
+    /// The toolchain's directory: `toolchain_root` of the interpreter.
+    pub toolchain_dir: PathBuf,
+    /// The host's target triple, such as `x86_64-unknown-linux-gnu`.
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    pub bin: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    pub default_features: bool,
+    pub profile: String,
+}
+
+/// The directory a toolchain is shown as: the directory above `bin` for a
+/// `cargo` in a `bin` directory, else the directory of the `cargo`: for
+/// `/opt/rust/1.97.0/bin/cargo`, `/opt/rust/1.97.0`; for `/usr/bin/cargo`,
+/// `/usr`.
+pub fn toolchain_root(cargo: &Path) -> PathBuf {
+    let dir = cargo.parent().unwrap_or(Path::new("/"));
+    if dir.file_name().is_some_and(|n| n == "bin") {
+        dir.parent().unwrap_or(dir).to_path_buf()
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+/// The status a `watch-disk` ends with when the build wrote more than its
+/// limit. It lies below [`BUILD_STEP_STATUS_BASE`], so that it is never a
+/// step's own.
+pub const DISK_LIMIT_STATUS: u8 = 89;
+
+/// The most features a Rust selection may name.
+pub const MAX_RUST_FEATURES: usize = 64;
+
+/// Why `dir` cannot be shown to a Rust build as its toolchain, or `None`.
+/// A short path such as `/bin` would show the build the host's whole root
+/// (the rule of the Python interpreter's root, which the helper keeps too),
+/// and the Hub's own directories are never a toolchain. `avoid` lists them.
+pub fn toolchain_dir_refused(dir: &Path, avoid: &[&Path]) -> Option<String> {
+    if dir != Path::new("/usr") && dir.components().count() < 3 {
+        return Some(
+            "the toolchain's directory is too near the root of the host; install it beneath \
+             a directory of its own, such as `/opt/rust/1.97.0`"
+                .to_owned(),
+        );
+    }
+    avoid
+        .iter()
+        .any(|hub| dir.starts_with(hub) || hub.starts_with(dir))
+        .then(|| "the toolchain's directory holds or lies inside the Hub's own".to_owned())
+}
+
+/// The checks of a [`RustStart`] that need no look at the disk. `avoid`
+/// names the Hub's own directories (the data and runtime directories), which
+/// the toolchain may neither hold nor lie inside; the helper's unit builder
+/// has no layout and passes none, because `validate` has checked the request.
+pub fn check_rust_start(
+    start: &RustStart,
+    interpreter: &Path,
+    avoid: &[&Path],
+) -> Result<(), String> {
+    if start.toolchain_dir != toolchain_root(interpreter) {
+        return Err("the toolchain directory is not the directory of the interpreter".to_owned());
+    }
+    if let Some(why) = toolchain_dir_refused(&start.toolchain_dir, avoid) {
+        return Err(why);
+    }
+    let host = &start.host;
+    if host.is_empty()
+        || host.len() > 64
+        || host.starts_with('-')
+        || host == ".."
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+    {
+        return Err(
+            "the host target is not 1 to 64 of a-z, 0-9, `_`, `.` and `-`, not starting with \
+             `-`"
+            .to_owned(),
+        );
+    }
+    let refused = |what: &str, text: &str| match crate::plan::rust_name_refused(what, text) {
+        Some(message) => Err(message),
+        None => Ok(()),
+    };
+    if let Some(package) = &start.package {
+        refused("package", package)?;
+    }
+    refused("bin", &start.bin)?;
+    if start.features.len() > MAX_RUST_FEATURES {
+        return Err(format!("more than {MAX_RUST_FEATURES} features"));
+    }
+    for feature in &start.features {
+        refused("features", feature)?;
+    }
+    refused("profile", &start.profile)
 }
 
 /// The fixed list of operations.
@@ -114,7 +237,10 @@ pub enum Operation {
         space_id: SpaceId,
         bundle_path: PathBuf,
         env_path: PathBuf,
-        interpreter_path: PathBuf,
+        /// Absent (version 7) for an environment with no interpreter,
+        /// such as a Rust program: the unit is shown none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interpreter_path: Option<PathBuf>,
         command: Vec<String>,
         workdir: PathBuf,
         limits: Limits,
@@ -154,6 +280,9 @@ pub enum Operation {
         /// the data directory. Present exactly when there are steps.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bundle_path: Option<PathBuf>,
+        /// Present exactly when `procedure` is `rust_cargo` (version 7).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rust: Option<RustStart>,
     },
     /// Start the unit of a Python resolution (version 3): in the sandbox
     /// of a build, `uv pip compile` turns the package file into a
@@ -825,6 +954,25 @@ impl Operation {
         )
     }
 
+    /// Whether the request holds what version 7 added: a Rust build, or an
+    /// instance or a run whose environment has no interpreter.
+    fn needs_rust_version(&self) -> bool {
+        match self {
+            Operation::StartBuild {
+                rust, procedure, ..
+            } => rust.is_some() || *procedure == Procedure::RustCargo,
+            Operation::StartInstance {
+                interpreter_path, ..
+            } => interpreter_path.is_none(),
+            Operation::StartRun {
+                env_path,
+                interpreter_path,
+                ..
+            } => env_path.is_some() && interpreter_path.is_none(),
+            _ => false,
+        }
+    }
+
     /// The protocol version a request of this operation names: the
     /// oldest that has it, from version 2 on. An operation added later
     /// keeps its own (C99): a helper of an earlier release still answers
@@ -834,6 +982,7 @@ impl Operation {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
+            op if op.needs_rust_version() => RUST_PROTOCOL_VERSION,
             op if op.is_move() => MOVE_PROTOCOL_VERSION,
             _ => PREVIOUS_PROTOCOL_VERSION,
         }
@@ -846,6 +995,7 @@ impl Operation {
             Operation::StartResolve { .. } => RESOLVE_PROTOCOL_VERSION,
             Operation::ProbeShared { .. } => PROBE_SHARED_PROTOCOL_VERSION,
             Operation::SetDeadline { .. } => DEADLINE_PROTOCOL_VERSION,
+            op if op.needs_rust_version() => RUST_PROTOCOL_VERSION,
             op if op.is_move() => MOVE_PROTOCOL_VERSION,
             _ => OLDEST_PROTOCOL_VERSION,
         }
@@ -895,7 +1045,9 @@ impl Operation {
                 if !is_environment_key(env_key) || *env_path != layout.environment(env_key) {
                     return Err("the environment path is not an environment directory".to_owned());
                 }
-                interpreter(interpreter_path)?;
+                if let Some(path) = interpreter_path {
+                    interpreter(path)?;
+                }
                 if !is_within(workdir, bundle_path) {
                     return Err("the working directory is not inside the bundle".to_owned());
                 }
@@ -913,13 +1065,39 @@ impl Operation {
                 lockfile,
                 interpreter_path,
                 environment_key,
-                procedure: _,
+                procedure,
                 proxy_port,
                 steps,
                 bundle_path,
+                rust,
             } => {
                 key(environment_key)?;
                 interpreter(interpreter_path)?;
+                match (procedure, rust) {
+                    (Procedure::RustCargo, Some(start)) => {
+                        check_rust_start(
+                            start,
+                            interpreter_path,
+                            &[layout.data_dir(), layout.run_dir()],
+                        )?;
+                        if *lockfile != layout.build(*build_id).join("project").join("Cargo.lock") {
+                            return Err(
+                                "the lockfile is not `project/Cargo.lock` in the build's directory"
+                                    .to_owned(),
+                            );
+                        }
+                        if !steps.is_empty() || bundle_path.is_some() {
+                            return Err("a Rust build takes no steps and no bundle".to_owned());
+                        }
+                    }
+                    (Procedure::RustCargo, None) => {
+                        return Err("a Rust build names its selection in `rust`".to_owned());
+                    }
+                    (_, Some(_)) => {
+                        return Err("`rust` belongs to the Rust procedure only".to_owned());
+                    }
+                    _ => {}
+                }
                 if let Some(bundle) = bundle_path {
                     // Exactly `bundles/<space>/<bundle>`.
                     let bundles = layout.data_dir().join("bundles");
@@ -1031,7 +1209,7 @@ impl Operation {
                 if let Some(path) = interpreter_path {
                     interpreter(path)?;
                 }
-                if interpreter_path.is_some() != env_path.is_some() {
+                if interpreter_path.is_some() && env_path.is_none() {
                     return Err("an interpreter and an environment path go together".to_owned());
                 }
                 if tool_paths.len() > MAX_TOOLS {
@@ -1167,7 +1345,7 @@ mod tests {
                 space_id: self.space,
                 bundle_path: self.bundle.clone(),
                 env_path: self.env.clone(),
-                interpreter_path: self.interpreter.clone(),
+                interpreter_path: Some(self.interpreter.clone()),
                 command: self.command.clone(),
                 workdir: self.workdir.clone(),
                 limits: self.limits.clone(),
@@ -1500,6 +1678,7 @@ mod tests {
                 environment_key: key.clone(),
                 procedure: Procedure::PythonUvLock,
                 proxy_port: 40123,
+                rust: None,
             }
             .validate(&ctx())
         };
@@ -1610,6 +1789,7 @@ mod tests {
                 environment_key: "b".repeat(64),
                 procedure: Procedure::PythonUvLock,
                 proxy_port: 40123,
+                rust: None,
             };
             change(&mut op);
             op.validate(&ctx())
@@ -1787,6 +1967,286 @@ mod tests {
             env_file: "/run/openseat/r/abcdefghijkl/env".into(),
             hub_socket_dir: Some("/run/openseat/h/abcdefghijkl".into()),
         }
+    }
+
+    const CARGO: &str = "/usr/lib/rust-toolchains/1.97.0/bin/cargo";
+
+    fn rust_ctx() -> ValidationContext {
+        let mut ctx = ctx();
+        ctx.interpreters.push(CARGO.into());
+        ctx
+    }
+
+    fn rust_build(phase: RustPhase) -> Operation {
+        let build_id = BuildId::new();
+        Operation::StartBuild {
+            build_id,
+            lockfile: format!("/var/lib/openseat/builds/{build_id}/project/Cargo.lock").into(),
+            interpreter_path: CARGO.into(),
+            environment_key: "b".repeat(64),
+            procedure: Procedure::RustCargo,
+            proxy_port: 40123,
+            steps: Vec::new(),
+            bundle_path: None,
+            rust: Some(RustStart {
+                phase,
+                toolchain_dir: "/usr/lib/rust-toolchains/1.97.0".into(),
+                host: "x86_64-unknown-linux-gnu".into(),
+                package: None,
+                bin: "hello".into(),
+                features: vec!["serde/derive".into()],
+                default_features: true,
+                profile: "release".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn every_request_of_version_six_is_written_as_before() {
+        // Instance with an interpreter: `interpreter_path` is written, as before.
+        let instance = Start::new().operation();
+        let json = serde_json::to_value(&instance).unwrap();
+        assert_eq!(json["interpreter_path"], "/opt/python/3.13.1/bin/python3");
+        assert_eq!(instance.version(), 2);
+        assert_eq!(instance.introduced_in(), 1);
+        // A build of uv.lock carries no `rust`.
+        let build_id = BuildId::new();
+        let build = Operation::StartBuild {
+            build_id,
+            lockfile: format!("/var/lib/openseat/builds/{build_id}/project/uv.lock").into(),
+            interpreter_path: "/opt/python/3.13.1/bin/python3".into(),
+            environment_key: "b".repeat(64),
+            procedure: Procedure::PythonUvLock,
+            proxy_port: 40123,
+            steps: Vec::new(),
+            bundle_path: None,
+            rust: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&build).unwrap(),
+            format!(
+                r#"{{"op":"start_build","build_id":"{build_id}","lockfile":"/var/lib/openseat/builds/{build_id}/project/uv.lock","interpreter_path":"/opt/python/3.13.1/bin/python3","environment_key":"{}","procedure":"python_uv_lock","proxy_port":40123}}"#,
+                "b".repeat(64)
+            )
+        );
+        assert_eq!((build.version(), build.introduced_in()), (2, 1));
+        // A run with an environment and an interpreter, and one with neither.
+        for copy in [false, true] {
+            let run = start_run(copy);
+            assert_eq!(run.version(), 2);
+            let json = serde_json::to_value(&run).unwrap();
+            assert!(json.get("interpreter_path").is_some());
+        }
+        let mut bare = start_run(false);
+        if let Operation::StartRun {
+            env_path,
+            interpreter_path,
+            ..
+        } = &mut bare
+        {
+            *env_path = None;
+            *interpreter_path = None;
+        }
+        assert_eq!(bare.version(), 2);
+    }
+
+    #[test]
+    fn a_rust_build_is_a_request_of_version_seven_and_checked() {
+        let good = rust_build(RustPhase::Fetch);
+        assert_eq!((good.version(), good.introduced_in()), (7, 7));
+        assert_eq!(good.version(), RUST_PROTOCOL_VERSION);
+        good.validate(&rust_ctx()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&good).unwrap()["rust"]["phase"],
+            "fetch"
+        );
+        let changed = |change: &dyn Fn(&mut Operation)| {
+            let mut op = rust_build(RustPhase::Compile);
+            change(&mut op);
+            op.validate(&rust_ctx())
+        };
+        let on_rust = |op: &mut Operation, change: &dyn Fn(&mut RustStart)| {
+            if let Operation::StartBuild { rust: Some(r), .. } = op {
+                change(r);
+            }
+        };
+        changed(&|_| {}).unwrap();
+        type Change = Box<dyn Fn(&mut Operation)>;
+        let bad: Vec<(&str, Change)> = vec![
+            (
+                "toolchain",
+                Box::new(move |op| {
+                    on_rust(op, &|r| r.toolchain_dir = "/usr/lib/rust-toolchains".into())
+                }),
+            ),
+            (
+                "host",
+                Box::new(move |op| on_rust(op, &|r| r.host = "X86".into())),
+            ),
+            (
+                "bin",
+                Box::new(move |op| on_rust(op, &|r| r.bin = "--x".into())),
+            ),
+            (
+                "feature",
+                Box::new(move |op| on_rust(op, &|r| r.features = vec!["a b".into()])),
+            ),
+            (
+                "profile",
+                Box::new(move |op| on_rust(op, &|r| r.profile = "bench".into())),
+            ),
+            (
+                "lockfile",
+                Box::new(|op| {
+                    if let Operation::StartBuild {
+                        build_id, lockfile, ..
+                    } = op
+                    {
+                        *lockfile =
+                            format!("/var/lib/openseat/builds/{build_id}/project/uv.lock").into();
+                    }
+                }),
+            ),
+            (
+                "steps",
+                Box::new(|op| {
+                    if let Operation::StartBuild { steps, .. } = op {
+                        steps.push(PlanStep {
+                            command: vec!["true".into()],
+                            env: Default::default(),
+                        });
+                    }
+                }),
+            ),
+            (
+                "rust with another procedure",
+                Box::new(|op| {
+                    if let Operation::StartBuild { procedure, .. } = op {
+                        *procedure = Procedure::PythonUvLock;
+                    }
+                }),
+            ),
+            (
+                "rust procedure without rust",
+                Box::new(|op| {
+                    if let Operation::StartBuild { rust, .. } = op {
+                        *rust = None;
+                    }
+                }),
+            ),
+        ];
+        for (name, change) in &bad {
+            assert!(changed(change.as_ref()).is_err(), "{name}");
+        }
+        assert_eq!(
+            toolchain_root(Path::new(CARGO)),
+            PathBuf::from("/usr/lib/rust-toolchains/1.97.0")
+        );
+        // A toolchain near the root, or in the Hub's own directories, is
+        // refused by the form of the request.
+        let layout = Layout::default();
+        let avoid = [layout.data_dir(), layout.run_dir()];
+        let start = |dir: &str| RustStart {
+            toolchain_dir: dir.into(),
+            ..match rust_build(RustPhase::Fetch) {
+                Operation::StartBuild { rust: Some(r), .. } => r,
+                _ => unreachable!(),
+            }
+        };
+        for (cargo, root) in [
+            ("/bin/cargo", "/"),
+            ("/opt/cargo", "/opt"),
+            ("/var/lib/bin/cargo", "/var/lib"),
+            ("/var/lib/openseat/tc/bin/cargo", "/var/lib/openseat/tc"),
+            ("/run/openseat/x/bin/cargo", "/run/openseat/x"),
+            ("/run/bin/cargo", "/run"),
+        ] {
+            let refused = check_rust_start(&start(root), Path::new(cargo), &avoid);
+            assert!(refused.is_err(), "{cargo}");
+        }
+        assert!(check_rust_start(&start("/usr"), Path::new("/usr/bin/cargo"), &avoid).is_ok());
+        assert!(
+            check_rust_start(
+                &start("/opt/rust/1.97.0"),
+                Path::new("/opt/rust/1.97.0/bin/cargo"),
+                &avoid
+            )
+            .is_ok()
+        );
+        // Through `validate`, with the toolchain listed.
+        let mut ctx = rust_ctx();
+        ctx.interpreters.push("/bin/cargo".into());
+        let mut near = rust_build(RustPhase::Fetch);
+        if let Operation::StartBuild {
+            interpreter_path,
+            rust: Some(r),
+            ..
+        } = &mut near
+        {
+            *interpreter_path = "/bin/cargo".into();
+            r.toolchain_dir = "/".into();
+        }
+        assert!(near.validate(&ctx).is_err());
+        // A host that reads as an option, `..`, and too many features.
+        for host in ["-x", "..", "a b"] {
+            let mut bad = start("/usr/lib/rust-toolchains/1.97.0");
+            bad.host = host.into();
+            assert!(
+                check_rust_start(&bad, Path::new(CARGO), &avoid).is_err(),
+                "{host}"
+            );
+        }
+        let mut many = start("/usr/lib/rust-toolchains/1.97.0");
+        many.features = (0..65).map(|n| format!("f{n}")).collect();
+        assert!(check_rust_start(&many, Path::new(CARGO), &avoid).is_err());
+
+        assert_eq!(
+            toolchain_root(Path::new("/opt/rust/1.97.0/bin/cargo")),
+            PathBuf::from("/opt/rust/1.97.0")
+        );
+        assert_eq!(
+            toolchain_root(Path::new("/usr/bin/cargo")),
+            PathBuf::from("/usr")
+        );
+        assert_eq!(
+            toolchain_root(Path::new("/opt/x/cargo")),
+            PathBuf::from("/opt/x")
+        );
+    }
+
+    #[test]
+    fn an_instance_or_a_run_without_an_interpreter_is_version_seven() {
+        let mut start = Start::new().operation();
+        if let Operation::StartInstance {
+            interpreter_path, ..
+        } = &mut start
+        {
+            *interpreter_path = None;
+        }
+        assert_eq!((start.version(), start.introduced_in()), (7, 7));
+        start.validate(&ctx()).unwrap();
+        assert!(
+            serde_json::to_value(&start)
+                .unwrap()
+                .get("interpreter_path")
+                .is_none()
+        );
+        // A run with an environment and no interpreter.
+        let mut run = start_run(false);
+        if let Operation::StartRun {
+            interpreter_path, ..
+        } = &mut run
+        {
+            *interpreter_path = None;
+        }
+        assert_eq!(run.version(), 7);
+        run.validate(&ctx()).unwrap();
+        // An interpreter without an environment is refused, as before.
+        let mut alone = start_run(false);
+        if let Operation::StartRun { env_path, .. } = &mut alone {
+            *env_path = None;
+        }
+        assert!(alone.validate(&ctx()).is_err());
     }
 
     #[test]
@@ -2007,6 +2467,7 @@ mod tests {
                     proxy_port: 40000,
                     steps: Vec::new(),
                     bundle_path: None,
+                    rust: None,
                 },
                 2,
                 1,
@@ -2121,7 +2582,7 @@ mod tests {
         assert_eq!(names.len(), 16, "one of every operation before version 4");
         assert_eq!(OLDEST_PROTOCOL_VERSION, 1);
         assert_eq!(PREVIOUS_PROTOCOL_VERSION, 2);
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
         for (op, version, introduced) in operations {
             let name = op.name();
             assert_eq!(op.version(), version, "{name}");
@@ -2266,7 +2727,7 @@ mod tests {
         };
         assert_eq!(op.name(), "set_deadline");
         assert_eq!((op.version(), op.introduced_in()), (6, 6));
-        assert_eq!(DEADLINE_PROTOCOL_VERSION, PROTOCOL_VERSION);
+        assert_eq!(DEADLINE_PROTOCOL_VERSION, 6);
         op.validate(&ctx()).unwrap();
         let request = Request {
             version: op.version(),

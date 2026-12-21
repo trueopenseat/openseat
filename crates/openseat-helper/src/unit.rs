@@ -48,7 +48,9 @@
 //! *   Temporary files: private, memory-backed, size-limited (E11).
 
 use crate::files::Owner;
-use openseat_types::helper_protocol::{Procedure, RUN_STOP_TIME, UNIT_STOP_TIME};
+use openseat_types::helper_protocol::{
+    Procedure, RUN_STOP_TIME, RustPhase, RustStart, UNIT_STOP_TIME, check_rust_start,
+};
 use openseat_types::id::{BuildId, InstanceId};
 use openseat_types::paths::Prefix;
 use openseat_types::settings::Network;
@@ -351,6 +353,7 @@ pub const PROPERTIES: &[Since] = &[
     old("TimeoutStopUSec"),
     old("Type"),
     old("UMask"),
+    old("UnsetEnvironment"),
     old("User"),
     old("WorkingDirectory"),
 ];
@@ -1049,7 +1052,8 @@ pub struct InstanceParams<'a> {
     pub user: Owner,
     pub bundle: Checked<'a>,
     pub environment: Checked<'a>,
-    pub interpreter: &'a Path,
+    /// `None` for an environment with no interpreter (a Rust program).
+    pub interpreter: Option<&'a Path>,
     pub data: Checked<'a>,
     pub run_dir: Checked<'a>,
     /// The unit's Hub socket directory, bound read-only.
@@ -1062,7 +1066,7 @@ pub struct InstanceParams<'a> {
 
 /// The unit of an instance.
 pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
-    let root = interpreter_root(p.interpreter);
+    let root = p.interpreter.and_then(interpreter_root);
     let mut extra: Vec<&Path> = vec![&host.launcher];
     if let Some(root) = &root {
         extra.push(root);
@@ -1373,6 +1377,16 @@ fn build_network() -> Vec<Property> {
     ]
 }
 
+/// The network of a Rust build's second phase: none at all, not even the
+/// loopback the relay of the first phase uses.
+fn compile_network() -> Vec<Property> {
+    vec![
+        prop("PrivateNetwork", Value::Bool(true)),
+        families(&["AF_UNIX"]),
+        prop("IPAddressDeny", Value::Nets(vec![ANY_V4, ANY_V6])),
+    ]
+}
+
 /// The values of a build's unit. Limits and tools come from the helper's
 /// configuration, not from the request.
 #[derive(Clone, Debug)]
@@ -1413,6 +1427,200 @@ pub struct BuildParams<'a> {
     /// environment but the resolution's output directory; `procedure` is
     /// `python_pylock` and there are no steps.
     pub resolve: Option<&'a str>,
+    /// Set exactly for the procedure `rust_cargo`.
+    pub rust: Option<RustUnit<'a>>,
+}
+
+/// What a Rust build unit needs besides the common parts: the checked
+/// request, the toolchain's directory, and the limits of `[builds.rust]`.
+#[derive(Clone, Debug)]
+pub struct RustUnit<'a> {
+    pub start: &'a RustStart,
+    /// The toolchain's directory, the sysroot, shown read-only.
+    pub toolchain: Checked<'a>,
+    /// The number of Cargo's jobs.
+    pub jobs: u32,
+    /// The most the build may write to its scratch directory.
+    pub disk_bytes: u64,
+    /// The names of the alternative registries the Hub knows: Cargo reads
+    /// `CARGO_REGISTRIES_<NAME>_CREDENTIAL_PROVIDER` for each, and the unit
+    /// removes it.
+    pub registries: &'a [String],
+}
+
+/// The directory of `target/` that a profile builds into.
+fn target_dir_name(profile: &str) -> &str {
+    if profile == "dev" { "debug" } else { profile }
+}
+
+/// `watch-disk <bytes> <scratch> <environment> -- <command>`: a command
+/// that is stopped when the two directories a Rust build writes to hold
+/// more than the limit together, or when the disk is nearly full.
+fn watched(p: &BuildParams<'_>, rust: &RustUnit<'_>, command: Vec<String>) -> Vec<String> {
+    let mut argv = vec![
+        "watch-disk".to_owned(),
+        rust.disk_bytes.to_string(),
+        path_text(p.build_dir.path),
+        path_text(p.environment.path),
+        "--".to_owned(),
+    ];
+    argv.extend(command);
+    argv
+}
+
+/// The variables Cargo reads that could change what a build runs or links,
+/// which systemd removes from a Rust unit's environment whatever its manager
+/// holds. systemd takes names, not patterns, so the `CARGO_BUILD_*` and
+/// `CARGO_TARGET_<triple>_*` ones are listed one by one.
+fn rust_unset(host: &str, registries: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTDOCFLAGS",
+        "CARGO_ENCODED_RUSTDOCFLAGS",
+        "RUSTC_BOOTSTRAP",
+        "RUSTDOC",
+        "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS",
+        "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+        "CARGO_NET_GIT_FETCH_WITH_CLI",
+        "CARGO_HTTP_PROXY",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "CARGO_BUILD_BUILD_DIR",
+        "CARGO_BUILD_DEP_INFO_BASEDIR",
+        "CARGO_BUILD_INCREMENTAL",
+        "CARGO_BUILD_JOBS",
+        "CARGO_BUILD_PIPELINING",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTDOC",
+        "CARGO_BUILD_RUSTDOCFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+        "CARGO_BUILD_TARGET_DIR",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let triple: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    for suffix in ["LINKER", "RUNNER", "RUSTFLAGS", "RUSTDOCFLAGS"] {
+        names.push(format!("CARGO_TARGET_{triple}_{suffix}"));
+    }
+    for registry in registries {
+        let name: String = registry
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        names.push(format!("CARGO_REGISTRIES_{name}_CREDENTIAL_PROVIDER"));
+    }
+    names
+}
+
+/// The commands of a Rust build's phase.
+fn rust_commands(
+    host: &Host,
+    p: &BuildParams<'_>,
+    rust: &RustUnit<'_>,
+) -> Result<Vec<Exec>, String> {
+    let start = rust.start;
+    // The listed `cargo`, not a name beneath the toolchain's directory.
+    let cargo = path_text(p.interpreter);
+    // Cargo reads the manifest named here, and its configuration is
+    // looked for from the working directory (`home`), never from the
+    // bundle's own `.cargo`.
+    let manifest = path_text(&p.build_dir.path.join("project").join("Cargo.toml"));
+    let launcher = path_text(&host.launcher);
+    let exec = |argv: Vec<String>| Exec {
+        path: launcher.clone(),
+        argv,
+        flags: vec!["no-env-expand".to_owned()],
+    };
+    match start.phase {
+        RustPhase::Fetch => {
+            // Inside the relay, which needs a program to run: the helper
+            // itself.
+            let mut argv = vec![launcher.clone()];
+            argv.extend(watched(
+                p,
+                rust,
+                vec![
+                    cargo,
+                    "fetch".to_owned(),
+                    "--locked".to_owned(),
+                    "--manifest-path".to_owned(),
+                    manifest,
+                    "--target".to_owned(),
+                    start.host.clone(),
+                ],
+            ));
+            Ok(vec![exec(argv)])
+        }
+        RustPhase::Compile => {
+            let mut build = vec![
+                cargo,
+                "build".to_owned(),
+                "--frozen".to_owned(),
+                "--manifest-path".to_owned(),
+                manifest,
+                "--profile".to_owned(),
+                start.profile.clone(),
+            ];
+            if let Some(package) = &start.package {
+                build.extend(["-p".to_owned(), package.clone()]);
+            }
+            build.extend(["--bin".to_owned(), start.bin.clone()]);
+            let mut features = start.features.clone();
+            features.sort();
+            features.dedup();
+            if !features.is_empty() {
+                build.extend(["--features".to_owned(), features.join(",")]);
+            }
+            if !start.default_features {
+                build.push("--no-default-features".to_owned());
+            }
+            build.extend(["--jobs".to_owned(), rust.jobs.max(1).to_string()]);
+            let built = path_text(
+                &p.build_dir
+                    .path
+                    .join("target")
+                    .join(target_dir_name(&start.profile))
+                    .join(&start.bin),
+            );
+            let target = path_text(&p.environment.path.join("bin").join(&start.bin));
+            // The environment is the build user's until `finish_build`, so
+            // the program is put there by this unit. `-D` makes `bin/`.
+            let install = vec![
+                "/usr/bin/install".to_owned(),
+                "-D".to_owned(),
+                "-m".to_owned(),
+                "0555".to_owned(),
+                built,
+                target,
+            ];
+            Ok(vec![
+                exec(watched(p, rust, build)),
+                exec(watched(p, rust, install)),
+            ])
+        }
+    }
 }
 
 /// An R string literal.
@@ -1546,20 +1754,14 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
             let step = |code: String| exec(&rscript, vec!["--vanilla".into(), "-e".into(), code]);
             Ok(vec![step(install), step(restore)])
         }
+        Procedure::RustCargo => Err("a Rust build is made by `rust_commands`".to_owned()),
     }
 }
 
-/// The whole environment of a build's commands. It holds no secret, so it
-/// may be a unit property.
-fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
-    let dir = |name: &str| path_text(&p.build_dir.path.join(name));
-    let proxy = format!("http://127.0.0.1:{}", p.proxy_port);
-    let mut env = vec![
-        format!("HOME={}", dir("home")),
-        format!("TMPDIR={}", dir("tmp")),
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
-        "LANG=C.UTF-8".to_owned(),
-    ];
+/// The variables that point a build's programs at its relay.
+fn proxy_variables(port: u16) -> Vec<String> {
+    let proxy = format!("http://127.0.0.1:{port}");
+    let mut env = Vec::new();
     for name in [
         "HTTPS_PROXY",
         "https_proxy",
@@ -1572,7 +1774,41 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
     // Nothing bypasses the proxy.
     env.push("NO_PROXY=".to_owned());
     env.push("no_proxy=".to_owned());
+    env
+}
+
+/// The whole environment of a build's commands. It holds no secret, so it
+/// may be a unit property.
+fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
+    let dir = |name: &str| path_text(&p.build_dir.path.join(name));
+    let mut env = vec![
+        format!("HOME={}", dir("home")),
+        format!("TMPDIR={}", dir("tmp")),
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+        "LANG=C.UTF-8".to_owned(),
+    ];
+    env.extend(proxy_variables(p.proxy_port));
     let environment = path_text(p.environment.path);
+    if let Some(rust) = &p.rust {
+        // A Rust build's environment is its own: nothing of the host's,
+        // and no proxy in the second phase.
+        let bin = p.interpreter.parent().unwrap_or(rust.toolchain.path);
+        let toolchain = path_text(bin);
+        let rustc = path_text(&p.interpreter.with_file_name("rustc"));
+        let mut env = vec![
+            format!("HOME={}", dir("home")),
+            format!("TMPDIR={}", dir("tmp")),
+            format!("PATH={toolchain}:/usr/bin:/bin"),
+            "LANG=C.UTF-8".to_owned(),
+            format!("CARGO_HOME={}", dir("cargo-home")),
+            format!("CARGO_TARGET_DIR={}", dir("target")),
+            format!("RUSTC={rustc}"),
+        ];
+        if rust.start.phase == RustPhase::Fetch {
+            env.extend(proxy_variables(p.proxy_port));
+        }
+        return env;
+    }
     match p.procedure {
         Procedure::PythonUvLock | Procedure::PythonPylock => {
             env.push(format!("UV_CACHE_DIR={}", dir("cache")));
@@ -1608,6 +1844,7 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
             env.push(format!("R_LIBS_SITE={}", dir("bootstrap-lib")));
             env.push(format!("R_LIBS_USER={}", dir("bootstrap-lib")));
         }
+        Procedure::RustCargo => {}
     }
     env
 }
@@ -1649,6 +1886,7 @@ fn with_relay(
     // command checks them.
     let mut checked = vec![p.build_dir, p.environment, p.proxy_dir];
     checked.extend(p.bundle);
+    checked.extend(p.rust.as_ref().map(|rust| rust.toolchain));
     let argv = checked_program(host, &checked, relay);
     Exec {
         path: launcher,
@@ -1681,10 +1919,51 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             return Err("a resolution has no steps and no bundle".to_owned());
         }
     }
-    let mut commands: Vec<Exec> = build_commands(p)?
-        .into_iter()
-        .map(|command| with_relay(host, p, command, None))
-        .collect();
+    let compile_only = p
+        .rust
+        .as_ref()
+        .is_some_and(|rust| rust.start.phase == RustPhase::Compile);
+    let mut commands: Vec<Exec> = match &p.rust {
+        Some(rust) => {
+            if p.procedure != Procedure::RustCargo
+                || !p.steps.is_empty()
+                || p.bundle.is_some()
+                || p.resolve.is_some()
+            {
+                return Err("a Rust build has no steps and no bundle".to_owned());
+            }
+            if rust.toolchain.path != rust.start.toolchain_dir {
+                return Err("the toolchain is not the one the request names".to_owned());
+            }
+            check_rust_start(rust.start, p.interpreter, &[])?;
+            let commands = rust_commands(host, p, rust)?;
+            if compile_only {
+                // No relay and no proxy: the commands run as they are.
+                let mut checked = vec![p.build_dir, p.environment, rust.toolchain];
+                checked.dedup();
+                commands
+                    .into_iter()
+                    .map(|command| Exec {
+                        path: path_text(&host.launcher),
+                        argv: checked_program(host, &checked, command.argv),
+                        flags: command.flags,
+                    })
+                    .collect()
+            } else {
+                commands
+                    .into_iter()
+                    .map(|command| with_relay(host, p, command, None))
+                    .collect()
+            }
+        }
+        None if p.procedure == Procedure::RustCargo => {
+            return Err("a Rust build names its selection".to_owned());
+        }
+        None => build_commands(p)?
+            .into_iter()
+            .map(|command| with_relay(host, p, command, None))
+            .collect(),
+    };
     for (n, step) in p.steps.iter().enumerate() {
         let command = Exec {
             path: step.command[0].clone(),
@@ -1694,14 +1973,20 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         commands.push(with_relay(host, p, command, Some((n + 1, step))));
     }
     let root = interpreter_root(p.interpreter);
-    let mut extra: Vec<&Path> = vec![&host.launcher, p.uv];
+    // A Rust build has no use for uv.
+    let mut extra: Vec<&Path> = vec![&host.launcher];
+    if p.rust.is_none() {
+        extra.push(p.uv);
+    }
     // The bundle, read-only, for the plan's steps alone.
     if let Some(bundle) = &p.bundle {
         extra.push(bundle.path);
     }
     // The directory of the proxy's socket, and nothing else of the
-    // runtime directory.
-    extra.push(p.proxy_dir.path);
+    // runtime directory. The second phase of a Rust build has no proxy.
+    if !compile_only {
+        extra.push(p.proxy_dir.path);
+    }
     if let Some(root) = &root {
         extra.push(root);
     }
@@ -1731,6 +2016,16 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         environment.push(format!("CURL_CA_BUNDLE={}", file.display()));
     }
     let writable = vec![Bind::same(p.build_dir.path), Bind::same(p.environment.path)];
+    let mut read_only = read_only_binds(&extra, None);
+    // The whole toolchain is the sysroot (RS-44), shown by name even where
+    // `/usr` holds it.
+    if let Some(rust) = &p.rust
+        && !read_only
+            .iter()
+            .any(|b| Path::new(&b.source) == rust.toolchain.path)
+    {
+        read_only.push(Bind::same(rust.toolchain.path));
+    }
     let timeout = u64::try_from(p.timeout.as_micros()).unwrap_or(u64::MAX);
     let mut properties = vec![
         prop(
@@ -1746,21 +2041,37 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         prop("ExecStartEx", Value::Exec(commands)),
         prop(
             "WorkingDirectory",
-            s(path_text(&p.build_dir.path.join("project"))),
+            // A Rust build starts in `home`, so that Cargo looks for its
+            // configuration there and not in the bundle's directory.
+            s(path_text(&p.build_dir.path.join(if p.rust.is_some() {
+                "home"
+            } else {
+                "project"
+            }))),
         ),
         prop("Environment", Value::List(environment)),
         prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
         // For a oneshot unit the commands run while it starts.
         prop("TimeoutStartUSec", Value::U64(timeout)),
     ];
+    if let Some(rust) = &p.rust {
+        properties.push(prop(
+            "UnsetEnvironment",
+            Value::List(rust_unset(&rust.start.host, rust.registries)),
+        ));
+    }
     properties.extend(sandbox(
         p.user,
-        read_only_binds(&extra, None),
+        read_only,
         writable,
         tmp_size(p.memory_bytes),
     ));
     properties.extend(limits(p.cpu, p.memory_bytes, None));
-    properties.extend(build_network());
+    properties.extend(if compile_only {
+        compile_network()
+    } else {
+        build_network()
+    });
     Ok(Unit {
         name: host.prefix.build_unit(p.build_id),
         properties,
@@ -1965,7 +2276,7 @@ mod tests {
                     },
                     bundle: dir("/var/lib/openseat/bundles/s/b", 2049, 11),
                     environment: dir("/var/lib/openseat/envs/k", 2049, 12),
-                    interpreter: Path::new(interpreter),
+                    interpreter: Some(Path::new(interpreter)),
                     data: dir("/var/lib/openseat/spaces/s/data", 2049, 13),
                     run_dir: dir("/run/openseat/i/abcdefghijkl", 25, 14),
                     workdir: Path::new("/var/lib/openseat/bundles/s/b/app"),
@@ -2746,6 +3057,7 @@ mod tests {
             r_platform: "noble",
             renv_version: "1.1.5",
             resolve: None,
+            rust: None,
         }
     }
 
@@ -3515,5 +3827,322 @@ mod tests {
         };
         let unit = Fixture::new().unit(Network::Deny, "/usr/bin/python3.12");
         assert!(render(&unit, handles).is_err());
+    }
+    const TOOLCHAIN: &str = "/usr/lib/rust-toolchains/1.97.0";
+
+    fn rust_start(phase: RustPhase) -> RustStart {
+        RustStart {
+            phase,
+            toolchain_dir: TOOLCHAIN.into(),
+            host: "x86_64-unknown-linux-gnu".into(),
+            package: None,
+            bin: "hello".into(),
+            features: Vec::new(),
+            default_features: true,
+            profile: "release".into(),
+        }
+    }
+
+    fn rust_unit<'a>(start: &'a RustStart, mut params: BuildParams<'a>) -> Result<Unit, String> {
+        params.procedure = Procedure::RustCargo;
+        params.interpreter = Path::new("/usr/lib/rust-toolchains/1.97.0/bin/cargo");
+        params.rust = Some(RustUnit {
+            start,
+            toolchain: dir(TOOLCHAIN, 2049, 41),
+            jobs: 4,
+            disk_bytes: 20 << 30,
+            registries: &[],
+        });
+        build(&host(), &params)
+    }
+
+    fn exec_of(unit: &Unit) -> Vec<Exec> {
+        match unit.get("ExecStartEx") {
+            Some(Value::Exec(commands)) => commands.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn environment_of(unit: &Unit) -> Vec<String> {
+        match unit.get("Environment") {
+            Some(Value::List(env)) => env.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    const SCRATCH: &str = "/data/builds/b";
+
+    fn common_environment() -> Vec<String> {
+        [
+            "HOME=/data/builds/b/home",
+            "TMPDIR=/data/builds/b/tmp",
+            "PATH=/usr/lib/rust-toolchains/1.97.0/bin:/usr/bin:/bin",
+            "LANG=C.UTF-8",
+            "CARGO_HOME=/data/builds/b/cargo-home",
+            "CARGO_TARGET_DIR=/data/builds/b/target",
+            "RUSTC=/usr/lib/rust-toolchains/1.97.0/bin/rustc",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    /// What every Rust unit pins: the cargo is not run from the bundle's
+    /// directory, no uv, and the toolchain is shown read-only and not
+    /// writable.
+    fn pin_rust_unit(unit: &Unit) {
+        assert_eq!(
+            unit.get("WorkingDirectory"),
+            Some(&Value::Str(format!("{SCRATCH}/home")))
+        );
+        let Some(Value::List(unset)) = unit.get("UnsetEnvironment") else {
+            panic!("no UnsetEnvironment");
+        };
+        for name in [
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTDOCFLAGS",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_BUILD_TARGET",
+            "CARGO_BUILD_JOBS",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS",
+            "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+            "CARGO_NET_GIT_FETCH_WITH_CLI",
+            "CARGO_HTTP_PROXY",
+            "RUSTDOC",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+        ] {
+            assert!(unset.iter().any(|n| n == name), "{name}");
+        }
+        // Nothing the unit sets itself is removed again.
+        let Some(Value::List(env)) = unit.get("Environment") else {
+            panic!()
+        };
+        for set in env {
+            let name = set.split('=').next().unwrap();
+            assert!(!unset.iter().any(|n| n == name), "{name}");
+        }
+        assert!(binds(unit, "BindReadOnlyPaths").contains(&TOOLCHAIN.to_owned()));
+        assert!(!binds(unit, "BindPaths").contains(&TOOLCHAIN.to_owned()));
+        assert!(!binds(unit, "BindReadOnlyPaths").contains(&"/opt/uv/uv".to_owned()));
+        for command in exec_of(unit) {
+            // Cargo reads the bundle's manifest by name.
+            let manifest = format!("{SCRATCH}/project/Cargo.toml");
+            let at = command.argv.iter().position(|a| a == "--manifest-path");
+            if let Some(at) = at {
+                assert_eq!(command.argv[at + 1], manifest);
+            }
+        }
+    }
+
+    #[test]
+    fn the_fetch_unit_has_the_relay_the_toolchain_and_rustc() {
+        let start = rust_start(RustPhase::Fetch);
+        let mut params = build_params(Procedure::RustCargo, None);
+        params.uv = Path::new("/opt/uv/uv");
+        let unit = rust_unit(&start, params).unwrap();
+        pin_rust_unit(&unit);
+        let commands = exec_of(&unit);
+        assert_eq!(commands.len(), 1);
+        let argv = &commands[0].argv;
+        let at = argv.iter().position(|a| a == "relay").unwrap();
+        assert_eq!(
+            argv[at..],
+            [
+                "relay",
+                "3128",
+                "/run/openseat/b/018f2b7e-0000-7000-8000-000000000001/p",
+                "--",
+                "/usr/lib/openseat/openseat-helper",
+                "watch-disk",
+                &(20u64 << 30).to_string(),
+                "/data/builds/b",
+                "/data/envs/k",
+                "--",
+                "/usr/lib/rust-toolchains/1.97.0/bin/cargo",
+                "fetch",
+                "--locked",
+                "--manifest-path",
+                "/data/builds/b/project/Cargo.toml",
+                "--target",
+                "x86_64-unknown-linux-gnu",
+            ]
+        );
+        assert!(
+            argv.contains(&"2049:41:/usr/lib/rust-toolchains/1.97.0".to_owned()),
+            "{argv:?}"
+        );
+        // The allow-list of this phase, exactly: the proxy is the only extra.
+        let proxy = "http://127.0.0.1:3128";
+        let mut expected = common_environment();
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+        ] {
+            expected.push(format!("{name}={proxy}"));
+        }
+        expected.extend(["NO_PROXY=".to_owned(), "no_proxy=".to_owned()]);
+        assert_eq!(environment_of(&unit), expected);
+    }
+
+    #[test]
+    fn the_compile_unit_has_no_network_no_relay_and_no_proxy() {
+        let start = rust_start(RustPhase::Compile);
+        let mut params = build_params(Procedure::RustCargo, None);
+        params.uv = Path::new("/opt/uv/uv");
+        let unit = rust_unit(&start, params).unwrap();
+        pin_rust_unit(&unit);
+        let commands = exec_of(&unit);
+        assert_eq!(commands.len(), 2);
+        for command in &commands {
+            assert!(!command.argv.contains(&"relay".to_owned()), "{command:?}");
+            assert_eq!(command.argv[1], "mounted");
+            assert!(
+                !command.argv.iter().any(|a| a.contains("/run/openseat/b/")),
+                "{command:?}"
+            );
+        }
+        assert!(
+            commands[0].argv.ends_with(
+                &[
+                    "build",
+                    "--frozen",
+                    "--manifest-path",
+                    "/data/builds/b/project/Cargo.toml",
+                    "--profile",
+                    "release",
+                    "--bin",
+                    "hello",
+                    "--jobs",
+                    "4"
+                ]
+                .map(String::from)
+            ),
+            "{:?}",
+            commands[0].argv
+        );
+        assert!(
+            commands[1].argv.ends_with(
+                &[
+                    "/usr/bin/install",
+                    "-D",
+                    "-m",
+                    "0555",
+                    "/data/builds/b/target/release/hello",
+                    "/data/envs/k/bin/hello",
+                ]
+                .map(String::from)
+            ),
+            "{:?}",
+            commands[1].argv
+        );
+        assert_eq!(unit.get("PrivateNetwork"), Some(&Value::Bool(true)));
+        assert_eq!(families_of(&unit), ["AF_UNIX"]);
+        assert!(unit.get("IPAddressAllow").is_none());
+        assert_eq!(
+            unit.get("IPAddressDeny"),
+            Some(&Value::Nets(vec![ANY_V4, ANY_V6]))
+        );
+        let read_only = binds(&unit, "BindReadOnlyPaths");
+        assert!(!read_only.iter().any(|p| p.starts_with("/run/openseat")));
+        // The allow-list of this phase, exactly: no proxy variable at all.
+        assert_eq!(environment_of(&unit), common_environment());
+        // The selection reaches the command in order.
+        let mut start = rust_start(RustPhase::Compile);
+        start.package = Some("web".into());
+        start.bin = "web-server".into();
+        start.features = vec!["loud".into(), "a".into()];
+        start.default_features = false;
+        start.profile = "dev".into();
+        let unit = rust_unit(&start, build_params(Procedure::RustCargo, None)).unwrap();
+        let commands = exec_of(&unit);
+        assert!(
+            commands[0].argv.ends_with(
+                &[
+                    "build",
+                    "--frozen",
+                    "--manifest-path",
+                    "/data/builds/b/project/Cargo.toml",
+                    "--profile",
+                    "dev",
+                    "-p",
+                    "web",
+                    "--bin",
+                    "web-server",
+                    "--features",
+                    "a,loud",
+                    "--no-default-features",
+                    "--jobs",
+                    "4",
+                ]
+                .map(String::from)
+            ),
+            "{:?}",
+            commands[0].argv
+        );
+        assert!(
+            commands[1]
+                .argv
+                .contains(&"/data/builds/b/target/debug/web-server".to_owned())
+        );
+    }
+
+    #[test]
+    fn every_registry_the_hub_knows_loses_its_credential_provider_variable() {
+        let names = rust_unset(
+            "x86_64-unknown-linux-gnu",
+            &["my-corp".to_owned(), "b.c".to_owned()],
+        );
+        for name in [
+            "CARGO_REGISTRIES_MY_CORP_CREDENTIAL_PROVIDER",
+            "CARGO_REGISTRIES_B_C_CREDENTIAL_PROVIDER",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_python_build_keeps_its_uv_its_project_directory_and_its_environment() {
+        let mut params = build_params(Procedure::PythonUvLock, None);
+        params.uv = Path::new("/opt/uv/uv");
+        let unit = build(&host(), &params).unwrap();
+        assert!(binds(&unit, "BindReadOnlyPaths").contains(&"/opt/uv/uv".to_owned()));
+        assert_eq!(
+            unit.get("WorkingDirectory"),
+            Some(&Value::Str(format!("{SCRATCH}/project")))
+        );
+        assert!(unit.get("UnsetEnvironment").is_none());
+    }
+
+    #[test]
+    fn the_helper_refuses_a_selection_that_is_not_a_cargo_name() {
+        type Change = Box<dyn Fn(&mut RustStart)>;
+        let changes: Vec<Change> = vec![
+            Box::new(|r| r.bin = "--config=x".into()),
+            Box::new(|r| r.features = vec!["a,b".into()]),
+            Box::new(|r| r.profile = "test".into()),
+            Box::new(|r| r.package = Some("a b".into())),
+        ];
+        for change in changes {
+            let mut start = rust_start(RustPhase::Compile);
+            change(&mut start);
+            let made = rust_unit(&start, build_params(Procedure::RustCargo, None));
+            assert!(made.is_err(), "{start:?}");
+        }
+        // A Rust build with steps, or the procedure without its selection.
+        let start = rust_start(RustPhase::Compile);
+        let steps = [plan_step(&["/usr/bin/true"], &[])];
+        let mut params = build_params(Procedure::RustCargo, None);
+        params.steps = &steps;
+        assert!(rust_unit(&start, params).is_err());
+        assert!(build(&host(), &build_params(Procedure::RustCargo, None)).is_err());
     }
 }

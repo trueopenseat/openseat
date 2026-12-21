@@ -20,6 +20,8 @@
 
 #![allow(dead_code)]
 
+pub mod toolchain;
+
 use futures_util::{SinkExt, StreamExt};
 use openseat_types::config::HubConfig;
 use openseat_types::paths::Prefix;

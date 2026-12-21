@@ -200,6 +200,44 @@ pub struct PlanStep {
     pub env: BTreeMap<String, String>,
 }
 
+/// Why `text` is not a Cargo name that a selection may hold, or `None`.
+///
+/// A name is 1 to 64 bytes of ASCII letters, digits, `_` and `-`, and does
+/// not start with `-`, so that Cargo can never read it as an option. A
+/// feature may also hold one `/` between two names (`dep/feature`). The
+/// names `test` and `bench` are not a profile a build may name. `what`
+/// says which field it is.
+pub fn rust_name_refused(what: &str, text: &str) -> Option<String> {
+    let name = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 64
+            && !part.starts_with('-')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    let fine = if what == "features" || what == "feature" {
+        match text.split_once('/') {
+            Some((package, feature)) => name(package) && name(feature),
+            None => name(text),
+        }
+    } else {
+        name(text)
+    };
+    if !fine {
+        return Some(format!(
+            "`{what}` must be a Cargo name: 1 to 64 letters, digits, `_` or `-`, not starting \
+             with `-`"
+        ));
+    }
+    if what == "profile" && (text == "test" || text == "bench") {
+        return Some(format!(
+            "`{what}` cannot be `{text}`: name `release`, `dev` or your own"
+        ));
+    }
+    None
+}
+
 /// The most extra build steps of one plan.
 pub const MAX_BUILD_STEPS: usize = 8;
 /// The most arguments of one build step, the program included.
@@ -1202,6 +1240,31 @@ mod tests {
             defaults: SpaceSettings::default(),
             params: None,
         }
+    }
+
+    #[test]
+    fn a_selection_that_is_not_a_cargo_name_is_refused() {
+        for bad in [
+            "--config=build.rustc-wrapper='/bin/sh'",
+            "-Zx",
+            "a b",
+            "a\nb",
+            "",
+            "ü",
+        ] {
+            assert!(rust_name_refused("bin", bad).is_some(), "{bad:?}");
+        }
+        assert!(rust_name_refused("bin", &"a".repeat(65)).is_some());
+        for good in ["hello", "my-app_2"] {
+            assert_eq!(rust_name_refused("bin", good), None);
+        }
+        assert_eq!(rust_name_refused("features", "serde/derive"), None);
+        assert!(rust_name_refused("features", "a/b/c").is_some());
+        assert!(rust_name_refused("features", "/x").is_some());
+        assert!(rust_name_refused("bin", "a/b").is_some());
+        assert!(rust_name_refused("profile", "test").is_some());
+        assert!(rust_name_refused("profile", "bench").is_some());
+        assert_eq!(rust_name_refused("profile", "release"), None);
     }
 
     #[test]
