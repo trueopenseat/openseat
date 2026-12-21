@@ -6129,6 +6129,7 @@ async fn plans_without_an_image_and_r_are_refused() {
             os: "debian".into(),
             os_version: "12".into(),
             arch: std::env::consts::ARCH.into(),
+            libc: None,
         },
         interpreters: Default::default(),
         tools: BTreeMap::new(),

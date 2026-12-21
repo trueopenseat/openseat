@@ -49,6 +49,7 @@ fn current() -> FoundImage {
             os: "debian".into(),
             os_version: "12".into(),
             arch: "x86_64".into(),
+            libc: None,
         }),
         state: ImageState::Usable,
         reason: None,

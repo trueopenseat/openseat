@@ -694,6 +694,7 @@ fn image_of(backend: &str) -> openseat_exec::ImageUse {
             os: "ubuntu".into(),
             os_version: "24.04".into(),
             arch: "x86_64".into(),
+            libc: None,
         },
         interpreters: Default::default(),
         tools: Default::default(),
@@ -2614,6 +2615,7 @@ fn building_in_place(two: &Two, dir: &Path) -> (Backends, String) {
         os: "ubuntu".into(),
         os_version: "24.04".into(),
         arch: "x86_64".into(),
+        libc: None,
     };
     let key = "c7".repeat(32);
     let env = layout.environment(&key);

@@ -4384,6 +4384,7 @@ mod tests {
                 os: "debian".into(),
                 os_version: "12".into(),
                 arch: "x86_64".into(),
+                libc: None,
             }),
             state,
             reason: (state != ImageState::Usable).then(|| "its self-test failed".to_owned()),

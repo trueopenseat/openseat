@@ -58,6 +58,18 @@ pub struct Platform {
     pub os_version: String,
     /// The processor architecture, such as `x86_64`.
     pub arch: String,
+    /// The C library, when it is glibc and its version is known. A record
+    /// written before the platform learned it has none, and is judged on
+    /// the three fields above alone (RS-33).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libc: Option<Libc>,
+}
+
+/// A C library: its name (`glibc`) and its version (`2.39`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Libc {
+    pub name: String,
+    pub version: String,
 }
 
 impl Platform {
@@ -66,7 +78,13 @@ impl Platform {
         let text = std::fs::read_to_string("/etc/os-release")
             .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"))
             .unwrap_or_default();
-        Self::from_os_release(&text, std::env::consts::ARCH)
+        let mut platform = Self::from_os_release(&text, std::env::consts::ARCH);
+        platform.libc =
+            elf::sandbox_glibc(Path::new("/"), &platform.arch).map(|(_, version)| Libc {
+                name: "glibc".to_owned(),
+                version: version.to_string(),
+            });
+        platform
     }
 
     /// The platform that an `os-release` file describes.
@@ -82,6 +100,7 @@ impl Platform {
             os: field("ID").unwrap_or_else(|| "unknown".to_owned()),
             os_version: field("VERSION_ID").unwrap_or_else(|| "unknown".to_owned()),
             arch: arch.to_owned(),
+            libc: None,
         }
     }
 }
@@ -227,9 +246,19 @@ pub struct EnvRecord {
 }
 
 /// Whether an environment was built for another platform than `now`. Such
-/// an environment is not used; its spaces show `platform_changed`.
+/// an environment is not used; its spaces show `platform_changed`. A record
+/// without a C library (every Python and R environment built before the
+/// platform learned it) is judged on `os`, `os_version` and `arch` alone;
+/// one with a C library is also changed when `now` has another.
 pub fn platform_changed(record: &EnvRecord, now: &Platform) -> bool {
-    record.platform != *now
+    let then = &record.platform;
+    then.os != now.os
+        || then.os_version != now.os_version
+        || then.arch != now.arch
+        || then
+            .libc
+            .as_ref()
+            .is_some_and(|libc| now.libc.as_ref() != Some(libc))
 }
 
 /// Server settings that builds need.
@@ -2648,6 +2677,7 @@ mod tests {
             os: "ubuntu".into(),
             os_version: "24.04".into(),
             arch: "x86_64".into(),
+            libc: None,
         }
     }
 
@@ -2999,6 +3029,7 @@ mod tests {
                         os: "debian".into(),
                         os_version: "13".into(),
                         arch: "aarch64".into(),
+                        libc: None,
                     };
                     p.repositories.clear();
                 }),
@@ -3010,6 +3041,90 @@ mod tests {
             change(&mut parts);
             assert_eq!(parts.key(), recorded, "{name}");
         }
+    }
+
+    #[test]
+    fn a_python_or_r_environment_keeps_its_key_and_its_record_after_the_platform_learns_its_c_library()
+     {
+        let glibc = |version: &str| Libc {
+            name: "glibc".into(),
+            version: version.into(),
+        };
+        // The keys of two environments as the release before this one wrote
+        // them: the platform's C library is not a part of the key.
+        let mut python = Parts::new();
+        python.platform.libc = Some(glibc("2.39"));
+        assert_eq!(
+            python.key(),
+            "d0bcf799d6098272c891f65b0a0a4519d0e1bab87c6401f03f193aaa27b374a9"
+        );
+        let mut r = Parts::new();
+        r.kind = EnvKind::RRenv;
+        r.version = "4.4.1".into();
+        r.path = "/opt/R/4.4.1/bin/Rscript".into();
+        r.repositories = vec!["https://packagemanager.example/cran".into()];
+        r.tool = "renv 1.1.5".into();
+        r.platform.libc = Some(glibc("2.40"));
+        assert_eq!(
+            r.key(),
+            "b8f8b0bac685dd26040d009684baa5e3cfdf19f9358444eace4759adfd49f1ff"
+        );
+
+        // A record the release before wrote has no `libc`.
+        let before = serde_json::json!({
+            "key": "a".repeat(64),
+            "kind": "python_uv_lock",
+            "platform": {"os": "ubuntu", "os_version": "24.04", "arch": "x86_64"},
+            "interpreter": {"version": "3.13.1", "path": "/usr/bin/python3.13"},
+            "private_space_id": null,
+            "built_at": 1,
+        });
+        let record: EnvRecord = serde_json::from_value(before).unwrap();
+        assert_eq!(record.platform.libc, None);
+        let now = |libc: Option<Libc>| Platform { libc, ..platform() };
+        assert!(!platform_changed(&record, &now(Some(glibc("2.39")))));
+        assert!(!platform_changed(&record, &now(None)));
+        assert!(platform_changed(
+            &record,
+            &Platform {
+                arch: "aarch64".into(),
+                ..now(Some(glibc("2.39")))
+            }
+        ));
+        // A record that has a C library is also judged on it.
+        let mut with = record.clone();
+        with.platform.libc = Some(glibc("2.39"));
+        assert!(!platform_changed(&with, &now(Some(glibc("2.39")))));
+        assert!(platform_changed(&with, &now(Some(glibc("2.40")))));
+        assert!(platform_changed(&with, &now(None)));
+    }
+
+    #[test]
+    fn a_platform_with_a_c_library_writes_it_and_one_without_writes_nothing() {
+        let without = serde_json::to_value(platform()).unwrap();
+        assert!(without.get("libc").is_none(), "{without}");
+        let with = serde_json::to_value(Platform {
+            libc: Some(Libc {
+                name: "glibc".into(),
+                version: "2.39".into(),
+            }),
+            ..platform()
+        })
+        .unwrap();
+        assert_eq!(
+            with["libc"],
+            serde_json::json!({"name": "glibc", "version": "2.39"})
+        );
+        // The platform of this host knows its C library when it has one.
+        let here = Platform::detect();
+        if let Some(libc) = &here.libc {
+            assert_eq!(libc.name, "glibc");
+            assert!(libc.version.contains('.'));
+        }
+        assert_eq!(
+            Platform::from_os_release("ID=ubuntu\n", "x86_64").libc,
+            None
+        );
     }
 
     #[test]

@@ -1077,6 +1077,7 @@ async fn a_move_records_the_target_backend_and_its_image_together() {
             os: "debian".into(),
             os_version: "12".into(),
             arch: "x86_64".into(),
+            libc: None,
         }),
         state: openseat_types::api::images::ImageState::Usable,
         reason: None,
