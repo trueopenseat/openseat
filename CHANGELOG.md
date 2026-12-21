@@ -8,6 +8,17 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
+### Reference pages from the code
+
+- The pages `docs/reference/http-routes.md`, `error-codes.md` and
+  `permissions.md` are written from the route table, the error codes and the
+  permission catalogue. A test (`cargo test -p openseat-types --test
+  reference`) fails when a page is not what the code gives; refresh it with
+  `OPENSEAT_UPDATE_DOCS=1`.
+- `cargo xtask site` begins: it places the documents by `site/nav.toml`,
+  gives every heading GitHub's id, rewrites relative links and turns alerts
+  into callouts, and fails on a document nobody placed or a broken link.
+
 ### Fixes
 
 - `GET /api/v1/admin/backends` (`openseat admin backends`) no longer hangs
