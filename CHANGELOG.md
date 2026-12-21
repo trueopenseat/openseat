@@ -105,6 +105,8 @@ See the status and the known limitations in the [README](./README.md).
   who may not create a space (a viewer, for one). A `HEAD` request is
   checked as the `GET` of its route. A route that answers without
   checking its caller answers `500 access.unchecked` instead.
+- Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
+  socket it must serve on. No running instance is replaced for it.
 
 ### Dashboard: the Kubernetes views
 
