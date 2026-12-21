@@ -81,6 +81,10 @@ See the status and the known limitations in the [README](./README.md).
   Pagefind, and `site/checks/search.mjs` checks in a browser that a
   command or an error code finds its page. The site workflow's actions now
   run on Node.js 24.
+- The site has one version for `dev` and one for each of the newest five
+  minor releases, each built from its newest patch tag. The site's root
+  sends to the newest release (to `dev` before the first), `versions.json`
+  feeds the version switcher, and the site's 404 page names every version.
 
 ### Dashboard: the Kubernetes views
 

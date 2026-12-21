@@ -9,6 +9,7 @@ mod nav;
 mod pages;
 mod tools;
 mod urls;
+mod versions;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -864,6 +865,44 @@ pub fn tools_main() -> ExitCode {
             for p in problems {
                 eprintln!("site-tools: {p}");
             }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+/// `cargo xtask site-versions`: the matrix of the workflow, as JSON.
+pub fn versions_main() -> ExitCode {
+    match versions::from_repository(&repo_root()) {
+        Ok(v) => {
+            println!("{}", versions::matrix(&v));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("site-versions: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `cargo xtask site-assemble <out>`: the root's files, from `SITE_BASE_URL`
+/// and the tags. Fails when a version of the matrix is missing from `<out>`.
+pub fn assemble_main(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let result = (|| -> Result<(), String> {
+        let out = args
+            .next()
+            .ok_or("usage: cargo xtask site-assemble <out>")?;
+        let root = urls::site_root(&std::env::var("SITE_BASE_URL").unwrap_or_default())?;
+        let v = versions::from_repository(&repo_root())?;
+        versions::assemble(Path::new(&out), &v, &root).map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("site-assemble: {e}");
             ExitCode::FAILURE
         }
     }

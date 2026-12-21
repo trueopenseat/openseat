@@ -1129,40 +1129,165 @@ mod build {
 }
 
 #[test]
-fn a_tag_never_deploys_and_a_deploy_is_never_cancelled() {
+fn a_tag_deploys_and_a_deploy_is_never_cancelled() {
     let text = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/site.yml"),
     )
     .unwrap();
     let deploy = text.split("\n  deploy:").nth(1).unwrap();
     let deploy = deploy.split("\n  external:").next().unwrap();
-    assert!(deploy.contains("github.ref_type != 'tag'"));
+    assert!(!deploy.contains("ref_type"), "a tag must deploy");
+    assert!(deploy.contains("needs: assemble"));
     assert!(deploy.contains("cancel-in-progress: false"));
     // No concurrency before `jobs:`: it would cancel a running deploy.
     let head = text.split("\njobs:").next().unwrap();
     assert!(!head.contains("\nconcurrency:"));
 }
 
-#[test]
-fn the_root_page_sends_to_dev_and_loads_nothing() {
-    let script =
-        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../site/build.sh"))
-            .unwrap();
-    for needed in [
-        "<meta http-equiv=\"refresh\" content=\"0; url=dev/\">",
-        "<a href=\"dev/\">",
-        "<link rel=\"canonical\" href=\"${ROOT}dev/\">",
-        "Content-Security-Policy",
-        "script-src 'self' 'wasm-unsafe-eval'",
-        "\"$out/index.html\"",
-        "\"$out/404.html\"",
-        "S6",
-    ] {
-        assert!(script.contains(needed), "build.sh lacks: {needed}");
+mod versions {
+    use super::super::versions::*;
+    use std::path::Path;
+
+    fn tag(name: &str, has_site: bool) -> Tag {
+        Tag {
+            name: name.to_owned(),
+            has_site,
+        }
     }
-    assert!(!script.contains("<script"), "the root pages hold no script");
-    assert!(
-        !script.contains("style="),
-        "the root pages hold no inline style"
-    );
+
+    const REPO: &str = "https://github.com/owner/repo";
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("xtask-versions-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A version's built directory, holding only its home page.
+    fn built_dir(out: &Path, v: &Versions) {
+        for b in &v.built {
+            std::fs::create_dir_all(out.join(&b.id)).unwrap();
+            std::fs::write(out.join(&b.id).join("index.html"), "x").unwrap();
+        }
+    }
+
+    #[test]
+    fn the_newest_patch_of_the_five_newest_minors_is_built() {
+        let tags: Vec<Tag> = [
+            "v0.1.0",
+            "v0.1.2",
+            "v0.2.0",
+            "v0.3.0",
+            "v0.4.0",
+            "v0.5.0",
+            "v0.6.0",
+            "v0.6.1",
+            "v0.7.0-rc.1",
+            "v0.10.0",
+            "v1",
+        ]
+        .iter()
+        .map(|n| tag(n, true))
+        .chain([tag("v0.0.9", false)])
+        .collect();
+        let v = select(&tags, REPO);
+        let ids: Vec<&str> = v.built.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["dev", "0.10", "0.6", "0.5", "0.4", "0.3"]);
+        assert_eq!(v.built[0].git_ref, "main");
+        assert_eq!(v.built[2].git_ref, "v0.6.1");
+        let older: Vec<&str> = v.older.iter().map(|o| o.0.as_str()).collect();
+        assert_eq!(older, ["0.2", "0.1", "0.0"]);
+        assert_eq!(v.older[1].1, format!("{REPO}/tree/v0.1.2/docs"));
+        assert_eq!(v.newest(), Some("0.10"));
+        assert!(matrix(&v).starts_with(
+            "{\"include\":[{\"id\":\"dev\",\"ref\":\"main\"},{\"id\":\"0.10\",\"ref\":\"v0.10.0\"}"
+        ));
+    }
+
+    #[test]
+    fn a_minor_without_site_is_never_built() {
+        let v = select(&[tag("v0.1.0", false)], REPO);
+        assert_eq!(v.built.len(), 1);
+        assert_eq!(v.older.len(), 1);
+    }
+
+    #[test]
+    fn before_the_first_release_the_matrix_is_dev_and_the_root_sends_to_dev() {
+        let v = select(&[], REPO);
+        assert_eq!(
+            matrix(&v),
+            "{\"include\":[{\"id\":\"dev\",\"ref\":\"main\"}]}"
+        );
+        assert_eq!(v.newest(), None);
+        assert!(versions_json(&v).starts_with("{\"newest\":null,\"versions\":[{\"id\":\"dev\""));
+        let out = scratch("dev");
+        built_dir(&out, &v);
+        assemble(&out, &v, "https://docs.example.test/").unwrap();
+        for f in ["index.html", "latest/index.html"] {
+            let s = std::fs::read_to_string(out.join(f)).unwrap();
+            assert!(
+                s.contains("url=https://docs.example.test/dev/\""),
+                "{f}: {s}"
+            );
+        }
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn the_root_sends_to_the_newest_release() {
+        let v = select(&[tag("v0.1.0", true), tag("v0.2.3", true)], REPO);
+        let out = scratch("newest");
+        built_dir(&out, &v);
+        assemble(&out, &v, "https://docs.example.test/").unwrap();
+        let s = std::fs::read_to_string(out.join("index.html")).unwrap();
+        assert!(s.contains("url=https://docs.example.test/0.2/\""), "{s}");
+        assert!(
+            s.contains("<a href=\"https://docs.example.test/0.2/\">"),
+            "{s}"
+        );
+        let j = std::fs::read_to_string(out.join("versions.json")).unwrap();
+        assert!(
+            j.starts_with("{\"newest\":\"0.2\",\"versions\":[{\"id\":\"dev\""),
+            "{j}"
+        );
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_version_that_was_not_built_fails_the_assembly() {
+        let v = select(&[tag("v0.1.0", true)], REPO);
+        let out = scratch("missing");
+        built_dir(&out, &v);
+        std::fs::remove_dir_all(out.join("0.1")).unwrap();
+        let e = assemble(&out, &v, "https://docs.example.test/").unwrap_err();
+        assert!(e.to_string().contains("version 0.1 was not built"), "{e}");
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn the_root_404_names_every_version_without_scripts() {
+        let v = select(&[tag("v0.1.0", true), tag("v0.0.5", false)], REPO);
+        let out = scratch("n404");
+        built_dir(&out, &v);
+        assemble(&out, &v, "https://docs.example.test/").unwrap();
+        let s = std::fs::read_to_string(out.join("404.html")).unwrap();
+        for id in ["dev", "0.1"] {
+            assert!(
+                s.contains(&format!("<a href=\"https://docs.example.test/{id}/\">")),
+                "{id}: {s}"
+            );
+        }
+        assert!(
+            s.contains(&format!("<a href=\"{REPO}/tree/v0.0.5/docs\">")),
+            "{s}"
+        );
+        assert!(s.contains("Content-Security-Policy"));
+        assert!(s.contains("script-src 'self' 'wasm-unsafe-eval'"));
+        for line in s.lines().filter(|l| l.contains("<script")) {
+            assert!(line.contains(" src=\""), "an inline script: {line}");
+        }
+        assert!(!s.contains(" style=\"") && !s.contains("<style"));
+        std::fs::remove_dir_all(&out).unwrap();
+    }
 }
