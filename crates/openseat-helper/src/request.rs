@@ -1257,6 +1257,7 @@ impl Helper {
                 steps,
                 bundle: bundle_checked,
                 resolve: None,
+                rust: None,
             },
         )
         .map_err(Refusal::refused)?;
@@ -1390,6 +1391,7 @@ impl Helper {
                 steps: &[],
                 bundle: None,
                 resolve: Some(python_version),
+                rust: None,
             },
         )
         .map_err(Refusal::refused)?;
