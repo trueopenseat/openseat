@@ -89,7 +89,8 @@ fn routes_page() -> String {
     }
     out.push_str(
         "\nThe request and response types of these routes are in \
-         [the source](../../crates/openseat-types/src/api/).\n",
+         [the source](../../crates/openseat-types/src/api/). On the documentation \
+         website they are also in the Rust API page, made by rustdoc.\n",
     );
     out
 }

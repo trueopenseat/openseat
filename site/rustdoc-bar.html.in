@@ -1,0 +1,1 @@
+<div style="padding:0.4rem 1rem;font:14px system-ui,sans-serif;background:rgba(128,128,128,0.15);border-bottom:1px solid rgba(128,128,128,0.4)"><a href="@BASE@" style="color:inherit;text-decoration:underline">Back to the OpenSeat documentation</a> (version @VERSION@, API from commit @COMMIT@)</div>

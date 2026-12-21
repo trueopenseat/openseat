@@ -32,6 +32,75 @@ pub struct Options {
     /// A changelog version whose text is more than this many bytes gzipped
     /// is cut into a page for each `###` heading.
     pub changelog_budget: usize,
+    /// The built rustdoc of this version (`<crate>/index.html`, and a file
+    /// `COMMIT`), or none: the Rust API page then says it is not built.
+    pub rust_dir: Option<PathBuf>,
+}
+
+/// The crates of the workspace whose rustdoc is in `dir`, as their
+/// directory names (`openseat_types`).
+fn rustdoc_crates(repo: &Path, dir: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(repo.join("crates"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("Cargo.toml")) else {
+            continue;
+        };
+        let Ok(manifest) = text.parse::<toml::Table>() else {
+            continue;
+        };
+        let Some(name) = manifest
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+        else {
+            continue;
+        };
+        let dir_name = name.replace('-', "_");
+        if dir.join(&dir_name).join("index.html").is_file() {
+            names.push(dir_name);
+        }
+    }
+    names.sort();
+    names
+}
+
+/// The body of the Rust API page: links to the crates' rustdoc, or why
+/// there is none.
+fn rust_api_text(o: &Options) -> String {
+    let crates = o
+        .rust_dir
+        .as_deref()
+        .map(|d| (d, rustdoc_crates(&o.repo, d)))
+        .filter(|(_, c)| !c.is_empty());
+    let Some((dir, crates)) = crates else {
+        return if o.version == "dev" {
+            "The API documentation of `dev` is built every week, and it is not there yet. Until then, the types of the HTTP API are in the page on the HTTP routes, and the source is in the repository.\n".to_owned()
+        } else {
+            "The API documentation is not built for this version. The types of the HTTP API are in the page on the HTTP routes, and the source of this version is in the repository.\n".to_owned()
+        };
+    };
+    let commit = std::fs::read_to_string(dir.join("COMMIT")).unwrap_or_default();
+    let commit = commit.trim();
+    let commit = if !commit.is_empty() && commit.chars().all(|c| c.is_ascii_hexdigit()) {
+        commit.chars().take(12).collect::<String>()
+    } else {
+        "an unknown commit".to_owned()
+    };
+    let base = o.site_root.as_deref().unwrap_or("/").trim_end_matches('/');
+    let mut text = format!(
+        "The API documentation of the crates of this workspace, made by rustdoc from {commit}. Each page has a bar that leads back to these documents.\n\n"
+    );
+    for c in crates {
+        text.push_str(&format!(
+            "- [`{c}`]({base}/{}/api/{c}/index.html)\n",
+            o.version
+        ));
+    }
+    text
 }
 
 /// A TOML string with its quotes, escaped.
@@ -618,8 +687,28 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
                         editable: false,
                     });
                 }
-                // The Rust API page is made by the rustdoc job (Task S7).
-                Entry::Special(nav::Special::RustApi) => {}
+                Entry::Special(nav::Special::RustApi) => {
+                    let file = PathBuf::from("Cargo.toml");
+                    let zola_path = format!("{}/rust-api.md", section.id);
+                    if !claim(&zola_path, &file, &mut problems) {
+                        continue;
+                    }
+                    items.push(Item {
+                        kind: Kind::Page,
+                        source: file,
+                        zola_path,
+                        text: rust_api_text(o),
+                        title: "Rust API".to_owned(),
+                        weight,
+                        nav_title: None,
+                        aliases: Vec::new(),
+                        generated: Some(
+                            "This page is made from the rustdoc of the workspace when the site is built. It has no edit link."
+                                .to_owned(),
+                        ),
+                        editable: false,
+                    });
+                }
             }
         }
     }
@@ -798,6 +887,7 @@ pub fn main(args: impl Iterator<Item = String>) -> ExitCode {
 
 fn run(mut args: impl Iterator<Item = String>) -> Result<(), Vec<String>> {
     let (mut version, mut commit, mut site_root) = ("dev".to_owned(), None, None);
+    let mut rust_dir = None;
     while let Some(a) = args.next() {
         let mut value = |name: &str| {
             args.next()
@@ -807,9 +897,10 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Vec<String>> {
             "--version" => version = value("--version")?,
             "--commit" => commit = Some(value("--commit")?),
             "--site-root" => site_root = Some(value("--site-root")?),
+            "--rust-dir" => rust_dir = Some(PathBuf::from(value("--rust-dir")?)),
             other => {
                 return Err(vec![format!(
-                    "unknown argument {other}; usage: cargo xtask site [--version <v>] [--commit <sha>] [--site-root <url>]"
+                    "unknown argument {other}; usage: cargo xtask site [--version <v>] [--commit <sha>] [--site-root <url>] [--rust-dir <dir>]"
                 )]);
             }
         }
@@ -830,6 +921,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Vec<String>> {
         date,
         site_root,
         changelog_budget: CHANGELOG_BUDGET,
+        rust_dir,
     })
 }
 

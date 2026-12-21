@@ -26,12 +26,28 @@ fi
 urls="$(cargo xtask site-urls "$version")"
 eval "$urls"
 
-cargo xtask site --version "$version" --site-root "$ROOT"
+# The rustdoc of this version, if there is one (see site/rustdoc.sh). Its
+# absence is not a failure: the Rust API page says so.
+rust_args=()
+rustdoc=""
+if [ -n "${SITE_RUSTDOC_DIR:-}" ] && [ -f "$SITE_RUSTDOC_DIR/COMMIT" ]; then
+  rustdoc="$(cd "$SITE_RUSTDOC_DIR" && pwd)"
+  rust_args=(--rust-dir "$rustdoc")
+fi
+
+cargo xtask site --version "$version" --site-root "$ROOT" "${rust_args[@]}"
 
 "$SITE_TOOLS/zola" --root site build --base-url "$BASE" --output-dir "$out/$version" --force
 
 # The search index, for the pages of this version.
 "$SITE_TOOLS/pagefind" --site "$out/$version"
+
+# The rustdoc goes in after the search index: it is not part of the search.
+if [ -n "$rustdoc" ]; then
+  mkdir -p "$out/$version/api"
+  cp -r "$rustdoc/." "$out/$version/api/"
+  rm -f "$out/$version/api/COMMIT"
+fi
 
 # Offline check of every link and fragment: an address of this version is
 # read from the built files; an address of another version is skipped.
@@ -39,4 +55,5 @@ cargo xtask site --version "$version" --site-root "$ROOT"
   --index-files index.html \
   --remap "$BASE_RE file://$out/$version/" \
   --exclude "$ROOT_RE" \
+  --exclude-path "$out/$version/api" \
   "$out/$version/**/*.html"
