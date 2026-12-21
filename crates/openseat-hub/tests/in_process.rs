@@ -2344,6 +2344,252 @@ async fn a_hub_whose_store_was_closed_does_not_keep_the_next_one_of_its_process_
     }
 }
 
+/// AC0: a member of this release starts on a schema that a newer release
+/// left with role keys this one does not know, and gives them no access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them_no_access() {
+    use openseat_store::model::{Principal, note_unknown_role};
+    use openseat_store::repo::{GroupRepo, SpaceRepo, UserRepo};
+    use openseat_store::testing_roles::{self, KeyAt};
+    const K1: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61";
+    const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
+    const K3: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a63";
+    let extra = "allow_insecure_cookies = true";
+    let dir = tempfile::Builder::new()
+        .prefix("osh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let app = startup::build(config(dir.path(), extra), None).await.unwrap();
+    startup::recover(&app).await.unwrap();
+    let otp = app.auth.init_admin("admin", None).await.unwrap().password;
+    let admin = token_for(&app, "admin", &otp, true).await;
+    let one = Fixture {
+        router: api::router(Arc::clone(&app)),
+        app: Arc::clone(&app),
+        admin: admin.clone(),
+        _dir: tempfile::tempdir_in("/tmp").unwrap(),
+    };
+    let mut tokens = std::collections::BTreeMap::new();
+    for name in ["carol", "dave", "olga"] {
+        let made = json(
+            &one,
+            "POST",
+            "/api/v1/users",
+            &admin,
+            serde_json::json!({"name": name, "role": "publisher"}),
+        )
+        .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+        let otp = made.json()["one_time_password"].as_str().unwrap().to_owned();
+        tokens.insert(name, token_for(&app, name, &otp, false).await);
+    }
+    let olga = tokens["olga"].clone();
+    let made = json(
+        &one,
+        "POST",
+        "/api/v1/groups",
+        &admin,
+        serde_json::json!({"name": "auditors", "members": ["dave"]}),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    for name in ["sales", "open", "shown"] {
+        let made = json(
+            &one,
+            "POST",
+            "/api/v1/spaces",
+            &olga,
+            serde_json::json!({"name": name, "type": "fastapi"}),
+        )
+        .await;
+        assert_eq!(made.status, StatusCode::CREATED, "{name}: {:?}", made.json());
+    }
+    let put_access = |space: &'static str, body: serde_json::Value| {
+        let one = &one;
+        let olga = olga.clone();
+        async move {
+            let now = send(
+                one,
+                "GET",
+                &format!("/api/v1/spaces/{space}/access"),
+                Some(&olga),
+                &[],
+                Body::empty(),
+            )
+            .await
+            .json();
+            let revision = now["revision"].to_string();
+            let put = send(
+                one,
+                "PUT",
+                &format!("/api/v1/spaces/{space}/access"),
+                Some(&olga),
+                &[("if-match", &revision), ("content-type", "application/json")],
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(put.status, StatusCode::OK, "{:?}", put.json());
+        }
+    };
+    put_access(
+        "sales",
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": "carol", "role": "viewer"},
+            {"principal_kind": "group", "principal": "auditors", "role": "collaborator"}
+        ]}),
+    )
+    .await;
+    put_access("open", serde_json::json!({"visibility": "all_users", "rules": []})).await;
+    put_access("shown", serde_json::json!({"visibility": "public", "rules": []})).await;
+
+    // As a newer release would leave the database.
+    let store = app.store.clone();
+    let carol_id = store.user_by_name("carol").await.unwrap().unwrap().id;
+    let auditors = store.group_by_name("auditors").await.unwrap().unwrap().id;
+    let sales = store.space_by_name("sales").await.unwrap().unwrap().id;
+    testing_roles::add_newer_schema(&store).await.unwrap();
+    testing_roles::write_key(&store, KeyAt::User(carol_id), K1)
+        .await
+        .unwrap();
+    let rule_of = |principal| KeyAt::Rule {
+        space: sales,
+        principal,
+    };
+    testing_roles::write_key(&store, rule_of(Principal::User(carol_id)), K2)
+        .await
+        .unwrap();
+    testing_roles::write_key(&store, rule_of(Principal::Group(auditors)), K2)
+        .await
+        .unwrap();
+    testing_roles::write_key(&store, KeyAt::GroupRole(auditors), K3)
+        .await
+        .unwrap();
+    app.dispatcher.shutdown();
+    app.events.flush().await;
+    app.store.close().await;
+    drop(one);
+
+    // A Hub of this release starts on that schema.
+    let app = startup::build(config(dir.path(), extra), None).await.unwrap();
+    startup::recover(&app).await.unwrap();
+    let two = Fixture {
+        router: api::router(Arc::clone(&app)),
+        app: Arc::clone(&app),
+        admin: admin.clone(),
+        _dir: tempfile::tempdir_in("/tmp").unwrap(),
+    };
+    let get = |path: &'static str, token: String| {
+        let two = &two;
+        async move { send(two, "GET", path, Some(&token), &[], Body::empty()).await }
+    };
+    // carol signs in again, with her password.
+    let client: IpAddr = [127, 0, 0, 1].into();
+    let carol = app
+        .auth
+        .exchange_password(
+            &TokenRequest {
+                username: "carol".into(),
+                password: PASSWORD.into(),
+                label: "again".into(),
+                admin: false,
+                provider: None,
+            },
+            client,
+        )
+        .await
+        .unwrap()
+        .token;
+    let me = get("/api/v1/users/me", carol.clone()).await;
+    assert_eq!(me.status, StatusCode::OK, "{:?}", me.json());
+    assert_eq!(me.json()["role"], "unknown");
+    assert_eq!(get("/api/v1/spaces/sales", carol.clone()).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(get("/api/v1/spaces/open", carol.clone()).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(get("/api/v1/spaces/shown", carol.clone()).await.status, StatusCode::OK);
+    let made = json(
+        &two,
+        "POST",
+        "/api/v1/spaces",
+        &carol,
+        serde_json::json!({"name": "carols", "type": "fastapi"}),
+    )
+    .await;
+    assert_eq!(
+        (made.status, made.error.as_deref()),
+        (StatusCode::FORBIDDEN, Some("auth.forbidden"))
+    );
+    assert_eq!(get("/api/v1/users", carol.clone()).await.status, StatusCode::FORBIDDEN);
+    // dave: the group's rule and the group's role give nothing.
+    let dave = tokens["dave"].clone();
+    assert_eq!(get("/api/v1/spaces/sales", dave).await.status, StatusCode::NOT_FOUND);
+    // olga: her ownership still counts, and the rules show as unknown.
+    let rules = get("/api/v1/spaces/sales/access", olga.clone()).await;
+    assert_eq!(rules.status, StatusCode::OK, "{:?}", rules.json());
+    let shown = rules.json();
+    let listed = shown["rules"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|r| r["role"] == "unknown"), "{shown}");
+    let revision = shown["revision"].to_string();
+    let back = send(
+        &two,
+        "PUT",
+        "/api/v1/spaces/sales/access",
+        Some(&olga),
+        &[("if-match", &revision), ("content-type", "application/json")],
+        serde_json::json!({"visibility": shown["visibility"], "rules": shown["rules"]}).to_string(),
+    )
+    .await;
+    assert_eq!(
+        (back.status.as_u16(), back.error.as_deref()),
+        (400, Some("role.not_found"))
+    );
+    let store = app.store.clone();
+    for principal in [Principal::User(carol_id), Principal::Group(auditors)] {
+        assert_eq!(
+            testing_roles::stored_key(&store, KeyAt::Rule { space: sales, principal })
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(K2)
+        );
+    }
+    assert_eq!(get("/api/v1/spaces/sales", olga.clone()).await.status, StatusCode::OK);
+    // The administrator sees the account as unknown, and the group.
+    let users = get("/api/v1/users", admin.clone()).await;
+    assert_eq!(users.status, StatusCode::OK);
+    let users = users.json();
+    let carol_row = users["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "carol")
+        .unwrap();
+    assert_eq!(carol_row["role"], "unknown");
+    assert_eq!(get("/api/v1/groups/auditors", admin.clone()).await.status, StatusCode::OK);
+    let carol_now = get("/api/v1/users/carol", admin.clone()).await.json();
+    let revision = carol_now["revision"].to_string();
+    let patched = send(
+        &two,
+        "PATCH",
+        "/api/v1/users/carol",
+        Some(&admin),
+        &[("if-match", &revision), ("content-type", "application/json")],
+        serde_json::json!({"email": "carol@example.test"}).to_string(),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.json());
+    assert_eq!(
+        testing_roles::stored_key(&store, KeyAt::User(carol_id))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(K1)
+    );
+    assert!(!note_unknown_role("server", K1));
+    assert!(!note_unknown_role("space", K2));
+    // This release never reads `groups.server_role`:
+    assert!(note_unknown_role("server", K3));
+}
+
 /// [C93, C116] A Hub that is dropped with its runtime, without an
 /// orderly stop, lets go of the member's lock and of its database: the
 /// next Hub of the process starts.

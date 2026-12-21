@@ -852,6 +852,15 @@ The rules:
     rewrites a table, and none keeps `nodes`, `node_beats` or `leases`
     locked longer than a heartbeat.
 
+**Roles.** This release reads a role it does not know, which a newer
+release made, as no access. The account still signs in, but it holds no
+server permission and reaches no space through that role, and a rule with
+such a role gives nothing. Each such role is logged once, as
+`role.unknown_key`. The release that lets administrators define roles
+needs this one first. During a rolling upgrade to it, an account with a
+custom role has less access on the members of this release until they
+are replaced.
+
 To upgrade:
 
 1.  Take a backup, and run the new binary's `openseat-hub check --upgrade`
