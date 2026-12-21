@@ -800,6 +800,17 @@ mod tests {
         "content_types.rs",
         "operator_types.rs",
         "attachments.rs",
+        "bundles.rs",
+        "foreign_bundles.rs",
+        "deployments.rs",
+        "versions.rs",
+        "changes.rs",
+        "sources.rs",
+        "instances.rs",
+        "runs.rs",
+        "logs.rs",
+        "variants.rs",
+        "follow.rs",
     ];
 
     /// What a handler of a moved file may not say: the checks by hand that

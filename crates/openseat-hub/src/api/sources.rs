@@ -1,6 +1,6 @@
 //! The Git source of a space, and deploying from it (stage 2b).
 
-use super::{ApiResult, Caller, Json, Role, no_content, ok, space_for, user_name};
+use super::{ApiResult, Caller, Json, no_content, ok, user_name};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -14,7 +14,6 @@ use openseat_types::api::sources::{
     DeployedSource, ExpectedSource, SetSource, Source, path_problem, ref_problem,
     repository_problem,
 };
-use openseat_types::api::tokens::Needed;
 use openseat_types::event::{Event, EventSink};
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
@@ -77,7 +76,7 @@ pub async fn get(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let source = app
         .store
         .source(granted.space.id)
@@ -173,7 +172,7 @@ pub async fn put_noting(
     body: SetSource,
     noted: Option<&str>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     let now = app.now();
     // A stolen automation token must not be able to point a space at
     // another repository (B14).
@@ -236,7 +235,7 @@ pub async fn unfollow(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     if app.store.source(granted.space.id).await?.is_none() {
         return Err(not_set(&granted.space));
     }
@@ -256,7 +255,7 @@ pub async fn delete(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     if app.store.delete_source(granted.space.id).await? {
         app.events.record(
             Event::new("source.cleared", app.now())

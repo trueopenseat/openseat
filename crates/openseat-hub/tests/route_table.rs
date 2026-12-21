@@ -11,8 +11,9 @@ use openseat_hub::startup;
 use openseat_hub::state::App;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::{
-    Method, Route, admin, backends, content_types, groups, hub_socket, identities, images,
-    integrations, interpreters, nodes, rebuilds, tokens, users,
+    Method, Route, admin, backends, bundles, changes, content_types, deployments, foreign_bundles,
+    groups, hub_socket, identities, images, instances, integrations, interpreters, logs, nodes,
+    rebuilds, runs, sources, tokens, users, variants, versions,
 };
 use openseat_types::config::HubConfig;
 use std::net::IpAddr;
@@ -298,10 +299,19 @@ async fn a_caller_made_for_a_review_is_checked_as_its_route_is() {
 }
 
 /// A path with something in each variable segment: the space `sales`.
-fn concrete(template: &str) -> String {
+fn concrete(template: &str, ids: &Ids) -> String {
+    let id = if template.contains("/deployments/") {
+        ids.deployment.clone()
+    } else if template.contains("/runs/") {
+        ids.run.clone()
+    } else if template.contains("/changes/") {
+        ids.change.clone()
+    } else {
+        openseat_types::id::DeploymentId::new().to_string()
+    };
     template
         .replace("{name}", "sales")
-        .replace("{id}", &openseat_types::id::DeploymentId::new().to_string())
+        .replace("{id}", &id)
         .replace("{number}", "1")
         .replace("{secret}", "A_NAME")
         .replace("{value}", "an-alias")
@@ -349,9 +359,14 @@ async fn snapshot(fixture: &Fixture) -> Vec<serde_json::Value> {
 }
 
 /// Calls each route once with this token and expects `403`.
-async fn all_refuse(fixture: &Fixture, token: &str, routes: &[Route]) {
+async fn all_refuse(n: &Narrow, token: &str, routes: &[Route]) {
+    let fixture = &n.fixture;
     for route in routes {
-        let path = concrete(route.path);
+        let mut path = concrete(route.path, &n.ids);
+        // The query a route reads before its handler runs.
+        if route.path.ends_with("/foreign-bundles") {
+            path.push_str("?format=zip");
+        }
         let mut headers = vec![("content-type", "application/json")];
         if route.if_match {
             headers.push(("if-match", "1"));
@@ -363,6 +378,8 @@ async fn all_refuse(fixture: &Fixture, token: &str, routes: &[Route]) {
         } else if route.path.ends_with("/integrations/{integration}") && route.method == Method::Put
         {
             Body::from(r#"{"as":"service"}"#)
+        } else if route.path.ends_with("/source") && route.method == Method::Put {
+            Body::from(r#"{"integration":"a-forge","repository":"a/b","ref":"main"}"#)
         } else if route.path.ends_with("/owner-approval") {
             Body::from(r#"{"state":"a state"}"#)
         } else {
@@ -387,14 +404,54 @@ async fn all_refuse(fixture: &Fixture, token: &str, routes: &[Route]) {
     }
 }
 
+/// The deployment, the run and the change that the space `sales` holds, and
+/// a run that belongs to a deployment.
+struct Ids {
+    deployment: String,
+    run: String,
+    deploy_run: String,
+    change: String,
+}
+
 /// The fixture of the refusal tests: the administrator, olga (a publisher)
 /// who owns the private space `sales`, and two narrow tokens: the
 /// administrator's with the scope `read`, and olga's with `run:other`, which
 /// opens `sales` and gives nothing there.
 struct Narrow {
+    ids: Ids,
     fixture: Fixture,
     admin_read: String,
     olga_other: String,
+}
+
+/// A deployment, two runs and a change in `sales`, written to the store.
+async fn written(fixture: &Fixture) -> Ids {
+    use openseat_store::conformance::{bundle, change, deployment, runs, version};
+    use openseat_store::model::ChangeKind;
+    use openseat_store::repo::{DeploymentRepo, RunRepo, SpaceRepo, UserRepo};
+    use openseat_types::api::runs::RunTrigger;
+    let store = &fixture.app.store;
+    let space = store.space_by_name("sales").await.unwrap().unwrap();
+    let owner = store.user_by_name("olga").await.unwrap().unwrap();
+    let bundle = bundle(&space, &"a".repeat(64));
+    store.insert_bundle(&bundle).await.unwrap();
+    let made = version(&bundle);
+    store.insert_version(&made).await.unwrap();
+    let deployment = deployment(&bundle, &owner);
+    store.lock_space(&deployment).await.unwrap();
+    let run = runs::run(&made, &owner);
+    store.insert_run(&run).await.unwrap();
+    let mut deploy_run = runs::run(&made, &owner);
+    deploy_run.trigger = RunTrigger::Deploy;
+    store.insert_run(&deploy_run).await.unwrap();
+    let change = change(&space, &owner, ChangeKind::Settings);
+    store.insert_change(&change).await.unwrap();
+    Ids {
+        deployment: deployment.id.to_string(),
+        run: run.id.to_string(),
+        deploy_run: deploy_run.id.to_string(),
+        change: change.id.to_string(),
+    }
 }
 
 async fn narrow() -> Narrow {
@@ -411,7 +468,9 @@ async fn narrow() -> Narrow {
     assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
     let admin_read = token_with(&fixture, &fixture.admin, &["read"]).await;
     let olga_other = token_with(&fixture, &olga, &["run:other"]).await;
+    let ids = written(&fixture).await;
     Narrow {
+        ids,
         fixture,
         admin_read,
         olga_other,
@@ -455,8 +514,8 @@ const SERVER_ACCOUNT_ROUTES: &[Route] = &[users::ME];
 async fn every_row_of_the_servers_routes_refuses_a_credential_without_its_need() {
     let n = narrow().await;
     let before = snapshot(&n.fixture).await;
-    all_refuse(&n.fixture, &n.admin_read, SERVER_ROUTES).await;
-    all_refuse(&n.fixture, &n.olga_other, SERVER_ACCOUNT_ROUTES).await;
+    all_refuse(&n, &n.admin_read, SERVER_ROUTES).await;
+    all_refuse(&n, &n.olga_other, SERVER_ACCOUNT_ROUTES).await;
     assert_eq!(snapshot(&n.fixture).await, before);
 }
 
@@ -494,7 +553,69 @@ const ACCOUNT_PERSON_ROUTES: &[Route] = &[
 async fn every_row_of_the_accounts_routes_refuses_a_credential_without_its_need() {
     let n = narrow().await;
     let before = snapshot(&n.fixture).await;
-    all_refuse(&n.fixture, &n.admin_read, ACCOUNT_SERVER_ROUTES).await;
-    all_refuse(&n.fixture, &n.olga_other, ACCOUNT_PERSON_ROUTES).await;
+    all_refuse(&n, &n.admin_read, ACCOUNT_SERVER_ROUTES).await;
+    all_refuse(&n, &n.olga_other, ACCOUNT_PERSON_ROUTES).await;
+    assert_eq!(snapshot(&n.fixture).await, before);
+}
+
+/// The routes of a space's deployments, runs and logs (Task D6) that a
+/// credential with the scope `read` may use, to read.
+const SPACE_READ_ROUTES: &[Route] = &[
+    deployments::LIST,
+    deployments::GET,
+    deployments::LOG,
+    versions::LIST,
+    changes::GET,
+    sources::GET,
+    instances::LIST,
+    runs::LIST,
+    runs::GET,
+    runs::LOG,
+    runs::OUTPUTS,
+    logs::LOGS,
+    logs::EVENTS,
+    variants::LIST,
+];
+
+/// The routes of the same group that change something.
+const SPACE_WRITE_ROUTES: &[Route] = &[
+    bundles::UPLOAD,
+    foreign_bundles::UPLOAD,
+    deployments::CREATE,
+    deployments::CANCEL,
+    versions::ACTIVATE,
+    sources::PUT,
+    sources::UNFOLLOW,
+    sources::DELETE,
+    instances::RESTART,
+    runs::CREATE,
+    runs::CANCEL,
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_row_of_a_spaces_deployments_runs_and_logs_refuses_a_credential_without_its_need() {
+    let n = narrow().await;
+    let before = snapshot(&n.fixture).await;
+    // A token that gives nothing in `sales` reads nothing and changes
+    // nothing there; the events of the Hub are the server's.
+    all_refuse(&n, &n.olga_other, SPACE_READ_ROUTES).await;
+    all_refuse(&n, &n.olga_other, SPACE_WRITE_ROUTES).await;
+    all_refuse(&n, &n.olga_other, &[logs::HUB_EVENTS]).await;
+    // A token that may only read changes nothing, and ends no run of a
+    // deployment.
+    all_refuse(&n, &n.admin_read, SPACE_WRITE_ROUTES).await;
+    for token in [&n.admin_read, &n.olga_other] {
+        let path = format!("/api/v1/runs/{}/cancel", n.ids.deploy_run);
+        let answer = send(
+            &n.fixture,
+            "POST",
+            &path,
+            Some(token),
+            &[("content-type", "application/json")],
+            Body::from("{}"),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::FORBIDDEN, "{path}");
+    }
     assert_eq!(snapshot(&n.fixture).await, before);
 }

@@ -1,14 +1,14 @@
 //! Instances of a space, and restarting them.
 
 use super::changes::change_out;
-use super::{ApiResult, Caller, Query, Role, accepted, ok, page, space_for};
+use super::{ApiResult, Caller, Query, accepted, ok, page};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_exec::remote::machine::PodSeen;
 use openseat_types::api::instances::{Instance, PodInfo};
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::{PageQuery, Timestamp};
+use openseat_types::permissions::Perm;
 use std::sync::Arc;
 
 pub async fn list(
@@ -17,9 +17,14 @@ pub async fn list(
     Path(name): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let mut items = instances_of(&app, granted.space.id);
-    attach_pods(&app, &mut items, caller.is_admin(), app.now());
+    attach_pods(
+        &app,
+        &mut items,
+        caller.holds(Perm::ServerStatusRead),
+        app.now(),
+    );
     Ok(ok(&page(
         items,
         |i| i.id.to_string(),
@@ -33,7 +38,7 @@ pub async fn restart(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     let change = app
         .deployer
         .restart(granted.space.id, caller.user_id())
