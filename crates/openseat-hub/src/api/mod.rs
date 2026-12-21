@@ -28,8 +28,12 @@ pub mod meta;
 pub mod nodes;
 pub mod notify;
 pub mod operator_types;
+#[cfg(test)]
+mod oracle;
 pub mod rebuilds;
 pub mod reviews;
+#[cfg(test)]
+mod route_scan;
 pub mod runs;
 pub mod schedules;
 pub mod secrets;
