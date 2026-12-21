@@ -9,11 +9,16 @@ use std::process::Command;
 /// How many minor versions are built besides `dev`.
 const MINORS_BUILT: usize = 5;
 
-/// A release tag `vX.Y.Z` and whether the tagged tree holds `site/nav.toml`.
+/// A release tag `vX.Y.Z` and whether its tree can build a release of the
+/// site: it holds the files of this versions logic (`BUILDABLE_MARKER`).
 pub struct Tag {
     pub name: String,
-    pub has_site: bool,
+    pub buildable: bool,
 }
+
+/// A file that exists from the piece that built versions on. A tag cut
+/// before it cannot be rebuilt by the workflow, so it is only linked.
+const BUILDABLE_MARKER: &str = "xtask/src/site/versions.rs";
 
 /// One version to build: its id (`dev`, `0.2`) and the git ref it is built from.
 #[derive(Debug, PartialEq)]
@@ -28,6 +33,8 @@ pub struct Versions {
     pub built: Vec<Built>,
     /// The minors that are not built: id and the address of `docs/` at the tag.
     pub older: Vec<(String, String)>,
+    /// The address of the repository, for the links of `older`.
+    pub repository: String,
 }
 
 impl Versions {
@@ -49,7 +56,7 @@ fn parse(tag: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some((a, b, c))
 }
 
-pub fn select(tags: &[Tag], repository: &str) -> Versions {
+pub fn select(tags: &[Tag], repository: &str, dev_ref: &str) -> Versions {
     // The newest patch of each minor.
     let mut minors: BTreeMap<(u64, u64), (u64, &Tag)> = BTreeMap::new();
     for t in tags {
@@ -62,22 +69,26 @@ pub fn select(tags: &[Tag], repository: &str) -> Versions {
     }
     let mut built = vec![Built {
         id: "dev".to_owned(),
-        git_ref: "main".to_owned(),
+        git_ref: dev_ref.to_owned(),
     }];
     let mut older = Vec::new();
     for ((a, b), (_, t)) in minors.iter().rev() {
         let id = format!("{a}.{b}");
-        if t.has_site && built.len() <= MINORS_BUILT {
+        if t.buildable && built.len() <= MINORS_BUILT {
             built.push(Built {
                 id,
-                git_ref: t.name.clone(),
+                git_ref: format!("refs/tags/{}", t.name),
             });
         } else {
             let repository = repository.trim_end_matches('/');
             older.push((id, format!("{repository}/tree/{}/docs", t.name)));
         }
     }
-    Versions { built, older }
+    Versions {
+        built,
+        older,
+        repository: repository.trim_end_matches('/').to_owned(),
+    }
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
@@ -90,7 +101,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
 }
 
 /// The versions of this repository, from its tags.
-pub fn from_repository(repo: &Path) -> Result<Versions, String> {
+pub fn from_repository(repo: &Path, dev_ref: &str) -> Result<Versions, String> {
     let out = git(repo, &["tag", "--list", "v*"])?;
     if !out.status.success() {
         return Err("git tag --list failed".to_owned());
@@ -100,12 +111,15 @@ pub fn from_repository(repo: &Path) -> Result<Versions, String> {
         if parse(name).is_none() {
             continue;
         }
-        let has_site = git(repo, &["cat-file", "-e", &format!("{name}:site/nav.toml")])?
-            .status
-            .success();
+        let buildable = git(
+            repo,
+            &["cat-file", "-e", &format!("{name}:{BUILDABLE_MARKER}")],
+        )?
+        .status
+        .success();
         tags.push(Tag {
             name: name.to_owned(),
-            has_site,
+            buildable,
         });
     }
     let config = std::fs::read_to_string(repo.join("site/config.toml"))
@@ -118,7 +132,7 @@ pub fn from_repository(repo: &Path) -> Result<Versions, String> {
         .and_then(|e| e.get("repository"))
         .and_then(toml::Value::as_str)
         .ok_or("site/config.toml has no extra.repository")?;
-    Ok(select(&tags, repository))
+    Ok(select(&tags, repository, dev_ref))
 }
 
 /// The matrix of the workflow: `{"include":[{"id":"dev","ref":"main"},…]}`.
@@ -282,4 +296,113 @@ pub fn assemble(out: &Path, v: &Versions, root: &str) -> io::Result<()> {
         ),
     )?;
     Ok(())
+}
+
+/// The plan for the assembling job: the versions to build and the ones that are not.
+pub fn plan_json(v: &Versions) -> String {
+    let built: Vec<_> = v
+        .built
+        .iter()
+        .map(|b| serde_json::json!({"id": b.id, "ref": b.git_ref}))
+        .collect();
+    let older: Vec<_> = v
+        .older
+        .iter()
+        .map(|(id, url)| serde_json::json!({"id": id, "url": url}))
+        .collect();
+    serde_json::json!({"repository": v.repository, "built": built, "older": older}).to_string()
+}
+
+pub fn plan_from_json(text: &str) -> Result<Versions, String> {
+    let j: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("the plan: {e}"))?;
+    let text_of = |v: &serde_json::Value, k: &str| {
+        v.get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("the plan has no `{k}`"))
+    };
+    let list = |k: &str| {
+        j.get(k)
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .ok_or_else(|| format!("the plan has no `{k}`"))
+    };
+    let mut built = Vec::new();
+    for b in list("built")? {
+        built.push(Built {
+            id: text_of(&b, "id")?,
+            git_ref: text_of(&b, "ref")?,
+        });
+    }
+    let mut older = Vec::new();
+    for o in list("older")? {
+        older.push((text_of(&o, "id")?, text_of(&o, "url")?));
+    }
+    if built.first().map(|b| b.id.as_str()) != Some("dev") {
+        return Err("the plan does not start with dev".to_owned());
+    }
+    Ok(Versions {
+        built,
+        older,
+        repository: text_of(&j, "repository")?,
+    })
+}
+
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (f, t) = (e.path(), to.join(e.file_name()));
+        if e.file_type()?.is_dir() {
+            copy_dir(&f, &t)?;
+        } else {
+            std::fs::copy(&f, &t)?;
+        }
+    }
+    Ok(())
+}
+
+/// The numbers of an id `X.Y`, for ordering.
+fn minor_of(id: &str) -> (u64, u64) {
+    let mut p = id.split('.').map(|n| n.parse().unwrap_or(0));
+    (p.next().unwrap_or(0), p.next().unwrap_or(0))
+}
+
+/// Copies each version's built pages, from `<artifacts>/site-<id>/<id>/`, into
+/// `out`. `dev` must be there. A release whose build failed is left out and
+/// is linked to its documents at its tag, like an older one. Returns the
+/// versions that are on the site and the ids that were dropped.
+pub fn collect(
+    plan: &Versions,
+    artifacts: &Path,
+    out: &Path,
+) -> Result<(Versions, Vec<String>), String> {
+    let mut built = Vec::new();
+    let mut older = plan.older.clone();
+    let mut dropped = Vec::new();
+    for b in &plan.built {
+        let from = artifacts.join(format!("site-{}", b.id)).join(&b.id);
+        if from.join("index.html").is_file() {
+            copy_dir(&from, &out.join(&b.id)).map_err(|e| format!("copying {}: {e}", b.id))?;
+            built.push(Built {
+                id: b.id.clone(),
+                git_ref: b.git_ref.clone(),
+            });
+        } else if b.id == "dev" {
+            return Err("dev was not built; nothing is published".to_owned());
+        } else {
+            let tag = b.git_ref.trim_start_matches("refs/tags/");
+            older.push((b.id.clone(), format!("{}/tree/{tag}/docs", plan.repository)));
+            dropped.push(b.id.clone());
+        }
+    }
+    older.sort_by_key(|(id, _)| std::cmp::Reverse(minor_of(id)));
+    Ok((
+        Versions {
+            built,
+            older,
+            repository: plan.repository.clone(),
+        },
+        dropped,
+    ))
 }

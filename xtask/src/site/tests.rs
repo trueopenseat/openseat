@@ -1148,14 +1148,14 @@ mod versions {
     use super::super::versions::*;
     use std::path::Path;
 
-    fn tag(name: &str, has_site: bool) -> Tag {
+    fn tag(name: &str, buildable: bool) -> Tag {
         Tag {
             name: name.to_owned(),
-            has_site,
+            buildable,
         }
     }
 
-    const REPO: &str = "https://github.com/owner/repo";
+    const REPO: &str = "https://repo.example.test/owner/repo";
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("xtask-versions-{}-{name}", std::process::id()));
@@ -1191,33 +1191,33 @@ mod versions {
         .map(|n| tag(n, true))
         .chain([tag("v0.0.9", false)])
         .collect();
-        let v = select(&tags, REPO);
+        let v = select(&tags, REPO, "abc123");
         let ids: Vec<&str> = v.built.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(ids, ["dev", "0.10", "0.6", "0.5", "0.4", "0.3"]);
-        assert_eq!(v.built[0].git_ref, "main");
-        assert_eq!(v.built[2].git_ref, "v0.6.1");
+        assert_eq!(v.built[0].git_ref, "abc123");
+        assert_eq!(v.built[2].git_ref, "refs/tags/v0.6.1");
         let older: Vec<&str> = v.older.iter().map(|o| o.0.as_str()).collect();
         assert_eq!(older, ["0.2", "0.1", "0.0"]);
         assert_eq!(v.older[1].1, format!("{REPO}/tree/v0.1.2/docs"));
         assert_eq!(v.newest(), Some("0.10"));
         assert!(matrix(&v).starts_with(
-            "{\"include\":[{\"id\":\"dev\",\"ref\":\"main\"},{\"id\":\"0.10\",\"ref\":\"v0.10.0\"}"
+            "{\"include\":[{\"id\":\"dev\",\"ref\":\"abc123\"},{\"id\":\"0.10\",\"ref\":\"refs/tags/v0.10.0\"}"
         ));
     }
 
     #[test]
-    fn a_minor_without_site_is_never_built() {
-        let v = select(&[tag("v0.1.0", false)], REPO);
+    fn a_tag_that_cannot_build_a_release_is_only_linked() {
+        let v = select(&[tag("v0.1.0", false)], REPO, "abc123");
         assert_eq!(v.built.len(), 1);
         assert_eq!(v.older.len(), 1);
     }
 
     #[test]
     fn before_the_first_release_the_matrix_is_dev_and_the_root_sends_to_dev() {
-        let v = select(&[], REPO);
+        let v = select(&[], REPO, "abc123");
         assert_eq!(
             matrix(&v),
-            "{\"include\":[{\"id\":\"dev\",\"ref\":\"main\"}]}"
+            "{\"include\":[{\"id\":\"dev\",\"ref\":\"abc123\"}]}"
         );
         assert_eq!(v.newest(), None);
         assert!(versions_json(&v).starts_with("{\"newest\":null,\"versions\":[{\"id\":\"dev\""));
@@ -1236,7 +1236,7 @@ mod versions {
 
     #[test]
     fn the_root_sends_to_the_newest_release() {
-        let v = select(&[tag("v0.1.0", true), tag("v0.2.3", true)], REPO);
+        let v = select(&[tag("v0.1.0", true), tag("v0.2.3", true)], REPO, "abc123");
         let out = scratch("newest");
         built_dir(&out, &v);
         assemble(&out, &v, "https://docs.example.test/").unwrap();
@@ -1256,7 +1256,7 @@ mod versions {
 
     #[test]
     fn a_version_that_was_not_built_fails_the_assembly() {
-        let v = select(&[tag("v0.1.0", true)], REPO);
+        let v = select(&[tag("v0.1.0", true)], REPO, "abc123");
         let out = scratch("missing");
         built_dir(&out, &v);
         std::fs::remove_dir_all(out.join("0.1")).unwrap();
@@ -1267,7 +1267,7 @@ mod versions {
 
     #[test]
     fn the_root_404_names_every_version_without_scripts() {
-        let v = select(&[tag("v0.1.0", true), tag("v0.0.5", false)], REPO);
+        let v = select(&[tag("v0.1.0", true), tag("v0.0.5", false)], REPO, "abc123");
         let out = scratch("n404");
         built_dir(&out, &v);
         assemble(&out, &v, "https://docs.example.test/").unwrap();
@@ -1289,5 +1289,49 @@ mod versions {
         }
         assert!(!s.contains(" style=\"") && !s.contains("<style"));
         std::fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_release_that_failed_to_build_is_left_out_and_linked() {
+        let plan = select(&[tag("v0.1.0", true), tag("v0.2.0", true)], REPO, "abc123");
+        let arts = scratch("arts");
+        let out = scratch("arts-out");
+        for id in ["dev", "0.1"] {
+            let d = arts.join(format!("site-{id}")).join(id);
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("index.html"), "x").unwrap();
+            std::fs::write(d.join("sub/a.html"), "y").unwrap();
+        }
+        // 0.2 has no artifact: its build failed.
+        let (v, dropped) = collect(&plan, &arts, &out).unwrap();
+        assert_eq!(dropped, ["0.2"]);
+        let ids: Vec<&str> = v.built.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["dev", "0.1"]);
+        assert_eq!(
+            v.older,
+            [("0.2".to_owned(), format!("{REPO}/tree/v0.2.0/docs"))]
+        );
+        assert!(out.join("0.1/sub/a.html").is_file());
+        assemble(&out, &v, "https://docs.example.test/").unwrap();
+        let j = std::fs::read_to_string(out.join("versions.json")).unwrap();
+        assert!(
+            j.contains("\"newest\":\"0.1\"") && j.contains("\"id\":\"0.2\",\"url\""),
+            "{j}"
+        );
+        // dev missing: nothing is published.
+        std::fs::remove_dir_all(arts.join("site-dev")).unwrap();
+        let e = collect(&plan, &arts, &scratch("arts-out2")).unwrap_err();
+        assert!(e.contains("dev was not built"), "{e}");
+        for d in [arts, out] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_plan_survives_its_json() {
+        let v = select(&[tag("v0.1.0", true), tag("v0.0.1", false)], REPO, "abc123");
+        let back = plan_from_json(&plan_json(&v)).unwrap();
+        assert_eq!(back, v);
+        assert!(plan_from_json("{}").is_err());
     }
 }
