@@ -105,6 +105,10 @@ See the status and the known limitations in the [README](./README.md).
   who may not create a space (a viewer, for one). A `HEAD` request is
   checked as the `GET` of its route. A route that answers without
   checking its caller answers `500 access.unchecked` instead.
+- The Hub can read a program's ELF headers and a sandbox's C library without
+  running them: the machine, the linking, the libraries it needs and the
+  glibc version it needs or defines. Nothing uses this yet; it is the first
+  piece of Rust application hosting.
 
 ### Dashboard: the Kubernetes views
 

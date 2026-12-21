@@ -26,6 +26,8 @@ openseat-types.workspace = true
 # Hub's side of the `podman` kind's transfer directory (C90), the exit
 # record's reading (C94).
 openseat-shim.workspace = true
+# Reads a program's ELF headers (the toolchain and the key of Rust builds).
+object.workspace = true
 # The agent's frames, its multiplexer and its certificate rules, which the
 # Hub's side of the connection shares (stage 6, 6.1-B).
 openseat-agent.workspace = true
