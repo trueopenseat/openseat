@@ -107,7 +107,6 @@ mod tests {
     #[test]
     fn a_rule_with_an_unknown_role_kind_or_field_is_refused() {
         for bad in [
-            json!({"principal_kind": "user", "principal": "bob", "role": "admin"}),
             json!({"principal_kind": "everyone", "principal": "*", "role": "viewer"}),
             json!({"principal_kind": "user", "principal": "bob", "role": "viewer", "x": 1}),
             json!({"principal_kind": "user", "role": "viewer"}),
@@ -117,6 +116,15 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_rule_with_a_role_this_program_does_not_know_reads_as_unknown() {
+        let rule: AccessRule = serde_json::from_value(
+            json!({"principal_kind": "user", "principal": "bob", "role": "admin"}),
+        )
+        .unwrap();
+        assert_eq!(rule.role, SpaceRole::Unknown);
     }
 
     #[test]

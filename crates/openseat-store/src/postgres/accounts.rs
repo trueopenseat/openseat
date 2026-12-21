@@ -2,10 +2,10 @@
 //! `login_attempts`.
 
 use super::tx::{End, Tx, TxResult};
-use super::{PgStore, get, json, parsed, repeated_insert, sql, unmatched, word};
+use super::{PgStore, get, json, parsed, repeated_insert, sql, unmatched};
 use crate::model::{
     AttemptPolicy, DeletedCredentials, Group, Identity, IdentityId, LoginAttempt, LoginReservation,
-    Millis, ServerRole, Token, User,
+    Millis, ServerRole, Token, UNKNOWN_NOT_WRITTEN, User,
 };
 use crate::repo::{GroupRepo, StoreError, StoreResult, TokenRepo, UserRepo};
 use openseat_types::id::{EventId, GroupId, TokenId, UserId};
@@ -66,7 +66,7 @@ pub(super) fn user_from(row: &PgRow) -> StoreResult<User> {
         revision: get(row, "revision")?,
         name: get(row, "name")?,
         email: get(row, "email")?,
-        role: word(row, "role", ServerRole::parse)?,
+        role: ServerRole::from_stored(&get::<String, _>(row, "role")?),
         password_hash: get(row, "password_hash")?,
         must_change_password: get(row, "must_change_password")?,
         otp_expires_at: get(row, "otp_expires_at")?,
@@ -138,6 +138,10 @@ pub(super) fn texts<T: ToString>(ids: &[T]) -> Vec<String> {
 
 impl UserRepo for PgStore {
     async fn insert_user(&self, user: &User) -> StoreResult<()> {
+        let role = user
+            .role
+            .as_stored()
+            .ok_or(StoreError::Invalid(UNKNOWN_NOT_WRITTEN))?;
         with_retry!(self, "insert_user", |tx| {
             // The counter's row is changed first, which holds every other
             // insert at it: numbers are given in order. A repeated insert
@@ -158,7 +162,7 @@ impl UserRepo for PgStore {
                     .bind(user.revision)
                     .bind(&user.name)
                     .bind(&user.email)
-                    .bind(user.role.as_str())
+                    .bind(role)
                     .bind(&user.password_hash)
                     .bind(user.must_change_password)
                     .bind(user.otp_expires_at)
@@ -209,14 +213,14 @@ impl UserRepo for PgStore {
                 .execute(
                     sql(
                         "UPDATE users SET updated_at = $1, revision = revision + 1, name = $2,
-                        email = $3, role = $4, password_hash = $5, must_change_password = $6,
+                        email = $3, role = COALESCE($4, role), password_hash = $5, must_change_password = $6,
                         otp_expires_at = $7, disabled = $8, mail_off = $9, email_verified = $10
                      WHERE id = $11 AND revision = $12",
                     )
                     .bind(user.updated_at)
                     .bind(&user.name)
                     .bind(&user.email)
-                    .bind(user.role.as_str())
+                    .bind(user.role.as_stored())
                     .bind(&user.password_hash)
                     .bind(user.must_change_password)
                     .bind(user.otp_expires_at)
@@ -250,7 +254,7 @@ impl UserRepo for PgStore {
                 .execute(
                     sql(
                         "UPDATE users SET updated_at = $1, revision = revision + 1, name = $2,
-                        email = $3, role = $4, password_hash = $5, must_change_password = $6,
+                        email = $3, role = COALESCE($4, role), password_hash = $5, must_change_password = $6,
                         otp_expires_at = $7, disabled = $8, mail_off = $9, email_verified = $10
                      WHERE id = $11 AND revision = $12
                        AND (NOT (role = 'admin' AND NOT disabled) OR $13
@@ -260,7 +264,7 @@ impl UserRepo for PgStore {
                     .bind(user.updated_at)
                     .bind(&user.name)
                     .bind(&user.email)
-                    .bind(user.role.as_str())
+                    .bind(user.role.as_stored())
                     .bind(&user.password_hash)
                     .bind(user.must_change_password)
                     .bind(user.otp_expires_at)
@@ -269,7 +273,7 @@ impl UserRepo for PgStore {
                     .bind(user.email_verified)
                     .bind(user.id.to_string())
                     .bind(user.revision)
-                    .bind(user.role.as_str() == "admin" && !user.disabled),
+                    .bind(user.role.as_stored() == Some("admin") && !user.disabled),
                 )
                 .await?;
             if changed == 0 {

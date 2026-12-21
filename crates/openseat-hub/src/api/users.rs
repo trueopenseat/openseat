@@ -1,6 +1,8 @@
 //! Users: the caller's own account, and administration.
 
-use super::{ApiResult, Caller, IfMatch, Json, Query, created, no_content, not_found, ok, page};
+use super::{
+    ApiResult, Caller, IfMatch, Json, Query, created, no_content, not_found, ok, page, unknown_role,
+};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -17,14 +19,18 @@ pub fn role_out(role: StoredRole) -> ServerRole {
         StoredRole::Admin => ServerRole::Admin,
         StoredRole::Publisher => ServerRole::Publisher,
         StoredRole::Viewer => ServerRole::Viewer,
+        StoredRole::Unknown => ServerRole::Unknown,
     }
 }
 
-pub fn role_in(role: ServerRole) -> StoredRole {
+/// The stored role of a role in a body. A role this Hub does not know is
+/// refused.
+pub fn role_in(role: ServerRole) -> ApiResult<StoredRole> {
     match role {
-        ServerRole::Admin => StoredRole::Admin,
-        ServerRole::Publisher => StoredRole::Publisher,
-        ServerRole::Viewer => StoredRole::Viewer,
+        ServerRole::Admin => Ok(StoredRole::Admin),
+        ServerRole::Publisher => Ok(StoredRole::Publisher),
+        ServerRole::Viewer => Ok(StoredRole::Viewer),
+        ServerRole::Unknown => Err(unknown_role("server")),
     }
 }
 
@@ -116,7 +122,7 @@ pub async fn create(
             &caller.p,
             &body.name,
             body.email.as_deref(),
-            role_in(body.role),
+            role_in(body.role)?,
         )
         .await?;
     Ok(created(
@@ -148,7 +154,7 @@ pub async fn update(
     if body.email.is_some() || body.role.is_some() || body.disabled.is_some() {
         let change = UserChange {
             email: body.email.clone(),
-            role: body.role.map(role_in),
+            role: body.role.map(role_in).transpose()?,
             disabled: body.disabled,
         };
         user = app

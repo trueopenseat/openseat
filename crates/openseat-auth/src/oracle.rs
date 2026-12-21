@@ -17,6 +17,7 @@ pub mod kept {
 
     const fn rank(role: SpaceRole) -> u8 {
         match role {
+            SpaceRole::Unknown => 0,
             SpaceRole::Viewer => 1,
             SpaceRole::Collaborator => 2,
             SpaceRole::Owner => 3,
@@ -24,8 +25,10 @@ pub mod kept {
     }
 
     pub fn space_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRole> {
-        if subject.role == ServerRole::Admin {
-            return Some(SpaceRole::Owner);
+        match subject.role {
+            ServerRole::Unknown => return None,
+            ServerRole::Admin => return Some(SpaceRole::Owner),
+            _ => {}
         }
         let owned = (space.owner_id == subject.user_id).then_some(SpaceRole::Owner);
         let granted = space
@@ -35,7 +38,8 @@ pub mod kept {
                 Principal::User(id) => id == subject.user_id,
                 Principal::Group(id) => subject.groups.contains(&id),
             })
-            .map(|rule| rule.role);
+            .map(|rule| rule.role)
+            .filter(|role| *role != SpaceRole::Unknown);
         let best = owned.into_iter().chain(granted).max_by_key(|r| rank(*r))?;
         Some(match subject.role {
             ServerRole::Viewer => SpaceRole::Viewer,
@@ -49,6 +53,9 @@ pub mod kept {
         groups: &[GroupId],
         rules: &[AccessRule],
     ) -> Option<SpaceRole> {
+        if role == ServerRole::Unknown {
+            return None;
+        }
         let best = rules
             .iter()
             .filter(|rule| match rule.principal {
@@ -56,6 +63,7 @@ pub mod kept {
                 Principal::Group(id) => groups.contains(&id),
             })
             .map(|rule| rule.role)
+            .filter(|role| *role != SpaceRole::Unknown)
             .max_by_key(|r| rank(*r))?;
         Some(match role {
             ServerRole::Viewer => SpaceRole::Viewer,
@@ -76,6 +84,10 @@ pub mod kept {
     }
 
     pub fn may_open(who: Who<'_>, space: &SpaceAccess<'_>) -> bool {
+        let who = match who {
+            Who::User(subject) if subject.role == ServerRole::Unknown => Who::Anonymous,
+            other => other,
+        };
         match (space.visibility, who) {
             (Visibility::Public, _) => true,
             (_, Who::Anonymous) => false,
@@ -159,7 +171,11 @@ pub mod reference {
     /// The seeded role with this stored word. A role with none has an empty
     /// set, an empty reach and no every-space role.
     fn server(role: ServerRole) -> Option<&'static SeededRole> {
-        seeded(RoleKind::Server, role.as_str())
+        match role {
+            // A role this release does not know is no seeded role.
+            ServerRole::Unknown => None,
+            known => seeded(RoleKind::Server, known.as_str()),
+        }
     }
 
     fn space_set(key: &str) -> PermSet {
@@ -352,7 +368,7 @@ pub mod grid {
 mod tests {
     use super::*;
     use crate::Principal as Credential;
-    use crate::access::{self, Who};
+    use crate::access::{self, SpaceAccess, Who};
     use openseat_store::model::{ServerRole, SpaceRole, User};
     use openseat_types::api::tokens::{Needed, TokenScope};
     use openseat_types::id::{SpaceName, UserId};
@@ -400,6 +416,59 @@ mod tests {
     fn the_grid_is_the_size_the_plan_names() {
         assert_eq!(grid::cases().len(), 288);
         assert_eq!(grid::scope_sets().len(), 65);
+    }
+
+    #[test]
+    fn the_kept_copies_follow_the_functions_in_use_for_a_role_this_release_does_not_know() {
+        for case in grid::cases() {
+            for server in [ServerRole::Unknown, ServerRole::Publisher] {
+                let mut s = case.subject.clone();
+                s.role = server;
+                let mut rules = case.space.rules.clone();
+                // A rule with a role this release does not know, beside
+                // the rules of the case.
+                for r in rules.iter_mut().step_by(2) {
+                    r.role = SpaceRole::Unknown;
+                }
+                let a = SpaceAccess {
+                    owner_id: case.space.owner_id,
+                    visibility: case.space.visibility,
+                    rules: &rules,
+                };
+                let l = format!("{server:?} {}", case.label);
+                assert_eq!(kept::space_role(&s, &a), access::space_role(&s, &a), "{l}");
+                assert_eq!(
+                    kept::may_open(Who::User(&s), &a),
+                    access::may_open(Who::User(&s), &a),
+                    "{l}"
+                );
+                assert_eq!(kept::may_deploy(&s, &a), access::may_deploy(&s, &a), "{l}");
+                assert_eq!(
+                    kept::may_manage_access(&s, &a),
+                    access::may_manage_access(&s, &a),
+                    "{l}"
+                );
+                assert_eq!(kept::may_administer(&s), access::may_administer(&s), "{l}");
+                assert_eq!(
+                    kept::may_create_space(&s),
+                    access::may_create_space(&s),
+                    "{l}"
+                );
+                assert_eq!(
+                    kept::named_role(s.user_id, s.role, &s.groups, &rules),
+                    access::named_role(s.user_id, s.role, &s.groups, &rules),
+                    "{l}"
+                );
+                if server == ServerRole::Unknown {
+                    assert_eq!(access::space_role(&s, &a), None, "{l}");
+                    // Only the three permissions every enabled account holds
+                    // (AC-44): the account still signs in and may read and
+                    // edit itself and make its own tokens, but its role
+                    // gives nothing more.
+                    assert_eq!(reference::server_permissions(server).len(), 3, "{l}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -572,7 +641,9 @@ mod tests {
                 Some(SpaceRole::Viewer) => {
                     assert!(!set.is_empty() && !set.contains(Perm::SpaceDeploy), "{l}");
                 }
-                None => assert!(set.is_empty(), "{l}"),
+                // A role this release does not know is none: `named_role`
+                // never answers it.
+                None | Some(SpaceRole::Unknown) => assert!(set.is_empty(), "{l}"),
             }
         }
     }

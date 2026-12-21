@@ -404,6 +404,12 @@ code as its reason.
 "Sign in with ..." gives `auth.provider_misconfigured` (`503`): see
 [`auth.provider_misconfigured`](#authprovider_misconfigured).
 
+### `role.not_found`
+
+HTTP 400. Fault: caller.
+
+The request names a role that this Hub does not know. A server role is `viewer`, `publisher` or `admin`; a space role is `viewer`, `collaborator` or `owner`. A command line of an older release shows a role made by a newer Hub as `unknown`, and cannot write it back: change that role with the newer release.
+
 ## Requests
 
 ### `request.invalid`

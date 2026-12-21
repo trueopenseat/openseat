@@ -822,6 +822,13 @@ impl PgStore {
         self.inner.background.close().await;
     }
 
+    /// The pool, for the test support that makes the database as a newer
+    /// release would.
+    #[cfg(feature = "testing")]
+    pub(crate) fn pool_for_tests(&self) -> &PgPool {
+        self.pool()
+    }
+
     fn pool(&self) -> &PgPool {
         match self.lane {
             Lane::Requests => &self.inner.requests,

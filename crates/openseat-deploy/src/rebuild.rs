@@ -96,8 +96,9 @@ pub const CANCELLED: &str = "the rebuild was cancelled";
 
 /// Why a space is skipped once the administrator who started the rebuild
 /// may no longer deploy as one.
-pub const NO_LONGER_ADMIN: &str = "the administrator who started the rebuild was deleted, \
-     disabled or is no longer an administrator";
+pub const NO_LONGER_ADMIN: &str = "the account that started the rebuild is no longer an \
+     enabled administrator: it was deleted, disabled or demoted, or its role is one this \
+     release does not know";
 
 /// Why a space with an integration attached as `owner` is skipped.
 pub const OWNER_INTEGRATION: &str = "an integration is attached as `owner`: after a rebuild \

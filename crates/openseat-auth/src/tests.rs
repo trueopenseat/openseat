@@ -8,7 +8,7 @@ use crate::testing::*;
 use crate::token::NewToken;
 use crate::{DAY, HOUR, MINUTE, SECOND};
 use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
-use openseat_store::repo::{SessionRepo, SpaceRepo, TokenRepo, UserRepo};
+use openseat_store::repo::{AccessRepo, SessionRepo, SpaceRepo, TokenRepo, UserRepo};
 use openseat_types::ErrorCode;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::meta::Addressing;
@@ -4735,4 +4735,163 @@ async fn an_account_whose_local_password_is_not_allowed_has_no_password_to_prove
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthRecentSigninRequired);
+}
+
+// ------------------------------------------------- roles this release
+// does not know (AC0) ---
+
+const K1: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61";
+
+#[tokio::test]
+async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {
+    use crate::access::{SpaceAccess, Who, may_create_space, may_open};
+    use openseat_store::testing_roles::{self, KeyAt};
+    let hub = hub().await;
+    let carol = hub.user("carol", ServerRole::Publisher).await;
+    let mine = hub.space("mine", &carol, Visibility::Private).await;
+    let open = hub.space("open", &carol, Visibility::AllUsers).await;
+    let shown = hub.space("shown", &carol, Visibility::Public).await;
+    testing_roles::write_key(&hub.store, KeyAt::User(carol.id), K1)
+        .await
+        .unwrap();
+
+    // Asking for a token with `admin` is refused, as for any account that
+    // is not an administrator. Without `admin` a token is made.
+    let request = TokenRequest {
+        username: "carol".into(),
+        password: PASSWORD.into(),
+        label: "laptop".into(),
+        admin: true,
+        provider: None,
+    };
+    let err = hub
+        .auth
+        .exchange_password(&request, addr(A))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+    let plain = TokenRequest {
+        admin: false,
+        ..request
+    };
+    hub.auth.exchange_password(&plain, addr(A)).await.unwrap();
+
+    let mut principal = hub.principal(&carol).await;
+    assert_eq!(principal.role, ServerRole::Unknown);
+    // A credential that carries `admin` changes nothing.
+    principal.scopes = Some(vec![TokenScope::Admin]);
+    let err = crate::admin::require_admin(&principal).unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthForbidden);
+    let subject = principal.subject();
+    assert!(!may_create_space(&subject));
+    let no_rules = [];
+    for (space, opens) in [(&mine, false), (&open, false), (&shown, true)] {
+        let access = SpaceAccess::of(space, &no_rules);
+        assert_eq!(
+            may_open(Who::User(&subject), &access),
+            opens,
+            "{}",
+            space.name
+        );
+    }
+}
+
+#[tokio::test]
+async fn changing_the_password_of_an_account_with_an_unknown_role_keeps_its_key() {
+    use openseat_store::testing_roles::{self, KeyAt};
+    let hub = hub().await;
+    let carol = hub.user("carol", ServerRole::Publisher).await;
+    testing_roles::write_key(&hub.store, KeyAt::User(carol.id), K1)
+        .await
+        .unwrap();
+    hub.auth
+        .change_password(
+            carol.id,
+            PASSWORD,
+            "another password of the test",
+            None,
+            addr(A),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        testing_roles::stored_key(&hub.store, KeyAt::User(carol.id))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(K1)
+    );
+}
+
+#[tokio::test]
+async fn a_token_with_a_scope_entry_this_release_does_not_know_is_refused() {
+    use openseat_store::testing_roles;
+    // AC-43, today's behaviour pinned: a newer release's scope entry makes
+    // the token invalid here.
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let alice = hub.principal(&alice).await;
+    let issued = hub
+        .auth
+        .create_token(
+            &alice,
+            NewToken {
+                label: "reader".into(),
+                scopes: vec![TokenScope::Read],
+                expires_at: None,
+                user: None,
+            },
+        )
+        .await
+        .unwrap();
+    hub.auth
+        .authenticate_bearer(&issued.value, None)
+        .await
+        .unwrap();
+    testing_roles::write_token_scopes(
+        &hub.store,
+        issued.token.id,
+        &["read", "space.logs.read:sales"],
+    )
+    .await
+    .unwrap();
+    // The decision of the token may be cached: a new token value is not
+    // needed, only a fresh read.
+    hub.clock.advance(HOUR);
+    let err = hub
+        .auth
+        .authenticate_bearer(&issued.value, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+}
+
+#[tokio::test]
+async fn set_access_refuses_a_role_this_release_does_not_know_before_it_writes_anything() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let bob = hub.user("bob", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let owner = hub.principal(&alice).await;
+    let rules = [
+        (RulePrincipal::User(bob.id), SpaceRole::Viewer),
+        (RulePrincipal::User(alice.id), SpaceRole::Unknown),
+    ];
+    let err = hub
+        .auth
+        .set_access(&owner, space.id, space.revision, Visibility::Public, &rules)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RoleNotFound);
+    // Nothing was written: not the visibility, not the revision, no rule.
+    let stored = hub.store.space(space.id).await.unwrap().unwrap();
+    assert_eq!(stored.visibility, Visibility::Private);
+    assert_eq!(stored.revision, space.revision);
+    assert!(
+        hub.store
+            .list_access_rules(space.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
