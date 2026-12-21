@@ -128,8 +128,8 @@ pub struct RustScan {
 /// [`toolchain::probe`] accepts it. Its version is the release (`1.97.0`),
 /// or `beta` or `nightly-YYYY-MM-DD` for a toolchain of that channel.
 ///
-/// A toolchain is run only when its `cargo`, its `rustc` and every directory
-/// above them are owned by root or by the user who runs this command, and
+/// A toolchain is run only when its `cargo`, its `rustc`, its `lib` and every
+/// directory above their real places are owned by root or by the user who runs this command, and
 /// none of them can be written by the group or others (a sticky directory
 /// such as `/tmp` is let through). So a user's toolchain is never run by
 /// root, and nobody else's files are run by anybody. The rest are listed in
@@ -153,11 +153,22 @@ pub fn rust_toolchains_in(rustup_home: &Path) -> RustScan {
         if !cargo.is_file() || !rustc.is_file() {
             continue;
         }
-        if let Err(why) = trusted(&cargo, me).and_then(|()| trusted(&rustc, me)) {
-            scan.skipped
-                .push(format!("{}: not run, {why}", dir.display()));
-            continue;
-        }
+        // Resolve once, then check, run and list this same real path, so a
+        // link changed after the check cannot send the run elsewhere.
+        let checked = real_toolchain(&cargo, &rustc).and_then(|(cargo, rustc, root)| {
+            trusted(&cargo, me)?;
+            trusted(&rustc, me)?;
+            trusted(&root.join("lib"), me)?;
+            Ok(cargo)
+        });
+        let cargo = match checked {
+            Ok(cargo) => cargo,
+            Err(why) => {
+                scan.skipped
+                    .push(format!("{}: not run, {why}", dir.display()));
+                continue;
+            }
+        };
         let Ok(probed) = toolchain::probe(&cargo) else {
             continue;
         };
@@ -179,13 +190,29 @@ pub fn rust_toolchains_in(rustup_home: &Path) -> RustScan {
     scan
 }
 
-/// Whether the file at `path`, and every directory above its real place,
-/// is owned by root or `me` and cannot be written by the group or others.
-fn trusted(path: &Path, me: u32) -> std::result::Result<(), String> {
+/// The real places of `cargo` and `rustc` and of the toolchain's root. The
+/// two programs must be in one directory, `<root>/bin`.
+fn real_toolchain(
+    cargo: &Path,
+    rustc: &Path,
+) -> std::result::Result<(PathBuf, PathBuf, PathBuf), String> {
+    let real = |path: &Path| {
+        std::fs::canonicalize(path).map_err(|e| format!("{}: {}", path.display(), e.kind()))
+    };
+    let (cargo, rustc) = (real(cargo)?, real(rustc)?);
+    let bin = cargo.parent().ok_or("`cargo` has no directory")?;
+    if rustc.parent() != Some(bin) {
+        return Err("`cargo` and `rustc` are not in one directory".to_owned());
+    }
+    let root = bin.parent().ok_or("`bin` has no directory")?.to_path_buf();
+    Ok((cargo, rustc, root))
+}
+
+/// Whether `real`, a real path, and every directory above it is owned by
+/// root or `me` and cannot be written by the group or others.
+fn trusted(real: &Path, me: u32) -> std::result::Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    let real =
-        std::fs::canonicalize(path).map_err(|e| format!("{}: {}", path.display(), e.kind()))?;
-    let mut at: Option<&Path> = Some(&real);
+    let mut at: Option<&Path> = Some(real);
     while let Some(entry) = at {
         let meta =
             std::fs::metadata(entry).map_err(|e| format!("{}: {}", entry.display(), e.kind()))?;
@@ -523,8 +550,8 @@ mod tests {
     fn rust_toolchains_under_a_rustup_home_are_printed_by_their_own_cargo() {
         let home = tempfile::tempdir().unwrap();
         let fake = |name: &str, release: &str| {
-            let bin = home.path().join("toolchains").join(name).join("bin");
-            std::fs::create_dir_all(&bin).unwrap();
+            mkdirs(home.path(), &["toolchains", name, "lib"]);
+            let bin = mkdirs(home.path(), &["toolchains", name, "bin"]);
             script(
                 &bin,
                 "cargo",
@@ -546,15 +573,14 @@ mod tests {
         // A second toolchain of the same release is listed once.
         fake("stable-x86_64-unknown-linux-gnu", "1.97.0");
         // The proxies: one program under many names.
-        let proxy = home.path().join("bin");
-        std::fs::create_dir_all(&proxy).unwrap();
+        let proxy = mkdirs(home.path(), &["bin"]);
         script(&proxy, "rustup", "echo proxy");
         for name in ["cargo", "rustc"] {
             std::fs::hard_link(proxy.join("rustup"), proxy.join(name)).unwrap();
         }
         // A toolchain directory whose proxy is linked in.
-        let bad = home.path().join("toolchains/broken/bin");
-        std::fs::create_dir_all(&bad).unwrap();
+        mkdirs(home.path(), &["toolchains", "broken", "lib"]);
+        let bad = mkdirs(home.path(), &["toolchains", "broken", "bin"]);
         for name in ["cargo", "rustc"] {
             std::fs::hard_link(proxy.join("rustup"), bad.join(name)).unwrap();
         }
@@ -595,10 +621,21 @@ mod tests {
         assert!(text.contains("[[interpreters.rust]]"));
     }
 
+    /// Directories `dir/<names>` with the mode 0755, whatever the umask.
+    fn mkdirs(dir: &Path, names: &[&str]) -> PathBuf {
+        let mut at = dir.to_path_buf();
+        for name in names {
+            at.push(name);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        at
+    }
+
     /// A fake toolchain named `name` under `home`.
     fn fake_toolchain(home: &Path, name: &str, release: &str) -> PathBuf {
-        let bin = home.join("toolchains").join(name).join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        mkdirs(home, &["toolchains", name, "lib"]);
+        let bin = mkdirs(home, &["toolchains", name, "bin"]);
         script(
             &bin,
             "cargo",
@@ -651,6 +688,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_link_cannot_send_the_run_to_a_place_that_was_not_checked() {
+        let home = tempfile::tempdir().unwrap();
+        // A toolchain whose own directories others can write.
+        let marker = home.path().join("ran");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let bin = fake_toolchain(elsewhere.path(), "1.97.0-x", "1.97.0");
+        std::fs::write(
+            bin.join("cargo"),
+            format!(
+                "#!/bin/sh\ntouch {}\necho 'cargo 1.97.0 (a 2026-10-01)'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let real_root = bin.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        // The home's own `toolchains` directory holds a link to it.
+        mkdirs(home.path(), &["toolchains"]);
+        std::os::unix::fs::symlink(&real_root, home.path().join("toolchains/1.97.0-x")).unwrap();
+        let scan = rust_toolchains_in(home.path());
+        assert!(scan.found.is_empty(), "{scan:?}");
+        assert!(scan.skipped[0].contains("written by its group or others"));
+        assert!(!marker.exists(), "the toolchain was run");
+
+        // With the real place trusted, what is listed and run is the real
+        // path, not the link in the home.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let scan = rust_toolchains_in(home.path());
+        assert_eq!(scan.found.len(), 1, "{scan:?}");
+        let real = std::fs::canonicalize(&bin).unwrap().join("cargo");
+        assert_eq!(scan.found[0].path, real);
+        assert!(!scan.found[0].path.starts_with(home.path()));
+    }
+
+    #[test]
+    fn a_toolchain_whose_library_others_can_write_is_not_run() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home.path().join("ran");
+        let bin = fake_toolchain(home.path(), "1.97.0-x", "1.97.0");
+        std::fs::write(
+            bin.join("cargo"),
+            format!(
+                "#!/bin/sh\ntouch {}\necho 'cargo 1.97.0 (a 2026-10-01)'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let lib = bin.parent().unwrap().join("lib");
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let scan = rust_toolchains_in(home.path());
+        assert!(scan.found.is_empty(), "{scan:?}");
+        assert!(scan.skipped[0].contains("lib"), "{scan:?}");
+        assert!(!marker.exists());
     }
 
     #[test]
