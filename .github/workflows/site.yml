@@ -129,7 +129,9 @@ jobs:
   # named in the job summary. It fails when `dev` was not built.
   assemble:
     needs: [versions, build]
-    if: ${{ !cancelled() && needs.versions.result == 'success' }}
+    # A build cancelled by a newer run is not a failed release: leave the
+    # publishing to that newer run.
+    if: ${{ !cancelled() && needs.versions.result == 'success' && needs.build.result != 'cancelled' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: site-assemble
@@ -175,6 +177,9 @@ jobs:
 
   deploy:
     needs: assemble
+    # Without this, the implicit success() would also look at a release build
+    # that failed and was left out, and skip the deploy.
+    if: ${{ !cancelled() && needs.assemble.result == 'success' }}
     runs-on: ubuntu-24.04
     # Only this job may write to Pages.
     permissions:
