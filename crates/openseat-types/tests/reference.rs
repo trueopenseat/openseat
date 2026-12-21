@@ -20,7 +20,7 @@ fn docs(file: &str) -> PathBuf {
 /// Compares the committed page with the one the code gives; with
 /// `OPENSEAT_UPDATE_DOCS` set, writes it instead.
 fn check_page(path: &Path, actual: &str) {
-    if std::env::var_os("OPENSEAT_UPDATE_DOCS").is_some() {
+    if std::env::var("OPENSEAT_UPDATE_DOCS").as_deref() == Ok("1") {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, actual).unwrap();
         return;
@@ -155,11 +155,13 @@ fn permissions_page() -> String {
          a token with one of the words holds the permission. `deploy:<space>` and `run:<space>` \
          are the words limited to one space.\n",
     );
-    for (kind, title) in [
-        (Kind::Space, "space"),
-        (Kind::Server, "server"),
-        (Kind::Account, "account"),
-    ] {
+    for kind in [Kind::Space, Kind::Server, Kind::Account] {
+        // Exhaustive: a new kind is a compile error here, not a missing section.
+        let title = match kind {
+            Kind::Space => "space",
+            Kind::Server => "server",
+            Kind::Account => "account",
+        };
         let _ = write!(
             out,
             "\n## {title}\n\n| Permission | Class | What it allows | Given by the token words | Split from | Reserved |\n\
@@ -245,6 +247,17 @@ fn every_route_is_on_the_routes_page_once() {
     assert_eq!(rows, ROUTES.len());
     for r in ROUTES {
         let row = format!("| {} | `{}` |", r.method.as_str(), r.path);
+        assert_eq!(page.matches(&row).count(), 1, "{row}");
+    }
+}
+
+#[test]
+fn every_permission_is_on_the_permissions_page_once() {
+    let page = permissions_page();
+    let rows = page.lines().filter(|l| l.starts_with("| `")).count();
+    assert_eq!(rows, CATALOGUE.len());
+    for e in CATALOGUE.iter() {
+        let row = format!("| `{}` |", e.name);
         assert_eq!(page.matches(&row).count(), 1, "{row}");
     }
 }

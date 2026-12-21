@@ -49,20 +49,13 @@ pub struct Heading {
 /// The id GitHub gives a heading with this text.
 pub fn github_id(text: &str) -> String {
     let chars: Vec<(char, bool)> = plain_text(text.trim());
+    let removed = emphasis_underscores(&chars);
     let mut out = String::new();
-    for (i, &(c, code)) in chars.iter().enumerate() {
-        if c == '_' && !code {
-            // Emphasis: an underscore at the edge of a word.
-            let before = i
-                .checked_sub(1)
-                .and_then(|j| chars.get(j))
-                .is_some_and(|p| p.0.is_alphanumeric());
-            let after = chars.get(i + 1).is_some_and(|n| n.0.is_alphanumeric());
-            if !(before && after) {
-                continue;
-            }
+    for (i, &(c, _)) in chars.iter().enumerate() {
+        if removed[i] {
+            continue;
         }
-        if c.is_alphabetic() || c.is_numeric() || c == '_' || c == '-' {
+        if c.is_alphabetic() || c.is_numeric() || is_mark(c) || c == '_' || c == '-' {
             out.extend(c.to_lowercase());
         } else if c == ' ' {
             out.push('-');
@@ -71,8 +64,75 @@ pub fn github_id(text: &str) -> String {
     out
 }
 
+/// A combining mark, which GitHub keeps (`\p{Word}`). The main blocks only.
+fn is_mark(c: char) -> bool {
+    matches!(u32::from(c),
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05C7 | 0x0610..=0x061A
+        | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x0900..=0x0903
+        | 0x093A..=0x093C | 0x093E..=0x094F | 0x0951..=0x0957 | 0x0E31
+        | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF
+        | 0x20D0..=0x20FF | 0x3099..=0x309A | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F)
+}
+
+/// Which underscores are emphasis delimiters, by CommonMark's flanking rule:
+/// `snake__case` has none, `_em_` has two. An underscore that code or an
+/// escape produced, or that no other one closes, is text.
+fn emphasis_underscores(chars: &[(char, bool)]) -> Vec<bool> {
+    let class = |c: Option<char>| match c {
+        None => 0, // the edge counts as white space
+        Some(c) if c.is_whitespace() => 0,
+        Some(c) if c.is_alphanumeric() => 2,
+        Some(_) => 1, // punctuation
+    };
+    let mut removed = vec![false; chars.len()];
+    // Open runs: (start, length still open).
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != ('_', false) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i] == ('_', false) {
+            i += 1;
+        }
+        let len = i - start;
+        let prev = class(start.checked_sub(1).map(|j| chars[j].0));
+        let next = class(chars.get(i).map(|c| c.0));
+        let left = next != 0 && (next != 1 || prev != 2);
+        let right = prev != 0 && (prev != 1 || next != 2);
+        let can_open = left && (!right || prev == 1);
+        let can_close = right && (!left || next == 1);
+        let mut remaining = len;
+        if can_close {
+            let mut from = start;
+            while remaining > 0 {
+                let Some(top) = stack.last_mut() else { break };
+                let k = remaining.min(top.1);
+                for n in 0..k {
+                    removed[top.0 + top.1 - 1 - n] = true;
+                    removed[from + n] = true;
+                }
+                from += k;
+                remaining -= k;
+                top.1 -= k;
+                if top.1 == 0 {
+                    stack.pop();
+                }
+            }
+        }
+        if can_open && remaining > 0 {
+            stack.push((start + (len - remaining), remaining));
+        }
+    }
+    removed
+}
+
 /// The text of inline Markdown as a reader sees it: links give their text,
-/// tags go, code spans keep their text. The flag marks code.
+/// images give none, tags go, autolinks and code spans keep their text,
+/// entities are decoded. The flag marks text that is never emphasis (code,
+/// escapes, entities).
 fn plain_text(s: &str) -> Vec<(char, bool)> {
     let cs: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
@@ -92,17 +152,46 @@ fn plain_text(s: &str) -> Vec<(char, bool)> {
             continue;
         }
         if c == '\\' && i + 1 < cs.len() && cs[i + 1].is_ascii_punctuation() {
-            out.push((cs[i + 1], false));
+            out.push((cs[i + 1], true));
             i += 2;
             continue;
         }
+        if c == '&'
+            && let Some((decoded, len)) = entity(&cs[i..])
+        {
+            out.push((decoded, true));
+            i += len;
+            continue;
+        }
         if c == '<'
-            && cs
-                .get(i + 1)
-                .is_some_and(|n| n.is_ascii_alphabetic() || *n == '/')
             && let Some(off) = cs[i..].iter().position(|&x| x == '>')
         {
-            i += off + 1;
+            let inner: String = cs[i + 1..i + off].iter().collect();
+            let auto = !inner.contains(char::is_whitespace)
+                && (inner.contains('@')
+                    || inner.split_once(':').is_some_and(|(s, _)| {
+                        s.len() >= 2
+                            && s.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+                    }));
+            if auto {
+                out.extend(inner.chars().map(|x| (x, true)));
+                i += off + 1;
+                continue;
+            }
+            if cs
+                .get(i + 1)
+                .is_some_and(|n| n.is_ascii_alphabetic() || *n == '/')
+            {
+                i += off + 1;
+                continue;
+            }
+        }
+        if c == '!'
+            && cs.get(i + 1) == Some(&'[')
+            && let Some((_, after)) = link_at(&cs, i + 1)
+        {
+            i = after;
             continue;
         }
         if c == '['
@@ -117,6 +206,33 @@ fn plain_text(s: &str) -> Vec<(char, bool)> {
         i += 1;
     }
     out
+}
+
+/// An entity at the start of `cs`: the character and the length.
+fn entity(cs: &[char]) -> Option<(char, usize)> {
+    let end = cs.iter().take(12).position(|&c| c == ';')?;
+    let body: String = cs[1..end].iter().collect();
+    let decoded = if let Some(num) = body.strip_prefix('#') {
+        let code = match num.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => num.parse().ok()?,
+        };
+        char::from_u32(code)?
+    } else {
+        match body.as_str() {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            "nbsp" => '\u{a0}',
+            "copy" => '\u{a9}',
+            "eacute" => '\u{e9}',
+            "uuml" => '\u{fc}',
+            _ => return None,
+        }
+    };
+    Some((decoded, end + 1))
 }
 
 /// The start of the next run of exactly `run` backquotes at or after `from`.
@@ -154,15 +270,26 @@ fn link_at(cs: &[char], i: usize) -> Option<(usize, usize)> {
         }
         j += 1;
     }
-    if j >= cs.len() || cs.get(j + 1) != Some(&'(') {
+    if j >= cs.len() {
         return None;
     }
-    let close = cs[j + 2..].iter().position(|&x| x == ')')?;
-    Some((j, j + 2 + close + 1))
+    match cs.get(j + 1) {
+        Some('(') => {
+            let close = cs[j + 2..].iter().position(|&x| x == ')')?;
+            Some((j, j + 2 + close + 1))
+        }
+        // A reference link, `[text][label]` or `[text][]`.
+        Some('[') => {
+            let close = cs[j + 2..].iter().position(|&x| x == ']')?;
+            Some((j, j + 2 + close + 1))
+        }
+        _ => None,
+    }
 }
 
 /// The ATX headings outside fenced blocks, with their GitHub ids; a repeated
-/// id gets `-1`, `-2` in document order.
+/// id gets `-1`, `-2` in document order. A heading inside a quote or a list
+/// item (it does not start the line) is not read, so it gets no id.
 pub fn headings(md: &str) -> Vec<Heading> {
     let fenced = fenced_lines(md);
     let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -289,49 +416,114 @@ fn alert_open(line: &str) -> Option<&'static str> {
     })
 }
 
-/// The shortcodes the gatherer writes itself.
-const OWN_SHORTCODES: &[&str] = &["callout"];
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token {
+    /// `{{ name(...) }}`
+    Inline,
+    /// `{% name(...) %}`
+    Open,
+    /// `{% end %}`
+    End,
+}
 
-/// A `{{ name(` or `{% name(` that is not the gatherer's own would be run by
-/// Zola. It becomes Zola's escaped form, which shows the text. This is done
-/// everywhere, code blocks included, because Zola reads shortcodes there.
-pub fn escape_shortcodes(md: &str) -> String {
-    let mut out = String::with_capacity(md.len());
-    let mut rest = md;
-    while let Some(pos) = rest.find('{') {
-        out.push_str(&rest[..pos]);
-        let here = &rest[pos..];
-        let (close, open_len) = match here.as_bytes().get(1) {
-            Some(b'{') => ("}}", 2),
-            Some(b'%') => ("%}", 2),
-            _ => {
-                out.push('{');
-                rest = &here[1..];
-                continue;
-            }
-        };
-        let after = &here[open_len..];
-        let name_part = after.trim_start();
-        let name: String = name_part
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let is_call = !name.is_empty()
-            && !name.starts_with(|c: char| c.is_ascii_digit())
-            && name_part[name.len()..].trim_start().starts_with('(');
-        if is_call
-            && !OWN_SHORTCODES.contains(&name.as_str())
-            && let Some(end) = after.find(close)
-        {
-            let inner = after[..end].trim();
-            let opener = &here[..open_len];
-            out.push_str(&format!("{opener}/* {inner} */{close}"));
-            rest = &after[end + close.len()..];
-            continue;
-        }
-        out.push_str(&here[..open_len]);
-        rest = after;
+/// The shortcode token at the start of `here` (which begins with `{`): its
+/// kind, the length of its opener and closer, and its total length. Only
+/// what Zola reads as a shortcode counts: a name, `(`, then either nothing or
+/// keyword arguments (`key=value`), then `)`. A call with positional
+/// arguments, such as `{{ hashFiles('x') }}`, is plain text to Zola.
+fn shortcode_at(here: &str) -> Option<(Token, usize)> {
+    let (close, inline) = match here.as_bytes().get(1)? {
+        b'{' => ("}}", true),
+        b'%' => ("%}", false),
+        _ => return None,
+    };
+    let after = &here[2..];
+    let end = after.find(close)?;
+    let inner = &after[..end];
+    let total = 2 + end + close.len();
+    let t = inner.trim();
+    if !inline && t == "end" {
+        return Some((Token::End, total));
     }
-    out.push_str(rest);
-    out
+    let name_len = t
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(t.len());
+    let name = &t[..name_len];
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let args = t[name_len..].trim_start().strip_prefix('(')?;
+    let args = args.trim_end().strip_suffix(')')?.trim();
+    if !args.is_empty() {
+        // The first argument is `key=value`, not `==`.
+        let key_len = args
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(args.len());
+        let rest = args[key_len..].trim_start();
+        if key_len == 0 || !rest.starts_with('=') || rest.starts_with("==") {
+            return None;
+        }
+    }
+    let kind = if inline { Token::Inline } else { Token::Open };
+    Some((kind, total))
+}
+
+/// A `{{ name(...) }}` or `{% name(...) %}` in a document would be run by
+/// Zola; it becomes Zola's escaped form, which shows the text. A block
+/// shortcode's `{% end %}` is escaped with it. This is done everywhere, code
+/// blocks included, because Zola reads shortcodes there. A lone `{% end %}`,
+/// or an opener with no `{% end %}`, is a problem, with its 1-based line.
+pub fn escape_shortcodes(md: &str) -> Result<String, Vec<String>> {
+    let mut tokens: Vec<(usize, usize, Token)> = Vec::new(); // (start, length, kind)
+    let mut pos = 0;
+    while let Some(i) = md[pos..].find('{') {
+        let start = pos + i;
+        match shortcode_at(&md[start..]) {
+            Some((kind, total)) => {
+                tokens.push((start, total, kind));
+                pos = start + total;
+            }
+            None => pos = start + 1,
+        }
+    }
+    let line = |at: usize| md[..at].matches('\n').count() + 1;
+    let mut problems = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    for &(start, _, kind) in &tokens {
+        match kind {
+            Token::Open => open.push(start),
+            Token::End => {
+                if open.pop().is_none() {
+                    problems.push(format!(
+                        "{}: a `{{% end %}}` closes no shortcode",
+                        line(start)
+                    ));
+                }
+            }
+            Token::Inline => {}
+        }
+    }
+    for start in open {
+        problems.push(format!(
+            "{}: a block shortcode is opened and never closed with `{{% end %}}`",
+            line(start)
+        ));
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+    let mut out = String::with_capacity(md.len());
+    let mut at = 0;
+    for (start, total, _) in tokens {
+        out.push_str(&md[at..start]);
+        let t = &md[start..start + total];
+        out.push_str(&t[..2]);
+        out.push_str("/*");
+        out.push_str(&t[2..total - 2]);
+        out.push_str("*/");
+        out.push_str(&t[total - 2..]);
+        at = start + total;
+    }
+    out.push_str(&md[at..]);
+    Ok(out)
 }

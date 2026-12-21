@@ -84,9 +84,10 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
         .map_err(|e| vec![format!("cannot read site/nav.toml: {e}")])?;
     let nav = nav::read_nav(&nav_text)?;
     let docs = list_docs(&o.repo)?;
-    nav::check_placement(&nav, &docs)?;
-
     let mut problems = Vec::new();
+    if let Err(p) = nav::check_placement(&nav, &docs) {
+        problems.extend(p);
+    }
     // The first pass: where each document goes, and its heading ids.
     let mut map = links::PageMap::new(&o.repo);
     let mut sources: Vec<(PathBuf, String, String)> = Vec::new(); // (source, zola_path, text)
@@ -109,6 +110,8 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
             }
             let text = match std::fs::read_to_string(o.repo.join(path)) {
                 Ok(t) => t,
+                // A file that is not there is reported by the placement.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     problems.push(format!("cannot read {}: {e}", path.display()));
                     continue;
@@ -126,7 +129,11 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
         }
     }
 
-    let outside = |file: &Path, frag: Option<&str>| -> String {
+    let outside = |file: &Path, frag: Option<&str>, image: bool| -> String {
+        if image {
+            // The file itself, not its page.
+            return format!("{repo_url}/raw/{}/{}", o.commit, file.display());
+        }
         let kind = if o.repo.join(file).is_dir() {
             "tree"
         } else {
@@ -143,9 +150,15 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
     // The second pass: the pages.
     let mut pages: Vec<Out> = Vec::new();
     for (source, zola_path, text) in &sources {
-        let md = markdown::escape_shortcodes(text);
-        let md = markdown::alerts_to_callouts(&md);
-        let md = markdown::with_ids(&md);
+        // The first steps keep every line where it is, so that a problem
+        // names the line of the document; callouts and ids come after.
+        let md = match markdown::escape_shortcodes(text) {
+            Ok(m) => m,
+            Err(p) => {
+                problems.extend(p.into_iter().map(|p| format!("{}:{p}", source.display())));
+                continue;
+            }
+        };
         let md = match map.rewrite(&md, source, &outside) {
             Ok(m) => m,
             Err(p) => {
@@ -153,6 +166,8 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
                 continue;
             }
         };
+        let md = markdown::alerts_to_callouts(&md);
+        let md = markdown::with_ids(&md);
         let (section, weight, nav_title, aliases) = placement(&nav, source);
         let title = markdown::first_title(text).unwrap_or_else(|| source.display().to_string());
         let mut front = format!("title = {}\nweight = {weight}\n", quote(&title));

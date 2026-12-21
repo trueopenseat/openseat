@@ -163,9 +163,10 @@ fn map_with(root: &Path) -> PageMap {
     map
 }
 
-fn outside(file: &Path, frag: Option<&str>) -> String {
+fn outside(file: &Path, frag: Option<&str>, image: bool) -> String {
+    let kind = if image { "RAW" } else { "OUT" };
     format!(
-        "OUT/{}{}",
+        "{kind}/{}{}",
         file.display(),
         frag.map(|f| format!("#{f}")).unwrap_or_default()
     )
@@ -189,7 +190,7 @@ fn links_become_zola_links_and_a_broken_one_fails() {
     assert_eq!(
         err,
         [
-            "docs/a.md: the link ./b.md#nope names the heading nope of docs/b.md, which does not exist"
+            "docs/a.md:1: the link ./b.md#nope names the heading nope of docs/b.md, which does not exist"
         ]
     );
     let err = map
@@ -245,16 +246,106 @@ fn an_alert_becomes_a_callout() {
 
 #[test]
 fn a_shortcode_call_in_a_document_is_escaped() {
+    let esc = |s: &str| escape_shortcodes(s).unwrap();
     assert_eq!(
-        escape_shortcodes("```yaml\nrun: {{ foo() }} ${{ x.y }}\n```\n"),
+        esc("```yaml\nrun: {{ foo() }} ${{ x.y }}\n```\n"),
         "```yaml\nrun: {{/* foo() */}} ${{ x.y }}\n```\n"
     );
-    assert_eq!(escape_shortcodes("{% bar(a=1) %}"), "{%/* bar(a=1) */%}");
+    // A block shortcode: its end is escaped with it.
     assert_eq!(
-        escape_shortcodes("{% callout(kind=\"note\") %}"),
-        "{% callout(kind=\"note\") %}"
+        esc("{% bar(a=1) %}\ntext\n{% end %}\n"),
+        "{%/* bar(a=1) */%}\ntext\n{%/* end */%}\n"
     );
-    assert_eq!(escape_shortcodes("a { b } {c}"), "a { b } {c}");
+    // The gatherer's own name is escaped too: a document cannot run it.
+    assert_eq!(
+        esc("{% callout(kind=\"note\") %}\nx\n{% end %}"),
+        "{%/* callout(kind=\"note\") */%}\nx\n{%/* end */%}"
+    );
+    // What Zola does not read as a shortcode stays as it is.
+    for same in [
+        "{{ hashFiles('x') }}",
+        "${{ matrix.os }}",
+        "{{ a == b }}",
+        "{{ f(x == 1) }}",
+        "a { b } {c}",
+        "{% if x %}",
+    ] {
+        assert_eq!(esc(same), same);
+    }
+    assert_eq!(esc("{{ empty() }}"), "{{/* empty() */}}");
+}
+
+#[test]
+fn a_block_shortcode_without_its_end_or_an_end_alone_is_a_problem_with_its_line() {
+    let err = escape_shortcodes("text\n\n{% end %}\n").unwrap_err();
+    assert_eq!(err, ["3: a `{% end %}` closes no shortcode"]);
+    let err = escape_shortcodes("a\n{% x(k=1) %}\nb\n").unwrap_err();
+    assert_eq!(
+        err,
+        ["2: a block shortcode is opened and never closed with `{% end %}`"]
+    );
+}
+
+#[test]
+fn heading_ids_follow_githubs_edge_cases() {
+    for (text, id) in [
+        ("A &amp; B", "a--b"),
+        ("Caf&eacute; &#233;", "café-é"),
+        ("The [x][ref] and [y][]", "the-x-and-y"),
+        ("Logo ![alt text](a.png) here", "logo--here"),
+        (
+            "See <https://example.test/a> now",
+            "see-httpsexampletesta-now",
+        ),
+        ("snake__case and \\_x", "snake__case-and-_x"),
+        ("_em_ and __strong__ and _open", "em-and-strong-and-_open"),
+        ("e\u{301}cole", "e\u{301}cole"),
+    ] {
+        assert_eq!(github_id(text), id, "{text}");
+    }
+}
+
+#[test]
+fn a_heading_in_a_quote_or_a_list_item_has_no_id() {
+    // Documented: only headings that start their line are read.
+    assert!(headings("> ## quoted\n\n- ## item\n").is_empty());
+}
+
+#[test]
+fn reference_definitions_images_and_spans_over_line_ends_are_handled() {
+    let map = map_with(Path::new(FIXTURE));
+    let md = "[r]: ./b.md#second \"title\"\n[bad]: ./b.md#nope\n\n![pic](../packaging/README.md) and [t](../packaging/README.md)\n\nA span `over\n[x](./nope.md)\nlines` then [y](./b.md).\n";
+    let err = map
+        .rewrite(md, Path::new("docs/a.md"), &outside)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        [
+            "docs/a.md:2: the link ./b.md#nope names the heading nope of docs/b.md, which does not exist"
+        ]
+    );
+    let ok = md.replace("[bad]: ./b.md#nope\n", "");
+    let got = map.rewrite(&ok, Path::new("docs/a.md"), &outside).unwrap();
+    assert_eq!(
+        got,
+        "[r]: @/start/b.md#second \"title\"\n\n![pic](RAW/packaging/README.md) and [t](OUT/packaging/README.md)\n\nA span `over\n[x](./nope.md)\nlines` then [y](@/start/b.md).\n"
+    );
+}
+
+#[test]
+fn a_link_that_climbs_above_the_root_is_a_problem_with_its_line() {
+    let map = map_with(Path::new(FIXTURE));
+    let err = map
+        .rewrite(
+            "a\n\n[x](../../outside.md)\n",
+            Path::new("docs/a.md"),
+            &outside,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ["docs/a.md:3: the link ../../outside.md climbs above the repository's root"]
+    );
 }
 
 #[test]
@@ -328,6 +419,23 @@ fn every_problem_is_reported_and_nothing_is_written() {
     std::fs::write(repo.join("docs/b.md"), "# B\n\n[z](#missing)\n").unwrap();
     let err = gather(&options(&repo, "dev")).unwrap_err();
     assert_eq!(err.len(), 3, "{err:?}");
+    assert!(
+        err.iter()
+            .all(|p| p.starts_with("docs/a.md:3:") || p.starts_with("docs/b.md:3:")),
+        "{err:?}"
+    );
     assert!(!repo.join("site/content").exists());
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn a_placement_problem_does_not_hide_the_others() {
+    let repo = copy_fixture("both");
+    std::fs::write(repo.join("docs/extra.md"), "# Extra\n").unwrap();
+    std::fs::write(repo.join("docs/b.md"), "# B\n\n[z](#missing)\n").unwrap();
+    let err = gather(&options(&repo, "dev")).unwrap_err();
+    assert_eq!(err.len(), 3, "{err:?}");
+    assert!(err.contains(&"docs/extra.md is not placed in site/nav.toml".to_owned()));
+    assert!(err.iter().any(|p| p.starts_with("docs/b.md:3:")));
     std::fs::remove_dir_all(&repo).unwrap();
 }
