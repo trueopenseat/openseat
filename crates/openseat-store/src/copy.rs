@@ -140,6 +140,11 @@ const fn col(name: &'static str, kind: ColumnKind, indexed: bool) -> ColumnSpec 
 /// Every copied table, by name in ascending order.
 pub const TABLES: &[TableSpec] = &[
     TableSpec {
+        name: "access_revision",
+        key: &["id"],
+        columns: &[col("id", Integer, true), col("value", Integer, false)],
+    },
+    TableSpec {
         name: "access_rules",
         key: &["id"],
         columns: &[
@@ -444,6 +449,7 @@ pub const TABLES: &[TableSpec] = &[
             col("revision", Integer, false),
             col("name", Text, true),
             col("source", Text, true),
+            col("server_role", Text, false),
         ],
     },
     TableSpec {
@@ -697,6 +703,24 @@ pub const TABLES: &[TableSpec] = &[
             col("expires_at", Integer, false),
             col("used_at", Integer, false),
             col("outcome", Text, false),
+        ],
+    },
+    TableSpec {
+        name: "roles",
+        key: &["kind", "key"],
+        columns: &[
+            col("kind", Text, true),
+            col("key", Text, true),
+            col("name", Text, true),
+            col("description", Text, false),
+            col("permissions", Text, false),
+            col("reach", Text, false),
+            col("every_space", Text, false),
+            col("locked", Flag, false),
+            col("seeded", Flag, false),
+            col("revision", Integer, false),
+            col("created_at", Integer, false),
+            col("updated_at", Integer, false),
         ],
     },
     TableSpec {

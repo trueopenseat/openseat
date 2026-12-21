@@ -279,3 +279,73 @@ pub async fn write_token_scopes(
     .map_err(failed)?;
     if changed == 0 { Err(missing()) } else { Ok(()) }
 }
+
+/// Writes one role by raw SQL: not locked, not seeded, revision 1, with no
+/// reach and no every-space role. The kind is any text, so that a role of a
+/// kind this release does not know can be made.
+pub async fn insert_raw_role(
+    store: &HubStore,
+    kind: &str,
+    key: &str,
+    name: &str,
+    permissions: &str,
+) -> StoreResult<()> {
+    match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query(
+            "INSERT INTO roles (kind, key, name, description, permissions, reach, every_space,
+                locked, seeded, revision, created_at, updated_at)
+             VALUES (?, ?, ?, '', ?, NULL, NULL, 0, 0, 1, 0, 0)",
+        )
+        .bind(kind)
+        .bind(key)
+        .bind(name)
+        .bind(permissions)
+        .execute(s.writer_pool())
+        .await
+        .map(|_| ())
+        .map_err(failed),
+        HubStore::Postgres(s) => writing(
+            s.pool_for_tests(),
+            sqlx::query(
+                "INSERT INTO roles (kind, key, name, description, permissions, reach, every_space,
+                    locked, seeded, revision, created_at, updated_at)
+                 VALUES ($1, $2, $3, '', $4, NULL, NULL, false, false, 1, 0, 0)",
+            )
+            .bind(kind)
+            .bind(key)
+            .bind(name)
+            .bind(permissions),
+        )
+        .await
+        .map(|_| ())
+        .map_err(failed),
+        HubStore::Following(_) => Err(StoreError::Invalid("a following handle was not pinned")),
+    }
+}
+
+/// The stored text of a role's permissions, as the database holds it.
+pub async fn raw_permissions(store: &HubStore, kind: &str, key: &str) -> StoreResult<String> {
+    match store.pinned() {
+        HubStore::Sqlite(s) => {
+            sqlx::query("SELECT permissions AS p FROM roles WHERE kind = ? AND key = ?")
+                .bind(kind)
+                .bind(key)
+                .fetch_one(s.writer_pool())
+                .await
+                .map_err(failed)?
+                .try_get("p")
+                .map_err(failed)
+        }
+        HubStore::Postgres(s) => {
+            sqlx::query("SELECT permissions AS p FROM roles WHERE kind = $1 AND key = $2")
+                .bind(kind)
+                .bind(key)
+                .fetch_one(s.pool_for_tests())
+                .await
+                .map_err(failed)?
+                .try_get("p")
+                .map_err(failed)
+        }
+        HubStore::Following(_) => Err(StoreError::Invalid("a following handle was not pinned")),
+    }
+}

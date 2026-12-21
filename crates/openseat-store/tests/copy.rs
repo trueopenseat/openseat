@@ -438,6 +438,110 @@ mod on_postgres {
         copied
     }
 
+    const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
+
+    /// What a database says of the roles: the rows of `roles` by kind and
+    /// key, the access revision, and the server role of the group
+    /// `support`.
+    type Roles = (
+        Vec<(String, String, String, String, bool, bool, i64)>,
+        i64,
+        Option<String>,
+    );
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_copy_carries_the_roles_over_the_rows_the_target_seeded() {
+        use openseat_store::conformance::group;
+        use openseat_store::repo::GroupRepo;
+        use sqlx::Connection;
+        let Some(server) = server("a_copy_carries_the_roles_over_the_rows_the_target_seeded").await
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.db");
+        let store = SqliteStore::open(&source, NOW).await.unwrap();
+        let support = group("support");
+        store.insert_group(&support).await.unwrap();
+        store.close().await;
+        drop(store);
+        let url = format!("sqlite://{}", source.display());
+        let mut raw = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        sqlx::query(
+            "INSERT INTO roles (kind, key, name, description, permissions, reach, every_space,
+                locked, seeded, revision, created_at, updated_at)
+             VALUES ('space', ?, 'log-reader', '', 'space.logs.read space.open', NULL, NULL,
+                0, 0, 3, 1, 2)",
+        )
+        .bind(K2)
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE groups SET server_role = 'publisher'")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE access_revision SET value = 7")
+            .execute(&mut raw)
+            .await
+            .unwrap();
+        let sqlite_roles = |mut conn: sqlx::SqliteConnection| async move {
+            let roles = sqlx::query_as(
+                "SELECT kind, key, name, permissions, locked, seeded, revision
+                 FROM roles ORDER BY kind, key",
+            )
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+            let revision = sqlx::query_scalar("SELECT value FROM access_revision")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            let held = sqlx::query_scalar("SELECT server_role FROM groups WHERE name = 'support'")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+            let all: Roles = (roles, revision, held);
+            all
+        };
+        let want = sqlite_roles(raw).await;
+        assert_eq!(want.0.len(), 7);
+        assert_eq!(want.1, 7);
+
+        // To the target, which seeded its own six roles and its revision.
+        let (made, target) = fresh(server).await;
+        copy_into(&source, &target).await.unwrap();
+        every_table_has_the_source_s_rows(&source, &made).await;
+        let mut admin = made.admin().await;
+        let roles = sqlx::query_as(
+            "SELECT kind, key, name, permissions, locked, seeded, revision
+             FROM roles ORDER BY kind, key",
+        )
+        .fetch_all(&mut admin)
+        .await
+        .unwrap();
+        let revision = sqlx::query_scalar("SELECT value FROM access_revision")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+        let held = sqlx::query_scalar("SELECT server_role FROM groups WHERE name = 'support'")
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+        let got: Roles = (roles, revision, held);
+        assert_eq!(got, want);
+
+        // And back to a new SQLite file.
+        let place = dir.path().join("back.db");
+        copy_back(&target, &place).await.unwrap();
+        target.close().await;
+        assert_eq!(digests(&place).await, digests(&source).await);
+        let back = sqlx::SqliteConnection::connect(&format!("sqlite://{}", place.display()))
+            .await
+            .unwrap();
+        assert_eq!(sqlite_roles(back).await, want);
+    }
+
     /// C51, the store's part of the [5.1-D2] line: every database of the
     /// conformance suite that goes to Postgres comes back into a new SQLite
     /// file with every table's count and digest equal to the first SQLite

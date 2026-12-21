@@ -52,6 +52,8 @@ const USER_NUMBERS: &str = "SELECT last FROM user_numbers";
 const CLEAR_EXTERNAL_IDS: &str = "DELETE FROM external_ids";
 const CLEAR_USER_NUMBERS: &str = "DELETE FROM user_numbers";
 const CLEAR_INSTALLATION: &str = "DELETE FROM installation";
+const CLEAR_ROLES: &str = "DELETE FROM roles";
+const CLEAR_ACCESS_REVISION: &str = "DELETE FROM access_revision";
 
 /// The copy back reads every table in one snapshot, and writes nothing
 /// (C51).
@@ -106,7 +108,13 @@ impl PgStore {
         }
         import.refuse_rows().await?;
         let conn = import.conn();
-        for statement in [CLEAR_EXTERNAL_IDS, CLEAR_USER_NUMBERS, CLEAR_INSTALLATION] {
+        for statement in [
+            CLEAR_EXTERNAL_IDS,
+            CLEAR_USER_NUMBERS,
+            CLEAR_INSTALLATION,
+            CLEAR_ROLES,
+            CLEAR_ACCESS_REVISION,
+        ] {
             sql(statement).execute(&mut *conn).await.map_err(failed)?;
         }
         Ok(import)
@@ -160,7 +168,9 @@ impl PgImport {
                 .try_get("n")
                 .map_err(failed)?;
             let allowed = match table.name {
-                "external_ids" | "user_numbers" | "installation" => 1,
+                "external_ids" | "user_numbers" | "installation" | "access_revision" => 1,
+                // The six roles the target's own migration made.
+                "roles" => 6,
                 _ => 0,
             };
             if rows > allowed {
