@@ -8,18 +8,6 @@ The first implementation of stage 1 of the specification. It is for
 evaluation and development on a machine where every publisher is trusted.
 See the status and the known limitations in the [README](./README.md).
 
-### Changes
-
-- Every route of the API has one row in a route table that names the
-  permission it needs; the checks spread over the handlers are gone. The
-  answers are the same, with one exception: a request to an
-  administrator's or an account's route by a caller who may not make it
-  is refused before its body is read, so a malformed body now gets `403`
-  where it got `400`; the same holds for `POST /api/v1/spaces` by a caller
-  who may not create a space (a viewer, for one). A `HEAD` request is
-  checked as the `GET` of its route. A route that answers without
-  checking its caller answers `500 access.unchecked` instead.
-
 ### Reference pages from the code
 
 - The pages `docs/reference/http-routes.md`, `error-codes.md` and
@@ -106,6 +94,17 @@ See the status and the known limitations in the [README](./README.md).
   is built on a release tag and every week, and kept in the Actions cache;
   a push to `main` never builds it. When there is none, the page says so
   and the documents are published all the same.
+
+- Every route of the API has one row in a route table that names the
+  permission it needs, checked before the handler runs; the checks that
+  stay in handlers (reviews and list filters) move in a later piece. The
+  answers are the same, with one exception: a request to an
+  administrator's or an account's route by a caller who may not make it
+  is refused before its body is read, so a malformed body now gets `403`
+  where it got `400`; the same holds for `POST /api/v1/spaces` by a caller
+  who may not create a space (a viewer, for one). A `HEAD` request is
+  checked as the `GET` of its route. A route that answers without
+  checking its caller answers `500 access.unchecked` instead.
 
 ### Dashboard: the Kubernetes views
 

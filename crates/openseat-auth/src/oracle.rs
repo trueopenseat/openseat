@@ -637,9 +637,9 @@ mod tests {
     }
 
     /// A user whose server role this release does not know holds no server
-    /// permission but the account's, and in a space what any signed-in user
-    /// holds by the space's visibility alone: to open it and read its runs
-    /// when it is shown to all users or to the public. The seeded model
+    /// permission but the account's, and is treated as anonymous for spaces:
+    /// it opens a public space and reads its runs, and gets nothing in a
+    /// space shown to all users or in a private one. The seeded model
     /// gives such a role nothing at all; piece AC4 decides which of the two
     /// stands, and until then the comparison with the old functions is the
     /// one that counts.
