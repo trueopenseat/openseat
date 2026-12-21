@@ -16,6 +16,8 @@ pub mod limit;
 pub mod local;
 pub mod oauth2;
 pub mod oidc;
+#[cfg(any(test, feature = "testing"))]
+pub mod oracle;
 pub mod pam;
 pub mod proof;
 pub mod provider;

@@ -1,0 +1,601 @@
+//! The oracle of the roles design: the access decisions of the release
+//! before the permission catalogue, kept as code, and the same decisions
+//! made from the seeded permission sets. Tests compare them case by case,
+//! so that the seeded roles are proved to give today's access.
+//!
+//! Only tests use this module (the Hub's tests through the `testing`
+//! feature). Nothing in a release calls it.
+
+/// The decisions of the release before AC4, kept so that later pieces can be
+/// compared with them. They change only to follow a fix of the originals.
+pub mod kept {
+    use crate::access::{SpaceAccess, Subject, Who};
+    use openseat_store::model::{AccessRule, Principal, ServerRole, SpaceRole};
+    use openseat_types::api::tokens::{Needed, TokenScope};
+    use openseat_types::id::{GroupId, SpaceName, UserId};
+    use openseat_types::project::Visibility;
+
+    const fn rank(role: SpaceRole) -> u8 {
+        match role {
+            SpaceRole::Viewer => 1,
+            SpaceRole::Collaborator => 2,
+            SpaceRole::Owner => 3,
+        }
+    }
+
+    pub fn space_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRole> {
+        if subject.role == ServerRole::Admin {
+            return Some(SpaceRole::Owner);
+        }
+        let owned = (space.owner_id == subject.user_id).then_some(SpaceRole::Owner);
+        let granted = space
+            .rules
+            .iter()
+            .filter(|rule| match rule.principal {
+                Principal::User(id) => id == subject.user_id,
+                Principal::Group(id) => subject.groups.contains(&id),
+            })
+            .map(|rule| rule.role);
+        let best = owned.into_iter().chain(granted).max_by_key(|r| rank(*r))?;
+        Some(match subject.role {
+            ServerRole::Viewer => SpaceRole::Viewer,
+            _ => best,
+        })
+    }
+
+    pub fn named_role(
+        user: UserId,
+        role: ServerRole,
+        groups: &[GroupId],
+        rules: &[AccessRule],
+    ) -> Option<SpaceRole> {
+        let best = rules
+            .iter()
+            .filter(|rule| match rule.principal {
+                Principal::User(id) => id == user,
+                Principal::Group(id) => groups.contains(&id),
+            })
+            .map(|rule| rule.role)
+            .max_by_key(|r| rank(*r))?;
+        Some(match role {
+            ServerRole::Viewer => SpaceRole::Viewer,
+            _ => best,
+        })
+    }
+
+    fn at_least(subject: &Subject, space: &SpaceAccess<'_>, needed: SpaceRole) -> bool {
+        space_role(subject, space).is_some_and(|role| rank(role) >= rank(needed))
+    }
+
+    pub fn without_admin_role(subject: &Subject) -> Subject {
+        let mut plain = subject.clone();
+        if plain.role == ServerRole::Admin {
+            plain.role = ServerRole::Publisher;
+        }
+        plain
+    }
+
+    pub fn may_open(who: Who<'_>, space: &SpaceAccess<'_>) -> bool {
+        match (space.visibility, who) {
+            (Visibility::Public, _) => true,
+            (_, Who::Anonymous) => false,
+            (Visibility::AllUsers, Who::User(_)) => true,
+            (Visibility::Private, Who::User(subject)) => space_role(subject, space).is_some(),
+        }
+    }
+
+    pub fn may_deploy(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
+        at_least(subject, space, SpaceRole::Collaborator)
+    }
+
+    pub fn may_change_settings(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
+        at_least(subject, space, SpaceRole::Collaborator)
+    }
+
+    pub fn may_manage_access(subject: &Subject, space: &SpaceAccess<'_>) -> bool {
+        at_least(subject, space, SpaceRole::Owner)
+    }
+
+    pub fn may_administer(subject: &Subject) -> bool {
+        subject.role == ServerRole::Admin
+    }
+
+    pub fn may_create_space(subject: &Subject) -> bool {
+        matches!(subject.role, ServerRole::Admin | ServerRole::Publisher)
+    }
+
+    /// The copy of `TokenScope::allows`.
+    pub fn allows(held: &[TokenScope], needed: Needed, space: Option<&SpaceName>) -> bool {
+        held.iter().any(|scope| match (scope, needed) {
+            (TokenScope::Admin, _) => true,
+            (TokenScope::Read, Needed::Read) => true,
+            (TokenScope::Deploy { space: limit }, Needed::Read | Needed::Deploy) => {
+                limit.is_none() || limit.as_ref() == space
+            }
+            (TokenScope::Run { space: limit }, Needed::Read | Needed::Run) => {
+                limit.is_none() || limit.as_ref() == space
+            }
+            _ => false,
+        })
+    }
+
+    /// The copy of `Principal::allows`: `None` is a sign-in session.
+    pub fn allows_credential(
+        scopes: Option<&[TokenScope]>,
+        needed: Needed,
+        space: Option<&SpaceName>,
+    ) -> bool {
+        match scopes {
+            None => true,
+            Some(held) => allows(held, needed, space),
+        }
+    }
+
+    /// The copy of `Principal::may_manage_tokens`.
+    pub fn may_manage_tokens(scopes: Option<&[TokenScope]>) -> bool {
+        match scopes {
+            None => true,
+            Some(held) => {
+                let without_run: Vec<TokenScope> = held
+                    .iter()
+                    .filter(|s| !matches!(s, TokenScope::Run { .. }))
+                    .cloned()
+                    .collect();
+                allows(&without_run, Needed::Read, None)
+            }
+        }
+    }
+}
+
+/// Section 3 of the design, steps 1 to 6, over the seeded sets, for an
+/// account's direct role (no group holds a server role yet).
+pub mod reference {
+    use crate::access::{SpaceAccess, Subject};
+    use openseat_store::model::{AccessRule, Principal, ServerRole};
+    use openseat_types::id::{GroupId, UserId};
+    use openseat_types::permissions::{Perm, PermSet, RoleKind, SeededRole, seeded};
+    use openseat_types::project::Visibility;
+
+    /// The seeded role with this stored word. A role with none has an empty
+    /// set, an empty reach and no every-space role.
+    fn server(role: ServerRole) -> Option<&'static SeededRole> {
+        seeded(RoleKind::Server, role.as_str())
+    }
+
+    fn space_set(key: &str) -> PermSet {
+        seeded(RoleKind::Space, key).map_or(PermSet::EMPTY, |r| r.perms)
+    }
+
+    const ACCOUNT: PermSet =
+        PermSet::of(&[Perm::AccountRead, Perm::AccountEdit, Perm::AccountTokens]);
+
+    /// The permissions of the server role, and the three that every enabled
+    /// account holds.
+    pub fn server_permissions(role: ServerRole) -> PermSet {
+        server(role).map_or(PermSet::EMPTY, |r| r.perms) | ACCOUNT
+    }
+
+    fn rules_set(user: UserId, groups: &[GroupId], rules: &[AccessRule]) -> PermSet {
+        rules
+            .iter()
+            .filter(|rule| match rule.principal {
+                Principal::User(id) => id == user,
+                Principal::Group(id) => groups.contains(&id),
+            })
+            .fold(PermSet::EMPTY, |all, rule| {
+                all | space_set(rule.role.as_str())
+            })
+    }
+
+    /// (granted ∩ reach) ∪ every-space.
+    pub fn space_permissions(subject: &Subject, space: &SpaceAccess<'_>) -> PermSet {
+        let mut granted = rules_set(subject.user_id, &subject.groups, space.rules);
+        if space.owner_id == subject.user_id {
+            granted = granted | space_set("owner");
+        }
+        if matches!(space.visibility, Visibility::AllUsers | Visibility::Public) {
+            granted = granted | space_set("viewer");
+        }
+        let role = server(subject.role);
+        let reach = role.map_or(PermSet::EMPTY, SeededRole::reach_set);
+        let every = role.map_or(PermSet::EMPTY, SeededRole::every_space_set);
+        (granted & reach) | every
+    }
+
+    /// What somebody not signed in holds in the space.
+    pub fn visitor_permissions(space: &SpaceAccess<'_>) -> PermSet {
+        if space.visibility == Visibility::Public {
+            PermSet::of(&[Perm::SpaceOpen])
+        } else {
+            PermSet::EMPTY
+        }
+    }
+
+    /// What the rules of the space give a user by name, ignoring ownership
+    /// and the every-space role, within the reach of the server role.
+    pub fn named_permissions(
+        user: UserId,
+        role: ServerRole,
+        groups: &[GroupId],
+        rules: &[AccessRule],
+    ) -> PermSet {
+        let reach = server(role).map_or(PermSet::EMPTY, SeededRole::reach_set);
+        rules_set(user, groups, rules) & reach
+    }
+}
+
+/// The cases the comparisons run over.
+pub mod grid {
+    use crate::access::{SpaceAccess, Subject};
+    use openseat_store::model::{AccessRule, Principal, ServerRole, SpaceRole};
+    use openseat_types::api::tokens::TokenScope;
+    use openseat_types::id::{GroupId, SpaceId, UserId};
+    use openseat_types::project::Visibility;
+
+    /// The space a limited scope names, and another one.
+    pub const IN: &str = "sales";
+    pub const OTHER: &str = "other";
+
+    pub struct SpaceCase {
+        pub owner_id: UserId,
+        pub visibility: Visibility,
+        pub rules: Vec<AccessRule>,
+    }
+
+    impl SpaceCase {
+        pub fn access(&self) -> SpaceAccess<'_> {
+            SpaceAccess {
+                owner_id: self.owner_id,
+                visibility: self.visibility,
+                rules: &self.rules,
+            }
+        }
+    }
+
+    pub struct Case {
+        pub label: String,
+        pub subject: Subject,
+        pub space: SpaceCase,
+    }
+
+    fn rule(space: SpaceId, principal: Principal, role: SpaceRole) -> AccessRule {
+        AccessRule {
+            created_at: 0,
+            space_id: space,
+            principal,
+            role,
+        }
+    }
+
+    /// 3 server roles, 4 user rules, 4 group rules, owner or not, and 3
+    /// visibilities: 288 cases. Each space also has a rule for another user
+    /// and one for a group the subject is not in, which must never count.
+    pub fn cases() -> Vec<Case> {
+        let grants = [
+            None,
+            Some(SpaceRole::Viewer),
+            Some(SpaceRole::Collaborator),
+            Some(SpaceRole::Owner),
+        ];
+        let mut cases = Vec::new();
+        for role in [ServerRole::Admin, ServerRole::Publisher, ServerRole::Viewer] {
+            for user_rule in grants {
+                for group_rule in grants {
+                    for owns in [false, true] {
+                        for visibility in [
+                            Visibility::Private,
+                            Visibility::AllUsers,
+                            Visibility::Public,
+                        ] {
+                            let space_id = SpaceId::new();
+                            let group = GroupId::new();
+                            let subject = Subject {
+                                user_id: UserId::new(),
+                                role,
+                                groups: vec![GroupId::new(), group],
+                            };
+                            let mut rules = vec![
+                                rule(space_id, Principal::User(UserId::new()), SpaceRole::Owner),
+                                rule(space_id, Principal::Group(GroupId::new()), SpaceRole::Owner),
+                            ];
+                            if let Some(r) = user_rule {
+                                rules.push(rule(space_id, Principal::User(subject.user_id), r));
+                            }
+                            if let Some(r) = group_rule {
+                                rules.push(rule(space_id, Principal::Group(group), r));
+                            }
+                            let owner_id = if owns { subject.user_id } else { UserId::new() };
+                            let label = format!(
+                                "{role:?} user:{user_rule:?} group:{group_rule:?} owns:{owns} {visibility:?}"
+                            );
+                            cases.push(Case {
+                                label,
+                                subject,
+                                space: SpaceCase {
+                                    owner_id,
+                                    visibility,
+                                    rules,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    /// `None` (a sign-in session) and every subset of the six words: 65.
+    pub fn scope_sets() -> Vec<Option<Vec<TokenScope>>> {
+        let words = [
+            "read",
+            "deploy",
+            &format!("deploy:{IN}"),
+            "run",
+            &format!("run:{IN}"),
+            "admin",
+        ];
+        let mut sets = vec![None];
+        for mask in 0..64u32 {
+            sets.push(Some(
+                (0..6)
+                    .filter(|i| mask >> i & 1 == 1)
+                    .map(|i| words[i].parse().expect("a scope word"))
+                    .collect(),
+            ));
+        }
+        sets
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Principal as Credential;
+    use crate::access::{self, Who};
+    use openseat_store::model::{ServerRole, SpaceRole, User};
+    use openseat_types::api::tokens::{Needed, TokenScope};
+    use openseat_types::id::{SpaceName, UserId};
+    use openseat_types::permissions::{Perm, RoleKind, seeded};
+
+    fn credential(scopes: Option<Vec<TokenScope>>) -> Credential {
+        Credential {
+            user: User {
+                id: UserId::new(),
+                created_at: 0,
+                updated_at: 0,
+                revision: 0,
+                name: "ada".to_owned(),
+                email: Some("ada@example.test".to_owned()),
+                role: ServerRole::Publisher,
+                password_hash: None,
+                must_change_password: false,
+                otp_expires_at: None,
+                disabled: false,
+                mail_off: false,
+                email_verified: true,
+            },
+            role: ServerRole::Publisher,
+            groups: vec![],
+            scopes,
+            session: None,
+            token: None,
+            signed_in_at: None,
+            session_signed_in_at: None,
+            session_started_at: None,
+            dashboard: None,
+            source_addr: None,
+        }
+    }
+
+    fn names() -> [Option<SpaceName>; 3] {
+        [
+            None,
+            Some(grid::IN.parse().unwrap()),
+            Some(grid::OTHER.parse().unwrap()),
+        ]
+    }
+
+    #[test]
+    fn the_grid_is_the_size_the_plan_names() {
+        assert_eq!(grid::cases().len(), 288);
+        assert_eq!(grid::scope_sets().len(), 65);
+    }
+
+    #[test]
+    fn the_kept_copies_decide_as_the_functions_in_use() {
+        for case in grid::cases() {
+            let (s, a) = (&case.subject, case.space.access());
+            let l = &case.label;
+            assert_eq!(kept::space_role(s, &a), access::space_role(s, &a), "{l}");
+            assert_eq!(
+                kept::may_open(Who::User(s), &a),
+                access::may_open(Who::User(s), &a),
+                "{l}"
+            );
+            assert_eq!(
+                kept::may_open(Who::Anonymous, &a),
+                access::may_open(Who::Anonymous, &a),
+                "{l}"
+            );
+            assert_eq!(kept::may_deploy(s, &a), access::may_deploy(s, &a), "{l}");
+            assert_eq!(
+                kept::may_change_settings(s, &a),
+                access::may_change_settings(s, &a),
+                "{l}"
+            );
+            assert_eq!(
+                kept::may_manage_access(s, &a),
+                access::may_manage_access(s, &a),
+                "{l}"
+            );
+            assert_eq!(kept::may_administer(s), access::may_administer(s), "{l}");
+            assert_eq!(
+                kept::may_create_space(s),
+                access::may_create_space(s),
+                "{l}"
+            );
+            assert_eq!(
+                kept::without_admin_role(s),
+                access::without_admin_role(s),
+                "{l}"
+            );
+            let groups = &s.groups;
+            assert_eq!(
+                kept::named_role(s.user_id, s.role, groups, &case.space.rules),
+                access::named_role(s.user_id, s.role, groups, &case.space.rules),
+                "{l}"
+            );
+        }
+        for scopes in grid::scope_sets() {
+            let principal = credential(scopes.clone());
+            for needed in [Needed::Read, Needed::Deploy, Needed::Run, Needed::Admin] {
+                for name in names() {
+                    assert_eq!(
+                        kept::allows_credential(scopes.as_deref(), needed, name.as_ref()),
+                        principal.allows(needed, name.as_ref()),
+                        "{scopes:?} {needed:?} {name:?}"
+                    );
+                    if let Some(held) = &scopes {
+                        assert_eq!(
+                            kept::allows(held, needed, name.as_ref()),
+                            TokenScope::allows(held, needed, name.as_ref()),
+                            "{scopes:?} {needed:?} {name:?}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                kept::may_manage_tokens(scopes.as_deref()),
+                principal.may_manage_tokens(),
+                "{scopes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_seeded_sets_give_in_every_space_what_the_old_functions_give() {
+        use Perm::*;
+        for case in grid::cases() {
+            let (s, a) = (&case.subject, case.space.access());
+            let p = reference::space_permissions(s, &a);
+            let l = &case.label;
+            assert_eq!(
+                p.contains(SpaceOpen),
+                kept::may_open(Who::User(s), &a),
+                "{l}"
+            );
+            assert_eq!(
+                p.contains(SpaceRunsRead),
+                kept::may_open(Who::User(s), &a),
+                "{l}"
+            );
+            for perm in [
+                SpaceDeploy,
+                SpaceLogsRead,
+                SpaceDeploymentsRead,
+                SpaceSettingsRead,
+                SpaceOutputsRead,
+                SpaceRunsStart,
+            ] {
+                assert_eq!(p.contains(perm), kept::may_deploy(s, &a), "{l} {perm}");
+            }
+            for perm in [SpaceSettingsEdit, SpaceScheduleEdit, SpaceSecretsEdit] {
+                assert_eq!(
+                    p.contains(perm),
+                    kept::may_change_settings(s, &a),
+                    "{l} {perm}"
+                );
+            }
+            for perm in [
+                SpaceAccessRead,
+                SpaceAccessManage,
+                SpaceAddressesManage,
+                SpaceNotificationsManage,
+                SpaceDelete,
+            ] {
+                assert_eq!(
+                    p.contains(perm),
+                    kept::may_manage_access(s, &a),
+                    "{l} {perm}"
+                );
+            }
+            assert_eq!(
+                reference::visitor_permissions(&a).contains(SpaceOpen),
+                kept::may_open(Who::Anonymous, &a),
+                "{l}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_seeded_server_sets_give_what_the_old_role_checks_give() {
+        for case in grid::cases() {
+            let s = &case.subject;
+            let p = reference::server_permissions(s.role);
+            assert_eq!(
+                p.contains(Perm::ServerSpacesCreate),
+                kept::may_create_space(s),
+                "{}",
+                case.label
+            );
+            for perm in Perm::ALL {
+                if perm.kind() == openseat_types::permissions::Kind::Server
+                    && perm != Perm::ServerSpacesCreate
+                {
+                    assert_eq!(
+                        p.contains(perm),
+                        kept::may_administer(s),
+                        "{} {perm}",
+                        case.label
+                    );
+                }
+            }
+            for perm in [Perm::AccountRead, Perm::AccountEdit, Perm::AccountTokens] {
+                assert!(p.contains(perm), "{} {perm}", case.label);
+            }
+        }
+    }
+
+    #[test]
+    fn the_mail_lists_name_whom_the_old_rule_names() {
+        for case in grid::cases() {
+            let s = &case.subject;
+            let rules = &case.space.rules;
+            let set = reference::named_permissions(s.user_id, s.role, &s.groups, rules);
+            let old = kept::named_role(s.user_id, s.role, &s.groups, rules);
+            let l = &case.label;
+            match old {
+                Some(SpaceRole::Collaborator | SpaceRole::Owner) => {
+                    assert!(set.contains(Perm::SpaceDeploy), "{l}");
+                }
+                Some(SpaceRole::Viewer) => {
+                    assert!(!set.is_empty() && !set.contains(Perm::SpaceDeploy), "{l}");
+                }
+                None => assert!(set.is_empty(), "{l}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_seeded_server_keys_are_the_words_stored_today() {
+        for role in openseat_types::permissions::SEEDED {
+            match role.kind {
+                RoleKind::Server => {
+                    assert_eq!(ServerRole::parse(role.key).unwrap().as_str(), role.key);
+                }
+                RoleKind::Space => {
+                    assert_eq!(SpaceRole::parse(role.key).unwrap().as_str(), role.key);
+                }
+            }
+        }
+        for word in ["admin", "publisher", "viewer"] {
+            let role = ServerRole::parse(word).unwrap();
+            assert!(seeded(RoleKind::Server, role.as_str()).is_some(), "{word}");
+        }
+        for word in ["owner", "collaborator", "viewer"] {
+            let role = SpaceRole::parse(word).unwrap();
+            assert!(seeded(RoleKind::Space, role.as_str()).is_some(), "{word}");
+        }
+    }
+}
