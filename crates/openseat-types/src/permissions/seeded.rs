@@ -197,10 +197,6 @@ mod tests {
             // AC-10: every seeded space role holds `space.open`.
             if role.kind == RoleKind::Space {
                 assert!(role.perms.contains(Perm::SpaceOpen), "{}", role.key);
-                assert!(
-                    role.perms
-                        .is_superset(role.perms & PermSet::kind(Kind::Space))
-                );
                 assert_eq!(role.perms & PermSet::kind(Kind::Space), role.perms);
                 assert!(role.reach.is_none() && role.every_space.is_none());
             } else {
@@ -210,7 +206,7 @@ mod tests {
                 // AC-47: whoever may create spaces reaches all of them, or is an owner.
                 if role.perms.contains(Perm::ServerSpacesCreate) {
                     assert!(
-                        role.reach == Some(Reach::All) || role.every_space == Some("owner"),
+                        role.reach == Some(Reach::All) || role.reach == Some(Reach::Role("owner")),
                         "{}",
                         role.key
                     );

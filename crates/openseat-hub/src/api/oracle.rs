@@ -162,7 +162,18 @@ pub(super) fn rows() -> Vec<Row> {
         account!(t_mail::ME, deploy, AccountEdit),
         account!(t_integrations::DISCONNECT_MINE, deploy, AccountEdit),
         account!(t_hub::WITHDRAW_GRANT, deploy, AccountEdit),
-        row!(t_tokens::LIST, Old::Tokens, New::Account(AccountTokens)),
+        row!(
+            t_tokens::LIST,
+            "own",
+            Old::Tokens,
+            New::Account(AccountTokens)
+        ),
+        row!(
+            t_tokens::LIST,
+            "another account's",
+            Old::Admin,
+            New::Server(ServerTokensManage)
+        ),
         row!(
             t_tokens::CREATE,
             "own",
@@ -596,6 +607,7 @@ fn a_route_whose_check_depends_on_its_target_has_a_row_for_each_case() {
         with_cases,
         BTreeSet::from(
             [
+                "t_tokens::LIST",
                 "t_tokens::CREATE",
                 "t_tokens::DELETE",
                 "t_hub::ATTACH",
