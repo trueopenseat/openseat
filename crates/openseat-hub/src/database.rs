@@ -2217,6 +2217,10 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "DROP TABLE roles",
+            "DROP TABLE access_revision",
+            "ALTER TABLE groups DROP COLUMN server_role",
+            "DELETE FROM schema_migrations WHERE number = 39",
             "DROP TABLE hub_lock",
             "DELETE FROM schema_migrations WHERE number = 38",
         ] {
@@ -2368,6 +2372,10 @@ mod tests {
             .await
             .unwrap();
         for undo in [
+            "DROP TABLE roles",
+            "DROP TABLE access_revision",
+            "ALTER TABLE groups DROP COLUMN server_role",
+            "DELETE FROM schema_migrations WHERE number = 39",
             "DROP TABLE hub_lock",
             "DELETE FROM schema_migrations WHERE number = 38",
             "DROP INDEX remote_instances_member",

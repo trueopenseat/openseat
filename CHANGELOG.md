@@ -52,6 +52,14 @@ See the status and the known limitations in the [README](./README.md).
   and a test keeps it so. A build pod on Kubernetes no longer gets the Hub's
   own `SSL_CERT_FILE`, a path on the Hub's machine.
 
+### Changes
+
+- The database holds the roles (migration 39): the six roles of today in
+  a table `roles`, a revision that moves with every change of a role, and
+  a server role a group may hold. Nothing uses them yet: every account
+  and every token has the access it had. `db copy` and the backup carry
+  them.
+
 ### Dashboard: the Kubernetes views
 
 - **Administration, Backends and Status show a `kubernetes` backend:** the

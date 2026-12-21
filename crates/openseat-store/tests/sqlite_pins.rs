@@ -203,9 +203,14 @@ const PINS: &[(&str, usize, &str)] = &[
         "0f8026591ab1665c1201418f1fdbe30f18ae5891ff42872762966fc8a806ed6b",
     ),
     (
+        "migrations/sqlite/0039_roles.sql",
+        0,
+        "d8af8ccd41ba315bfc3155ba23fb5e33770acaccc66d608e9106af5445eb6ce3",
+    ),
+    (
         "src/sqlite/accounts.rs",
-        62,
-        "423280099cb628f3035affc99b5d1275274177eba36bd9ddfcb55d93db1e6906",
+        63,
+        "9b51ac52ac457fd8d0c78585721bd2aec3b3e0a8bef30d5bd3114b8b72e4d554",
     ),
     (
         "src/sqlite/addresses.rs",
@@ -219,8 +224,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/copy.rs",
-        12,
-        "65b6f8c0d7bf84dc42464dc063d14a4902f265d0d234b2ec9b8bb55f95f82ac1",
+        14,
+        "e20d5f738ca8a8f03127f3ae4c9957dba10050d056f732a5e1789a917310384b",
     ),
     (
         "src/sqlite/dashboard.rs",
@@ -269,8 +274,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/installation.rs",
-        5,
-        "ebde89aa1b298276e94f7fb344317298068b4db4c61b4e195f6ee0f39a65f08f",
+        7,
+        "c77d0f8fd8ce11761ac6e8f1638f32198abb86bdba623ae9671186220ab8ecc8",
     ),
     (
         "src/sqlite/integrations.rs",
@@ -294,8 +299,8 @@ const PINS: &[(&str, usize, &str)] = &[
     ),
     (
         "src/sqlite/mod.rs",
-        23,
-        "b6e3f5b614abfb8d6f245afd8dc5356499213025bff3cf2e617f7f6636b80c2f",
+        31,
+        "49eebccaa2c3e307c95b1b035a812a4c925b23eb6eda51018c62b0c816f953f9",
     ),
     (
         "src/sqlite/notify.rs",
@@ -331,6 +336,11 @@ const PINS: &[(&str, usize, &str)] = &[
         "src/sqlite/reviews.rs",
         10,
         "9825cb29c3f635c116d3daff1c6cb250381d9b580b423457e3f8391ba878af99",
+    ),
+    (
+        "src/sqlite/roles.rs",
+        30,
+        "8066377c72825126ef96c788c34787d6a32989633182608784f7dd44c811e4ce",
     ),
     (
         "src/sqlite/runs.rs",

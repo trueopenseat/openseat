@@ -44,6 +44,7 @@ use crate::model::{
 };
 use crate::model::{DeploymentEnd, EndedDeployment};
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
+use crate::model::{RoleRow, RoleUse, Written};
 use openseat_types::api::backends::BackendState;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::rebuilds::{RebuildSpaceState, RebuildState};
@@ -54,6 +55,7 @@ use openseat_types::id::{
     ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId, OutputId,
     RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
 };
+use openseat_types::permissions::RoleKind;
 use openseat_types::{Error, ErrorCode};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -101,6 +103,9 @@ pub enum StoreError {
     /// (C125(2)): the operator changed `space_uids` under a held id. The
     /// text names the space and the id.
     UidOutsideRange(String),
+    /// The Hub holds as many records of this kind as it allows (§11 of the
+    /// design of roles). Nothing is written.
+    TooMany,
 }
 
 /// How the text of `Unavailable` begins for a stored value that does not
@@ -155,6 +160,9 @@ impl fmt::Display for StoreError {
             StoreError::Unsupported(why) => write!(f, "the database cannot be used: {why}"),
             StoreError::HeldElsewhere(why) => write!(f, "the database is in use: {why}"),
             StoreError::UidOutsideRange(why) => f.write_str(why),
+            StoreError::TooMany => {
+                f.write_str("there are as many records of this kind as the Hub allows")
+            }
         }
     }
 }
@@ -268,6 +276,7 @@ impl From<StoreError> for Error {
             StoreError::Unsupported(_) => ErrorCode::StorageDatabaseUnsupported,
             StoreError::HeldElsewhere(_) => ErrorCode::StorageDatabaseInUse,
             StoreError::UidOutsideRange(_) => ErrorCode::BackendRuntimeRefused,
+            StoreError::TooMany => ErrorCode::RequestInvalid,
         };
         Error::new(code, e.to_string())
     }
@@ -343,6 +352,78 @@ pub trait UserRepo: Send + Sync {
         id: UserId,
         revision: i64,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+}
+
+/// The roles (migration 39; §7 and §11 of the design of roles), the server
+/// role of a group, and the access revision.
+pub trait RoleRepo: Send + Sync {
+    /// Every role this release can read: server roles first, then space
+    /// roles, each by name. A role of a kind this release does not know is
+    /// left out, and noted.
+    fn list_roles(&self) -> impl Future<Output = StoreResult<Vec<RoleRow>>> + Send;
+    fn role(
+        &self,
+        kind: RoleKind,
+        key: &str,
+    ) -> impl Future<Output = StoreResult<Option<RoleRow>>> + Send;
+    fn role_by_name(
+        &self,
+        kind: RoleKind,
+        name: &str,
+    ) -> impl Future<Output = StoreResult<Option<RoleRow>>> + Send;
+    /// What holds the role, and which roles name it. All zeros for a key
+    /// that nothing holds.
+    fn role_use(
+        &self,
+        kind: RoleKind,
+        key: &str,
+    ) -> impl Future<Output = StoreResult<RoleUse>> + Send;
+    /// The groups that hold a server role, by group id.
+    fn group_server_roles(
+        &self,
+    ) -> impl Future<Output = StoreResult<Vec<(GroupId, String)>>> + Send;
+    /// The access revision: it moves with every change of a role, and of
+    /// the server role of a group.
+    fn access_revision(&self) -> impl Future<Output = StoreResult<i64>> + Send;
+
+    /// Makes a role of the kind, which is neither locked nor seeded. The
+    /// stored revision is 1. Refused with [`StoreError::TooMany`] when the
+    /// kind holds [`crate::model::MAX_ROLES_PER_KIND`] roles, [`StoreError::NameTaken`]
+    /// for a name of the kind, [`StoreError::Conflict`] for a key of the
+    /// kind, [`StoreError::Invalid`] for a role that is locked or seeded or
+    /// a space role with a reach, and [`StoreError::InUse`] when its reach
+    /// or its every-space role is no space role. The access revision moves
+    /// by one.
+    fn insert_role(&self, role: &RoleRow) -> impl Future<Output = StoreResult<Written>> + Send;
+    /// Changes a role. `role.revision` is the revision read; the row is
+    /// stored with the next one. A locked role is not changed, a seeded
+    /// role keeps its name, and `locked` and `seeded` do not change. The
+    /// other refusals are those of [`RoleRepo::insert_role`].
+    fn update_role(&self, role: &RoleRow) -> impl Future<Output = StoreResult<Written>> + Send;
+    /// Deletes a role, and answers the new access revision. A role that
+    /// does not exist is already deleted: nothing moves. A seeded role is
+    /// not deleted. A role that another role names, or that is held (by an
+    /// account or a group, or by a rule) is refused with
+    /// [`StoreError::InUse`], unless `replace_with` names another role of
+    /// the kind: then what holds it holds the replacement from the same
+    /// step.
+    fn delete_role(
+        &self,
+        kind: RoleKind,
+        key: &str,
+        revision: i64,
+        replace_with: Option<&str>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<i64>> + Send;
+    /// Gives a group a server role (a key and the revision read of the
+    /// role), or none. `Written.revision` is the group's new revision.
+    fn set_group_server_role(
+        &self,
+        group: GroupId,
+        group_revision: i64,
+        role: Option<(&str, i64)>,
+        now: Millis,
+    ) -> impl Future<Output = StoreResult<Written>> + Send;
 }
 
 /// Groups, their members, and identities at sign-in providers.
@@ -3548,6 +3629,7 @@ pub trait RemainsRepo: Send + Sync {
 pub trait Store:
     UserRepo
     + GroupRepo
+    + RoleRepo
     + ProviderRepo
     + TokenRepo
     + SessionRepo
@@ -3583,6 +3665,7 @@ pub trait Store:
 impl<T> Store for T where
     T: UserRepo
         + GroupRepo
+        + RoleRepo
         + ProviderRepo
         + TokenRepo
         + SessionRepo

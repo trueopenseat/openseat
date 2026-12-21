@@ -369,22 +369,31 @@ impl GroupRepo for SqliteStore {
     async fn delete_group(&self, id: GroupId, revision: i64) -> StoreResult<()> {
         let id = id.to_string();
         let mut tx = self.writer.begin().await.map_err(map_error)?;
-        let stored: Option<i64> = sqlx::query_scalar("SELECT revision FROM groups WHERE id = ?")
-            .bind(&id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_error)?;
-        match stored {
+        let stored: Option<(i64, Option<String>)> =
+            sqlx::query_as("SELECT revision, server_role FROM groups WHERE id = ?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_error)?;
+        let held_a_role = match stored {
             None => return Ok(()),
-            Some(stored) if stored != revision => return Err(StoreError::Conflict),
-            Some(_) => {}
-        }
+            Some((stored, _)) if stored != revision => return Err(StoreError::Conflict),
+            Some((_, role)) => role.is_some(),
+        };
         for sql in [
             "DELETE FROM group_members WHERE group_id = ?",
             "DELETE FROM access_rules WHERE principal_kind = 'group' AND principal_id = ?",
             "DELETE FROM groups WHERE id = ?",
         ] {
             execute(sqlx::query(sql).bind(&id), &mut *tx).await?;
+        }
+        // A group that held a server role changed what its members may do.
+        if held_a_role {
+            execute(
+                sqlx::query("UPDATE access_revision SET value = value + 1 WHERE id = 1"),
+                &mut *tx,
+            )
+            .await?;
         }
         tx.commit().await.map_err(map_error)
     }
