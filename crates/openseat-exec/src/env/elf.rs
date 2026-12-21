@@ -5,7 +5,8 @@
 //! define. Every function here is pure: it reads bytes or a file and never
 //! runs anything. A file is read through `object`'s cache, so only the
 //! ranges the headers, the program headers, the dynamic section, its string
-//! table and the version tables occupy are touched.
+//! table and the version tables occupy are touched. A program without
+//! section headers shows no needed libraries and no glibc need.
 
 use object::LittleEndian;
 use object::elf;
@@ -351,43 +352,45 @@ const LIBC_MAX: u64 = 16 * 1024 * 1024;
 /// The first `libc.so.6` under `root` in the library directories, and the
 /// glibc version it defines. `None` when there is none, or when it defines
 /// no `GLIBC_2.x` (a musl system).
+///
+/// Each candidate is opened with `openat2` and `RESOLVE_IN_ROOT` relative
+/// to `root`, so every link on the way, a directory link and `..` included,
+/// is followed as the sandbox would follow it and can never leave `root`.
+/// A kernel before 5.6 has no `openat2` (`ENOSYS`): then nothing is found.
+/// There is no fallback to a walk of the path, because that walk could read
+/// the host's library and report the host's version.
 pub fn sandbox_glibc(root: &Path, arch: &str) -> Option<(PathBuf, GlibcVersion)> {
+    let root_fd = rustix::fs::open(
+        root,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
     for dir in library_dirs(arch) {
-        let candidate = root.join(dir.trim_start_matches('/')).join("libc.so.6");
-        let Some(real) = resolve_in(root, &candidate) else {
-            continue;
-        };
-        let Some(bytes) = read_small(&real, LIBC_MAX) else {
+        let relative = Path::new(dir.trim_start_matches('/')).join("libc.so.6");
+        let Some(bytes) = read_in_root(&root_fd, &relative, LIBC_MAX) else {
             continue;
         };
         if let Some(version) = glibc_defined(&bytes) {
-            return Some((candidate, version));
+            return Some((root.join(relative), version));
         }
     }
     None
 }
 
-/// Follow the links of `path` as the sandbox would, an absolute target
-/// starting at `root`. Gives up after eight links.
-fn resolve_in(root: &Path, path: &Path) -> Option<PathBuf> {
-    let mut current = path.to_path_buf();
-    for _ in 0..8 {
-        let meta = std::fs::symlink_metadata(&current).ok()?;
-        if !meta.file_type().is_symlink() {
-            return meta.is_file().then_some(current);
-        }
-        let target = std::fs::read_link(&current).ok()?;
-        current = match target.strip_prefix("/") {
-            Ok(inside) => root.join(inside),
-            Err(_) => current.parent()?.join(target),
-        };
-    }
-    None
-}
-
-fn read_small(path: &Path, max: u64) -> Option<Vec<u8>> {
-    let file = open_regular(path).ok()?;
-    if file.metadata().ok()?.len() > max {
+fn read_in_root(root: &impl std::os::fd::AsFd, relative: &Path, max: u64) -> Option<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags};
+    let fd = rustix::fs::openat2(
+        root,
+        relative,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    )
+    .ok()?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max {
         return None;
     }
     let mut bytes = Vec::new();

@@ -627,3 +627,62 @@ fn the_running_test_program_is_read_as_a_real_program() {
         assert!(!f.needed.is_empty());
     }
 }
+
+fn libc_with(version: &str) -> Vec<u8> {
+    craft(&Craft {
+        e_type: 3,
+        defines: &["GLIBC_2.2.5", version],
+        ..Craft::x86_64_dyn()
+    })
+}
+
+#[test]
+fn a_directory_link_with_an_absolute_target_is_followed_inside_the_root() {
+    // `/usr/lib64` exists on many hosts: the root's own copy must win.
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("usr/lib64")).unwrap();
+    std::fs::write(
+        root.path().join("usr/lib64/libc.so.6"),
+        libc_with("GLIBC_2.31"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("/usr/lib64", root.path().join("lib64")).unwrap();
+    assert_eq!(
+        sandbox_glibc(root.path(), "x86_64").map(|(_, v)| v),
+        Some(GlibcVersion {
+            major: 2,
+            minor: 31
+        })
+    );
+}
+
+#[test]
+fn a_relative_link_that_climbs_stays_inside_the_root() {
+    let outer = tempfile::tempdir().unwrap();
+    // A library outside the root that a climbing link would reach.
+    std::fs::create_dir_all(outer.path().join("lib")).unwrap();
+    std::fs::write(outer.path().join("lib/libc.so.6"), libc_with("GLIBC_2.40")).unwrap();
+    let root = outer.path().join("sandbox");
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::os::unix::fs::symlink("../../../../lib/libc.so.6", root.join("lib/libc.so.6")).unwrap();
+    assert_eq!(sandbox_glibc(&root, "x86_64"), None);
+    // The same link, with the root's own library where it lands.
+    std::fs::write(root.join("lib/libc-real.so"), libc_with("GLIBC_2.33")).unwrap();
+    std::fs::remove_file(root.join("lib/libc.so.6")).unwrap();
+    std::os::unix::fs::symlink("../../../../lib/libc-real.so", root.join("lib/libc.so.6")).unwrap();
+    assert_eq!(
+        sandbox_glibc(&root, "x86_64").map(|(_, v)| v),
+        Some(GlibcVersion {
+            major: 2,
+            minor: 33
+        })
+    );
+}
+
+#[test]
+fn a_link_loop_gives_none() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("lib")).unwrap();
+    std::os::unix::fs::symlink("libc.so.6", root.path().join("lib/libc.so.6")).unwrap();
+    assert_eq!(sandbox_glibc(root.path(), "x86_64"), None);
+}
