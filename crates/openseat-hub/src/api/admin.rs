@@ -349,7 +349,6 @@ async fn held_warnings(app: &App) -> Vec<String> {
         .collect()
 }
 
-pub async fn status(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.require_admin()?;
+pub async fn status(State(app): State<Arc<App>>, _caller: Caller) -> ApiResult<Response> {
     Ok(ok(&status_of(&app).await))
 }

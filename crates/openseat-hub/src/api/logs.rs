@@ -2,7 +2,7 @@
 
 use super::follow;
 use super::sse::{self, Sender};
-use super::{ApiResult, Caller, Query, Role, invalid, not_found, ok, space_for, user_name};
+use super::{ApiResult, Caller, Query, invalid, not_found, ok, user_name};
 use crate::state::{App, now_ms};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -13,7 +13,6 @@ use openseat_store::repo::SpaceRepo;
 use openseat_types::api::logs::{
     EventsQuery, HubEvent, HubEventsQuery, LogLine, LogLines, LogsQuery, SpaceEvent,
 };
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, MAX_LIMIT, Page, Timestamp, page_limit};
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, InstanceId, SpaceId, UserId};
@@ -138,7 +137,7 @@ pub async fn logs(
     Path(name): Path<String>,
     Query(query): Query<LogsQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let space = granted.space.id;
     let known = instances_of(&app, space);
     if let Some(wanted) = &query.instance
@@ -171,7 +170,6 @@ pub async fn logs(
         &streaming,
         &caller,
         space,
-        Role::Collaborator,
         move |sender: Sender| async move {
             let mut followed: HashSet<InstanceId> = HashSet::new();
             let mut first = true;
@@ -262,10 +260,9 @@ fn without_addresses(detail: serde_json::Value) -> serde_json::Value {
 /// administrator, with the filters of a space's events but `follow`.
 pub async fn hub_events(
     State(app): State<Arc<App>>,
-    caller: Caller,
+    _caller: Caller,
     Query(query): Query<HubEventsQuery>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let after = query
         .after
         .as_deref()
@@ -328,7 +325,7 @@ pub async fn events(
     Query(query): Query<EventsQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let space = granted.space.id;
     let since = query.since.map(Timestamp::as_millis);
     let parse = |id: &str| {
@@ -370,7 +367,6 @@ pub async fn events(
         &streaming,
         &caller,
         space,
-        Role::Collaborator,
         move |sender: Sender| async move {
             loop {
                 let Ok(rows) = app

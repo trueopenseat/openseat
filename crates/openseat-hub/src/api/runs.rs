@@ -2,10 +2,7 @@
 //! published.
 
 use super::sse::{self, Sender};
-use super::{
-    ApiResult, Caller, Query, Role, accepted, invalid, not_found, ok, space_by_id_for, space_for,
-    user_name,
-};
+use super::{ApiResult, Caller, Query, accepted, invalid, not_found, ok, user_name};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -17,9 +14,9 @@ use openseat_types::api::deployments::{DeploymentLogQuery, LineEvent};
 use openseat_types::api::runs::{
     CreateRun, Output, OutputsQuery, Run, RunLogEvent, RunResultEvent, RunState, RunTrigger,
 };
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::{LogStream, Page, PageQuery, Timestamp, page_limit};
-use openseat_types::id::{OutputId, RunId, SpaceName};
+use openseat_types::id::{OutputId, RunId, SpaceId, SpaceName};
+use openseat_types::permissions::Perm;
 use openseat_types::shared::files;
 use openseat_types::{Error, ErrorCode};
 use std::collections::BTreeMap;
@@ -145,7 +142,7 @@ pub async fn create(
     Path(name): Path<String>,
     CreateBody(body): CreateBody,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Run).await?;
+    let granted = caller.space(&app, &name).await?;
     // Nothing of a bundle is started on a backend that lacks a protection
     // the operator requires.
     let (backend, missing) = app.missing_protections(&granted.space, &crate::state::RUN_WORK)?;
@@ -184,7 +181,7 @@ pub async fn list(
     Path(name): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let full = sees_in_full(&app, &caller, &granted);
     let limit = page_limit(query.limit);
     let before = match &query.after {
@@ -226,7 +223,7 @@ pub async fn list(
 /// given, without the words about the backend or the node, and not at all
 /// the runs of deployments and rollbacks, which belong to the deployments.
 fn sees_in_full(app: &App, caller: &Caller, granted: &super::Granted) -> bool {
-    super::acts_as_collaborator(app, &caller.p, granted)
+    caller.holds_in(app, granted, Perm::SpaceOutputsRead)
 }
 
 /// What a viewer is not shown of a run's end.
@@ -249,32 +246,23 @@ fn for_viewer(run: &mut Run) {
     run.message = viewer_message(run.reason, run.message.take());
 }
 
-/// The run with this id, if the caller has the role in its space.
-async fn find(
-    app: &App,
-    caller: &Caller,
-    id: &str,
-    role: Role,
-    scope: Needed,
-) -> ApiResult<(model::Run, super::Granted)> {
-    find_for(app, caller, id, role, |_| scope).await
+/// The run with this id, if the caller holds what the row needs in its
+/// space.
+async fn find(app: &App, caller: &Caller, id: &str) -> ApiResult<(model::Run, super::Granted)> {
+    let (run, space) = stored(app, id).await?;
+    let granted = caller.space_of(app, space, "run with this id").await?;
+    Ok((run, granted))
 }
 
-/// As [`find`], with a scope that depends on the run.
-async fn find_for(
-    app: &App,
-    caller: &Caller,
-    id: &str,
-    role: Role,
-    scope: impl FnOnce(&model::Run) -> Needed,
-) -> ApiResult<(model::Run, super::Granted)> {
+/// The run with this id, as it is stored.
+async fn stored(app: &App, id: &str) -> ApiResult<(model::Run, SpaceId)> {
     let what = "run with this id";
     let id: RunId = id.parse().map_err(|_| not_found(what))?;
     let Some(run) = app.store.run(id).await? else {
         return Err(not_found(what));
     };
-    let granted = space_by_id_for(app, &caller.p, run.space_id, role, scope(&run), what).await?;
-    Ok((run, granted))
+    let space = run.space_id;
+    Ok((run, space))
 }
 
 pub async fn get(
@@ -282,7 +270,7 @@ pub async fn get(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (run, granted) = find(&app, &caller, &id, Role::Viewer, Needed::Read).await?;
+    let (run, granted) = find(&app, &caller, &id).await?;
     let full = sees_in_full(&app, &caller, &granted);
     if !full && belongs_to_a_deployment(&run) {
         return Err(not_found("run with this id"));
@@ -302,19 +290,20 @@ pub async fn cancel(
     // The run of a deployment or a rollback is a step of it: to end it is
     // to make the deployment fail, which takes the scope a deployment
     // takes. A token that may only start and cancel runs may not.
-    let (run, granted) = find_for(&app, &caller, &id, Role::Collaborator, |run| {
-        match run.trigger {
-            // `Unknown` is never stored; were one met, it takes the
-            // strongest scope rather than the weakest.
-            RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => Needed::Deploy,
-            RunTrigger::Api
-            | RunTrigger::Retry
-            | RunTrigger::SelfAccess
-            | RunTrigger::Schedule
-            | RunTrigger::Refresh => Needed::Run,
-        }
-    })
-    .await?;
+    let (run, space) = stored(&app, &id).await?;
+    let case = match run.trigger {
+        // `Unknown` is never stored; were one met, it takes the strongest
+        // permission rather than the weakest.
+        RunTrigger::Deploy | RunTrigger::Rollback | RunTrigger::Unknown => "a deployment's run",
+        RunTrigger::Api
+        | RunTrigger::Retry
+        | RunTrigger::SelfAccess
+        | RunTrigger::Schedule
+        | RunTrigger::Refresh => "another run",
+    };
+    let granted = caller
+        .space_of_case(&app, space, "run with this id", case)
+        .await?;
     let run = app
         .deployer
         .cancel_run(run.id, Some(caller.user_id()))
@@ -331,7 +320,7 @@ pub async fn outputs(
     Path(name): Path<String>,
     Query(query): Query<OutputsQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let space = &granted.space;
     // Newest first, as the store lists them. The outputs kept for a
     // variant that left the settings are not shown (L2): they come back
@@ -474,7 +463,7 @@ pub async fn log(
     Query(query): Query<DeploymentLogQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let (run, granted) = find(&app, &caller, &id, Role::Viewer, Needed::Read).await?;
+    let (run, granted) = find(&app, &caller, &id).await?;
     let full = sees_in_full(&app, &caller, &granted);
     if !full && belongs_to_a_deployment(&run) {
         return Err(not_found("run with this id"));
@@ -501,38 +490,32 @@ pub async fn log(
         }));
     }
     let producer = Arc::clone(&app);
-    super::follow::stream(
-        &app,
-        &caller,
-        space,
-        Role::Viewer,
-        move |sender: Sender| async move {
-            let app = producer;
-            loop {
-                // The state is read before the file: what a run wrote before
-                // it ended is then in the file when its end is seen.
-                let now = match app.store.run(id).await {
-                    Ok(Some(run)) => run,
-                    // Its record is gone, or the database does not answer:
-                    // the client connects again.
-                    _ => return,
-                };
-                let over = now.state.is_terminal();
-                if !reader.drain(&sender, over).await {
-                    return;
-                }
-                if over {
-                    let _ = sender.send(&result_of(&now, full).to_frame()).await;
-                    return;
-                }
-                if sender
-                    .until_closed(tokio::time::sleep(POLL))
-                    .await
-                    .is_none()
-                {
-                    return;
-                }
+    super::follow::stream(&app, &caller, space, move |sender: Sender| async move {
+        let app = producer;
+        loop {
+            // The state is read before the file: what a run wrote before
+            // it ended is then in the file when its end is seen.
+            let now = match app.store.run(id).await {
+                Ok(Some(run)) => run,
+                // Its record is gone, or the database does not answer:
+                // the client connects again.
+                _ => return,
+            };
+            let over = now.state.is_terminal();
+            if !reader.drain(&sender, over).await {
+                return;
             }
-        },
-    )
+            if over {
+                let _ = sender.send(&result_of(&now, full).to_frame()).await;
+                return;
+            }
+            if sender
+                .until_closed(tokio::time::sleep(POLL))
+                .await
+                .is_none()
+            {
+                return;
+            }
+        }
+    })
 }

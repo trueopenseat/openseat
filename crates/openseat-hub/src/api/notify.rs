@@ -2,13 +2,12 @@
 //! address is checked here, where the Hub's client and its lists are; the
 //! rest is the deployer's.
 
-use super::{ApiResult, Caller, Json, Role, accepted, invalid, no_content, ok, space_for};
+use super::{ApiResult, Caller, Json, accepted, invalid, no_content, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use openseat_types::api::hooks::SetNotify;
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::{IF_MATCH, parse_if_match};
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
@@ -28,7 +27,7 @@ pub async fn get(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     Ok(ok(&app.deployer.notify_settings(granted.space.id).await?))
 }
 
@@ -40,7 +39,7 @@ pub async fn put(
     headers: HeaderMap,
     Json(body): Json<SetNotify>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     let Some(notifications) = app.notifications.as_ref() else {
         return Err(off().into());
     };
@@ -78,7 +77,7 @@ pub async fn rotate(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     let shown = app
         .deployer
         .rotate_notify(granted.space.id, caller.user_id())
@@ -92,7 +91,7 @@ pub async fn test(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     app.deployer.test_notify(granted.space.id).await?;
     Ok(accepted(&serde_json::json!({"queued": true})))
 }
@@ -123,7 +122,7 @@ pub async fn delete_at(
     name: &str,
     expected: Option<(i64, i64)>,
 ) -> ApiResult<Response> {
-    let granted = space_for(app, &caller.p, name, Role::Owner, Needed::Deploy).await?;
+    let granted = caller.space(app, name).await?;
     if expected.is_some() {
         let hook = BEFORE_CLEAR
             .lock()

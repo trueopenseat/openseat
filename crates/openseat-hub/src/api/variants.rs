@@ -2,14 +2,13 @@
 //! schedule, their address and what each serves. Variants are declared in
 //! the project file; nothing here changes them.
 
-use super::{ApiResult, Caller, Role, ok, space_for};
+use super::{ApiResult, Caller, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::model;
 use openseat_store::repo::{DeploymentRepo, RunRepo};
 use openseat_types::api::Timestamp;
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::variants::{Variant, VariantOutput, VariantSchedule};
 use openseat_types::params::{ParamDecls, VariantName};
 use openseat_types::settings::{VariantSettings, variant_url};
@@ -24,7 +23,7 @@ pub async fn list(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     Ok(ok(&variants_of(&app, &granted.space).await?))
 }
 

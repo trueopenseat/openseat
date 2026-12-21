@@ -1,10 +1,7 @@
 //! Deployments and their log.
 
 use super::sse::{self, Sender};
-use super::{
-    ApiResult, Caller, Json, Query, Role, accepted, not_found, ok, space_by_id_for, space_for,
-    user_name,
-};
+use super::{ApiResult, Caller, Json, Query, accepted, not_found, ok, user_name};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -15,7 +12,6 @@ use openseat_store::repo::{DeploymentRepo, IntegrationRepo};
 use openseat_types::api::deployments::{
     CreateDeployment, Deployment, DeploymentLogQuery, DeploymentState,
 };
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::{Page, PageQuery, Timestamp, page_limit};
 use openseat_types::id::{DeploymentId, SpaceName};
 use openseat_types::{Error, ErrorCode};
@@ -123,7 +119,7 @@ pub async fn create(
     Path(name): Path<String>,
     Json(body): Json<CreateDeployment>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     // Nothing is built or started on a backend that lacks a protection
     // the operator requires. Checked here for the backend the space is
     // known to deploy to: the one it is on, or the only one. A space on
@@ -277,7 +273,7 @@ pub async fn list(
     Path(name): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let limit = page_limit(query.limit);
     let before =
         match &query.after {
@@ -306,26 +302,13 @@ pub async fn list(
 }
 
 /// The deployment with this id, if the caller may see its space.
-async fn find(
-    app: &App,
-    caller: &Caller,
-    id: &str,
-    scope: Needed,
-) -> ApiResult<(model::Deployment, SpaceName)> {
+async fn find(app: &App, caller: &Caller, id: &str) -> ApiResult<(model::Deployment, SpaceName)> {
     let what = "deployment with this id";
     let id: DeploymentId = id.parse().map_err(|_| not_found(what))?;
     let Some(deployment) = app.store.deployment(id).await? else {
         return Err(not_found(what));
     };
-    let granted = space_by_id_for(
-        app,
-        &caller.p,
-        deployment.space_id,
-        Role::Collaborator,
-        scope,
-        what,
-    )
-    .await?;
+    let granted = caller.space_of(app, deployment.space_id, what).await?;
     Ok((deployment, granted.space.name))
 }
 
@@ -334,7 +317,7 @@ pub async fn get(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (deployment, space) = find(&app, &caller, &id, Needed::Read).await?;
+    let (deployment, space) = find(&app, &caller, &id).await?;
     Ok(ok(&deployment_out(&app, deployment, &space).await?))
 }
 
@@ -343,7 +326,7 @@ pub async fn cancel(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    let (deployment, space) = find(&app, &caller, &id, Needed::Deploy).await?;
+    let (deployment, space) = find(&app, &caller, &id).await?;
     let deployment = app.deployer.cancel_deployment(deployment.id).await?;
     Ok(accepted(&deployment_out(&app, deployment, &space).await?))
 }
@@ -355,7 +338,7 @@ pub async fn log(
     Query(query): Query<DeploymentLogQuery>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let (deployment, _) = find(&app, &caller, &id, Needed::Read).await?;
+    let (deployment, _) = find(&app, &caller, &id).await?;
     // A client that reconnects says what it has; the stream goes on after it.
     let after = sse::last_event_id(&headers)
         .and_then(|id| id.parse::<u64>().ok())
@@ -377,19 +360,13 @@ pub async fn log(
     }
     let mut follower = app.deployer.logs().follow(id, after);
     let space = deployment.space_id;
-    super::follow::stream(
-        &app,
-        &caller,
-        space,
-        Role::Collaborator,
-        move |sender: Sender| async move {
-            // A read of the log that failed ends the stream (the follower has
-            // logged it); the client resumes after the last id it got.
-            while let Some(Ok(record)) = sender.until_closed(follower.next()).await.flatten() {
-                if !sender.send(&record.to_frame()).await {
-                    break;
-                }
+    super::follow::stream(&app, &caller, space, move |sender: Sender| async move {
+        // A read of the log that failed ends the stream (the follower has
+        // logged it); the client resumes after the last id it got.
+        while let Some(Ok(record)) = sender.until_closed(follower.next()).await.flatten() {
+            if !sender.send(&record.to_frame()).await {
+                break;
             }
-        },
-    )
+        }
+    })
 }

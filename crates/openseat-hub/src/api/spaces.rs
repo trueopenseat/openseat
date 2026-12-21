@@ -1,9 +1,9 @@
 //! Spaces: create, list, read, change settings, delete.
 
 use super::changes::change_out;
+use super::route_table::check::principal_holds;
 use super::{
-    ApiResult, Caller, IfMatch, Json, Query, Role, accepted, created, forbidden, invalid,
-    no_content, ok, space_for, user_name,
+    ApiResult, Caller, IfMatch, Json, Query, accepted, created, invalid, no_content, ok, user_name,
 };
 use crate::membership::BEAT_EVERY;
 use crate::shared::{PUBLISHED_FOR_BEATS, Published};
@@ -24,9 +24,9 @@ use openseat_types::api::spaces::{
     SpaceListQuery, SpaceNode, SpaceNodeVersion, SpaceSort, SpaceState, SpaceSummary, StateDetail,
     UpdateSpace,
 };
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::{Page, SpaceRole, Timestamp};
 use openseat_types::id::{SpaceId, UserId, VersionId};
+use openseat_types::permissions::{Perm, ScopeGrant};
 use openseat_types::project::Visibility;
 use openseat_types::{Error, ErrorCode};
 use std::collections::HashMap;
@@ -415,7 +415,7 @@ pub async fn list_for(
     p: &openseat_auth::Principal,
     query: &SpaceListQuery,
 ) -> ApiResult<Page<SpaceSummary>> {
-    p.require(Needed::Read, None)?;
+    principal_holds(p, Perm::AccountRead)?;
     let subject = p.subject();
     let owner = match &query.owner {
         // `me` is the caller, whatever user may have that name.
@@ -475,7 +475,10 @@ pub async fn list_for(
             }
         }
         // A token limited to one space lists that space only.
-        if !p.allows(Needed::Read, Some(&space.name)) {
+        if !ScopeGrant::of_scopes(p.scopes.as_deref())
+            .covers(Some(&space.name))
+            .contains(Perm::SpaceOpen)
+        {
             continue;
         }
         let of_space = rules.get(&space.id).map_or(&[][..], Vec::as_slice);
@@ -539,12 +542,7 @@ pub async fn create(
     caller: Caller,
     Json(body): Json<CreateSpace>,
 ) -> ApiResult<Response> {
-    if !access::may_create_space(&caller.p.subject()) {
-        return Err(forbidden(
-            "Creating a space needs the server role `publisher`. Ask an administrator.",
-        ));
-    }
-    caller.p.require(Needed::Deploy, Some(&body.name))?;
+    caller.creates(&body.name)?;
     if body.name.is_reserved() {
         return Err(invalid(format!(
             "`{}` is a reserved name; choose another name for the space.",
@@ -587,7 +585,14 @@ pub async fn create(
     }
     app.space_changed(&space);
     Ok(created(
-        &space_out(&app, space, caller.user_id(), caller.is_admin(), true).await?,
+        &space_out(
+            &app,
+            space,
+            caller.user_id(),
+            caller.holds(Perm::ServerStatusRead),
+            true,
+        )
+        .await?,
     ))
 }
 
@@ -596,13 +601,13 @@ pub async fn get(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Read).await?;
-    let with_nodes = super::acts_as_collaborator(&app, &caller.p, &granted);
+    let granted = caller.space(&app, &name).await?;
+    let with_nodes = caller.holds_in(&app, &granted, Perm::SpaceLogsRead);
     Ok(ok(&space_out(
         &app,
         granted.space,
         caller.user_id(),
-        caller.is_admin(),
+        caller.holds(Perm::ServerStatusRead),
         with_nodes,
     )
     .await?))
@@ -615,7 +620,7 @@ pub async fn params(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let declared = match granted.space.active_version_id {
         Some(id) => match app.store.version(id).await? {
             Some(v) if v.not_understood.is_some() => {
@@ -643,8 +648,8 @@ pub async fn update(
     IfMatch(revision): IfMatch,
     Json(body): Json<UpdateSpace>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
-    let mut space = granted.space;
+    let granted = caller.space(&app, &name).await?;
+    let mut space = granted.space.clone();
     let mut approval_note = None;
     if space.revision != revision {
         return Err(StoreError::Conflict.into());
@@ -658,7 +663,12 @@ pub async fn update(
         check_title(title.as_deref())?;
     }
     if body.self_access.is_some() {
-        super::attachments::may_set_self_access(&app, &caller, &space)?;
+        caller.case(
+            Some(&granted),
+            "self access",
+            "switch its access to its own state",
+        )?;
+        caller.p.require_recent_sign_in(app.now())?;
     }
     // All or nothing (L3 of the second review, L5 of the third, M2 of the
     // fourth): the title and the self-access are stored in the same
@@ -720,7 +730,14 @@ pub async fn update(
             Ok(accepted(&change_out(&app, change, &space.name)))
         }
         _ => {
-            let mut out = space_out(&app, space, caller.user_id(), caller.is_admin(), true).await?;
+            let mut out = space_out(
+                &app,
+                space,
+                caller.user_id(),
+                caller.holds(Perm::ServerStatusRead),
+                true,
+            )
+            .await?;
             // Stored at once with a key another person set: the owner's
             // approval was not recorded, and the answer says so (DB-31 (3)).
             out.note = approval_note;
@@ -734,7 +751,7 @@ pub async fn delete(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     let deleted = app
         .deployer
         .delete_space(granted.space.id, Some(caller.user_id()))
@@ -743,7 +760,7 @@ pub async fn delete(
     // Deleted; what could not be removed yet is said (C126(5)): to an
     // administrator with why, to an owner who is not one without the Hub's
     // paths (C131(7)).
-    let message = if caller.require_admin().is_ok() {
+    let message = if caller.holds(Perm::ServerStatusRead) {
         deleted.message
     } else {
         deleted.owner_message

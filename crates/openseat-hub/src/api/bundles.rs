@@ -4,14 +4,13 @@
 //! [`super::uploads`] says, with places of their own.
 
 use super::uploads::Pace;
-use super::{ApiResult, Caller, Role, json_response, space_for};
+use super::{ApiResult, Caller, json_response};
 use crate::state::App;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use openseat_types::api::bundles::Bundle;
-use openseat_types::api::tokens::Needed;
 use openseat_types::error::BundleRejection;
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
@@ -35,7 +34,7 @@ pub async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     let limit = app.deployer.bundles().limits().archive_bytes;
     // A length that is already too much is refused before a byte is read.
     let declared = headers

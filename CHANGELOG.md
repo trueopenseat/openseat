@@ -95,6 +95,17 @@ See the status and the known limitations in the [README](./README.md).
   a push to `main` never builds it. When there is none, the page says so
   and the documents are published all the same.
 
+- Every route of the API has one row in a route table that names the
+  permission it needs, checked before the handler runs; the checks that
+  stay in handlers (reviews and list filters) move in a later piece. The
+  answers are the same, with one exception: a request to an
+  administrator's or an account's route by a caller who may not make it
+  is refused before its body is read, so a malformed body now gets `403`
+  where it got `400`; the same holds for `POST /api/v1/spaces` by a caller
+  who may not create a space (a viewer, for one). A `HEAD` request is
+  checked as the `GET` of its route. A route that answers without
+  checking its caller answers `500 access.unchecked` instead.
+
 ### Dashboard: the Kubernetes views
 
 - **Administration, Backends and Status show a `kubernetes` backend:** the

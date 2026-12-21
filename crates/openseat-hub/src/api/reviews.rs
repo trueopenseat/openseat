@@ -18,9 +18,7 @@
 //! Every other change has no words and so no review: the token gets
 //! `auth.review_required` as before.
 
-use super::{
-    ApiResult, Caller, Ctx, HostTransport, IfMatch, Json, Role, created, invalid, ok, space_for,
-};
+use super::{ApiResult, Caller, Ctx, HostTransport, IfMatch, Json, created, invalid, ok};
 use crate::safeguards::Asked;
 use crate::state::App;
 use axum::extract::{Path, State};
@@ -52,9 +50,10 @@ use openseat_types::api::schedules::SetSchedule;
 use openseat_types::api::secrets::PutSecret;
 use openseat_types::api::sources::SetSource;
 use openseat_types::api::spaces::UpdateSpace;
-use openseat_types::api::tokens::Needed;
+use openseat_types::api::{self as types, Route};
 use openseat_types::api::{PrincipalKind, ServerRole};
 use openseat_types::id::SpaceName;
+use openseat_types::permissions::Perm;
 use openseat_types::project::Visibility;
 use openseat_types::schedule::Missed;
 use openseat_types::settings::{
@@ -1420,18 +1419,12 @@ pub async fn create(
                 | ReviewChange::NotifyClear {}
         )
     });
-    let granted = space_for(
-        &app,
-        &caller.p,
-        space_name.as_str(),
-        if owner_only {
-            Role::Owner
-        } else {
-            Role::Collaborator
-        },
-        Needed::Deploy,
-    )
-    .await?;
+    let perm = if owner_only {
+        Perm::SpaceAccessManage
+    } else {
+        Perm::SpaceDeploy
+    };
+    let granted = caller.space_with(&app, space_name.as_str(), perm).await?;
     let space = granted.space;
     if body
         .changes
@@ -1850,14 +1843,9 @@ pub async fn create(
     }
     stored.extend(rollback);
     if stored.iter().any(needs_owner) {
-        space_for(
-            &app,
-            &caller.p,
-            space_name.as_str(),
-            Role::Owner,
-            Needed::Deploy,
-        )
-        .await?;
+        caller
+            .space_with(&app, space_name.as_str(), Perm::SpaceAccessManage)
+            .await?;
     }
     // A strong review is agreed to with a proof: an account that cannot
     // give one is told so now, with the command that makes the change
@@ -2608,7 +2596,7 @@ async fn perform_admin(
             };
             super::integrations::create(
                 State(app.clone()),
-                Caller::of_person(person, ctx),
+                Caller::of_person(person, ctx, &types::integrations::CREATE).map_err(error_of)?,
                 Json(facts.with_secret(&value)),
             )
             .await
@@ -2647,7 +2635,7 @@ async fn perform_admin(
                 .map_err(|_| changed(&format!("The integration {}", visible(name))))?;
             super::integrations::update_expecting(
                 app,
-                &Caller::of_person(person, ctx),
+                &Caller::of_person(person, ctx, &types::integrations::UPDATE).map_err(error_of)?,
                 name,
                 &UpdateIntegration {
                     display_name: display_name.as_ref().map(|(_, new)| new.clone()),
@@ -2688,7 +2676,7 @@ async fn perform_admin(
             }
             super::integrations::delete_expecting(
                 app,
-                &Caller::of_person(person, ctx),
+                &Caller::of_person(person, ctx, &types::integrations::DELETE).map_err(error_of)?,
                 name,
                 Some((noted, *revision)),
             )
@@ -4001,7 +3989,21 @@ pub async fn perform(
     }
     let mut taken: Vec<Taken> = Vec::new();
     for change in stored {
-        let caller = || Caller::of_person(person.clone(), ctx.clone());
+        // The caller is checked as the route of the change is: its row names
+        // what it needs.
+        let made = match route_of(&change) {
+            Some(route) => match Caller::of_person(person.clone(), ctx.clone(), route) {
+                Ok(made) => Some(made),
+                Err(error) => return Err(stopped_with(error_of(error), &taken)),
+            },
+            // A change of an account, a group, an integration or a backend
+            // takes no caller: `perform_admin` makes it.
+            None => None,
+        };
+        let caller = || {
+            made.clone()
+                .expect("a change of a space has the caller of its route")
+        };
         let done = match change {
             Stored::Settings {
                 settings,
@@ -4413,6 +4415,46 @@ pub async fn perform(
     })
 }
 
+/// The route whose handler makes a change of a space. The changes of an
+/// account, a group, an integration or a backend are made by
+/// `perform_admin`, and take no caller here.
+fn route_of(change: &Stored) -> Option<&'static Route> {
+    Some(match change {
+        Stored::Settings { .. } => &types::spaces::UPDATE,
+        Stored::Access { .. } => &types::access::PUT,
+        Stored::AddressAdd { .. } => &types::addresses::ADD,
+        Stored::AddressRemove { .. } => &types::addresses::REMOVE,
+        Stored::AddressPrimary { .. } => &types::addresses::SET_PRIMARY,
+        Stored::IntegrationAttach { .. } => &types::hub_socket::ATTACH,
+        Stored::IntegrationDetach { .. } => &types::hub_socket::DETACH,
+        Stored::OwnerApprove { .. } => &types::hub_socket::APPROVE,
+        Stored::DeleteSpace => &types::spaces::DELETE,
+        Stored::Rollback { .. } => &types::versions::ACTIVATE,
+        Stored::SecretSet { .. } => &types::secrets::PUT,
+        Stored::SecretDelete { .. } => &types::secrets::DELETE,
+        Stored::ScheduleSet { .. } => &types::schedules::PUT,
+        Stored::ScheduleClear { .. } => &types::schedules::DELETE,
+        Stored::SourceSet { .. } => &types::sources::PUT,
+        Stored::SourceClear { .. } => &types::sources::DELETE,
+        Stored::SourceUnfollow { .. } => &types::sources::UNFOLLOW,
+        Stored::MailSet { .. } => &types::mail::PUT,
+        Stored::NotifyClear { .. } => &types::hooks::NOTIFY_DELETE,
+        Stored::UserCreate { .. }
+        | Stored::UserRole { .. }
+        | Stored::UserDisable { .. }
+        | Stored::UserEnable { .. }
+        | Stored::UserResetPassword { .. }
+        | Stored::GroupCreate { .. }
+        | Stored::GroupMembers { .. }
+        | Stored::GroupDelete { .. }
+        | Stored::IntegrationCreate { .. }
+        | Stored::IntegrationUpdate { .. }
+        | Stored::IntegrationDelete { .. }
+        | Stored::BackendState { .. }
+        | Stored::NodeDrain { .. } => return None,
+    })
+}
+
 /// What came of one change of a review.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Taken {
@@ -4454,7 +4496,7 @@ impl std::fmt::Debug for Done {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::dashboard_table::{Rule, table};
+    use crate::api::route_table::{Dash, table};
 
     /// What a review does with the change a refused route makes.
     enum Words {
@@ -4541,8 +4583,8 @@ mod tests {
         "node_drain",
     ];
 
-    /// Every route the dashboard's token may not use, as the table of
-    /// `dashboard_table` names it, with what a review has for it: words and
+    /// Every route the dashboard's token may not use, as the route table
+    /// names it, with what a review has for it: words and
     /// a strength, or the refusal and why (D3a4: "every key and change of
     /// the API has words and a strength, or is refused by name").
     fn changes() -> Vec<(&'static str, Words)> {
@@ -4721,7 +4763,7 @@ mod tests {
         let changes = changes();
         let refused: Vec<&str> = table()
             .iter()
-            .filter(|e| e.rule == Rule::Refuse)
+            .filter(|e| e.dashboard == Dash::Review)
             .map(|e| e.name)
             .collect();
         for name in &refused {
@@ -4757,7 +4799,7 @@ mod tests {
         // A refused route with words is refused to the token itself.
         for (name, w) in &changes {
             let row = table().iter().find(|e| e.name == *name).expect("a row");
-            assert_eq!(row.rule, Rule::Refuse, "{name}");
+            assert_eq!(row.dashboard, Dash::Review, "{name}");
             if let Words::None(why) = w {
                 assert!(!why.is_empty(), "{name} says why it has no review");
             }

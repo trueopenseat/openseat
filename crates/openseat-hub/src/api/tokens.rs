@@ -38,7 +38,6 @@ pub async fn list(
     caller: Caller,
     Query(query): Query<TokenListQuery>,
 ) -> ApiResult<Response> {
-    caller.p.require_token_management()?;
     let (user_id, name) = match &query.user {
         Some(name) => {
             let user = app
@@ -46,6 +45,9 @@ pub async fn list(
                 .user_by_name(name)
                 .await?
                 .ok_or_else(|| not_found("user with this name"))?;
+            if user.id != caller.user_id() {
+                caller.case(None, "another account's", "")?;
+            }
             (Some(user.id), user.name)
         }
         None => (None, caller.p.user.name.clone()),
@@ -72,7 +74,6 @@ pub async fn create(
     caller: Caller,
     Json(body): Json<CreateToken>,
 ) -> ApiResult<Response> {
-    caller.p.require_token_management()?;
     if body.form == TokenForm::Connect {
         return create_connect(&app, &caller, body).await;
     }
@@ -83,13 +84,17 @@ pub async fn create(
         ));
     }
     let user = match &body.user {
-        Some(name) => Some(
-            app.store
+        Some(name) => {
+            let found = app
+                .store
                 .user_by_name(name)
                 .await?
-                .ok_or_else(|| not_found("user with this name"))?
-                .id,
-        ),
+                .ok_or_else(|| not_found("user with this name"))?;
+            if found.id != caller.user_id() {
+                caller.case(None, "another account's", "")?;
+            }
+            Some(found.id)
+        }
         None => None,
     };
     let issued = app
@@ -138,8 +143,10 @@ pub async fn delete(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    caller.p.require_token_management()?;
     let id: TokenId = id.parse().map_err(|_| not_found("token with this id"))?;
+    // The case "another account's" of this row is decided by `openseat-auth`,
+    // which loads the token and refuses a caller who is no administrator;
+    // the route table names it for the list of what the route may do.
     app.auth.revoke_token(&caller.p, id).await?;
     Ok(no_content())
 }

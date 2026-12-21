@@ -26,6 +26,12 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`auth.recent_signin_required`](../troubleshooting.md#authrecent_signin_required) | 403 | caller |
 | [`auth.account_mismatch`](../troubleshooting.md#authaccount_mismatch) | 403 | operator |
 
+## access
+
+| Code | HTTP | Fault |
+| --- | --- | --- |
+| [`access.unchecked`](../troubleshooting.md#accessunchecked) | 500 | hub |
+
 ## review
 
 | Code | HTTP | Fault |

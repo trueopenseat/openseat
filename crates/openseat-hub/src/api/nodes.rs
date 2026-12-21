@@ -201,8 +201,7 @@ pub fn listed_with(
 }
 
 /// `GET /admin/nodes`.
-pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.require_admin()?;
+pub async fn list(State(app): State<Arc<App>>, _caller: Caller) -> ApiResult<Response> {
     let rows = app.store.members().await?;
     let now = app.store.database_now().await?;
     let this = app.holding.member().map(|member| member.id());
@@ -353,11 +352,10 @@ pub async fn check_drainable(app: &App, name: &str) -> ApiResult<Drainable> {
 /// undone (C109).
 pub async fn drain(
     State(app): State<Arc<App>>,
-    caller: Caller,
+    _caller: Caller,
     Path(name): Path<String>,
     Json(body): Json<DrainRequest>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let node = drain_node(&app, &name, body.deadline, None).await?;
     Ok(ok(&node))
 }
@@ -466,14 +464,12 @@ async fn confirmation_of(app: &App) -> ApiResult<Response> {
 }
 
 /// `GET /admin/nodes/confirmation`.
-pub async fn confirmation(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.require_admin()?;
+pub async fn confirmation(State(app): State<Arc<App>>, _caller: Caller) -> ApiResult<Response> {
     confirmation_of(&app).await
 }
 
 /// `POST /admin/nodes/confirmation`: records it, once.
 pub async fn confirm(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.require_admin()?;
     if app.store.confirm_several_nodes(caller.user_id()).await? {
         let _ = crate::membership::record_node_event(
             &app.store,
