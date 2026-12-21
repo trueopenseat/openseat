@@ -9,6 +9,7 @@ mod nav;
 mod pages;
 mod tools;
 mod urls;
+mod versions;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -864,6 +865,80 @@ pub fn tools_main() -> ExitCode {
             for p in problems {
                 eprintln!("site-tools: {p}");
             }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+/// `cargo xtask site-versions [--plan] [--dev-ref <ref>]`: the matrix of the
+/// workflow, as JSON, or with `--plan` the whole plan (the matrix and the
+/// versions that are only linked).
+pub fn versions_main(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let (mut plan, mut dev_ref) = (false, "refs/heads/main".to_owned());
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--plan" => plan = true,
+            "--dev-ref" => match args.next() {
+                Some(r) => dev_ref = r,
+                None => {
+                    eprintln!("site-versions: --dev-ref needs a value");
+                    return ExitCode::FAILURE;
+                }
+            },
+            other => {
+                eprintln!("site-versions: unknown argument {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match versions::from_repository(&repo_root(), &dev_ref) {
+        Ok(v) => {
+            println!(
+                "{}",
+                if plan {
+                    versions::plan_json(&v)
+                } else {
+                    versions::matrix(&v)
+                }
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("site-versions: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `cargo xtask site-assemble <out> <artifacts>`: collects the built versions
+/// from `<artifacts>/site-<id>/<id>/` into `<out>` and writes the files of the
+/// root, from `SITE_BASE_URL` and the plan in `SITE_PLAN` (the workflow's
+/// `site-versions --plan`). A release that did not build is left out and
+/// named on the standard output; a missing `dev` fails.
+pub fn assemble_main(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let result = (|| -> Result<(), String> {
+        let usage = "usage: cargo xtask site-assemble <out> <artifacts>";
+        let out = PathBuf::from(args.next().ok_or(usage)?);
+        let artifacts = PathBuf::from(args.next().ok_or(usage)?);
+        let root = urls::site_root(&std::env::var("SITE_BASE_URL").unwrap_or_default())?;
+        let plan = versions::plan_from_json(&std::env::var("SITE_PLAN").unwrap_or_default())?;
+        std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        let (v, dropped) = versions::collect(&plan, &artifacts, &out)?;
+        for id in &dropped {
+            println!(
+                "Version {id} was left out: its build failed. It is linked to its documents at its tag."
+            );
+        }
+        versions::assemble(&out, &v, &root).map_err(|e| e.to_string())
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("site-assemble: {e}");
             ExitCode::FAILURE
         }
     }

@@ -275,9 +275,11 @@ fn main() -> ExitCode {
         Some("site") => site::main(std::env::args().skip(2)),
         Some("site-urls") => site::urls_main(std::env::args().skip(2)),
         Some("site-tools") => site::tools_main(),
+        Some("site-versions") => site::versions_main(std::env::args().skip(2)),
+        Some("site-assemble") => site::assemble_main(std::env::args().skip(2)),
         _ => {
             eprintln!(
-                "usage: cargo xtask check-deps | check-kinds | check-cluster-tests | site | site-urls | site-tools"
+                "usage: cargo xtask check-deps | check-kinds | check-cluster-tests | site | site-urls | site-tools | site-versions | site-assemble"
             );
             ExitCode::FAILURE
         }
