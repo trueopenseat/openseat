@@ -17,6 +17,7 @@ fn role_out(role: StoredRole) -> SpaceRole {
         StoredRole::Owner => SpaceRole::Owner,
         StoredRole::Collaborator => SpaceRole::Collaborator,
         StoredRole::Viewer => SpaceRole::Viewer,
+        StoredRole::Unknown => SpaceRole::Unknown,
     }
 }
 

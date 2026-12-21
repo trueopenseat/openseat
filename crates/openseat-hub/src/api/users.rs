@@ -17,6 +17,7 @@ pub fn role_out(role: StoredRole) -> ServerRole {
         StoredRole::Admin => ServerRole::Admin,
         StoredRole::Publisher => ServerRole::Publisher,
         StoredRole::Viewer => ServerRole::Viewer,
+        StoredRole::Unknown => ServerRole::Unknown,
     }
 }
 

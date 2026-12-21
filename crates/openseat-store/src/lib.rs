@@ -23,6 +23,8 @@ pub mod sqlite;
 pub mod testing_faults;
 #[cfg(feature = "testing")]
 pub mod testing_postgres;
+#[cfg(feature = "testing")]
+pub mod testing_roles;
 
 pub use any::{
     DatabaseKind, Follow, Following, HeldMember, HubHold, HubStore, MemberHold, pin_task,

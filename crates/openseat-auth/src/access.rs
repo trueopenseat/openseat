@@ -46,6 +46,7 @@ impl<'a> SpaceAccess<'a> {
 
 const fn rank(role: SpaceRole) -> u8 {
     match role {
+        SpaceRole::Unknown => 0,
         SpaceRole::Viewer => 1,
         SpaceRole::Collaborator => 2,
         SpaceRole::Owner => 3,
@@ -58,9 +59,15 @@ const fn rank(role: SpaceRole) -> u8 {
 /// An `admin` is an owner everywhere. An account with the server role
 /// `viewer` is never more than a viewer of a space, whatever a rule says:
 /// that role may only open spaces.
+///
+/// An account whose server role this release does not know
+/// (`ServerRole::Unknown`) has no role in any space, ownership and rules
+/// included. A rule whose role is `SpaceRole::Unknown` gives nothing.
 pub fn space_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRole> {
-    if subject.role == ServerRole::Admin {
-        return Some(SpaceRole::Owner);
+    match subject.role {
+        ServerRole::Unknown => return None,
+        ServerRole::Admin => return Some(SpaceRole::Owner),
+        _ => {}
     }
     let owned = (space.owner_id == subject.user_id).then_some(SpaceRole::Owner);
     let granted = space
@@ -70,7 +77,8 @@ pub fn space_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRol
             Principal::User(id) => id == subject.user_id,
             Principal::Group(id) => subject.groups.contains(&id),
         })
-        .map(|rule| rule.role);
+        .map(|rule| rule.role)
+        .filter(|role| *role != SpaceRole::Unknown);
     let best = owned.into_iter().chain(granted).max_by_key(|r| rank(*r))?;
     Some(match subject.role {
         ServerRole::Viewer => SpaceRole::Viewer,
@@ -81,13 +89,18 @@ pub fn space_role(subject: &Subject, space: &SpaceAccess<'_>) -> Option<SpaceRol
 /// The role the rules of a space give a user by name, directly or
 /// through one of `groups`, ignoring ownership and the `admin` role: what
 /// a list of recipients means by a role (C10). An account with the server
-/// role `viewer` is never more than a viewer.
+/// role `viewer` is never more than a viewer. An account whose server role
+/// this release does not know has none, and a rule whose role it does not
+/// know is skipped.
 pub fn named_role(
     user: UserId,
     role: ServerRole,
     groups: &[GroupId],
     rules: &[AccessRule],
 ) -> Option<SpaceRole> {
+    if role == ServerRole::Unknown {
+        return None;
+    }
     let best = rules
         .iter()
         .filter(|rule| match rule.principal {
@@ -95,6 +108,7 @@ pub fn named_role(
             Principal::Group(id) => groups.contains(&id),
         })
         .map(|rule| rule.role)
+        .filter(|role| *role != SpaceRole::Unknown)
         .max_by_key(|r| rank(*r))?;
     Some(match role {
         ServerRole::Viewer => SpaceRole::Viewer,
@@ -117,8 +131,14 @@ pub fn without_admin_role(subject: &Subject) -> Subject {
     plain
 }
 
-/// Whether the visitor may open the space and see it in lists.
+/// Whether the visitor may open the space and see it in lists. An account
+/// whose server role this release does not know is a visitor who signed in
+/// as none: only a public space opens.
 pub fn may_open(who: Who<'_>, space: &SpaceAccess<'_>) -> bool {
+    let who = match who {
+        Who::User(subject) if subject.role == ServerRole::Unknown => Who::Anonymous,
+        other => other,
+    };
     match (space.visibility, who) {
         (Visibility::Public, _) => true,
         (_, Who::Anonymous) => false,
@@ -332,6 +352,112 @@ mod tests {
             }
         }
         assert_eq!(checked, 3 * 5 * 2 * 3);
+    }
+
+    #[test]
+    fn an_unknown_server_role_reaches_no_space_and_may_do_nothing_on_the_server() {
+        let space_id = SpaceId::new();
+        let group = GroupId::new();
+        let mut grants = vec![Grant::None, Grant::IsOwner];
+        for role in [SpaceRole::Viewer, SpaceRole::Collaborator, SpaceRole::Owner] {
+            grants.push(Grant::Rule(role));
+        }
+        for grant in grants {
+            for via in [Via::User, Via::Group] {
+                for visibility in [
+                    Visibility::Private,
+                    Visibility::AllUsers,
+                    Visibility::Public,
+                ] {
+                    let subject = Subject {
+                        user_id: UserId::new(),
+                        role: ServerRole::Unknown,
+                        groups: vec![group],
+                    };
+                    let mut rules = vec![];
+                    if let Grant::Rule(granted) = grant {
+                        let principal = match via {
+                            Via::User => Principal::User(subject.user_id),
+                            Via::Group => Principal::Group(group),
+                        };
+                        rules.push(rule(space_id, principal, granted));
+                    }
+                    let owner_id = if grant == Grant::IsOwner {
+                        subject.user_id
+                    } else {
+                        UserId::new()
+                    };
+                    let space = SpaceAccess {
+                        owner_id,
+                        visibility,
+                        rules: &rules,
+                    };
+                    let case = format!("{grant:?} {via:?} {visibility:?}");
+                    assert_eq!(space_role(&subject, &space), None, "{case}");
+                    assert_eq!(
+                        may_open(Who::User(&subject), &space),
+                        visibility == Visibility::Public,
+                        "{case}"
+                    );
+                    assert!(
+                        !may_deploy(&subject, &space) && !may_change_settings(&subject, &space),
+                        "{case}"
+                    );
+                    assert!(!may_manage_access(&subject, &space), "{case}");
+                    assert!(
+                        !may_administer(&subject) && !may_create_space(&subject),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        named_role(subject.user_id, ServerRole::Unknown, &subject.groups, &rules),
+                        None,
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_with_an_unknown_role_gives_nothing_directly_or_through_a_group() {
+        let space_id = SpaceId::new();
+        let group = GroupId::new();
+        let subject = Subject {
+            user_id: UserId::new(),
+            role: ServerRole::Publisher,
+            groups: vec![group],
+        };
+        let rules = vec![
+            rule(space_id, Principal::User(subject.user_id), SpaceRole::Unknown),
+            rule(space_id, Principal::Group(group), SpaceRole::Unknown),
+        ];
+        let owner_id = UserId::new();
+        let visibility = Visibility::Private;
+        let access = SpaceAccess {
+            owner_id,
+            visibility,
+            rules: &rules,
+        };
+        assert_eq!(space_role(&subject, &access), None);
+        assert!(!may_open(Who::User(&subject), &access));
+        assert_eq!(
+            named_role(subject.user_id, ServerRole::Publisher, &subject.groups, &rules),
+            None
+        );
+        let mut rules = rules;
+        rules.push(rule(space_id, Principal::Group(group), SpaceRole::Viewer));
+        // One group rule per principal is the store's rule; the function
+        // takes the best that it knows.
+        let access = SpaceAccess {
+            owner_id,
+            visibility,
+            rules: &rules,
+        };
+        assert_eq!(space_role(&subject, &access), Some(SpaceRole::Viewer));
+        assert_eq!(
+            named_role(subject.user_id, ServerRole::Publisher, &subject.groups, &rules),
+            Some(SpaceRole::Viewer)
+        );
     }
 
     #[test]

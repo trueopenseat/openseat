@@ -11,6 +11,9 @@ use openseat_types::id::SpaceId;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+#[path = "role_keys/mod.rs"]
+mod role_keys;
+
 const NOW: i64 = 1_800_000_000_000;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3006,4 +3009,17 @@ async fn the_open_rows_before_migration_37_count_their_pods_memory() {
         Inserted::Full,
         "the rows made before the migration count no memory"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_key_this_release_does_not_know_reads_as_no_access_and_is_kept() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("hub.db");
+    role_keys::run(|| {
+        let path = path.clone();
+        async move {
+            openseat_store::HubStore::from(SqliteStore::open(&path, NOW).await.unwrap())
+        }
+    })
+    .await;
 }

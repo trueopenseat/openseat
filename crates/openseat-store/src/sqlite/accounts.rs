@@ -2,12 +2,12 @@
 //! `login_attempts`.
 
 use super::{
-    SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, json, map_error, parsed,
+    SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed,
     repeated_insert, unmatched,
 };
 use crate::model::{
     AttemptPolicy, DeletedCredentials, Group, Identity, IdentityId, LoginAttempt, LoginReservation,
-    Millis, ServerRole, Token, User,
+    Millis, ServerRole, Token, UNKNOWN_NOT_WRITTEN, User,
 };
 use crate::repo::{GroupRepo, StoreError, StoreResult, TokenRepo, UserRepo};
 use openseat_types::id::{EventId, GroupId, TokenId, UserId};
@@ -23,7 +23,7 @@ fn user_from(row: &SqliteRow) -> StoreResult<User> {
         revision: get(row, "revision")?,
         name: get(row, "name")?,
         email: get(row, "email")?,
-        role: ServerRole::parse(&role).ok_or_else(|| corrupt("role", &role))?,
+        role: ServerRole::from_stored(&role),
         password_hash: get(row, "password_hash")?,
         must_change_password: get(row, "must_change_password")?,
         otp_expires_at: get(row, "otp_expires_at")?,
@@ -35,6 +35,10 @@ fn user_from(row: &SqliteRow) -> StoreResult<User> {
 
 impl UserRepo for SqliteStore {
     async fn insert_user(&self, user: &User) -> StoreResult<()> {
+        let role = user
+            .role
+            .as_stored()
+            .ok_or(StoreError::Invalid(UNKNOWN_NOT_WRITTEN))?;
         // The next number is taken in the insert's transaction. A repeated
         // insert uses one up; numbers need not be dense.
         let mut tx = self.writer.begin().await.map_err(map_error)?;
@@ -56,7 +60,7 @@ impl UserRepo for SqliteStore {
         .bind(user.revision)
         .bind(&user.name)
         .bind(&user.email)
-        .bind(user.role.as_str())
+        .bind(role)
         .bind(&user.password_hash)
         .bind(user.must_change_password)
         .bind(user.otp_expires_at)
@@ -112,14 +116,14 @@ impl UserRepo for SqliteStore {
     async fn update_user(&self, user: &User) -> StoreResult<User> {
         let done = sqlx::query(
             "UPDATE users SET updated_at = ?, revision = revision + 1, name = ?, email = ?,
-                role = ?, password_hash = ?, must_change_password = ?, otp_expires_at = ?,
+                role = COALESCE(?, role), password_hash = ?, must_change_password = ?, otp_expires_at = ?,
                 disabled = ?, mail_off = ?, email_verified = ?
              WHERE id = ? AND revision = ?",
         )
         .bind(user.updated_at)
         .bind(&user.name)
         .bind(&user.email)
-        .bind(user.role.as_str())
+        .bind(user.role.as_stored())
         .bind(&user.password_hash)
         .bind(user.must_change_password)
         .bind(user.otp_expires_at)
@@ -148,7 +152,7 @@ impl UserRepo for SqliteStore {
         // parted by another change.
         let done = sqlx::query(
             "UPDATE users SET updated_at = ?, revision = revision + 1, name = ?, email = ?,
-                role = ?, password_hash = ?, must_change_password = ?, otp_expires_at = ?,
+                role = COALESCE(?, role), password_hash = ?, must_change_password = ?, otp_expires_at = ?,
                 disabled = ?, mail_off = ?, email_verified = ?
              WHERE id = ? AND revision = ?
                AND (NOT (role = 'admin' AND disabled = 0) OR ?
@@ -158,7 +162,7 @@ impl UserRepo for SqliteStore {
         .bind(user.updated_at)
         .bind(&user.name)
         .bind(&user.email)
-        .bind(user.role.as_str())
+        .bind(user.role.as_stored())
         .bind(&user.password_hash)
         .bind(user.must_change_password)
         .bind(user.otp_expires_at)
@@ -167,7 +171,7 @@ impl UserRepo for SqliteStore {
         .bind(user.email_verified)
         .bind(user.id.to_string())
         .bind(user.revision)
-        .bind(user.role.as_str() == "admin" && !user.disabled)
+        .bind(user.role.as_stored() == Some("admin") && !user.disabled)
         .execute(&self.writer)
         .await
         .map_err(map_error)?;
