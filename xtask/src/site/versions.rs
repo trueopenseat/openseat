@@ -368,7 +368,8 @@ fn minor_of(id: &str) -> (u64, u64) {
     (p.next().unwrap_or(0), p.next().unwrap_or(0))
 }
 
-/// Copies each version's built pages, from `<artifacts>/site-<id>/<id>/`, into
+/// Copies each version's built pages, from `<artifacts>/site-<id>/<id>/` (or
+/// `<artifacts>/<id>/` when a single artifact was downloaded), into
 /// `out`. `dev` must be there. A release whose build failed is left out and
 /// is linked to its documents at its tag, like an older one. Returns the
 /// versions that are on the site and the ids that were dropped.
@@ -381,7 +382,15 @@ pub fn collect(
     let mut older = plan.older.clone();
     let mut dropped = Vec::new();
     for b in &plan.built {
-        let from = artifacts.join(format!("site-{}", b.id)).join(&b.id);
+        // Several artifacts download to `<artifacts>/site-<id>/`; when there
+        // is only one, the download step unpacks it into `<artifacts>/`.
+        let nested = artifacts.join(format!("site-{}", b.id)).join(&b.id);
+        let flat = artifacts.join(&b.id);
+        let from = if nested.join("index.html").is_file() {
+            nested
+        } else {
+            flat
+        };
         if from.join("index.html").is_file() {
             copy_dir(&from, &out.join(&b.id)).map_err(|e| format!("copying {}: {e}", b.id))?;
             built.push(Built {

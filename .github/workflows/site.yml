@@ -161,6 +161,8 @@ jobs:
         env:
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
           SITE_PLAN: ${{ needs.versions.outputs.plan }}
+        # The default shell has no pipefail: without it `tee` would hide a failure.
+        shell: bash
         run: cargo xtask site-assemble "$RUNNER_TEMP/out" "$RUNNER_TEMP/artifacts" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check the links of the root
         env:

@@ -1292,6 +1292,24 @@ mod versions {
     }
 
     #[test]
+    fn a_single_artifact_unpacked_without_its_folder_is_found() {
+        // With one artifact, the download step unpacks it into the folder itself.
+        let plan = select(&[], REPO, "abc123");
+        let arts = scratch("arts-flat");
+        let out = scratch("arts-flat-out");
+        let d = arts.join("dev");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("index.html"), "x").unwrap();
+        let (v, dropped) = collect(&plan, &arts, &out).unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(v.built.len(), 1);
+        assert!(out.join("dev/index.html").is_file());
+        for d in [arts, out] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
     fn a_release_that_failed_to_build_is_left_out_and_linked() {
         let plan = select(&[tag("v0.1.0", true), tag("v0.2.0", true)], REPO, "abc123");
         let arts = scratch("arts");
