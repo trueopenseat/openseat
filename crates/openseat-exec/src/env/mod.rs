@@ -428,22 +428,31 @@ fn disk_interval() -> Duration {
 
 /// The size of every file beneath `dir`, in bytes on the disk
 /// (`st_blocks * 512`), without following links and without leaving the
-/// file system. The same sum as the helper's `watch-disk` takes.
+/// file system. The same sum as the helper's `watch-disk` takes. A
+/// directory that may not be read counts as `u64::MAX`: what it holds
+/// cannot be measured.
 pub(crate) fn measure_tree(dir: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    let Ok(root) = std::fs::symlink_metadata(dir) else {
-        return 0;
+    let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+    let root = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if denied(&e) => return u64::MAX,
+        Err(_) => return 0,
     };
     let device = root.dev();
     let mut total = 0u64;
     let mut pending = vec![dir.to_path_buf()];
     while let Some(path) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&path) else {
-            continue;
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) if denied(&e) => return u64::MAX,
+            Err(_) => continue,
         };
         for entry in entries.flatten() {
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-                continue;
+            let meta = match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(e) if denied(&e) => return u64::MAX,
+                Err(_) => continue,
             };
             if meta.dev() != device {
                 continue;

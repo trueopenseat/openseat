@@ -125,7 +125,10 @@ See the status and the known limitations in the [README](./README.md).
   helper. Nothing sends such a request yet.
 
 - The helper and the Hub can measure what a build writes and stop it
-  past a limit. Only Rust builds use it.
+  past a limit. The helper counts the build's scratch directory and its
+  environment together, counts a directory it cannot read as over the
+  limit, and also stops a build when the disk has less free than 1 GiB or
+  5 % of its size, whichever is smaller. Only Rust builds use it.
 
 ### Dashboard: the Kubernetes views
 

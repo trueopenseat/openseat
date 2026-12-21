@@ -159,19 +159,56 @@ pub fn toolchain_root(cargo: &Path) -> PathBuf {
 /// step's own.
 pub const DISK_LIMIT_STATUS: u8 = 89;
 
-/// The checks of a [`RustStart`] that need no look at the disk.
-pub fn check_rust_start(start: &RustStart, interpreter: &Path) -> Result<(), String> {
+/// The most features a Rust selection may name.
+pub const MAX_RUST_FEATURES: usize = 64;
+
+/// Why `dir` cannot be shown to a Rust build as its toolchain, or `None`.
+/// A short path such as `/bin` would show the build the host's whole root
+/// (the rule of the Python interpreter's root, which the helper keeps too),
+/// and the Hub's own directories are never a toolchain. `avoid` lists them.
+pub fn toolchain_dir_refused(dir: &Path, avoid: &[&Path]) -> Option<String> {
+    if dir != Path::new("/usr") && dir.components().count() < 3 {
+        return Some(
+            "the toolchain's directory is too near the root of the host; install it beneath \
+             a directory of its own, such as `/opt/rust/1.97.0`"
+                .to_owned(),
+        );
+    }
+    avoid
+        .iter()
+        .any(|hub| dir.starts_with(hub) || hub.starts_with(dir))
+        .then(|| "the toolchain's directory holds or lies inside the Hub's own".to_owned())
+}
+
+/// The checks of a [`RustStart`] that need no look at the disk. `avoid`
+/// names the Hub's own directories (the data and runtime directories), which
+/// the toolchain may neither hold nor lie inside; the helper's unit builder
+/// has no layout and passes none, because `validate` has checked the request.
+pub fn check_rust_start(
+    start: &RustStart,
+    interpreter: &Path,
+    avoid: &[&Path],
+) -> Result<(), String> {
     if start.toolchain_dir != toolchain_root(interpreter) {
         return Err("the toolchain directory is not the directory of the interpreter".to_owned());
+    }
+    if let Some(why) = toolchain_dir_refused(&start.toolchain_dir, avoid) {
+        return Err(why);
     }
     let host = &start.host;
     if host.is_empty()
         || host.len() > 64
+        || host.starts_with('-')
+        || host == ".."
         || !host
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
     {
-        return Err("the host target is not 1 to 64 of a-z, 0-9, `_`, `.` and `-`".to_owned());
+        return Err(
+            "the host target is not 1 to 64 of a-z, 0-9, `_`, `.` and `-`, not starting with \
+             `-`"
+            .to_owned(),
+        );
     }
     let refused = |what: &str, text: &str| match crate::plan::rust_name_refused(what, text) {
         Some(message) => Err(message),
@@ -181,6 +218,9 @@ pub fn check_rust_start(start: &RustStart, interpreter: &Path) -> Result<(), Str
         refused("package", package)?;
     }
     refused("bin", &start.bin)?;
+    if start.features.len() > MAX_RUST_FEATURES {
+        return Err(format!("more than {MAX_RUST_FEATURES} features"));
+    }
     for feature in &start.features {
         refused("features", feature)?;
     }
@@ -1035,7 +1075,11 @@ impl Operation {
                 interpreter(interpreter_path)?;
                 match (procedure, rust) {
                     (Procedure::RustCargo, Some(start)) => {
-                        check_rust_start(start, interpreter_path)?;
+                        check_rust_start(
+                            start,
+                            interpreter_path,
+                            &[layout.data_dir(), layout.run_dir()],
+                        )?;
                         if *lockfile != layout.build(*build_id).join("project").join("Cargo.lock") {
                             return Err(
                                 "the lockfile is not `project/Cargo.lock` in the build's directory"
@@ -2098,6 +2142,64 @@ mod tests {
             toolchain_root(Path::new(CARGO)),
             PathBuf::from("/usr/lib/rust-toolchains/1.97.0")
         );
+        // A toolchain near the root, or in the Hub's own directories, is
+        // refused by the form of the request.
+        let layout = Layout::default();
+        let avoid = [layout.data_dir(), layout.run_dir()];
+        let start = |dir: &str| RustStart {
+            toolchain_dir: dir.into(),
+            ..match rust_build(RustPhase::Fetch) {
+                Operation::StartBuild { rust: Some(r), .. } => r,
+                _ => unreachable!(),
+            }
+        };
+        for (cargo, root) in [
+            ("/bin/cargo", "/"),
+            ("/opt/cargo", "/opt"),
+            ("/var/lib/bin/cargo", "/var/lib"),
+            ("/var/lib/openseat/tc/bin/cargo", "/var/lib/openseat/tc"),
+            ("/run/openseat/x/bin/cargo", "/run/openseat/x"),
+            ("/run/bin/cargo", "/run"),
+        ] {
+            let refused = check_rust_start(&start(root), Path::new(cargo), &avoid);
+            assert!(refused.is_err(), "{cargo}");
+        }
+        assert!(check_rust_start(&start("/usr"), Path::new("/usr/bin/cargo"), &avoid).is_ok());
+        assert!(
+            check_rust_start(
+                &start("/opt/rust/1.97.0"),
+                Path::new("/opt/rust/1.97.0/bin/cargo"),
+                &avoid
+            )
+            .is_ok()
+        );
+        // Through `validate`, with the toolchain listed.
+        let mut ctx = rust_ctx();
+        ctx.interpreters.push("/bin/cargo".into());
+        let mut near = rust_build(RustPhase::Fetch);
+        if let Operation::StartBuild {
+            interpreter_path,
+            rust: Some(r),
+            ..
+        } = &mut near
+        {
+            *interpreter_path = "/bin/cargo".into();
+            r.toolchain_dir = "/".into();
+        }
+        assert!(near.validate(&ctx).is_err());
+        // A host that reads as an option, `..`, and too many features.
+        for host in ["-x", "..", "a b"] {
+            let mut bad = start("/usr/lib/rust-toolchains/1.97.0");
+            bad.host = host.into();
+            assert!(
+                check_rust_start(&bad, Path::new(CARGO), &avoid).is_err(),
+                "{host}"
+            );
+        }
+        let mut many = start("/usr/lib/rust-toolchains/1.97.0");
+        many.features = (0..65).map(|n| format!("f{n}")).collect();
+        assert!(check_rust_start(&many, Path::new(CARGO), &avoid).is_err());
+
         assert_eq!(
             toolchain_root(Path::new("/opt/rust/1.97.0/bin/cargo")),
             PathBuf::from("/opt/rust/1.97.0")

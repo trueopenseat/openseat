@@ -353,6 +353,7 @@ pub const PROPERTIES: &[Since] = &[
     old("TimeoutStopUSec"),
     old("Type"),
     old("UMask"),
+    old("UnsetEnvironment"),
     old("User"),
     old("WorkingDirectory"),
 ];
@@ -1448,17 +1449,65 @@ fn target_dir_name(profile: &str) -> &str {
     if profile == "dev" { "debug" } else { profile }
 }
 
-/// `watch-disk <scratch> <bytes> -- <command>`: a command that is stopped
-/// when the scratch directory grows past the limit.
+/// `watch-disk <bytes> <scratch> <environment> -- <command>`: a command
+/// that is stopped when the two directories a Rust build writes to hold
+/// more than the limit together, or when the disk is nearly full.
 fn watched(p: &BuildParams<'_>, rust: &RustUnit<'_>, command: Vec<String>) -> Vec<String> {
     let mut argv = vec![
         "watch-disk".to_owned(),
-        path_text(p.build_dir.path),
         rust.disk_bytes.to_string(),
+        path_text(p.build_dir.path),
+        path_text(p.environment.path),
         "--".to_owned(),
     ];
     argv.extend(command);
     argv
+}
+
+/// The variables Cargo reads that could change what a build runs or links,
+/// which systemd removes from a Rust unit's environment whatever its manager
+/// holds. systemd takes names, not patterns, so the `CARGO_BUILD_*` and
+/// `CARGO_TARGET_<triple>_*` ones are listed one by one.
+fn rust_unset(host: &str) -> Vec<String> {
+    let mut names: Vec<String> = [
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTDOCFLAGS",
+        "CARGO_ENCODED_RUSTDOCFLAGS",
+        "RUSTC_BOOTSTRAP",
+        "CARGO_BUILD_BUILD_DIR",
+        "CARGO_BUILD_DEP_INFO_BASEDIR",
+        "CARGO_BUILD_INCREMENTAL",
+        "CARGO_BUILD_JOBS",
+        "CARGO_BUILD_PIPELINING",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTDOC",
+        "CARGO_BUILD_RUSTDOCFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+        "CARGO_BUILD_TARGET_DIR",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let triple: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    for suffix in ["LINKER", "RUNNER", "RUSTFLAGS", "RUSTDOCFLAGS"] {
+        names.push(format!("CARGO_TARGET_{triple}_{suffix}"));
+    }
+    names
 }
 
 /// The commands of a Rust build's phase.
@@ -1468,7 +1517,12 @@ fn rust_commands(
     rust: &RustUnit<'_>,
 ) -> Result<Vec<Exec>, String> {
     let start = rust.start;
-    let cargo = path_text(&rust.toolchain.path.join("bin/cargo"));
+    // The listed `cargo`, not a name beneath the toolchain's directory.
+    let cargo = path_text(p.interpreter);
+    // Cargo reads the manifest named here, and its configuration is
+    // looked for from the working directory (`home`), never from the
+    // bundle's own `.cargo`.
+    let manifest = path_text(&p.build_dir.path.join("project").join("Cargo.toml"));
     let launcher = path_text(&host.launcher);
     let exec = |argv: Vec<String>| Exec {
         path: launcher.clone(),
@@ -1487,6 +1541,8 @@ fn rust_commands(
                     cargo,
                     "fetch".to_owned(),
                     "--locked".to_owned(),
+                    "--manifest-path".to_owned(),
+                    manifest,
                     "--target".to_owned(),
                     start.host.clone(),
                 ],
@@ -1498,6 +1554,8 @@ fn rust_commands(
                 cargo,
                 "build".to_owned(),
                 "--frozen".to_owned(),
+                "--manifest-path".to_owned(),
+                manifest,
                 "--profile".to_owned(),
                 start.profile.clone(),
             ];
@@ -1710,7 +1768,9 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
     if let Some(rust) = &p.rust {
         // A Rust build's environment is its own: nothing of the host's,
         // and no proxy in the second phase.
-        let toolchain = path_text(&rust.toolchain.path.join("bin"));
+        let bin = p.interpreter.parent().unwrap_or(rust.toolchain.path);
+        let toolchain = path_text(bin);
+        let rustc = path_text(&p.interpreter.with_file_name("rustc"));
         let mut env = vec![
             format!("HOME={}", dir("home")),
             format!("TMPDIR={}", dir("tmp")),
@@ -1718,7 +1778,7 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
             "LANG=C.UTF-8".to_owned(),
             format!("CARGO_HOME={}", dir("cargo-home")),
             format!("CARGO_TARGET_DIR={}", dir("target")),
-            format!("RUSTC={toolchain}/rustc"),
+            format!("RUSTC={rustc}"),
         ];
         if rust.start.phase == RustPhase::Fetch {
             env.extend(proxy_variables(p.proxy_port));
@@ -1851,7 +1911,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             if rust.toolchain.path != rust.start.toolchain_dir {
                 return Err("the toolchain is not the one the request names".to_owned());
             }
-            check_rust_start(rust.start, p.interpreter)?;
+            check_rust_start(rust.start, p.interpreter, &[])?;
             let commands = rust_commands(host, p, rust)?;
             if compile_only {
                 // No relay and no proxy: the commands run as they are.
@@ -1889,7 +1949,11 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         commands.push(with_relay(host, p, command, Some((n + 1, step))));
     }
     let root = interpreter_root(p.interpreter);
-    let mut extra: Vec<&Path> = vec![&host.launcher, p.uv];
+    // A Rust build has no use for uv.
+    let mut extra: Vec<&Path> = vec![&host.launcher];
+    if p.rust.is_none() {
+        extra.push(p.uv);
+    }
     // The bundle, read-only, for the plan's steps alone.
     if let Some(bundle) = &p.bundle {
         extra.push(bundle.path);
@@ -1953,13 +2017,25 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
         prop("ExecStartEx", Value::Exec(commands)),
         prop(
             "WorkingDirectory",
-            s(path_text(&p.build_dir.path.join("project"))),
+            // A Rust build starts in `home`, so that Cargo looks for its
+            // configuration there and not in the bundle's directory.
+            s(path_text(&p.build_dir.path.join(if p.rust.is_some() {
+                "home"
+            } else {
+                "project"
+            }))),
         ),
         prop("Environment", Value::List(environment)),
         prop("StandardInputFileDescriptor", Value::Fd(Handle::Null)),
         // For a oneshot unit the commands run while it starts.
         prop("TimeoutStartUSec", Value::U64(timeout)),
     ];
+    if let Some(rust) = &p.rust {
+        properties.push(prop(
+            "UnsetEnvironment",
+            Value::List(rust_unset(&rust.start.host)),
+        ));
+    }
     properties.extend(sandbox(
         p.user,
         read_only,
@@ -3769,10 +3845,76 @@ mod tests {
         }
     }
 
+    const SCRATCH: &str = "/data/builds/b";
+
+    fn common_environment() -> Vec<String> {
+        [
+            "HOME=/data/builds/b/home",
+            "TMPDIR=/data/builds/b/tmp",
+            "PATH=/usr/lib/rust-toolchains/1.97.0/bin:/usr/bin:/bin",
+            "LANG=C.UTF-8",
+            "CARGO_HOME=/data/builds/b/cargo-home",
+            "CARGO_TARGET_DIR=/data/builds/b/target",
+            "RUSTC=/usr/lib/rust-toolchains/1.97.0/bin/rustc",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    /// What every Rust unit pins: the cargo is not run from the bundle's
+    /// directory, no uv, and the toolchain is shown read-only and not
+    /// writable.
+    fn pin_rust_unit(unit: &Unit) {
+        assert_eq!(
+            unit.get("WorkingDirectory"),
+            Some(&Value::Str(format!("{SCRATCH}/home")))
+        );
+        let Some(Value::List(unset)) = unit.get("UnsetEnvironment") else {
+            panic!("no UnsetEnvironment");
+        };
+        for name in [
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "RUSTDOCFLAGS",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_BUILD_TARGET",
+            "CARGO_BUILD_JOBS",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+        ] {
+            assert!(unset.iter().any(|n| n == name), "{name}");
+        }
+        // Nothing the unit sets itself is removed again.
+        let Some(Value::List(env)) = unit.get("Environment") else {
+            panic!()
+        };
+        for set in env {
+            let name = set.split('=').next().unwrap();
+            assert!(!unset.iter().any(|n| n == name), "{name}");
+        }
+        assert!(binds(unit, "BindReadOnlyPaths").contains(&TOOLCHAIN.to_owned()));
+        assert!(!binds(unit, "BindPaths").contains(&TOOLCHAIN.to_owned()));
+        assert!(!binds(unit, "BindReadOnlyPaths").contains(&"/opt/uv/uv".to_owned()));
+        for command in exec_of(unit) {
+            // Cargo reads the bundle's manifest by name.
+            let manifest = format!("{SCRATCH}/project/Cargo.toml");
+            let at = command.argv.iter().position(|a| a == "--manifest-path");
+            if let Some(at) = at {
+                assert_eq!(command.argv[at + 1], manifest);
+            }
+        }
+    }
+
     #[test]
     fn the_fetch_unit_has_the_relay_the_toolchain_and_rustc() {
         let start = rust_start(RustPhase::Fetch);
-        let unit = rust_unit(&start, build_params(Procedure::RustCargo, None)).unwrap();
+        let mut params = build_params(Procedure::RustCargo, None);
+        params.uv = Path::new("/opt/uv/uv");
+        let unit = rust_unit(&start, params).unwrap();
+        pin_rust_unit(&unit);
         let commands = exec_of(&unit);
         assert_eq!(commands.len(), 1);
         let argv = &commands[0].argv;
@@ -3786,12 +3928,15 @@ mod tests {
                 "--",
                 "/usr/lib/openseat/openseat-helper",
                 "watch-disk",
-                "/data/builds/b",
                 &(20u64 << 30).to_string(),
+                "/data/builds/b",
+                "/data/envs/k",
                 "--",
                 "/usr/lib/rust-toolchains/1.97.0/bin/cargo",
                 "fetch",
                 "--locked",
+                "--manifest-path",
+                "/data/builds/b/project/Cargo.toml",
                 "--target",
                 "x86_64-unknown-linux-gnu",
             ]
@@ -3800,32 +3945,29 @@ mod tests {
             argv.contains(&"2049:41:/usr/lib/rust-toolchains/1.97.0".to_owned()),
             "{argv:?}"
         );
-        assert!(binds(&unit, "BindReadOnlyPaths").contains(&TOOLCHAIN.to_owned()));
-        let env = environment_of(&unit);
-        assert!(env.contains(&"RUSTC=/usr/lib/rust-toolchains/1.97.0/bin/rustc".to_owned()));
-        assert!(env.contains(&"HTTPS_PROXY=http://127.0.0.1:3128".to_owned()));
-        assert!(env.contains(&"CARGO_HOME=/data/builds/b/cargo-home".to_owned()));
-        assert!(env.contains(&"CARGO_TARGET_DIR=/data/builds/b/target".to_owned()));
-        for name in ["RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
-            assert!(
-                !env.iter().any(|e| e.starts_with(&format!("{name}="))),
-                "{name}"
-            );
+        // The allow-list of this phase, exactly: the proxy is the only extra.
+        let proxy = "http://127.0.0.1:3128";
+        let mut expected = common_environment();
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+        ] {
+            expected.push(format!("{name}={proxy}"));
         }
-        for e in &env {
-            if e.starts_with("CARGO_") {
-                assert!(
-                    e.starts_with("CARGO_HOME=") || e.starts_with("CARGO_TARGET_DIR="),
-                    "{e}"
-                );
-            }
-        }
+        expected.extend(["NO_PROXY=".to_owned(), "no_proxy=".to_owned()]);
+        assert_eq!(environment_of(&unit), expected);
     }
 
     #[test]
     fn the_compile_unit_has_no_network_no_relay_and_no_proxy() {
         let start = rust_start(RustPhase::Compile);
-        let unit = rust_unit(&start, build_params(Procedure::RustCargo, None)).unwrap();
+        let mut params = build_params(Procedure::RustCargo, None);
+        params.uv = Path::new("/opt/uv/uv");
+        let unit = rust_unit(&start, params).unwrap();
+        pin_rust_unit(&unit);
         let commands = exec_of(&unit);
         assert_eq!(commands.len(), 2);
         for command in &commands {
@@ -3841,6 +3983,8 @@ mod tests {
                 &[
                     "build",
                     "--frozen",
+                    "--manifest-path",
+                    "/data/builds/b/project/Cargo.toml",
                     "--profile",
                     "release",
                     "--bin",
@@ -3871,24 +4015,14 @@ mod tests {
         assert_eq!(unit.get("PrivateNetwork"), Some(&Value::Bool(true)));
         assert_eq!(families_of(&unit), ["AF_UNIX"]);
         assert!(unit.get("IPAddressAllow").is_none());
-        assert!(unit.get("IPAddressDeny").is_some());
+        assert_eq!(
+            unit.get("IPAddressDeny"),
+            Some(&Value::Nets(vec![ANY_V4, ANY_V6]))
+        );
         let read_only = binds(&unit, "BindReadOnlyPaths");
         assert!(!read_only.iter().any(|p| p.starts_with("/run/openseat")));
-        let env = environment_of(&unit);
-        for name in [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "NO_PROXY",
-            "no_proxy",
-        ] {
-            assert!(
-                !env.iter().any(|e| e.starts_with(&format!("{name}="))),
-                "{name}"
-            );
-        }
+        // The allow-list of this phase, exactly: no proxy variable at all.
+        assert_eq!(environment_of(&unit), common_environment());
         // The selection reaches the command in order.
         let mut start = rust_start(RustPhase::Compile);
         start.package = Some("web".into());
@@ -3903,6 +4037,8 @@ mod tests {
                 &[
                     "build",
                     "--frozen",
+                    "--manifest-path",
+                    "/data/builds/b/project/Cargo.toml",
                     "--profile",
                     "dev",
                     "-p",
@@ -3925,6 +4061,19 @@ mod tests {
                 .argv
                 .contains(&"/data/builds/b/target/debug/web-server".to_owned())
         );
+    }
+
+    #[test]
+    fn a_python_build_keeps_its_uv_its_project_directory_and_its_environment() {
+        let mut params = build_params(Procedure::PythonUvLock, None);
+        params.uv = Path::new("/opt/uv/uv");
+        let unit = build(&host(), &params).unwrap();
+        assert!(binds(&unit, "BindReadOnlyPaths").contains(&"/opt/uv/uv".to_owned()));
+        assert_eq!(
+            unit.get("WorkingDirectory"),
+            Some(&Value::Str(format!("{SCRATCH}/project")))
+        );
+        assert!(unit.get("UnsetEnvironment").is_none());
     }
 
     #[test]

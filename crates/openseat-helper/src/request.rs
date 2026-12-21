@@ -1117,6 +1117,7 @@ impl Helper {
             unreachable!("called for `start_build` only");
         };
         if *procedure == Procedure::RustCargo || rust.is_some() {
+            // F6 starts the two units here, after `check_no_cargo_config`.
             return Err(Refusal::refused("this helper does not build Rust yet"));
         }
         let policy = &self.policy;
@@ -2763,8 +2764,67 @@ fn arm_refusal(unit: &str, error: crate::deadline::ArmError) -> Refusal {
     }
 }
 
+/// A Rust build never reads a `.cargo` directory of the build's own: Cargo
+/// would take its configuration (a `rustc-wrapper`, a `runner`, flags) from
+/// there, and a wrapper is a program the build runs before the sandbox
+/// limits what it does with the sources. Looks, without following a link,
+/// through the scratch directory's own handle, and refuses when
+/// `project/.cargo`, `home/.cargo` or `.cargo` of the scratch exists, of any
+/// type. The Rust build starts (F6) call it before either unit.
+// Called by the Rust build starts of F6; tested here.
+#[allow(dead_code)]
+pub(crate) fn check_no_cargo_config(scratch: impl AsFd) -> Result<(), Refusal> {
+    let refuse = |place: &str| {
+        Refusal::refused(format!(
+            "the build's directory holds `{place}.cargo`, which Cargo would read as \
+             configuration; the Hub never puts one there"
+        ))
+    };
+    let name = OsStr::new(".cargo");
+    if files::stat_at(&scratch, name)?.is_some() {
+        return Err(refuse(""));
+    }
+    for place in ["project", "home"] {
+        let dir = match files::open_beneath(&scratch, Path::new(place)) {
+            Ok(dir) => dir,
+            Err(FileError::NotFound(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if files::stat_at(&dir, name)?.is_some() {
+            return Err(refuse(&format!("{place}/")));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod arm_refusal_tests {
+
+    #[test]
+    fn a_rust_build_is_refused_when_the_scratch_holds_a_cargo_directory() {
+        use std::os::unix::fs::symlink;
+        let scratch = tempfile::tempdir().unwrap();
+        for place in ["project", "home"] {
+            std::fs::create_dir(scratch.path().join(place)).unwrap();
+        }
+        let check = || check_no_cargo_config(files::open_root(scratch.path()).unwrap());
+        assert!(check().is_ok());
+        // Of any type: a directory, a file and a link, in each of the three places.
+        for place in ["", "project/", "home/"] {
+            let path = scratch.path().join(format!("{place}.cargo"));
+            std::fs::create_dir(&path).unwrap();
+            assert!(check().is_err(), "{place} directory");
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::write(&path, "").unwrap();
+            assert!(check().is_err(), "{place} file");
+            std::fs::remove_file(&path).unwrap();
+            symlink("/nonexistent", &path).unwrap();
+            assert!(check().is_err(), "{place} link");
+            std::fs::remove_file(&path).unwrap();
+            assert!(check().is_ok());
+        }
+    }
+
     use super::*;
     use crate::deadline::ArmError;
 

@@ -3,3 +3,4 @@ runner = "/bin/false"
 
 [build]
 rustflags = ["--cfg", "hostile_flags"]
+rustc-wrapper = "./wrap.sh"

@@ -5,7 +5,7 @@
 //! openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME]
 //! openseat-helper [mounted DIRECTORY... --] launch -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- COMMAND [ARGUMENT]...
-//! openseat-helper [mounted DIRECTORY... --] watch-disk DIRECTORY BYTES -- COMMAND [ARGUMENT]...
+//! openseat-helper [mounted DIRECTORY... --] watch-disk BYTES DIRECTORY... -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] probe-inside ROLE [KEY=VALUE]...
 //! openseat-helper restore-accounts [--config FILE] [--hub-user NAME]
 //! ```
@@ -97,7 +97,7 @@ const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--h
      openseat-helper [mounted DIRECTORY... --] launch -- COMMAND \
      [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- \
      COMMAND [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] probe-inside ROLE \
-     [KEY=VALUE]...\n       openseat-helper [mounted DIRECTORY... --] watch-disk DIRECTORY BYTES -- \
+     [KEY=VALUE]...\n       openseat-helper [mounted DIRECTORY... --] watch-disk BYTES DIRECTORY... -- \
      COMMAND [ARGUMENT]...\n       openseat-helper restore-accounts [--config FILE] [--hub-user NAME]";
 
 struct Options {
@@ -328,29 +328,34 @@ fn launch_application(argv: &[OsString]) -> String {
     }
 }
 
-/// `watch-disk DIRECTORY BYTES -- COMMAND [ARGUMENT]...`, the part of a
-/// Rust build's units that measures its scratch directory.
+/// `watch-disk BYTES DIRECTORY... -- COMMAND [ARGUMENT]...`, the part of a
+/// Rust build's units that measures what the build writes.
 fn watch_disk_command(args: Vec<OsString>) -> u8 {
     if let Err(why) = launch::check_user(rustix::process::getuid().as_raw()) {
         eprintln!("openseat-helper: {why}");
         return 126;
     }
     let limit = args
-        .get(1)
+        .first()
         .and_then(|a| a.to_str())
         .and_then(|a| a.parse::<u64>().ok());
-    match (args.first(), limit, args.get(2)) {
-        (Some(dir), Some(limit), Some(dashes)) if dashes == "--" && args.len() > 3 => {
+    let split = args.iter().position(|a| a == "--");
+    match (limit, split) {
+        (Some(limit), Some(at)) if at >= 2 && at + 1 < args.len() => {
+            let dirs: Vec<std::path::PathBuf> =
+                args[1..at].iter().map(std::path::PathBuf::from).collect();
+            let reserve = openseat_helper::watch::default_reserve(&dirs[0]);
             openseat_helper::watch::watch_disk(
-                std::path::Path::new(dir),
+                &dirs,
                 limit,
+                reserve,
                 openseat_helper::watch::INTERVAL,
-                &args[3..],
+                &args[at + 1..],
             )
         }
         _ => {
             eprintln!(
-                "openseat-helper: `watch-disk` takes a directory, a number of bytes, `--` and a \
+                "openseat-helper: `watch-disk` takes a number of bytes, directories, `--` and a \
                  command\n{USAGE}"
             );
             2
