@@ -794,6 +794,12 @@ mod tests {
         "backends.rs",
         "images.rs",
         "admin.rs",
+        "tokens.rs",
+        "integrations.rs",
+        "interpreters.rs",
+        "content_types.rs",
+        "operator_types.rs",
+        "attachments.rs",
     ];
 
     /// What a handler of a moved file may not say: the checks by hand that

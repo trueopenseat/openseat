@@ -1,7 +1,7 @@
 //! Attaching integrations to spaces, the owner's approval and viewers'
 //! grants (stage 2b, milestone 2b.3).
 
-use super::{ApiResult, Caller, Json, Role, forbidden, no_content, ok, space_for, user_name};
+use super::{ApiResult, Caller, Json, forbidden, no_content, ok, user_name};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -17,7 +17,6 @@ use openseat_types::api::hub_socket::{
 };
 use openseat_types::api::integrations::{ConnectionState, IntegrationKind};
 use openseat_types::api::meta::ContentMode;
-use openseat_types::api::tokens::Needed;
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::GrantId;
 use openseat_types::{Error, ErrorCode};
@@ -62,7 +61,7 @@ pub async fn list(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let mut out = Vec::new();
     for a in app.store.attachments(granted.space.id).await? {
         let integration = app
@@ -162,13 +161,13 @@ pub async fn attach_noting(
     body: Attach,
     noted: Option<&str>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Deploy).await?;
-    let space = granted.space;
+    let granted = caller.space(&app, &name).await?;
+    let space = granted.space.clone();
     let now = app.now();
     let integration = integration_noted(&app, &integration_name, noted).await?;
     match body.attached_as {
         AttachedAs::Service => {
-            caller.require_admin()?;
+            caller.case(Some(&granted), "service", "")?;
             if integration.kind != IntegrationKind::Service {
                 return Err(kind_mismatch(format!(
                     "`{}` is not a service integration; attach it `--as viewer` or `--as owner`.",
@@ -177,12 +176,10 @@ pub async fn attach_noting(
             }
         }
         AttachedAs::Viewer | AttachedAs::Owner => {
-            if caller.user_id() != space.owner_id {
-                return Err(only_the_owner(
-                    &space,
-                    "attach an integration for its viewers or its owner",
-                ));
-            }
+            caller.owner_person(
+                &granted,
+                "attach an integration for its viewers or its owner",
+            )?;
             if integration.kind != IntegrationKind::User {
                 return Err(kind_mismatch(format!(
                     "`{}` is a service integration; it can only be attached `--as service`.",
@@ -318,8 +315,8 @@ pub async fn detach_noting(
     integration_name: String,
     noted: Option<&str>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Deploy).await?;
-    let space = granted.space;
+    let granted = caller.space(&app, &name).await?;
+    let space = granted.space.clone();
     let now = app.now();
     let integration = integration_noted(&app, &integration_name, noted).await?;
     let Some(attachment) = app.store.attachment(space.id, integration.id).await? else {
@@ -334,11 +331,12 @@ pub async fn detach_noting(
     };
     // The owner may detach whatever is attached to their space (§6); an
     // administrator, who attaches a service integration, may detach it.
-    let may = caller.user_id() == space.owner_id
-        || (attachment.attached_as == AttachedAs::Service && caller.require_admin().is_ok());
-    if !may {
-        return Err(only_the_owner(&space, "detach this integration"));
-    }
+    let case = if attachment.attached_as == AttachedAs::Service {
+        "service"
+    } else {
+        "personal"
+    };
+    caller.case(Some(&granted), case, "detach this integration")?;
     caller.p.require_recent_sign_in(now)?;
     app.store
         .delete_attachment(space.id, integration.id)
@@ -478,11 +476,9 @@ pub async fn approve(
     Path(name): Path<String>,
     Json(body): Json<Approve>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Viewer, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
+    caller.owner_person(&granted, "approve its state")?;
     let space = granted.space;
-    if caller.user_id() != space.owner_id {
-        return Err(only_the_owner(&space, "approve its state"));
-    }
     let now = app.now();
     caller.p.require_recent_sign_in(now)?;
     // The owner approves the state they saw, not whatever it is by now.
@@ -527,7 +523,6 @@ pub fn self_access_changed(app: &App, caller: &Caller, space: &Space, on: bool) 
 }
 
 pub async fn my_grants(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
     let mut out = Vec::new();
     for g in app.store.grants_of_user(caller.user_id()).await? {
         out.push(grant_out(&app, &g).await?);
@@ -562,7 +557,6 @@ pub async fn withdraw_grant(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    caller.p.require(Needed::Deploy, None)?;
     match withdraw(&app, &caller, &id).await? {
         Some(_) => Ok(no_content()),
         None => Err(StoreError::NotFound.into()),

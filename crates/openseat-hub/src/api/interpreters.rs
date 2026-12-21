@@ -6,11 +6,9 @@ use crate::state::App;
 use axum::extract::State;
 use axum::response::Response;
 use openseat_types::api::interpreters::{InterpreterVersion, Interpreters, ToolVersion};
-use openseat_types::api::tokens::Needed;
 use std::sync::Arc;
 
-pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
+pub async fn list(State(app): State<Arc<App>>, _caller: Caller) -> ApiResult<Response> {
     let versions = |list: &[openseat_types::config::Interpreter]| {
         list.iter()
             .map(|i| InterpreterVersion {

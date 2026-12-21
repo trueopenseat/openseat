@@ -1,34 +1,18 @@
 //! Operator content types: checking a definition before it is installed,
 //! and reloading the operator's directory without a restart.
 
-use super::{ApiError, ApiResult, Caller, Json, invalid, ok};
+use super::{ApiResult, Caller, Json, invalid, ok};
 use crate::content_dir;
 use crate::eval_child::CheckSetting;
 use crate::state::App;
-use axum::extract::{FromRequestParts, Query, State};
-use axum::http::request::Parts;
+use axum::extract::{Query, State};
 use axum::response::Response;
 use openseat_content::{Limits, Origin};
 use openseat_types::api::content_types::{
     CheckRequest, MAX_DEFINITION_BYTES, ReloadFile, ReloadOutcome, ReloadResponse,
 };
-use openseat_types::api::tokens::Needed;
 use openseat_types::event::{Event, EventSink};
 use std::sync::Arc;
-
-/// A caller who may read. As an argument of a handler before the body,
-/// it refuses anyone else before the body is read.
-pub struct ReadingCaller(pub Caller);
-
-impl FromRequestParts<Arc<App>> for ReadingCaller {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> ApiResult<Self> {
-        let caller = Caller::from_request_parts(parts, app).await?;
-        caller.p.require(Needed::Read, None)?;
-        Ok(ReadingCaller(caller))
-    }
-}
 
 /// `POST /content-types/check`. The definition is evaluated in a process
 /// of its own; nothing is installed.

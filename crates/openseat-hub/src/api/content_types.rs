@@ -11,8 +11,8 @@ use openseat_types::api::content_types::{
     TypeSetting,
 };
 use openseat_types::api::spaces::SpaceKind;
-use openseat_types::api::tokens::Needed;
 use openseat_types::id::UserId;
+use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -207,10 +207,9 @@ fn type_out(info: TypeInfo) -> ContentType {
 }
 
 pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
     // The names of the operator's files and what is wrong with them are
     // for administrators: an error quotes lines of a definition.
-    let admin = caller.require_admin().is_ok();
+    let admin = caller.holds(Perm::ServerStatusRead);
     let items = app
         .registry
         .list()
@@ -245,7 +244,7 @@ pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Resp
 pub async fn detect(
     State(app): State<Arc<App>>,
     // Before the body, which is read only for a caller who may read.
-    super::operator_types::ReadingCaller(caller): super::operator_types::ReadingCaller,
+    caller: Caller,
     Json(request): Json<DetectRequest>,
 ) -> ApiResult<Response> {
     if !request.within_limits() {

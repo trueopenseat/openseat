@@ -13,9 +13,9 @@ use openseat_types::api::integrations::{
     Connection, CreateIntegration, Endpoints, Integration, IntegrationKind, Template,
     UpdateIntegration,
 };
-use openseat_types::api::tokens::Needed;
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::IntegrationId;
+use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
 
@@ -92,8 +92,7 @@ pub async fn by_name(app: &App, name: &str) -> ApiResult<model::Integration> {
 }
 
 pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
-    let admin = caller.require_admin().is_ok();
+    let admin = caller.holds(Perm::ServerIntegrationsManage);
     let mut out = Vec::new();
     for i in app.store.list_integrations().await? {
         let count = if admin {
@@ -111,9 +110,8 @@ pub async fn get(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
     let i = by_name(&app, &name).await?;
-    let count = if caller.require_admin().is_ok() {
+    let count = if caller.holds(Perm::ServerIntegrationsManage) {
         Some(app.store.count_connections(i.id).await?)
     } else {
         None
@@ -255,7 +253,6 @@ pub async fn create(
     caller: Caller,
     Json(body): Json<CreateIntegration>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let now = app.now();
     let mut row = checked_new(&app, &body, now).await?;
     app.integrations
@@ -347,7 +344,6 @@ pub(super) async fn update_expecting(
     body: &UpdateIntegration,
     expect: Option<(IntegrationId, i64)>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let mut row = by_name(app, name).await?;
     refuse_if_changed(&row, expect)?;
     check_update(app, body)?;
@@ -402,7 +398,6 @@ pub(super) async fn delete_expecting(
     name: &str,
     expect: Option<(IntegrationId, i64)>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let row = by_name(app, name).await?;
     refuse_if_changed(&row, expect)?;
     let removed = app.integrations.remove(&row).await?;
@@ -418,7 +413,6 @@ pub(super) async fn delete_expecting(
 }
 
 pub async fn my_connections(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
     let mut out = Vec::new();
     for c in app.store.list_connections_of_user(caller.user_id()).await? {
         if let Some(i) = app.store.integration(c.integration_id).await? {
@@ -462,7 +456,6 @@ pub async fn disconnect_mine(
     caller: Caller,
     Path(integration): Path<String>,
 ) -> ApiResult<Response> {
-    caller.p.require(Needed::Deploy, None)?;
     disconnect(&app, &caller, caller.p.user.clone(), &integration).await
 }
 
@@ -471,7 +464,6 @@ pub async fn disconnect_user(
     caller: Caller,
     Path((user, integration)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let user = app
         .store
         .user_by_name(&user)

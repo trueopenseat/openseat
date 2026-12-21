@@ -11,8 +11,8 @@ use openseat_hub::startup;
 use openseat_hub::state::App;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::{
-    Method, Route, admin, backends, content_types, groups, identities, images, nodes, rebuilds,
-    users,
+    Method, Route, admin, backends, content_types, groups, hub_socket, identities, images,
+    integrations, interpreters, nodes, rebuilds, tokens, users,
 };
 use openseat_types::config::HubConfig;
 use std::net::IpAddr;
@@ -322,11 +322,17 @@ async fn token_with(fixture: &Fixture, token: &str, scopes: &[&str]) -> String {
     made.json()["value"].as_str().unwrap().to_owned()
 }
 
-/// What a refused request must leave as it was: the accounts, the groups
-/// and the space `sales`.
+/// What a refused request must leave as it was: the accounts, the groups,
+/// the integrations and the space `sales` with its attachments.
 async fn snapshot(fixture: &Fixture) -> Vec<serde_json::Value> {
     let mut seen = Vec::new();
-    for path in ["/api/v1/users", "/api/v1/groups", "/api/v1/spaces/sales"] {
+    for path in [
+        "/api/v1/users",
+        "/api/v1/groups",
+        "/api/v1/integrations",
+        "/api/v1/spaces/sales",
+        "/api/v1/spaces/sales/integrations",
+    ] {
         let answer = send(
             fixture,
             "GET",
@@ -350,8 +356,15 @@ async fn all_refuse(fixture: &Fixture, token: &str, routes: &[Route]) {
         if route.if_match {
             headers.push(("if-match", "1"));
         }
+        // A row checked in its handler, not before it, is reached only by a
+        // body that parses: attaching needs the state it attaches as, approving the state it approves.
         let body = if route.method == Method::Get {
             Body::empty()
+        } else if route.path.ends_with("/integrations/{integration}") && route.method == Method::Put
+        {
+            Body::from(r#"{"as":"service"}"#)
+        } else if route.path.ends_with("/owner-approval") {
+            Body::from(r#"{"state":"a state"}"#)
         } else {
             Body::from("{}")
         };
@@ -444,5 +457,44 @@ async fn every_row_of_the_servers_routes_refuses_a_credential_without_its_need()
     let before = snapshot(&n.fixture).await;
     all_refuse(&n.fixture, &n.admin_read, SERVER_ROUTES).await;
     all_refuse(&n.fixture, &n.olga_other, SERVER_ACCOUNT_ROUTES).await;
+    assert_eq!(snapshot(&n.fixture).await, before);
+}
+
+/// The routes of the account's group (Task D5) that need a server
+/// permission.
+const ACCOUNT_SERVER_ROUTES: &[Route] = &[
+    integrations::CREATE,
+    integrations::UPDATE,
+    integrations::DELETE,
+    integrations::DISCONNECT_USER,
+];
+
+/// The routes of the account's group that need an account permission, a
+/// permission in the space `sales`, or the owner of it.
+const ACCOUNT_PERSON_ROUTES: &[Route] = &[
+    tokens::LIST,
+    tokens::CREATE,
+    tokens::DELETE,
+    integrations::LIST,
+    integrations::GET,
+    integrations::MY_CONNECTIONS,
+    integrations::DISCONNECT_MINE,
+    interpreters::LIST,
+    content_types::LIST,
+    content_types::DETECT,
+    hub_socket::MY_GRANTS,
+    hub_socket::WITHDRAW_GRANT,
+    hub_socket::LIST_ATTACHMENTS,
+    hub_socket::ATTACH,
+    hub_socket::DETACH,
+    hub_socket::APPROVE,
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_row_of_the_accounts_routes_refuses_a_credential_without_its_need() {
+    let n = narrow().await;
+    let before = snapshot(&n.fixture).await;
+    all_refuse(&n.fixture, &n.admin_read, ACCOUNT_SERVER_ROUTES).await;
+    all_refuse(&n.fixture, &n.olga_other, ACCOUNT_PERSON_ROUTES).await;
     assert_eq!(snapshot(&n.fixture).await, before);
 }
