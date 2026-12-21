@@ -179,6 +179,11 @@ fn run_within(program: &Path, args: &[&str], limit: Duration) -> Result<String, 
             Err(e) => return Err(format!("{shown} cannot be waited for: {}", e.kind())),
         }
     };
+    // Whatever the program started and left behind may hold its output open;
+    // the group is ended so that the read finishes.
+    if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
     let text = reader.join().unwrap_or_default();
     if text.len() as u64 > PROBE_OUTPUT_MAX {
         return Err(format!("{shown} says too much"));
@@ -259,6 +264,21 @@ pub(crate) mod tests {
         script(&here, "pwd; env | wc -l");
         let said = run_within(&here, &[], Duration::from_secs(10)).unwrap();
         assert!(said.starts_with("/\n"), "{said}");
+    }
+
+    #[test]
+    fn a_program_that_leaves_a_sleeper_holding_its_output_does_not_hold_the_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let forks = tmp.path().join("forks");
+        script(&forks, "sleep 30 &\necho done");
+        let started = Instant::now();
+        let said = run_within(&forks, &[], Duration::from_secs(5)).unwrap();
+        assert_eq!(said, "done\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

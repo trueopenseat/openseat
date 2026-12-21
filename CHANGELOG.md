@@ -121,8 +121,9 @@ See the status and the known limitations in the [README](./README.md).
   and its version) when it is known. It is information: a Python or R
   environment keeps its key and its record, is never judged on it and is not
   built again. Only a kind whose key covers the C library, which a later
-  piece adds for Rust, counts a change of it. A definition can read `ctx.platform.rust`, the list of the listed Rust
-  toolchains' versions; it is named among the unstable parts.
+  piece adds for Rust, counts a change of it. A definition can read `ctx.platform.rust`, the
+  list of the listed Rust toolchains' versions; it is named among the
+  unstable parts.
 
 ### Dashboard: the Kubernetes views
 
