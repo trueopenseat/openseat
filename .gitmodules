@@ -1,0 +1,3 @@
+[submodule "site/themes/site-theme"]
+	path = site/themes/site-theme
+	url = https://github.com/trueopenseat/site-theme

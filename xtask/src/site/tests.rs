@@ -1,7 +1,8 @@
 use super::links::PageMap;
 use super::markdown::*;
 use super::nav::{check_placement, read_nav};
-use super::{Options, gather};
+use super::{Options, gather, list_docs};
+use super::{contrast, pages};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +38,7 @@ fn options(repo: &Path, version: &str) -> Options {
         commit: "abc123".to_owned(),
         date: "2026-12-21".to_owned(),
         site_root: None,
+        changelog_budget: 1 << 20,
     }
 }
 
@@ -139,8 +141,8 @@ fn a_placed_file_that_does_not_exist_fails_with_its_path() {
 #[test]
 fn the_nav_is_read_in_full_and_a_bad_one_names_its_problem() {
     let nav = read_nav(&fixture_nav()).unwrap();
-    assert_eq!(nav.sections.len(), 2);
-    assert_eq!(nav.sections[0].pages.len(), 2);
+    assert_eq!(nav.sections.len(), 3);
+    assert_eq!(nav.sections[0].pages.len(), 3);
     let err =
         read_nav("[[section]]\nid = \"x\"\ntitle = \"X\"\npages = [{ special = \"nope\" }]\n")
             .unwrap_err();
@@ -378,6 +380,7 @@ fn the_fixture_gathers_into_pages_with_front_matter() {
     assert!(a.contains("# a comment, not a heading\n"));
     assert!(!a.contains("# a comment, not a heading {#"));
     assert!(a.contains("[the second part](@/start/b.md#second)"));
+    assert!(a.contains("edit_url"));
     assert!(a.contains("[here](#local)"));
     assert!(a.contains("(https://example.test/acme/product/blob/abc123/packaging/README.md)"));
     assert!(a.contains("[still works](@/start/a.md)"));
@@ -390,7 +393,7 @@ fn the_fixture_gathers_into_pages_with_front_matter() {
     assert!(b.contains("[generated page](@/reference/gen.md)"));
 
     let generated_page = read("reference/gen.md");
-    assert!(generated_page.contains("generated = true"));
+    assert!(generated_page.contains("generated = \"This page is generated from the code."));
     assert!(!generated_page.contains("edit_url"));
     assert!(!generated_page.contains("aliases"));
 
@@ -418,10 +421,12 @@ fn every_problem_is_reported_and_nothing_is_written() {
     .unwrap();
     std::fs::write(repo.join("docs/b.md"), "# B\n\n[z](#missing)\n").unwrap();
     let err = gather(&options(&repo, "dev")).unwrap_err();
-    assert_eq!(err.len(), 3, "{err:?}");
+    // The README's link to the changed a.md is the fourth.
+    assert_eq!(err.len(), 4, "{err:?}");
     assert!(
-        err.iter()
-            .all(|p| p.starts_with("docs/a.md:3:") || p.starts_with("docs/b.md:3:")),
+        err.iter().all(|p| p.starts_with("docs/a.md:3:")
+            || p.starts_with("docs/b.md:3:")
+            || p.starts_with("README.md:3:")),
         "{err:?}"
     );
     assert!(!repo.join("site/content").exists());
@@ -437,5 +442,521 @@ fn a_placement_problem_does_not_hide_the_others() {
     assert_eq!(err.len(), 3, "{err:?}");
     assert!(err.contains(&"docs/extra.md is not placed in site/nav.toml".to_owned()));
     assert!(err.iter().any(|p| p.starts_with("docs/b.md:3:")));
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn the_fixture_has_its_readme_changelog_security_and_hub_toml_pages() {
+    let repo = copy_fixture("specials");
+    let mut o = options(&repo, "dev");
+    o.site_root = Some("https://docs.example.test/".to_owned());
+    gather(&o).unwrap();
+    let read = |p: &str| std::fs::read_to_string(repo.join("site/content").join(p)).unwrap();
+
+    // The landing page: the lead, the Status section, the newest entries.
+    let home = read("_index.md");
+    assert!(home.contains("title = \"Product\""), "{home}");
+    assert!(home.contains("sort_by = \"weight\""));
+    assert!(home.contains(
+        "newest = [{ title = \"One\", path = \"@/project/changelog/unreleased.md#one\" }, { title = \"Two\", path = \"@/project/changelog/unreleased.md#two\" }]"
+    ), "{home}");
+    assert!(home.contains("A product, which is the lead. It has [a doc](@/start/a.md#local)."));
+    assert!(home.contains("## Status {#status}"));
+    // A README anchor goes to the page that holds it; a link to the title
+    // of a page goes to the page.
+    assert!(
+        home.contains("[limits](@/start/known-limitations.md)"),
+        "{home}"
+    );
+    assert!(home.contains("[the security page](@/project/security.md)"));
+    assert!(!home.contains("Known limitations\n"));
+
+    // A README section is a page; its sub-headings move up one level.
+    let known = read("start/known-limitations.md");
+    assert!(
+        known.starts_with("+++\ntitle = \"Known limitations\"\nweight = 30\n"),
+        "{known}"
+    );
+    assert!(known.contains("nav_title = \"Limits\""));
+    assert!(known.contains("source = \"README.md\""));
+    assert!(known.contains("edit_url = \"https://example.test/acme/product/edit/main/README.md\""));
+    assert!(known.contains("[status](@/_index.md#status)"), "{known}");
+    assert!(known.contains("[the README](@/_index.md)"));
+    assert!(known.contains("\n## Details {#details}\n"), "{known}");
+    assert!(known.contains("[the changelog](@/project/changelog/unreleased.md#one)"));
+    assert!(known.contains("# not a heading\n"));
+    assert!(!known.contains("not a heading {#"));
+
+    // The changelog: a section, a page for each version, no edit link.
+    let section = read("project/changelog/_index.md");
+    assert!(section.contains("title = \"Changelog\""));
+    assert!(section.contains("Versions follow semantic versioning."));
+    let page = read("project/changelog/unreleased.md");
+    assert!(page.contains("title = \"Unreleased\""), "{page}");
+    assert!(page.contains("generated = \"This page is made from CHANGELOG.md"));
+    assert!(!page.contains("edit_url"));
+    assert!(page.contains("## One {#one}"));
+    assert!(page.contains("[the README](@/_index.md#status)"));
+    assert!(read("project/changelog/0-1-0.md").contains("## Older {#older}"));
+
+    // Security and the example configuration.
+    let security = read("project/security.md");
+    assert!(security.contains("title = \"Security\""));
+    assert!(security.contains("source = \"SECURITY.md\""));
+    assert!(security.contains("edit_url"));
+    let hub = read("reference/hub-toml.md");
+    assert!(hub.contains("title = \"hub.toml by table\""));
+    assert!(
+        hub.contains("generated = \"This page is made from crates/openseat-types/hub.example.toml")
+    );
+    assert!(!hub.contains("edit_url"));
+    assert!(hub.contains("## `[server]` {#server}\n\n```toml\n[server]\nhub_host = "));
+    assert!(hub.contains("## `[database]` {#database}"));
+
+    let build = std::fs::read_to_string(repo.join("site/data/build.toml")).unwrap();
+    assert!(
+        build.ends_with("site_root = \"https://docs.example.test/\"\n"),
+        "{build}"
+    );
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn a_readme_section_that_is_not_there_is_a_problem() {
+    let repo = copy_fixture("noreadme");
+    std::fs::write(
+        repo.join("README.md"),
+        "# Product\n\nLead.\n\n## Status\n\nx\n",
+    )
+    .unwrap();
+    let err = gather(&options(&repo, "dev")).unwrap_err();
+    assert!(
+        err.contains(&"site/nav.toml: README.md has no section `## Known limitations`".to_owned()),
+        "{err:?}"
+    );
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn a_problem_in_a_readme_section_names_the_line_of_the_readme() {
+    let repo = copy_fixture("readmeline");
+    let readme = std::fs::read_to_string(repo.join("README.md"))
+        .unwrap()
+        .replace("- A limit,", "- A limit, see [it](./docs/gone.md),");
+    std::fs::write(repo.join("README.md"), &readme).unwrap();
+    let line = readme.lines().position(|l| l.contains("gone.md")).unwrap() + 1;
+    let err = gather(&options(&repo, "dev")).unwrap_err();
+    assert_eq!(
+        err,
+        [format!(
+            "README.md:{line}: the link ./docs/gone.md names the file docs/gone.md, which does not exist"
+        )]
+    );
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn the_readme_is_split_by_its_sections() {
+    let text = std::fs::read_to_string(Path::new(FIXTURE).join("README.md")).unwrap();
+    let r = pages::readme(&text);
+    assert_eq!(
+        r.lead,
+        "A product, which is the lead. It has [a doc](./docs/a.md#local)."
+    );
+    let names: Vec<&str> = r.sections.iter().map(|(h, _)| h.as_str()).collect();
+    assert_eq!(names, ["Status", "Known limitations"]);
+    assert!(r.sections[0].1.starts_with("Early."));
+    // A `## ` line in a fenced block does not start a section.
+    let fenced = pages::readme("# T\n\nLead.\n\n## A\n\n```\n## not\n```\n\n## B\n\nb\n");
+    assert_eq!(fenced.sections.len(), 2);
+    assert!(fenced.sections[0].1.contains("## not"));
+    // The line of a section's text, counted from 0.
+    let p = pages::sections(&text);
+    assert_eq!(
+        text.lines().nth(p[1].line).unwrap(),
+        "Not much works yet. Back to the [status](#status), or to [the README](./README.md)."
+    );
+}
+
+#[test]
+fn the_changelog_has_one_page_per_version_and_its_newest_entries() {
+    let md = "# Changelog\n\n## Unreleased\n\nIntro.\n\n### B\n\n- x\n\n### C\n\n- y\n\n## 0.1.0\n\n### A\n";
+    let pages = pages::changelog(md);
+    let slugs: Vec<&str> = pages.iter().map(|p| p.slug.as_str()).collect();
+    assert_eq!(slugs, ["unreleased", "0-1-0"]);
+    assert_eq!(pages[1].version, "0.1.0");
+    assert!(pages[0].body.starts_with("Intro."));
+    assert_eq!(
+        pages::newest(md, 2),
+        [
+            ("B".to_owned(), "b".to_owned()),
+            ("C".to_owned(), "c".to_owned())
+        ]
+    );
+    assert_eq!(pages::newest(md, 1).len(), 1);
+    assert_eq!(pages::newest(md, 9).len(), 2, "only the first section");
+}
+
+#[test]
+fn the_example_configuration_is_split_by_table() {
+    let example = "[server]\na = 1\n#   [database]\n#   kind = \"postgres\"\n[[auth.providers]]\n# [[auth.providers]]\n# [\"<a name>\"]. A page\n# [integrations] does not count here.\n";
+    let md = pages::hub_toml(example);
+    let headings: Vec<&str> = md.lines().filter(|l| l.starts_with("## ")).collect();
+    assert_eq!(
+        headings,
+        [
+            "## `[server]`",
+            "## `[database]`",
+            "## `[[auth.providers]]`"
+        ]
+    );
+    // A repeated table joins its first section; prose with a bracket does not start one.
+    assert!(md.contains(
+        "```toml\n[[auth.providers]]\n\n# [[auth.providers]]\n# [\"<a name>\"]. A page\n# [integrations] does not count here.\n```"
+    ), "{md}");
+    assert!(md.contains("```toml\n[server]\na = 1\n```"));
+    assert!(md.contains("```toml\n#   [database]\n#   kind = \"postgres\"\n```"));
+}
+
+const THEME_TOKENS: &str = include_str!("../../fixtures/site/tokens.css");
+
+#[test]
+fn a_weak_accent_is_refused() {
+    let t = contrast::tokens(THEME_TOKENS).unwrap();
+    let hex = |s: &str| contrast::hex(s).unwrap();
+    let err = contrast::check_accent(&t, hex("#6fbf9f"), hex("#5fd0a5")).unwrap_err();
+    assert!(
+        err.iter()
+            .any(|p| p.starts_with("accent_light #6fbf9f on bg #fbfaf7 is 2.09:1")),
+        "{err:?}"
+    );
+    assert!(err.iter().all(|p| p.contains("accent_light")), "{err:?}");
+    // The theme's own accents pass, and so do their ratios.
+    contrast::check_accent(&t, hex("#0b6e4f"), hex("#5fd0a5")).unwrap();
+    // A dark accent that is too dark, and a text on it that is too weak.
+    let err = contrast::check_accent(&t, hex("#0b6e4f"), hex("#2a6b52")).unwrap_err();
+    assert!(err.iter().any(|p| p.starts_with("accent_dark")), "{err:?}");
+    assert!(err.iter().any(|p| p.starts_with("on-accent")), "{err:?}");
+}
+
+#[test]
+fn the_ratio_is_wcags() {
+    assert!((contrast::ratio([0, 0, 0], [255, 255, 255]) - 21.0).abs() < 1e-9);
+    assert!((contrast::ratio([255, 255, 255], [255, 255, 255]) - 1.0).abs() < 1e-9);
+    let t = contrast::tokens(THEME_TOKENS).unwrap();
+    // The lowest pair the plan names: the accent on the surface, light.
+    let r = contrast::ratio(t.light["accent"], t.light["surface"]);
+    assert!((r - 6.0).abs() < 1.0, "{r}");
+    assert_eq!(contrast::hex("#0B6E4F"), Some([11, 110, 79]));
+    assert_eq!(contrast::hex("0b6e4f"), None);
+    assert_eq!(contrast::hex("#0b6e4"), None);
+}
+
+#[test]
+fn the_accent_is_checked_and_written_when_it_is_set() {
+    let repo = copy_fixture("accent");
+    let config = |light: &str| {
+        format!("title = \"T\"\n\n[extra]\naccent_light = \"{light}\"\naccent_dark = \"#5fd0a5\"\n")
+    };
+    // No submodule: refused, with what to do.
+    std::fs::write(repo.join("site/config.toml"), config("#0b6e4f")).unwrap();
+    let err = gather(&options(&repo, "dev")).unwrap_err();
+    assert_eq!(
+        err,
+        [
+            "site/themes/site-theme is empty. Run: git submodule update --init site/themes/site-theme"
+        ]
+    );
+    // With the theme's tokens: a weak colour is refused, a good one is written.
+    std::fs::create_dir_all(repo.join("site/themes/site-theme/static")).unwrap();
+    std::fs::write(
+        repo.join("site/themes/site-theme/static/tokens.css"),
+        THEME_TOKENS,
+    )
+    .unwrap();
+    std::fs::write(repo.join("site/config.toml"), config("#6fbf9f")).unwrap();
+    let err = gather(&options(&repo, "dev")).unwrap_err();
+    assert!(err[0].starts_with("accent_light #6fbf9f on bg"), "{err:?}");
+    assert!(!repo.join("site/static/accent.css").exists());
+    std::fs::write(repo.join("site/config.toml"), config("#0a6a4c")).unwrap();
+    gather(&options(&repo, "dev")).unwrap();
+    let css = std::fs::read_to_string(repo.join("site/static/accent.css")).unwrap();
+    assert!(
+        css.contains(":root{--os-accent:#0a6a4c;--os-link:#0a6a4c;--os-focus:#0a6a4c;}"),
+        "{css}"
+    );
+    assert!(css.contains(":root[data-theme=\"dark\"]{--os-accent:#5fd0a5;"));
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn a_shortcode_needs_literal_arguments() {
+    let esc = |s: &str| escape_shortcodes(s).unwrap();
+    for same in [
+        "{{ foo(a=x.y) }}",
+        "{{ foo(a=1, b=x) }}",
+        "{% bar(a=b) %}",
+        "{{ f(a=[1, x]) }}",
+    ] {
+        assert_eq!(esc(same), same);
+    }
+    for (text, escaped) in [
+        (
+            "{{ f(a=\"x\", b=1, c=-2.5, d=true) }}",
+            "{{/* f(a=\"x\", b=1, c=-2.5, d=true) */}}",
+        ),
+        (
+            "{{ f(a=[1, \"b\"], c='d') }}",
+            "{{/* f(a=[1, \"b\"], c='d') */}}",
+        ),
+        ("{{ f(a=[]) }}", "{{/* f(a=[]) */}}"),
+    ] {
+        assert_eq!(esc(text), escaped);
+    }
+}
+
+#[test]
+fn a_definition_must_start_a_paragraph() {
+    let map = map_with(Path::new("."));
+    // Inside a paragraph, `[x]: ./b.md` is text; it is not a definition.
+    let kept = "A line.\n[x]: ./nope.md\n";
+    let out = map.rewrite(kept, Path::new("docs/a.md"), &outside).unwrap();
+    assert_eq!(out, kept);
+    // At the start of a paragraph it is one, and its link is rewritten.
+    let out = map
+        .rewrite(
+            "A line.\n\n[x]: ./b.md#first\n",
+            Path::new("docs/a.md"),
+            &outside,
+        )
+        .unwrap();
+    assert_eq!(out, "A line.\n\n[x]: @/start/b.md#first\n");
+}
+
+#[test]
+fn every_document_of_the_repository_is_placed() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let nav = read_nav(&std::fs::read_to_string(repo.join("site/nav.toml")).unwrap()).unwrap();
+    let docs = list_docs(repo).unwrap();
+    assert!(docs.len() >= 37, "{} documents", docs.len());
+    check_placement(&nav, &docs).unwrap();
+}
+
+/// The documents of the repository, as the WS1 acceptance reads them: a copy
+/// of the repository's tree, built of links to its files, with `site/nav.toml`
+/// of its own, and no submodule.
+#[cfg(unix)]
+#[test]
+fn the_documents_of_the_repository_gather_with_no_broken_link() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let dir = std::env::temp_dir().join(format!("xtask-site-{}-real", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("site")).unwrap();
+    for e in std::fs::read_dir(repo).unwrap().flatten() {
+        let name = e.file_name();
+        if !matches!(name.to_str(), Some("site" | "target" | ".git")) {
+            std::os::unix::fs::symlink(e.path(), dir.join(&name)).unwrap();
+        }
+    }
+    std::fs::copy(repo.join("site/nav.toml"), dir.join("site/nav.toml")).unwrap();
+    gather(&options(&dir, "dev")).unwrap();
+    let content = dir.join("site/content");
+    let count = |d: &str| std::fs::read_dir(content.join(d)).unwrap().count();
+    // Every document is a page: 37 files, one of them held, one an alias,
+    // and the README, changelog, security and hub.toml pages.
+    assert_eq!(count("start"), 5, "the index and four pages");
+    assert!(content.join("project/changelog/unreleased.md").is_file());
+    assert!(content.join("reference/hub-toml.md").is_file());
+    assert!(!content.join("reference/permissions.md").exists(), "held");
+    let build = std::fs::read_to_string(dir.join("site/data/build.toml")).unwrap();
+    assert!(build.starts_with("version = \"dev\""));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_changelog_version_over_the_budget_is_packed_into_pages() {
+    let repo = copy_fixture("split");
+    let mut o = options(&repo, "dev");
+    // Nothing fits with another group: one page for each.
+    o.changelog_budget = 0;
+    gather(&o).unwrap();
+    let read = |p: &str| std::fs::read_to_string(repo.join("site/content").join(p)).unwrap();
+    let exists = |p: &str| repo.join("site/content").join(p).exists();
+
+    assert!(!exists("project/changelog/unreleased.md"));
+    let index = read("project/changelog/unreleased/_index.md");
+    assert!(index.contains("title = \"Unreleased\""), "{index}");
+    assert!(index.contains("sort_by = \"weight\""));
+    let one = read("project/changelog/unreleased/part-1.md");
+    assert!(one.contains("title = \"Part 1\""), "{one}");
+    assert!(one.contains("description = \"One\""));
+    assert!(one.contains("## One {#one}"), "{one}");
+    assert!(one.contains("generated = \"This page is made from CHANGELOG.md"));
+    assert!(one.contains("[the README](@/_index.md#status)"));
+    assert!(read("project/changelog/unreleased/part-2.md").contains("weight = 20"));
+    assert!(read("project/changelog/0-1-0/part-1.md").contains("description = \"Older\""));
+    let list = read("project/changelog/_index.md");
+    assert!(
+        list.contains("- [Unreleased](@/project/changelog/unreleased/_index.md)"),
+        "{list}"
+    );
+    assert!(list.contains("- [0.1.0](@/project/changelog/0-1-0/_index.md)"));
+
+    // A link to a heading goes to the page that holds it.
+    let known = read("start/known-limitations.md");
+    assert!(
+        known.contains("[the changelog](@/project/changelog/unreleased/part-1.md#one)"),
+        "{known}"
+    );
+    let home = read("_index.md");
+    assert!(
+        home.contains("path = \"@/project/changelog/unreleased/part-1.md#one\""),
+        "{home}"
+    );
+    assert!(
+        home.contains("path = \"@/project/changelog/unreleased/part-2.md#two\""),
+        "{home}"
+    );
+
+    // With room for both groups of "Unreleased", they share a page.
+    std::fs::remove_dir_all(repo.join("site/content")).unwrap();
+    o.changelog_budget = 1_500;
+
+    std::fs::write(
+        repo.join("CHANGELOG.md"),
+        format!(
+            "# Changelog\n\nIntro.\n\n## Unreleased\n\nWords.\n\n### One\n\n{a}\n### Two\n\n{a}\n### Three\n\n{b}\n### Four\n\nEnd.\n",
+            a = "- one\n",
+            b = (0..600).map(|n| format!("- line {n} with some words {}\n", n * 7919 % 1000)).collect::<String>()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("README.md"),
+        "# P\n\nLead.\n\n## Status\n\nx\n\n## Known limitations\n\nnone\n",
+    )
+    .unwrap();
+    gather(&o).unwrap();
+    let p1 = read("project/changelog/unreleased/part-1.md");
+    assert!(
+        p1.contains("## One {#one}") && p1.contains("## Two {#two}"),
+        "{p1}"
+    );
+    assert!(!p1.contains("## Three"));
+    assert!(read("project/changelog/unreleased/part-2.md").contains("## Three {#three}"));
+    assert!(read("project/changelog/unreleased/part-3.md").contains("## Four {#four}"));
+    assert!(
+        read("project/changelog/unreleased/part-1.md").contains("description = \"One to Two\"")
+    );
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+/// A document that links every heading of a changelog by its GitHub id.
+fn links_to_every_heading(changelog: &str) -> String {
+    let mut doc = String::from("# B doc\n\n## First\n\n");
+    for h in headings(changelog) {
+        doc.push_str(&format!("- [{}](../CHANGELOG.md#{})\n", h.id, h.id));
+    }
+    doc.push_str("\n## Second\n\nText.\n");
+    doc
+}
+
+#[test]
+fn every_heading_of_the_changelog_is_linked_by_its_github_id() {
+    for budget in [1 << 20, 0] {
+        let repo = copy_fixture("ids");
+        // Repeated headings: GitHub numbers them across the whole file.
+        let changelog = "# Changelog\n\nIntro.\n\n## Unreleased\n\n### Fixes\n\n#### Detail\n\nx\n\n#### Detail\n\ny\n\n## 0.1.0\n\n### Fixes\n\n#### Detail\n\nz\n";
+        std::fs::write(repo.join("CHANGELOG.md"), changelog).unwrap();
+        std::fs::write(
+            repo.join("README.md"),
+            "# P\n\nLead.\n\n## Status\n\nx\n\n## Known limitations\n\nnone\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("docs/b.md"), links_to_every_heading(changelog)).unwrap();
+        let mut o = options(&repo, "dev");
+        o.changelog_budget = budget;
+        gather(&o).unwrap();
+        let all: Vec<String> = headings(changelog).into_iter().map(|h| h.id).collect();
+        for id in [
+            "changelog",
+            "unreleased",
+            "fixes",
+            "fixes-1",
+            "detail",
+            "detail-1",
+            "detail-2",
+        ] {
+            assert!(all.contains(&id.to_owned()), "{id}");
+        }
+        let read = |p: &str| std::fs::read_to_string(repo.join("site/content").join(p)).unwrap();
+        let pages = if budget == 0 {
+            read("project/changelog/0-1-0/part-1.md")
+        } else {
+            read("project/changelog/0-1-0.md")
+        };
+        // The second version's headings keep their numbers.
+        assert!(pages.contains("## Fixes {#fixes-1}"), "{pages}");
+        assert!(pages.contains("### Detail {#detail-2}"), "{pages}");
+        let b = read("start/b.md");
+        assert!(b.contains("(@/project/changelog/_index.md)"), "{b}");
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+}
+
+/// The repository's tree as links, with a `docs` of its own that holds one
+/// more document, and a `site/nav.toml` that places it.
+#[cfg(unix)]
+fn real_repository_with(name: &str, extra_doc: &str) -> PathBuf {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let dir = std::env::temp_dir().join(format!("xtask-site-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("site")).unwrap();
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    for e in std::fs::read_dir(repo).unwrap().flatten() {
+        let n = e.file_name();
+        if !matches!(n.to_str(), Some("site" | "target" | ".git" | "docs")) {
+            std::os::unix::fs::symlink(e.path(), dir.join(&n)).unwrap();
+        }
+    }
+    for e in std::fs::read_dir(repo.join("docs")).unwrap().flatten() {
+        std::os::unix::fs::symlink(e.path(), dir.join("docs").join(e.file_name())).unwrap();
+    }
+    std::fs::write(dir.join("docs/zz-links.md"), extra_doc).unwrap();
+    let nav = std::fs::read_to_string(repo.join("site/nav.toml"))
+        .unwrap()
+        .replace(
+            "  { readme = \"Known limitations\" },\n",
+            "  { readme = \"Known limitations\" },\n  { doc = \"docs/zz-links.md\" },\n",
+        );
+    std::fs::write(dir.join("site/nav.toml"), nav).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn every_heading_of_the_real_changelog_is_linked_by_its_github_id() {
+    let real =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../CHANGELOG.md"))
+            .unwrap();
+    for budget in [60 * 1024, 0] {
+        let dir = real_repository_with("realids", &links_to_every_heading(&real));
+        let mut o = options(&dir, "dev");
+        o.changelog_budget = budget;
+        gather(&o).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn the_landing_page_has_no_run_of_blank_lines() {
+    let repo = copy_fixture("landing");
+    gather(&options(&repo, "dev")).unwrap();
+    let home = std::fs::read_to_string(repo.join("site/content/_index.md")).unwrap();
+    assert!(!home.contains("\n\n\n"), "{home}");
+    assert!(
+        home.contains("lead. It has [a doc](@/start/a.md#local).\n\n## Status {#status}"),
+        "{home}"
+    );
     std::fs::remove_dir_all(&repo).unwrap();
 }

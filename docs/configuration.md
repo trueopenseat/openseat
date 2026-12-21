@@ -784,7 +784,7 @@ or after `logs`, whichever comes first.
 The Posit Connect extension: Connect's own clients (RStudio and the
 `rsconnect` package, Positron and VS Code with Posit Publisher, and
 `rsconnect-python`) register this Hub as a Connect server. The guide is
-[from-connect.md](./from-connect.md#publishing-with-connect-s-clients).
+[from-connect.md](./from-connect.md#publishing-with-connects-clients).
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |

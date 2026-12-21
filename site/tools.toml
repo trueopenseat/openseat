@@ -1,0 +1,20 @@
+# The tools of the site build, pinned. site/build.sh downloads each `url`,
+# checks `sha256`, and takes `member` out of the archive.
+
+[zola]
+version = "0.22.0"
+url = "https://github.com/getzola/zola/releases/download/v0.22.0/zola-v0.22.0-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "f1d491f8956b94384c27d75cb6b2bf60d3916d1ade9564bcbfe7c03f0258aebf"
+member = "zola"
+
+[pagefind]
+version = "1.6.0"
+url = "https://github.com/Pagefind/pagefind/releases/download/v1.6.0/pagefind-v1.6.0-x86_64-unknown-linux-musl.tar.gz"
+sha256 = "004d40c9a644c995dadc42b8031196c6f17e7a6dacf9a6c15c63286dd6ead5f2"
+member = "pagefind"
+
+[lychee]
+version = "0.24.2"
+url = "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a"
+member = "lychee-x86_64-unknown-linux-gnu/lychee"
