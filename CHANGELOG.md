@@ -110,6 +110,9 @@ See the status and the known limitations in the [README](./README.md).
   glibc version it needs or defines. Nothing uses this yet; it is the first
   piece of Rust application hosting.
 
+- Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
+  socket it must serve on. No running instance is replaced for it.
+
 ### Dashboard: the Kubernetes views
 
 - **Administration, Backends and Status show a `kubernetes` backend:** the

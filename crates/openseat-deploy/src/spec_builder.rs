@@ -237,6 +237,11 @@ impl SpecTemplate for Template {
         sources
             .provided
             .insert("OPENSEAT_INSTANCE".into(), instance.to_string());
+        // The socket is per instance, so it is not in the spec hash.
+        sources.provided.insert(
+            "OPENSEAT_SOCKET".into(),
+            text(&self.layout.instance_socket(instance)),
+        );
         Ok(InstanceSpec {
             instance_id: instance.clone(),
             space_id: self.space_id,
@@ -794,6 +799,10 @@ mod tests {
         assert_eq!(e["OPENSEAT_CONTENT_TYPE"], "fastapi");
         assert_eq!(e["OPENSEAT_VERSION"], "3");
         assert_eq!(e["OPENSEAT_INSTANCE"], instance.to_string());
+        assert_eq!(
+            e["OPENSEAT_SOCKET"],
+            format!("/run/openseat/i/{instance}/s")
+        );
         assert_eq!(e["OPENSEAT_URL"], "https://api.apps.example.com/");
         assert_eq!(e["OPENSEAT_BASE_PATH"], "");
         assert_eq!(e["OPENSEAT_DATA_DIR"], "/data/spaces/s/data");
@@ -817,6 +826,7 @@ mod tests {
             "OPENSEAT_CONTENT_TYPE",
             "OPENSEAT_VERSION",
             "OPENSEAT_INSTANCE",
+            "OPENSEAT_SOCKET",
             "OPENSEAT_URL",
             "OPENSEAT_BASE_PATH",
             "OPENSEAT_DATA_DIR",
@@ -828,6 +838,52 @@ mod tests {
                 .map(String::as_str)
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
+        );
+    }
+
+    #[test]
+    fn the_socket_variable_is_set_per_instance_and_moves_no_spec_hash() {
+        // The hash below was computed on main before this task (G-6).
+        let mut fixed = inputs(fastapi_plan());
+        fixed.space_id = serde_json::from_str(r#""00000000-0000-7000-8000-000000000001""#).unwrap();
+        fixed.version_id =
+            serde_json::from_str(r#""00000000-0000-7000-8000-000000000002""#).unwrap();
+        let spec = build(fixed, &config(), &layout()).unwrap();
+        assert_eq!(
+            spec.spec_hash,
+            "ac2cf747de8be70738f9181d46138776b1a75e614abf1f80d622103e9372e748"
+        );
+        let one = InstanceId::new();
+        let two = InstanceId::new();
+        let first = spec.template.instance_spec(&one).unwrap();
+        let second = spec.template.instance_spec(&two).unwrap();
+        assert_eq!(
+            first.env["OPENSEAT_SOCKET"],
+            format!("/run/openseat/i/{one}/s")
+        );
+        assert_eq!(
+            second.env["OPENSEAT_SOCKET"],
+            format!("/run/openseat/i/{two}/s")
+        );
+        // A launch variable of that name is reserved, by the prefix.
+        let mut reserved = inputs(fastapi_plan());
+        reserved
+            .settings
+            .launch
+            .env
+            .insert("OPENSEAT_SOCKET".into(), "x".into());
+        assert_eq!(
+            build(reserved, &config(), &layout()).unwrap_err().code,
+            ErrorCode::SettingsReservedName
+        );
+        // The plan's own variable cannot replace it.
+        let mut plan = fastapi_plan();
+        plan.launch.env = env(&[("OPENSEAT_SOCKET", "/evil")]);
+        let spec = build(inputs(plan), &config(), &layout()).unwrap();
+        let made = spec.template.instance_spec(&one).unwrap();
+        assert_eq!(
+            made.env["OPENSEAT_SOCKET"],
+            format!("/run/openseat/i/{one}/s")
         );
     }
 
