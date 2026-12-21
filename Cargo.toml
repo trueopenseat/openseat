@@ -17,6 +17,8 @@ openseat-secrets = { path = "crates/openseat-secrets" }
 openseat-telemetry = { path = "crates/openseat-telemetry" }
 openseat-content = { path = "crates/openseat-content" }
 openseat-exec = { path = "crates/openseat-exec" }
+# The ELF reader of `openseat-exec` (RS1): headers only, never the file run.
+object = { version = "0.37", default-features = false, features = ["read_core", "elf", "std"] }
 openseat-helper = { path = "crates/openseat-helper" }
 openseat-shim = { path = "crates/openseat-shim" }
 openseat-agent = { path = "crates/openseat-agent" }
