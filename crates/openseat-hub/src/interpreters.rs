@@ -2,6 +2,7 @@
 //! installations of the host and prints them as configuration to paste.
 //! The Hub never scans at start: the operator decides what is listed.
 
+use openseat_exec::env::toolchain;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -113,10 +114,58 @@ fn quoted(text: &str) -> String {
     toml::Value::String(text.to_owned()).to_string()
 }
 
+/// The Rust toolchains of a rustup home: for each
+/// `toolchains/<name>/bin/cargo` with `rustc` beside it that
+/// [`toolchain::probe`] accepts, one entry. Its version is the release
+/// (`1.97.0`), or `beta` or `nightly-YYYY-MM-DD` for a toolchain of that
+/// channel. One per version, sorted by version.
+pub fn rust_toolchains_in(rustup_home: &Path) -> Vec<Found> {
+    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir(rustup_home.join("toolchains")) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for dir in dirs {
+        let cargo = dir.join("bin/cargo");
+        if !cargo.is_file() || !dir.join("bin/rustc").is_file() {
+            continue;
+        }
+        let Ok(probed) = toolchain::probe(&cargo) else {
+            continue;
+        };
+        let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let version = channel_version(name).unwrap_or(probed.release);
+        found.entry(version).or_insert(cargo);
+    }
+    found
+        .into_iter()
+        .map(|(version, path)| Found { version, path })
+        .collect()
+}
+
+/// `beta` for `beta-x86_64-unknown-linux-gnu`, and `nightly-2026-11-01` for
+/// `nightly-2026-11-01-x86_64-unknown-linux-gnu`.
+fn channel_version(name: &str) -> Option<String> {
+    if name == "beta" || name.starts_with("beta-") {
+        return Some("beta".to_owned());
+    }
+    let date = name.strip_prefix("nightly-")?;
+    let date = date.get(..10)?;
+    let shaped = date.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        _ => b.is_ascii_digit(),
+    });
+    shaped.then(|| format!("nightly-{date}"))
+}
+
 /// The `[[interpreters.*]]` tables for what was found.
-pub fn to_toml(python: &[Found], r: &[Found]) -> String {
+pub fn to_toml(python: &[Found], r: &[Found], rust: &[Found]) -> String {
     let mut out = String::new();
-    for (kind, list) in [("python", python), ("r", r)] {
+    for (kind, list) in [("python", python), ("r", r), ("rust", rust)] {
+        if kind == "rust" && rust.iter().any(|f| in_a_home(&f.path)) {
+            out.push_str(RUST_HOME_NOTE);
+        }
         for found in list {
             out.push_str(&format!(
                 "[[interpreters.{kind}]]\nversion = {}\npath = {}\n\n",
@@ -128,10 +177,19 @@ pub fn to_toml(python: &[Found], r: &[Found]) -> String {
     out
 }
 
+/// Printed before the Rust entries when one lies under a home directory.
+const RUST_HOME_NOTE: &str =
+    "# A build unit cannot read a home directory; copy the toolchain to /opt and name it there.\n";
+
+fn in_a_home(path: &Path) -> bool {
+    path.starts_with("/home") || path.starts_with("/root")
+}
+
 /// What the command prints.
 pub fn run_command() -> String {
     let (python, r) = detect_in(&search_dirs());
-    if python.is_empty() && r.is_empty() {
+    let rust = rust_toolchains_in(&rustup_home());
+    if python.is_empty() && r.is_empty() && rust.is_empty() {
         return "# No Python or R interpreter was found on the PATH or in the usual places.\n\
                 # Install one, then list it in hub.toml:\n\
                 #\n\
@@ -142,12 +200,22 @@ pub fn run_command() -> String {
     }
     let mut out = format!(
         "# Paste into hub.toml, and remove what publishers should not use.\n\n{}",
-        to_toml(&python, &r)
+        to_toml(&python, &r, &rust)
     );
     if !r.is_empty() {
         out.push_str(R_REPOSITORY_NOTE);
     }
     out
+}
+
+/// `$RUSTUP_HOME`, else `$HOME/.rustup`.
+fn rustup_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("RUSTUP_HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(home);
+    }
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".rustup"))
+        .unwrap_or_default()
 }
 
 /// Printed when R is found: R content also needs a repository, and that
@@ -363,7 +431,7 @@ mod tests {
         let text = format!(
             "[server]\nhub_host = \"hub.example.com\"\n[content]\nmode = \"subdomain\"\n\
              domain = \"apps.example.com\"\n{}",
-            to_toml(&python, &r)
+            to_toml(&python, &r, &[])
         );
         let config = openseat_types::config::HubConfig::parse(&text).unwrap();
         assert_eq!(config.interpreters.python[0].version, "3.13.1");
@@ -372,6 +440,77 @@ mod tests {
             PathBuf::from("/opt/py \"x\"/bin/python3")
         );
         assert_eq!(config.interpreters.r[0].path, PathBuf::from("/usr/bin/R"));
+    }
+
+    #[test]
+    fn rust_toolchains_under_a_rustup_home_are_printed_by_their_own_cargo() {
+        let home = tempfile::tempdir().unwrap();
+        let fake = |name: &str, release: &str| {
+            let bin = home.path().join("toolchains").join(name).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            script(
+                &bin,
+                "cargo",
+                &format!("echo 'cargo {release} (abc 2026-10-01)'"),
+            );
+            script(
+                &bin,
+                "rustc",
+                &format!(
+                    "printf 'rustc {release}\\ncommit-hash: abc123def\\nhost: x86_64-unknown-linux-gnu\\nrelease: {release}\\n'"
+                ),
+            );
+        };
+        fake("1.97.0-x86_64-unknown-linux-gnu", "1.97.0");
+        fake(
+            "nightly-2026-11-01-x86_64-unknown-linux-gnu",
+            "1.99.0-nightly",
+        );
+        // A second toolchain of the same release is listed once.
+        fake("stable-x86_64-unknown-linux-gnu", "1.97.0");
+        // The proxies: one program under many names.
+        let proxy = home.path().join("bin");
+        std::fs::create_dir_all(&proxy).unwrap();
+        script(&proxy, "rustup", "echo proxy");
+        for name in ["cargo", "rustc"] {
+            std::fs::hard_link(proxy.join("rustup"), proxy.join(name)).unwrap();
+        }
+        // A toolchain directory whose proxy is linked in.
+        let bad = home.path().join("toolchains/broken/bin");
+        std::fs::create_dir_all(&bad).unwrap();
+        for name in ["cargo", "rustc"] {
+            std::fs::hard_link(proxy.join("rustup"), bad.join(name)).unwrap();
+        }
+        let found = rust_toolchains_in(home.path());
+        let versions: Vec<&str> = found.iter().map(|f| f.version.as_str()).collect();
+        assert_eq!(versions, ["1.97.0", "nightly-2026-11-01"]);
+        assert!(found[0].path.ends_with("bin/cargo"));
+        assert!(
+            found[1].path.starts_with(
+                home.path()
+                    .join("toolchains/nightly-2026-11-01-x86_64-unknown-linux-gnu")
+            )
+        );
+        assert!(rust_toolchains_in(&home.path().join("absent")).is_empty());
+
+        let text = format!(
+            "[server]\nhub_host = \"hub.example.com\"\n[content]\nmode = \"subdomain\"\n\
+             domain = \"apps.example.com\"\n{}",
+            to_toml(&[], &[], &found)
+        );
+        let config = openseat_types::config::HubConfig::parse(&text).unwrap();
+        assert_eq!(config.interpreters.rust.len(), 2);
+        assert_eq!(config.interpreters.rust[1].version, "nightly-2026-11-01");
+        assert!(!text.contains("copy the toolchain"));
+
+        // A path under a home directory carries the note.
+        let in_home = [Found {
+            version: "1.97.0".into(),
+            path: "/home/build/.rustup/toolchains/x/bin/cargo".into(),
+        }];
+        let text = to_toml(&[], &[], &in_home);
+        assert!(text.starts_with(RUST_HOME_NOTE), "{text}");
+        assert!(text.contains("[[interpreters.rust]]"));
     }
 
     #[test]

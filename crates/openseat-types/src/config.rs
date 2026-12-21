@@ -4016,10 +4016,10 @@ impl HubConfig {
             .filter(|b| !b.kind.is_test())
             .all(|b| in_images(&b))
             && self.backends.iter().any(|b| in_images(&b));
-        if i.python.is_empty() && i.r.is_empty() && !only_images {
+        if i.python.is_empty() && i.r.is_empty() && i.rust.is_empty() && !only_images {
             return Err(fail(
                 "interpreters",
-                "at least one interpreter is required; add an [[interpreters.python]] or [[interpreters.r]] entry with `version` and `path` (`openseat-hub detect-interpreters` prints a starting list)",
+                "at least one interpreter is required; add an [[interpreters.python]], [[interpreters.r]] or [[interpreters.rust]] entry with `version` and `path` (`openseat-hub detect-interpreters` prints a starting list)",
             ));
         }
         for (key, list) in [("interpreters.python", &i.python), ("interpreters.r", &i.r)] {
@@ -6905,6 +6905,12 @@ path = "/usr/bin/python3.12"
         ] {
             refused(&entry(bad, cargo), "interpreters.rust", "version");
         }
+        // One Rust toolchain alone is enough.
+        let none = MINIMAL.split("[[interpreters.python]]").next().unwrap();
+        HubConfig::parse(&format!(
+            "{none}[[interpreters.rust]]\nversion = \"1.97.0\"\npath = \"{cargo}\"\n"
+        ))
+        .unwrap();
         for good in ["nightly-2026-11-01", "beta", "1.97"] {
             HubConfig::parse(&entry(good, cargo)).unwrap();
         }

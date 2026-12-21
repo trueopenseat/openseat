@@ -114,6 +114,9 @@ See the status and the known limitations in the [README](./README.md).
   and name the Cargo registry, `repositories.cargo`. `openseat-hub check`
   runs each toolchain and looks for the C linker and the C library. Without
   these keys nothing changes.
+- `openseat-hub detect-interpreters` also lists the Rust toolchains of a
+  rustup home (`$RUSTUP_HOME`, else `$HOME/.rustup`), each by its own
+  `cargo`. A Hub whose only interpreters are Rust toolchains is accepted.
 
 ### Dashboard: the Kubernetes views
 
