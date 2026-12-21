@@ -8,6 +8,7 @@
 //! at any point leaves a directory without a record, which the next build
 //! of the same key removes and replaces.
 
+pub mod elf;
 pub mod interpreters;
 pub mod lock_hosts;
 pub mod python_uv;
