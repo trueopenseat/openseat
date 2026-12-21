@@ -6,9 +6,10 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
-use openseat_hub::api::{self, Caller, Ctx, ErrorMark};
+use openseat_hub::api::{self, Ctx, ErrorMark};
 use openseat_hub::startup;
 use openseat_hub::state::App;
+use openseat_store::model::SpaceRole;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::{
     Method, Route, access, addresses, admin, backends, bundles, changes, content_types,
@@ -208,14 +209,6 @@ async fn account(fixture: &Fixture, name: &str, role: &str) -> String {
     token_for(&fixture.app, name, &otp, false).await
 }
 
-fn ctx() -> Ctx {
-    Ctx {
-        request_id: "test-request".to_owned(),
-        client: [127, 0, 0, 1].into(),
-        https: false,
-    }
-}
-
 async fn malformed(fixture: &Fixture, method: &str, path: &str, token: &str) -> Answer {
     send(
         fixture,
@@ -268,35 +261,6 @@ async fn a_server_or_account_row_refuses_before_the_body_is_read() {
     );
     let met = malformed(&fixture, "POST", "/api/v1/tokens", &olga).await;
     assert_eq!(met.status, StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_caller_made_for_a_review_is_checked_as_its_route_is() {
-    use openseat_types::api::{integrations, tokens};
-    let fixture = fixture().await;
-    let olga = account(&fixture, "olga", "publisher").await;
-    // The person's own session: no scopes.
-    let session = |token: String| {
-        let app = Arc::clone(&fixture.app);
-        async move {
-            let mut p = app
-                .auth
-                .authenticate_bearer(&token, Some([127, 0, 0, 1].into()))
-                .await
-                .unwrap();
-            p.scopes = None;
-            p
-        }
-    };
-    let olga_session = session(olga).await;
-    let admin_session = session(fixture.admin.clone()).await;
-    let refused = Caller::of_person(olga_session.clone(), ctx(), &integrations::CREATE);
-    let Err(error) = refused else {
-        panic!("a publisher was let make an integration")
-    };
-    assert_eq!(error.0.code.as_str(), "auth.forbidden");
-    assert!(Caller::of_person(admin_session, ctx(), &integrations::CREATE).is_ok());
-    assert!(Caller::of_person(olga_session, ctx(), &tokens::LIST).is_ok());
 }
 
 /// A path with something in each variable segment: the space `sales`.
@@ -376,10 +340,10 @@ fn body_for(route: &Route) -> Body {
         (Method::Put, p) if p.ends_with("/secrets/{secret}") => r#"{"value":"a value"}"#,
         (Method::Put, p) if p.ends_with("/schedule") => r#"{"schedule":"0 3 * * *"}"#,
         (Method::Put, p) if p.ends_with("/access") => r#"{"visibility":"private","rules":[]}"#,
-        (Method::Post, p) if p.ends_with("/addresses") => r#"{"value":"app.example.org"}"#,
-        (Method::Put, p) if p.ends_with("/notify") => r#"{"url":"https://hooks.example.org/in"}"#,
+        (Method::Post, p) if p.ends_with("/addresses") => r#"{"value":"app.example.test"}"#,
+        (Method::Put, p) if p.ends_with("/notify") => r#"{"url":"https://hooks.example.test/in"}"#,
         (Method::Put, "/api/v1/users/me/mail") => r#"{"off":true}"#,
-        (Method::Post, "/api/v1/admin/mail/test") => r#"{"to":"someone@example.org"}"#,
+        (Method::Post, "/api/v1/admin/mail/test") => r#"{"to":"someone@example.test"}"#,
         _ => "{}",
     };
     Body::from(text)
@@ -435,6 +399,14 @@ struct Narrow {
     fixture: Fixture,
     admin_read: String,
     olga_other: String,
+    /// Olga's token with the scope `run:sales`: it runs in `sales` and
+    /// deploys nothing there.
+    olga_runs: String,
+    /// A publisher's session who is a viewer of `sales`, and one who is a
+    /// collaborator there: their scopes pass, their roles in the space
+    /// are what is asked.
+    viewer: String,
+    collaborator: String,
 }
 
 /// A deployment, two runs and a change in `sales`, written to the store.
@@ -467,6 +439,24 @@ async fn written(fixture: &Fixture) -> Ids {
     }
 }
 
+/// A rule of the space `sales` for a user.
+async fn grant(fixture: &Fixture, user: &str, role: SpaceRole) {
+    use openseat_store::model::{AccessRule, Principal};
+    use openseat_store::repo::{AccessRepo, SpaceRepo, UserRepo};
+    let store = &fixture.app.store;
+    let space = store.space_by_name("sales").await.unwrap().unwrap();
+    let user = store.user_by_name(user).await.unwrap().unwrap();
+    store
+        .put_access_rule(&AccessRule {
+            created_at: 0,
+            space_id: space.id,
+            principal: Principal::User(user.id),
+            role,
+        })
+        .await
+        .unwrap();
+}
+
 async fn narrow() -> Narrow {
     let fixture = fixture().await;
     let olga = account(&fixture, "olga", "publisher").await;
@@ -481,12 +471,20 @@ async fn narrow() -> Narrow {
     assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
     let admin_read = token_with(&fixture, &fixture.admin, &["read"]).await;
     let olga_other = token_with(&fixture, &olga, &["run:other"]).await;
+    let olga_runs = token_with(&fixture, &olga, &["run:sales"]).await;
+    let viewer = account(&fixture, "vera", "publisher").await;
+    let collaborator = account(&fixture, "colin", "publisher").await;
+    grant(&fixture, "vera", SpaceRole::Viewer).await;
+    grant(&fixture, "colin", SpaceRole::Collaborator).await;
     let ids = written(&fixture).await;
     Narrow {
         ids,
         fixture,
         admin_read,
         olga_other,
+        olga_runs,
+        viewer,
+        collaborator,
     }
 }
 
@@ -714,5 +712,122 @@ fn every_space_row_is_in_one_refusal_test() {
             route.method,
             route.path
         );
+    }
+}
+
+/// What a viewer of `sales` may not do there, with a session whose scopes
+/// pass: the routes that need a collaborator.
+const NEEDS_A_COLLABORATOR: &[Route] = &[
+    bundles::UPLOAD,
+    deployments::CREATE,
+    deployments::CANCEL,
+    versions::ACTIVATE,
+    sources::PUT,
+    sources::DELETE,
+    instances::RESTART,
+    runs::CREATE,
+    runs::CANCEL,
+    schedules::PUT,
+    schedules::DELETE,
+    secrets::PUT,
+    secrets::BATCH,
+    secrets::DELETE,
+    deployments::LIST,
+    secrets::LIST,
+];
+
+/// What a collaborator of `sales` may not do there: the owner's routes.
+const NEEDS_THE_OWNER: &[Route] = &[
+    spaces::DELETE,
+    access::GET,
+    access::PUT,
+    addresses::LIST,
+    addresses::ADD,
+    addresses::REMOVE,
+    addresses::SET_PRIMARY,
+    mail::PUT,
+    hooks::NOTIFY_PUT,
+    hooks::NOTIFY_ROTATE,
+    hooks::NOTIFY_TEST,
+    hooks::NOTIFY_DELETE,
+    hub_socket::APPROVE,
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_that_is_too_low_is_refused_where_the_scope_passes() {
+    let n = narrow().await;
+    let before = snapshot(&n.fixture).await;
+    all_refuse(&n, &n.viewer, NEEDS_A_COLLABORATOR).await;
+    all_refuse(&n, &n.viewer, NEEDS_THE_OWNER).await;
+    all_refuse(&n, &n.collaborator, NEEDS_THE_OWNER).await;
+    assert_eq!(snapshot(&n.fixture).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_that_may_run_in_a_space_cancels_a_run_but_not_a_deployments() {
+    let n = narrow().await;
+    let cancel = |id: &str| format!("/api/v1/runs/{id}/cancel");
+    let post = |path: String| {
+        let n = &n;
+        async move {
+            send(
+                &n.fixture,
+                "POST",
+                &path,
+                Some(&n.olga_runs),
+                &[("content-type", "application/json")],
+                Body::from("{}"),
+            )
+            .await
+        }
+    };
+    let refused = post(cancel(&n.ids.deploy_run)).await;
+    assert_eq!(
+        (refused.status, refused.error.as_deref()),
+        (StatusCode::FORBIDDEN, Some("auth.forbidden")),
+        "a deployment's run"
+    );
+    let allowed = post(cancel(&n.ids.run)).await;
+    assert!(
+        allowed.status.is_success(),
+        "a plain run: {} {:?}",
+        allowed.status,
+        allowed.json()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_request_is_answered_as_the_get_of_its_route() {
+    let n = narrow().await;
+    let status = |method: &'static str, path: &'static str, token: Option<String>| {
+        let n = &n;
+        async move {
+            send(
+                &n.fixture,
+                method,
+                path,
+                token.as_deref(),
+                &[],
+                Body::empty(),
+            )
+            .await
+            .status
+        }
+    };
+    // A route that needs nothing.
+    let get = status("GET", "/api/v1/meta", None).await;
+    assert_eq!(get, StatusCode::OK);
+    assert_eq!(status("HEAD", "/api/v1/meta", None).await, get);
+    // A route of a space, for the callers that see it differently.
+    for token in [
+        Some(n.fixture.admin.clone()),
+        Some(n.viewer.clone()),
+        Some(n.olga_other.clone()),
+        None,
+    ] {
+        let get = status("GET", "/api/v1/spaces/sales", token.clone()).await;
+        let head = status("HEAD", "/api/v1/spaces/sales", token.clone()).await;
+        assert_eq!(head, get, "{token:?}");
+        assert_ne!(head, StatusCode::INTERNAL_SERVER_ERROR, "{token:?}");
     }
 }

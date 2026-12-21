@@ -243,7 +243,12 @@ pub async fn layer(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let method = request.method().as_str().to_owned();
+    // A `HEAD` is answered by the handler of the `GET` of its route, and
+    // checked as that one.
+    let method = match request.method().as_str() {
+        "HEAD" => "GET".to_owned(),
+        other => other.to_owned(),
+    };
     let template = request
         .extensions()
         .get::<MatchedPath>()
@@ -623,9 +628,16 @@ impl Caller {
     }
 
     /// A check of a space marks the row, but its first step for an
-    /// `OwnerPerson` row: the handler completes that one.
+    /// `OwnerPerson` row and for a row whose cases take the place of its need:
+    /// the handler completes those with the owner's act or the case.
     fn after_space(&self, need: Need, first: bool) {
-        if !(first && matches!(need, Need::OwnerPerson { .. })) {
+        let completed_by_the_handler = matches!(need, Need::OwnerPerson { .. })
+            || self
+                .row
+                .cases
+                .iter()
+                .any(|c| !matches!(c.need, Need::OwnerPerson { .. }));
+        if !(first && completed_by_the_handler) {
             self.mark.mark();
         }
     }
@@ -634,16 +646,10 @@ impl Caller {
     /// person, and the credential's scope gives the row's permission there
     /// (AC-46). `what` finishes "Only the owner of space `x` can ...".
     pub fn owner_person(&self, granted: &Granted, what: &str) -> ApiResult<()> {
-        // A row of a space that names no owner's act has this one for a
-        // part of what it does: the permission the scope gives is then
-        // `space.deploy`, as the owner's acts have always taken.
-        let need = match self.row.need {
-            Need::OwnerPerson { .. } => self.row.need,
-            Need::Space(_) => Need::OwnerPerson {
-                scope: Perm::SpaceDeploy,
-            },
-            _ => return Err(self.not_named(Perm::SpaceDeploy)),
+        let Need::OwnerPerson { .. } = self.row.need else {
+            return Err(self.not_named(Perm::SpaceDeploy));
         };
+        let need = self.row.need;
         self.decide_in(need, Some(granted), what)?;
         self.mark.mark();
         Ok(())
@@ -724,7 +730,7 @@ impl Caller {
 
 /// A caller made for what the Hub does for a person after they agreed to
 /// it: the checks of the route, as its row says.
-pub fn of_person(p: Principal, ctx: Ctx, route: &Route) -> ApiResult<Caller> {
+pub(crate) fn of_person(p: Principal, ctx: Ctx, route: &Route) -> ApiResult<Caller> {
     let row = row_for(route);
     let caller = Caller {
         p,
@@ -918,5 +924,73 @@ mod tests {
         // The same handler, once it has made the check of its row.
         let (status, _) = answer(&space_router(true), "/api/v1/spaces/x").await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_unmarked_refusal_stays_what_it_is_and_an_open_row_is_not_replaced() {
+        // A handler that refused before its check: its 400 is its answer.
+        let router = Router::new()
+            .route(
+                "/api/v1/spaces/{name}",
+                get(|| async { (StatusCode::BAD_REQUEST, "no") }),
+            )
+            .route_layer(axum::middleware::from_fn_with_state(table(), layer));
+        let (status, code) = answer(&router, "/api/v1/spaces/x").await;
+        assert_eq!((status, code), (StatusCode::BAD_REQUEST, None));
+        // A route that needs nothing answers without a mark.
+        let router = Router::new()
+            .route("/api/v1/meta", get(|| async { "open" }))
+            .route_layer(axum::middleware::from_fn_with_state(table(), layer));
+        let (status, _) = answer(&router, "/api/v1/meta").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_head_request_is_checked_as_the_get_of_its_route() {
+        let head = |router: Router, path: &'static str| async move {
+            let request = HttpRequest::builder()
+                .method("HEAD")
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            router.oneshot(request).await.unwrap().status()
+        };
+        let open = Router::new()
+            .route("/api/v1/meta", get(|| async { "open" }))
+            .route_layer(axum::middleware::from_fn_with_state(table(), layer));
+        assert_eq!(head(open, "/api/v1/meta").await, StatusCode::OK);
+        // On a route that needs a check, a HEAD that skips it is withheld
+        // as a GET is.
+        assert_eq!(
+            head(space_router(false), "/api/v1/spaces/x").await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            head(space_router(true), "/api/v1/spaces/x").await,
+            StatusCode::OK
+        );
+    }
+
+    #[test]
+    fn a_caller_made_for_a_review_is_checked_as_its_route_is() {
+        use openseat_types::api::{integrations, tokens};
+        let session = |role| {
+            let mut p = principal(role, None, 0);
+            p.scopes = None;
+            p.dashboard = None;
+            p
+        };
+        let ctx = || Ctx {
+            request_id: String::new(),
+            client: [127, 0, 0, 1].into(),
+            https: false,
+        };
+        let refused = of_person(session(ServerRole::Publisher), ctx(), &integrations::CREATE);
+        let Err(error) = refused else {
+            panic!("a publisher was let make an integration")
+        };
+        assert_eq!(error.0.code, ErrorCode::AuthForbidden);
+        assert!(of_person(session(ServerRole::Admin), ctx(), &integrations::CREATE).is_ok());
+        assert!(of_person(session(ServerRole::Publisher), ctx(), &tokens::LIST).is_ok());
     }
 }

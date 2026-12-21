@@ -663,7 +663,11 @@ pub async fn update(
         check_title(title.as_deref())?;
     }
     if body.self_access.is_some() {
-        caller.owner_person(&granted, "switch its access to its own state")?;
+        caller.case(
+            Some(&granted),
+            "self access",
+            "switch its access to its own state",
+        )?;
         caller.p.require_recent_sign_in(app.now())?;
     }
     // All or nothing (L3 of the second review, L5 of the third, M2 of the

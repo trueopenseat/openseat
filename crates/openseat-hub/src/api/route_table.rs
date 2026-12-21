@@ -55,7 +55,10 @@ pub enum Dash {
 }
 
 /// A route whose need follows its target: the need of that case takes the
-/// place of the row's need once the handler knows the case.
+/// place of the row's need once the handler knows the case. A case of a row
+/// whose need is a space permission, with an owner's act for its need, comes
+/// in addition to the row's need (the owner's change of the space's own
+/// access); any other case takes the place of it.
 #[derive(Debug)]
 pub struct Case {
     pub name: &'static str,
@@ -178,7 +181,7 @@ pub fn table() -> &'static [Row] {
             Need::Space(Perm::SpaceSettingsRead),
             Dash::Read
         ),
-        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, also: &[Perm::ServerStatusRead]),
+        row!(t_spaces::UPDATE, Need::Space(Perm::SpaceSettingsEdit), Dash::Review, cases: &[Case { name: "self access", need: Need::OwnerPerson { scope: Perm::SpaceDeploy } }], also: &[Perm::ServerStatusRead]),
         row!(t_spaces::DELETE, Need::Space(Perm::SpaceDelete), Dash::Review, also: &[Perm::ServerStatusRead]),
         row!(
             t_bundles::UPLOAD,
@@ -602,19 +605,13 @@ mod tests {
             "the scan found {} routes",
             mounted.len()
         );
-        // The two routes of the dashboard's token are mounted by the
-        // dashboard's own module.
-        let open_but_not_mounted = ["t_auth::DASHBOARD_TOKEN", "t_auth::DASHBOARD_RENEW"];
         let missing: Vec<_> = mounted.difference(&listed).collect();
         assert!(
             missing.is_empty(),
             "routes of the router that the route table does not list (give each a row in \
              api/route_table.rs): {missing:?}"
         );
-        let unknown: Vec<_> = listed
-            .difference(&mounted)
-            .filter(|n| !open_but_not_mounted.contains(&n.as_str()))
-            .collect();
+        let unknown: Vec<_> = listed.difference(&mounted).collect();
         assert!(
             unknown.is_empty(),
             "rows of the table for routes the router does not mount: {unknown:?}"
@@ -731,6 +728,7 @@ mod tests {
                     "t_hub::ATTACH",
                     "t_hub::DETACH",
                     "t_runs::CANCEL",
+                    "t_spaces::UPDATE",
                 ]
                 .map(String::from)
             )
@@ -747,7 +745,8 @@ mod tests {
                     | (New::Server(a), Need::Server(b))
                     | (New::ServerInSpace(a), Need::Server(b))
                     | (New::Space(a), Need::Space(b)) => a == b,
-                    (New::OwnerPerson(a), Need::OwnerPerson { scope }) => a == scope,
+                    (New::OwnerPerson(a), Need::OwnerPerson { scope })
+                    | (New::SpaceThenOwnerPerson(_, a), Need::OwnerPerson { scope }) => a == scope,
                     (New::OwnerOrServerInSpace(a, b), Need::OwnerOrServer { space, server }) => {
                         a == space && b == server
                     }
@@ -783,8 +782,29 @@ mod tests {
         }
     }
 
-    /// The files of `src/api/` whose handlers check through the table
-    /// only. Each task that moves a group of files adds them here.
+    /// What a handler outside the table does with an access function and is
+    /// no check of its route: a list that leaves a space out, a flag that
+    /// decides what is shown, and the reviews' own rules for a person's
+    /// sign-in and for an administrator's changes (a review is made as the
+    /// person is now, when it is carried out). A line that is not here fails
+    /// the scan: it is a check by hand, or it is named here with its reason.
+    const NOT_A_CHECK: &[(&str, &str)] = &[
+        ("spaces.rs", "viewer == space.owner_id"),
+        ("spaces.rs", "o != space.owner_id"),
+        ("spaces.rs", "access::may_administer(&subject)"),
+        ("spaces.rs", "!access::may_deploy(&subject, &access)"),
+        ("mod.rs", "rules::may_administer(&p.subject())"),
+        ("reviews.rs", "caller.user_id() == space.owner_id"),
+        (
+            "reviews.rs",
+            "if !rules::may_administer(&caller.p.subject())",
+        ),
+        ("reviews.rs", "if !rules::may_administer(&person.subject())"),
+        ("reviews.rs", "if rules::may_administer(&subject)"),
+        ("reviews.rs", "rules::may_manage_access(&plain, &access)"),
+        ("reviews.rs", "rules::may_deploy(&plain, &access)"),
+    ];
+
     /// The files that may name the old checks: the table, its decision, the
     /// old dashboard table that the test compares with, and the oracle.
     const MAY_NAME_THEM: &[&str] = &["route_table.rs", "oracle.rs"];
@@ -806,6 +826,16 @@ mod tests {
         "AdminCaller",
         "ReadingCaller",
         "may_create_space",
+        "caller.p.allows(",
+        ".allows(Needed::",
+        "may_administer",
+        "may_deploy",
+        "may_manage_access",
+        "may_change_settings",
+        "owner_id ==",
+        "owner_id !=",
+        "== space.owner_id",
+        "!= space.owner_id",
     ];
 
     /// The lines of `text` that hold `pattern`. `Role::` is the access role
@@ -854,6 +884,13 @@ mod tests {
                 .unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
             for pattern in BY_HAND {
                 for line in lines_with(&text, pattern) {
+                    let said = text.lines().nth(line - 1).unwrap_or_default();
+                    if NOT_A_CHECK
+                        .iter()
+                        .any(|(f, snippet)| *f == file && said.contains(snippet))
+                    {
+                        continue;
+                    }
                     found.push(format!("{file}:{line}: `{pattern}`"));
                 }
             }
@@ -862,5 +899,39 @@ mod tests {
             found.is_empty(),
             "checks by hand outside the route table: {found:#?}"
         );
+    }
+
+    /// Every route the router adds by hand, and not through `mount`, is
+    /// wrapped in `checked(` and takes its path from a `Route`, so that the
+    /// table's layer sees it.
+    #[test]
+    fn every_route_of_the_router_is_checked_and_names_a_path_of_the_table() {
+        let source = include_str!("mod.rs");
+        let start = source.find("let api = Router::new()").expect("the router");
+        let end = start
+            + source[start..]
+                .find(".layer(DefaultBodyLimit::max(MAX_JSON_BYTES))")
+                .expect("its end");
+        let router = &source[start..end];
+        let by_hand: Vec<&str> = router.split(".route(").skip(1).collect();
+        assert!(
+            by_hand.len() >= 2,
+            "the scan found {} routes by hand",
+            by_hand.len()
+        );
+        for chunk in by_hand {
+            let chunk = chunk.split(".mount(").next().unwrap();
+            assert!(
+                chunk.contains("checked("),
+                "a route of the router is not wrapped: {chunk}"
+            );
+            assert!(
+                chunk.trim_start().starts_with("t_") && chunk.contains(".path,"),
+                "a route of the router does not name the path of a `Route`: {chunk}"
+            );
+        }
+        // The mount that every other route goes through wraps it too.
+        let mount = source.find("impl Mount for Router").expect("the mount");
+        assert!(source[mount..mount + 600].contains("checked("));
     }
 }

@@ -283,8 +283,8 @@ pub mod grid {
         }
     }
 
-    /// 3 server roles, 4 user rules, 4 group rules, owner or not, and 3
-    /// visibilities: 288 cases. Each space also has a rule for another user
+    /// 4 server roles (the three, and one this release does not know), 4 user
+    /// rules, 4 group rules, owner or not, and 3 visibilities: 384 cases. Each space also has a rule for another user
     /// and one for a group the subject is not in, which must never count.
     pub fn cases() -> Vec<Case> {
         let grants = [
@@ -294,7 +294,12 @@ pub mod grid {
             Some(SpaceRole::Owner),
         ];
         let mut cases = Vec::new();
-        for role in [ServerRole::Admin, ServerRole::Publisher, ServerRole::Viewer] {
+        for role in [
+            ServerRole::Admin,
+            ServerRole::Publisher,
+            ServerRole::Viewer,
+            ServerRole::Unknown,
+        ] {
             for user_rule in grants {
                 for group_rule in grants {
                     for owns in [false, true] {
@@ -414,7 +419,7 @@ mod tests {
 
     #[test]
     fn the_grid_is_the_size_the_plan_names() {
-        assert_eq!(grid::cases().len(), 288);
+        assert_eq!(grid::cases().len(), 384);
         assert_eq!(grid::scope_sets().len(), 65);
     }
 
@@ -546,6 +551,11 @@ mod tests {
     fn the_seeded_sets_give_in_every_space_what_the_old_functions_give() {
         use Perm::*;
         for case in grid::cases() {
+            // A role this release does not know has no seeded set; what it
+            // holds is the next test.
+            if case.subject.role == ServerRole::Unknown {
+                continue;
+            }
             let (s, a) = (&case.subject, case.space.access());
             let p = reference::space_permissions(s, &a);
             let l = &case.label;
@@ -626,9 +636,44 @@ mod tests {
         }
     }
 
+    /// A user whose server role this release does not know holds no server
+    /// permission but the account's, and in a space what any signed-in user
+    /// holds by the space's visibility alone: to open it and read its runs
+    /// when it is shown to all users or to the public. The seeded model
+    /// gives such a role nothing at all; piece AC4 decides which of the two
+    /// stands, and until then the comparison with the old functions is the
+    /// one that counts.
+    #[test]
+    fn a_role_this_release_does_not_know_holds_what_the_old_functions_give() {
+        let account = openseat_types::permissions::PermSet::of(&[
+            Perm::AccountRead,
+            Perm::AccountEdit,
+            Perm::AccountTokens,
+        ]);
+        for case in grid::cases() {
+            if case.subject.role != ServerRole::Unknown {
+                continue;
+            }
+            let (s, a) = (&case.subject, case.space.access());
+            let held = access::space_permissions(s, &a);
+            let opens = kept::may_open(Who::User(s), &a);
+            assert_eq!(held.contains(Perm::SpaceOpen), opens, "{}", case.label);
+            assert_eq!(
+                held.contains(Perm::SpaceDeploy),
+                kept::may_deploy(s, &a),
+                "{}",
+                case.label
+            );
+            assert_eq!(access::server_permissions(s), account, "{}", case.label);
+        }
+    }
+
     #[test]
     fn the_permission_sets_in_use_are_the_reference_sets() {
         for case in grid::cases() {
+            if case.subject.role == ServerRole::Unknown {
+                continue;
+            }
             let (s, a) = (&case.subject, case.space.access());
             assert_eq!(
                 access::space_permissions(s, &a),

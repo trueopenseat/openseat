@@ -144,6 +144,9 @@ pub async fn delete(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let id: TokenId = id.parse().map_err(|_| not_found("token with this id"))?;
+    // The case "another account's" of this row is decided by `openseat-auth`,
+    // which loads the token and refuses a caller who is no administrator;
+    // the route table names it for the list of what the route may do.
     app.auth.revoke_token(&caller.p, id).await?;
     Ok(no_content())
 }

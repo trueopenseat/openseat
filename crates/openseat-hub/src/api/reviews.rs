@@ -3991,11 +3991,19 @@ pub async fn perform(
     for change in stored {
         // The caller is checked as the route of the change is: its row names
         // what it needs.
-        let made = match Caller::of_person(person.clone(), ctx.clone(), route_of(&change)) {
-            Ok(made) => made,
-            Err(error) => return Err(stopped_with(error_of(error), &taken)),
+        let made = match route_of(&change) {
+            Some(route) => match Caller::of_person(person.clone(), ctx.clone(), route) {
+                Ok(made) => Some(made),
+                Err(error) => return Err(stopped_with(error_of(error), &taken)),
+            },
+            // A change of an account, a group, an integration or a backend
+            // takes no caller: `perform_admin` makes it.
+            None => None,
         };
-        let caller = || made.clone();
+        let caller = || {
+            made.clone()
+                .expect("a change of a space has the caller of its route")
+        };
         let done = match change {
             Stored::Settings {
                 settings,
@@ -4410,8 +4418,8 @@ pub async fn perform(
 /// The route whose handler makes a change of a space. The changes of an
 /// account, a group, an integration or a backend are made by
 /// `perform_admin`, and take no caller here.
-fn route_of(change: &Stored) -> &'static Route {
-    match change {
+fn route_of(change: &Stored) -> Option<&'static Route> {
+    Some(match change {
         Stored::Settings { .. } => &types::spaces::UPDATE,
         Stored::Access { .. } => &types::access::PUT,
         Stored::AddressAdd { .. } => &types::addresses::ADD,
@@ -4443,8 +4451,8 @@ fn route_of(change: &Stored) -> &'static Route {
         | Stored::IntegrationUpdate { .. }
         | Stored::IntegrationDelete { .. }
         | Stored::BackendState { .. }
-        | Stored::NodeDrain { .. } => &types::spaces::UPDATE,
-    }
+        | Stored::NodeDrain { .. } => return None,
+    })
 }
 
 /// What came of one change of a review.

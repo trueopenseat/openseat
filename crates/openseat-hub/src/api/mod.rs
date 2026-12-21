@@ -300,8 +300,7 @@ impl Caller {
     /// A caller that is the person themselves, by their session, for what
     /// the Hub does for them after they agreed to it on a page of its own.
     /// It is checked as the route is: the row of `route` names what it needs.
-    #[doc(hidden)]
-    pub fn of_person(p: Principal, ctx: Ctx, route: &Route) -> ApiResult<Self> {
+    pub(crate) fn of_person(p: Principal, ctx: Ctx, route: &Route) -> ApiResult<Self> {
         route_table::check::of_person(p, ctx, route)
     }
 

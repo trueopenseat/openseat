@@ -897,14 +897,24 @@ second person. The document that says what the token is and does:
 
 *   **What the token can reach.** One table, the route table in `api/route_table.rs`, lists
     every route of the API; its dashboard column gives a rule: open, read, administrator's read,
-    allowed (with the one scope it takes) or refused. `Caller` looks the
-    request up (method and the path template the router matched) before a
-    handler runs, and gives the request the scopes of its rule alone. A
+    allowed (with the one scope it takes) or refused. The router's layer looks the
+    request up (method and the path template the router matched; a `HEAD`
+    as the `GET` of its route) before a handler runs, and `Caller` gives the
+    request the scopes of its rule alone. A
     route that is not in the table is refused, so a route added later and
     forgotten is out of reach. A test reads the router's source and fails
     for a mounted route with no row, and for a row with no route; further
     tests fix the five actions the table allows and that nothing that is
     not a `GET` is a read.
+*   **A route answered without its check.** A route that needs a permission
+    and answers with success without the check of its row having been made
+    answers `500 access.unchecked` instead, and the Hub logs it. The rows of
+    a space, an owner's act and a case are marked by the check the handler
+    makes. The rows of an account and of the server are checked and marked
+    by the `Caller` extractor before the handler runs, so the answer is not
+    withheld for a handler that forgets a *case* of such a row (the token of
+    another account, for one); that case is decided by `openseat-auth`, which
+    refuses a caller who is no administrator.
 *   **Defence in depth, apart from the table.** `Auth::make_token` refuses a
     dashboard principal (`auth.review_required`), whatever route led there;
     the password route refuses one; `insert_token_of` never makes the form;
