@@ -9,6 +9,21 @@ use std::path::{Component, Path, PathBuf};
 struct Page {
     zola_path: String,
     ids: Option<BTreeSet<String>>,
+    /// The id of the heading that is the page's title (a README section):
+    /// a link to it goes to the page, with no fragment.
+    title_id: Option<String>,
+}
+
+impl Page {
+    /// The link to this page, with the fragment unless it is the title's.
+    fn link(&self, frag: Option<&str>) -> String {
+        match frag {
+            Some(f) if self.title_id.as_deref() != Some(f) => {
+                format!("@/{}#{f}", self.zola_path)
+            }
+            _ => format!("@/{}", self.zola_path),
+        }
+    }
 }
 
 /// Where each source file went.
@@ -35,6 +50,27 @@ impl PageMap {
             .push(Page {
                 zola_path: zola_path.to_owned(),
                 ids: Some(ids),
+                title_id: None,
+            });
+    }
+
+    /// As `insert`, for a page whose title is a heading of the source, with
+    /// the id `title_id`: that id is known, and a link to it has no fragment.
+    pub fn insert_titled(
+        &mut self,
+        source: &Path,
+        zola_path: &str,
+        mut ids: BTreeSet<String>,
+        title_id: String,
+    ) {
+        ids.insert(title_id.clone());
+        self.pages
+            .entry(source.to_path_buf())
+            .or_default()
+            .push(Page {
+                zola_path: zola_path.to_owned(),
+                ids: Some(ids),
+                title_id: Some(title_id),
             });
     }
 
@@ -46,6 +82,7 @@ impl PageMap {
             .push(Page {
                 zola_path: zola_path.to_owned(),
                 ids: None,
+                title_id: None,
             });
     }
 
@@ -68,7 +105,8 @@ impl PageMap {
         let mut para = String::new();
         let mut para_line = 1;
         for (n, line) in md.lines().enumerate() {
-            let def = if fenced[n] {
+            // A definition cannot interrupt a paragraph.
+            let def = if fenced[n] || !para.is_empty() {
                 None
             } else {
                 ref_definition(line)
@@ -175,8 +213,18 @@ impl PageMap {
             let Some(frag) = frag else {
                 return Ok(dest.to_owned());
             };
-            let known = self.pages.get(from).and_then(|v| v.first());
-            if let Some(Page { ids: Some(ids), .. }) = known
+            let pages = self.pages.get(from).map(Vec::as_slice).unwrap_or_default();
+            // A source that became several pages: the anchor is on one of them.
+            if pages.len() > 1 {
+                return match pages
+                    .iter()
+                    .find(|p| p.ids.as_ref().is_some_and(|ids| ids.contains(frag)))
+                {
+                    Some(page) => Ok(page.link(Some(frag))),
+                    None => Err(fail(format!("the heading {frag} of {}", from.display()))),
+                };
+            }
+            if let Some(Page { ids: Some(ids), .. }) = pages.first()
                 && !ids.contains(frag)
             {
                 return Err(fail(format!("the heading {frag} of {}", from.display())));
@@ -198,12 +246,7 @@ impl PageMap {
                     .find(|p| p.ids.as_ref().is_none_or(|ids| ids.contains(f))),
             };
             match hit {
-                Some(page) => {
-                    return Ok(match frag {
-                        Some(f) => format!("@/{}#{f}", page.zola_path),
-                        None => format!("@/{}", page.zola_path),
-                    });
-                }
+                Some(page) => return Ok(page.link(frag)),
                 // An anchor of the README that is not a gathered section.
                 None if readme => return Ok(outside(&target, frag, image)),
                 None => {

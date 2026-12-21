@@ -281,7 +281,7 @@ never leaves the Hub's page and the request to the content host.
 A content type that cannot run under a prefix says so in its definition,
 and a deployment of it fails with `plan.mode_unsupported`. Every built-in
 type runs under a prefix. See
-[content-types.md](./content-types.md#routing).
+[the prefix in a header](./content-type-authoring.md#routingbase_path_header---the-prefix-in-a-header).
 
 Changing `content.mode` on a Hub in use changes the address of every space.
 It needs a restart of the Hub. The instances are replaced, because their

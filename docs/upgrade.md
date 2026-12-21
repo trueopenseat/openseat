@@ -719,7 +719,7 @@ with a constant default, so no table is rewritten). From it on, a database
 is refused only when it holds a migration of a release more than one ahead
 of the binary, not when it holds any migration the binary does not know.
 Nothing changes for one node. See [A rolling upgrade across one
-release](#a-rolling-upgrade-across-one-release-stage-5-piece-5e2).
+release](#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
 
 The release before this one does not know the rule: it refuses a database
 at schema 34. So stepping onto this release is an upgrade with every node
