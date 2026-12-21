@@ -246,20 +246,31 @@ pub struct EnvRecord {
     pub built_at: i64,
 }
 
+/// Whether the key of an environment of this kind covers the platform's C
+/// library (RS-33). Only then is a change of the C library a change of
+/// platform: a Python or R environment is judged on `os`, `os_version` and
+/// `arch` alone. The match has no `_` arm, so a new kind must choose.
+pub fn kind_uses_libc(kind: EnvKind) -> bool {
+    match kind {
+        EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => false,
+    }
+}
+
 /// Whether an environment was built for another platform than `now`. Such
-/// an environment is not used; its spaces show `platform_changed`. A record
-/// without a C library (every Python and R environment built before the
-/// platform learned it) is judged on `os`, `os_version` and `arch` alone;
-/// one with a C library is also changed when `now` has another.
+/// an environment is not used; its spaces show `platform_changed`. The C
+/// library the record holds is information: it counts only for a kind whose
+/// key covers it ([`kind_uses_libc`]), and then only when the record has
+/// one.
 pub fn platform_changed(record: &EnvRecord, now: &Platform) -> bool {
     let then = &record.platform;
     then.os != now.os
         || then.os_version != now.os_version
         || then.arch != now.arch
-        || then
-            .libc
-            .as_ref()
-            .is_some_and(|libc| now.libc.as_ref() != Some(libc))
+        || (kind_uses_libc(record.kind)
+            && then
+                .libc
+                .as_ref()
+                .is_some_and(|libc| now.libc.as_ref() != Some(libc)))
 }
 
 /// Server settings that builds need.
@@ -3092,12 +3103,28 @@ mod tests {
                 ..now(Some(glibc("2.39")))
             }
         ));
-        // A record that has a C library is also judged on it.
+        // A record this release wrote holds the C library, and it is
+        // information only: the key of a Python or R environment does not
+        // cover it, so a newer glibc, or none found, changes nothing.
         let mut with = record.clone();
         with.platform.libc = Some(glibc("2.39"));
         assert!(!platform_changed(&with, &now(Some(glibc("2.39")))));
-        assert!(platform_changed(&with, &now(Some(glibc("2.40")))));
-        assert!(platform_changed(&with, &now(None)));
+        assert!(!platform_changed(&with, &now(Some(glibc("2.40")))));
+        assert!(!platform_changed(&with, &now(None)));
+        for kind in [EnvKind::PythonPylock, EnvKind::RRenv] {
+            let mut other = with.clone();
+            other.kind = kind;
+            assert!(!platform_changed(&other, &now(Some(glibc("2.40")))));
+            assert!(!kind_uses_libc(kind));
+        }
+        // The operating system still counts.
+        assert!(platform_changed(
+            &with,
+            &Platform {
+                os_version: "26.04".into(),
+                ..now(Some(glibc("2.39")))
+            }
+        ));
     }
 
     #[test]

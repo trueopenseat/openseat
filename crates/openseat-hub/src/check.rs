@@ -479,7 +479,9 @@ async fn check_rust(out: &mut String, list: &[Interpreter], problems: &mut u32) 
                     .as_bytes()
                     .first()
                     .is_some_and(u8::is_ascii_digit);
-                if is_release && !found.release.starts_with(entry.version.as_str()) {
+                let same = found.release == entry.version
+                    || found.release.starts_with(&format!("{}.", entry.version));
+                if is_release && !same {
                     *problems += 1;
                     let _ = writeln!(
                         out,
@@ -3820,6 +3822,15 @@ mod tests {
             version: "1.95".into(),
             path: tc.join("cargo"),
         });
+        // `1.9` is not a prefix of `1.97.0` in the sense of a version.
+        wrong.interpreters.rust[0].version = "1.9".into();
+        let (text, ok) = report(&wrong).await;
+        assert!(!ok);
+        assert!(
+            text.contains("rust 1.9: rustc reports 1.97.0, which is not this version"),
+            "{text}"
+        );
+        wrong.interpreters.rust[0].version = "1.95".into();
         let (text, ok) = report(&wrong).await;
         assert!(!ok);
         assert!(

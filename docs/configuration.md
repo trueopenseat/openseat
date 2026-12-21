@@ -450,7 +450,7 @@ The `process` backend does not enforce `cpu` and `memory`.
 | `allowed_hosts` | list of host names | `["pypi.org", "files.pythonhosted.org"]` | The hosts a build may reach. A lockfile that names another host fails with `restore.repository_denied`. A repository may answer with a redirect to a second host, which must be listed too: Posit Package Manager (`packagemanager.posit.co`) redirects some downloads to `rspm-sync.rstudio.com`. |
 | `r` | URL | unset | The R package repository. No default: without it an R build fails with `restore.repository_denied`. An `https` URL on port 443 whose host is in `allowed_hosts`. A lockfile's own repositories are not used. |
 | `r_platform` | text | `"noble"` | The platform part of a binary repository path. One path segment. It is given to renv, which uses it only for a Posit Package Manager repository. |
-| `cargo` | text | `"sparse+https://index.crates.io/"` | The Cargo registry of a Rust build: `sparse+https://` or `registry+https://` and a host name. For a Rust build that uses crates.io, its host `index.crates.io` and `static.crates.io` must be in `allowed_hosts`. |
+| `cargo` | text | `"sparse+https://index.crates.io/"` | The Cargo registry of a Rust build: `sparse+https://` or `registry+https://`, a host name and an optional port, with no user name or password (a `sparse+` URL ends in `/`). For a Rust build that uses crates.io, its host `index.crates.io` and `static.crates.io` must be in `allowed_hosts`. |
 
 With the `process` backend a build is asked to use the Hub's build proxy, but
 nothing forces it to: the build uses the host's network.
@@ -464,7 +464,8 @@ on port 443 only.
 ## `[[interpreters.python]]` and `[[interpreters.r]]`
 
 One entry for each installed interpreter. At least one entry in total is
-required.
+required. This holds for the three tables together: `[[interpreters.python]]`,
+`[[interpreters.r]]` and `[[interpreters.rust]]`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
