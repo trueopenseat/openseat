@@ -16,6 +16,12 @@ name: site
 # first release there is only `dev`, and the root sends to it. A version
 # that fails to build fails the deploy.
 #
+# The API documentation (rustdoc) is published for `dev` and the newest
+# release only: all versions together would come near the 1 GB limit of
+# Pages (`dev` alone is about 190 MB). The matrix of job `versions` says it
+# with `api` for each version; the other versions have no `api/` folder, and
+# their Rust API page says so and links to the newest release.
+#
 # The address of the site is the repository variable SITE_BASE_URL (an
 # address that starts with https://, with or without a final slash, and
 # with a path if the site is not at the root of its host).
@@ -113,6 +119,9 @@ jobs:
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Fetch the tools
         run: site/fetch-tools.sh "$RUNNER_TEMP/tools"
+      # Only a version with `matrix.api` (`dev` or the newest release) has
+      # rustdoc: the four steps below are skipped on the others.
+      #
       # The rustdoc of this version comes from the cache: the build of the
       # same sources if there is one, else the newest build of this version
       # (by prefix). A push to `main` never builds it. It is built here only
@@ -120,16 +129,18 @@ jobs:
       # hash of the sources, the manifests, the toolchain file and the files
       # of the bar), and only for: the one leg of a release tag whose minor
       # version is the tag's own, or every leg of the weekly or a manual
-      # run. The other legs of a tag run restore, as on a push. That step may fail, and the cache may have no
-      # build: the Rust API page then says the API documentation is not
-      # built (for `dev`, "not there yet"), and the documents are published
-      # all the same.
+      # run. The other legs of a tag run restore, as on a push. A tag
+      # of an older minor builds no rustdoc: its leg has `api` false. That
+      # step may fail, and the cache may have no build: the Rust API page
+      # then says the API documentation is not built (for `dev`, "not there
+      # yet"), and the documents are published all the same.
       #
       # A cache made by a tag's run is visible to that tag's runs only, so
       # the weekly run, which runs on the default branch, keeps every
       # version's rustdoc where a push to `main` can find it.
       - name: The key of the rustdoc cache
         id: rustdoc-key
+        if: ${{ matrix.api }}
         shell: bash
         env:
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
@@ -144,6 +155,7 @@ jobs:
           fi
       - name: Restore the rustdoc
         id: rustdoc-cache
+        if: ${{ matrix.api }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/rustdoc
@@ -151,7 +163,7 @@ jobs:
           restore-keys: ${{ steps.rustdoc-key.outputs.prefix }}
       - name: Build the rustdoc of this version
         id: rustdoc-build
-        if: ${{ steps.rustdoc-cache.outputs.cache-hit != 'true' && (github.event_name != 'push' || (github.ref_type == 'tag' && matrix.id == steps.rustdoc-key.outputs.tag_minor)) }}
+        if: ${{ matrix.api && steps.rustdoc-cache.outputs.cache-hit != 'true' && (github.event_name != 'push' || (github.ref_type == 'tag' && matrix.id == steps.rustdoc-key.outputs.tag_minor)) }}
         continue-on-error: true
         env:
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
@@ -160,7 +172,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libpam0g-dev
           site/rustdoc.sh "${{ matrix.id }}" "$(git rev-parse HEAD)" "$RUNNER_TEMP/rustdoc"
       - name: Keep the rustdoc of this version
-        if: ${{ steps.rustdoc-build.outcome == 'success' }}
+        if: ${{ matrix.api && steps.rustdoc-build.outcome == 'success' }}
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -170,6 +182,8 @@ jobs:
         env:
           SITE_TOOLS: ${{ runner.temp }}/tools
           SITE_RUSTDOC_DIR: ${{ runner.temp }}/rustdoc
+          # Set on a version with no API documentation: the version that has it.
+          SITE_API_IN: ${{ !matrix.api && matrix.api_in || '' }}
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
         run: site/build.sh "${{ matrix.id }}" "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
