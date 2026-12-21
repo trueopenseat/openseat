@@ -1819,6 +1819,85 @@ async fn make_space(fixture: &Fixture, name: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_names_a_role_this_hub_does_not_know_is_refused_and_changes_nothing() {
+    let f = fixture().await;
+    let made = json(
+        &f,
+        "POST",
+        "/api/v1/users",
+        &f.admin,
+        serde_json::json!({"name": "bob", "role": "publisher"}),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    make_space(&f, "demo").await;
+    for role in ["log-reader", "unknown", "Viewer"] {
+        let a = json(
+            &f,
+            "POST",
+            "/api/v1/users",
+            &f.admin,
+            serde_json::json!({"name": "erin", "role": role}),
+        )
+        .await;
+        assert_eq!(
+            (a.status.as_u16(), a.error.as_deref()),
+            (400, Some("role.not_found")),
+            "{role}"
+        );
+    }
+    let erin = send(&f, "GET", "/api/v1/users/erin", Some(&f.admin), &[], Body::empty()).await;
+    assert_eq!(erin.status, StatusCode::NOT_FOUND);
+    let bob = send(&f, "GET", "/api/v1/users/bob", Some(&f.admin), &[], Body::empty())
+        .await
+        .json();
+    let revision = bob["revision"].to_string();
+    let patched = send(
+        &f,
+        "PATCH",
+        "/api/v1/users/bob",
+        Some(&f.admin),
+        &[("if-match", &revision), ("content-type", "application/json")],
+        serde_json::json!({"role": "auditor"}).to_string(),
+    )
+    .await;
+    assert_eq!(
+        (patched.status.as_u16(), patched.error.as_deref()),
+        (400, Some("role.not_found"))
+    );
+    let bob = send(&f, "GET", "/api/v1/users/bob", Some(&f.admin), &[], Body::empty())
+        .await
+        .json();
+    assert_eq!(bob["role"], "publisher");
+    assert_eq!(bob["revision"].to_string(), revision);
+
+    let before = send(&f, "GET", "/api/v1/spaces/demo/access", Some(&f.admin), &[], Body::empty())
+        .await
+        .json();
+    let revision = before["revision"].to_string();
+    let put = send(
+        &f,
+        "PUT",
+        "/api/v1/spaces/demo/access",
+        Some(&f.admin),
+        &[("if-match", &revision), ("content-type", "application/json")],
+        serde_json::json!({"visibility": "private", "rules": [
+            {"principal_kind": "user", "principal": "bob", "role": "auditor"}
+        ]})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        (put.status.as_u16(), put.error.as_deref()),
+        (400, Some("role.not_found"))
+    );
+    let after = send(&f, "GET", "/api/v1/spaces/demo/access", Some(&f.admin), &[], Body::empty())
+        .await
+        .json();
+    assert_eq!(after, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_followed_stream_ends_soon_after_its_token_is_revoked() {
     let fixture = quick_fixture().await;
     make_space(&fixture, "watched").await;

@@ -464,7 +464,7 @@ pub(crate) mod clearable {
 }
 
 /// A server role.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerRole {
     /// May open spaces granted to them.
@@ -473,10 +473,14 @@ pub enum ServerRole {
     Publisher,
     /// May do everything.
     Admin,
+    /// A role this program does not know: a newer Hub's. Never sent: a body
+    /// that names it is refused with `role.not_found`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A role on one space. Each role may do what the roles before it may.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpaceRole {
     /// May open the space.
@@ -485,6 +489,110 @@ pub enum SpaceRole {
     Collaborator,
     /// May also change access rules and delete the space.
     Owner,
+    /// A role this program does not know: a newer Hub's. Never sent: a body
+    /// that names it is refused with `role.not_found`.
+    #[serde(other)]
+    Unknown,
+}
+
+// `serde(other)` must sit on the last variant, so `Unknown` is declared last
+// and ordered by hand: it is the least.
+impl PartialOrd for ServerRole {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ServerRole {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let rank = |r: &ServerRole| match r {
+            ServerRole::Unknown => 0,
+            ServerRole::Viewer => 1,
+            ServerRole::Publisher => 2,
+            ServerRole::Admin => 3,
+        };
+        rank(self).cmp(&rank(other))
+    }
+}
+
+impl PartialOrd for SpaceRole {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SpaceRole {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let rank = |r: &SpaceRole| match r {
+            SpaceRole::Unknown => 0,
+            SpaceRole::Viewer => 1,
+            SpaceRole::Collaborator => 2,
+            SpaceRole::Owner => 3,
+        };
+        rank(self).cmp(&rank(other))
+    }
+}
+
+impl ServerRole {
+    /// True for a role this program does not know.
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, ServerRole::Unknown)
+    }
+}
+
+impl SpaceRole {
+    /// True for a role this program does not know.
+    pub const fn is_unknown(self) -> bool {
+        matches!(self, SpaceRole::Unknown)
+    }
+}
+
+/// A word that names no role this program can set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownRole {
+    /// `"server"` or `"space"`.
+    pub kind: &'static str,
+    /// The text that was given.
+    pub text: String,
+}
+
+impl fmt::Display for UnknownRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let words = if self.kind == "server" {
+            "`viewer`, `publisher` or `admin`"
+        } else {
+            "`viewer`, `collaborator` or `owner`"
+        };
+        write!(f, "`{}` is not a {} role; use {words}", self.text, self.kind)
+    }
+}
+
+impl std::error::Error for UnknownRole {}
+
+impl FromStr for ServerRole {
+    type Err = UnknownRole;
+
+    fn from_str(text: &str) -> Result<Self, UnknownRole> {
+        match text {
+            "viewer" => Ok(ServerRole::Viewer),
+            "publisher" => Ok(ServerRole::Publisher),
+            "admin" => Ok(ServerRole::Admin),
+            _ => Err(UnknownRole { kind: "server", text: text.to_owned() }),
+        }
+    }
+}
+
+impl FromStr for SpaceRole {
+    type Err = UnknownRole;
+
+    fn from_str(text: &str) -> Result<Self, UnknownRole> {
+        match text {
+            "viewer" => Ok(SpaceRole::Viewer),
+            "collaborator" => Ok(SpaceRole::Collaborator),
+            "owner" => Ok(SpaceRole::Owner),
+            _ => Err(UnknownRole { kind: "space", text: text.to_owned() }),
+        }
+    }
 }
 
 /// What an access rule names.
@@ -1087,7 +1195,27 @@ mod tests {
         round_trip(&ServerRole::Publisher, json!("publisher"));
         round_trip(&SpaceRole::Collaborator, json!("collaborator"));
         round_trip(&PrincipalKind::Group, json!("group"));
-        assert!(serde_json::from_value::<ServerRole>(json!("root")).is_err());
+        assert_eq!(serde_json::from_value::<ServerRole>(json!("root")).unwrap(), ServerRole::Unknown);
+    }
+
+    #[test]
+    fn a_role_this_program_does_not_know_reads_as_unknown_and_is_never_parsed_from_text() {
+        const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
+        assert_eq!(serde_json::from_value::<ServerRole>(json!("log-reader")).unwrap(), ServerRole::Unknown);
+        assert_eq!(serde_json::from_value::<SpaceRole>(json!(K2)).unwrap(), SpaceRole::Unknown);
+        assert_eq!(serde_json::to_value(ServerRole::Unknown).unwrap(), json!("unknown"));
+        assert_eq!(serde_json::to_value(SpaceRole::Unknown).unwrap(), json!("unknown"));
+        assert!(ServerRole::Unknown < ServerRole::Viewer && SpaceRole::Unknown < SpaceRole::Viewer);
+        for text in ["unknown", "root", "Admin", " admin", "", "owner"] {
+            assert!(text.parse::<ServerRole>().is_err(), "{text:?}");
+        }
+        for text in ["unknown", "Viewer", "admin", ""] {
+            assert!(text.parse::<SpaceRole>().is_err(), "{text:?}");
+        }
+        assert_eq!("publisher".parse::<ServerRole>(), Ok(ServerRole::Publisher));
+        assert_eq!("collaborator".parse::<SpaceRole>(), Ok(SpaceRole::Collaborator));
+        assert!(ServerRole::Unknown.is_unknown() && !SpaceRole::Owner.is_unknown());
+        assert!("root".parse::<ServerRole>().unwrap_err().to_string().contains("`viewer`, `publisher` or `admin`"));
     }
 
     #[test]

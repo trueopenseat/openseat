@@ -77,6 +77,7 @@ codes! {
     SettingsInvalid => "settings.invalid", Some(400), Caller;
     SettingsReservedName => "settings.reserved_name", Some(400), Caller;
     RequestNotFound => "request.not_found", Some(404), Caller;
+    RoleNotFound => "role.not_found", Some(400), Caller;
     ConflictRevision => "conflict.revision", Some(409), Caller;
     UserSelfLockout => "user.self_lockout", Some(409), Caller;
     ConflictNameTaken => "conflict.name_taken", Some(409), Caller;
@@ -417,7 +418,15 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 184);
+        assert_eq!(seen.len(), 185);
+    }
+
+    #[test]
+    fn role_not_found_is_a_caller_error_of_status_400() {
+        assert_eq!(ErrorCode::RoleNotFound.as_str(), "role.not_found");
+        assert_eq!(ErrorCode::RoleNotFound.http_status(), Some(400));
+        assert_eq!(ErrorCode::RoleNotFound.fault(), Fault::Caller);
+        assert_eq!("role.not_found".parse::<ErrorCode>(), Ok(ErrorCode::RoleNotFound));
     }
 
     #[test]

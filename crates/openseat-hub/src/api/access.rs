@@ -1,7 +1,7 @@
 //! Who may open and change a space.
 
 use super::spaces::check_visibility;
-use super::{ApiResult, Caller, IfMatch, Json, Role, invalid, ok, space_for};
+use super::{ApiResult, Caller, IfMatch, Json, Role, invalid, ok, space_for, unknown_role};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -20,11 +20,14 @@ fn role_out(role: StoredRole) -> SpaceRole {
     }
 }
 
-fn role_in(role: SpaceRole) -> StoredRole {
+/// The stored role of a role in a body. A role this Hub does not know is
+/// refused.
+pub(super) fn role_in(role: SpaceRole) -> ApiResult<StoredRole> {
     match role {
-        SpaceRole::Owner => StoredRole::Owner,
-        SpaceRole::Collaborator => StoredRole::Collaborator,
-        SpaceRole::Viewer => StoredRole::Viewer,
+        SpaceRole::Owner => Ok(StoredRole::Owner),
+        SpaceRole::Collaborator => Ok(StoredRole::Collaborator),
+        SpaceRole::Viewer => Ok(StoredRole::Viewer),
+        SpaceRole::Unknown => Err(unknown_role("space")),
     }
 }
 
@@ -147,7 +150,7 @@ pub async fn put_noting(
                 rule.principal
             )));
         };
-        rules.push((principal, role_in(rule.role)));
+        rules.push((principal, role_in(rule.role)?));
     }
     let space = app
         .auth
