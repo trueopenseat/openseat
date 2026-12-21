@@ -77,6 +77,7 @@ pages = [
   { readme = "The crates" },
   { readme = "The dependency rule" },
   { doc = "docs/dashboard-build.md", nav_title = "Building the dashboard" },
+  { special = "rust-api" },
 ]
 
 # Placed, and not published yet.
