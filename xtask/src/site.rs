@@ -7,6 +7,8 @@ mod links;
 mod markdown;
 mod nav;
 mod pages;
+mod tools;
+mod urls;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -828,6 +830,43 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Vec<String>> {
         site_root,
         changelog_budget: CHANGELOG_BUDGET,
     })
+}
+
+/// `cargo xtask site-urls <version>`: four lines for `site/build.sh`, from
+/// the environment's `SITE_BASE_URL`.
+pub fn urls_main(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let version = args.next().unwrap_or_default();
+    let raw = std::env::var("SITE_BASE_URL").unwrap_or_default();
+    match urls::lines(&raw, &version) {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("site-urls: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `cargo xtask site-tools`: one tab-separated line per pinned tool.
+pub fn tools_main() -> ExitCode {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../site/tools.toml");
+    let result = std::fs::read_to_string(&path)
+        .map_err(|e| vec![format!("cannot read site/tools.toml: {e}")])
+        .and_then(|text| tools::lines(&text));
+    match result {
+        Ok(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(problems) => {
+            for p in problems {
+                eprintln!("site-tools: {p}");
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

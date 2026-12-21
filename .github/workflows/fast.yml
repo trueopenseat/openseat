@@ -19,6 +19,8 @@ on:
     paths-ignore:
       - "docs/**"
       - "**/*.md"
+      - "site/**"
+      - ".gitmodules"
   workflow_dispatch:
   # The `podman` job, once a night and by hand: it takes over an hour of
   # the machine that also runs the test gate.

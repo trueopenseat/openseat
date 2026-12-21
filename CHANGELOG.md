@@ -74,6 +74,9 @@ See the status and the known limitations in the [README](./README.md).
   Zola. Every document is placed in `site/nav.toml`, and a link to a
   missing page or heading fails the build. Six links whose headings had
   changed now point to them again.
+- The documents are published as a website by the workflow `site.yml`,
+  which builds and checks them on its own and compiles nothing of the
+  Hub. `site/build.sh` does the same work by hand.
 
 ### Dashboard: the Kubernetes views
 
