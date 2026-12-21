@@ -28,6 +28,7 @@ pub mod mail;
 pub mod pam_protocol;
 pub mod params;
 pub mod paths;
+pub mod permissions;
 pub mod plan;
 pub mod podman;
 pub mod ports;
