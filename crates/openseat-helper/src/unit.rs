@@ -1442,6 +1442,10 @@ pub struct RustUnit<'a> {
     pub jobs: u32,
     /// The most the build may write to its scratch directory.
     pub disk_bytes: u64,
+    /// The names of the alternative registries the Hub knows: Cargo reads
+    /// `CARGO_REGISTRIES_<NAME>_CREDENTIAL_PROVIDER` for each, and the unit
+    /// removes it.
+    pub registries: &'a [String],
 }
 
 /// The directory of `target/` that a profile builds into.
@@ -1468,7 +1472,7 @@ fn watched(p: &BuildParams<'_>, rust: &RustUnit<'_>, command: Vec<String>) -> Ve
 /// which systemd removes from a Rust unit's environment whatever its manager
 /// holds. systemd takes names, not patterns, so the `CARGO_BUILD_*` and
 /// `CARGO_TARGET_<triple>_*` ones are listed one by one.
-fn rust_unset(host: &str) -> Vec<String> {
+fn rust_unset(host: &str, registries: &[String]) -> Vec<String> {
     let mut names: Vec<String> = [
         "RUSTC_WRAPPER",
         "RUSTC_WORKSPACE_WRAPPER",
@@ -1477,6 +1481,13 @@ fn rust_unset(host: &str) -> Vec<String> {
         "RUSTDOCFLAGS",
         "CARGO_ENCODED_RUSTDOCFLAGS",
         "RUSTC_BOOTSTRAP",
+        "RUSTDOC",
+        "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS",
+        "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+        "CARGO_NET_GIT_FETCH_WITH_CLI",
+        "CARGO_HTTP_PROXY",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
         "CARGO_BUILD_BUILD_DIR",
         "CARGO_BUILD_DEP_INFO_BASEDIR",
         "CARGO_BUILD_INCREMENTAL",
@@ -1506,6 +1517,19 @@ fn rust_unset(host: &str) -> Vec<String> {
         .collect();
     for suffix in ["LINKER", "RUNNER", "RUSTFLAGS", "RUSTDOCFLAGS"] {
         names.push(format!("CARGO_TARGET_{triple}_{suffix}"));
+    }
+    for registry in registries {
+        let name: String = registry
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        names.push(format!("CARGO_REGISTRIES_{name}_CREDENTIAL_PROVIDER"));
     }
     names
 }
@@ -2033,7 +2057,7 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
     if let Some(rust) = &p.rust {
         properties.push(prop(
             "UnsetEnvironment",
-            Value::List(rust_unset(&rust.start.host)),
+            Value::List(rust_unset(&rust.start.host, rust.registries)),
         ));
     }
     properties.extend(sandbox(
@@ -3827,6 +3851,7 @@ mod tests {
             toolchain: dir(TOOLCHAIN, 2049, 41),
             jobs: 4,
             disk_bytes: 20 << 30,
+            registries: &[],
         });
         build(&host(), &params)
     }
@@ -3884,6 +3909,13 @@ mod tests {
             "CARGO_BUILD_JOBS",
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+            "CARGO_REGISTRY_GLOBAL_CREDENTIAL_PROVIDERS",
+            "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
+            "CARGO_NET_GIT_FETCH_WITH_CLI",
+            "CARGO_HTTP_PROXY",
+            "RUSTDOC",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
         ] {
             assert!(unset.iter().any(|n| n == name), "{name}");
         }
@@ -4061,6 +4093,20 @@ mod tests {
                 .argv
                 .contains(&"/data/builds/b/target/debug/web-server".to_owned())
         );
+    }
+
+    #[test]
+    fn every_registry_the_hub_knows_loses_its_credential_provider_variable() {
+        let names = rust_unset(
+            "x86_64-unknown-linux-gnu",
+            &["my-corp".to_owned(), "b.c".to_owned()],
+        );
+        for name in [
+            "CARGO_REGISTRIES_MY_CORP_CREDENTIAL_PROVIDER",
+            "CARGO_REGISTRIES_B_C_CREDENTIAL_PROVIDER",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name}");
+        }
     }
 
     #[test]

@@ -1116,10 +1116,6 @@ impl Helper {
         else {
             unreachable!("called for `start_build` only");
         };
-        if *procedure == Procedure::RustCargo || rust.is_some() {
-            // F6 starts the two units here, after `check_no_cargo_config`.
-            return Err(Refusal::refused("this helper does not build Rust yet"));
-        }
         let policy = &self.policy;
         let layout = &policy.layout;
         let data = self.data_root()?;
@@ -1131,6 +1127,11 @@ impl Helper {
             .map_err(|e| {
                 Refusal::refused(format!("{}; ask for `prepare_build` first", e.message))
             })?;
+        if *procedure == Procedure::RustCargo || rust.is_some() {
+            check_no_cargo_config(&build_dir)?;
+            // F6 starts the two units here.
+            return Err(Refusal::refused("this helper does not build Rust yet"));
+        }
         let environment = files::open_beneath(
             &data,
             &Path::new("envs").join(key_component(environment_key)),
@@ -2770,9 +2771,9 @@ fn arm_refusal(unit: &str, error: crate::deadline::ArmError) -> Refusal {
 /// limits what it does with the sources. Looks, without following a link,
 /// through the scratch directory's own handle, and refuses when
 /// `project/.cargo`, `home/.cargo` or `.cargo` of the scratch exists, of any
-/// type. The Rust build starts (F6) call it before either unit.
-// Called by the Rust build starts of F6; tested here.
-#[allow(dead_code)]
+/// type, and when `cargo-home` is not a plain directory or its `config.toml`
+/// or `config` is a link or anything but a regular file. Called before the
+/// Rust units start.
 pub(crate) fn check_no_cargo_config(scratch: impl AsFd) -> Result<(), Refusal> {
     let refuse = |place: &str| {
         Refusal::refused(format!(
@@ -2783,6 +2784,25 @@ pub(crate) fn check_no_cargo_config(scratch: impl AsFd) -> Result<(), Refusal> {
     let name = OsStr::new(".cargo");
     if files::stat_at(&scratch, name)?.is_some() {
         return Err(refuse(""));
+    }
+    // The Hub's own configuration is read from `cargo-home`: a directory
+    // of its own, and files the Hub wrote, never links.
+    if let Some(stat) = files::stat_at(&scratch, OsStr::new("cargo-home"))? {
+        if stat.st_mode & 0o170_000 != 0o040_000 {
+            return Err(Refusal::refused(
+                "`cargo-home` in the build's directory is not a plain directory",
+            ));
+        }
+        let home = files::open_beneath(&scratch, Path::new("cargo-home"))?;
+        for file in ["config.toml", "config"] {
+            if let Some(stat) = files::stat_at(&home, OsStr::new(file))?
+                && stat.st_mode & 0o170_000 != 0o100_000
+            {
+                return Err(Refusal::refused(format!(
+                    "`cargo-home/{file}` in the build's directory is not a regular file"
+                )));
+            }
+        }
     }
     for place in ["project", "home"] {
         let dir = match files::open_beneath(&scratch, Path::new(place)) {
@@ -2822,6 +2842,22 @@ mod arm_refusal_tests {
             assert!(check().is_err(), "{place} link");
             std::fs::remove_file(&path).unwrap();
             assert!(check().is_ok());
+        }
+        // `cargo-home`: a directory, with regular files or none.
+        let home = scratch.path().join("cargo-home");
+        symlink("/nonexistent", &home).unwrap();
+        assert!(check().is_err(), "cargo-home link");
+        std::fs::remove_file(&home).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        assert!(check().is_ok());
+        std::fs::write(home.join("config.toml"), "").unwrap();
+        assert!(check().is_ok());
+        for name in ["config.toml", "config"] {
+            let file = home.join(name);
+            let _ = std::fs::remove_file(&file);
+            symlink("/etc/passwd", &file).unwrap();
+            assert!(check().is_err(), "{name} link");
+            std::fs::remove_file(&file).unwrap();
         }
     }
 

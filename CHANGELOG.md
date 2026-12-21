@@ -130,6 +130,20 @@ See the status and the known limitations in the [README](./README.md).
   limit, and also stops a build when the disk has less free than 1 GiB or
   5 % of its size, whichever is smaller. Only Rust builds use it.
 
+- The measure walks each directory by its handle, so a tree deeper than
+  the longest path is still counted. A directory of the build user that
+  cannot be read is made readable and counted again; any other one that
+  cannot be read is over the limit.
+
+- A Rust build unit removes the Cargo and Rust variables that could
+  change where Cargo looks, how it signs in or what it loads: the
+  credential providers (also those of each registry), `CARGO_HTTP_PROXY`,
+  `CARGO_NET_GIT_FETCH_WITH_CLI`, `RUSTDOC`, `LD_PRELOAD` and
+  `LD_LIBRARY_PATH`. The `build_env` setting of the helper is limited to
+  three names and cannot set any of these. The helper also refuses a Rust
+  build whose directory holds a `.cargo` configuration or a linked Cargo
+  home.
+
 ### Dashboard: the Kubernetes views
 
 - **Administration, Backends and Status show a `kubernetes` backend:** the

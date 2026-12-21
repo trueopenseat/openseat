@@ -22,7 +22,7 @@ use openseat_helper::unit::{Handles, Host, Unit, Value};
 use openseat_types::config::HubConfig;
 use openseat_types::helper_protocol::{
     HelperErrorCode, MAX_FRAME, Operation, Outcome, PROTOCOL_VERSION, Procedure, Reply, Request,
-    Response, UnitInfo, UnitState, encode_frame, read_frame,
+    Response, RustPhase, RustStart, UnitInfo, UnitState, encode_frame, read_frame,
 };
 use openseat_types::id::{BuildId, BundleId, InstanceId, SpaceId};
 use openseat_types::paths::Prefix;
@@ -1798,6 +1798,42 @@ fn rand_bits() -> u128 {
 
 fn uuid_bits(text: &str) -> u128 {
     u128::from_str_radix(&text.replace('-', ""), 16).unwrap()
+}
+
+#[test]
+fn a_rust_build_over_a_directory_with_a_cargo_configuration_is_refused() {
+    let world = World::new();
+    let (build, key, dir) = hub_build(&world, "Cargo.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let rust_build = || Operation::StartBuild {
+        steps: Vec::new(),
+        bundle_path: None,
+        build_id: build,
+        lockfile: dir.join("project/Cargo.lock"),
+        interpreter_path: INTERPRETER.into(),
+        environment_key: key.clone(),
+        procedure: Procedure::RustCargo,
+        proxy_port: 3128,
+        rust: Some(RustStart {
+            phase: RustPhase::Fetch,
+            toolchain_dir: "/usr".into(),
+            host: "x86_64-unknown-linux-gnu".into(),
+            package: None,
+            bin: "hello".into(),
+            features: Vec::new(),
+            default_features: true,
+            profile: "release".into(),
+        }),
+    };
+    // Without a configuration the helper gets as far as its own refusal.
+    world.refused(rust_build(), Refused, "does not build Rust yet");
+    // With one, in the project, it is refused for that, and nothing starts.
+    std::fs::create_dir(dir.join("project/.cargo")).unwrap();
+    world.refused(rust_build(), Refused, ".cargo");
+    assert!(world.started().is_empty());
 }
 
 fn start_build(world: &World, build: BuildId, key: &str, dir: &Path, lockfile: &str) -> Operation {

@@ -428,42 +428,117 @@ fn disk_interval() -> Duration {
 
 /// The size of every file beneath `dir`, in bytes on the disk
 /// (`st_blocks * 512`), without following links and without leaving the
-/// file system. The same sum as the helper's `watch-disk` takes. A
-/// directory that may not be read counts as `u64::MAX`: what it holds
-/// cannot be measured.
+/// file system. The same sum, by the same walk, as the helper's
+/// `watch-disk` takes: by directory handle, so that no path is too long,
+/// and every error but a name that is gone makes the size `u64::MAX`.
+/// A directory of the Hub's own user without the modes to read it is
+/// given `u+rwx` first.
 pub(crate) fn measure_tree(dir: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
-    let root = match std::fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(e) if denied(&e) => return u64::MAX,
-        Err(_) => return 0,
+    use rustix::fs::CWD;
+    let me = rustix::process::geteuid().as_raw();
+    let root = match open_directory(CWD, dir.as_os_str(), me) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => return 0,
+        Err(()) => return u64::MAX,
     };
-    let device = root.dev();
+    let Ok(stat) = rustix::fs::fstat(&root) else {
+        return u64::MAX;
+    };
     let mut total = 0u64;
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(path) = pending.pop() {
-        let entries = match std::fs::read_dir(&path) {
-            Ok(entries) => entries,
-            Err(e) if denied(&e) => return u64::MAX,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let meta = match std::fs::symlink_metadata(entry.path()) {
-                Ok(meta) => meta,
-                Err(e) if denied(&e) => return u64::MAX,
-                Err(_) => continue,
-            };
-            if meta.dev() != device {
-                continue;
+    match walk(root, stat.st_dev, me, &mut total) {
+        Ok(()) => total,
+        Err(()) => u64::MAX,
+    }
+}
+
+/// Opens a directory by name without following a link. `Ok(None)`: it is
+/// gone. `Err`: it cannot be opened, even after its own owner's modes were
+/// widened.
+fn open_directory(
+    parent: impl rustix::fd::AsFd,
+    name: &std::ffi::OsStr,
+    me: u32,
+) -> std::result::Result<Option<rustix::fd::OwnedFd>, ()> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use rustix::io::Errno;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(&parent, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::ACCESS) => {
+            // Its owner may widen it: look at it without reading it.
+            let path_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let held = openat(&parent, name, path_flags, Mode::empty()).map_err(|_| ())?;
+            let stat = rustix::fs::fstat(&held).map_err(|_| ())?;
+            if stat.st_uid != me {
+                return Err(());
             }
-            total = total.saturating_add(meta.blocks().saturating_mul(512));
-            if meta.is_dir() {
-                pending.push(entry.path());
+            let through = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&held));
+            let mode = Mode::from_raw_mode(stat.st_mode & 0o7777) | Mode::RWXU;
+            rustix::fs::chmodat(
+                rustix::fs::CWD,
+                through.as_str(),
+                mode,
+                rustix::fs::AtFlags::empty(),
+            )
+            .map_err(|_| ())?;
+            openat(&parent, name, flags, Mode::empty())
+                .map(Some)
+                .map_err(|_| ())
+        }
+        Err(_) => Err(()),
+    }
+}
+
+/// Adds the size of everything beneath the open directory `fd`.
+fn walk(
+    fd: rustix::fd::OwnedFd,
+    device: u64,
+    me: u32,
+    total: &mut u64,
+) -> std::result::Result<(), ()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, fchmod, fstat, statat};
+    use rustix::io::Errno;
+    let stat = fstat(&fd).map_err(|_| ())?;
+    if stat.st_uid == me && stat.st_mode & 0o700 != 0o700 {
+        let widened = Mode::from_raw_mode(stat.st_mode & 0o7777) | Mode::RWXU;
+        fchmod(&fd, widened).map_err(|_| ())?;
+    }
+    // The names first, so that one descriptor per level stays open.
+    let mut names = Vec::new();
+    {
+        let mut dir = Dir::read_from(&fd).map_err(|_| ())?;
+        while let Some(entry) = dir.read() {
+            let entry = entry.map_err(|_| ())?;
+            let name = entry.file_name().to_bytes();
+            if name != b"." && name != b".." {
+                names.push(std::ffi::OsString::from(
+                    <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name),
+                ));
             }
         }
     }
-    total
+    for name in names {
+        let stat = match statat(&fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(_) => return Err(()),
+        };
+        if stat.st_dev != device {
+            continue;
+        }
+        *total = total.saturating_add(
+            u64::try_from(stat.st_blocks)
+                .unwrap_or(0)
+                .saturating_mul(512),
+        );
+        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+            && let Some(child) = open_directory(&fd, name.as_os_str(), me)?
+        {
+            walk(child, device, me, total)?;
+        }
+    }
+    Ok(())
 }
 
 /// The scratch directory of a build: the parent of its `project/`
@@ -660,7 +735,7 @@ impl BuildRunner for LocalRunner {
                 ticker.tick().await;
                 loop {
                     tokio::select! {
-                        ended = &mut waiting => break Some(ended),
+                        ended = &mut waiting => break Ok(ended),
                         _ = ticker.tick(), if job.disk_limit.is_some() => {
                             let limit = job.disk_limit.unwrap_or(u64::MAX);
                             let scratch = scratch_of(&job.workdir).to_path_buf();
@@ -669,30 +744,37 @@ impl BuildRunner for LocalRunner {
                                     .await
                                     .unwrap_or(0);
                             if size > limit {
-                                break None;
+                                break Err(size);
                             }
                         }
                     }
                 }
             };
-            let Some(ended) = ended else {
-                guard.kill_now();
-                let _ = child.wait().await;
-                guard.disarm();
-                let limit = job.disk_limit.unwrap_or(0);
-                let gib = if limit.is_multiple_of(1 << 30) {
-                    (limit >> 30).to_string()
-                } else {
-                    format!("{:.1}", limit as f64 / (1u64 << 30) as f64)
-                };
-                let _ = logs::append_line(
-                    &job.log,
-                    &format!(
-                        "openseat: the build wrote more than {gib} GiB (builds.rust.disk); it \
+            let ended = match ended {
+                Ok(ended) => ended,
+                Err(size) => {
+                    guard.kill_now();
+                    let _ = child.wait().await;
+                    guard.disarm();
+                    let limit = job.disk_limit.unwrap_or(0);
+                    let gib = if limit.is_multiple_of(1 << 30) {
+                        (limit >> 30).to_string()
+                    } else {
+                        format!("{:.1}", limit as f64 / (1u64 << 30) as f64)
+                    };
+                    let line = if size == u64::MAX {
+                        "openseat: a directory of the build could not be read, so its size is not \
+                     known; it is stopped"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "openseat: the build wrote more than {gib} GiB (builds.rust.disk); it \
                          is stopped"
-                    ),
-                );
-                return Ok(BuildOutcome::DiskLimit { step: n });
+                        )
+                    };
+                    let _ = logs::append_line(&job.log, &line);
+                    return Ok(BuildOutcome::DiskLimit { step: n });
+                }
             };
             match ended {
                 Ok(Ok(status)) => {
@@ -2994,6 +3076,37 @@ mod tests {
         );
         spec.bundle = None;
         assert!(extra_steps(&spec, env_dir).is_err());
+    }
+
+    #[test]
+    fn a_tree_deeper_than_the_longest_path_is_measured() {
+        use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+        let dir = tempfile::tempdir().unwrap();
+        let open = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut fd = openat(CWD, dir.path(), open, Mode::empty()).unwrap();
+        let name = "d".repeat(200);
+        for _ in 0..25 {
+            mkdirat(&fd, name.as_str(), Mode::from_raw_mode(0o755)).unwrap();
+            fd = openat(&fd, name.as_str(), open, Mode::empty()).unwrap();
+        }
+        let file = openat(
+            &fd,
+            "big",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o644),
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut std::fs::File::from(file), &vec![1u8; 4_000_000]).unwrap();
+        let size = measure_tree(dir.path());
+        assert!((4_000_000..5_000_000).contains(&size), "{size}");
+        // A directory with no modes of the Hub's own user is widened.
+        use std::os::unix::fs::PermissionsExt;
+        let odd = dir.path().join("odd");
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("a"), vec![1u8; 100_000]).unwrap();
+        std::fs::set_permissions(&odd, std::fs::Permissions::from_mode(0o0)).unwrap();
+        assert!(measure_tree(&odd) < u64::MAX);
+        assert_eq!(measure_tree(&dir.path().join("none")), 0);
     }
 
     #[tokio::test]
