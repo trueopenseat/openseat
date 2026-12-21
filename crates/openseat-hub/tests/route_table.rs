@@ -10,6 +10,10 @@ use openseat_hub::api::{self, Caller, Ctx, ErrorMark};
 use openseat_hub::startup;
 use openseat_hub::state::App;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
+use openseat_types::api::{
+    Method, Route, admin, backends, content_types, groups, identities, images, nodes, rebuilds,
+    users,
+};
 use openseat_types::config::HubConfig;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -291,4 +295,154 @@ async fn a_caller_made_for_a_review_is_checked_as_its_route_is() {
     assert_eq!(error.0.code.as_str(), "auth.forbidden");
     assert!(Caller::of_person(admin_session, ctx(), &integrations::CREATE).is_ok());
     assert!(Caller::of_person(olga_session, ctx(), &tokens::LIST).is_ok());
+}
+
+/// A path with something in each variable segment: the space `sales`.
+fn concrete(template: &str) -> String {
+    template
+        .replace("{name}", "sales")
+        .replace("{id}", &openseat_types::id::DeploymentId::new().to_string())
+        .replace("{number}", "1")
+        .replace("{secret}", "A_NAME")
+        .replace("{value}", "an-alias")
+        .replace("{integration}", "nothing-here")
+}
+
+/// A token of the account that made `token`, with these scopes.
+async fn token_with(fixture: &Fixture, token: &str, scopes: &[&str]) -> String {
+    let made = json(
+        fixture,
+        "POST",
+        "/api/v1/tokens",
+        token,
+        serde_json::json!({"label": "narrow", "scopes": scopes}),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    made.json()["value"].as_str().unwrap().to_owned()
+}
+
+/// What a refused request must leave as it was: the accounts, the groups
+/// and the space `sales`.
+async fn snapshot(fixture: &Fixture) -> Vec<serde_json::Value> {
+    let mut seen = Vec::new();
+    for path in ["/api/v1/users", "/api/v1/groups", "/api/v1/spaces/sales"] {
+        let answer = send(
+            fixture,
+            "GET",
+            path,
+            Some(&fixture.admin),
+            &[],
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}");
+        seen.push(answer.json());
+    }
+    seen
+}
+
+/// Calls each route once with this token and expects `403`.
+async fn all_refuse(fixture: &Fixture, token: &str, routes: &[Route]) {
+    for route in routes {
+        let path = concrete(route.path);
+        let mut headers = vec![("content-type", "application/json")];
+        if route.if_match {
+            headers.push(("if-match", "1"));
+        }
+        let body = if route.method == Method::Get {
+            Body::empty()
+        } else {
+            Body::from("{}")
+        };
+        let answer = send(
+            fixture,
+            route.method.as_str(),
+            &path,
+            Some(token),
+            &headers,
+            body,
+        )
+        .await;
+        assert_eq!(
+            (answer.status, answer.error.as_deref()),
+            (StatusCode::FORBIDDEN, Some("auth.forbidden")),
+            "{} {}",
+            route.method,
+            route.path
+        );
+    }
+}
+
+/// The fixture of the refusal tests: the administrator, olga (a publisher)
+/// who owns the private space `sales`, and two narrow tokens: the
+/// administrator's with the scope `read`, and olga's with `run:other`, which
+/// opens `sales` and gives nothing there.
+struct Narrow {
+    fixture: Fixture,
+    admin_read: String,
+    olga_other: String,
+}
+
+async fn narrow() -> Narrow {
+    let fixture = fixture().await;
+    let olga = account(&fixture, "olga", "publisher").await;
+    let made = json(
+        &fixture,
+        "POST",
+        "/api/v1/spaces",
+        &olga,
+        serde_json::json!({"name": "sales", "visibility": "private"}),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let admin_read = token_with(&fixture, &fixture.admin, &["read"]).await;
+    let olga_other = token_with(&fixture, &olga, &["run:other"]).await;
+    Narrow {
+        fixture,
+        admin_read,
+        olga_other,
+    }
+}
+
+/// The routes of the server's group (Task D4).
+const SERVER_ROUTES: &[Route] = &[
+    users::CREATE,
+    users::LIST,
+    users::GET,
+    users::UPDATE,
+    users::DELETE,
+    identities::LIST,
+    identities::CREATE,
+    identities::DELETE,
+    groups::LIST,
+    groups::CREATE,
+    groups::GET,
+    groups::PUT,
+    groups::DELETE,
+    nodes::LIST,
+    nodes::CONFIRMATION,
+    nodes::CONFIRM,
+    nodes::DRAIN,
+    rebuilds::CREATE,
+    rebuilds::GET,
+    rebuilds::CANCEL,
+    backends::LIST,
+    backends::SET_STATE,
+    images::LIST,
+    admin::STATUS,
+    content_types::CHECK,
+    content_types::RELOAD,
+];
+
+/// The routes of the server's group that need an account permission.
+const SERVER_ACCOUNT_ROUTES: &[Route] = &[users::ME];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_row_of_the_servers_routes_refuses_a_credential_without_its_need() {
+    let n = narrow().await;
+    let before = snapshot(&n.fixture).await;
+    all_refuse(&n.fixture, &n.admin_read, SERVER_ROUTES).await;
+    all_refuse(&n.fixture, &n.olga_other, SERVER_ACCOUNT_ROUTES).await;
+    assert_eq!(snapshot(&n.fixture).await, before);
 }

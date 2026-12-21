@@ -56,10 +56,9 @@ async fn member_ids(app: &App, names: &[String]) -> ApiResult<Vec<UserId>> {
 
 pub async fn list(
     State(app): State<Arc<App>>,
-    caller: Caller,
+    _caller: Caller,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let mut groups = app.store.list_groups().await?;
     groups.sort_by(|a, b| a.name.cmp(&b.name));
     let page = page(
@@ -83,7 +82,6 @@ pub async fn create(
     caller: Caller,
     Json(body): Json<GroupBody>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let members = member_ids(&app, &body.members).await?;
     let group = app
         .auth
@@ -94,10 +92,9 @@ pub async fn create(
 
 pub async fn get(
     State(app): State<Arc<App>>,
-    caller: Caller,
+    _caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     Ok(ok(&group_out(&app, by_name(&app, &name).await?).await?))
 }
 
@@ -108,7 +105,6 @@ pub async fn put(
     IfMatch(revision): IfMatch,
     Json(body): Json<GroupBody>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let group = by_name(&app, &name).await?;
     let members = member_ids(&app, &body.members).await?;
     let group = app
@@ -123,7 +119,6 @@ pub async fn delete(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let group = by_name(&app, &name).await?;
     app.auth
         .delete_group(&caller.p, group.id, group.revision)

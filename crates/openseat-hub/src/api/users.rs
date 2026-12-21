@@ -9,7 +9,6 @@ use axum::response::Response;
 use openseat_auth::admin::UserChange;
 use openseat_store::model::{self, ServerRole as StoredRole};
 use openseat_store::repo::{GroupRepo, StoreError, UserRepo};
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::users::{CreateUser, UpdateUser, User, UserListQuery};
 use openseat_types::api::{ServerRole, Timestamp};
 use std::sync::Arc;
@@ -75,16 +74,14 @@ async fn by_name(app: &App, name: &str) -> ApiResult<model::User> {
 }
 
 pub async fn me(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.p.require(Needed::Read, None)?;
     Ok(ok(&user_out(&app, caller.p.user.clone(), None).await?))
 }
 
 pub async fn list(
     State(app): State<Arc<App>>,
-    caller: Caller,
+    _caller: Caller,
     Query(query): Query<UserListQuery>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let mut users = app.store.list_users_numbered().await?;
     if let Some(q) = query.q.as_deref().map(str::to_lowercase) {
         users.retain(|(u, _)| {
@@ -132,10 +129,9 @@ pub async fn create(
 
 pub async fn get(
     State(app): State<Arc<App>>,
-    caller: Caller,
+    _caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     Ok(ok(&user_out(&app, by_name(&app, &name).await?, None).await?))
 }
 
@@ -146,7 +142,6 @@ pub async fn update(
     IfMatch(revision): IfMatch,
     Json(body): Json<UpdateUser>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let mut user = by_name(&app, &name).await?;
     if user.revision != revision {
         return Err(StoreError::Conflict.into());
@@ -179,7 +174,6 @@ pub async fn delete(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let user = by_name(&app, &name).await?;
     // The deletion removes the user's connections; the services are then
     // asked to revoke their tokens.

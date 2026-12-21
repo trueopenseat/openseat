@@ -782,4 +782,73 @@ mod tests {
             assert_eq!(row_for(route).also, *also, "{}", route.path);
         }
     }
+
+    /// The files of `src/api/` whose handlers check through the table
+    /// only. Each task that moves a group of files adds them here.
+    const MOVED: &[&str] = &[
+        "users.rs",
+        "groups.rs",
+        "identities.rs",
+        "nodes.rs",
+        "rebuilds.rs",
+        "backends.rs",
+        "images.rs",
+        "admin.rs",
+    ];
+
+    /// What a handler of a moved file may not say: the checks by hand that
+    /// the table replaced.
+    const BY_HAND: &[&str] = &[
+        "Role::Viewer",
+        "Role::Collaborator",
+        "Role::Owner",
+        "Needed::",
+        "require_admin",
+        ".require(",
+        "space_for(",
+        "space_by_id_for(",
+        "acts_as_collaborator",
+        "is_admin()",
+        "require_token_management",
+        "AdminCaller",
+        "ReadingCaller",
+        "may_create_space",
+    ];
+
+    /// The lines of `text` that hold `pattern`. `Role::` is the access role
+    /// only with no identifier character before it: `ServerRole::` and
+    /// `StoredRole::` are not checks.
+    fn lines_with(text: &str, pattern: &str) -> Vec<usize> {
+        let mut found = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            for (at, _) in line.match_indices(pattern) {
+                let before = line[..at].chars().next_back();
+                let part_of_a_name = pattern.starts_with("Role::")
+                    && before.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if !part_of_a_name {
+                    found.push(n + 1);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn the_moved_files_check_through_the_table_only() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+        let mut found = Vec::new();
+        for file in MOVED {
+            let text = std::fs::read_to_string(dir.join(file))
+                .unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
+            for pattern in BY_HAND {
+                for line in lines_with(&text, pattern) {
+                    found.push(format!("{file}:{line}: `{pattern}`"));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "checks by hand in files that check through the route table: {found:#?}"
+        );
+    }
 }

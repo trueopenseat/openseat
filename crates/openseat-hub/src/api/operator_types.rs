@@ -16,20 +16,6 @@ use openseat_types::api::tokens::Needed;
 use openseat_types::event::{Event, EventSink};
 use std::sync::Arc;
 
-/// A caller who is an administrator. As an argument of a handler before
-/// the body, it refuses anyone else before the body is read.
-pub struct AdminCaller(pub Caller);
-
-impl FromRequestParts<Arc<App>> for AdminCaller {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> ApiResult<Self> {
-        let caller = Caller::from_request_parts(parts, app).await?;
-        caller.require_admin()?;
-        Ok(AdminCaller(caller))
-    }
-}
-
 /// A caller who may read. As an argument of a handler before the body,
 /// it refuses anyone else before the body is read.
 pub struct ReadingCaller(pub Caller);
@@ -48,7 +34,7 @@ impl FromRequestParts<Arc<App>> for ReadingCaller {
 /// of its own; nothing is installed.
 pub async fn check(
     State(app): State<Arc<App>>,
-    AdminCaller(_caller): AdminCaller,
+    _caller: Caller,
     Json(request): Json<CheckRequest>,
 ) -> ApiResult<Response> {
     if !request.within_limits() {
@@ -109,7 +95,6 @@ pub async fn reload(
     caller: Caller,
     Query(query): Query<ReloadQuery>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     // In a cluster the definitions are alike on every node (C158(1)); a
     // reload goes through where another active node has the same, or the
     // operator says `first` (C159).

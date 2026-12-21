@@ -24,7 +24,6 @@ pub async fn create(
     caller: Caller,
     Json(body): Json<RebuildRequest>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     // A move builds on its target alone; a rebuild in place on the
     // backend of each space. Only backends with spaces count: a rebuild
     // of all spaces builds nothing on a backend without any (F10 of the
@@ -126,10 +125,9 @@ async fn refuse_unless_both_move(app: &App, body: &RebuildRequest, to: &str) -> 
 /// A rebuild with each space's state, deployment and reason.
 pub async fn get(
     State(app): State<Arc<App>>,
-    caller: Caller,
+    _caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let id = rebuild_id(&id)?;
     match app.deployer.rebuild(id).await? {
         Some(rebuild) => Ok(ok(&rebuild)),
@@ -143,7 +141,6 @@ pub async fn cancel(
     caller: Caller,
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let id = rebuild_id(&id)?;
     let rebuild = app.deployer.cancel_rebuild(id, caller.user_id()).await?;
     Ok(ok(&rebuild))
