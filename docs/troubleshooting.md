@@ -766,6 +766,23 @@ The lockfile takes a package from a kind of source the Hub does not install
 from, such as a local path, a Git repository or an editable install. Publish
 the package to a package index, or use a released version.
 
+### `restore.lockfile_outdated`
+
+HTTP none. Fault: bundle.
+
+Cargo would change `Cargo.lock`, so it does not match `Cargo.toml`. A Rust
+build never changes the lockfile. Run `cargo update -w` or `cargo build`
+locally, commit the new `Cargo.lock`, and deploy again.
+
+### `restore.lockfile_version`
+
+HTTP none. Fault: bundle.
+
+The lockfile's version is one the chosen toolchain or the Hub does not read.
+Version 4 needs Rust 1.78 or later: name a newer toolchain in
+`[runtime] rust`, or write the file again with `cargo +1.77
+generate-lockfile`.
+
 ### `restore.interpreter_unavailable`
 
 HTTP none. Fault: operator.

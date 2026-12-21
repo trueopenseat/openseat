@@ -123,6 +123,10 @@ See the status and the known limitations in the [README](./README.md).
   built again: only a record that holds a C library is also judged on it.
   A definition can read `ctx.platform.rust`, the list of the listed Rust
   toolchains' versions; it is named among the unstable parts.
+- The Hub reads `Cargo.lock` files: every lockfile version, their
+  checksums and the hosts they need. Nothing builds Rust yet. There are two
+  new error codes, `restore.lockfile_outdated` and
+  `restore.lockfile_version`.
 
 - Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
   socket it must serve on. No running instance is replaced for it.
