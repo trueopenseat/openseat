@@ -6,9 +6,11 @@
 //! seeded roles with the checks of today.
 
 mod legacy;
+mod seeded;
 mod set;
 
 pub use legacy::{ScopeGrant, legacy_word};
+pub use seeded::{Reach, RoleKind, SEEDED, SeededRole, seeded};
 pub use set::PermSet;
 
 use std::fmt;
