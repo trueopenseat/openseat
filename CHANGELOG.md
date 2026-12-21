@@ -77,6 +77,10 @@ See the status and the known limitations in the [README](./README.md).
 - The documents are published as a website by the workflow `site.yml`,
   which builds and checks them on its own and compiles nothing of the
   Hub. `site/build.sh` does the same work by hand.
+- The site has search: `site/build.sh` indexes the built pages with
+  Pagefind, and `site/checks/search.mjs` checks in a browser that a
+  command or an error code finds its page. The site workflow's actions now
+  run on Node.js 24.
 
 ### Dashboard: the Kubernetes views
 

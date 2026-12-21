@@ -1142,3 +1142,27 @@ fn a_tag_never_deploys_and_a_deploy_is_never_cancelled() {
     let head = text.split("\njobs:").next().unwrap();
     assert!(!head.contains("\nconcurrency:"));
 }
+
+#[test]
+fn the_root_page_sends_to_dev_and_loads_nothing() {
+    let script =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../site/build.sh"))
+            .unwrap();
+    for needed in [
+        "<meta http-equiv=\"refresh\" content=\"0; url=dev/\">",
+        "<a href=\"dev/\">",
+        "<link rel=\"canonical\" href=\"${ROOT}dev/\">",
+        "Content-Security-Policy",
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "\"$out/index.html\"",
+        "\"$out/404.html\"",
+        "S6",
+    ] {
+        assert!(script.contains(needed), "build.sh lacks: {needed}");
+    }
+    assert!(!script.contains("<script"), "the root pages hold no script");
+    assert!(
+        !script.contains("style="),
+        "the root pages hold no inline style"
+    );
+}
