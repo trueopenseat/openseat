@@ -1,0 +1,6 @@
+[target.x86_64-unknown-linux-gnu]
+runner = "/bin/false"
+
+[build]
+rustflags = ["--cfg", "hostile_flags"]
+rustc-wrapper = "./wrap.sh"
