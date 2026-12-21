@@ -1132,7 +1132,15 @@ impl EnvBuilder {
             EnvironmentPlan::RRenv { lockfile, r } => (lockfile, r, true),
             // A Rust environment is never in an image and is private to
             // its space; it plans in its own module.
-            EnvironmentPlan::RustCargo { .. } => return self.plan_rust(plan, bundle_dir, space_id),
+            EnvironmentPlan::RustCargo { .. } => {
+                if image.is_some() {
+                    return Err(Error::new(
+                        ErrorCode::PlanToolUnavailable,
+                        "a Rust environment is not built in an image in this release. Deploy it on a `systemd` or `process` backend",
+                    ));
+                }
+                return self.plan_rust(plan, bundle_dir, space_id);
+            }
         };
         let kind = Path::new(lockfile_name)
             .file_name()

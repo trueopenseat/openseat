@@ -69,6 +69,18 @@ pub struct SourceFile {
     pub size: u64,
 }
 
+/// A part of a vendor path: 1 to 255 letters, digits, `.`, `_` and `-`, not
+/// starting with `-`, and not `.` or `..`.
+fn vendor_name_ok(name: &str) -> bool {
+    (1..=255).contains(&name.len())
+        && !name.starts_with('-')
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn invalid(why: String) -> Error {
     Error::new(ErrorCode::PlanInvalidProjectFile, why)
 }
@@ -241,28 +253,42 @@ impl EnvBuilder {
             }
         }
         if let Some(vendor) = vendor {
+            let refused = |why: &str| {
+                invalid(format!(
+                    "the vendor directory `{}` {why}; name a directory relative to the bundle's root, without `..` or links",
+                    vendor.escape_debug()
+                ))
+            };
             let relative = Path::new(vendor);
-            let plain = !vendor.is_empty()
-                && relative
-                    .components()
-                    .all(|c| matches!(c, Component::Normal(_)));
-            let mut walked = bundle_dir.to_path_buf();
-            let mut is_dir = plain;
-            if plain {
-                for component in relative.components() {
-                    walked.push(component);
-                    is_dir = std::fs::symlink_metadata(&walked)
-                        .map(|m| m.is_dir())
-                        .unwrap_or(false);
-                    if !is_dir {
-                        break;
-                    }
-                }
+            let mut names = Vec::new();
+            for component in relative.components() {
+                let Component::Normal(name) = component else {
+                    return Err(refused("is not a plain relative path"));
+                };
+                let Some(name) = name.to_str().filter(|n| vendor_name_ok(n)) else {
+                    return Err(refused(
+                        "has a part that is not made of letters, digits, `.`, `_` and `-`",
+                    ));
+                };
+                names.push(name);
             }
-            if !is_dir {
-                return Err(invalid(format!(
-                    "the vendor directory `{vendor}` is not a plain directory of the bundle"
-                )));
+            if names.is_empty() {
+                return Err(refused("is empty"));
+            }
+            if names[0] == "target" || names.contains(&".cargo") {
+                return Err(refused(
+                    "is in a place a build does not copy (`target` or `.cargo`)",
+                ));
+            }
+            let mut walked = bundle_dir.to_path_buf();
+            for name in &names {
+                walked.push(name);
+                let is_dir = std::fs::symlink_metadata(&walked)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                if !is_dir {
+                    return Err(refused("is not a plain directory of the bundle"));
+                }
             }
         }
 
@@ -784,5 +810,132 @@ mod tests {
             rust.registries,
             ["crates-io sparse+https://index.crates.io/"]
         );
+    }
+
+    #[test]
+    fn a_vendor_directory_must_be_one_the_build_copies() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        for dir in ["vendor", "x/.cargo", "target/vendor", "a/b"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+        for ok in ["vendor", "a/b"] {
+            b.plan(&with(|p| set_vendor(p, ok)), &root, space())
+                .unwrap();
+        }
+        symlink(root.join("vendor"), root.join("linked")).unwrap();
+        symlink(root.join("vendor"), root.join("a/linkdir")).unwrap();
+        for bad in [
+            "target",
+            "target/vendor",
+            "x/.cargo",
+            ".cargo",
+            "linked",
+            "a/linkdir",
+            "vendor\"x",
+            "vendor\nx",
+            "vend or",
+            "/abs",
+            "a/../vendor",
+            "./vendor",
+            "",
+        ] {
+            let e = b
+                .plan(&with(|p| set_vendor(p, bad)), &root, space())
+                .unwrap_err();
+            assert_eq!(
+                e.code,
+                ErrorCode::PlanInvalidProjectFile,
+                "{bad:?}: {}",
+                e.message
+            );
+            assert!(
+                e.message.contains("relative to the bundle's root"),
+                "{}",
+                e.message
+            );
+            assert!(!e.message.contains('\n'), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_fifo_in_the_source_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let fifo = std::ffi::CString::new(root.join("src/pipe").to_str().unwrap()).unwrap();
+        assert_eq!(
+            rustix::fs::mkfifoat(
+                rustix::fs::CWD,
+                fifo.as_c_str(),
+                rustix::fs::Mode::from_raw_mode(0o600)
+            ),
+            Ok(())
+        );
+        let e = walk_source(&root).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+        assert!(e.message.contains("src/pipe"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_mirror_in_the_configuration_changes_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let sum = "0".repeat(63) + "1";
+        std::fs::write(
+            root.join("Cargo.lock"),
+            format!(
+                "version = 3\n\n[[package]]\nname = \"itoa\"\nversion = \"1.0.11\"\nsource = \"{}\"\nchecksum = \"{sum}\"\n",
+                cargo_lock::CRATES_IO_SOURCE
+            ),
+        )
+        .unwrap();
+        let key_with = |cargo: &str, hosts: &[&str]| {
+            let b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+            let mut settings = b.settings().clone();
+            settings.cargo_repository = cargo.to_owned();
+            settings.allowed_hosts = hosts.iter().map(|h| (*h).to_owned()).collect();
+            EnvBuilder::with_platform(
+                Layout::new(tmp.path().join("data"), tmp.path().join("run")),
+                settings,
+                platform("2.39"),
+            )
+            .plan(&plan(), &root, space())
+            .unwrap()
+            .key
+        };
+        let default = key_with(
+            openseat_types::config::DEFAULT_CARGO_REPOSITORY,
+            &["index.crates.io", "static.crates.io"],
+        );
+        let mirror = key_with(
+            "sparse+https://mirror.example.test/index/",
+            &["mirror.example.test"],
+        );
+        assert_ne!(default, mirror);
+    }
+
+    #[test]
+    fn steps_and_an_image_are_refused_through_each_way_of_planning() {
+        use crate::backend::Environments;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+        let step = openseat_types::plan::PlanStep {
+            command: vec!["make".into()],
+            env: Default::default(),
+        };
+        let e = b
+            .plan_with_steps(&plan(), &root, space(), std::slice::from_ref(&step), "b")
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanScriptError, "{}", e.message);
+        let e = b.plan_with_steps(&plan(), &root, space(), &[], "b");
+        assert!(e.is_ok(), "{e:?}");
+        // In an image: refused whatever the steps.
+        let e = b
+            .plan_in_image(&plan(), &root, space(), "a".repeat(64).as_str())
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{}", e.message);
     }
 }

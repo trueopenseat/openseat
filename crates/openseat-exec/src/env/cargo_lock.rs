@@ -5,7 +5,9 @@
 //! changes the lockfile.
 
 use super::lock_hosts::MAX_LOCKFILE_BYTES;
-use openseat_types::config::{CRATES_IO_HOSTS, DEFAULT_CARGO_REPOSITORY, cargo_registry_host};
+use openseat_types::config::{
+    CRATES_IO_HOSTS, DEFAULT_CARGO_REPOSITORY, cargo_registry_host, https_url_host,
+};
 use openseat_types::error::{Error, ErrorCode, Result};
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -97,17 +99,17 @@ pub fn read(text: &str) -> Result<CargoLock> {
         .map_err(|e: toml::de::Error| missing(e.message()))?;
     let version = match table.get("version") {
         None => 1,
-        Some(toml::Value::Integer(n)) => u32::try_from(*n).unwrap_or(u32::MAX),
+        Some(toml::Value::Integer(n)) if (1..=4).contains(n) => *n as u32,
+        Some(toml::Value::Integer(n)) => {
+            return Err(Error::new(
+                ErrorCode::RestoreLockfileVersion,
+                format!(
+                    "`Cargo.lock` has version {n}, which this Hub does not read (it reads 1 to 4, so a newer one is too new); write it with a Cargo of 1.97 or older"
+                ),
+            ));
+        }
         Some(_) => return Err(missing("`version` is not a number")),
     };
-    if !(1..=4).contains(&version) {
-        return Err(Error::new(
-            ErrorCode::RestoreLockfileVersion,
-            format!(
-                "`Cargo.lock` has version {version}, which this Hub does not read; write it with a Cargo of 1.97 or older"
-            ),
-        ));
-    }
     let metadata = table.get("metadata").and_then(toml::Value::as_table);
     let mut packages = Vec::new();
     for entry in table
@@ -143,6 +145,15 @@ pub fn read(text: &str) -> Result<CargoLock> {
 }
 
 fn parse_source(text: &str) -> LockSource {
+    let other = || LockSource::Other {
+        text: text.escape_debug().to_string(),
+    };
+    if text
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'"')
+    {
+        return other();
+    }
     if text == CRATES_IO_SOURCE {
         return LockSource::CratesIo;
     }
@@ -154,30 +165,50 @@ fn parse_source(text: &str) -> LockSource {
     if let Some(rest) = text.strip_prefix("git+https://") {
         let (before, commit) = rest.split_once('#').unwrap_or((rest, ""));
         let (location, query) = before.split_once('?').unwrap_or((before, ""));
-        let host = location
-            .split(['/', ':'])
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        let url = format!("https://{location}");
+        // The host is read as the configuration reads a registry's: no
+        // user name, a numeric port, a host name.
+        let Some(host) = https_url_host(&url) else {
+            return other();
+        };
         let mut reference = GitRef::Default;
         for pair in query.split('&') {
             match pair.split_once('=') {
-                Some(("branch", v)) => reference = GitRef::Branch(v.to_owned()),
-                Some(("tag", v)) => reference = GitRef::Tag(v.to_owned()),
-                Some(("rev", v)) => reference = GitRef::Rev(v.to_owned()),
+                Some(("branch", v)) => reference = GitRef::Branch(percent_decoded(v)),
+                Some(("tag", v)) => reference = GitRef::Tag(percent_decoded(v)),
+                Some(("rev", v)) => reference = GitRef::Rev(percent_decoded(v)),
                 _ => {}
             }
         }
         return LockSource::Git {
-            url: format!("https://{location}"),
+            url,
             host,
             reference,
             commit: commit.to_owned(),
         };
     }
-    LockSource::Other {
-        text: text.to_owned(),
+    other()
+}
+
+/// `%XX` read as the byte it stands for (Cargo writes a reference so).
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[at] == b'%'
+            && at + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[at + 1]), hex(bytes[at + 2]))
+        {
+            out.push((high * 16 + low) as u8);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
     }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The host of a registry URL, read as `hub.toml` reads `repositories.cargo`.
@@ -526,5 +557,134 @@ mod tests {
                 commit: COMMIT.into(),
             })
         );
+    }
+
+    fn git_lock(source: &str) -> CargoLock {
+        read(&format!(
+            "version = 3\n\n[[package]]\nname = \"gitdep\"\nversion = \"0.2.0\"\nsource = \"{source}\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_git_host_is_read_as_strictly_as_a_registry_host() {
+        let git = allowed(&["allowed.test", "git.example.test"]);
+        let check = |source: &str| {
+            git_lock(source).check(&repos(DEFAULT_CARGO_REPOSITORY, &[], &git), false)
+        };
+        // A user name does not move the host.
+        let e = check(&format!("git+https://allowed.test:x@evil.test/r#{COMMIT}")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource, "{}", e.message);
+        let e = check(&format!("git+https://allowed.test@evil.test/r#{COMMIT}")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource);
+        // A port is digits only, and is not part of the host.
+        assert_eq!(
+            check(&format!("git+https://git.example.test:8443/r#{COMMIT}")).unwrap(),
+            ["git.example.test"]
+        );
+        for bad in [
+            "git.example.test:",
+            "git.example.test:80a",
+            "git.example.test:123456",
+        ] {
+            let e = check(&format!("git+https://{bad}/r#{COMMIT}")).unwrap_err();
+            assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource, "{bad}");
+        }
+        // The host is lower case.
+        assert_eq!(
+            check(&format!("git+https://GIT.Example.TEST/r#{COMMIT}")).unwrap(),
+            ["git.example.test"]
+        );
+        // A quote, a space or a control character anywhere is refused.
+        for bad in [
+            format!("git+https://git.example.test/r\"x#{COMMIT}"),
+            format!("git+https://git.example.test/r x#{COMMIT}"),
+            format!("git+https://git.example.test/r\nx#{COMMIT}"),
+            format!("git+https://git.example.test/r?branch=a\"b#{COMMIT}"),
+        ] {
+            let lock = git_lock(&bad.replace('\n', "\\n").replace('"', "\\\""));
+            let e = lock
+                .check(&repos(DEFAULT_CARGO_REPOSITORY, &[], &git), false)
+                .unwrap_err();
+            assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource, "{bad:?}");
+            assert!(!e.message.contains('\n'), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn a_git_reference_is_percent_decoded() {
+        let lock = git_lock(&format!(
+            "git+https://git.example.test/a/b?branch=release%2F1.0#{COMMIT}"
+        ));
+        let Some(LockSource::Git { reference, .. }) = &lock.packages[0].source else {
+            panic!("not git");
+        };
+        assert_eq!(reference, &GitRef::Branch("release/1.0".into()));
+        let lock = git_lock(&format!(
+            "git+https://git.example.test/a/b?tag=v%31%2e0&x=%zz#{COMMIT}"
+        ));
+        let Some(LockSource::Git { reference, .. }) = &lock.packages[0].source else {
+            panic!("not git");
+        };
+        assert_eq!(reference, &GitRef::Tag("v1.0".into()));
+        assert_eq!(percent_decoded("a%2"), "a%2");
+        assert_eq!(percent_decoded("%"), "%");
+    }
+
+    #[test]
+    fn a_version_that_is_not_read_is_said_as_it_is_written() {
+        for (written, shown) in [
+            ("-1", "-1"),
+            ("0", "0"),
+            ("5", "5"),
+            ("99999999999", "99999999999"),
+        ] {
+            let e = read(&format!("version = {written}\n")).unwrap_err();
+            assert_eq!(e.code, ErrorCode::RestoreLockfileVersion);
+            assert!(
+                e.message.contains(&format!("version {shown},")),
+                "{}",
+                e.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_lockfile_of_version_two_has_inline_checksums_and_no_version_key() {
+        // Version 2 and 3 write `version = 2` or `3`; a lockfile of the
+        // 1.4x years has none and is read as version 1 with `[metadata]`;
+        // one with `version = 2` holds `checksum` in each package.
+        let text = format!(
+            "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 2\n\n\
+             [[package]]\nname = \"itoa\"\nversion = \"1.0.11\"\nsource = \"{CRATES_IO_SOURCE}\"\nchecksum = \"{SUM}\"\n\n\
+             [[package]]\nname = \"rust-std\"\nversion = \"0.1.0\"\ndependencies = [\n \"itoa\",\n]\n"
+        );
+        let lock = read(&text).unwrap();
+        assert_eq!(lock.version, 2);
+        assert_eq!(itoa(&lock).checksum.as_deref(), Some(SUM));
+        assert_eq!(lock.registry_packages(), 1);
+    }
+
+    #[test]
+    fn a_registry_source_matches_a_sparse_index_of_the_configuration() {
+        let lock = read(&format!(
+            "version = 3\n\n[[package]]\nname = \"corpdep\"\nversion = \"1.0.0\"\n\
+             source = \"registry+https://cargo.example.test/index\"\nchecksum = \"{SUM}\"\n"
+        ))
+        .unwrap();
+        let corp = [CargoRegistry {
+            name: "corp".into(),
+            index: "sparse+https://cargo.example.test/index/".into(),
+        }];
+        let hosts = allowed(&["cargo.example.test"]);
+        assert_eq!(
+            lock.check(&repos(DEFAULT_CARGO_REPOSITORY, &corp, &hosts), false)
+                .unwrap(),
+            ["cargo.example.test"]
+        );
+        let e = lock
+            .check(&repos(DEFAULT_CARGO_REPOSITORY, &[], &hosts), false)
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource);
     }
 }

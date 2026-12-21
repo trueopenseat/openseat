@@ -1161,6 +1161,9 @@ impl Environments for KubernetesBackend {
         steps: &[PlanStep],
         bundle: &str,
     ) -> Result<EnvironmentSpec> {
+        if matches!(plan, EnvironmentPlan::RustCargo { .. }) {
+            return Err(crate::env::rust_cargo::rust_refused("kubernetes"));
+        }
         if let Some(inner) = self.stand_in() {
             return inner.plan_with_steps(plan, bundle_dir, space, steps, bundle);
         }

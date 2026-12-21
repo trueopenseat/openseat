@@ -474,6 +474,11 @@ async fn a_rust_plan_is_refused_on_kubernetes_at_plan() {
             .unwrap_err(),
     );
     said(backend.refused_on_image(&rust, &[]).unwrap_err());
+    said(
+        backend
+            .plan_with_steps(&rust, bundle.path(), space, &[], "b")
+            .unwrap_err(),
+    );
     assert!(f.records.rows().is_empty(), "no pod was made");
 }
 

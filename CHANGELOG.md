@@ -121,9 +121,9 @@ See the status and the known limitations in the [README](./README.md).
   and its version) when it is known. It is information: a Python or R
   environment keeps its key and its record, is never judged on it and is not
   built again. Only a kind whose key covers the C library, which a later
-  piece adds for Rust, counts a change of it. A definition can read `ctx.platform.rust`, the
-  list of the listed Rust toolchains' versions; it is named among the
-  unstable parts.
+  piece adds for Rust, counts a change of it. A definition can read
+  `ctx.platform.rust`, the list of the listed Rust toolchains' versions; it
+  is named among the unstable parts.
 - The Hub reads `Cargo.lock` files: every lockfile version, their
   checksums and the hosts they need. Nothing builds Rust yet. There are two
   new error codes, `restore.lockfile_outdated` and
@@ -140,7 +140,15 @@ See the status and the known limitations in the [README](./README.md).
   refused.
 - A `podman` or `kubernetes` backend refuses Rust content at plan, before
   anything is made: `plan.tool_unavailable`, with the advice to deploy it on a
-  `systemd` or `process` backend.
+  `systemd` or `process` backend. This holds for each way a plan is asked
+  for, and a Rust environment is not planned in an image.
+- `Cargo.lock` is read more strictly: the host of a Git source is read as a
+  registry's is (no user name, a numeric port, a lower-case host name), a
+  source with a space, a quote or a control character is refused, and the
+  branch, tag or revision of a Git source is percent-decoded. A vendor
+  directory must be a plain relative path of the bundle, not `target` or
+  under `.cargo`, and its parts may hold only letters, digits, `.`, `_` and
+  `-`. A lockfile version that is not read is told as it is written.
 
 - Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
   socket it must serve on. No running instance is replaced for it.

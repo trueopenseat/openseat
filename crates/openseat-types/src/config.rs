@@ -3040,6 +3040,35 @@ pub fn cargo_registry_host(url: &str) -> Option<&str> {
     is_host_name(host).then_some(host)
 }
 
+/// The host of a `https://` URL, read as strictly as
+/// [`cargo_registry_host`] reads a registry's: the authority ends at the
+/// first `/`, `?` or `#`, holds no `@`, and its port is digits only. The
+/// host is made lower case. `None` for anything else.
+pub fn https_url_host(url: &str) -> Option<String> {
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'"')
+    {
+        return None;
+    }
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port
+        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let host = host.to_ascii_lowercase();
+    is_host_name(&host).then_some(host)
+}
+
 /// A Rust toolchain's name in `[[interpreters.rust]]`: `1.97`, `1.97.0`,
 /// `beta` or `nightly-YYYY-MM-DD`.
 pub fn is_rust_version(version: &str) -> bool {
