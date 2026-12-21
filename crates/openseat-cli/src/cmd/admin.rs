@@ -2,7 +2,7 @@
 //! `admin backends`, `admin rebuild` and `admin rebuilds`, and `tokens`
 //! for a user's own tokens.
 
-use super::{Ctx, parse_word};
+use super::{Ctx, parse_known_role};
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::admin::{self, AdminStatus};
@@ -180,7 +180,7 @@ enum UsersCommand {
     Create {
         name: String,
         /// viewer, publisher or admin.
-        #[arg(long, value_parser = parse_word::<ServerRole>)]
+        #[arg(long, value_parser = parse_known_role::<ServerRole>)]
         role: ServerRole,
         #[arg(long)]
         email: Option<String>,
@@ -188,7 +188,7 @@ enum UsersCommand {
     /// Change an account.
     Update {
         name: String,
-        #[arg(long, value_parser = parse_word::<ServerRole>)]
+        #[arg(long, value_parser = parse_known_role::<ServerRole>)]
         role: Option<ServerRole>,
         #[arg(long, conflicts_with = "no_email")]
         email: Option<String>,

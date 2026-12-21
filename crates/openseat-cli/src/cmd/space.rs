@@ -2,7 +2,7 @@
 //! `settings`, `secrets`, `access`, `restart` and `delete`.
 
 use super::schedule::{changed_line, schedule_if_any};
-use super::{Ctx, parse_word, prompt_secret, space_name, wait_change};
+use super::{Ctx, parse_known_role, parse_word, prompt_secret, space_name, wait_change};
 use crate::client::{Auth, Client, Payload};
 use crate::output::{self, Failure, Result, opt, table, word};
 use openseat_types::api::access::{Access, AccessRule, PutAccess, access_path};
@@ -1196,7 +1196,7 @@ enum AccessCommand {
     Grant {
         #[command(flatten)]
         principal: PrincipalArg,
-        #[arg(long, value_parser = parse_word::<SpaceRole>)]
+        #[arg(long, value_parser = parse_known_role::<SpaceRole>)]
         role: SpaceRole,
         #[command(flatten)]
         space: SpaceArg,
@@ -1225,6 +1225,15 @@ fn change_access(
             rules: access.rules,
         };
         change(&mut body)?;
+        // A role made by a newer Hub is never sent back.
+        if let Some(rule) = body.rules.iter().find(|r| r.role.is_unknown()) {
+            return Err(Failure::usage(format!(
+                "the rule for the {} `{}` has a role this command line does not know \
+                 (`unknown`); change it with a newer `openseat`",
+                word(&rule.principal_kind),
+                rule.principal
+            )));
+        }
         match client.call(
             Method::Put,
             &access_path(name),

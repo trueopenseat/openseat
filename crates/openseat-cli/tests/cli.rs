@@ -1931,6 +1931,120 @@ fn access_is_changed_with_the_revision_that_was_read() {
     assert_eq!(mock.calls("PUT", "/api/v1/spaces/demo/access").len(), puts);
 }
 
+fn newer_hub_mock() -> Mock {
+    use openseat_types::api::access::Access;
+    Mock::start(|r| {
+        if r.is("GET", "/api/v1/users/carol") {
+            let mut raw = serde_json::to_value(user()).unwrap();
+            raw["name"] = serde_json::json!("carol");
+            raw["role"] = serde_json::json!("log-reader");
+            return json(200, &raw);
+        }
+        if r.is("GET", "/api/v1/spaces/demo/access") {
+            let mut raw = serde_json::to_value(Access {
+                visibility: Visibility::Private,
+                rules: vec![],
+                revision: 4,
+            })
+            .unwrap();
+            raw["rules"] = serde_json::json!([
+                {"principal_kind": "user", "principal": "carol", "role": "auditor"}
+            ]);
+            return json(200, &raw);
+        }
+        if r.is("PUT", "/api/v1/spaces/demo/access") {
+            let body: openseat_types::api::access::PutAccess = r.json();
+            return json(
+                200,
+                &Access {
+                    visibility: body.visibility,
+                    rules: body.rules,
+                    revision: 5,
+                },
+            );
+        }
+        None
+    })
+}
+
+#[test]
+fn a_role_made_by_a_newer_hub_is_shown_as_unknown() {
+    let mock = newer_hub_mock();
+    let home = Home::new();
+    let ran = run(
+        home.signed_in(&mock).args(["admin", "users", "show", "carol"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("role:     unknown"), "{ran:#?}");
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["access", "show", "-s", "demo"]),
+        "",
+    )
+    .expect(0);
+    assert!(
+        ran.stdout
+            .lines()
+            .any(|l| l.contains("carol") && l.trim_end().ends_with("unknown")),
+        "{ran:#?}"
+    );
+    let ran = run(
+        home.signed_in(&mock)
+            .args(["admin", "users", "show", "carol", "--json"]),
+        "",
+    )
+    .expect(0);
+    assert!(ran.stdout.contains("\"role\": \"unknown\""), "{ran:#?}");
+}
+
+#[test]
+fn a_role_the_command_line_does_not_know_is_refused_before_anything_is_sent() {
+    let mock = newer_hub_mock();
+    let home = Home::new();
+    let refused = |args: &[&str], words: &str| {
+        let ran = run(home.signed_in(&mock).args(args), "").expect(2);
+        assert!(ran.all().contains(words), "{args:?}: {ran:#?}");
+        ran
+    };
+    refused(
+        &["admin", "users", "create", "bob", "--role", "unknown"],
+        "is not a server role",
+    );
+    refused(
+        &["admin", "users", "create", "bob", "--role", "Admin"],
+        "is not a server role",
+    );
+    refused(
+        &["admin", "users", "update", "bob", "--role", "log-reader"],
+        "is not a server role",
+    );
+    refused(
+        &["access", "grant", "--user", "bob", "--role", "unknown", "-s", "demo"],
+        "is not a space role",
+    );
+    let sent = |mock: &Mock| mock.requests().iter().filter(|r| r.method != "GET").count();
+    assert_eq!(sent(&mock), 0);
+    // The rule of carol cannot be sent back, so a grant that leaves it is refused.
+    let ran = refused(
+        &["access", "grant", "--user", "bob", "--role", "viewer", "-s", "demo"],
+        "a role this command line does not know",
+    );
+    assert!(ran.all().contains("carol"), "{ran:#?}");
+    assert_eq!(sent(&mock), 0);
+    // Revoking it is allowed: the body then holds no such rule.
+    run(
+        home.signed_in(&mock)
+            .args(["access", "revoke", "--user", "carol", "-s", "demo"]),
+        "",
+    )
+    .expect(0);
+    let puts = mock.calls("PUT", "/api/v1/spaces/demo/access");
+    assert_eq!(puts.len(), 1);
+    let body: openseat_types::api::access::PutAccess = puts[0].json();
+    assert!(body.rules.iter().all(|r| r.principal != "carol"));
+}
+
 #[test]
 fn logs_events_rollback_and_restart_speak_the_api() {
     use openseat_types::api::logs::{LogLine, LogLines, SpaceEvent};

@@ -456,6 +456,9 @@ space that cannot start as it is.
 openseat access grant --user bob --role viewer
 ```
 
+A role made by a newer Hub is shown as `unknown`. This command line cannot
+set it, and does not send it back.
+
 `public` is refused with `isolation.protection_missing` on a Hub that uses
 the `process` backend.
 
@@ -651,6 +654,9 @@ the Hub does not know Git sources; upgrade the Hub.
 
 Administration. Needs the admin role and a token from `openseat login
 --admin`.
+
+A role made by a newer Hub is shown as `unknown`. This command line cannot
+set it, and does not send it back.
 
 | Command | Meaning |
 | --- | --- |
