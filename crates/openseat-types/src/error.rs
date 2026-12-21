@@ -69,6 +69,7 @@ codes! {
     AuthOriginRefused => "auth.origin_refused", Some(403), Caller;
     AuthReviewRequired => "auth.review_required", Some(403), Caller;
     AuthFreshSigninRequired => "auth.fresh_signin_required", Some(403), Caller;
+    AccessUnchecked => "access.unchecked", Some(500), Hub;
     ReviewExpired => "review.expired", Some(410), Caller;
     ReviewUsed => "review.used", Some(409), Caller;
     ReviewObjectChanged => "review.object_changed", Some(409), Caller;

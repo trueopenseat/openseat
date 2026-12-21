@@ -1,23 +1,12 @@
-//! What a token of the `dashboard` form may do (design `dashboard.md`, §4):
-//! one table, with every route of the API in it.
-//!
-//! The Hub looks a request up here, by method and path template, when it
-//! authenticates a caller with such a token ([`super::Caller`]). A route
-//! that is not in the table is refused, so that a route added later and
-//! not listed can never be reached by the dashboard's token; and a test
-//! fails until the route is listed ([`tests::every_route_is_in_the_table`]).
-//!
-//! | Rule | What the token does there |
-//! | --- | --- |
-//! | `Open` | The route takes no token of its own (or does its own check). |
-//! | `Read` | Answers what the user's role allows. |
-//! | `ReadAsAdmin` | A `Read` that also carries the `admin` scope for an administrator whose sign-in by proof is within fifteen minutes (C7), for what only an administrator is shown in it; for anyone else it is a plain `Read`, never a refusal. |
-//! | `AdminRead` | The same, but an administrator's read needs a sign-in by proof within fifteen minutes (C7). |
-//! | `Allow(needed)` | Performs it, with the one scope it takes. |
-//! | `Refuse` | `403 auth.review_required`. |
+//! The dashboard's table as it was before the route table, kept as test
+//! data: the tests of the route table compare the `dashboard` column and
+//! the scopes it gives with it, row by row. Nothing in a release uses it.
 
+use crate::api::ApiResult;
+use openseat_auth::Principal;
 use openseat_types::api::tokens::Needed;
 use openseat_types::api::{self as types, Route};
+use openseat_types::{Error, ErrorCode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rule {
@@ -181,103 +170,87 @@ pub fn table() -> &'static [Entry] {
     ]
 }
 
-/// The rule for a request: its method and the template of the route that
-/// matched. A request the table does not know is refused.
-pub fn rule_of(method: &str, template: &str) -> Rule {
+/// The rule for a route. A route the table does not know is refused.
+pub fn rule_of(route: &Route) -> Rule {
     table()
         .iter()
-        .find(|e| e.route.method.as_str() == method && e.route.path == template)
+        .find(|e| e.route == *route)
         .map_or(Rule::Refuse, |e| e.rule)
+}
+
+/// What the old table did with the scopes of a dashboard token, for a rule
+/// already looked up.
+pub fn apply_rule(p: &mut Principal, rule: Rule, now: i64) -> ApiResult<()> {
+    use openseat_types::api::tokens::TokenScope;
+    let mut scopes = vec![TokenScope::Read];
+    match rule {
+        Rule::Open | Rule::Read => {}
+        Rule::Allow(Needed::Run) => scopes.push(TokenScope::RUN),
+        Rule::Allow(Needed::Deploy) => scopes.push(TokenScope::DEPLOY),
+        Rule::Allow(Needed::Read) => {}
+        Rule::Allow(Needed::Admin) | Rule::Refuse => {
+            return Err(openseat_auth::dashboard::review_required().into());
+        }
+        Rule::ReadAsAdmin => {
+            // A read that shows an administrator more (the node of a pod):
+            // the admin scope only with a fresh sign-in; nothing is refused.
+            if openseat_auth::access::may_administer(&p.subject())
+                && p.has_fresh_dashboard_sign_in(now)
+            {
+                scopes.push(TokenScope::Admin);
+            }
+        }
+        Rule::AdminRead => {
+            // An administrator's read: only for a session that signed in by
+            // proof a short while ago (C7). Anyone else is answered as
+            // their role says, which for these routes is a refusal.
+            if openseat_auth::access::may_administer(&p.subject()) {
+                if !p.has_fresh_dashboard_sign_in(now) {
+                    return Err(Error::new(
+                        ErrorCode::AuthFreshSigninRequired,
+                        "An administrator's reads need a sign-in within the last 15 minutes, \
+                         with the password or the provider asked again. Sign in again, and \
+                         the dashboard goes on.",
+                    )
+                    .into());
+                }
+                scopes.push(TokenScope::Admin);
+            }
+        }
+    }
+    p.scopes = Some(scopes);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::route_scan::{mounted, normal};
     use super::*;
-    use openseat_types::api::Method;
-    use std::collections::BTreeSet;
 
     #[test]
-    fn every_route_is_in_the_table() {
-        let listed: BTreeSet<String> = table().iter().map(|e| normal(e.name)).collect();
-        let mounted = mounted();
-        assert!(
-            mounted.len() > 80,
-            "the scan found {} routes",
-            mounted.len()
-        );
-        let open_but_not_mounted = ["t_auth::DASHBOARD_TOKEN", "t_auth::DASHBOARD_RENEW"];
-        let missing: Vec<_> = mounted.difference(&listed).collect();
-        assert!(
-            missing.is_empty(),
-            "routes of the router that the dashboard's table does not list (give each a rule \
-             in api/dashboard_table.rs): {missing:?}"
-        );
-        let unknown: Vec<_> = listed
-            .difference(&mounted)
-            .filter(|n| !open_but_not_mounted.contains(&n.as_str()))
-            .collect();
-        assert!(
-            unknown.is_empty(),
-            "rows of the table for routes the router does not mount: {unknown:?}"
-        );
-    }
-
-    #[test]
-    fn a_route_is_listed_once_and_no_route_has_two_rules() {
-        let mut seen = BTreeSet::new();
-        for e in table() {
-            assert!(
-                seen.insert((e.route.method.as_str(), e.route.path)),
-                "{} {} has two rows",
-                e.route.method,
-                e.route.path
-            );
-        }
-    }
-
-    #[test]
-    fn what_may_change_is_the_five_actions_and_a_review_and_nothing_else() {
-        let allowed: BTreeSet<_> = table()
-            .iter()
-            .filter(|e| matches!(e.rule, Rule::Allow(_)))
-            .map(|e| (e.route.method.as_str(), e.route.path))
-            .collect();
+    fn the_old_table_refuses_what_it_did() {
+        let unknown = Route::new(types::Method::Get, "/api/v1/not-yet-written");
+        assert_eq!(rule_of(&unknown), Rule::Refuse);
+        assert_eq!(rule_of(&types::spaces::LIST), Rule::Read);
+        let mut user = openseat_store::conformance::user("someone");
+        user.role = openseat_store::model::ServerRole::Publisher;
+        let mut p = Principal {
+            role: user.role,
+            user,
+            groups: Vec::new(),
+            scopes: None,
+            session: None,
+            token: None,
+            signed_in_at: None,
+            session_signed_in_at: None,
+            session_started_at: None,
+            dashboard: None,
+            source_addr: None,
+        };
+        assert!(apply_rule(&mut p, Rule::Refuse, 0).is_err());
+        apply_rule(&mut p, Rule::Read, 0).expect("a read");
         assert_eq!(
-            allowed,
-            BTreeSet::from([
-                ("POST", "/api/v1/spaces/{name}/runs"),
-                ("POST", "/api/v1/runs/{id}/cancel"),
-                ("POST", "/api/v1/deployments/{id}/cancel"),
-                ("POST", "/api/v1/spaces/{name}/schedule/pause"),
-                ("POST", "/api/v1/spaces/{name}/schedule/resume"),
-                // Prepares a review: changes nothing.
-                ("POST", "/api/v1/reviews"),
-            ])
-        );
-    }
-
-    #[test]
-    fn nothing_that_is_not_a_read_is_read() {
-        for e in table() {
-            if matches!(e.rule, Rule::Read | Rule::ReadAsAdmin | Rule::AdminRead) {
-                assert_eq!(
-                    e.route.method,
-                    Method::Get,
-                    "{} {} is not a GET, so it is not a read",
-                    e.route.method,
-                    e.route.path
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn an_unknown_route_is_refused() {
-        assert_eq!(rule_of("GET", "/api/v1/not-yet-written"), Rule::Refuse);
-        assert_eq!(
-            rule_of("DELETE", "/api/v1/spaces/{name}/runs"),
-            Rule::Refuse
+            p.scopes,
+            Some(vec![openseat_types::api::tokens::TokenScope::Read])
         );
     }
 }

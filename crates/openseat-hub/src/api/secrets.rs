@@ -1,14 +1,13 @@
 //! Secrets of a space. Values go in and never come out.
 
 use super::changes::change_out;
-use super::{ApiResult, Caller, Json, Query, Role, accepted, ok, page, space_for};
+use super::{ApiResult, Caller, Json, Query, accepted, ok, page};
 use crate::safeguards::Asked;
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::repo::AccessRepo;
 use openseat_types::api::secrets::{DeleteSecretQuery, PutSecret, SecretBatch, SecretSummary};
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::{PageQuery, Timestamp};
 use std::sync::Arc;
 
@@ -18,7 +17,7 @@ pub async fn list(
     Path(name): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let mut items: Vec<SecretSummary> = app
         .store
         .list_secrets(granted.space.id)
@@ -58,7 +57,7 @@ pub async fn put_expecting(
     body: &PutSecret,
     expect: Option<bool>,
 ) -> ApiResult<Response> {
-    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(app, name).await?;
     // C67: refused before anything is sealed, stored or given to an
     // instance.
     app.refuse_unprotected(Some(&granted.space), Asked::Secret)?;
@@ -102,7 +101,7 @@ pub async fn delete_expecting(
     force: bool,
     expect: Option<bool>,
 ) -> ApiResult<Response> {
-    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(app, name).await?;
     let change = app
         .deployer
         .delete_secret_expecting(granted.space.id, caller.user_id(), secret, force, expect)
@@ -117,7 +116,7 @@ pub async fn batch(
     Path(name): Path<String>,
     Json(body): Json<SecretBatch>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     // C67: a batch that sets a secret is refused as a whole; one that
     // only removes secrets is allowed.
     if !body.set.is_empty() {

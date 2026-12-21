@@ -12,7 +12,7 @@ mod plain_hub;
 
 use common::Reply;
 use openseat_auth::dashboard::challenge_of;
-use openseat_hub::api::dashboard_table::{Rule, table};
+use openseat_hub::api::route_table::{Dash, Need, READ_AS_ADMIN, Row, table};
 use openseat_store::model::Session;
 use openseat_store::repo::SessionRepo;
 use openseat_types::id::SessionId;
@@ -286,6 +286,11 @@ fn the_guards_of_db_22_hold_on_the_exchange_and_the_renewal() {
     assert_eq!(me.status, 401);
 }
 
+/// A read that is an administrator's: its row needs a server permission.
+fn admin_read(row: &Row) -> bool {
+    row.dashboard == Dash::Read && matches!(row.need, Need::Server(_))
+}
+
 #[test]
 fn the_table_decides_what_the_token_may_do() {
     let hub = PlainHub::start(ON);
@@ -301,20 +306,24 @@ fn the_table_decides_what_the_token_may_do() {
         }
         let reply = call(&hub, method, &path, &token);
         let code = error_code(&reply);
-        match e.rule {
-            Rule::Refuse => {
+        match e.dashboard {
+            Dash::Review => {
                 assert_eq!(reply.status, 403, "{method} {path}: {}", reply.text());
                 assert_eq!(code, "auth.review_required", "{method} {path}");
             }
-            Rule::Open if path == "/api/v1/auth/password" => {
+            Dash::Open if path == "/api/v1/auth/password" => {
                 // Open to the table, but the handler itself refuses a dashboard token.
                 assert_eq!(code, "auth.review_required", "{method} {path}");
             }
-            Rule::Read | Rule::ReadAsAdmin | Rule::Allow(_) | Rule::Open => {
+            Dash::Read if !admin_read(e) => {
                 assert_ne!(code, "auth.review_required", "{method} {path}");
                 assert_ne!(code, "auth.fresh_signin_required", "{method} {path}");
             }
-            Rule::AdminRead => {
+            Dash::Act | Dash::Open => {
+                assert_ne!(code, "auth.review_required", "{method} {path}");
+                assert_ne!(code, "auth.fresh_signin_required", "{method} {path}");
+            }
+            Dash::Read => {
                 // Alice is no administrator: her role refuses, not the
                 // table's rule of freshness.
                 assert_ne!(code, "auth.review_required", "{method} {path}");
@@ -1090,7 +1099,9 @@ fn every_read_of_the_table_asks_only_the_read_scope_and_still_checks_the_role() 
     let mine = token_of(&hub, &alice.cookie);
     let theirs = token_of(&hub, &bob.cookie);
     let mut asked = 0;
-    for e in table().iter().filter(|e| e.rule == Rule::Read) {
+    for e in table().iter().filter(|e| {
+        e.dashboard == Dash::Read && !admin_read(e) && !READ_AS_ADMIN.contains(&e.route)
+    }) {
         let path = concrete(&e.route.path.replace("{name}", "report"));
         let reply = call(&hub, e.route.method.as_str(), &path, &mine);
         // The scope is no reason to refuse the owner of a space: what is
@@ -1582,19 +1593,16 @@ fn the_identities_of_an_account_are_an_administrator_s_read_of_the_table() {
         table()
             .iter()
             .find(|e| e.route.path == template && e.route.method.as_str() == "GET")
-            .map(|e| e.rule)
+            .map(admin_read)
     };
-    assert_eq!(
-        rule("/api/v1/users/{name}/identities"),
-        Some(Rule::AdminRead)
-    );
+    assert_eq!(rule("/api/v1/users/{name}/identities"), Some(true));
     for template in [
         "/api/v1/users",
         "/api/v1/users/{name}",
         "/api/v1/groups",
         "/api/v1/groups/{name}",
     ] {
-        assert_eq!(rule(template), Some(Rule::AdminRead), "{template}");
+        assert_eq!(rule(template), Some(true), "{template}");
     }
 }
 

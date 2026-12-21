@@ -7,7 +7,7 @@
 //! the Hub's own bundles.
 
 use super::uploads::Pace;
-use super::{ApiResult, Caller, Query, Role, created, space_for};
+use super::{ApiResult, Caller, Query, created};
 use crate::state::App;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -15,7 +15,6 @@ use axum::http::{HeaderMap, header};
 use axum::response::Response;
 use openseat_types::api::Timestamp;
 use openseat_types::api::foreign_bundles::{ForeignBundle, ForeignBundleQuery};
-use openseat_types::api::tokens::Needed;
 use openseat_types::error::BundleRejection;
 use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
@@ -50,7 +49,7 @@ async fn receive(
     headers: &HeaderMap,
     mut body: Body,
 ) -> ApiResult<Response> {
-    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(app, name).await?;
     if !app.deployer.knows_format(&query.format) {
         return Err(Error::new(
             ErrorCode::ForeignFormatUnknown,

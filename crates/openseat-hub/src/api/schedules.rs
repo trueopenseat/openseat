@@ -4,12 +4,11 @@
 //! variant's schedule (stage 3d): shown, paused and resumed here, set only
 //! in the project file.
 
-use super::{ApiResult, Caller, Json, Query, Role, invalid, no_content, ok, space_for};
+use super::{ApiResult, Caller, Json, Query, invalid, no_content, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_types::api::schedules::{ScheduleQuery, SetSchedule};
-use openseat_types::api::tokens::Needed;
 use std::sync::Arc;
 
 /// The variant a request names; `""`, the default, without one. An empty
@@ -38,7 +37,7 @@ pub async fn get(
     Path(name): Path<String>,
     Query(query): Query<ScheduleQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     Ok(ok(&app
         .deployer
         .variant_schedule_of(granted.space.id, variant(&query)?)
@@ -79,7 +78,7 @@ pub async fn set(
     body: &SetSchedule,
     read: Option<i64>,
 ) -> ApiResult<Response> {
-    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(app, name).await?;
     if let Some(query) = query {
         refuse_variant(query)?;
     }
@@ -113,7 +112,7 @@ pub async fn clear(
     query: Option<&ScheduleQuery>,
     read: Option<i64>,
 ) -> ApiResult<Response> {
-    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(app, name).await?;
     if let Some(query) = query {
         refuse_variant(query)?;
     }
@@ -133,7 +132,7 @@ pub async fn pause(
     Path(name): Path<String>,
     Query(query): Query<ScheduleQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     Ok(ok(&app
         .deployer
         .pause_variant_schedule(granted.space.id, variant(&query)?, caller.user_id(), true)
@@ -146,7 +145,7 @@ pub async fn resume(
     Path(name): Path<String>,
     Query(query): Query<ScheduleQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     Ok(ok(&app
         .deployer
         .pause_variant_schedule(granted.space.id, variant(&query)?, caller.user_id(), false)

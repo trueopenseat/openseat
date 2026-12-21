@@ -6,12 +6,13 @@
 //! for days. Without the repeated check, a token that was revoked or a
 //! collaborator who was removed would keep reading until they hung up.
 
+use super::route_table::{Need, check};
 use super::sse::{self, Sender};
-use super::{Again, ApiResult, Caller, Role, space_by_id_for};
+use super::{Again, ApiResult, Caller};
 use crate::state::App;
 use axum::response::Response;
-use openseat_types::api::tokens::Needed;
 use openseat_types::id::{SpaceId, UserId};
+use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode};
 use std::collections::HashMap;
 use std::future::Future;
@@ -88,18 +89,18 @@ impl Drop for FollowSlot {
     }
 }
 
-/// Completes when the token no longer authenticates, or its user may no
-/// longer read the space in the role the stream was opened for. A database that does not
+/// Completes when the token no longer authenticates, or its user no
+/// longer holds the permission the stream was opened for in the space. A database that does not
 /// answer ends the stream too: nothing can be vouched for, and the client
 /// connects again.
-async fn until_revoked(app: Arc<App>, again: Again, space: SpaceId, role: Role) {
+async fn until_revoked(app: Arc<App>, again: Again, space: SpaceId, perm: Perm) {
     let every = recheck_interval(&app);
     loop {
         tokio::time::sleep(every).await;
         let Ok(p) = again.run(&app).await else {
             return;
         };
-        let allowed = space_by_id_for(&app, &p, space, role, Needed::Read, "space");
+        let allowed = check::space_holding(&app, &p, space, perm, "space");
         if allowed.await.is_err() {
             return;
         }
@@ -107,7 +108,7 @@ async fn until_revoked(app: Arc<App>, again: Again, space: SpaceId, role: Role) 
 }
 
 /// A followed stream about `space` for `caller`, who was found to have
-/// `role` in it with the `read` scope. Refuses when the caller
+/// the permission of the route's row in it. Refuses when the caller
 /// follows too many streams already. The stream ends when `produce`
 /// returns, when the client goes away, or when the caller's credential or
 /// access no longer holds.
@@ -115,15 +116,21 @@ pub fn stream<F, Fut>(
     app: &Arc<App>,
     caller: &Caller,
     space: SpaceId,
-    role: Role,
     produce: F,
 ) -> ApiResult<Response>
 where
     F: FnOnce(Sender) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    // The row names what the stream is for; a stream whose row is not a
+    // space's is a fault of the Hub.
+    let Need::Space(perm) = caller.row().need else {
+        return Err(check::unchecked(
+            "This stream was opened on a route that does not read a space.",
+        ));
+    };
     let slot = app.follows.open(caller.user_id())?;
-    let stop = until_revoked(Arc::clone(app), caller.again_later(), space, role);
+    let stop = until_revoked(Arc::clone(app), caller.again_later(), space, perm);
     Ok(sse::stream_until(stop, slot, produce))
 }
 

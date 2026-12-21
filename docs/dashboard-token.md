@@ -126,8 +126,9 @@ replaced token cannot be kept alive by opening streams with it.
 
 ## What it may do
 
-One table says it for every route of the API
-(`crates/openseat-hub/src/api/dashboard_table.rs`). A request with a
+One table says it for every route of the API: the route table
+(`crates/openseat-hub/src/api/route_table.rs`), whose dashboard column says
+what the dashboard's token may do. A request with a
 dashboard token is looked up there by method and path before any handler
 runs, whatever scopes the person's role would give. A route that is not in
 the table is refused, and a test fails until a new route has a row.

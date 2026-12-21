@@ -30,7 +30,6 @@ pub async fn list(
     caller: Caller,
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let user = by_name(&app, &name).await?;
     let identities = app.auth.list_identities(&caller.p, user.id).await?;
     let out: Vec<Identity> = identities.into_iter().map(identity_out).collect();
@@ -43,7 +42,6 @@ pub async fn create(
     Path(name): Path<String>,
     Json(body): Json<LinkIdentity>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let user = by_name(&app, &name).await?;
     let identity = app
         .auth
@@ -63,7 +61,6 @@ pub async fn delete(
     caller: Caller,
     Path((name, id)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let user = by_name(&app, &name).await?;
     let id: model::IdentityId = id
         .parse()

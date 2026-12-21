@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 /// The images of the backends that run content in images, in the order
 /// of the configuration ([`openseat_deploy::Deployer::image_list`]).
-pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.require_admin()?;
+pub async fn list(State(app): State<Arc<App>>, _caller: Caller) -> ApiResult<Response> {
     Ok(ok(&app.deployer.image_list().await?))
 }

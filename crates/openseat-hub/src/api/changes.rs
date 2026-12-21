@@ -1,6 +1,6 @@
 //! `GET /changes/{id}`, and a change as the API shows it.
 
-use super::{ApiResult, Caller, Role, not_found, ok, space_by_id_for};
+use super::{ApiResult, Caller, not_found, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -8,7 +8,6 @@ use openseat_store::model;
 use openseat_store::repo::DeploymentRepo;
 use openseat_types::api::Timestamp;
 use openseat_types::api::changes::{Change, ChangeKind, ChangeState};
-use openseat_types::api::tokens::Needed;
 use openseat_types::id::{ChangeId, SpaceName};
 use std::sync::Arc;
 
@@ -46,14 +45,6 @@ pub async fn get(
     let Some(change) = app.store.change(id).await? else {
         return Err(not_found(what));
     };
-    let granted = space_by_id_for(
-        &app,
-        &caller.p,
-        change.space_id,
-        Role::Collaborator,
-        Needed::Read,
-        what,
-    )
-    .await?;
+    let granted = caller.space_of(&app, change.space_id, what).await?;
     Ok(ok(&change_out(&app, change, &granted.space.name)))
 }

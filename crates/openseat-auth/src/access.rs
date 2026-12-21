@@ -6,6 +6,7 @@
 
 use openseat_store::model::{AccessRule, Principal, ServerRole, Space, SpaceRole};
 use openseat_types::id::{GroupId, UserId};
+use openseat_types::permissions::{Kind, Perm, PermSet};
 use openseat_types::project::Visibility;
 
 /// An enabled account as the rules see it.
@@ -173,6 +174,60 @@ pub fn may_administer(subject: &Subject) -> bool {
 /// Whether the subject may create spaces.
 pub fn may_create_space(subject: &Subject) -> bool {
     matches!(subject.role, ServerRole::Admin | ServerRole::Publisher)
+}
+
+/// The permissions the subject holds in the space.
+///
+/// Today's decisions, stated as permissions. Piece AC4 replaces the body
+/// with the evaluation of §3 of the roles design; the signature stays.
+pub fn space_permissions(subject: &Subject, space: &SpaceAccess<'_>) -> PermSet {
+    let mut held = PermSet::EMPTY;
+    if may_open(Who::User(subject), space) {
+        held = held.union(PermSet::of(&[Perm::SpaceOpen, Perm::SpaceRunsRead]));
+    }
+    if may_deploy(subject, space) {
+        held = held.union(PermSet::of(&[
+            Perm::SpaceDeploy,
+            Perm::SpaceLogsRead,
+            Perm::SpaceDeploymentsRead,
+            Perm::SpaceSettingsRead,
+            Perm::SpaceOutputsRead,
+            Perm::SpaceRunsStart,
+        ]));
+    }
+    if may_change_settings(subject, space) {
+        held = held.union(PermSet::of(&[
+            Perm::SpaceSettingsEdit,
+            Perm::SpaceScheduleEdit,
+            Perm::SpaceSecretsEdit,
+        ]));
+    }
+    if may_manage_access(subject, space) {
+        held = held.union(PermSet::of(&[
+            Perm::SpaceAccessRead,
+            Perm::SpaceAccessManage,
+            Perm::SpaceAddressesManage,
+            Perm::SpaceNotificationsManage,
+            Perm::SpaceDelete,
+        ]));
+    }
+    held
+}
+
+/// The server permissions the subject holds. Every enabled account holds
+/// the three account permissions, whatever its server role.
+///
+/// Today's decisions, stated as permissions. Piece AC4 replaces the body
+/// with the evaluation of §3 of the roles design; the signature stays.
+pub fn server_permissions(subject: &Subject) -> PermSet {
+    let mut held = PermSet::of(&[Perm::AccountRead, Perm::AccountEdit, Perm::AccountTokens]);
+    if may_create_space(subject) {
+        held = held.with(Perm::ServerSpacesCreate);
+    }
+    if may_administer(subject) {
+        held = held.union(PermSet::kind(Kind::Server));
+    }
+    held
 }
 
 /// The spaces the visitor may see, in the order given. Each space comes

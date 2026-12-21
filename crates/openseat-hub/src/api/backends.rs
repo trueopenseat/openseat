@@ -20,8 +20,7 @@ use openseat_types::{Error, ErrorCode};
 use std::sync::Arc;
 
 /// `GET /api/v1/admin/backends`.
-pub async fn list(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    caller.require_admin()?;
+pub async fn list(State(app): State<Arc<App>>, _caller: Caller) -> ApiResult<Response> {
     Ok(ok(&list_with(&app, &Probe::of(&app)).await?))
 }
 
@@ -98,7 +97,6 @@ pub async fn set_state(
     Path(name): Path<String>,
     Json(body): Json<SetBackendState>,
 ) -> ApiResult<Response> {
-    caller.require_admin()?;
     let info = apply_state(&app, &name, body.state, caller.user_id(), None).await?;
     Ok(ok(&info))
 }

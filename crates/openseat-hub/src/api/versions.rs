@@ -1,12 +1,11 @@
 //! Versions of a space, and rolling back to one.
 
 use super::changes::change_out;
-use super::{ApiResult, Caller, Json, Query, Role, accepted, not_found, ok, page, space_for};
+use super::{ApiResult, Caller, Json, Query, accepted, not_found, ok, page};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::repo::{DeploymentRepo, IntegrationRepo};
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::versions::{ActivateVersion, Version};
 use openseat_types::api::{PageQuery, Timestamp};
 use std::sync::Arc;
@@ -17,7 +16,7 @@ pub async fn list(
     Path(name): Path<String>,
     Query(query): Query<PageQuery>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let items = versions_of(&app, &granted.space).await?;
     Ok(ok(&page(
         items,
@@ -39,7 +38,7 @@ pub async fn activate_shown(
     keep_settings: bool,
     shown_revision: Option<i64>,
 ) -> ApiResult<Response> {
-    let granted = space_for(app, &caller.p, name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(app, name).await?;
     let change = app
         .deployer
         .activate_version_shown(
@@ -61,7 +60,7 @@ pub async fn activate(
     Path((name, number)): Path<(String, String)>,
     Json(body): Json<ActivateVersion>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Collaborator, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     let number: u32 = number
         .parse()
         .map_err(|_| not_found("version with this number"))?;

@@ -394,13 +394,14 @@ fn refused_config(dir: &Path) -> (HubConfig, PathBuf) {
 
 /// The public `build*` functions of `startup`, each of which this file
 /// tries below. A new one must be added here and tried too.
-const BUILD_FUNCTIONS: [&str; 6] = [
+const BUILD_FUNCTIONS: [&str; 7] = [
     "build",
     "build_for_command",
     "build_with_clock",
     "build_with",
     "build_with_clocks",
     "build_with_backends",
+    "build_with_relayed_backends",
 ];
 
 #[test]
@@ -464,6 +465,18 @@ fn every_build_function_refuses_a_file_at_the_socket_of_a_configured_pam_provide
                         clock(),
                         checker(),
                         Arc::new(openseat_dispatch::SystemClock::new()),
+                        Vec::new(),
+                    )
+                    .await
+                }
+                "build_with_relayed_backends" => {
+                    startup::build_with_relayed_backends(
+                        config,
+                        None,
+                        clock(),
+                        checker(),
+                        Arc::new(openseat_dispatch::SystemClock::new()),
+                        Vec::new(),
                         Vec::new(),
                     )
                     .await
