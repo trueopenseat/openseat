@@ -39,6 +39,7 @@ h3 { font-size: 1rem; margin: 1rem 0 0.25rem; }
 }
 .skip { position: absolute; left: -999px; }
 .skip:focus { position: static; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 ul.bar, ul.tabs { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; }
 ul.tabs { border-bottom: 1px solid var(--line); margin: 0.75rem 0; }
 ul.tabs a { display: inline-block; padding: 0.4rem 0.75rem; text-decoration: none; }
