@@ -6099,6 +6099,53 @@ async fn a_failed_build_leaves_nothing() {
     );
 }
 
+/// [E8] Rust is refused on a `podman` backend at plan, before anything is
+/// made, in each of the ways a plan is asked for.
+#[tokio::test]
+async fn a_rust_plan_is_refused_on_podman_at_plan() {
+    if as_root() {
+        return;
+    }
+    use openseat_exec::backend::Environments;
+    let mut place = Place::new();
+    with_python_image(&mut place);
+    let backend = established(&place).await;
+    let space = SpaceId::new();
+    let rust = openseat_types::plan::EnvironmentPlan::RustCargo {
+        lockfile: "Cargo.lock".into(),
+        package: None,
+        bin: "app".into(),
+        features: Vec::new(),
+        default_features: true,
+        profile: "release".into(),
+        rust: None,
+        vendor: None,
+    };
+    let image = openseat_exec::ImageUse {
+        backend: place.settings.name.clone(),
+        id: "a".repeat(64),
+        platform: openseat_exec::env::Platform {
+            os: "debian".into(),
+            os_version: "12".into(),
+            arch: std::env::consts::ARCH.into(),
+            libc: None,
+        },
+        interpreters: Default::default(),
+        tools: BTreeMap::new(),
+        r_platform: None,
+    };
+    let creates = place.fake.bodies().len();
+    let e = backend
+        .plan_on_image(&rust, &place.bundle, space, &[], "b", &image)
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+    assert!(e.message.contains("`podman`"), "{e}");
+    assert!(e.message.contains("`systemd`"), "{e}");
+    let e = backend.refused_on_image(&rust, &[]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+    assert_eq!(place.fake.bodies().len(), creates, "nothing was made");
+}
+
 /// [4.3-G] A `podman` backend plans on an image only; an R environment
 /// is refused with `backend.image_unusable` until the R image exists
 /// (C108); a spec without image is refused before anything is made.

@@ -137,6 +137,9 @@ See the status and the known limitations in the [README](./README.md).
   Rust yet: a plan ends with `plan.tool_unavailable`. An environment of
   Python or R keeps its key. The build steps of a `rust_cargo` plan are
   refused.
+- A `podman` or `kubernetes` backend refuses Rust content at plan, before
+  anything is made: `plan.tool_unavailable`, with the advice to deploy it on a
+  `systemd` or `process` backend.
 
 - Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
   socket it must serve on. No running instance is replaced for it.

@@ -431,6 +431,52 @@ async fn a_build_with_steps_of_the_content_type_is_refused() {
     assert_eq!(error.code, ErrorCode::RequestInvalid);
 }
 
+/// Rust is refused on a `kubernetes` backend at plan, in each of the ways
+/// a plan is asked for, before any pod is made (E8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rust_plan_is_refused_on_kubernetes_at_plan() {
+    let f = fixture!();
+    let backend = kind(&f);
+    let bundle = tempfile::tempdir().unwrap();
+    let space = SpaceId::new();
+    let rust = EnvironmentPlan::RustCargo {
+        lockfile: "Cargo.lock".into(),
+        package: None,
+        bin: "app".into(),
+        features: Vec::new(),
+        default_features: true,
+        profile: "release".into(),
+        rust: None,
+        vendor: None,
+    };
+    let image = openseat_exec::ImageUse {
+        backend: "k".into(),
+        id: "a".repeat(64),
+        platform: openseat_exec::env::Platform {
+            os: "debian".into(),
+            os_version: "12".into(),
+            arch: std::env::consts::ARCH.into(),
+            libc: None,
+        },
+        interpreters: Default::default(),
+        tools: Default::default(),
+        r_platform: None,
+    };
+    let said = |e: openseat_types::error::Error| {
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{e}");
+        assert!(e.message.contains("`kubernetes`"), "{e}");
+        assert!(e.message.contains("`systemd`"), "{e}");
+    };
+    said(backend.plan(&rust, bundle.path(), space).unwrap_err());
+    said(
+        backend
+            .plan_on_image(&rust, bundle.path(), space, &[], "b", &image)
+            .unwrap_err(),
+    );
+    said(backend.refused_on_image(&rust, &[]).unwrap_err());
+    assert!(f.records.rows().is_empty(), "no pod was made");
+}
+
 /// C29: an instance's log is read by opening it again, and a link put in
 /// its place is not followed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

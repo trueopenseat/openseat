@@ -367,6 +367,18 @@ pub(crate) fn not_built_yet() -> Error {
     )
 }
 
+/// Rust is not built on a backend that builds in an image (E8). Said at plan,
+/// so nothing is made first.
+pub fn rust_refused(kind: &str) -> Error {
+    Error::new(
+        ErrorCode::PlanToolUnavailable,
+        format!(
+            "Rust content is not built on a `{kind}` backend in this release. Deploy it on a \
+             `systemd` or `process` backend"
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

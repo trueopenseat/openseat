@@ -325,6 +325,12 @@ pub fn plan_refused(
     plan: &openseat_types::plan::EnvironmentPlan,
     steps: &[openseat_types::plan::PlanStep],
 ) -> Result<()> {
+    if matches!(
+        plan,
+        openseat_types::plan::EnvironmentPlan::RustCargo { .. }
+    ) {
+        return Err(crate::env::rust_cargo::rust_refused("podman"));
+    }
     if matches!(plan, openseat_types::plan::EnvironmentPlan::RRenv { .. }) {
         return Err(r_refused());
     }
