@@ -1,0 +1,14 @@
+[[section]]
+id = "start"
+title = "Start here"
+pages = [
+  { doc = "docs/a.md", nav_title = "The doc", aliases = ["docs/old-a.md"] },
+  { doc = "docs/b.md" },
+]
+
+[[section]]
+id = "reference"
+title = "Reference"
+pages = [
+  { doc = "docs/reference/gen.md" },
+]
