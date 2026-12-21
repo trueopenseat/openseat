@@ -5,8 +5,10 @@
 //! pieces build on, and the oracle of the access functions compares the
 //! seeded roles with the checks of today.
 
+mod legacy;
 mod set;
 
+pub use legacy::{ScopeGrant, legacy_word};
 pub use set::PermSet;
 
 use std::fmt;
