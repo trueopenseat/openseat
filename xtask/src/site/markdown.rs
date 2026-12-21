@@ -586,3 +586,20 @@ pub fn escape_shortcodes(md: &str) -> Result<String, Vec<String>> {
     out.push_str(&md[at..]);
     Ok(out)
 }
+
+/// Runs of blank lines outside fenced blocks become one blank line.
+pub fn collapse_blank_lines(md: &str) -> String {
+    let fenced = fenced_lines(md);
+    let mut out = String::with_capacity(md.len());
+    let mut blank = false;
+    for (n, line) in md.lines().enumerate() {
+        let is_blank = !fenced[n] && line.trim().is_empty();
+        if is_blank && blank {
+            continue;
+        }
+        blank = is_blank;
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}

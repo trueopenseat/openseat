@@ -150,6 +150,45 @@ pub fn changelog(md: &str) -> Vec<ChangelogPage> {
     changelog_parts(md).into_iter().map(|(p, _)| p).collect()
 }
 
+/// The text of one changelog version cut at its `### ` headings: what comes
+/// before the first one, and each subsection. `base` is the line of the
+/// version's text in the file, so that each piece has its line there.
+pub fn subsections(body: &str, base: usize) -> (Piece, Vec<Piece>) {
+    let lines: Vec<&str> = body.lines().collect();
+    let fenced = fenced_lines(body);
+    let starts: Vec<usize> = (0..lines.len())
+        .filter(|&n| !fenced[n] && lines[n].starts_with("### "))
+        .collect();
+    let (text, line) = trimmed(&lines, 0, starts.first().copied().unwrap_or(lines.len()));
+    let intro = Piece {
+        heading: String::new(),
+        heading_line: base,
+        text,
+        line: base + line,
+    };
+    let mut subs = Vec::new();
+    for (i, at) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(lines.len());
+        let (text, line) = trimmed(&lines, at + 1, end);
+        subs.push(Piece {
+            heading: lines[*at][4..].trim().to_owned(),
+            heading_line: base + at,
+            text,
+            line: base + line,
+        });
+    }
+    (intro, subs)
+}
+
+/// The size of `text` gzipped, in bytes.
+pub fn gzipped_len(text: &str) -> usize {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    // Writing to a vector does not fail.
+    let _ = enc.write_all(text.as_bytes());
+    enc.finish().map_or(usize::MAX, |v| v.len())
+}
+
 /// The first `n` `### ` titles of the first `## ` section, each with its id
 /// on the page of that section.
 pub fn newest(md: &str, n: usize) -> Vec<(String, String)> {

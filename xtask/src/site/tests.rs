@@ -38,6 +38,7 @@ fn options(repo: &Path, version: &str) -> Options {
         commit: "abc123".to_owned(),
         date: "2026-12-21".to_owned(),
         site_root: None,
+        changelog_budget: 1 << 20,
     }
 }
 
@@ -771,4 +772,97 @@ fn the_documents_of_the_repository_gather_with_no_broken_link() {
     let build = std::fs::read_to_string(dir.join("site/data/build.toml")).unwrap();
     assert!(build.starts_with("version = \"dev\""));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_changelog_version_over_the_budget_is_cut_into_a_page_for_each_heading() {
+    let repo = copy_fixture("split");
+    let mut o = options(&repo, "dev");
+    o.changelog_budget = 0;
+    gather(&o).unwrap();
+    let read = |p: &str| std::fs::read_to_string(repo.join("site/content").join(p)).unwrap();
+    let exists = |p: &str| repo.join("site/content").join(p).exists();
+
+    // A section for the version, a page for each heading, no single page.
+    assert!(!exists("project/changelog/unreleased.md"));
+    let index = read("project/changelog/unreleased/_index.md");
+    assert!(index.contains("title = \"Unreleased\""), "{index}");
+    assert!(index.contains("sort_by = \"weight\""));
+    let one = read("project/changelog/unreleased/one.md");
+    assert!(one.contains("title = \"One\""), "{one}");
+    assert!(one.contains("generated = \"This page is made from CHANGELOG.md"));
+    assert!(one.contains("[the README](@/_index.md#status)"));
+    assert!(read("project/changelog/unreleased/two.md").contains("weight = 20"));
+    assert!(read("project/changelog/0-1-0/older.md").contains("title = \"Older\""));
+    // The changelog's own index leads to the versions.
+    let list = read("project/changelog/_index.md");
+    assert!(
+        list.contains("- [Unreleased](@/project/changelog/unreleased/_index.md)"),
+        "{list}"
+    );
+    assert!(list.contains("- [0.1.0](@/project/changelog/0-1-0/_index.md)"));
+
+    // A link to a heading of the changelog goes to its page; the id of the
+    // heading is the page, so there is no fragment.
+    let known = read("start/known-limitations.md");
+    assert!(
+        known.contains("[the changelog](@/project/changelog/unreleased/one.md)"),
+        "{known}"
+    );
+    // The landing page's newest entries are those pages.
+    let home = read("_index.md");
+    assert!(
+        home.contains("path = \"@/project/changelog/unreleased/one.md\""),
+        "{home}"
+    );
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn a_subheading_of_a_cut_version_keeps_its_anchor_on_its_page() {
+    let repo = copy_fixture("splitsub");
+    std::fs::write(
+        repo.join("CHANGELOG.md"),
+        "# Changelog\n\nIntro.\n\n## Unreleased\n\nWords.\n\n### One\n\n#### Part\n\nText, see [the part](#part).\n\n### Two\n\nSee [one](#one) and [the part](#part).\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("docs/b.md"),
+        "# B doc\n\n## First\n\n[x](../CHANGELOG.md#part) [y](../CHANGELOG.md#two)\n\n## Second\n\nText.\n",
+    )
+    .unwrap();
+    let mut o = options(&repo, "dev");
+    o.changelog_budget = 0;
+    gather(&o).unwrap();
+    let read = |p: &str| std::fs::read_to_string(repo.join("site/content").join(p)).unwrap();
+    let one = read("project/changelog/unreleased/one.md");
+    assert!(one.contains("\n## Part {#part}\n"), "{one}");
+    assert!(one.contains("[the part](@/project/changelog/unreleased/one.md#part)"));
+    let two = read("project/changelog/unreleased/two.md");
+    assert!(
+        two.contains("[one](@/project/changelog/unreleased/one.md)"),
+        "{two}"
+    );
+    assert!(two.contains("[the part](@/project/changelog/unreleased/one.md#part)"));
+    let b = read("start/b.md");
+    assert!(
+        b.contains("[x](@/project/changelog/unreleased/one.md#part)"),
+        "{b}"
+    );
+    assert!(b.contains("[y](@/project/changelog/unreleased/two.md)"));
+    assert!(read("project/changelog/unreleased/_index.md").contains("Words."));
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn the_landing_page_has_no_run_of_blank_lines() {
+    let repo = copy_fixture("landing");
+    gather(&options(&repo, "dev")).unwrap();
+    let home = std::fs::read_to_string(repo.join("site/content/_index.md")).unwrap();
+    assert!(!home.contains("\n\n\n"), "{home}");
+    assert!(
+        home.contains("lead. It has [a doc](@/start/a.md#local).\n\n## Status {#status}"),
+        "{home}"
+    );
+    std::fs::remove_dir_all(&repo).unwrap();
 }

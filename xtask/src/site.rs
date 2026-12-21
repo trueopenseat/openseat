@@ -26,6 +26,9 @@ pub struct Options {
     pub date: String,
     /// The address that holds `versions.json` and every version of the site.
     pub site_root: Option<String>,
+    /// A changelog version whose text is more than this many bytes gzipped
+    /// is cut into a page for each `###` heading.
+    pub changelog_budget: usize,
 }
 
 /// A TOML string with its quotes, escaped.
@@ -79,6 +82,11 @@ struct Out {
 
 /// The example configuration that the page `hub.toml by table` is made from.
 const HUB_EXAMPLE: &str = "crates/openseat-types/hub.example.toml";
+
+/// The gzipped size of a changelog version's Markdown above which it is cut
+/// into pages. The page the theme makes of it is a little larger (its
+/// markup and its frame), and a docs page must stay under 100 KB.
+const CHANGELOG_BUDGET: usize = 60 * 1024;
 
 /// What a page is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -245,6 +253,8 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
 
     let changelog_text = std::fs::read_to_string(o.repo.join("CHANGELOG.md")).ok();
     let mut newest_links: Vec<(String, String)> = Vec::new();
+    // Text added to a page after its links are rewritten: its own Zola links.
+    let mut tails: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
 
     for section in &nav.sections {
         for (n, entry) in section.pages.iter().enumerate() {
@@ -364,39 +374,115 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
                         editable: false,
                     });
                     for (m, (page, line)) in pages::changelog_parts(text).into_iter().enumerate() {
-                        let zola_path = format!("{dir}/{}.md", page.slug);
-                        if !claim(&zola_path, changelog, &mut problems) {
+                        let weight = (m + 1) * 10;
+                        let generated = Some(
+                            "This page is made from CHANGELOG.md when the site is built. It has no edit link."
+                                .to_owned(),
+                        );
+                        let split = pages::gzipped_len(&page.body) > o.changelog_budget;
+                        let version_dir = format!("{dir}/{}", page.slug);
+                        if !split {
+                            let zola_path = format!("{dir}/{}.md", page.slug);
+                            if !claim(&zola_path, changelog, &mut problems) {
+                                continue;
+                            }
+                            let body = pages::demote_headings(&overlay(&[(line, &page.body)]));
+                            let ids = markdown::headings(&body)
+                                .into_iter()
+                                .map(|h| h.id)
+                                .collect();
+                            map.insert(changelog, &zola_path, ids);
+                            if m == 0 {
+                                newest_links = pages::newest(text, 5)
+                                    .into_iter()
+                                    .map(|(title, id)| {
+                                        (title.replace('`', ""), format!("@/{zola_path}#{id}"))
+                                    })
+                                    .collect();
+                            }
+                            items.push(Item {
+                                kind: Kind::Page,
+                                source: changelog.to_path_buf(),
+                                zola_path,
+                                text: body,
+                                title: page.version.clone(),
+                                weight,
+                                nav_title: None,
+                                aliases: Vec::new(),
+                                generated,
+                                editable: false,
+                            });
                             continue;
                         }
-                        let body = pages::demote_headings(&overlay(&[(line, &page.body)]));
-                        let ids = markdown::headings(&body)
+                        // Too large for one page: a section for the version,
+                        // with a page for each `###` heading. The heading's id
+                        // stays the id of its page, so a link to it still works.
+                        let index_path = format!("{version_dir}/_index.md");
+                        if !claim(&index_path, changelog, &mut problems) {
+                            continue;
+                        }
+                        tails
+                            .entry(format!("{dir}/_index.md"))
+                            .or_default()
+                            .push_str(&format!("\n- [{}](@/{index_path})", page.version));
+                        let (intro, subs) = pages::subsections(&page.body, line);
+                        let ids = markdown::headings(&overlay(&[(intro.line, &intro.text)]))
                             .into_iter()
                             .map(|h| h.id)
                             .collect();
-                        map.insert(changelog, &zola_path, ids);
-                        if m == 0 {
-                            newest_links = pages::newest(text, 5)
-                                .into_iter()
-                                .map(|(title, id)| {
-                                    (title.replace('`', ""), format!("@/{zola_path}#{id}"))
-                                })
-                                .collect();
-                        }
+                        map.insert(changelog, &index_path, ids);
                         items.push(Item {
-                            kind: Kind::Page,
+                            kind: Kind::Section,
                             source: changelog.to_path_buf(),
-                            zola_path,
-                            text: body,
+                            zola_path: index_path,
+                            text: overlay(&[(intro.line, &intro.text)]),
                             title: page.version.clone(),
-                            weight: (m + 1) * 10,
+                            weight,
                             nav_title: None,
                             aliases: Vec::new(),
-                            generated: Some(
-                                "This page is made from CHANGELOG.md when the site is built. It has no edit link."
-                                    .to_owned(),
-                            ),
+                            generated: None,
                             editable: false,
                         });
+                        // The ids of the headings of the whole version, as the
+                        // README's GitHub gives them, one for each subsection.
+                        let all = markdown::headings(&overlay(&[(line, &page.body)]));
+                        let h3: Vec<String> = all
+                            .iter()
+                            .filter(|h| h.level == 3)
+                            .map(|h| h.id.clone())
+                            .collect();
+                        for (k, (sub, id)) in subs.iter().zip(&h3).enumerate() {
+                            let zola_path = format!("{version_dir}/{id}.md");
+                            if !claim(&zola_path, changelog, &mut problems) {
+                                continue;
+                            }
+                            // Two levels up: the `###` is the title, a `####`
+                            // is a `##`.
+                            let body = pages::demote_headings(&pages::demote_headings(&overlay(
+                                &[(sub.line, &sub.text)],
+                            )));
+                            let ids = markdown::headings(&body)
+                                .into_iter()
+                                .map(|h| h.id)
+                                .collect();
+                            map.insert_titled(changelog, &zola_path, ids, id.clone());
+                            if m == 0 && k < 5 {
+                                newest_links
+                                    .push((sub.heading.replace('`', ""), format!("@/{zola_path}")));
+                            }
+                            items.push(Item {
+                                kind: Kind::Page,
+                                source: changelog.to_path_buf(),
+                                zola_path,
+                                text: body,
+                                title: sub.heading.replace('`', ""),
+                                weight: (k + 1) * 10,
+                                nav_title: None,
+                                aliases: Vec::new(),
+                                generated: generated.clone(),
+                                editable: false,
+                            });
+                        }
                     }
                 }
                 Entry::Special(nav::Special::Security) => {
@@ -500,6 +586,12 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
         };
         let md = markdown::alerts_to_callouts(&md);
         let md = markdown::with_ids(&md);
+        // The blank lines that kept the landing page's lines in place.
+        let md = if item.kind == Kind::Landing {
+            markdown::collapse_blank_lines(&md)
+        } else {
+            md
+        };
         let mut front = format!("title = {}\n", quote(&item.title));
         if item.kind != Kind::Landing {
             front.push_str(&format!("weight = {}\n", item.weight));
@@ -539,9 +631,10 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
                 .collect();
             front.push_str(&format!("newest = [{}]\n", list.join(", ")));
         }
+        let tail = tails.get(&item.zola_path).map_or("", String::as_str);
         pages.push(Out {
             zola_path: item.zola_path.clone(),
-            body: format!("+++\n{front}+++\n\n{}", md.trim_start_matches('\n')),
+            body: format!("+++\n{front}+++\n\n{}{tail}\n", md.trim_start_matches('\n')),
         });
     }
     if !problems.is_empty() {
@@ -665,6 +758,7 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), Vec<String>> {
         commit,
         date,
         site_root,
+        changelog_budget: CHANGELOG_BUDGET,
     })
 }
 
