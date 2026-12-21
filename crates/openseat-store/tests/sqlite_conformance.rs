@@ -3,7 +3,7 @@
 
 use openseat_store::conformance;
 use openseat_store::repo::{
-    EventRepo, IntegrationRepo, SpaceRepo, StoreError, StoreResult, UserRepo,
+    EventRepo, IntegrationRepo, RoleRepo, SpaceRepo, StoreError, StoreResult, UserRepo,
 };
 use openseat_store::sqlite::{EventWriter, SqliteStore};
 use openseat_types::event::{Event, EventSink};
@@ -446,10 +446,12 @@ async fn a_migration_is_recorded_with_the_release_that_added_it() {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(recorded.len(), 38);
+    assert_eq!(recorded.len(), 39);
     // Every migration so far was added by a release of serial 1; the one
     // every Hub must know (38, `hub.lock`) is recorded above any serial,
     // so that a binary that does not know it refuses the database.
+    // Migration 39 is recorded with serial 1 until the release step raises
+    // the serial (AC-44).
     assert!(
         recorded
             .iter()
@@ -457,10 +459,8 @@ async fn a_migration_is_recorded_with_the_release_that_added_it() {
             .all(|(_, serial)| *serial == 1),
         "{recorded:?}"
     );
-    assert_eq!(
-        recorded.last(),
-        Some(&(38, i64::from(openseat_store::releases::MUST_KNOW_SERIAL)))
-    );
+    assert!(recorded.contains(&(38, i64::from(openseat_store::releases::MUST_KNOW_SERIAL))));
+    assert_eq!(recorded.last(), Some(&(39, 1)));
 }
 
 // ---------------------------------------------------------------------
@@ -704,6 +704,44 @@ async fn a_backup_is_a_database_another_store_can_open() {
 }
 
 #[tokio::test]
+async fn a_backup_holds_the_roles_and_the_access_revision() {
+    use sqlx::Connection;
+    const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.db");
+    let store = SqliteStore::open(&path, 1).await.unwrap();
+    let mut conn = sqlx::SqliteConnection::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO roles (kind, key, name, description, permissions, reach, every_space,
+            locked, seeded, revision, created_at, updated_at)
+         VALUES ('space', ?, 'log-reader', '', 'space.logs.read space.open', NULL, NULL,
+            0, 0, 3, 1, 2)",
+    )
+    .bind(K2)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE access_revision SET value = 7")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let copy = dir.path().join("copy.db");
+    store.backup_into(&copy).await.unwrap();
+    store.close().await;
+    drop(store);
+
+    let restored = SqliteStore::open(&copy, 7).await.unwrap();
+    let roles = restored.list_roles().await.unwrap();
+    assert_eq!(roles.len(), 7);
+    assert!(roles.iter().any(|r| r.key == K2 && r.revision == 3));
+    assert_eq!(restored.access_revision().await.unwrap(), 7);
+    restored.close().await;
+}
+
+#[tokio::test]
 async fn events_are_read_forward_from_an_id_and_a_time() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&dir.path().join("hub.db"), 1)
@@ -840,7 +878,11 @@ const UNDO_17: [&str; 12] = [
 /// goes. Then the twenty-first (5.2a1), which every database has after
 /// the twentieth: the members' tables go. Then the twentieth
 /// (5.1-C2): the installation's id goes.
-const UNDO_20: [&str; 57] = [
+const UNDO_20: [&str; 61] = [
+    "DROP TABLE roles",
+    "DROP TABLE access_revision",
+    "ALTER TABLE groups DROP COLUMN server_role",
+    "DELETE FROM schema_migrations WHERE number = 39",
     "DROP TABLE hub_lock",
     "DELETE FROM schema_migrations WHERE number = 38",
     "DROP INDEX remote_instances_member",
@@ -1050,7 +1092,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
     stage_1_database(&path).await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 38);
+    assert_eq!(SqliteStore::schema_version(), 39);
 
     // Every row is as it was.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
@@ -1230,7 +1272,7 @@ async fn a_stage_1_database_is_upgraded_in_place() {
         applied,
         [
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39
         ]
     );
     let broken = sqlx::query("PRAGMA foreign_key_check")
@@ -1625,7 +1667,7 @@ async fn a_database_of_stage_2b_takes_the_schedules_after_the_ninth_migration() 
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 38);
+    assert_eq!(SqliteStore::schema_version(), 39);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     // No space has a schedule, and every run has no firing.
     assert!(store.list_schedules().await.unwrap().is_empty());
@@ -1689,7 +1731,7 @@ async fn a_database_of_milestone_3a1_takes_mail_after_the_tenth_migration() {
     }
     pool.close().await;
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 38);
+    assert_eq!(SqliteStore::schema_version(), 39);
     // Every user gets mail, and no space has settings.
     let ada = store.user_by_name("ada").await.unwrap().unwrap();
     assert!(!ada.mail_off);
@@ -1995,7 +2037,7 @@ async fn a_database_before_the_sixteenth_migration_keeps_its_output_schedule_and
     pool.close().await;
 
     let store = SqliteStore::open(&path, NOW).await.unwrap();
-    assert_eq!(SqliteStore::schema_version(), 38);
+    assert_eq!(SqliteStore::schema_version(), 39);
     let sales = store.space_by_name("sales").await.unwrap().unwrap();
     let kept = store.run(run).await.unwrap().expect("the run");
     assert_eq!(kept.variant, "");
@@ -2075,10 +2117,11 @@ async fn the_schema_is_described_and_compared() {
     // `dashboard_tokens`, of the twenty-sixth, `reviews`, of the twenty-seventh, and
     // `review_proofs`, of the twenty-eighth, and `space_hooks`, `space_notify` and
     // `notify_outbox`, of the thirty-first, and `hub_lock`, of the
-    // thirty-eighth, hold none.)
+    // thirty-eighth, hold none. `roles`, of the thirty-ninth, holds two, which
+    // `FLAG_COLUMNS` lists.)
     assert_eq!(
         schema.tables.len(),
-        74,
+        76,
         "the number of tables changed; update it here after a migration: {:?}",
         schema.tables.keys()
     );
@@ -2186,8 +2229,9 @@ async fn the_flags_of_the_schema_are_those_of_the_list() {
         "no column is listed twice"
     );
     // The fourteen of the plan, the two flags of a rebuild (stage 4), and
-    // whether a run has a deadline (stage 5, piece 5.2d1).
-    assert_eq!(listed.len(), 17);
+    // whether a run has a deadline (stage 5, piece 5.2d1), and the two
+    // flags of a role (AC2).
+    assert_eq!(listed.len(), 19);
 
     // On SQLite each is an integer that may not be null.
     let pool = one_connection(&dir.path().join("hub.db")).await.unwrap();
@@ -2976,6 +3020,10 @@ async fn the_open_rows_before_migration_37_count_their_pods_memory() {
     // The database as the release before left it.
     let pool = one_connection(&path).await.unwrap();
     for statement in [
+        "DROP TABLE roles",
+        "DROP TABLE access_revision",
+        "ALTER TABLE groups DROP COLUMN server_role",
+        "DELETE FROM schema_migrations WHERE number = 39",
         "DROP TABLE hub_lock",
         "DELETE FROM schema_migrations WHERE number = 38",
         "DROP INDEX remote_instances_member",
@@ -3020,4 +3068,34 @@ async fn a_role_key_this_release_does_not_know_reads_as_no_access_and_is_kept() 
         async move { openseat_store::HubStore::from(SqliteStore::open(&path, NOW).await.unwrap()) }
     })
     .await;
+}
+
+/// A store of this release, as the cases of the roles open it.
+async fn hub_store(dir: &TempDir) -> openseat_store::HubStore {
+    openseat_store::HubStore::from(
+        SqliteStore::open(&dir.path().join("hub.db"), NOW)
+            .await
+            .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_role_this_release_cannot_fully_read_keeps_what_it_knows() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    conformance::roles::a_role_this_release_cannot_fully_read_keeps_what_it_knows(&store).await;
+}
+
+#[tokio::test]
+async fn the_groups_that_hold_a_server_role_are_listed() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    conformance::roles::the_groups_that_hold_a_server_role_are_listed(&store).await;
+}
+
+#[tokio::test]
+async fn a_role_in_use_is_moved_to_its_replacement_in_one_step() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    conformance::roles::a_role_in_use_is_moved_to_its_replacement_in_one_step(&store).await;
 }

@@ -867,6 +867,13 @@ needs this one first. During a rolling upgrade to it, an account with a
 custom role has less access on the members of this release until they
 are replaced.
 
+Migration 39 adds the roles: the table `roles` with the six roles of
+today, the table `access_revision`, and the column `groups.server_role`.
+It changes no row of `users`, `access_rules` or `tokens`. A member of the
+release before, which reads a role it does not know as no access, runs
+beside it. To go back further, restore the backup taken before the
+upgrade.
+
 To upgrade:
 
 1.  Take a backup, and run the new binary's `openseat-hub check --upgrade`

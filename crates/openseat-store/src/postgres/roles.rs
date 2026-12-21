@@ -1,0 +1,476 @@
+//! `roles` and `access_revision`, and the server role of a group
+//! (migration 39).
+
+use super::tx::{End, Tx, TxResult};
+use super::{PgStore, get, parsed, sql};
+use crate::model::{
+    MAX_ROLES_PER_KIND, Millis, RolePerms, RoleRow, RoleUse, Written, note_unknown_role_kind,
+    parse_role_kind, refuse_role_shape, role_kind_text,
+};
+use crate::repo::{RoleRepo, StoreError, StoreResult};
+use openseat_types::id::GroupId;
+use openseat_types::permissions::RoleKind;
+use sqlx::postgres::PgRow;
+
+/// The scope of the advisory guard of the writes of roles (kind K): the
+/// set of roles, which no row owns. Every write of a role, and the giving
+/// of a server role to a group, takes it first, so that a limit and a
+/// reference are checked by one writer at a time. The row of
+/// `access_revision` is locked last, by the statement that moves it, so
+/// that no two writes wait on each other in a cycle.
+pub(crate) const ROLES: (&str, &str) = ("roles", "");
+
+/// The statement that moves the access revision by one.
+const BUMP: &str = "UPDATE access_revision SET value = value + 1 WHERE id = 1 RETURNING value AS n";
+
+/// A role as stored. A row of a kind this release does not know is noted
+/// and read as none.
+fn role_from(row: &PgRow) -> StoreResult<Option<RoleRow>> {
+    let kind: String = get(row, "kind")?;
+    let Some(kind) = parse_role_kind(&kind) else {
+        note_unknown_role_kind(&kind);
+        return Ok(None);
+    };
+    let permissions: String = get(row, "permissions")?;
+    Ok(Some(RoleRow {
+        kind,
+        key: get(row, "key")?,
+        name: get(row, "name")?,
+        description: get(row, "description")?,
+        permissions: RolePerms::from_stored(&permissions, kind),
+        reach: get(row, "reach")?,
+        every_space: get(row, "every_space")?,
+        locked: get(row, "locked")?,
+        seeded: get(row, "seeded")?,
+        revision: get(row, "revision")?,
+        created_at: get::<Millis, _>(row, "created_at")?,
+        updated_at: get::<Millis, _>(row, "updated_at")?,
+    }))
+}
+
+impl RoleRepo for PgStore {
+    async fn list_roles(&self) -> StoreResult<Vec<RoleRow>> {
+        let rows = self
+            .fetch_list(sql("SELECT * FROM roles ORDER BY kind, name"), role_from)
+            .await?;
+        Ok(rows.into_iter().flatten().collect())
+    }
+
+    async fn role(&self, kind: RoleKind, key: &str) -> StoreResult<Option<RoleRow>> {
+        let row = self
+            .fetch_opt(
+                sql("SELECT * FROM roles WHERE kind = $1 AND key = $2")
+                    .bind(role_kind_text(kind))
+                    .bind(key),
+                role_from,
+            )
+            .await?;
+        Ok(row.flatten())
+    }
+
+    async fn role_by_name(&self, kind: RoleKind, name: &str) -> StoreResult<Option<RoleRow>> {
+        let row = self
+            .fetch_opt(
+                sql("SELECT * FROM roles WHERE kind = $1 AND name = $2")
+                    .bind(role_kind_text(kind))
+                    .bind(name),
+                role_from,
+            )
+            .await?;
+        Ok(row.flatten())
+    }
+
+    async fn role_use(&self, kind: RoleKind, key: &str) -> StoreResult<RoleUse> {
+        let mut used = RoleUse::default();
+        match kind {
+            RoleKind::Server => {
+                used.users = self
+                    .count(sql("SELECT COUNT(*) AS n FROM users WHERE role = $1").bind(key))
+                    .await?;
+                used.groups = self
+                    .count(sql("SELECT COUNT(*) AS n FROM groups WHERE server_role = $1").bind(key))
+                    .await?;
+            }
+            RoleKind::Space => {
+                used.rules = self
+                    .count(sql("SELECT COUNT(*) AS n FROM access_rules WHERE role = $1").bind(key))
+                    .await?;
+                used.spaces = self
+                    .count(
+                        sql("SELECT COUNT(DISTINCT space_id) AS n FROM access_rules
+                             WHERE role = $1")
+                        .bind(key),
+                    )
+                    .await?;
+                used.named_by = self
+                    .fetch_list(
+                        sql(
+                            "SELECT kind, key FROM roles WHERE reach = $1 OR every_space = $1
+                             ORDER BY kind, key",
+                        )
+                        .bind(key),
+                        |row| {
+                            let kind: String = get(row, "kind")?;
+                            Ok((parse_role_kind(&kind), get::<String, _>(row, "key")?))
+                        },
+                    )
+                    .await?
+                    .into_iter()
+                    .filter_map(|(kind, key)| kind.map(|k| (k, key)))
+                    .collect();
+            }
+        }
+        Ok(used)
+    }
+
+    async fn group_server_roles(&self) -> StoreResult<Vec<(GroupId, String)>> {
+        self.fetch_list(
+            sql("SELECT id, server_role FROM groups WHERE server_role IS NOT NULL ORDER BY id"),
+            |row| Ok((parsed(row, "id")?, get(row, "server_role")?)),
+        )
+        .await
+    }
+
+    async fn access_revision(&self) -> StoreResult<i64> {
+        self.fetch_opt(
+            sql("SELECT value FROM access_revision WHERE id = 1"),
+            |row| get::<i64, _>(row, "value"),
+        )
+        .await?
+        .ok_or(StoreError::NotFound)
+    }
+
+    async fn insert_role(&self, role: &RoleRow) -> StoreResult<Written> {
+        if role.locked || role.seeded {
+            return Err(StoreError::Invalid("only the migration seeds a role"));
+        }
+        refuse_role_shape(role)?;
+        let kind = role_kind_text(role.kind);
+        with_retry!(self, "insert_role", |tx| {
+            tx.guard_keys(&[ROLES]).await?;
+            let held = tx
+                .one(
+                    sql("SELECT COUNT(*) AS n FROM roles WHERE kind = $1").bind(kind),
+                    number,
+                )
+                .await?;
+            if usize::try_from(held).unwrap_or(usize::MAX) >= MAX_ROLES_PER_KIND {
+                return Err(StoreError::TooMany.into());
+            }
+            let same_key = tx
+                .one(
+                    sql("SELECT COUNT(*) AS n FROM roles WHERE kind = $1 AND key = $2")
+                        .bind(kind)
+                        .bind(&role.key),
+                    number,
+                )
+                .await?;
+            if same_key > 0 {
+                return Err(StoreError::Conflict.into());
+            }
+            if name_is_taken(tx, kind, &role.name, None).await? {
+                return Err(StoreError::NameTaken.into());
+            }
+            check_references(tx, role).await?;
+            tx.execute(
+                sql(
+                    "INSERT INTO roles (kind, key, name, description, permissions, reach,
+                        every_space, locked, seeded, revision, created_at, updated_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, false, false, 1, $8, $9)",
+                )
+                .bind(kind)
+                .bind(&role.key)
+                .bind(&role.name)
+                .bind(&role.description)
+                .bind(role.permissions.to_stored())
+                .bind(&role.reach)
+                .bind(&role.every_space)
+                .bind(role.created_at)
+                .bind(role.updated_at),
+            )
+            .await?;
+            let access_revision = tx.one(sql(BUMP), number).await?;
+            Ok(End::Commit(Written {
+                revision: 1,
+                access_revision,
+            }))
+        })
+    }
+
+    async fn update_role(&self, role: &RoleRow) -> StoreResult<Written> {
+        let kind = role_kind_text(role.kind);
+        with_retry!(self, "update_role", |tx| {
+            tx.guard_keys(&[ROLES]).await?;
+            let stored = stored_role(tx, kind, &role.key)
+                .await?
+                .ok_or(StoreError::NotFound)?;
+            if stored.revision != role.revision {
+                return Err(StoreError::Conflict.into());
+            }
+            if stored.locked {
+                return Err(StoreError::Invalid("a locked role is not changed").into());
+            }
+            if stored.seeded && stored.name != role.name {
+                return Err(StoreError::Invalid("a seeded role keeps its name").into());
+            }
+            if stored.locked != role.locked || stored.seeded != role.seeded {
+                return Err(
+                    StoreError::Invalid("a role is not locked or seeded by a change").into(),
+                );
+            }
+            refuse_role_shape(role)?;
+            if name_is_taken(tx, kind, &role.name, Some(&role.key)).await? {
+                return Err(StoreError::NameTaken.into());
+            }
+            check_references(tx, role).await?;
+            tx.execute(
+                sql(
+                    "UPDATE roles SET name = $1, description = $2, permissions = $3, reach = $4,
+                        every_space = $5, revision = revision + 1, updated_at = $6
+                     WHERE kind = $7 AND key = $8",
+                )
+                .bind(&role.name)
+                .bind(&role.description)
+                .bind(role.permissions.to_stored())
+                .bind(&role.reach)
+                .bind(&role.every_space)
+                .bind(role.updated_at)
+                .bind(kind)
+                .bind(&role.key),
+            )
+            .await?;
+            let access_revision = tx.one(sql(BUMP), number).await?;
+            Ok(End::Commit(Written {
+                revision: role.revision + 1,
+                access_revision,
+            }))
+        })
+    }
+
+    async fn delete_role(
+        &self,
+        kind: RoleKind,
+        key: &str,
+        revision: i64,
+        replace_with: Option<&str>,
+    ) -> StoreResult<i64> {
+        let text = role_kind_text(kind);
+        with_retry!(self, "delete_role", |tx| {
+            tx.guard_keys(&[ROLES]).await?;
+            let Some(stored) = stored_role(tx, text, key).await? else {
+                // Already gone: nothing moves.
+                let now = tx
+                    .one(
+                        sql("SELECT value AS n FROM access_revision WHERE id = 1"),
+                        number,
+                    )
+                    .await?;
+                return Ok(End::Rollback(now));
+            };
+            if stored.revision != revision {
+                return Err(StoreError::Conflict.into());
+            }
+            if stored.seeded || stored.locked {
+                return Err(StoreError::Invalid("a seeded role is not deleted").into());
+            }
+            if kind == RoleKind::Space {
+                let named = tx
+                    .one(
+                        sql("SELECT COUNT(*) AS n FROM roles WHERE reach = $1 OR every_space = $1")
+                            .bind(key),
+                        number,
+                    )
+                    .await?;
+                if named > 0 {
+                    return Err(StoreError::InUse.into());
+                }
+            }
+            if let Some(replacement) = replace_with
+                && (replacement == key || stored_role(tx, text, replacement).await?.is_none())
+            {
+                return Err(StoreError::NotFound.into());
+            }
+            let held = match kind {
+                RoleKind::Server => {
+                    tx.one(
+                        sql("SELECT COUNT(*) AS n FROM users WHERE role = $1").bind(key),
+                        number,
+                    )
+                    .await?
+                        + tx.one(
+                            sql("SELECT COUNT(*) AS n FROM groups WHERE server_role = $1")
+                                .bind(key),
+                            number,
+                        )
+                        .await?
+                }
+                RoleKind::Space => {
+                    tx.one(
+                        sql("SELECT COUNT(*) AS n FROM access_rules WHERE role = $1").bind(key),
+                        number,
+                    )
+                    .await?
+                }
+            };
+            match replace_with {
+                None if held > 0 => return Err(StoreError::InUse.into()),
+                None => {}
+                Some(replacement) => match kind {
+                    RoleKind::Server => {
+                        tx.execute(
+                            sql("UPDATE users SET role = $1 WHERE role = $2")
+                                .bind(replacement)
+                                .bind(key),
+                        )
+                        .await?;
+                        tx.execute(
+                            sql("UPDATE groups SET server_role = $1 WHERE server_role = $2")
+                                .bind(replacement)
+                                .bind(key),
+                        )
+                        .await?;
+                    }
+                    RoleKind::Space => {
+                        tx.execute(
+                            sql("UPDATE access_rules SET role = $1 WHERE role = $2")
+                                .bind(replacement)
+                                .bind(key),
+                        )
+                        .await?;
+                    }
+                },
+            }
+            tx.execute(
+                sql("DELETE FROM roles WHERE kind = $1 AND key = $2")
+                    .bind(text)
+                    .bind(key),
+            )
+            .await?;
+            let access_revision = tx.one(sql(BUMP), number).await?;
+            Ok(End::Commit(access_revision))
+        })
+    }
+
+    async fn set_group_server_role(
+        &self,
+        group: GroupId,
+        group_revision: i64,
+        role: Option<(&str, i64)>,
+        now: Millis,
+    ) -> StoreResult<Written> {
+        let id = group.to_string();
+        with_retry!(self, "set_group_server_role", |tx| {
+            tx.guard_keys(&[ROLES]).await?;
+            let stored = tx
+                .optional(
+                    sql("SELECT revision AS n FROM groups WHERE id = $1 FOR NO KEY UPDATE")
+                        .bind(&id),
+                    number,
+                )
+                .await?;
+            match stored {
+                None => return Err(StoreError::NotFound.into()),
+                Some(stored) if stored != group_revision => {
+                    return Err(StoreError::Conflict.into());
+                }
+                Some(_) => {}
+            }
+            if let Some((key, revision)) = role {
+                match stored_role(tx, "server", key).await? {
+                    None => return Err(StoreError::NotFound.into()),
+                    Some(row) if row.revision != revision => {
+                        return Err(StoreError::Conflict.into());
+                    }
+                    Some(_) => {}
+                }
+            }
+            tx.execute(
+                sql(
+                    "UPDATE groups SET server_role = $1, updated_at = $2, revision = revision + 1
+                     WHERE id = $3",
+                )
+                .bind(role.map(|(key, _)| key))
+                .bind(now)
+                .bind(&id),
+            )
+            .await?;
+            let access_revision = tx.one(sql(BUMP), number).await?;
+            Ok(End::Commit(Written {
+                revision: group_revision + 1,
+                access_revision,
+            }))
+        })
+    }
+}
+
+/// The number a statement answers as `n`.
+fn number(row: &PgRow) -> StoreResult<i64> {
+    get::<i64, _>(row, "n")
+}
+
+/// The role as stored, in the transaction. `kind` is its text.
+async fn stored_role(tx: &mut Tx<'_>, kind: &str, key: &str) -> TxResult<Option<RoleRow>> {
+    let row = tx
+        .optional(
+            sql("SELECT * FROM roles WHERE kind = $1 AND key = $2")
+                .bind(kind.to_owned())
+                .bind(key.to_owned()),
+            role_from,
+        )
+        .await?;
+    Ok(row.flatten())
+}
+
+/// Whether another role of the kind has the name.
+async fn name_is_taken(
+    tx: &mut Tx<'_>,
+    kind: &str,
+    name: &str,
+    except: Option<&str>,
+) -> TxResult<bool> {
+    let taken = tx
+        .one(
+            sql(
+                "SELECT COUNT(*) AS n FROM roles WHERE kind = $1 AND name = $2
+                   AND ($3::text IS NULL OR key <> $3)",
+            )
+            .bind(kind.to_owned())
+            .bind(name.to_owned())
+            .bind(except.map(str::to_owned)),
+            number,
+        )
+        .await?;
+    Ok(taken > 0)
+}
+
+/// A server role's reach and its every-space role are `*` or the key of a
+/// space role that exists.
+async fn check_references(tx: &mut Tx<'_>, role: &RoleRow) -> TxResult<()> {
+    for (reach, key) in [(true, &role.reach), (false, &role.every_space)] {
+        let Some(key) = key else { continue };
+        if reach && key == "*" {
+            continue;
+        }
+        let found = tx
+            .one(
+                sql("SELECT COUNT(*) AS n FROM roles WHERE kind = 'space' AND key = $1")
+                    .bind(key.to_owned()),
+                number,
+            )
+            .await?;
+        if found == 0 {
+            return Err(StoreError::InUse.into());
+        }
+    }
+    Ok(())
+}
+
+impl PgStore {
+    async fn count(&self, query: super::Query<'_>) -> StoreResult<u64> {
+        let n = self
+            .fetch_opt(query, |row| get::<i64, _>(row, "n"))
+            .await?
+            .unwrap_or(0);
+        Ok(u64::try_from(n).unwrap_or(0))
+    }
+}

@@ -42,14 +42,15 @@ use openseat_store::postgres::{
 };
 use openseat_store::repo::{
     DashboardRepo, EnvironmentRepo, EventRepo, GroupRepo, HostAccountRepo, LeaseRepo, ProviderRepo,
-    RemoteRepo, ReviewRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo, UserRepo,
-    VariantRepo,
+    RemoteRepo, ReviewRepo, RoleRepo, SamlRepo, SessionRepo, SpaceRepo, StoreError, TokenRepo,
+    UserRepo, VariantRepo,
 };
 use openseat_store::sqlite::SqliteStore;
 use openseat_store::{LeaseTiming, lease_clock};
 use openseat_types::api::tokens::TokenForm;
 use openseat_types::event::Event;
 use openseat_types::id::{EventId, GroupId, SessionId, TokenId, UserId};
+use openseat_types::permissions::RoleKind;
 use sqlx::Connection;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 use std::collections::BTreeSet;
@@ -360,6 +361,23 @@ macro_rules! cases {
 // Every case of `conformance::run`, each on a fresh schema; the two
 // cases that take an expectation follow, with Postgres's.
 cases! {
+    roles_the_six_seeded_roles_read_as_the_seeded_sets =>
+        conformance::roles::the_six_seeded_roles_read_as_the_seeded_sets,
+    roles_a_role_is_made_changed_and_deleted_and_each_write_moves_the_access_revision_once =>
+        conformance::roles::a_role_is_made_changed_and_deleted_and_each_write_moves_the_access_revision_once,
+    roles_a_kind_holds_sixty_four_roles_at_most =>
+        conformance::roles::a_kind_holds_sixty_four_roles_at_most,
+    roles_names_are_unique_within_a_kind => conformance::roles::names_are_unique_within_a_kind,
+    roles_a_locked_or_seeded_role_keeps_what_the_design_fixes =>
+        conformance::roles::a_locked_or_seeded_role_keeps_what_the_design_fixes,
+    roles_references_between_roles_must_exist_and_hold_them_back =>
+        conformance::roles::references_between_roles_must_exist_and_hold_them_back,
+    roles_a_group_holds_one_server_role_given_on_the_revisions_read =>
+        conformance::roles::a_group_holds_one_server_role_given_on_the_revisions_read,
+    races_two_roles_made_at_once_at_the_limit_leave_sixty_four =>
+        conformance::races::two_roles_made_at_once_at_the_limit_leave_sixty_four,
+    races_a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it =>
+        conformance::races::a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it,
     crud_users => conformance::crud::users,
     crud_spaces => conformance::crud::spaces,
     crud_addresses => conformance::crud::addresses,
@@ -1212,7 +1230,7 @@ fn migration_18_is_sqlite_s_translated() {
 /// tables of placement of 5.2c1, then the deadline column and the table of
 /// the spaces' rows, then the members' tables of 5.2a1, then the
 /// installation's id.
-const UNDO_20: &str = "DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
+const UNDO_20: &str = "DROP TABLE roles; DROP TABLE access_revision; ALTER TABLE groups DROP COLUMN server_role; DELETE FROM schema_migrations WHERE number = 39; DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
     DROP INDEX remote_instances_ended;
     DROP INDEX remote_instances_holder;
     DROP TABLE remote_instances;
@@ -1263,7 +1281,7 @@ const UNDO_20: &str = "DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE 
 /// Undoes migrations 30 to 18 on Postgres, as `UNDO_20`,
 /// `UNDO_19` and `UNDO_18` of the SQLite tests do there: what the
 /// baseline at 17 had is left.
-const UNDO_18: &str = "DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
+const UNDO_18: &str = "DROP TABLE roles; DROP TABLE access_revision; ALTER TABLE groups DROP COLUMN server_role; DELETE FROM schema_migrations WHERE number = 39; DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
     DROP INDEX remote_instances_ended;
     DROP INDEX remote_instances_holder;
     DROP TABLE remote_instances;
@@ -1358,7 +1376,8 @@ async fn a_populated_database_at_17_takes_migration_18() {
     assert_eq!(
         applied,
         [
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+            39
         ]
     );
     assert_eq!(
@@ -1670,7 +1689,7 @@ async fn the_record_of_hubs_outside_is_refused_by_a_release_that_does_not_know_i
     let unknown: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT number, release_serial FROM schema_migrations WHERE number > $1 ORDER BY number",
     )
-    .bind(38_i64)
+    .bind(39_i64)
     .fetch_all(&mut conn)
     .await
     .unwrap();
@@ -1787,7 +1806,7 @@ async fn a_migration_that_cannot_get_its_lock_is_tried_again() {
     case.open().await.close().await;
     let mut admin = case.admin().await;
     sqlx::raw_sql(
-        "DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
+        "DROP TABLE roles; DROP TABLE access_revision; ALTER TABLE groups DROP COLUMN server_role; DELETE FROM schema_migrations WHERE number = 39; DROP TABLE hub_lock; DELETE FROM schema_migrations WHERE number = 38; DROP INDEX remote_instances_member; DROP TABLE remote_room; DROP TABLE remote_capacity; DELETE FROM schema_migrations WHERE number = 37; DROP TABLE remote_sweeps; DELETE FROM schema_migrations WHERE number = 36; DROP TABLE member_pods;
          DROP INDEX remote_instances_ended;
          DROP INDEX remote_instances_holder;
          DROP TABLE remote_instances;
@@ -2126,6 +2145,10 @@ const WRITE_METHODS: &[&str] = &[
     "insert_group",
     "update_group",
     "delete_group",
+    "insert_role",
+    "update_role",
+    "delete_role",
+    "set_group_server_role",
     "add_group_member",
     "remove_group_member",
     "set_group_members",
@@ -2388,6 +2411,16 @@ async fn call(store: &PgStore, method: &str) {
     store.insert_session(&s).await.unwrap();
     let code = device_code(&random_hex(), &random_hex());
     store.insert_device_code(&code).await.unwrap();
+    // A kind holds sixty-four roles: only the methods that need one make it.
+    let mut role = conformance::roles::custom(RoleKind::Space, &random_hex(), &random_hex(), &[]);
+    if matches!(method, "update_role" | "delete_role") {
+        store.insert_role(&role).await.unwrap();
+        role = store
+            .role(RoleKind::Space, &role.key)
+            .await
+            .unwrap()
+            .unwrap();
+    }
     store.record(true);
     match method {
         "insert_user" => store.insert_user(&user(&random_hex())).await.unwrap(),
@@ -2403,6 +2436,30 @@ async fn call(store: &PgStore, method: &str) {
         "insert_group" => store.insert_group(&group(&random_hex())).await.unwrap(),
         "update_group" => ignore(store.update_group(&g).await.unwrap()),
         "delete_group" => store.delete_group(g.id, 1).await.unwrap(),
+        "insert_role" => ignore(
+            store
+                .insert_role(&conformance::roles::custom(
+                    RoleKind::Space,
+                    &random_hex(),
+                    &random_hex(),
+                    &[],
+                ))
+                .await
+                .unwrap(),
+        ),
+        "update_role" => ignore(store.update_role(&role).await.unwrap()),
+        "delete_role" => ignore(
+            store
+                .delete_role(RoleKind::Space, &role.key, role.revision, None)
+                .await
+                .unwrap(),
+        ),
+        "set_group_server_role" => ignore(
+            store
+                .set_group_server_role(g.id, 1, Some(("publisher", 1)), NOW)
+                .await
+                .unwrap(),
+        ),
         "add_group_member" => store.add_group_member(g.id, owner.id, NOW).await.unwrap(),
         "remove_group_member" => store.remove_group_member(g.id, owner.id).await.unwrap(),
         "set_group_members" => store
@@ -4980,4 +5037,25 @@ async fn a_role_key_this_release_does_not_know_reads_as_no_access_and_is_kept() 
     let Some(case) = case().await else { return };
     let case = &case;
     role_keys::run(|| async move { openseat_store::HubStore::from(case.open().await) }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_this_release_cannot_fully_read_keeps_what_it_knows() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    conformance::roles::a_role_this_release_cannot_fully_read_keeps_what_it_knows(&store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_groups_that_hold_a_server_role_are_listed() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    conformance::roles::the_groups_that_hold_a_server_role_are_listed(&store).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_in_use_is_moved_to_its_replacement_in_one_step() {
+    let Some(store) = fresh().await else { return };
+    let store = openseat_store::HubStore::from(store);
+    conformance::roles::a_role_in_use_is_moved_to_its_replacement_in_one_step(&store).await;
 }

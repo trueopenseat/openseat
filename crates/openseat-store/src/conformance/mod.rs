@@ -20,6 +20,7 @@ pub mod placement;
 pub mod races;
 pub mod remains;
 pub mod remote;
+pub mod roles;
 pub mod runs;
 pub mod saml;
 pub mod schedules;
@@ -97,6 +98,43 @@ where
     boxed(crud::content_sessions_of_addresses, &open().await).await;
     boxed(crud::leases, &open().await).await;
     boxed(crud::events, &open().await).await;
+    boxed(
+        roles::the_six_seeded_roles_read_as_the_seeded_sets,
+        &open().await,
+    )
+    .await;
+    boxed(
+        roles::a_role_is_made_changed_and_deleted_and_each_write_moves_the_access_revision_once,
+        &open().await,
+    )
+    .await;
+    boxed(roles::a_kind_holds_sixty_four_roles_at_most, &open().await).await;
+    boxed(roles::names_are_unique_within_a_kind, &open().await).await;
+    boxed(
+        roles::a_locked_or_seeded_role_keeps_what_the_design_fixes,
+        &open().await,
+    )
+    .await;
+    boxed(
+        roles::references_between_roles_must_exist_and_hold_them_back,
+        &open().await,
+    )
+    .await;
+    boxed(
+        roles::a_group_holds_one_server_role_given_on_the_revisions_read,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::two_roles_made_at_once_at_the_limit_leave_sixty_four,
+        &open().await,
+    )
+    .await;
+    boxed(
+        races::a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it,
+        &open().await,
+    )
+    .await;
     boxed(crud::groups_and_identities, &open().await).await;
     boxed(crud::groups_of_a_source, &open().await).await;
     boxed(crud::provider_records, &open().await).await;

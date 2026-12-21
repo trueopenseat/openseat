@@ -655,6 +655,8 @@ impl SqliteTarget {
                     CLEAR_EXTERNAL_IDS,
                     CLEAR_USER_NUMBERS,
                     CLEAR_INSTALLATION,
+                    CLEAR_ROLES,
+                    CLEAR_ACCESS_REVISION,
                 ] {
                     sqlx::query(statement).execute(&mut conn).await?;
                 }
@@ -871,6 +873,8 @@ const DEFER_REFERENCES: &str = "PRAGMA defer_foreign_keys = ON";
 const CLEAR_EXTERNAL_IDS: &str = "DELETE FROM external_ids";
 const CLEAR_USER_NUMBERS: &str = "DELETE FROM user_numbers";
 const CLEAR_INSTALLATION: &str = "DELETE FROM installation";
+const CLEAR_ROLES: &str = "DELETE FROM roles";
+const CLEAR_ACCESS_REVISION: &str = "DELETE FROM access_revision";
 const BROKEN_REFERENCES: &str = "PRAGMA foreign_key_check";
 const COMMIT_IMPORT: &str = "COMMIT";
 const ROLLBACK_IMPORT: &str = "ROLLBACK";

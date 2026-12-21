@@ -52,7 +52,7 @@ const GROUP: &str = "SELECT * FROM groups WHERE id = $1";
 const TOKEN: &str = "SELECT * FROM tokens WHERE id = $1";
 const IDENTITY: &str = "SELECT * FROM identities WHERE id = $1";
 const REVISION_OF_USER: &str = "SELECT revision FROM users WHERE id = $1";
-const REVISION_OF_GROUP: &str = "SELECT revision FROM groups WHERE id = $1";
+const REVISION_AND_ROLE_OF_GROUP: &str = "SELECT revision, server_role FROM groups WHERE id = $1";
 
 const ADD_MEMBER: &str = "INSERT INTO group_members (id, created_at, group_id, user_id)
      VALUES ($1, $2, $3, $4)
@@ -468,20 +468,37 @@ impl GroupRepo for PgStore {
         let id = id.to_string();
         with_retry!(self, "delete_group", |tx| {
             tx.guard_row(sql(LOCK_GROUP_TO_DELETE).bind(&id)).await?;
-            match tx
-                .optional(sql(REVISION_OF_GROUP).bind(&id), revision_from)
+            // The row is locked: what it holds cannot change before the
+            // delete.
+            let held_a_role = match tx
+                .optional(sql(REVISION_AND_ROLE_OF_GROUP).bind(&id), |row| {
+                    Ok((
+                        get::<i64, _>(row, "revision")?,
+                        get::<Option<String>, _>(row, "server_role")?,
+                    ))
+                })
                 .await?
             {
                 None => return Ok(End::Rollback(())),
-                Some(stored) if stored != revision => return Err(StoreError::Conflict.into()),
-                Some(_) => {}
-            }
+                Some((stored, _)) if stored != revision => {
+                    return Err(StoreError::Conflict.into());
+                }
+                Some((_, role)) => role.is_some(),
+            };
             for text in [
                 "DELETE FROM group_members WHERE group_id = $1",
                 "DELETE FROM access_rules WHERE principal_kind = 'group' AND principal_id = $1",
                 "DELETE FROM groups WHERE id = $1",
             ] {
                 tx.execute(sql(text).bind(&id)).await?;
+            }
+            // A group that held a server role changed what its members may
+            // do. The row of the access revision is locked last.
+            if held_a_role {
+                tx.execute(sql(
+                    "UPDATE access_revision SET value = value + 1 WHERE id = 1",
+                ))
+                .await?;
             }
             Ok(End::Commit(()))
         })

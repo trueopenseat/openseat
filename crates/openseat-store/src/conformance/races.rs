@@ -6,8 +6,10 @@
 
 use super::concurrency::{Rounds, at_once};
 use super::integrations::{attachment_of, connection, grant_of, integration};
+use super::roles::{K4, crowd_key, custom};
 use super::runs::{job_plan, output, run};
-use super::{T0, bundle, deployment, device_code, space, user, version};
+use super::{T0, bundle, deployment, device_code, group, space, user, version};
+use crate::model::MAX_ROLES_PER_KIND;
 use crate::model::{
     DeploymentState, DevicePoll, DeviceStart, DeviceStartLimit, SamlCaps, SamlRequest, Source,
     SpaceKind,
@@ -15,6 +17,7 @@ use crate::model::{
 use crate::repo::{Store, StoreError};
 use openseat_types::api::hub_socket::AttachedAs;
 use openseat_types::api::runs::{RunState, RunTrigger};
+use openseat_types::permissions::{Perm, RoleKind};
 use std::collections::BTreeMap;
 
 const WRITERS: usize = 16;
@@ -1325,6 +1328,144 @@ pub async fn the_gate_of_a_space_s_runs_holds_among_many<S: Store + Clone + 'sta
             over.state = RunState::Cancelled;
             over.finished_at = Some(at);
             store.update_run(&over, row.state).await.unwrap();
+        }
+    }
+}
+
+/// Round after round, two roles are made at once when 63 of the kind
+/// exist: one is stored and the other is refused, and the kind never holds
+/// more than 64.
+pub async fn two_roles_made_at_once_at_the_limit_leave_sixty_four<S: Store + Clone + 'static>(
+    store: &S,
+) {
+    // Three space roles are seeded.
+    for n in 0..MAX_ROLES_PER_KIND - 4 {
+        let key = crowd_key(n);
+        store
+            .insert_role(&custom(
+                RoleKind::Space,
+                &key,
+                &format!("crowd-{n}"),
+                &[Perm::SpaceOpen],
+            ))
+            .await
+            .unwrap();
+    }
+    let space_roles = |roles: Vec<crate::model::RoleRow>| {
+        roles.iter().filter(|r| r.kind == RoleKind::Space).count()
+    };
+    for round in 0..20 {
+        assert_eq!(
+            space_roles(store.list_roles().await.unwrap()),
+            MAX_ROLES_PER_KIND - 1,
+            "round {round}"
+        );
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let key = crowd_key(1000 + 2 * round + n);
+            async move {
+                let made = custom(
+                    RoleKind::Space,
+                    &key,
+                    &format!("race-{key}"),
+                    &[Perm::SpaceOpen],
+                );
+                (key, store.insert_role(&made).await)
+            }
+        })
+        .await;
+        let stored: Vec<&String> = answers
+            .iter()
+            .filter(|(_, answer)| answer.is_ok())
+            .map(|(key, _)| key)
+            .collect();
+        assert_eq!(stored.len(), 1, "round {round}: {answers:?}");
+        for (_, answer) in &answers {
+            assert!(
+                matches!(answer, Ok(_) | Err(StoreError::TooMany)),
+                "round {round}: {answer:?}"
+            );
+        }
+        assert_eq!(
+            space_roles(store.list_roles().await.unwrap()),
+            MAX_ROLES_PER_KIND,
+            "round {round}"
+        );
+        // Back to 63 for the next round.
+        let won = store
+            .role(RoleKind::Space, stored[0])
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .delete_role(RoleKind::Space, &won.key, won.revision, None)
+            .await
+            .unwrap();
+    }
+}
+
+/// Round after round, a server role is deleted while a group is given it:
+/// no group is left that names a role that is gone.
+pub async fn a_role_deleted_while_a_group_is_given_it_leaves_no_group_naming_it<
+    S: Store + Clone + 'static,
+>(
+    store: &S,
+) {
+    let support = group("support");
+    store.insert_group(&support).await.unwrap();
+    for round in 0..20 {
+        // The role exists and nothing holds it.
+        let role = match store.role(RoleKind::Server, K4).await.unwrap() {
+            Some(role) => role,
+            None => {
+                store
+                    .insert_role(&custom(RoleKind::Server, K4, "reviewer", &[]))
+                    .await
+                    .unwrap();
+                store.role(RoleKind::Server, K4).await.unwrap().unwrap()
+            }
+        };
+        let current = store.group(support.id).await.unwrap().unwrap();
+        let answers = at_once(2, |n| {
+            let store = store.clone();
+            let (id, revision) = (support.id, current.revision);
+            let key_revision = role.revision;
+            async move {
+                if n == 0 {
+                    store
+                        .delete_role(RoleKind::Server, K4, key_revision, None)
+                        .await
+                        .map(|_| ())
+                } else {
+                    store
+                        .set_group_server_role(id, revision, Some((K4, key_revision)), T0)
+                        .await
+                        .map(|_| ())
+                }
+            }
+        })
+        .await;
+        let after = store.role(RoleKind::Server, K4).await.unwrap();
+        let held = store.group_server_roles().await.unwrap();
+        match (&after, held.as_slice()) {
+            (Some(_), [(id, key)]) => assert_eq!((*id, key.as_str()), (support.id, K4)),
+            (None, []) => {}
+            other => panic!("round {round}: {other:?} after {answers:?}"),
+        }
+        // Whichever won, the loser was refused.
+        assert!(
+            answers
+                .iter()
+                .all(|a| matches!(a, Ok(()) | Err(StoreError::InUse | StoreError::NotFound))),
+            "round {round}: {answers:?}"
+        );
+        // Let go of the role for the next round.
+        if after.is_some() {
+            let g = store.group(support.id).await.unwrap().unwrap();
+            store
+                .set_group_server_role(support.id, g.revision, None, T0)
+                .await
+                .unwrap();
         }
     }
 }
