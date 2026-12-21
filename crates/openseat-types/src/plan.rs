@@ -70,43 +70,6 @@ pub enum EnvironmentPlan {
 /// The lockfile of a `rust_cargo` environment, at the root of the bundle.
 pub const RUST_LOCKFILE: &str = "Cargo.lock";
 
-/// Why `text` is not a Cargo name, or `None`. A name is 1 to 64 bytes of
-/// ASCII letters, digits, `_` and `-`, and does not start with `-`, so that
-/// it can never read as an option. A feature may also be `dep/feature`. The
-/// profiles `test` and `bench` are not built. `what` names the field in the
-/// message.
-pub fn rust_name_refused(what: &str, text: &str) -> Option<String> {
-    fn plain(name: &str) -> bool {
-        (1..=64).contains(&name.len())
-            && !name.starts_with('-')
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    }
-    let ok = if what == "features" || what == "feature" {
-        let mut parts = text.split('/');
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some(a), None, _) => plain(a),
-            (Some(a), Some(b), None) => plain(a) && plain(b),
-            _ => false,
-        }
-    } else {
-        plain(text)
-    };
-    if !ok {
-        return Some(format!(
-            "the {what} `{}` is not a Cargo name: use 1 to 64 letters, digits, `_` and `-`, not starting with `-`",
-            text.escape_debug()
-        ));
-    }
-    if what == "profile" && matches!(text, "test" | "bench") {
-        return Some(format!(
-            "the profile `{text}` is not built: use `release`, `dev` or a profile of the project"
-        ));
-    }
-    None
-}
-
 /// Where an instance listens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
