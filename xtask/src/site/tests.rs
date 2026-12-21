@@ -1557,6 +1557,13 @@ fn rustdoc_is_built_only_when_the_cache_lacks_it_and_never_blocks() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/site.yml"),
     )
     .unwrap();
+    // `SITE_API_IN` is set only where `api` is false. `a && '' || b` is
+    // always `b` in a GitHub expression (`''` is false), so the condition
+    // comes first.
+    assert!(
+        text.contains("SITE_API_IN: ${{ !matrix.api && matrix.api_in || '' }}"),
+        "SITE_API_IN must be empty on a version that publishes its API"
+    );
     // The steps of the workflow, each from its `- ` line to the next.
     let mut steps: Vec<String> = Vec::new();
     for line in text.lines() {

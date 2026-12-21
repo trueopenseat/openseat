@@ -183,7 +183,7 @@ jobs:
           SITE_TOOLS: ${{ runner.temp }}/tools
           SITE_RUSTDOC_DIR: ${{ runner.temp }}/rustdoc
           # Set on a version with no API documentation: the version that has it.
-          SITE_API_IN: ${{ matrix.api && '' || matrix.api_in }}
+          SITE_API_IN: ${{ !matrix.api && matrix.api_in || '' }}
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
         run: site/build.sh "${{ matrix.id }}" "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
