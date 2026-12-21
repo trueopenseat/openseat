@@ -217,6 +217,24 @@ pub fn not_found(what: &str) -> ApiError {
     .into()
 }
 
+/// The error of a body that names a role this Hub does not know: `of` is
+/// `"server"` or `"space"`.
+pub fn unknown_role_error(of: &'static str) -> Error {
+    let words = if of == "server" {
+        "A server role is `viewer`, `publisher` or `admin`."
+    } else {
+        "A space role is `viewer`, `collaborator` or `owner`."
+    };
+    Error::new(
+        ErrorCode::RoleNotFound,
+        format!("This Hub knows no such {of} role. {words}"),
+    )
+}
+
+pub fn unknown_role(of: &'static str) -> ApiError {
+    unknown_role_error(of).into()
+}
+
 pub fn forbidden(message: impl Into<String>) -> ApiError {
     Error::new(ErrorCode::AuthForbidden, message).into()
 }

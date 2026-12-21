@@ -287,6 +287,7 @@ fn role_text(role: SpaceRole) -> &'static str {
         SpaceRole::Viewer => "viewer",
         SpaceRole::Collaborator => "collaborator",
         SpaceRole::Owner => "owner",
+        SpaceRole::Unknown => "unknown",
     }
 }
 

@@ -240,6 +240,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_owner_whose_role_this_release_does_not_know_stops_following() {
+        use openseat_store::testing_roles::{self, KeyAt};
+        let hub = hub().await;
+        let owner = hub.user("olga", ServerRole::Publisher).await;
+        let space = hub.space("report", &owner, Visibility::Private).await;
+        let github = integration();
+        hub.store.insert_integration(&github).await.unwrap();
+        hub.store
+            .put_connection(&connection(owner.id, &github))
+            .await
+            .unwrap();
+        let now = 1_000 * DAY;
+        hub.store.record_sign_in(owner.id, now - DAY).await.unwrap();
+        let guard = StoreFollowGuard::new(Arc::new(hub.store.clone()), 90 * DAY);
+        let source = FollowedSource {
+            space: space.id,
+            owner: owner.id,
+            integration: github.id,
+            repository: "acme/reports".into(),
+            git_ref: "main".into(),
+            path: ".".into(),
+        };
+        let ask = |at| guard.owner_can_deploy(&source, at);
+        assert_eq!(ask(now).await.unwrap(), None);
+        // A newer release gave olga a role this one does not know.
+        testing_roles::write_key(
+            &hub.store,
+            KeyAt::User(owner.id),
+            "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61",
+        )
+        .await
+        .unwrap();
+        assert_eq!(ask(now).await.unwrap(), Some(FollowStop::OwnerLostAccess));
+    }
+
+    #[tokio::test]
     async fn signing_in_with_a_password_is_recorded() {
         let hub = hub().await;
         let alice = hub.user("alice", ServerRole::Publisher).await;

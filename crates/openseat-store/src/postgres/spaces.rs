@@ -2,7 +2,7 @@
 
 use super::accounts::LOCK_USER;
 use super::tx::{End, Tx, TxResult};
-use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql, word};
+use super::{PgStore, corrupt, get, parsed, parsed_opt, repeated_insert, sql};
 use crate::model::{
     AccessRule, External, Millis, Principal, Secret, SecretChange, Space, SpaceKind, SpaceRole,
     StoredUid,
@@ -632,7 +632,7 @@ fn access_rule_from(row: &PgRow) -> StoreResult<AccessRule> {
             "group" => Principal::Group(parsed(row, "principal_id")?),
             _ => return Err(corrupt("principal_kind")),
         },
-        role: word(row, "role", SpaceRole::parse)?,
+        role: SpaceRole::from_stored(&get::<String, _>(row, "role")?),
     })
 }
 
@@ -663,7 +663,15 @@ fn put_rule(rule: &AccessRule) -> super::Query<'static> {
         .bind(rule.space_id.to_string())
         .bind(kind)
         .bind(principal)
-        .bind(rule.role.as_str())
+        .bind(rule.role.as_stored())
+}
+
+/// A rule whose role this release does not know is never written.
+fn refuse_unknown_rules(rules: &[AccessRule]) -> StoreResult<()> {
+    if rules.iter().any(|rule| rule.role == SpaceRole::Unknown) {
+        return Err(StoreError::Invalid(crate::model::UNKNOWN_NOT_WRITTEN));
+    }
+    Ok(())
 }
 
 impl AccessRepo for PgStore {
@@ -691,6 +699,7 @@ impl AccessRepo for PgStore {
     }
 
     async fn put_access_rule(&self, rule: &AccessRule) -> StoreResult<()> {
+        refuse_unknown_rules(std::slice::from_ref(rule))?;
         with_retry!(self, "put_access_rule", |tx| {
             tx.execute(put_rule(rule)).await?;
             Ok(End::Commit(()))
@@ -713,6 +722,7 @@ impl AccessRepo for PgStore {
     }
 
     async fn replace_access_rules(&self, space: SpaceId, rules: &[AccessRule]) -> StoreResult<()> {
+        refuse_unknown_rules(rules)?;
         if rules.iter().any(|rule| rule.space_id != space) {
             return Err(StoreError::Conflict);
         }

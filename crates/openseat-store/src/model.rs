@@ -52,9 +52,86 @@ macro_rules! text_enum {
     };
 }
 
-text_enum! {
+/// Defines a role stored as text: the three words of this release, and
+/// `Unknown` for any other text, which a newer release may have written.
+/// `Unknown` is read, shown and kept, and never written.
+macro_rules! role_enum {
+    ($(#[$doc:meta])* $name:ident, $kind:literal { $( $variant:ident => $text:literal ),* $(,)? }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $( $variant, )*
+            /// A role key this release does not know. It gives no access.
+            Unknown,
+        }
+
+        impl $name {
+            /// The word, for display and event details only: `unknown` for
+            /// `Unknown`. A write uses [`Self::as_stored`].
+            pub const fn as_str(self) -> &'static str {
+                match self { $( $name::$variant => $text, )* $name::Unknown => "unknown" }
+            }
+
+            /// The text a write stores: `None` for `Unknown`.
+            pub const fn as_stored(self) -> Option<&'static str> {
+                match self { $( $name::$variant => Some($text), )* $name::Unknown => None }
+            }
+
+            /// One of the three words; never `Unknown`.
+            pub fn parse(text: &str) -> Option<Self> {
+                match text { $( $text => Some($name::$variant), )* _ => None }
+            }
+
+            /// The role of a stored text. Never fails: any other text is
+            /// `Unknown`, and is noted once. The match is exact: no trimming
+            /// and no folding of case.
+            pub fn from_stored(text: &str) -> Self {
+                match Self::parse(text) {
+                    Some(role) => role,
+                    None => {
+                        note_unknown_role($kind, text);
+                        $name::Unknown
+                    }
+                }
+            }
+        }
+    };
+}
+
+/// Why a write that holds an `Unknown` role is refused.
+pub(crate) const UNKNOWN_NOT_WRITTEN: &str = "a role this release does not know is never written";
+
+/// The role keys noted so far, at most [`NOTED_LIMIT`].
+static NOTED_ROLE_KEYS: std::sync::Mutex<Vec<(&'static str, String)>> =
+    std::sync::Mutex::new(Vec::new());
+const NOTED_LIMIT: usize = 1024;
+
+/// Notes a role key this release does not know. `kind` is `"server"` or
+/// `"space"`. True the first time this process sees the pair, and then it
+/// logs it. At most 1024 pairs are remembered; after that, nothing more is
+/// logged.
+pub fn note_unknown_role(kind: &'static str, key: &str) -> bool {
+    let key: String = key.chars().take(64).collect();
+    let Ok(mut noted) = NOTED_ROLE_KEYS.lock() else {
+        return false;
+    };
+    if noted.iter().any(|(k, text)| *k == kind && *text == key) {
+        return false;
+    }
+    if noted.len() >= NOTED_LIMIT {
+        return false;
+    }
+    tracing::warn!(
+        "role.unknown_key: the {kind} role {key:?} is not one this release knows. It gives no \
+         access on this member until the member runs the release that made it."
+    );
+    noted.push((kind, key));
+    true
+}
+
+role_enum! {
     /// What an account may do on the server.
-    ServerRole { Admin => "admin", Publisher => "publisher", Viewer => "viewer" }
+    ServerRole, "server" { Admin => "admin", Publisher => "publisher", Viewer => "viewer" }
 }
 
 text_enum! {
@@ -225,9 +302,9 @@ row_id! {
     DeviceCodeId;
 }
 
-text_enum! {
+role_enum! {
     /// What a principal may do in a space.
-    SpaceRole { Owner => "owner", Collaborator => "collaborator", Viewer => "viewer" }
+    SpaceRole, "space" { Owner => "owner", Collaborator => "collaborator", Viewer => "viewer" }
 }
 
 text_enum! {
@@ -2528,3 +2605,31 @@ pub enum NotifySealed {
 pub use openseat_types::remote::{
     Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteKind, RemoteState, RemoteSweep, Room,
 };
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    const K1: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61";
+
+    #[test]
+    fn an_unknown_role_key_is_noted_once_per_kind_and_key() {
+        let key = format!("test-{}", openseat_types::id::UserId::new());
+        assert!(note_unknown_role("server", &key));
+        assert!(!note_unknown_role("server", &key));
+        assert!(note_unknown_role("space", &key));
+        assert_eq!(ServerRole::from_stored("viewer"), ServerRole::Viewer);
+        for text in ["unknown", "Admin", " admin", "", K1] {
+            assert_eq!(
+                ServerRole::from_stored(text),
+                ServerRole::Unknown,
+                "{text:?}"
+            );
+            assert_eq!(SpaceRole::from_stored(text), SpaceRole::Unknown, "{text:?}");
+        }
+        assert_eq!(ServerRole::parse("unknown"), None);
+        assert_eq!(ServerRole::Unknown.as_stored(), None);
+        assert_eq!(ServerRole::Admin.as_stored(), Some("admin"));
+        assert_eq!(SpaceRole::Unknown.as_str(), "unknown");
+    }
+}

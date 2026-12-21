@@ -987,6 +987,9 @@ async fn access_stored(
     visibility: Visibility,
     target: &[AccessRule],
 ) -> Result<Stored, super::ApiError> {
+    for rule in target {
+        super::access::role_in(rule.role)?;
+    }
     let current = super::access::access_out(app, space, rules).await?;
     for (i, rule) in target.iter().enumerate() {
         if target[..i].iter().any(|seen| {
@@ -1928,8 +1931,8 @@ async fn group_named(app: &App, name: &str) -> Result<openseat_store::model::Gro
     })
 }
 
-fn stored_role(role: ServerRole) -> openseat_store::model::ServerRole {
-    super::users::role_in(role)
+fn stored_role(role: ServerRole) -> Result<openseat_store::model::ServerRole, Error> {
+    super::users::role_in(role).map_err(error_of)
 }
 
 /// The members of a group by name, in order, each an existing user, with
@@ -2011,6 +2014,11 @@ async fn create_admin(
         )
         .into());
     }
+    if let ReviewChange::UserCreate { role, .. } | ReviewChange::UserRole { role, .. } =
+        &body.changes[0]
+    {
+        stored_role(*role)?;
+    }
     let id = app.auth.new_review_id()?;
     let (stored, name, revision) = match &body.changes[0] {
         ReviewChange::UserCreate { name, email, role } => {
@@ -2042,7 +2050,7 @@ async fn create_admin(
                     user.id,
                     &UserChange {
                         email: None,
-                        role: Some(stored_role(*role)),
+                        role: Some(stored_role(*role)?),
                         disabled: None,
                     },
                 )
@@ -2484,7 +2492,7 @@ async fn perform_admin(
             }
             let made = app
                 .auth
-                .create_user(&person, name, email.as_deref(), stored_role(*role))
+                .create_user(&person, name, email.as_deref(), stored_role(*role)?)
                 .await?;
             Ok(Done::Password {
                 user: made.user.name,
@@ -2508,7 +2516,7 @@ async fn perform_admin(
                     *revision,
                     UserChange {
                         email: None,
-                        role: Some(stored_role(*role)),
+                        role: Some(stored_role(*role)?),
                         disabled: None,
                     },
                 )
@@ -3498,6 +3506,7 @@ fn role_word(role: ServerRole) -> &'static str {
         ServerRole::Admin => "administrator",
         ServerRole::Publisher => "publisher",
         ServerRole::Viewer => "viewer",
+        ServerRole::Unknown => "unknown",
     }
 }
 

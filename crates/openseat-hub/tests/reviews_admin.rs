@@ -401,6 +401,16 @@ fn what_the_route_would_refuse_is_refused_when_the_review_is_prepared() {
         json!({ "kind": "user_enable", "name": "ivy" }),
         "enabled already",
     );
+    let r = refused(
+        json!({ "kind": "user_role", "name": "ivy", "role": "log-reader" }),
+        "unknown role",
+    );
+    assert_eq!(code_of(&r), "role.not_found");
+    let r = refused(
+        json!({ "kind": "user_create", "name": "una", "role": "unknown" }),
+        "unknown role",
+    );
+    assert_eq!(code_of(&r), "role.not_found");
     // The last administrator is neither demoted nor disabled.
     let last = refused(
         json!({ "kind": "user_role", "name": "admin", "role": "viewer" }),

@@ -1202,6 +1202,11 @@ fn a_strong_review_of_access_is_shown_and_made_on_the_revision_it_noted() {
         { "kind": "settings", "settings": { "capacity": { "max_instances": 3 } } }
     ]));
     assert_eq!(reply.status, 400, "{}", reply.text());
+    // A rule that names a role this Hub does not know is refused.
+    let reply = w.prepare(json!([{ "kind": "access", "visibility": "all_users",
+        "rules": [{ "principal_kind": "user", "principal": "bob", "role": "auditor" }] }]));
+    assert_eq!(reply.status, 400, "{}", reply.text());
+    assert_eq!(reply.json()["code"], "role.not_found", "{}", reply.text());
 }
 
 #[test]

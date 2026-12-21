@@ -205,6 +205,13 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
+    /// The connection of writes, for the test support that makes the
+    /// database as a newer release would.
+    #[cfg(feature = "testing")]
+    pub(crate) fn writer_pool(&self) -> &SqlitePool {
+        &self.writer
+    }
+
     /// Opens the database at `path`, creating it if absent, and applies
     /// pending migrations.
     ///

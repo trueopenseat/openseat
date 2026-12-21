@@ -13,7 +13,7 @@ fn user_role(user: &User) -> &'static str {
     match user.role {
         ServerRole::Admin => "administrator",
         ServerRole::Publisher => "publisher",
-        ServerRole::Viewer => "viewer",
+        ServerRole::Viewer | ServerRole::Unknown => "viewer",
     }
 }
 
@@ -61,4 +61,32 @@ fn unreadable() -> ConnectError {
         crate::error::CODE_OTHER,
         "hub.error: The Hub's account answer could not be read. Try again.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openseat_types::api::ServerRole;
+    use serde_json::json;
+
+    #[test]
+    fn a_role_this_release_does_not_know_is_a_viewer_to_connect() {
+        let mut user: User = serde_json::from_value(json!({
+            "id": "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61",
+            "name": "carol",
+            "email": null,
+            "role": "log-reader",
+            "disabled": false,
+            "must_change_password": false,
+            "groups": [],
+            "revision": 1,
+            "created_at": "2026-11-29T12:00:00Z",
+            "updated_at": "2026-11-29T12:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(user.role, ServerRole::Unknown);
+        assert_eq!(user_role(&user), "viewer");
+        user.role = ServerRole::Admin;
+        assert_eq!(user_role(&user), "administrator");
+    }
 }

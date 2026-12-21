@@ -15,7 +15,7 @@
 
 use crate::access::{self, SpaceAccess, Subject, named_role};
 use crate::db;
-use openseat_store::model::{Principal, SpaceRole, User};
+use openseat_store::model::{Principal, ServerRole, SpaceRole, User};
 use openseat_store::repo::Store;
 use openseat_types::Result;
 use openseat_types::id::{GroupId, SpaceId, UserId};
@@ -63,8 +63,11 @@ impl<S: Store> StoreRecipients<S> {
         };
         if role == MailRole::Owner {
             let owner = self.store.user(space.owner_id).await.map_err(db)?;
+            // An owner whose server role this release does not know has no
+            // access here, so it gets no mail as an owner.
             return Ok(owner
                 .as_ref()
+                .filter(|u| u.role != ServerRole::Unknown)
                 .and_then(|u| self.recipient(u))
                 .into_iter()
                 .collect());
@@ -191,6 +194,33 @@ mod tests {
 
     fn names(found: &[Recipient]) -> Vec<String> {
         found.iter().map(|r| r.address.local().to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn an_owner_whose_server_role_this_release_does_not_know_gets_no_owner_mail() {
+        use openseat_store::testing_roles::{self, KeyAt};
+        let hub = hub().await;
+        let owner = with_address(&hub, "olga", ServerRole::Publisher).await;
+        let space = hub.space("report", &owner, Visibility::Private).await;
+        let recipients = StoreRecipients::new(Arc::new(hub.store.clone()));
+        assert_eq!(
+            names(&recipients.resolve(space.id, MailRole::Owner).await.unwrap()),
+            ["olga"]
+        );
+        testing_roles::write_key(
+            &hub.store,
+            KeyAt::User(owner.id),
+            "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61",
+        )
+        .await
+        .unwrap();
+        assert!(
+            recipients
+                .resolve(space.id, MailRole::Owner)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

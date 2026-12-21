@@ -67,6 +67,8 @@ mod members;
 mod placement;
 #[path = "postgres_races/mod.rs"]
 mod races;
+#[path = "role_keys/mod.rs"]
+mod role_keys;
 
 const NOW: i64 = 1_800_000_000_000;
 const DATABASE: &str = "openseat_test";
@@ -4971,4 +4973,11 @@ fn the_kinds_table_names_every_write_method_once() {
     let mut methods: Vec<&str> = WRITE_METHODS.to_vec();
     methods.sort_unstable();
     assert_eq!(names, methods);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_key_this_release_does_not_know_reads_as_no_access_and_is_kept() {
+    let Some(case) = case().await else { return };
+    let case = &case;
+    role_keys::run(|| async move { openseat_store::HubStore::from(case.open().await) }).await;
 }

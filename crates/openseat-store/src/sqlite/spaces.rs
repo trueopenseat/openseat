@@ -2,7 +2,7 @@
 
 use super::{
     SqliteStore, corrupt, execute, fetch_list, fetch_opt, get, map_error, parsed, parsed_opt,
-    repeated_insert, word,
+    repeated_insert,
 };
 use crate::model::{
     AccessRule, BackendFacts, External, Millis, Principal, Secret, SecretChange, Space, SpaceKind,
@@ -679,7 +679,7 @@ fn access_rule_from(row: &SqliteRow) -> StoreResult<AccessRule> {
             "group" => Principal::Group(parsed(row, "principal_id")?),
             _ => return Err(corrupt("principal_kind", &kind)),
         },
-        role: word(row, "role", SpaceRole::parse)?,
+        role: SpaceRole::from_stored(&get::<String>(row, "role")?),
     })
 }
 
@@ -710,7 +710,15 @@ fn put_rule(rule: &AccessRule) -> super::Query<'static> {
         .bind(rule.space_id.to_string())
         .bind(kind)
         .bind(principal)
-        .bind(rule.role.as_str())
+        .bind(rule.role.as_stored())
+}
+
+/// A rule whose role this release does not know is never written.
+fn refuse_unknown_rules(rules: &[AccessRule]) -> StoreResult<()> {
+    if rules.iter().any(|rule| rule.role == SpaceRole::Unknown) {
+        return Err(StoreError::Invalid(crate::model::UNKNOWN_NOT_WRITTEN));
+    }
+    Ok(())
 }
 
 impl AccessRepo for SqliteStore {
@@ -744,6 +752,7 @@ impl AccessRepo for SqliteStore {
     }
 
     async fn put_access_rule(&self, rule: &AccessRule) -> StoreResult<()> {
+        refuse_unknown_rules(std::slice::from_ref(rule))?;
         execute(put_rule(rule), &self.writer).await?;
         Ok(())
     }
@@ -765,6 +774,7 @@ impl AccessRepo for SqliteStore {
     }
 
     async fn replace_access_rules(&self, space: SpaceId, rules: &[AccessRule]) -> StoreResult<()> {
+        refuse_unknown_rules(rules)?;
         if rules.iter().any(|rule| rule.space_id != space) {
             return Err(StoreError::Conflict);
         }
