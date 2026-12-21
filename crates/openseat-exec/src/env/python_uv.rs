@@ -219,6 +219,7 @@ mod tests {
             space_id: SpaceId::new(),
             private_space_id: None,
             image: None,
+            rust: None,
         }
     }
 

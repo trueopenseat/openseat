@@ -53,6 +53,7 @@ impl Environments for Planner {
             image: None,
             before_replacing: None,
             taking_up: None,
+            rust: None,
         })
     }
 

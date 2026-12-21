@@ -127,6 +127,16 @@ See the status and the known limitations in the [README](./README.md).
   checksums and the hosts they need. Nothing builds Rust yet. There are two
   new error codes, `restore.lockfile_outdated` and
   `restore.lockfile_version`.
+- The Hub can plan a `rust_cargo` environment: it chooses the toolchain
+  from the listed ones (the newest release, a version range, `beta` or a
+  dated `nightly-`), reads the source of the bundle (leaving out
+  `openseat.toml`, `target/` at the root and every `.cargo/` directory, and
+  refusing links), and builds a key from the source, the selection, the
+  toolchain, the C library and the space. A bin, package, feature, profile or
+  vendor name that Cargo could read as an option is refused. Nothing builds
+  Rust yet: a plan ends with `plan.tool_unavailable`. An environment of
+  Python or R keeps its key. The build steps of a `rust_cargo` plan are
+  refused.
 
 - Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
   socket it must serve on. No running instance is replaced for it.

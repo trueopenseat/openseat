@@ -40,6 +40,71 @@ pub enum EnvironmentPlan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         r: Option<String>,
     },
+    /// A Rust program built by Cargo from `Cargo.lock`, in two phases: a
+    /// fetch with the network the build is allowed, and a compile with none.
+    RustCargo {
+        lockfile: String,
+        /// The package to build, in a workspace. `None`: the root one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        package: Option<String>,
+        /// The binary to build and run.
+        bin: String,
+        /// Cargo features to turn on.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
+        /// Whether the package's default features are on.
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        default_features: bool,
+        /// The Cargo profile, such as `release`.
+        profile: String,
+        /// A toolchain: a version, a constraint, `stable`, `beta` or
+        /// `nightly-YYYY-MM-DD`. `None`: the newest release listed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rust: Option<String>,
+        /// A directory of the bundle that holds the vendored sources.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vendor: Option<String>,
+    },
+}
+
+/// The lockfile of a `rust_cargo` environment, at the root of the bundle.
+pub const RUST_LOCKFILE: &str = "Cargo.lock";
+
+/// Why `text` is not a Cargo name, or `None`. A name is 1 to 64 bytes of
+/// ASCII letters, digits, `_` and `-`, and does not start with `-`, so that
+/// it can never read as an option. A feature may also be `dep/feature`. The
+/// profiles `test` and `bench` are not built. `what` names the field in the
+/// message.
+pub fn rust_name_refused(what: &str, text: &str) -> Option<String> {
+    fn plain(name: &str) -> bool {
+        (1..=64).contains(&name.len())
+            && !name.starts_with('-')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+    let ok = if what == "features" || what == "feature" {
+        let mut parts = text.split('/');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(a), None, _) => plain(a),
+            (Some(a), Some(b), None) => plain(a) && plain(b),
+            _ => false,
+        }
+    } else {
+        plain(text)
+    };
+    if !ok {
+        return Some(format!(
+            "the {what} `{}` is not a Cargo name: use 1 to 64 letters, digits, `_` and `-`, not starting with `-`",
+            text.escape_debug()
+        ));
+    }
+    if what == "profile" && matches!(text, "test" | "bench") {
+        return Some(format!(
+            "the profile `{text}` is not built: use `release`, `dev` or a profile of the project"
+        ));
+    }
+    None
 }
 
 /// Where an instance listens.
@@ -1028,6 +1093,76 @@ mod tests {
 
     type Change<T> = Box<dyn Fn(&mut T)>;
 
+    #[test]
+    fn a_rust_cargo_plan_is_stored_without_its_defaults() {
+        let plan = EnvironmentPlan::RustCargo {
+            lockfile: "Cargo.lock".into(),
+            package: None,
+            bin: "hello".into(),
+            features: vec![],
+            default_features: true,
+            profile: "release".into(),
+            rust: None,
+            vendor: None,
+        };
+        let text = serde_json::to_string(&plan).unwrap();
+        assert_eq!(
+            text,
+            r#"{"kind":"rust_cargo","lockfile":"Cargo.lock","bin":"hello","profile":"release"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<EnvironmentPlan>(&text).unwrap(),
+            plan
+        );
+        let full = EnvironmentPlan::RustCargo {
+            lockfile: "Cargo.lock".into(),
+            package: Some("app".into()),
+            bin: "hello".into(),
+            features: vec!["tls".into()],
+            default_features: false,
+            profile: "release".into(),
+            rust: Some(">=1.80".into()),
+            vendor: Some("vendor".into()),
+        };
+        let text = serde_json::to_string(&full).unwrap();
+        assert!(text.contains(r#""default_features":false"#), "{text}");
+        assert_eq!(
+            serde_json::from_str::<EnvironmentPlan>(&text).unwrap(),
+            full
+        );
+    }
+
+    #[test]
+    fn a_cargo_name_cannot_read_as_an_option() {
+        for bad in [
+            "--config=build.rustc-wrapper='/bin/sh'",
+            "-Zx",
+            "a b",
+            "a\nb",
+            "",
+            &"a".repeat(65),
+            "\u{fc}",
+        ] {
+            assert!(rust_name_refused("bin", bad).is_some(), "{bad:?}");
+        }
+        for good in ["hello", "my-app_2", &"a".repeat(64)] {
+            assert_eq!(rust_name_refused("bin", good), None, "{good}");
+        }
+        assert_eq!(rust_name_refused("features", "serde/derive"), None);
+        for bad in ["a/b/c", "/x", "x/", "-a/b"] {
+            assert!(rust_name_refused("features", bad).is_some(), "{bad}");
+        }
+        assert!(rust_name_refused("bin", "a/b").is_some());
+        assert!(rust_name_refused("profile", "test").is_some());
+        assert!(rust_name_refused("profile", "bench").is_some());
+        assert_eq!(rust_name_refused("profile", "release"), None);
+        assert!(
+            rust_name_refused("package", "-x")
+                .unwrap()
+                .contains("package")
+        );
+    }
+
     pub(crate) fn fastapi_plan() -> Plan {
         Plan {
             health: None,
@@ -1206,7 +1341,8 @@ mod tests {
 
     #[test]
     fn a_plan_of_a_kind_this_release_does_not_know_is_not_read() {
-        // The service and the job plan of the Rust design as the next release writes them.
+        // `rust_cargo` is read since the planning of Rust environments (RS3);
+        // `prebuilt_binary` belongs to a later release and is still not.
         let rust = serde_json::json!({
             "kind": "rust_cargo",
             "lockfile": "Cargo.lock",
@@ -1214,15 +1350,16 @@ mod tests {
             "profile": "release",
         });
         let prebuilt = serde_json::json!({"kind": "prebuilt_binary", "path": "dist/worker"});
-        for environment in [rust, prebuilt] {
+        for (environment, known) in [(rust, true), (prebuilt, false)] {
             let mut service = serde_json::to_value(VersionPlan::from(fastapi_plan())).unwrap();
             service["environment"] = environment.clone();
             let mut job = serde_json::to_value(VersionPlan::from(quarto_plan())).unwrap();
             job["environment"] = environment;
             for plan in [service, job] {
                 let text = plan.to_string();
-                assert!(
-                    serde_json::from_str::<VersionPlan>(&text).is_err(),
+                assert_eq!(
+                    serde_json::from_str::<VersionPlan>(&text).is_ok(),
+                    known,
                     "{text}"
                 );
             }

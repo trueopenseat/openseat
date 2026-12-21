@@ -5,7 +5,7 @@
 //! changes the lockfile.
 
 use super::lock_hosts::MAX_LOCKFILE_BYTES;
-use openseat_types::config::{CRATES_IO_HOSTS, DEFAULT_CARGO_REPOSITORY};
+use openseat_types::config::{CRATES_IO_HOSTS, DEFAULT_CARGO_REPOSITORY, cargo_registry_host};
 use openseat_types::error::{Error, ErrorCode, Result};
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -180,15 +180,9 @@ fn parse_source(text: &str) -> LockSource {
     }
 }
 
-/// `https://host/...` or `sparse+https://host/...` to its lower-case host.
+/// The host of a registry URL, read as `hub.toml` reads `repositories.cargo`.
 fn host_of_index(index: &str) -> Option<String> {
-    let rest = index
-        .strip_prefix("sparse+")
-        .or_else(|| index.strip_prefix("registry+"))
-        .unwrap_or(index)
-        .strip_prefix("https://")?;
-    let host = rest.split(['/', ':', '?', '#']).next()?;
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    cargo_registry_host(index).map(str::to_owned)
 }
 
 fn bare_index(index: &str) -> &str {
@@ -234,7 +228,15 @@ impl CargoLock {
                         if package.checksum.is_none() {
                             unsupported.push(format!("{who} has no checksum"));
                         }
-                        hosts.extend(host_of_index(url));
+                        match host_of_index(url) {
+                            Some(host) => {
+                                hosts.insert(host);
+                            }
+                            None => unsupported.push(format!(
+                                "{who} comes from `{}`, whose host cannot be read",
+                                bare_index(url)
+                            )),
+                        }
                     }
                 }
                 Some(LockSource::Git { commit, host, .. }) => {

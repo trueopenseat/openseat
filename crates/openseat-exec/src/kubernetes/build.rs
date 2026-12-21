@@ -1476,6 +1476,8 @@ impl Ctx<'_> {
         let job = match spec.kind {
             EnvKind::PythonUvLock | EnvKind::PythonPylock => python_uv::job(&inputs),
             EnvKind::RRenv => r_renv::job(&inputs),
+            // Refused at plan (RS-32); nothing reaches a build.
+            EnvKind::RustCargo => Err(crate::env::rust_cargo::not_built_yet()),
         };
         let job = match job {
             Ok(job) => job,

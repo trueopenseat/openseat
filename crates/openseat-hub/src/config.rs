@@ -480,6 +480,8 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
         r_repository: config.repositories.r.clone().unwrap_or_default(),
         python: interpreters(&config.interpreters.python),
         r: interpreters(&config.interpreters.r),
+        rust: interpreters(&config.interpreters.rust),
+        cargo_repository: config.repositories.cargo.clone(),
         timeout: config.builds.timeout.as_std(),
         max_concurrent: config.builds.concurrent as usize,
         backend: backend.to_owned(),

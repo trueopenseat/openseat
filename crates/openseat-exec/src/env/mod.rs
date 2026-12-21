@@ -14,6 +14,7 @@ pub mod interpreters;
 pub mod lock_hosts;
 pub mod python_uv;
 pub mod r_renv;
+pub mod rust_cargo;
 pub mod toolchain;
 
 use crate::backend::{
@@ -152,6 +153,24 @@ pub struct KeyInput<'a> {
     /// that the keys of kinds without images are unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<&'a str>,
+    /// What only a Rust environment's key covers. Without it every key is
+    /// what it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rust: Option<RustKey<'a>>,
+}
+
+/// The parts of a Rust environment's key besides the common ones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RustKey<'a> {
+    /// The platform's C library: `glibc 2.39`, or `none`.
+    pub libc: &'a str,
+    /// The digest of the sources a build copies.
+    pub source: &'a str,
+    /// [`rust_cargo::Selection::canonical`].
+    pub selection: &'a str,
+    /// The vendor directory, or empty.
+    pub vendor: &'a str,
+    pub registries: &'a [String],
 }
 
 /// The environment key: SHA-256, as lower-case hexadecimal, over the parts
@@ -174,6 +193,9 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
     part("platform.os", &input.platform.os);
     part("platform.os_version", &input.platform.os_version);
     part("platform.arch", &input.platform.arch);
+    if let Some(rust) = &input.rust {
+        part("platform.libc", rust.libc);
+    }
     if let Some(image) = input.image {
         part("platform.image", image);
     }
@@ -193,6 +215,15 @@ pub fn environment_key(input: &KeyInput<'_>) -> String {
             .map(|s| s.to_string())
             .unwrap_or_default(),
     );
+    if let Some(rust) = &input.rust {
+        part("source", rust.source);
+        part("selection", rust.selection);
+        part("vendor", rust.vendor);
+        part("registries", &rust.registries.len().to_string());
+        for registry in rust.registries {
+            part("registry", registry);
+        }
+    }
     hex(&hasher.finalize())
 }
 
@@ -253,6 +284,7 @@ pub struct EnvRecord {
 pub fn kind_uses_libc(kind: EnvKind) -> bool {
     match kind {
         EnvKind::PythonUvLock | EnvKind::PythonPylock | EnvKind::RRenv => false,
+        EnvKind::RustCargo => true,
     }
 }
 
@@ -288,6 +320,10 @@ pub struct BuildSettings {
     pub python: Vec<Interpreter>,
     /// `interpreters.r`.
     pub r: Vec<Interpreter>,
+    /// `interpreters.rust`.
+    pub rust: Vec<Interpreter>,
+    /// `repositories.cargo`.
+    pub cargo_repository: String,
     /// The time limit of one build.
     pub timeout: Duration,
     /// How many builds may run at once on this server.
@@ -320,6 +356,8 @@ impl Default for BuildSettings {
             r_repository: String::new(),
             python: Vec::new(),
             r: Vec::new(),
+            rust: Vec::new(),
+            cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY.to_owned(),
             timeout: Duration::from_secs(30 * 60),
             max_concurrent: 2,
             backend: "process".to_owned(),
@@ -374,6 +412,17 @@ pub struct BuildJob {
 /// space, the bundle and every step, and the environment is private to
 /// the space (core specification, section 7). Without steps the spec is
 /// returned as it is, with the key every release has computed.
+/// A Rust environment is the Hub's own build: it takes no steps.
+pub fn refuse_steps_for_rust(plan: &EnvironmentPlan, steps: &[PlanStep]) -> Result<()> {
+    if matches!(plan, EnvironmentPlan::RustCargo { .. }) && !steps.is_empty() {
+        return Err(Error::new(
+            ErrorCode::PlanScriptError,
+            "rust_cargo() takes no build steps; the build is the Hub's",
+        ));
+    }
+    Ok(())
+}
+
 pub fn with_steps(
     mut spec: EnvironmentSpec,
     steps: &[PlanStep],
@@ -727,6 +776,7 @@ pub fn plan_on_image(
     };
     let builder = EnvBuilder::with_platform(layout.clone(), settings, image.platform.clone())
         .with_uv_version(uv_version);
+    refuse_steps_for_rust(plan, steps)?;
     let spec = builder.plan_in_image(plan, bundle_dir, space, &image.id)?;
     Ok(with_steps(spec, steps, bundle_dir, bundle))
 }
@@ -742,6 +792,8 @@ pub struct EnvBuilder {
     building: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     slots: BuildSlots,
     uv_version: OnceLock<String>,
+    /// The Rust toolchains probed so far, by the path of their `cargo`.
+    toolchains: Mutex<HashMap<PathBuf, toolchain::Toolchain>>,
     /// How many builds actually ran, for tests of reuse.
     builds_run: AtomicU64,
 }
@@ -772,6 +824,7 @@ impl EnvBuilder {
             platform,
             building: Mutex::new(HashMap::new()),
             uv_version: OnceLock::new(),
+            toolchains: Mutex::new(HashMap::new()),
             builds_run: AtomicU64::new(0),
         }
     }
@@ -873,6 +926,9 @@ impl EnvBuilder {
         let (lockfile_name, wanted, expect_r) = match plan {
             EnvironmentPlan::PythonUv { lockfile, python } => (lockfile, python, false),
             EnvironmentPlan::RRenv { lockfile, r } => (lockfile, r, true),
+            // A Rust environment is never in an image and is private to
+            // its space; it plans in its own module.
+            EnvironmentPlan::RustCargo { .. } => return self.plan_rust(plan, bundle_dir, space_id),
         };
         let kind = Path::new(lockfile_name)
             .file_name()
@@ -973,6 +1029,7 @@ impl EnvBuilder {
             tool_version: &tool_version,
             private_space_id,
             image,
+            rust: None,
         });
         Ok(EnvironmentSpec {
             steps: Vec::new(),
@@ -987,6 +1044,7 @@ impl EnvBuilder {
             space_id,
             private_space_id,
             image: image.map(str::to_owned),
+            rust: None,
         })
     }
 
@@ -1502,6 +1560,9 @@ impl EnvBuilder {
         runner: &impl BuildRunner,
         lease: &Lease,
     ) -> Result<()> {
+        if spec.kind == EnvKind::RustCargo {
+            return Err(rust_cargo::not_built_yet());
+        }
         // The lockfile is read again: a spec may be older than the file, and
         // the checks must hold for what is built.
         let text = read_lockfile(&spec.lockfile)?;
@@ -1557,6 +1618,7 @@ impl EnvBuilder {
         let mut job = match spec.kind {
             EnvKind::PythonUvLock | EnvKind::PythonPylock => python_uv::job(&inputs)?,
             EnvKind::RRenv => r_renv::job(&inputs)?,
+            EnvKind::RustCargo => return Err(rust_cargo::not_built_yet()),
         };
         job.extra = extra_steps(spec, env_dir)?;
         job.bundle = spec.bundle.clone().filter(|_| !job.extra.is_empty());
@@ -2742,6 +2804,7 @@ mod tests {
                 tool_version: &self.tool,
                 private_space_id: self.space,
                 image: self.image.as_deref(),
+                rust: None,
             })
         }
     }
@@ -2773,6 +2836,7 @@ mod tests {
             image: None,
             before_replacing: None,
             taking_up: None,
+            rust: None,
         }
     }
 
@@ -3641,6 +3705,7 @@ mod tests {
             tool_version: "uv 0.11.0",
             private_space_id: plain.private_space_id,
             image,
+            rust: None,
         };
         assert_eq!(plain.key, environment_key(&input(None)));
         assert_eq!(inside.key, environment_key(&input(Some(&id))));

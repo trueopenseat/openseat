@@ -1,0 +1,776 @@
+//! A Rust environment: planning (RS3).
+//!
+//! `rust_cargo` builds a program from `Cargo.lock` with a toolchain the
+//! operator lists. This file plans: the lockfile, the toolchain, the
+//! selection, the digest of the sources and the key. The build itself is
+//! not here yet.
+
+use super::cargo_lock::{self, CargoRepositories, LockSource};
+use super::toolchain::{self, Toolchain};
+use super::{CacheScope, EnvBuilder, KeyInput, PROCEDURE_VERSION, RustKey, environment_key, hex};
+use crate::backend::{EnvKind, EnvironmentSpec, Interpreter};
+use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::id::{BuildId, SpaceId};
+use openseat_types::plan::{EnvironmentPlan, RUST_LOCKFILE, rust_name_refused};
+use sha2::{Digest, Sha256};
+use std::path::{Component, Path};
+
+/// What to build from a bundle: one binary of one package, with features
+/// and a profile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub package: Option<String>,
+    pub bin: String,
+    pub features: Vec<String>,
+    pub default_features: bool,
+    pub profile: String,
+}
+
+impl Selection {
+    /// The fields in a fixed order, one per line, with `features` sorted
+    /// and without repeats. This text is part of the key.
+    pub fn canonical(&self) -> String {
+        let mut features = self.features.clone();
+        features.sort();
+        features.dedup();
+        format!(
+            "package={}\nbin={}\nfeatures={}\ndefault_features={}\nprofile={}\n",
+            self.package.as_deref().unwrap_or(""),
+            self.bin,
+            features.join(","),
+            self.default_features,
+            self.profile
+        )
+    }
+}
+
+/// What a Rust environment needs besides the lockfile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RustSpec {
+    pub selection: Selection,
+    pub toolchain: Toolchain,
+    /// The directory of the bundle that holds vendored sources.
+    pub vendor: Option<String>,
+    pub source_digest: String,
+    /// `["crates-io <repositories.cargo>", "<name> <index>"...]` for what
+    /// the lockfile uses, sorted.
+    pub registries: Vec<String>,
+    /// The hosts the fetch phase needs, sorted.
+    pub hosts: Vec<String>,
+    pub lock_version: u32,
+}
+
+/// A file of the bundle that a build copies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceFile {
+    pub path: String,
+    pub mode: u32,
+    pub sha256: String,
+    pub size: u64,
+}
+
+fn invalid(why: String) -> Error {
+    Error::new(ErrorCode::PlanInvalidProjectFile, why)
+}
+
+/// The regular files a build copies, sorted by path. Left out: `openseat.toml`
+/// and `target/` at the root, and every directory named `.cargo`. A link or a
+/// special file is refused, naming its path.
+pub fn walk_source(bundle: &Path) -> Result<Vec<SourceFile>> {
+    let mut files = Vec::new();
+    walk(bundle, "", &mut files)?;
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+fn walk(dir: &Path, prefix: &str, out: &mut Vec<SourceFile>) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let unreadable = |path: &str, e: std::io::Error| {
+        invalid(format!("the bundle's `{path}` cannot be read: {e}"))
+    };
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| unreadable(prefix, e))?
+        .collect::<std::io::Result<_>>()
+        .map_err(|e| unreadable(prefix, e))?;
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let relative = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| unreadable(&relative, e))?;
+        let at_root = prefix.is_empty();
+        if meta.is_dir() {
+            if name == ".cargo" || (at_root && name == "target") {
+                continue;
+            }
+            walk(&entry.path(), &relative, out)?;
+        } else if meta.is_file() {
+            if at_root && name == "openseat.toml" {
+                continue;
+            }
+            let mut file =
+                std::fs::File::open(entry.path()).map_err(|e| unreadable(&relative, e))?;
+            let mut hasher = Sha256::new();
+            std::io::copy(&mut file, &mut hasher).map_err(|e| unreadable(&relative, e))?;
+            out.push(SourceFile {
+                mode: if meta.mode() & 0o111 != 0 {
+                    0o755
+                } else {
+                    0o644
+                },
+                sha256: hex(&hasher.finalize()),
+                size: meta.len(),
+                path: relative,
+            });
+        } else if name != ".cargo" {
+            return Err(invalid(format!(
+                "the bundle holds `{relative}`, which is not a regular file or a directory; a Rust build copies files and directories only"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// SHA-256 over the path, the mode (octal) and the digest of each file,
+/// each framed with its name and length as `environment_key` frames its
+/// parts.
+pub fn source_digest(files: &[SourceFile]) -> String {
+    let mut hasher = Sha256::new();
+    let mut part = |name: &str, value: &str| {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update((value.len() as u64).to_be_bytes());
+        hasher.update(value.as_bytes());
+    };
+    part("openseat-rust-source", "1");
+    part("files", &files.len().to_string());
+    for file in files {
+        part("path", &file.path);
+        part("mode", &format!("{:o}", file.mode));
+        part("sha256", &file.sha256);
+    }
+    hex(&hasher.finalize())
+}
+
+/// The directory of `target/` a profile builds into.
+pub fn target_dir_name(profile: &str) -> &str {
+    if profile == "dev" { "debug" } else { profile }
+}
+
+/// `1.77.0` or `1.99.0-nightly` to `(1, 77)`.
+fn major_minor(release: &str) -> Option<(u64, u64)> {
+    let mut parts = release.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((major, minor.parse().ok()?))
+}
+
+impl EnvBuilder {
+    /// The toolchain at `cargo`, probed once per path.
+    fn probed_toolchain(&self, listed: &Interpreter) -> Result<Toolchain> {
+        if let Some(found) = self
+            .toolchains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&listed.path)
+        {
+            return Ok(found.clone());
+        }
+        let mut found = toolchain::probe(&listed.path).map_err(|why| {
+            Error::new(
+                ErrorCode::RestoreInterpreterUnavailable,
+                format!(
+                    "the Rust toolchain `{}` cannot be used: {why}. The operator corrects `[[interpreters.rust]]`; `openseat-hub check` says more",
+                    listed.version
+                ),
+            )
+        })?;
+        found.listed = listed.version.clone();
+        self.toolchains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(listed.path.clone(), found.clone());
+        Ok(found)
+    }
+
+    /// Plans a `rust_cargo` environment: checks the selection and the
+    /// lockfile, chooses the toolchain, reads the sources and computes the
+    /// key. The environment is private to the space.
+    pub(super) fn plan_rust(
+        &self,
+        plan: &EnvironmentPlan,
+        bundle_dir: &Path,
+        space_id: SpaceId,
+    ) -> Result<EnvironmentSpec> {
+        let EnvironmentPlan::RustCargo {
+            lockfile: lockfile_name,
+            package,
+            bin,
+            features,
+            default_features,
+            profile,
+            rust,
+            vendor,
+        } = plan
+        else {
+            return Err(Error::new(ErrorCode::PlanScriptError, "not a Rust plan"));
+        };
+        if lockfile_name != RUST_LOCKFILE {
+            return Err(Error::new(
+                ErrorCode::PlanLockfileMissing,
+                format!(
+                    "`{lockfile_name}` is not the lockfile of a Rust project; it is `{RUST_LOCKFILE}` at the root of the bundle"
+                ),
+            ));
+        }
+        let checks = package
+            .iter()
+            .map(|p| ("package", p.as_str()))
+            .chain([("bin", bin.as_str()), ("profile", profile.as_str())])
+            .chain(features.iter().map(|f| ("features", f.as_str())));
+        for (what, text) in checks {
+            if let Some(why) = rust_name_refused(what, text) {
+                return Err(invalid(why));
+            }
+        }
+        if let Some(vendor) = vendor {
+            let relative = Path::new(vendor);
+            let plain = !vendor.is_empty()
+                && relative
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)));
+            let mut walked = bundle_dir.to_path_buf();
+            let mut is_dir = plain;
+            if plain {
+                for component in relative.components() {
+                    walked.push(component);
+                    is_dir = std::fs::symlink_metadata(&walked)
+                        .map(|m| m.is_dir())
+                        .unwrap_or(false);
+                    if !is_dir {
+                        break;
+                    }
+                }
+            }
+            if !is_dir {
+                return Err(invalid(format!(
+                    "the vendor directory `{vendor}` is not a plain directory of the bundle"
+                )));
+            }
+        }
+
+        let lockfile = super::lockfile_in_bundle(bundle_dir, RUST_LOCKFILE)?;
+        let text = super::read_lockfile(&lockfile)?;
+        let lock = cargo_lock::read(&text)?;
+        let repos = CargoRepositories {
+            cargo: &self.settings.cargo_repository,
+            registries: &[],
+            allowed_hosts: &self.settings.allowed_hosts,
+        };
+        let hosts = lock.check(&repos, vendor.is_some())?;
+
+        let listed = super::interpreters::match_toolchain(rust.as_deref(), &self.settings.rust)?;
+        let toolchain = self.probed_toolchain(&listed)?;
+        if lock.needs_cargo_178() && major_minor(&toolchain.release).is_some_and(|v| v < (1, 78)) {
+            return Err(Error::new(
+                ErrorCode::RestoreLockfileVersion,
+                format!(
+                    "`Cargo.lock` has version 4, which needs Rust 1.78 or later, and the chosen toolchain is {}. Name a toolchain of 1.78 or later in `[runtime] rust`",
+                    toolchain.release
+                ),
+            ));
+        }
+
+        let files = walk_source(bundle_dir)?;
+        let source = source_digest(&files);
+        let selection = Selection {
+            package: package.clone(),
+            bin: bin.clone(),
+            features: features.clone(),
+            default_features: *default_features,
+            profile: profile.clone(),
+        };
+        let mut registries: Vec<String> = Vec::new();
+        if lock
+            .packages
+            .iter()
+            .any(|p| matches!(p.source, Some(LockSource::CratesIo)))
+        {
+            registries.push(format!("crates-io {}", self.settings.cargo_repository));
+        }
+        registries.sort();
+
+        let canonical = selection.canonical();
+        let libc = self.platform.libc.as_ref().map_or_else(
+            || "none".to_owned(),
+            |l| format!("{} {}", l.name, l.version),
+        );
+        let key = environment_key(&KeyInput {
+            kind: EnvKind::RustCargo,
+            procedure_version: PROCEDURE_VERSION,
+            lockfile_sha256: &hex(&Sha256::digest(text.as_bytes())),
+            interpreter_version: &listed.version,
+            interpreter_path: &listed.path.to_string_lossy(),
+            platform: &self.platform,
+            backend: &self.settings.backend,
+            cache: &CacheScope::none(),
+            repositories: &registries,
+            tool_version: &toolchain.verbose,
+            private_space_id: Some(space_id),
+            image: None,
+            rust: Some(RustKey {
+                libc: &libc,
+                source: &source,
+                selection: &canonical,
+                vendor: vendor.as_deref().unwrap_or(""),
+                registries: &registries,
+            }),
+        });
+        Ok(EnvironmentSpec {
+            key,
+            kind: EnvKind::RustCargo,
+            lockfile,
+            interpreter: listed,
+            build_id: BuildId::new(),
+            space_id,
+            private_space_id: Some(space_id),
+            steps: Vec::new(),
+            bundle: Some(bundle_dir.to_path_buf()),
+            image: None,
+            before_replacing: None,
+            taking_up: None,
+            rust: Some(RustSpec {
+                selection,
+                toolchain,
+                vendor: vendor.clone(),
+                source_digest: source,
+                registries,
+                hosts,
+                lock_version: lock.version,
+            }),
+        })
+    }
+}
+
+/// What a build of a Rust environment says until the build exists.
+pub(crate) fn not_built_yet() -> Error {
+    Error::new(
+        ErrorCode::PlanToolUnavailable,
+        "this release does not build Rust environments yet",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::toolchain::tests::fake_toolchain;
+    use crate::env::{BuildSettings, Libc, Platform};
+    use openseat_types::paths::Layout;
+    use std::path::PathBuf;
+
+    const SPACE: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a70";
+    const LOCK: &str = "version = 3\n\n[[package]]\nname = \"rust-std\"\nversion = \"0.1.0\"\n";
+
+    fn space() -> SpaceId {
+        SPACE.parse().unwrap()
+    }
+
+    fn bundle(dir: &Path) -> PathBuf {
+        let root = dir.join("bundle");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"rust-std\"\n").unwrap();
+        std::fs::write(root.join("Cargo.lock"), LOCK).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        root
+    }
+
+    fn plan() -> EnvironmentPlan {
+        EnvironmentPlan::RustCargo {
+            lockfile: "Cargo.lock".into(),
+            package: None,
+            bin: "rust-std".into(),
+            features: vec![],
+            default_features: true,
+            profile: "release".into(),
+            rust: None,
+            vendor: None,
+        }
+    }
+
+    fn with(change: impl Fn(&mut EnvironmentPlan)) -> EnvironmentPlan {
+        let mut plan = plan();
+        change(&mut plan);
+        plan
+    }
+
+    fn platform(libc: &str) -> Platform {
+        Platform {
+            os: "ubuntu".into(),
+            os_version: "24.04".into(),
+            arch: "x86_64".into(),
+            libc: Some(Libc {
+                name: "glibc".into(),
+                version: libc.into(),
+            }),
+        }
+    }
+
+    fn builder(dir: &Path, toolchains: &[(&str, &str)], libc: &str) -> EnvBuilder {
+        let mut rust = Vec::new();
+        for (listed, release) in toolchains {
+            let home = dir.join(format!("tc-{listed}"));
+            if !home.exists() {
+                fake_toolchain(&home, release);
+            }
+            rust.push(Interpreter {
+                version: (*listed).into(),
+                path: home.join("bin/cargo"),
+            });
+        }
+        EnvBuilder::with_platform(
+            Layout::new(dir.join("data"), dir.join("run")),
+            BuildSettings {
+                rust,
+                ..BuildSettings::default()
+            },
+            platform(libc),
+        )
+    }
+
+    #[test]
+    fn the_source_digest_leaves_out_what_cargo_must_not_read_and_refuses_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let digest = |root: &Path| source_digest(&walk_source(root).unwrap());
+        let d0 = digest(&root);
+        for (path, text) in [
+            ("openseat.toml", "type = \"rust\"\n"),
+            ("target/release/x", "binary"),
+            (".cargo/config.toml", "[build]\n"),
+            ("member/.cargo/config.toml", "[build]\n"),
+        ] {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        assert_eq!(digest(&root), d0);
+        let listed: Vec<String> = walk_source(&root)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        assert_eq!(listed, ["Cargo.lock", "Cargo.toml", "src/main.rs"]);
+
+        // `target/` below the root is the project's own.
+        std::fs::create_dir_all(root.join("member/target")).unwrap();
+        std::fs::write(root.join("member/target/y"), "y").unwrap();
+        let d1 = digest(&root);
+        assert_ne!(d1, d0);
+        std::fs::write(root.join("src/main.rs"), "fn main() { }\n").unwrap();
+        let d2 = digest(&root);
+        assert_ne!(d2, d1);
+        std::fs::set_permissions(
+            root.join("src/main.rs"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let d3 = digest(&root);
+        assert_ne!(d3, d2);
+        let modes: Vec<u32> = walk_source(&root).unwrap().iter().map(|f| f.mode).collect();
+        assert!(modes.iter().all(|m| *m == 0o644 || *m == 0o755));
+
+        std::os::unix::fs::symlink("/etc/passwd", root.join("src/l")).unwrap();
+        let e = walk_source(&root).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanInvalidProjectFile);
+        assert!(e.message.contains("src/l"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_selection_that_is_not_a_cargo_name_is_refused_at_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+        b.plan(&plan(), &root, space()).unwrap();
+        for plan in [
+            with(|p| set_bin(p, "--config=build.rustc-wrapper='/bin/sh'")),
+            with(|p| set_bin(p, "-Zunstable")),
+            with(|p| set_bin(p, "a b")),
+            with(|p| set_bin(p, "a\nb")),
+            with(|p| set_profile(p, "bench")),
+            with(|p| set_features(p, &["a/b/c"])),
+            with(|p| set_features(p, &["--x"])),
+            with(|p| set_package(p, "-p")),
+            with(|p| set_vendor(p, "../out")),
+            with(|p| set_vendor(p, "missing")),
+        ] {
+            let e = b.plan(&plan, &root, space()).unwrap_err();
+            assert_eq!(
+                e.code,
+                ErrorCode::PlanInvalidProjectFile,
+                "{plan:?}: {}",
+                e.message
+            );
+        }
+        let e = b
+            .plan(&with(|p| set_lockfile(p, "sub/Cargo.lock")), &root, space())
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanLockfileMissing);
+        // No build steps.
+        let step = openseat_types::plan::PlanStep {
+            command: vec!["make".into()],
+            env: Default::default(),
+        };
+        let e = crate::env::refuse_steps_for_rust(&plan(), &[step]).unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanScriptError);
+    }
+
+    fn set_bin(p: &mut EnvironmentPlan, v: &str) {
+        if let EnvironmentPlan::RustCargo { bin, .. } = p {
+            *bin = v.into();
+        }
+    }
+    fn set_profile(p: &mut EnvironmentPlan, v: &str) {
+        if let EnvironmentPlan::RustCargo { profile, .. } = p {
+            *profile = v.into();
+        }
+    }
+    fn set_features(p: &mut EnvironmentPlan, v: &[&str]) {
+        if let EnvironmentPlan::RustCargo { features, .. } = p {
+            *features = v.iter().map(|s| (*s).to_owned()).collect();
+        }
+    }
+    fn set_package(p: &mut EnvironmentPlan, v: &str) {
+        if let EnvironmentPlan::RustCargo { package, .. } = p {
+            *package = Some(v.into());
+        }
+    }
+    fn set_vendor(p: &mut EnvironmentPlan, v: &str) {
+        if let EnvironmentPlan::RustCargo { vendor, .. } = p {
+            *vendor = Some(v.into());
+        }
+    }
+    fn set_lockfile(p: &mut EnvironmentPlan, v: &str) {
+        if let EnvironmentPlan::RustCargo { lockfile, .. } = p {
+            *lockfile = v.into();
+        }
+    }
+    fn set_rust(p: &mut EnvironmentPlan, v: &str) {
+        if let EnvironmentPlan::RustCargo { rust, .. } = p {
+            *rust = Some(v.into());
+        }
+    }
+
+    #[test]
+    fn the_key_follows_each_part_and_is_private_to_the_space() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let b = builder(
+            tmp.path(),
+            &[("1.97.0", "1.97.0"), ("1.97.1", "1.97.1")],
+            "2.39",
+        );
+        let first = b
+            .plan(&with(|p| set_rust(p, "1.97.0")), &root, space())
+            .unwrap();
+        assert_eq!(first.kind, EnvKind::RustCargo);
+        assert_eq!(first.private_space_id, Some(space()));
+        assert_eq!(first.bundle.as_deref(), Some(root.as_path()));
+        let rust = first.rust.as_ref().unwrap();
+        assert_eq!(rust.toolchain.release, "1.97.0");
+        assert_eq!(rust.toolchain.listed, "1.97.0");
+        assert_eq!(rust.lock_version, 3);
+        assert!(rust.hosts.is_empty() && rust.registries.is_empty());
+        let k0 = first.key.clone();
+        let key = |b: &EnvBuilder, plan: &EnvironmentPlan, space: SpaceId| {
+            b.plan(plan, &root, space).unwrap().key
+        };
+        let same = with(|p| set_rust(p, "1.97.0"));
+        assert_eq!(key(&b, &same, space()), k0);
+
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        let changes: Vec<(&str, EnvironmentPlan)> = vec![
+            (
+                "features",
+                with(|p| {
+                    set_rust(p, "1.97.0");
+                    set_features(p, &["x"])
+                }),
+            ),
+            (
+                "profile",
+                with(|p| {
+                    set_rust(p, "1.97.0");
+                    set_profile(p, "dev")
+                }),
+            ),
+            (
+                "package",
+                with(|p| {
+                    set_rust(p, "1.97.0");
+                    set_package(p, "p")
+                }),
+            ),
+            (
+                "vendor",
+                with(|p| {
+                    set_rust(p, "1.97.0");
+                    set_vendor(p, "vendor")
+                }),
+            ),
+            ("toolchain", with(|p| set_rust(p, "1.97.1"))),
+            (
+                "default features",
+                with(|p| {
+                    set_rust(p, "1.97.0");
+                    if let EnvironmentPlan::RustCargo {
+                        default_features, ..
+                    } = p
+                    {
+                        *default_features = false;
+                    }
+                }),
+            ),
+        ];
+        let mut seen = std::collections::HashSet::from([k0.clone()]);
+        for (what, plan) in &changes {
+            let k = key(&b, plan, space());
+            assert!(seen.insert(k), "{what} leaves the key as it was");
+        }
+        // The order of the features does not matter, and a repeat does not.
+        let ab = with(|p| {
+            set_rust(p, "1.97.0");
+            set_features(p, &["a", "b"])
+        });
+        let ba = with(|p| {
+            set_rust(p, "1.97.0");
+            set_features(p, &["b", "a", "a"])
+        });
+        assert_eq!(key(&b, &ab, space()), key(&b, &ba, space()));
+
+        std::fs::write(root.join("src/main.rs"), "fn main() { }\n").unwrap();
+        assert_ne!(key(&b, &same, space()), k0, "a source byte");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        assert_eq!(key(&b, &same, space()), k0);
+        let other_libc = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.40");
+        assert_ne!(key(&other_libc, &same, space()), k0, "the C library");
+        assert_ne!(key(&b, &same, SpaceId::new()), k0, "the space");
+        // `openseat.toml` and `.cargo/` are not read (RS-21).
+        std::fs::write(root.join("openseat.toml"), "type = \"x\"\n").unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(root.join(".cargo/config.toml"), "[x]\n").unwrap();
+        assert_eq!(key(&b, &same, space()), k0);
+    }
+
+    fn listed(versions: &[&str]) -> Vec<Interpreter> {
+        versions
+            .iter()
+            .map(|v| Interpreter {
+                version: (*v).into(),
+                path: format!("/opt/rust/{v}/bin/cargo").into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_toolchain_is_chosen_as_the_design_says() {
+        use crate::env::interpreters::match_toolchain;
+        let all = listed(&["1.96.0", "1.97.0", "1.97.1", "beta", "nightly-2026-11-01"]);
+        let pick = |wanted: Option<&str>| match_toolchain(wanted, &all).map(|i| i.version);
+        assert_eq!(pick(None).unwrap(), "1.97.1");
+        assert_eq!(pick(Some("stable")).unwrap(), "1.97.1");
+        assert_eq!(pick(Some("1.97")).unwrap(), "1.97.1");
+        assert_eq!(pick(Some("1.97.0")).unwrap(), "1.97.0");
+        assert_eq!(pick(Some(">=1.97.1")).unwrap(), "1.97.1");
+        assert_eq!(pick(Some(">=1.80,<1.97")).unwrap(), "1.96.0");
+        assert_eq!(pick(Some("beta")).unwrap(), "beta");
+        assert_eq!(
+            pick(Some("nightly-2026-11-01")).unwrap(),
+            "nightly-2026-11-01"
+        );
+        for wanted in ["nightly", "1.95", "nightly-2026-11-02"] {
+            let e = pick(Some(wanted)).unwrap_err();
+            assert_eq!(e.code, ErrorCode::RestoreInterpreterUnavailable, "{wanted}");
+            for version in ["1.96.0", "1.97.0", "1.97.1", "beta", "nightly-2026-11-01"] {
+                assert!(e.message.contains(version), "{wanted}: {}", e.message);
+            }
+        }
+        // Only a name that is not a release: nothing to be the newest.
+        let only_beta = listed(&["beta"]);
+        assert_eq!(
+            match_toolchain(None, &only_beta).unwrap_err().code,
+            ErrorCode::RestoreInterpreterUnavailable
+        );
+        assert!(match_toolchain(None, &[]).is_err());
+    }
+
+    #[test]
+    fn a_lockfile_of_version_four_needs_a_toolchain_of_1_78() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        std::fs::write(
+            root.join("Cargo.lock"),
+            LOCK.replace("version = 3", "version = 4"),
+        )
+        .unwrap();
+        let b = builder(
+            tmp.path(),
+            &[("1.77.0", "1.77.0"), ("1.78.0", "1.78.0")],
+            "2.39",
+        );
+        let e = b
+            .plan(&with(|p| set_rust(p, "1.77.0")), &root, space())
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreLockfileVersion);
+        assert!(
+            e.message.contains("1.77.0") && e.message.contains("1.78"),
+            "{}",
+            e.message
+        );
+        assert!(
+            b.plan(&with(|p| set_rust(p, "1.78.0")), &root, space())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_lockfile_that_needs_a_host_is_refused_before_a_toolchain_is_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let sum = "0".repeat(63) + "1";
+        std::fs::write(
+            root.join("Cargo.lock"),
+            format!(
+                "version = 3\n\n[[package]]\nname = \"itoa\"\nversion = \"1.0.11\"\nsource = \"{}\"\nchecksum = \"{sum}\"\n",
+                cargo_lock::CRATES_IO_SOURCE
+            ),
+        )
+        .unwrap();
+        let b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+        let e = b.plan(&plan(), &root, space()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied);
+        assert!(e.message.contains("index.crates.io"), "{}", e.message);
+
+        let mut settings = b.settings().clone();
+        settings.allowed_hosts = vec!["index.crates.io".into(), "static.crates.io".into()];
+        let b = EnvBuilder::with_platform(
+            Layout::new(tmp.path().join("data"), tmp.path().join("run")),
+            settings,
+            platform("2.39"),
+        );
+        let spec = b.plan(&plan(), &root, space()).unwrap();
+        let rust = spec.rust.unwrap();
+        assert_eq!(rust.hosts, ["index.crates.io", "static.crates.io"]);
+        assert_eq!(
+            rust.registries,
+            ["crates-io sparse+https://index.crates.io/"]
+        );
+    }
+}

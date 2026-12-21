@@ -128,6 +128,7 @@ fn env_spec(space: SpaceId) -> EnvironmentSpec {
         image: None,
         before_replacing: None,
         taking_up: None,
+        rust: None,
     }
 }
 
