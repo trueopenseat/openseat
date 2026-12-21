@@ -498,7 +498,6 @@ fn the_fixture_has_its_readme_changelog_security_and_hub_toml_pages() {
     assert!(page.contains("## One {#one}"));
     assert!(page.contains("[the README](@/_index.md#status)"));
     assert!(read("project/changelog/0-1-0.md").contains("## Older {#older}"));
-    assert!(read("project/_index.md").contains("[Changelog](@/project/changelog/_index.md)"));
 
     // Security and the example configuration.
     let security = read("project/security.md");

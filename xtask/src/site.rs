@@ -650,19 +650,8 @@ pub fn gather(o: &Options) -> Result<(), Vec<String>> {
     for (n, s) in nav.sections.iter().enumerate() {
         let dir = content.join(&s.id);
         std::fs::create_dir_all(&dir).map_err(|e| io("cannot create site/content", e))?;
-        // A section that holds the changelog says where it is: the sidebar
-        // lists pages, not the sections below a section.
-        let body = if s
-            .pages
-            .iter()
-            .any(|e| matches!(e, Entry::Special(nav::Special::Changelog)))
-        {
-            format!("\n[Changelog](@/{}/changelog/_index.md)\n", s.id)
-        } else {
-            String::new()
-        };
         let index = format!(
-            "+++\ntitle = {t}\nweight = {w}\nsort_by = \"weight\"\ninsert_anchor_links = \"right\"\n\n[extra]\nnav_title = {t}\n+++\n{body}",
+            "+++\ntitle = {t}\nweight = {w}\nsort_by = \"weight\"\ninsert_anchor_links = \"right\"\n\n[extra]\nnav_title = {t}\n+++\n",
             t = quote(&s.title),
             w = (n + 1) * 10
         );

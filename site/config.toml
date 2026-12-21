@@ -29,8 +29,8 @@ repository = "https://github.com/trueopenseat/openseat"
 licence = "Apache-2.0"
 owner = "trueseat"
 footer_links = [
-  { title = "Changelog", url = "https://github.com/trueopenseat/openseat/blob/main/CHANGELOG.md" },
-  { title = "Security", url = "https://github.com/trueopenseat/openseat/blob/main/SECURITY.md" },
+  { title = "Changelog", url = "@/project/changelog/_index.md" },
+  { title = "Security", url = "@/project/security.md" },
 ]
 products = [
   { name = "True Open Seat Hub", url = "https://github.com/trueopenseat/openseat" },
