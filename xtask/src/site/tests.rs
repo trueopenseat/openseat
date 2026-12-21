@@ -1127,3 +1127,18 @@ mod build {
         assert_eq!(tools::lines(bad).unwrap_err().len(), 2);
     }
 }
+
+#[test]
+fn a_tag_never_deploys_and_a_deploy_is_never_cancelled() {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/site.yml"),
+    )
+    .unwrap();
+    let deploy = text.split("\n  deploy:").nth(1).unwrap();
+    let deploy = deploy.split("\n  external:").next().unwrap();
+    assert!(deploy.contains("github.ref_type != 'tag'"));
+    assert!(deploy.contains("cancel-in-progress: false"));
+    // No concurrency before `jobs:`: it would cancel a running deploy.
+    let head = text.split("\njobs:").next().unwrap();
+    assert!(!head.contains("\nconcurrency:"));
+}

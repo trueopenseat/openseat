@@ -7,9 +7,9 @@
 set -euo pipefail
 
 dir="${1:?usage: site/fetch-tools.sh <dir>}"
-cd "$(dirname "$0")/.."
 mkdir -p "$dir"
 dir="$(cd "$dir" && pwd)"
+cd "$(dirname "$0")/.."
 
 tools="$(cargo xtask site-tools)"
 while IFS=$'\t' read -r name version url sha member; do

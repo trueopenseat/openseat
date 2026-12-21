@@ -12,10 +12,10 @@ version="${1:?usage: site/build.sh <version> <out>}"
 out="${2:?usage: site/build.sh <version> <out>}"
 : "${SITE_TOOLS:?SITE_TOOLS must name the directory that holds zola and lychee}"
 
-cd "$(dirname "$0")/.."
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 SITE_TOOLS="$(cd "$SITE_TOOLS" && pwd)"
+cd "$(dirname "$0")/.."
 
 if [ ! -e site/themes/site-theme/theme.toml ]; then
   echo "site/themes/site-theme is empty. Run: git submodule update --init site/themes/site-theme" >&2

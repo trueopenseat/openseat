@@ -31,18 +31,14 @@ on:
       - "site/**"
       - ".gitmodules"
       - "xtask/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "crates/openseat-types/hub.example.toml"
       - ".github/workflows/site.yml"
   schedule:
     # Once a week: the pages again, and the check of external links.
     - cron: "41 3 * * 1"
   workflow_dispatch:
-
-# A newer push replaces a build that is still running. A deploy is never
-# cut short: it has its own group below.
-concurrency:
-  group: site
-  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -54,6 +50,11 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    # A newer push replaces a build that is still running. A deploy is
+    # never cut short: it has its own group below.
+    concurrency:
+      group: site
+      cancel-in-progress: true
     # Reads the Pages settings (the default address) and nothing more.
     permissions:
       contents: read
@@ -82,6 +83,9 @@ jobs:
 
   deploy:
     needs: build
+    # A tag would roll `dev` back, and the github-pages environment refuses
+    # tags. S6 (the versions) removes this condition.
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     # Only this job may write to Pages.
     permissions:
@@ -103,6 +107,9 @@ jobs:
     if: ${{ github.event_name == 'schedule' }}
     needs: build
     runs-on: ubuntu-24.04
+    concurrency:
+      group: site-external
+      cancel-in-progress: true
     continue-on-error: true
     permissions:
       contents: read
