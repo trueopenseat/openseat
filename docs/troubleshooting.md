@@ -171,6 +171,12 @@ back, and the session and its other tabs stay. An account whose provider
 cannot prove a fresh sign-in cannot use the administrators' pages of the
 dashboard. See [dashboard-token.md](dashboard-token.md).
 
+### `access.unchecked`
+
+HTTP 500. Fault: hub.
+
+A route of the API answered without the check of its row in the route table, or has no row. The answer was replaced by this error, so nothing was shown or changed. This is a fault of the Hub: report it with the route named in the Hub's log.
+
 ### `review.expired`
 
 HTTP 410. Fault: caller.
