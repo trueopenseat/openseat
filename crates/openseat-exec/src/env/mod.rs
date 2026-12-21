@@ -323,6 +323,10 @@ pub struct BuildJob {
     pub extra: Vec<PlanStep>,
     /// The unpacked bundle the extra commands may read.
     pub bundle: Option<PathBuf>,
+    /// The most the build may write to its scratch directory, in bytes of
+    /// disk. Set for a Rust build only; the `process` backend measures it
+    /// (`builds.rust.disk`), and the helper's `watch-disk` does on `systemd`.
+    pub disk_limit: Option<u64>,
 }
 
 /// Gives a planned environment the extra build steps of a plan.
@@ -392,6 +396,74 @@ pub enum BuildOutcome {
         code: Option<i32>,
     },
     TimedOut,
+    /// The build wrote more than its disk limit and was stopped.
+    DiskLimit {
+        step: usize,
+    },
+    /// The build was ended for want of memory.
+    OutOfMemory {
+        step: usize,
+    },
+}
+
+impl BuildOutcome {
+    /// A stop for disk or memory as the failure of its step with no code,
+    /// for the callers that know no more about it.
+    fn plain(self) -> Self {
+        match self {
+            BuildOutcome::DiskLimit { step } | BuildOutcome::OutOfMemory { step } => {
+                BuildOutcome::Failed { step, code: None }
+            }
+            other => other,
+        }
+    }
+}
+
+/// How often the `process` backend measures a build's scratch directory.
+static DISK_MEASURE_MS: AtomicU64 = AtomicU64::new(15_000);
+
+fn disk_interval() -> Duration {
+    Duration::from_millis(DISK_MEASURE_MS.load(Ordering::Relaxed))
+}
+
+/// The size of every file beneath `dir`, in bytes on the disk
+/// (`st_blocks * 512`), without following links and without leaving the
+/// file system. The same sum as the helper's `watch-disk` takes.
+pub(crate) fn measure_tree(dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(root) = std::fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    let device = root.dev();
+    let mut total = 0u64;
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.dev() != device {
+                continue;
+            }
+            total = total.saturating_add(meta.blocks().saturating_mul(512));
+            if meta.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+/// The scratch directory of a build: the parent of its `project/`
+/// directory, else the working directory.
+fn scratch_of(workdir: &Path) -> &Path {
+    match workdir.file_name() {
+        Some(name) if name == "project" => workdir.parent().unwrap_or(workdir),
+        _ => workdir,
+    }
 }
 
 /// Runs the commands of a build somewhere.
@@ -572,7 +644,48 @@ impl BuildRunner for LocalRunner {
             let mut guard =
                 KillGroupOnDrop::new(child.id().and_then(|pid| i32::try_from(pid).ok()));
             let left = deadline.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(left, child.wait()).await {
+            let ended = {
+                let waiting = tokio::time::timeout(left, child.wait());
+                tokio::pin!(waiting);
+                let mut ticker = tokio::time::interval(disk_interval());
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        ended = &mut waiting => break Some(ended),
+                        _ = ticker.tick(), if job.disk_limit.is_some() => {
+                            let limit = job.disk_limit.unwrap_or(u64::MAX);
+                            let scratch = scratch_of(&job.workdir).to_path_buf();
+                            let size =
+                                tokio::task::spawn_blocking(move || measure_tree(&scratch))
+                                    .await
+                                    .unwrap_or(0);
+                            if size > limit {
+                                break None;
+                            }
+                        }
+                    }
+                }
+            };
+            let Some(ended) = ended else {
+                guard.kill_now();
+                let _ = child.wait().await;
+                guard.disarm();
+                let limit = job.disk_limit.unwrap_or(0);
+                let gib = if limit.is_multiple_of(1 << 30) {
+                    (limit >> 30).to_string()
+                } else {
+                    format!("{:.1}", limit as f64 / (1u64 << 30) as f64)
+                };
+                let _ = logs::append_line(
+                    &job.log,
+                    &format!(
+                        "openseat: the build wrote more than {gib} GiB (builds.rust.disk); it \
+                         is stopped"
+                    ),
+                );
+                return Ok(BuildOutcome::DiskLimit { step: n });
+            };
+            match ended {
                 Ok(Ok(status)) => {
                     // Processes the step left behind go with it.
                     guard.kill_now();
@@ -1383,6 +1496,7 @@ impl EnvBuilder {
             timeout: self.settings.timeout,
             extra: Vec::new(),
             bundle: None,
+            disk_limit: None,
         };
 
         let forwarded = Arc::new(AtomicU64::new(0));
@@ -1405,7 +1519,7 @@ impl EnvBuilder {
             sink.line(&line.text);
         }
 
-        match outcome? {
+        match outcome?.plain() {
             BuildOutcome::Succeeded => {}
             BuildOutcome::TimedOut => {
                 return Err(Error::new(
@@ -1417,6 +1531,9 @@ impl EnvBuilder {
                         job.timeout.as_secs()
                     ),
                 ));
+            }
+            BuildOutcome::DiskLimit { .. } | BuildOutcome::OutOfMemory { .. } => {
+                unreachable!("`plain` turned them into a failure")
             }
             BuildOutcome::Failed { step, code } => {
                 let tail = log_tail(log_path, 4096);
@@ -1541,7 +1658,7 @@ impl EnvBuilder {
             sink.line(&line.text);
         }
 
-        match outcome? {
+        match outcome?.plain() {
             BuildOutcome::Succeeded => {}
             BuildOutcome::TimedOut => {
                 return Err(Error::new(
@@ -1580,6 +1697,9 @@ impl EnvBuilder {
             BuildOutcome::Failed { step, code } => {
                 let tail = log_tail(log_path, 4096);
                 return Err(classify_failure(step, code, &tail, &report));
+            }
+            BuildOutcome::DiskLimit { .. } | BuildOutcome::OutOfMemory { .. } => {
+                unreachable!("`plain` turned them into a failure")
             }
         }
         let scripts = if spec.kind == EnvKind::RRenv {
@@ -2868,6 +2988,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_local_build_past_its_disk_limit_ends_with_disk_limit() {
+        DISK_MEASURE_MS.store(50, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let log = dir.path().join("build.log");
+        std::fs::write(&log, "").unwrap();
+        let job = |limit: Option<u64>, script: &str| BuildJob {
+            build_id: BuildId::new(),
+            kind: EnvKind::PythonUvLock,
+            environment_key: "a".repeat(64),
+            interpreter: "/usr/bin/python3".into(),
+            proxy_port: 1,
+            steps: vec![BuildStep {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+            }],
+            env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            workdir: project.clone(),
+            log: log.clone(),
+            timeout: Duration::from_secs(30),
+            extra: Vec::new(),
+            bundle: None,
+            disk_limit: limit,
+        };
+        let script = "head -c 4000000 /dev/zero > big; sleep 5";
+        let started = Instant::now();
+        let outcome = LocalRunner.run(&job(Some(1 << 20), script)).await.unwrap();
+        assert_eq!(outcome, BuildOutcome::DiskLimit { step: 0 });
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Without a limit the same step runs to its end.
+        std::fs::remove_file(project.join("big")).unwrap();
+        let quick = "head -c 4000000 /dev/zero > big; sleep 0.3";
+        let outcome = LocalRunner.run(&job(None, quick)).await.unwrap();
+        assert_eq!(outcome, BuildOutcome::Succeeded);
+        assert!(measure_tree(dir.path()) >= 4_000_000);
+    }
+
+    #[tokio::test]
     async fn the_local_runner_runs_the_steps_of_the_plan_after_its_own_and_says_which_failed() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("build.log");
@@ -2891,6 +3050,7 @@ mod tests {
             timeout: Duration::from_secs(30),
             extra,
             bundle: Some(dir.path().to_path_buf()),
+            disk_limit: None,
         };
         let good = job(vec![
             step(

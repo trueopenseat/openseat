@@ -113,6 +113,15 @@ See the status and the known limitations in the [README](./README.md).
 - Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
   socket it must serve on. No running instance is replaced for it.
 
+- The helper speaks protocol version 7: a build can name the Rust
+  procedure in two units (a fetch with the build's proxy, a compile with no
+  network), and an instance or run may have no interpreter. A Hub that
+  sends version 7 to a helper of the earlier release is refused by that
+  helper. Nothing sends such a request yet.
+
+- The helper and the Hub can measure what a build writes and stop it
+  past a limit. Only Rust builds use it.
+
 ### Dashboard: the Kubernetes views
 
 - **Administration, Backends and Status show a `kubernetes` backend:** the

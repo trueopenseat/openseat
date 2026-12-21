@@ -2789,6 +2789,7 @@ mod tests {
             workdir: layout.data_dir().to_path_buf(),
             log: layout.data_dir().join("build.log"),
             timeout: Duration::from_secs(5),
+            disk_limit: None,
         }
     }
 

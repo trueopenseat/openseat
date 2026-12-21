@@ -3929,7 +3929,8 @@ mod tests {
 
     #[test]
     fn the_helper_refuses_a_selection_that_is_not_a_cargo_name() {
-        let changes: Vec<Box<dyn Fn(&mut RustStart)>> = vec![
+        type Change = Box<dyn Fn(&mut RustStart)>;
+        let changes: Vec<Change> = vec![
             Box::new(|r| r.bin = "--config=x".into()),
             Box::new(|r| r.features = vec!["a,b".into()]),
             Box::new(|r| r.profile = "test".into()),

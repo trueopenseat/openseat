@@ -1993,17 +1993,6 @@ mod tests {
             let json = serde_json::to_value(&run).unwrap();
             assert!(json.get("interpreter_path").is_some());
         }
-        let Operation::StartRun {
-            mut env_path,
-            mut interpreter_path,
-            ..
-        } = start_run(false)
-        else {
-            unreachable!()
-        };
-        env_path = None;
-        interpreter_path = None;
-        assert!(env_path.is_none() && interpreter_path.is_none());
         let mut bare = start_run(false);
         if let Operation::StartRun {
             env_path,
@@ -2038,7 +2027,8 @@ mod tests {
             }
         };
         changed(&|_| {}).unwrap();
-        let bad: Vec<(&str, Box<dyn Fn(&mut Operation)>)> = vec![
+        type Change = Box<dyn Fn(&mut Operation)>;
+        let bad: Vec<(&str, Change)> = vec![
             (
                 "toolchain",
                 Box::new(move |op| {

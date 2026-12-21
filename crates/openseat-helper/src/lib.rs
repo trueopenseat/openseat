@@ -60,3 +60,4 @@ pub mod server;
 pub mod systemd;
 pub mod unit;
 pub mod users;
+pub mod watch;
