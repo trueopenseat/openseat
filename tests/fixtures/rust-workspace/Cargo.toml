@@ -1,0 +1,6 @@
+[workspace]
+resolver = "3"
+members = ["web", "tool"]
+# `front` names axum and is not built: an optional dependency still needs
+# the registry's index to resolve, and the build here has no network.
+exclude = ["front"]

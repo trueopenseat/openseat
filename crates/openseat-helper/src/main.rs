@@ -5,6 +5,7 @@
 //! openseat-helper [--config FILE] [--socket PATH] [--hub-user NAME]
 //! openseat-helper [mounted DIRECTORY... --] launch -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- COMMAND [ARGUMENT]...
+//! openseat-helper [mounted DIRECTORY... --] watch-disk BYTES DIRECTORY... -- COMMAND [ARGUMENT]...
 //! openseat-helper [mounted DIRECTORY... --] probe-inside ROLE [KEY=VALUE]...
 //! openseat-helper restore-accounts [--config FILE] [--hub-user NAME]
 //! ```
@@ -96,7 +97,8 @@ const USAGE: &str = "usage: openseat-helper [--config FILE] [--socket PATH] [--h
      openseat-helper [mounted DIRECTORY... --] launch -- COMMAND \
      [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] relay PORT SOCKET -- \
      COMMAND [ARGUMENT]...\n       openseat-helper [mounted DIRECTORY... --] probe-inside ROLE \
-     [KEY=VALUE]...\n       openseat-helper restore-accounts [--config FILE] [--hub-user NAME]";
+     [KEY=VALUE]...\n       openseat-helper [mounted DIRECTORY... --] watch-disk BYTES DIRECTORY... -- \
+     COMMAND [ARGUMENT]...\n       openseat-helper restore-accounts [--config FILE] [--hub-user NAME]";
 
 struct Options {
     config: PathBuf,
@@ -326,6 +328,41 @@ fn launch_application(argv: &[OsString]) -> String {
     }
 }
 
+/// `watch-disk BYTES DIRECTORY... -- COMMAND [ARGUMENT]...`, the part of a
+/// Rust build's units that measures what the build writes.
+fn watch_disk_command(args: Vec<OsString>) -> u8 {
+    if let Err(why) = launch::check_user(rustix::process::getuid().as_raw()) {
+        eprintln!("openseat-helper: {why}");
+        return 126;
+    }
+    let limit = args
+        .first()
+        .and_then(|a| a.to_str())
+        .and_then(|a| a.parse::<u64>().ok());
+    let split = args.iter().position(|a| a == "--");
+    match (limit, split) {
+        (Some(limit), Some(at)) if at >= 2 && at + 1 < args.len() => {
+            let dirs: Vec<std::path::PathBuf> =
+                args[1..at].iter().map(std::path::PathBuf::from).collect();
+            let reserve = openseat_helper::watch::default_reserve(&dirs[0]);
+            openseat_helper::watch::watch_disk(
+                &dirs,
+                limit,
+                reserve,
+                openseat_helper::watch::INTERVAL,
+                &args[at + 1..],
+            )
+        }
+        _ => {
+            eprintln!(
+                "openseat-helper: `watch-disk` takes a number of bytes, directories, `--` and a \
+                 command\n{USAGE}"
+            );
+            2
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.peek().is_some_and(|a| a == mounted::COMMAND) {
@@ -337,12 +374,11 @@ fn main() -> ExitCode {
             return ExitCode::from(126);
         }
         // Only a program of a unit follows, never the serving of requests.
-        if !args
-            .peek()
-            .is_some_and(|a| a == "launch" || a == "relay" || a == "probe-inside")
-        {
+        if !args.peek().is_some_and(|a| {
+            a == "launch" || a == "relay" || a == "probe-inside" || a == "watch-disk"
+        }) {
             eprintln!(
-                "openseat-helper: `mounted` is followed by `launch`, `relay` or \
+                "openseat-helper: `mounted` is followed by `launch`, `relay`, `watch-disk` or \
                  `probe-inside`\n{USAGE}"
             );
             return ExitCode::from(2);
@@ -358,6 +394,10 @@ fn main() -> ExitCode {
         // The message goes to the instance's log file.
         eprintln!("openseat-helper: {}", launch_application(&argv));
         return ExitCode::from(126);
+    }
+    if args.peek().is_some_and(|a| a == "watch-disk") {
+        args.next();
+        return ExitCode::from(watch_disk_command(args.collect()));
     }
     if args.peek().is_some_and(|a| a == "relay") {
         args.next();

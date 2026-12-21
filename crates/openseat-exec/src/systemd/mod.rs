@@ -550,7 +550,9 @@ impl Backend for SystemdBackend {
             space_id: spec.space_id,
             bundle_path: spec.bundle_path,
             env_path: spec.env_path,
-            interpreter_path: spec.interpreter_path,
+            // An empty one is none: a program that needs no interpreter.
+            interpreter_path: (!spec.interpreter_path.as_os_str().is_empty())
+                .then_some(spec.interpreter_path),
             command: spec.command,
             workdir: spec.workdir,
             limits: spec.limits,
@@ -1160,6 +1162,7 @@ impl BuildRunner for HelperRunner {
                 proxy_port: job.proxy_port,
                 steps: job.extra.clone(),
                 bundle_path: job.bundle.clone(),
+                rust: None,
             })
             .await;
         if let Err(e) = started {
@@ -2137,7 +2140,7 @@ mod tests {
             crate::kinds::check_declarations(openseat_types::config::BackendKind::Systemd, &caps)
                 .is_ok()
         );
-        assert_eq!(Backend::kind_version(&backend), "helper protocol 6");
+        assert_eq!(Backend::kind_version(&backend), "helper protocol 7");
     }
 
     #[tokio::test]
@@ -2787,6 +2790,7 @@ mod tests {
             workdir: layout.data_dir().to_path_buf(),
             log: layout.data_dir().join("build.log"),
             timeout: Duration::from_secs(5),
+            disk_limit: None,
         }
     }
 
