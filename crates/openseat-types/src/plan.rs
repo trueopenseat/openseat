@@ -1205,6 +1205,31 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_of_a_kind_this_release_does_not_know_is_not_read() {
+        // The service and the job plan of the Rust design as the next release writes them.
+        let rust = serde_json::json!({
+            "kind": "rust_cargo",
+            "lockfile": "Cargo.lock",
+            "bin": "hello",
+            "profile": "release",
+        });
+        let prebuilt = serde_json::json!({"kind": "prebuilt_binary", "path": "dist/worker"});
+        for environment in [rust, prebuilt] {
+            let mut service = serde_json::to_value(VersionPlan::from(fastapi_plan())).unwrap();
+            service["environment"] = environment.clone();
+            let mut job = serde_json::to_value(VersionPlan::from(quarto_plan())).unwrap();
+            job["environment"] = environment;
+            for plan in [service, job] {
+                let text = plan.to_string();
+                assert!(
+                    serde_json::from_str::<VersionPlan>(&text).is_err(),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_job_plan_round_trips_and_is_told_from_a_service_plan() {
         let job = VersionPlan::from(quarto_plan());
         let json = serde_json::to_string(&job).unwrap();
