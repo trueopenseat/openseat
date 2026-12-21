@@ -56,13 +56,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter, on};
 use bytes::Bytes;
 use openseat_auth::Principal;
-use openseat_auth::access::{self as rules, SpaceAccess};
 use openseat_auth::session::CookieKind;
-use openseat_store::model::Space;
-use openseat_store::repo::{AccessRepo, SpaceRepo, StoreError, UserRepo};
-use openseat_types::api::tokens::Needed;
+use openseat_store::repo::{StoreError, UserRepo};
 use openseat_types::api::{self as types, ErrorBody, Method, Page, Route};
-use openseat_types::id::{SpaceId, SpaceName, UserId};
+use openseat_types::id::UserId;
 use openseat_types::{Error, ErrorCode};
 pub use route_table::check::Granted;
 use serde::Serialize;
@@ -319,24 +316,6 @@ impl Caller {
 
     pub fn user_id(&self) -> UserId {
         self.p.user.id
-    }
-
-    /// Whether the caller is an administrator whose credential has the
-    /// `admin` scope: what [`Caller::require_admin`] lets through.
-    pub fn is_admin(&self) -> bool {
-        self.require_admin().is_ok()
-    }
-
-    /// Only an administrator whose credential has the `admin` scope.
-    pub fn require_admin(&self) -> ApiResult<()> {
-        if rules::may_administer(&self.p.subject()) && self.p.allows(Needed::Admin, None) {
-            Ok(())
-        } else {
-            Err(forbidden(
-                "Only an administrator, with a token that has the `admin` scope, may do this. \
-                 Sign in with `openseat login --admin`.",
-            ))
-        }
     }
 }
 
@@ -608,129 +587,6 @@ pub fn page<T>(
     Ok(Page { items: rest, next })
 }
 
-/// The least role a request needs on a space.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Viewer,
-    Collaborator,
-    Owner,
-}
-
-/// Whether the caller is a collaborator or an owner of the space, as
-/// [`grant`] decides it: the dashboard's token of an administrator with no
-/// fresh sign-in has no more than the access the administrator's own account
-/// has (DB-25 (3)), so the role alone makes them no collaborator here.
-pub fn acts_as_collaborator(app: &App, p: &Principal, granted: &Granted) -> bool {
-    let subject = p.subject();
-    let subject = if p.is_dashboard()
-        && rules::may_administer(&subject)
-        && !p.has_fresh_dashboard_sign_in(app.now())
-    {
-        rules::without_admin_role(&subject)
-    } else {
-        subject
-    };
-    rules::may_deploy(&subject, &SpaceAccess::of(&granted.space, &granted.rules))
-}
-
-async fn grant(
-    app: &App,
-    p: &Principal,
-    space: Space,
-    role: Role,
-    scope: Needed,
-) -> ApiResult<Granted> {
-    let stored = app.store.list_access_rules(space.id).await?;
-    let subject = p.subject();
-    let access = SpaceAccess::of(&space, &stored);
-    // A space the caller may not even open does not exist for them.
-    if !rules::may_open(rules::Who::User(&subject), &access) {
-        return Err(not_found("space with this name"));
-    }
-    // What an administrator reaches in a space by the role alone, and by no
-    // access of their own, needs the fresh sign-in of C7 when the token is
-    // the dashboard's: reads and changes alike (DB-25 (3)).
-    if p.is_dashboard()
-        && rules::may_administer(&subject)
-        && !p.has_fresh_dashboard_sign_in(app.now())
-    {
-        let plain = rules::without_admin_role(&subject);
-        let by_own_access = rules::may_open(rules::Who::User(&plain), &access)
-            && match role {
-                Role::Viewer => true,
-                Role::Collaborator => rules::may_deploy(&plain, &access),
-                Role::Owner => rules::may_manage_access(&plain, &access),
-            };
-        if !by_own_access {
-            return Err(Error::new(
-                ErrorCode::AuthFreshSigninRequired,
-                "An administrator reaches a space that is not their own, or shared with them, \
-                 only after a sign-in within the last 15 minutes, with the password or the \
-                 provider asked again. Sign in again, and the dashboard goes on.",
-            )
-            .into());
-        }
-    }
-    let allowed = match role {
-        Role::Viewer => true,
-        Role::Collaborator => rules::may_deploy(&subject, &access),
-        Role::Owner => rules::may_manage_access(&subject, &access),
-    };
-    if !allowed {
-        let needed = if role == Role::Owner {
-            "an owner"
-        } else {
-            "a collaborator"
-        };
-        return Err(forbidden(format!(
-            "You must be {needed} of space `{}` to do this. Ask an owner of the space.",
-            space.name
-        )));
-    }
-    p.require(scope, Some(&space.name))?;
-    Ok(Granted {
-        space,
-        rules: stored,
-    })
-}
-
-/// The space with this name, if the caller has the role and the scope.
-pub async fn space_for(
-    app: &App,
-    p: &Principal,
-    name: &str,
-    role: Role,
-    scope: Needed,
-) -> ApiResult<Granted> {
-    let Ok(name) = name.parse::<SpaceName>() else {
-        return Err(not_found("space with this name"));
-    };
-    let Some(space) = app.store.space_by_name(name.as_str()).await? else {
-        return Err(not_found("space with this name"));
-    };
-    grant(app, p, space, role, scope).await
-}
-
-/// The same for a space known by its id, as a deployment or change names it.
-pub async fn space_by_id_for(
-    app: &App,
-    p: &Principal,
-    id: SpaceId,
-    role: Role,
-    scope: Needed,
-    what: &str,
-) -> ApiResult<Granted> {
-    let Some(space) = app.store.space(id).await? else {
-        return Err(not_found(what));
-    };
-    grant(app, p, space, role, scope)
-        .await
-        .map_err(|e| match e.0.code {
-            ErrorCode::RequestNotFound => not_found(what),
-            _ => e,
-        })
-}
-
 /// A user's name for display; empty for an account that was deleted.
 pub async fn user_name(app: &App, id: UserId) -> String {
     match app.store.user(id).await {
@@ -957,6 +813,7 @@ pub fn router(app: Arc<App>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openseat_auth::access as rules;
 
     /// A principal as the router authenticates one.
     fn principal(
@@ -986,7 +843,7 @@ mod tests {
     }
 
     /// The node of a pod (`GET /spaces/{name}/instances`) is shown to what
-    /// `Caller::is_admin` says is an administrator with the `admin` scope:
+    /// the route table says is an administrator with the `admin` scope:
     /// an owner (no), an administrator's token without the scope (no), with
     /// it (yes), a dashboard token of an administrator with a fresh sign-in
     /// (yes), one with a stale sign-in or none (no, and nothing is refused),
@@ -995,8 +852,12 @@ mod tests {
     fn the_node_of_a_pod_is_for_an_administrator_with_the_scope_or_a_fresh_dashboard_sign_in() {
         use openseat_store::model::ServerRole::{Admin, Publisher};
         use openseat_types::api::tokens::TokenScope::{Admin as AdminScope, Read};
-        let shows =
-            |p: &Principal| rules::may_administer(&p.subject()) && p.allows(Needed::Admin, None);
+        let shows = |p: &Principal| {
+            rules::may_administer(&p.subject())
+                && openseat_types::permissions::ScopeGrant::of_scopes(p.scopes.as_deref())
+                    .covers(None)
+                    .contains(openseat_types::permissions::Perm::ServerStatusRead)
+        };
         let now = 10_000_000_000;
         assert!(!shows(&principal(Publisher, Some(vec![Read]), None)));
         assert!(!shows(&principal(Admin, Some(vec![Read]), None)));

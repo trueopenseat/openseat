@@ -895,8 +895,8 @@ Decisions DB-17 to DB-24, design `dashboard.md` §4 and §8. Not yet read by a
 second person. The document that says what the token is and does:
 [dashboard-token.md](./dashboard-token.md).
 
-*   **What the token can reach.** One table, `api/dashboard_table.rs`, lists
-    every route of the API with a rule: open, read, administrator's read,
+*   **What the token can reach.** One table, the route table in `api/route_table.rs`, lists
+    every route of the API; its dashboard column gives a rule: open, read, administrator's read,
     allowed (with the one scope it takes) or refused. `Caller` looks the
     request up (method and the path template the router matched) before a
     handler runs, and gives the request the scopes of its rule alone. A
@@ -1120,8 +1120,8 @@ session approved), and leaves every API and Connect token.
 
 ## Reviews (dashboard, piece D3a3, 2026-12-10)
 
-The dashboard's token cannot change a setting or a secret (the table of
-`dashboard_table.rs`). A review lets a person agree to such a change in a
+The dashboard's token cannot change a setting or a secret (the dashboard column of the
+route table, `route_table.rs`). A review lets a person agree to such a change in a
 page the dashboard does not write; the Hub then makes it as the person.
 
 *   **Who prepares.** Only the dashboard's token, and only for a space

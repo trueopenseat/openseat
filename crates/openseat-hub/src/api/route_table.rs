@@ -108,7 +108,7 @@ macro_rules! row {
 
 /// The one route whose read shows an administrator more, and so gives the
 /// `admin` scope to an administrator with a fresh sign-in: the node of a
-/// pod. Kept from `dashboard_table.rs` (`ReadAsAdmin`) until AC4
+/// pod. Kept from the old dashboard table (`ReadAsAdmin`) until AC4
 /// generalises the fresh sign-in (§3).
 pub const READ_AS_ADMIN: [Route; 1] = [types::instances::LIST];
 
@@ -785,42 +785,11 @@ mod tests {
 
     /// The files of `src/api/` whose handlers check through the table
     /// only. Each task that moves a group of files adds them here.
-    const MOVED: &[&str] = &[
-        "users.rs",
-        "groups.rs",
-        "identities.rs",
-        "nodes.rs",
-        "rebuilds.rs",
-        "backends.rs",
-        "images.rs",
-        "admin.rs",
-        "tokens.rs",
-        "integrations.rs",
-        "interpreters.rs",
-        "content_types.rs",
-        "operator_types.rs",
-        "attachments.rs",
-        "bundles.rs",
-        "foreign_bundles.rs",
-        "deployments.rs",
-        "versions.rs",
-        "changes.rs",
-        "sources.rs",
-        "instances.rs",
-        "runs.rs",
-        "logs.rs",
-        "variants.rs",
-        "follow.rs",
-        "spaces.rs",
-        "schedules.rs",
-        "secrets.rs",
-        "access.rs",
-        "addresses.rs",
-        "notify.rs",
-        "mail.rs",
-    ];
+    /// The files that may name the old checks: the table, its decision, the
+    /// old dashboard table that the test compares with, and the oracle.
+    const MAY_NAME_THEM: &[&str] = &["route_table.rs", "oracle.rs"];
 
-    /// What a handler of a moved file may not say: the checks by hand that
+    /// What a handler may not say: the checks by hand that
     /// the table replaced.
     const BY_HAND: &[&str] = &[
         "Role::Viewer",
@@ -858,11 +827,30 @@ mod tests {
     }
 
     #[test]
-    fn the_moved_files_check_through_the_table_only() {
+    fn no_file_of_the_api_but_the_table_checks_by_hand() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+        let mut files = Vec::new();
+        let mut dirs = vec![dir.clone()];
+        while let Some(at) = dirs.pop() {
+            for entry in std::fs::read_dir(&at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|n| n != "route_table") {
+                        dirs.push(path);
+                    }
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        assert!(files.len() > 40, "the files of the API were not found");
         let mut found = Vec::new();
-        for file in MOVED {
-            let text = std::fs::read_to_string(dir.join(file))
+        for path in files {
+            let file = path.strip_prefix(&dir).unwrap().display().to_string();
+            if MAY_NAME_THEM.contains(&file.as_str()) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
             for pattern in BY_HAND {
                 for line in lines_with(&text, pattern) {
@@ -872,7 +860,7 @@ mod tests {
         }
         assert!(
             found.is_empty(),
-            "checks by hand in files that check through the route table: {found:#?}"
+            "checks by hand outside the route table: {found:#?}"
         );
     }
 }

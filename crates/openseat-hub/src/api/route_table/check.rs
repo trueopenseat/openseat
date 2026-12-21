@@ -225,7 +225,6 @@ impl RowMark {
         self.checked.store(true, Ordering::SeqCst);
     }
 
-    #[cfg(test)]
     pub(crate) fn is_checked(&self) -> bool {
         self.checked.load(Ordering::SeqCst)
     }
@@ -258,8 +257,27 @@ pub async fn layer(
         return unchecked("This route has no row in the route table, so it is refused.")
             .into_response();
     };
-    request.extensions_mut().insert(RowMark::new(row));
-    next.run(request).await
+    let mark = RowMark::new(row);
+    request.extensions_mut().insert(mark.clone());
+    let answer = next.run(request).await;
+    // Fail closed: a route that needs something and answered with success
+    // without any check of its row made is a fault of the Hub, and what it
+    // answered is withheld.
+    let needs_a_check = !matches!(row.need, Need::Open | Need::DashboardOnly);
+    if needs_a_check
+        && !answer.status().is_client_error()
+        && !answer.status().is_server_error()
+        && !mark.is_checked()
+    {
+        tracing::error!(
+            "access.unchecked: {method} {template} answered without the check of its row"
+        );
+        return unchecked(
+            "The Hub answered this route without checking its caller, so the answer was withheld.",
+        )
+        .into_response();
+    }
+    answer
 }
 
 /// The scopes a token of the `dashboard` form has at a route: what its row
@@ -876,5 +894,29 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(code.as_deref(), Some("access.unchecked"));
         assert!(!ran.load(Ordering::SeqCst), "the handler ran");
+    }
+
+    /// A router with the real table whose one route answers without any
+    /// check, or with the mark of one.
+    fn space_router(marks: bool) -> Router {
+        let handler = move |axum::Extension(mark): axum::Extension<RowMark>| async move {
+            if marks {
+                mark.mark();
+            }
+            "answered"
+        };
+        Router::new()
+            .route("/api/v1/spaces/{name}", get(handler))
+            .route_layer(axum::middleware::from_fn_with_state(table(), layer))
+    }
+
+    #[tokio::test]
+    async fn a_handler_of_a_space_row_that_skips_its_check_answers_500() {
+        let (status, code) = answer(&space_router(false), "/api/v1/spaces/x").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(code.as_deref(), Some("access.unchecked"));
+        // The same handler, once it has made the check of its row.
+        let (status, _) = answer(&space_router(true), "/api/v1/spaces/x").await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

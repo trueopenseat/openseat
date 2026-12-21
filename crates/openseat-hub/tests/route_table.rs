@@ -636,6 +636,9 @@ const SPACE_WRITE_ROUTES: &[Route] = &[
     mail::TEST,
 ];
 
+/// The events of the Hub are the server's.
+const HUB_ROUTES: &[Route] = &[logs::HUB_EVENTS];
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_row_of_a_spaces_deployments_runs_and_logs_refuses_a_credential_without_its_need() {
     let n = narrow().await;
@@ -644,7 +647,7 @@ async fn every_row_of_a_spaces_deployments_runs_and_logs_refuses_a_credential_wi
     // nothing there; the events of the Hub are the server's.
     all_refuse(&n, &n.olga_other, SPACE_READ_ROUTES).await;
     all_refuse(&n, &n.olga_other, SPACE_WRITE_ROUTES).await;
-    all_refuse(&n, &n.olga_other, &[logs::HUB_EVENTS]).await;
+    all_refuse(&n, &n.olga_other, HUB_ROUTES).await;
     // A token that may only read changes nothing, and ends no run of a
     // deployment.
     all_refuse(&n, &n.admin_read, SPACE_WRITE_ROUTES).await;
@@ -662,4 +665,54 @@ async fn every_row_of_a_spaces_deployments_runs_and_logs_refuses_a_credential_wi
         assert_eq!(answer.status, StatusCode::FORBIDDEN, "{path}");
     }
     assert_eq!(snapshot(&n.fixture).await, before);
+}
+
+#[test]
+fn every_space_row_is_in_one_refusal_test() {
+    use openseat_hub::api::route_table::{Need, table};
+    let groups: [&[Route]; 7] = [
+        SERVER_ROUTES,
+        SERVER_ACCOUNT_ROUTES,
+        ACCOUNT_SERVER_ROUTES,
+        ACCOUNT_PERSON_ROUTES,
+        SPACE_READ_ROUTES,
+        SPACE_WRITE_ROUTES,
+        HUB_ROUTES,
+    ];
+    let listed: Vec<&Route> = groups.iter().flat_map(|g| g.iter()).collect();
+    for (at, route) in listed.iter().enumerate() {
+        assert!(
+            !listed[at + 1..].contains(route),
+            "{} {} is in two lists",
+            route.method,
+            route.path
+        );
+    }
+    let mut missing = Vec::new();
+    for row in table() {
+        let needs_a_test = !row.cases.is_empty()
+            || matches!(
+                row.need,
+                Need::Server(_)
+                    | Need::Account(_)
+                    | Need::Space(_)
+                    | Need::OwnerPerson { .. }
+                    | Need::OwnerOrServer { .. }
+            );
+        if needs_a_test && !listed.contains(&&row.route) {
+            missing.push(format!("{} {}", row.route.method, row.route.path));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "rows no refusal test covers: {missing:#?}"
+    );
+    for route in &listed {
+        assert!(
+            table().iter().any(|r| r.route == **route),
+            "{} {} has no row",
+            route.method,
+            route.path
+        );
+    }
 }

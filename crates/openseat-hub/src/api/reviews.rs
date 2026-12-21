@@ -18,9 +18,7 @@
 //! Every other change has no words and so no review: the token gets
 //! `auth.review_required` as before.
 
-use super::{
-    ApiResult, Caller, Ctx, HostTransport, IfMatch, Json, Role, created, invalid, ok, space_for,
-};
+use super::{ApiResult, Caller, Ctx, HostTransport, IfMatch, Json, created, invalid, ok};
 use crate::safeguards::Asked;
 use crate::state::App;
 use axum::extract::{Path, State};
@@ -52,10 +50,10 @@ use openseat_types::api::schedules::SetSchedule;
 use openseat_types::api::secrets::PutSecret;
 use openseat_types::api::sources::SetSource;
 use openseat_types::api::spaces::UpdateSpace;
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::{self as types, Route};
 use openseat_types::api::{PrincipalKind, ServerRole};
 use openseat_types::id::SpaceName;
+use openseat_types::permissions::Perm;
 use openseat_types::project::Visibility;
 use openseat_types::schedule::Missed;
 use openseat_types::settings::{
@@ -1421,18 +1419,12 @@ pub async fn create(
                 | ReviewChange::NotifyClear {}
         )
     });
-    let granted = space_for(
-        &app,
-        &caller.p,
-        space_name.as_str(),
-        if owner_only {
-            Role::Owner
-        } else {
-            Role::Collaborator
-        },
-        Needed::Deploy,
-    )
-    .await?;
+    let perm = if owner_only {
+        Perm::SpaceAccessManage
+    } else {
+        Perm::SpaceDeploy
+    };
+    let granted = caller.space_with(&app, space_name.as_str(), perm).await?;
     let space = granted.space;
     if body
         .changes
@@ -1851,14 +1843,9 @@ pub async fn create(
     }
     stored.extend(rollback);
     if stored.iter().any(needs_owner) {
-        space_for(
-            &app,
-            &caller.p,
-            space_name.as_str(),
-            Role::Owner,
-            Needed::Deploy,
-        )
-        .await?;
+        caller
+            .space_with(&app, space_name.as_str(), Perm::SpaceAccessManage)
+            .await?;
     }
     // A strong review is agreed to with a proof: an account that cannot
     // give one is told so now, with the command that makes the change

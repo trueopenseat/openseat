@@ -6,7 +6,6 @@
 //! today's access. The rows are the contract that the route table of a later
 //! piece must keep; it compares its own table with them.
 
-use super::Role;
 use super::route_scan::{mounted, normal};
 use openseat_auth::access::Who;
 use openseat_auth::oracle::{grid, kept, reference};
@@ -15,6 +14,15 @@ use openseat_types::api::{self as types, Route};
 use openseat_types::id::SpaceName;
 use openseat_types::permissions::{Perm, PermSet, ScopeGrant};
 use std::collections::BTreeSet;
+
+/// The least role a request needed on a space, in the checks this file
+/// states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Role {
+    Viewer,
+    Collaborator,
+    Owner,
+}
 
 /// What a handler checks today.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
