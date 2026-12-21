@@ -1137,7 +1137,8 @@ fn a_tag_deploys_and_a_deploy_is_never_cancelled() {
     let deploy = text.split("\n  deploy:").nth(1).unwrap();
     let deploy = deploy.split("\n  external:").next().unwrap();
     assert!(!deploy.contains("ref_type"), "a tag must deploy");
-    assert!(deploy.contains("needs: assemble"));
+    assert!(deploy.contains("needs: [assemble, a11y]"));
+    assert!(deploy.contains("needs.a11y.result != 'failure'"));
     assert!(deploy.contains("cancel-in-progress: false"));
     // No concurrency before `jobs:`: it would cancel a running deploy.
     let head = text.split("\njobs:").next().unwrap();
@@ -1351,5 +1352,46 @@ mod versions {
         let back = plan_from_json(&plan_json(&v)).unwrap();
         assert_eq!(back, v);
         assert!(plan_from_json("{}").is_err());
+    }
+}
+
+#[test]
+fn the_accessibility_job_blocks_a_tag_and_reports_on_main() {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/site.yml"),
+    )
+    .unwrap();
+    let job = text.split("\n  a11y:").nth(1).unwrap();
+    let job = job.split("\n  deploy:").next().unwrap();
+    assert!(job.contains("continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}"));
+    assert!(job.contains("needs: [versions, build]"));
+    // One artifact by name is unpacked into `path` itself.
+    assert!(job.contains("name: site-dev"));
+    // `tee` must not hide a failure.
+    assert!(job.contains("shell: bash"));
+    assert!(job.contains("checks/a11y.mjs"));
+    assert!(job.contains("playwright@1.63.0"));
+    // The 404 page is a file of the site; a path nobody serves is a failure of the check.
+    assert!(job.contains("dev/404.html") && !job.contains("no-such-page"));
+    // No write permission.
+    assert!(!job.contains("write"));
+}
+
+#[test]
+fn the_landing_page_has_three_entry_points_with_a_sentence_each() {
+    let config: toml::Table =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../site/config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+    let entries = config["extra"]["entry_points"].as_array().unwrap();
+    let titles: Vec<&str> = entries
+        .iter()
+        .map(|e| e["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["Install", "Content types", "Troubleshooting"]);
+    for e in entries {
+        assert!(e["path"].as_str().unwrap().starts_with("@/"));
+        assert!(e["text"].as_str().unwrap().ends_with('.'));
     }
 }
