@@ -325,7 +325,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
       }
       break;
     case "logs":
-      logsTab(mine, body, name);
+      await logsTab(mine, body, name, id);
       break;
     case "runs":
       if (id === null) {
@@ -400,12 +400,14 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       rows.length === 0
         ? null
         : table(
-            ["Version", "State", "Slots in use", "Started"],
+            ["Instance", "Version", "State", "Slots in use", "Started", "Log"],
             rows.map((i) => [
+              h("span", { title: i.id }, shortId(i.id)),
               String(i.version),
               stateMark(i.state),
               String(i.slots_in_use) + " of " + String(i.slots),
               when(i.started_at),
+              link(route("spaces", name, "logs", i.id), "Log", h("span", { class: "visually-hidden" }, " of instance " + shortId(i.id))),
             ]),
           ),
       podsTable(rows),
@@ -664,11 +666,31 @@ function lineText(text: string): string {
 
 // ---- logs ------------------------------------------------------------------
 
-function logsTab(mine: number, body: HTMLElement, name: string): void {
+// The first characters of an instance's id: enough to tell the running
+// processes of a space apart. The full id is kept in a `title`.
+function shortId(id: string): string {
+  return visible(id.slice(0, 8));
+}
+
+// The instances of a space, for the chooser; `null` if they cannot be read.
+async function instancesOf(name: string): Promise<InstanceRow[] | null> {
+  try {
+    return itemsOf(await call<Page<InstanceRow> | InstanceRow[]>("/api/v1/spaces/" + encodeURIComponent(name) + "/instances"));
+  } catch {
+    return null;
+  }
+}
+
+// The log of a space: the lines of all its instances, each with the short id
+// of the instance that wrote it, or, when the address names an instance
+// (`#/spaces/name/logs/<instance id>`), that instance's lines alone.
+async function logsTab(mine: number, body: HTMLElement, name: string, instance: string | null): Promise<void> {
+  mount(body, h("h2", null, "Logs"), h("p", { "aria-busy": "true" }, "Loading."));
+  const rows = await instancesOf(name);
   if (stale(mine)) {
     return;
   }
-  const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Instance log" });
+  const log = h("pre", { class: "log", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
   const note = h("p", { "aria-live": "polite" }, "Connecting.");
   const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
   const empty = h("p", null, "Nothing to show.");
@@ -683,9 +705,27 @@ function logsTab(mine: number, body: HTMLElement, name: string): void {
   const stop = on(h("button", { type: "button" }, "Stop following"), {
     click: () => controller.abort(),
   });
+  const choice = (id: string | null, text: string): HTMLElement =>
+    h(
+      "li",
+      null,
+      h("a", { href: id === null ? route("spaces", name, "logs") : route("spaces", name, "logs", id), "aria-current": id === instance ? "true" : false, title: id ?? false }, text),
+    );
+  const options = (rows ?? []).map((i) =>
+    choice(i.id, shortId(i.id) + " \u00b7 version " + String(i.version) + " \u00b7 " + words(i.state)),
+  );
+  if (instance !== null && !(rows ?? []).some((i) => i.id === instance)) {
+    options.push(choice(instance, shortId(instance)));
+  }
+  const chooser = h(
+    "nav",
+    { "aria-label": "Instance to read the log of" },
+    h("ul", null, choice(null, "All instances"), ...options),
+  );
   mount(
     body,
     h("h2", null, "Logs"),
+    chooser,
     h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop),
     note,
     empty,
@@ -694,8 +734,9 @@ function logsTab(mine: number, body: HTMLElement, name: string): void {
   const run = async (): Promise<void> => {
     try {
       mount(note, "Following. The newest " + String(MAX_LINES) + " lines are kept.");
+      const wanted = instance === null ? "" : "&instance=" + encodeURIComponent(instance);
       await follow(
-        "/api/v1/spaces/" + encodeURIComponent(name) + "/logs?follow=true&limit=200",
+        "/api/v1/spaces/" + encodeURIComponent(name) + "/logs?follow=true&limit=200" + wanted,
         controller.signal,
         (frame) => {
           if (frame.event !== "line") {
@@ -707,12 +748,23 @@ function logsTab(mine: number, body: HTMLElement, name: string): void {
           } catch {
             return;
           }
-          lines.push(when(data.at) + " " + words(data.stream) + " " + lineText(data.text));
+          const prefix = instance === null ? shortId(String(data.instance)) + " " : "";
+          lines.push(prefix + when(data.at) + " " + words(data.stream) + " " + lineText(data.text));
         },
       );
-      mount(note, "The stream ended.");
+      if (instance === null) {
+        mount(note, "The stream ended.");
+        return;
+      }
+      const now = await instancesOf(name);
+      const gone = now !== null && !now.some((i) => i.id === instance && !["exited", "crashed", "lost"].includes(i.state));
+      mount(note, gone ? "This instance has ended." : "The stream ended.");
     } catch (e) {
-      mount(note, controller.signal.aborted ? "Stopped following." : failureText(e));
+      if (controller.signal.aborted) {
+        mount(note, "Stopped following.");
+      } else {
+        mount(note, failureText(e), " ", link(route("spaces", name, "logs"), "All instances"));
+      }
     }
   };
   void run();
