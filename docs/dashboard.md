@@ -29,6 +29,22 @@ parameters are shown to collaborators and owners), and not its Schedule, which
 only collaborators and owners read; where the API refuses a part all the same, the part shows the
 refusal's message.
 
+### Logs
+
+The Logs part follows the log of the space. It opens on **All instances**,
+the merged log, where each line begins with the first eight characters of the
+id of the instance that wrote it. The list above the log names each running
+instance as its short id, its version and its state; choosing one opens
+the log of that instance alone, with no prefix. The address of the screen
+holds the choice (`#/spaces/<name>/logs/<instance id>`), so the log of one
+instance can be linked and bookmarked. The Instances table of the Status part
+shows the short id of each instance (the whole id is its tooltip) and a
+**Log** link to its log. If the address names an instance the Hub does not
+know, or one that has ended, the Hub's answer is shown with a link back to
+All instances. When the followed instance ends, the note under the list says
+"This instance has ended." The log of an instance that has already ended is
+not shown.
+
 ### Runs
 
 For a script or a document; a service has no such part. Viewers read it too:
