@@ -430,7 +430,8 @@ enum Token {
 /// kind, the length of its opener and closer, and its total length. Only
 /// what Zola reads as a shortcode counts: a name, `(`, then either nothing or
 /// keyword arguments (`key=value`), then `)`. A call with positional
-/// arguments, such as `{{ hashFiles('x') }}`, is plain text to Zola.
+/// arguments, such as `{{ hashFiles('x') }}`, or a value that is not a
+/// literal, such as `{{ f(a=x.y) }}`, is plain text to Zola.
 fn shortcode_at(here: &str) -> Option<(Token, usize)> {
     let (close, inline) = match here.as_bytes().get(1)? {
         b'{' => ("}}", true),
@@ -454,18 +455,76 @@ fn shortcode_at(here: &str) -> Option<(Token, usize)> {
     }
     let args = t[name_len..].trim_start().strip_prefix('(')?;
     let args = args.trim_end().strip_suffix(')')?.trim();
-    if !args.is_empty() {
-        // The first argument is `key=value`, not `==`.
-        let key_len = args
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(args.len());
-        let rest = args[key_len..].trim_start();
-        if key_len == 0 || !rest.starts_with('=') || rest.starts_with("==") {
-            return None;
-        }
+    if !literal_args(args) {
+        return None;
     }
     let kind = if inline { Token::Inline } else { Token::Open };
     Some((kind, total))
+}
+
+/// Whether `args` is a list of `key=value` with a literal value: a string,
+/// a number, a boolean or a list of literals. Anything else (`a=x.y`, a bare
+/// word) is not a shortcode call to Zola.
+fn literal_args(args: &str) -> bool {
+    let mut rest = args.trim();
+    while !rest.is_empty() {
+        let key_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let after = rest[key_len..].trim_start();
+        if key_len == 0 || !after.starts_with('=') || after.starts_with("==") {
+            return false;
+        }
+        let value = after[1..].trim_start();
+        let Some(n) = literal(value) else {
+            return false;
+        };
+        rest = value[n..].trim_start();
+        match rest.strip_prefix(',') {
+            Some(r) => rest = r.trim_start(),
+            None => return rest.is_empty(),
+        }
+    }
+    true
+}
+
+/// The length of the literal at the start of `s`: a quoted string, a
+/// boolean, a number, or a list of literals.
+fn literal(s: &str) -> Option<usize> {
+    let first = s.chars().next()?;
+    match first {
+        '"' | '\'' | '`' => Some(1 + s[1..].find(first)? + 1),
+        '[' => {
+            let mut at = 1;
+            loop {
+                let rest = s[at..].trim_start();
+                at = s.len() - rest.len();
+                if rest.starts_with(']') {
+                    return Some(at + 1);
+                }
+                at += literal(rest)?;
+                let rest = s[at..].trim_start();
+                at = s.len() - rest.len();
+                if rest.starts_with(',') {
+                    at += 1;
+                } else if !rest.starts_with(']') {
+                    return None;
+                }
+            }
+        }
+        _ => {
+            let end = s
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '+')))
+                .unwrap_or(s.len());
+            let word = &s[..end];
+            let number = word.strip_prefix('-').unwrap_or(word);
+            let is_number = number.starts_with(|c: char| c.is_ascii_digit())
+                && number
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '-' | '+'));
+            (word == "true" || word == "false" || is_number).then_some(end)
+        }
+    }
 }
 
 /// A `{{ name(...) }}` or `{% name(...) %}` in a document would be run by

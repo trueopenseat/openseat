@@ -1,0 +1,37 @@
+# The documentation site of the Hub. The theme is the submodule below
+# site/themes/site-theme. `cargo xtask site` writes site/content and
+# site/data; the build gives the real base_url on its command line.
+base_url = "https://docs.example.test/dev/"
+title = "OpenSeat"
+description = "Documentation of True Open Seat Hub."
+theme = "site-theme"
+default_language = "en"
+build_search_index = false
+generate_feeds = false
+compile_sass = false
+
+[link_checker]
+internal_level = "error"
+
+[markdown]
+smart_punctuation = false
+
+[markdown.highlighting]
+style = "class"
+theme = "github-light"
+
+[extra]
+product = "True Open Seat Hub"
+product_label = "Hub docs"
+pronunciation = "/əu.pən'si:t/"
+pronunciation_label = "pronounced open seat"
+repository = "https://github.com/trueopenseat/openseat"
+licence = "Apache-2.0"
+owner = "trueseat"
+footer_links = [
+  { title = "Changelog", url = "https://github.com/trueopenseat/openseat/blob/main/CHANGELOG.md" },
+  { title = "Security", url = "https://github.com/trueopenseat/openseat/blob/main/SECURITY.md" },
+]
+products = [
+  { name = "True Open Seat Hub", url = "https://github.com/trueopenseat/openseat" },
+]

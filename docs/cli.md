@@ -575,7 +575,7 @@ Your own tokens.
 | --- | --- |
 | `tokens list` | List your tokens. |
 | `tokens create --label <LABEL> --scope <SCOPE>` | Create a token. Its value is printed once. |
-| `tokens create --connect --label <LABEL> [--expires <TIME>] [--space <NAME>]` | Create a token for Posit Connect's clients ([from-connect.md](./from-connect.md#publishing-with-connect-s-clients)). Its value is printed once. |
+| `tokens create --connect --label <LABEL> [--expires <TIME>] [--space <NAME>]` | Create a token for Posit Connect's clients ([from-connect.md](./from-connect.md#publishing-with-connects-clients)). Its value is printed once. |
 | `tokens revoke <ID>` | Revoke a token by its id. |
 
 `--scope` is `read`, `deploy`, `deploy:<space>`, `run` or `run:<space>`, and

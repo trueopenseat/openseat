@@ -1,0 +1,85 @@
+# Which documents are on the site, in which section and in which order.
+# Every file of docs/ must be placed here; the gatherer fails on one that is not.
+
+[[section]]
+id = "start"
+title = "Get started"
+pages = [
+  { doc = "docs/install.md", nav_title = "Install" },
+  { doc = "docs/from-connect.md", nav_title = "Coming from Posit Connect" },
+  { doc = "docs/platforms.md", nav_title = "Platforms" },
+  { readme = "Known limitations" },
+]
+
+[[section]]
+id = "publish"
+title = "Publish"
+pages = [
+  { doc = "docs/content-types.md", nav_title = "Content types" },
+  { doc = "docs/jobs.md", nav_title = "Jobs: scripts and documents" },
+  { doc = "docs/schedules.md", nav_title = "Schedules" },
+  { doc = "docs/reports.md", nav_title = "Reports with variants" },
+  { doc = "docs/deploy-from-git.md", nav_title = "Deploying from Git" },
+  { doc = "docs/hub-socket.md", nav_title = "The Hub socket" },
+  { doc = "docs/notifications.md", nav_title = "Notifications" },
+]
+
+[[section]]
+id = "browser"
+title = "In the browser"
+pages = [
+  { doc = "docs/spaces-list.md", nav_title = "The list of spaces" },
+  { doc = "docs/account-pages.md", nav_title = "Account pages" },
+  { doc = "docs/dashboard.md", nav_title = "The dashboard" },
+  { doc = "docs/dashboard-token.md", nav_title = "The dashboard's token" },
+  { doc = "docs/reviews.md", nav_title = "Reviews" },
+]
+
+[[section]]
+id = "operate"
+title = "Operate"
+pages = [
+  { doc = "docs/sign-in.md", nav_title = "Sign-in through a provider" },
+  { doc = "docs/integrations.md", nav_title = "Integrations" },
+  { doc = "docs/mail.md", nav_title = "Mail" },
+  { doc = "docs/addresses.md", nav_title = "Addresses and the host mode", aliases = ["docs/host-mode.md"] },
+  { doc = "docs/custom-domains.md", nav_title = "Custom domains" },
+  { doc = "docs/upgrade.md", nav_title = "Upgrading, backup and restore" },
+  { doc = "docs/postgres.md", nav_title = "PostgreSQL" },
+  { doc = "docs/cluster.md", nav_title = "Nodes and members" },
+  { doc = "docs/podman.md", nav_title = "Podman" },
+  { doc = "docs/kubernetes.md", nav_title = "Kubernetes" },
+  { doc = "docs/content-type-authoring.md", nav_title = "Operator content types" },
+]
+
+[[section]]
+id = "reference"
+title = "Reference"
+pages = [
+  { doc = "docs/cli.md", nav_title = "Commands" },
+  { doc = "docs/project-file.md", nav_title = "Project file" },
+  { doc = "docs/configuration.md", nav_title = "hub.toml" },
+  { special = "hub-toml" },
+  { doc = "docs/reference/http-routes.md", nav_title = "HTTP routes" },
+  { doc = "docs/reference/error-codes.md", nav_title = "Error codes" },
+  { doc = "docs/troubleshooting.md", nav_title = "Troubleshooting" },
+]
+
+[[section]]
+id = "project"
+title = "Project"
+pages = [
+  { special = "changelog" },
+  { special = "security" },
+  { doc = "docs/security-review.md", nav_title = "Security review" },
+  { doc = "docs/performance.md", nav_title = "Performance" },
+  { readme = "Building and testing" },
+  { readme = "The crates" },
+  { readme = "The dependency rule" },
+  { doc = "docs/dashboard-build.md", nav_title = "Building the dashboard" },
+]
+
+# Placed, and not published yet.
+[[held]]
+doc = "docs/reference/permissions.md"
+until = "roles AC4: the catalogue is enforced"

@@ -70,6 +70,10 @@ See the status and the known limitations in the [README](./README.md).
   a server role a group may hold. Nothing uses them yet: every account
   and every token has the access it had. `db copy` and the backup carry
   them.
+- The documents can be built into a website with `cargo xtask site` and
+  Zola. Every document is placed in `site/nav.toml`, and a link to a
+  missing page or heading fails the build. Six links whose headings had
+  changed now point to them again.
 
 ### Dashboard: the Kubernetes views
 
@@ -226,7 +230,7 @@ See the status and the known limitations in the [README](./README.md).
   copy refused, the fence's refusals of a create and a claim, and the
   stand-down, and `chart-tests.sh` passed in full once the fixture pods of
   its fence cases fitted Pod Security `restricted`
-  ([the run](./docs/kubernetes.md#what-a-cluster-run-of-several-hubs-outside-showed-piece-6-4-j)).
+  ([the run](./docs/kubernetes.md#what-a-cluster-run-of-several-hubs-outside-showed-piece-64-j)).
   Not done: a second host, a physical restore, a lease lost on a real
   network; the floor is clock-based, so a host
   whose clock is far ahead stands the others down. A physical restore
@@ -2048,7 +2052,7 @@ refuses its own open at the limit; the launcher socket refuses `env` and
 - The settings of a space keep, when the Hub writes them again, the fields
   that a newer release wrote and this one does not know, at every depth.
   Requests, the project file and the configuration stay strict. See
-  [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-5e2).
+  [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
 - `openseat-hub check --upgrade` says in advance whether the binary could
   join the cluster, whether the database holds migrations it does not know
   or that are too new, and which migrations a start would apply.
