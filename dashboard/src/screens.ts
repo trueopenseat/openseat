@@ -758,7 +758,7 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
       }
       const now = await instancesOf(name);
       const gone = now !== null && !now.some((i) => i.id === instance && !["exited", "crashed", "lost"].includes(i.state));
-      mount(note, gone || now === null ? "This instance has ended." : "The stream ended.");
+      mount(note, gone ? "This instance has ended." : "The stream ended.");
     } catch (e) {
       if (controller.signal.aborted) {
         mount(note, "Stopped following.");
