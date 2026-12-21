@@ -627,6 +627,42 @@ mod tests {
     }
 
     #[test]
+    fn the_permission_sets_in_use_are_the_reference_sets() {
+        for case in grid::cases() {
+            let (s, a) = (&case.subject, case.space.access());
+            assert_eq!(
+                access::space_permissions(s, &a),
+                reference::space_permissions(s, &a),
+                "{}",
+                case.label
+            );
+            assert_eq!(
+                access::server_permissions(s),
+                reference::server_permissions(s.role),
+                "{}",
+                case.label
+            );
+        }
+        for role in [
+            ServerRole::Viewer,
+            ServerRole::Publisher,
+            ServerRole::Admin,
+            ServerRole::Unknown,
+        ] {
+            let s = access::Subject {
+                user_id: UserId::new(),
+                role,
+                groups: vec![],
+            };
+            assert_eq!(
+                access::server_permissions(&s),
+                reference::server_permissions(role),
+                "{role:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_mail_lists_name_whom_the_old_rule_names() {
         for case in grid::cases() {
             let s = &case.subject;
