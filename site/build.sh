@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Builds and checks the site of one version, as the workflow does.
+#
+#   SITE_TOOLS=<dir with zola and lychee> SITE_BASE_URL=<address> \
+#     site/build.sh <version> <out>
+#
+# The pages of the version are written to <out>/<version>. `SITE_BASE_URL`
+# is the site's address, with or without a final slash.
+set -euo pipefail
+
+version="${1:?usage: site/build.sh <version> <out>}"
+out="${2:?usage: site/build.sh <version> <out>}"
+: "${SITE_TOOLS:?SITE_TOOLS must name the directory that holds zola and lychee}"
+
+mkdir -p "$out"
+out="$(cd "$out" && pwd)"
+SITE_TOOLS="$(cd "$SITE_TOOLS" && pwd)"
+cd "$(dirname "$0")/.."
+
+if [ ! -e site/themes/site-theme/theme.toml ]; then
+  echo "site/themes/site-theme is empty. Run: git submodule update --init site/themes/site-theme" >&2
+  exit 1
+fi
+
+# The address first, so that a bad one stops the build before any work.
+urls="$(cargo xtask site-urls "$version")"
+eval "$urls"
+
+cargo xtask site --version "$version" --site-root "$ROOT"
+
+"$SITE_TOOLS/zola" --root site build --base-url "$BASE" --output-dir "$out/$version" --force
+
+# Offline check of every link and fragment: an address of this version is
+# read from the built files; an address of another version is skipped.
+"$SITE_TOOLS/lychee" --offline --no-progress --include-fragments \
+  --index-files index.html \
+  --remap "$BASE_RE file://$out/$version/" \
+  --exclude "$ROOT_RE" \
+  "$out/$version/**/*.html"
