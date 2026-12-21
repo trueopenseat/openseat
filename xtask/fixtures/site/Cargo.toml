@@ -1,0 +1,2 @@
+[workspace.package]
+repository = "https://example.test/acme/product"
