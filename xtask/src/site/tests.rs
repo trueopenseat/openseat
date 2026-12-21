@@ -39,6 +39,7 @@ fn options(repo: &Path, version: &str) -> Options {
         date: "2026-12-21".to_owned(),
         site_root: None,
         changelog_budget: 1 << 20,
+        rust_dir: None,
     }
 }
 
@@ -1044,6 +1045,7 @@ mod build {
             ".github/workflows/site.yml",
             "site/build.sh",
             "site/fetch-tools.sh",
+            "site/rustdoc.sh",
         ] {
             let (mut in_jobs, mut job) = (false, String::new());
             for line in repo_file(file).lines() {
@@ -1067,12 +1069,12 @@ mod build {
     fn the_site_workflow_compiles_nothing_of_the_hub() {
         let all = lines_with_jobs();
         assert!(all.iter().any(|(_, j, _)| j == "deploy"), "no job found");
-        for (file, job, line) in &all {
+        for (file, _, line) in &all {
             let code = line.split('#').next().unwrap_or("");
             if code.contains("cargo ") {
                 assert!(
                     code.contains("cargo xtask site")
-                        || (job == "rustdoc" && code.contains("cargo doc")),
+                        || (file == "site/rustdoc.sh" && code.contains("cargo doc")),
                     "{file}: {line}"
                 );
             }
@@ -1394,4 +1396,145 @@ fn the_landing_page_has_three_entry_points_with_a_sentence_each() {
         assert!(e["path"].as_str().unwrap().starts_with("@/"));
         assert!(e["text"].as_str().unwrap().ends_with('.'));
     }
+}
+
+/// A copy of the fixture whose navigation places the Rust API page.
+fn repository_with_rust_api(name: &str) -> PathBuf {
+    let repo = copy_fixture(name);
+    let nav = repo.join("site/nav.toml");
+    let text = std::fs::read_to_string(&nav).unwrap();
+    let text = text.replace(
+        "  { special = \"security\" },",
+        "  { special = \"security\" },\n  { special = \"rust-api\" },",
+    );
+    assert!(text.contains("rust-api"));
+    std::fs::write(&nav, text).unwrap();
+    repo
+}
+
+#[test]
+fn the_rust_api_page_links_every_crate_when_present() {
+    let repo = repository_with_rust_api("rustapi-present");
+    std::fs::write(
+        repo.join("crates/openseat-types/Cargo.toml"),
+        "[package]\nname = \"openseat-types\"\n",
+    )
+    .unwrap();
+    let docs = repo.join("rustdoc");
+    for c in ["openseat_types", "not_a_crate"] {
+        std::fs::create_dir_all(docs.join(c)).unwrap();
+        std::fs::write(docs.join(c).join("index.html"), "x").unwrap();
+    }
+    std::fs::write(docs.join("COMMIT"), "0123456789abcdef0123\n").unwrap();
+    let mut o = options(&repo, "0.2");
+    o.site_root = Some("https://docs.example.test/".to_owned());
+    o.rust_dir = Some(docs);
+    gather(&o).unwrap();
+    let page = std::fs::read_to_string(repo.join("site/content/project/rust-api.md")).unwrap();
+    assert!(page.contains("from 0123456789ab."), "{page}");
+    assert!(
+        page.contains(
+            "- [`openseat_types`](https://docs.example.test/0.2/api/openseat_types/index.html)"
+        ),
+        "{page}"
+    );
+    assert!(
+        !page.contains("not_a_crate"),
+        "only crates of the workspace: {page}"
+    );
+    assert!(page.contains("is made from the rustdoc"), "{page}");
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn the_rust_api_page_says_when_it_is_absent() {
+    for (version, sentence) in [
+        (
+            "dev",
+            "The API documentation of `dev` is built every week, and it is not there yet.",
+        ),
+        (
+            "0.1",
+            "The API documentation is not built for this version.",
+        ),
+    ] {
+        let repo = repository_with_rust_api("rustapi-absent");
+        gather(&options(&repo, version)).unwrap();
+        let page = std::fs::read_to_string(repo.join("site/content/project/rust-api.md")).unwrap();
+        assert!(page.contains(sentence), "{version}: {page}");
+        assert!(
+            !page.contains("/api/"),
+            "no link to files that are not there: {page}"
+        );
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+    // A directory with no crate of the workspace is as good as none.
+    let repo = repository_with_rust_api("rustapi-empty");
+    let docs = repo.join("rustdoc");
+    std::fs::create_dir_all(&docs).unwrap();
+    let mut o = options(&repo, "0.1");
+    o.rust_dir = Some(docs);
+    gather(&o).unwrap();
+    let page = std::fs::read_to_string(repo.join("site/content/project/rust-api.md")).unwrap();
+    assert!(page.contains("not built for this version"), "{page}");
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn rustdoc_is_built_only_when_the_cache_lacks_it_and_never_blocks() {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/site.yml"),
+    )
+    .unwrap();
+    // The steps of the workflow, each from its `- ` line to the next.
+    let mut steps: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("      - ") {
+            steps.push(String::new());
+        }
+        if let Some(last) = steps.last_mut() {
+            last.push_str(line);
+            last.push('\n');
+        }
+    }
+    let builders: Vec<&String> = steps
+        .iter()
+        .filter(|s| s.contains("site/rustdoc.sh \""))
+        .collect();
+    assert_eq!(builders.len(), 1, "one step builds the rustdoc");
+    let step = builders[0];
+    assert!(
+        step.contains("steps.rustdoc-cache.outputs.cache-hit != 'true'"),
+        "{step}"
+    );
+    assert!(step.contains("continue-on-error: true"), "{step}");
+    // A push to `main` never builds it.
+    assert!(
+        step.contains(
+            "github.event_name != 'push' || (github.ref_type == 'tag' && matrix.id == steps.rustdoc-key.outputs.tag_minor)"
+        ),
+        "{step}"
+    );
+    // The build of the site does not wait for the build of the rustdoc, and neither does the deploy.
+    let after = text.split("\n  assemble:").nth(1).unwrap();
+    assert!(!after.contains("rustdoc.sh"));
+    // The key holds everything the output depends on.
+    for f in [
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "crates/**/Cargo.toml",
+        "site/rustdoc.sh",
+        "site/rustdoc-bar.html.in",
+        "site/rustdoc-bar.css",
+    ] {
+        assert!(text.contains(&format!("'{f}'")), "the cache key lacks {f}");
+    }
+    // The bar carries no inline style: the pages' own policy may change.
+    let bar = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../site/rustdoc-bar.html.in"),
+    )
+    .unwrap();
+    assert!(!bar.contains("style="), "{bar}");
+    // Only the build job writes the cache.
+    assert_eq!(text.matches("actions/cache/save@").count(), 1);
 }

@@ -191,4 +191,4 @@ Every path begins with `/api/v1`. A route that needs `If-Match` takes the expect
 | --- | --- | --- |
 | GET | `/api/v1/interpreters` |  |
 
-The request and response types of these routes are in [the source](../../crates/openseat-types/src/api/).
+The request and response types of these routes are in [the source](../../crates/openseat-types/src/api/). On the documentation website they are also in the Rust API page, made by rustdoc.

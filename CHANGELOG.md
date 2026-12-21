@@ -89,6 +89,11 @@ See the status and the known limitations in the [README](./README.md).
   troubleshooting) and the newest changes. A job runs the theme's
   accessibility checks over the built site in a browser: it blocks a
   release tag and is reported on `main`.
+- Each docs version has its API documentation (rustdoc) under `api/`, with a
+  bar back to the documents and a "Rust API" page that links each crate. It
+  is built on a release tag and every week, and kept in the Actions cache;
+  a push to `main` never builds it. When there is none, the page says so
+  and the documents are published all the same.
 
 ### Dashboard: the Kubernetes views
 
