@@ -40,6 +40,7 @@ fn options(repo: &Path, version: &str) -> Options {
         site_root: None,
         changelog_budget: 1 << 20,
         rust_dir: None,
+        api_in: None,
     }
 }
 
@@ -1204,8 +1205,52 @@ mod versions {
         assert_eq!(v.older[1].1, format!("{REPO}/tree/v0.1.2/docs"));
         assert_eq!(v.newest(), Some("0.10"));
         assert!(matrix(&v).starts_with(
-            "{\"include\":[{\"id\":\"dev\",\"ref\":\"abc123\"},{\"id\":\"0.10\",\"ref\":\"refs/tags/v0.10.0\"}"
+            "{\"include\":[{\"id\":\"dev\",\"ref\":\"abc123\",\"api\":true,\"api_in\":\"0.10\"},{\"id\":\"0.10\",\"ref\":\"refs/tags/v0.10.0\",\"api\":true,\"api_in\":\"0.10\"},{\"id\":\"0.6\",\"ref\":\"refs/tags/v0.6.1\",\"api\":false,\"api_in\":\"0.10\"}"
         ));
+    }
+
+    #[test]
+    fn only_dev_and_the_newest_release_publish_the_api() {
+        // No release: dev alone, and the API is read there.
+        let v = select(&[], REPO, "abc123");
+        assert!(v.has_api("dev"));
+        assert_eq!(v.api_home(), "dev");
+        assert_eq!(
+            matrix(&v),
+            "{\"include\":[{\"id\":\"dev\",\"ref\":\"abc123\",\"api\":true,\"api_in\":\"dev\"}]}"
+        );
+        // One release: both have it.
+        let v = select(&[tag("v0.1.0", true)], REPO, "abc123");
+        assert!(v.has_api("dev") && v.has_api("0.1"));
+        // Several: the newest minor only, whatever the order of the tags.
+        let v = select(
+            &[
+                tag("v0.2.0", true),
+                tag("v0.10.1", true),
+                tag("v0.3.0", true),
+            ],
+            REPO,
+            "abc123",
+        );
+        let flags: Vec<(String, bool)> = v
+            .built
+            .iter()
+            .map(|b| (b.id.clone(), v.has_api(&b.id)))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("dev".to_owned(), true),
+                ("0.10".to_owned(), true),
+                ("0.3".to_owned(), false),
+                ("0.2".to_owned(), false),
+            ]
+        );
+        assert_eq!(matrix(&v).matches("\"api\":true").count(), 2);
+        assert_eq!(matrix(&v).matches("\"api\":false").count(), 2);
+        assert_eq!(matrix(&v).matches("\"api_in\":\"0.10\"").count(), 4);
+        // A version that is not built has none.
+        assert!(!v.has_api("0.1"));
     }
 
     #[test]
@@ -1220,7 +1265,7 @@ mod versions {
         let v = select(&[], REPO, "abc123");
         assert_eq!(
             matrix(&v),
-            "{\"include\":[{\"id\":\"dev\",\"ref\":\"abc123\"}]}"
+            "{\"include\":[{\"id\":\"dev\",\"ref\":\"abc123\",\"api\":true,\"api_in\":\"dev\"}]}"
         );
         assert_eq!(v.newest(), None);
         assert!(versions_json(&v).starts_with("{\"newest\":null,\"versions\":[{\"id\":\"dev\""));
@@ -1468,6 +1513,32 @@ fn the_rust_api_page_says_when_it_is_absent() {
         );
         std::fs::remove_dir_all(&repo).unwrap();
     }
+    // A version that does not publish the API says so, and links to the
+    // version that does: not the "not built" wording.
+    for (home, name) in [
+        ("0.3", "the newest release, 0.3"),
+        ("dev", "the development version"),
+    ] {
+        let repo = repository_with_rust_api("rustapi-elsewhere");
+        let mut o = options(&repo, "0.1");
+        o.site_root = Some("https://docs.example.test/".to_owned());
+        o.api_in = Some(home.to_owned());
+        gather(&o).unwrap();
+        let page = std::fs::read_to_string(repo.join("site/content/project/rust-api.md")).unwrap();
+        assert!(
+            page.contains("API documentation is published only for the development version and the newest release"),
+            "{page}"
+        );
+        assert!(
+            page.contains(&format!(
+                "[API documentation of {name}](https://docs.example.test/{home}/project/rust-api/)"
+            )),
+            "{page}"
+        );
+        assert!(!page.contains("not built"), "{page}");
+        assert!(!page.contains("not there yet"), "{page}");
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
     // A directory with no crate of the workspace is as good as none.
     let repo = repository_with_rust_api("rustapi-empty");
     let docs = repo.join("rustdoc");
@@ -1486,6 +1557,13 @@ fn rustdoc_is_built_only_when_the_cache_lacks_it_and_never_blocks() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/site.yml"),
     )
     .unwrap();
+    // `SITE_API_IN` is set only where `api` is false. `a && '' || b` is
+    // always `b` in a GitHub expression (`''` is false), so the condition
+    // comes first.
+    assert!(
+        text.contains("SITE_API_IN: ${{ !matrix.api && matrix.api_in || '' }}"),
+        "SITE_API_IN must be empty on a version that publishes its API"
+    );
     // The steps of the workflow, each from its `- ` line to the next.
     let mut steps: Vec<String> = Vec::new();
     for line in text.lines() {
@@ -1508,6 +1586,20 @@ fn rustdoc_is_built_only_when_the_cache_lacks_it_and_never_blocks() {
         "{step}"
     );
     assert!(step.contains("continue-on-error: true"), "{step}");
+    // The key, the restore, the build and the save are all skipped on a
+    // version that publishes no API.
+    for name in [
+        "The key of the rustdoc cache",
+        "Restore the rustdoc",
+        "Build the rustdoc of this version",
+        "Keep the rustdoc of this version",
+    ] {
+        let s = steps
+            .iter()
+            .find(|s| s.contains(&format!("- name: {name}")))
+            .unwrap_or_else(|| panic!("no step {name}"));
+        assert!(s.contains("matrix.api"), "{name}: {s}");
+    }
     // A push to `main` never builds it.
     assert!(
         step.contains(

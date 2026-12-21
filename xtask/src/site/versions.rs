@@ -42,6 +42,19 @@ impl Versions {
     pub fn newest(&self) -> Option<&str> {
         self.built.get(1).map(|b| b.id.as_str())
     }
+
+    /// The version whose API documentation is the one to read: the newest
+    /// release, or `dev` when there is no release.
+    pub fn api_home(&self) -> &str {
+        self.newest().unwrap_or("dev")
+    }
+
+    /// Whether the rustdoc of this version is published: only `dev` and the
+    /// newest release have it, which keeps the site under the size limit of
+    /// GitHub Pages.
+    pub fn has_api(&self, id: &str) -> bool {
+        id == "dev" || self.newest() == Some(id)
+    }
 }
 
 /// `vX.Y.Z` with no pre-release or build part, as numbers.
@@ -135,12 +148,23 @@ pub fn from_repository(repo: &Path, dev_ref: &str) -> Result<Versions, String> {
     Ok(select(&tags, repository, dev_ref))
 }
 
-/// The matrix of the workflow: `{"include":[{"id":"dev","ref":"main"},…]}`.
+/// The matrix of the workflow:
+/// `{"include":[{"id":"dev","ref":"main","api":true,"api_in":"0.2"},…]}`.
+/// `api` says whether the rustdoc of that version is built and published;
+/// `api_in` is the version that holds the API documentation to read.
 pub fn matrix(v: &Versions) -> String {
     let items: Vec<String> = v
         .built
         .iter()
-        .map(|b| format!("{{\"id\":\"{}\",\"ref\":\"{}\"}}", b.id, b.git_ref))
+        .map(|b| {
+            format!(
+                "{{\"id\":\"{}\",\"ref\":\"{}\",\"api\":{},\"api_in\":\"{}\"}}",
+                b.id,
+                b.git_ref,
+                v.has_api(&b.id),
+                v.api_home()
+            )
+        })
         .collect();
     format!("{{\"include\":[{}]}}", items.join(","))
 }
