@@ -116,9 +116,11 @@ jobs:
       # The rustdoc of this version comes from the cache: the build of the
       # same sources if there is one, else the newest build of this version
       # (by prefix). A push to `main` never builds it. It is built here only
-      # when the run is a release tag (for that release), or the weekly or a
-      # manual run (for every version), and when the cache has no build of
-      # these very sources. That step may fail, and the cache may have no
+      # when the cache has no build of these very sources (its key holds the
+      # hash of the sources, the manifests, the toolchain file and the files
+      # of the bar), and only for: the one leg of a release tag whose minor
+      # version is the tag's own, or every leg of the weekly or a manual
+      # run. The other legs of a tag run restore, as on a push. That step may fail, and the cache may have no
       # build: the Rust API page then says the API documentation is not
       # built (for `dev`, "not there yet"), and the documents are published
       # all the same.
@@ -128,20 +130,28 @@ jobs:
       # version's rustdoc where a push to `main` can find it.
       - name: The key of the rustdoc cache
         id: rustdoc-key
+        shell: bash
         env:
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
         run: |
           echo "prefix=rustdoc-${{ matrix.id }}-$(printf '%s' "$SITE_BASE_URL" | sha256sum | cut -c1-12)-" >> "$GITHUB_OUTPUT"
+          echo "hash=${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'site/rustdoc.sh', 'site/rustdoc-bar.html.in', 'site/rustdoc-bar.css') }}" >> "$GITHUB_OUTPUT"
+          # The minor version of a release tag (vX.Y.Z), else nothing.
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            echo "tag_minor=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_minor=" >> "$GITHUB_OUTPUT"
+          fi
       - name: Restore the rustdoc
         id: rustdoc-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/rustdoc
-          key: ${{ steps.rustdoc-key.outputs.prefix }}${{ hashFiles('Cargo.lock', 'crates/**/*.rs') }}
+          key: ${{ steps.rustdoc-key.outputs.prefix }}${{ steps.rustdoc-key.outputs.hash }}
           restore-keys: ${{ steps.rustdoc-key.outputs.prefix }}
       - name: Build the rustdoc of this version
         id: rustdoc-build
-        if: ${{ steps.rustdoc-cache.outputs.cache-hit != 'true' && (github.event_name != 'push' || (github.ref_type == 'tag' && matrix.id != 'dev')) }}
+        if: ${{ steps.rustdoc-cache.outputs.cache-hit != 'true' && (github.event_name != 'push' || (github.ref_type == 'tag' && matrix.id == steps.rustdoc-key.outputs.tag_minor)) }}
         continue-on-error: true
         env:
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
@@ -155,7 +165,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/rustdoc
-          key: ${{ steps.rustdoc-key.outputs.prefix }}${{ hashFiles('Cargo.lock', 'crates/**/*.rs') }}
+          key: ${{ steps.rustdoc-key.outputs.prefix }}${{ steps.rustdoc-key.outputs.hash }}
       - name: Build and check the site
         env:
           SITE_TOOLS: ${{ runner.temp }}/tools
@@ -208,6 +218,17 @@ jobs:
         # The default shell has no pipefail: without it `tee` would hide a failure.
         shell: bash
         run: cargo xtask site-assemble "$RUNNER_TEMP/out" "$RUNNER_TEMP/artifacts" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The size of the API documentation
+        shell: bash
+        run: |
+          {
+            echo "### Size of the API documentation"
+            for d in "$RUNNER_TEMP"/out/*/api; do
+              [ -d "$d" ] || continue
+              echo "- $(basename "$(dirname "$d")"): $(du -sh "$d" | cut -f1)"
+            done
+            echo "- the whole site: $(du -sh "$RUNNER_TEMP/out" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Check the links of the root
         env:
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}

@@ -1499,7 +1499,7 @@ fn rustdoc_is_built_only_when_the_cache_lacks_it_and_never_blocks() {
     }
     let builders: Vec<&String> = steps
         .iter()
-        .filter(|s| s.contains("site/rustdoc.sh"))
+        .filter(|s| s.contains("site/rustdoc.sh \""))
         .collect();
     assert_eq!(builders.len(), 1, "one step builds the rustdoc");
     let step = builders[0];
@@ -1510,12 +1510,31 @@ fn rustdoc_is_built_only_when_the_cache_lacks_it_and_never_blocks() {
     assert!(step.contains("continue-on-error: true"), "{step}");
     // A push to `main` never builds it.
     assert!(
-        step.contains("github.event_name != 'push' || (github.ref_type == 'tag'"),
+        step.contains(
+            "github.event_name != 'push' || (github.ref_type == 'tag' && matrix.id == steps.rustdoc-key.outputs.tag_minor)"
+        ),
         "{step}"
     );
     // The build of the site does not wait for the build of the rustdoc, and neither does the deploy.
     let after = text.split("\n  assemble:").nth(1).unwrap();
     assert!(!after.contains("rustdoc.sh"));
+    // The key holds everything the output depends on.
+    for f in [
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        "crates/**/Cargo.toml",
+        "site/rustdoc.sh",
+        "site/rustdoc-bar.html.in",
+        "site/rustdoc-bar.css",
+    ] {
+        assert!(text.contains(&format!("'{f}'")), "the cache key lacks {f}");
+    }
+    // The bar carries no inline style: the pages' own policy may change.
+    let bar = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../site/rustdoc-bar.html.in"),
+    )
+    .unwrap();
+    assert!(!bar.contains("style="), "{bar}");
     // Only the build job writes the cache.
     assert_eq!(text.matches("actions/cache/save@").count(), 1);
 }
