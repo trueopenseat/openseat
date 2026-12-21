@@ -960,3 +960,170 @@ fn the_landing_page_has_no_run_of_blank_lines() {
     );
     std::fs::remove_dir_all(&repo).unwrap();
 }
+
+mod build {
+    use super::super::{tools, urls};
+    use std::path::Path;
+    use urls::{site_root, version_base};
+
+    /// A host under the reserved test domain.
+    const H: &str = "https://docs.example.test";
+
+    fn repo_file(path: &str) -> String {
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(path))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_base_address_is_the_same_with_or_without_a_trailing_slash() {
+        for raw in [format!("{H}/"), H.to_owned()] {
+            assert_eq!(
+                version_base(&site_root(&raw).unwrap(), "dev"),
+                format!("{H}/dev/")
+            );
+        }
+        assert_eq!(
+            version_base(&site_root(&format!("{H}/openseat")).unwrap(), "0.1"),
+            format!("{H}/openseat/0.1/")
+        );
+        assert_eq!(
+            site_root(&format!("{H}/openseat//")).unwrap(),
+            format!("{H}/openseat/")
+        );
+    }
+
+    #[test]
+    fn a_base_address_that_is_not_plain_https_is_refused() {
+        let http = H.replacen("https://", "http://", 1);
+        for raw in [
+            String::new(),
+            format!("{http}/"),
+            format!("{H}/?a=1"),
+            format!("{H}/#x"),
+            format!("{H}/a b"),
+            format!("{H}/'x"),
+            format!("{H}/\"x"),
+            format!("{H}/a\\b"),
+            "https://".to_owned(),
+            "https:///x".to_owned(),
+            format!("{H}/a//b"),
+        ] {
+            assert!(site_root(&raw).is_err(), "{raw}");
+        }
+        assert!(
+            site_root("")
+                .unwrap_err()
+                .contains("SITE_BASE_URL is not set")
+        );
+    }
+
+    #[test]
+    fn the_regular_expressions_match_their_own_address_only() {
+        let text = urls::lines(&format!("{H}/open.seat"), "0.1").unwrap();
+        assert!(text.contains(&format!("ROOT='{H}/open.seat/'\n")), "{text}");
+        assert!(
+            text.contains(&format!("BASE='{H}/open.seat/0.1/'\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains("ROOT_RE='^https://docs\\.example\\.test/open\\.seat/'\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("BASE_RE='^https://docs\\.example\\.test/open\\.seat/0\\.1/'\n"),
+            "{text}"
+        );
+        assert!(urls::lines(H, "a b").is_err());
+        assert!(urls::lines(H, "").is_err());
+    }
+
+    /// The text of the workflow and the scripts, with the job each line is in.
+    fn lines_with_jobs() -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for file in [
+            ".github/workflows/site.yml",
+            "site/build.sh",
+            "site/fetch-tools.sh",
+        ] {
+            let (mut in_jobs, mut job) = (false, String::new());
+            for line in repo_file(file).lines() {
+                if line.starts_with("jobs:") {
+                    in_jobs = true;
+                } else if in_jobs
+                    && line.starts_with("  ")
+                    && !line.starts_with("   ")
+                    && line.trim_end().ends_with(':')
+                    && !line.trim_start().starts_with('#')
+                {
+                    job = line.trim().trim_end_matches(':').to_owned();
+                }
+                out.push((file.to_owned(), job.clone(), line.to_owned()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_site_workflow_compiles_nothing_of_the_hub() {
+        let all = lines_with_jobs();
+        assert!(all.iter().any(|(_, j, _)| j == "deploy"), "no job found");
+        for (file, job, line) in &all {
+            let code = line.split('#').next().unwrap_or("");
+            if code.contains("cargo ") {
+                assert!(
+                    code.contains("cargo xtask site")
+                        || (job == "rustdoc" && code.contains("cargo doc")),
+                    "{file}: {line}"
+                );
+            }
+            if code.contains("runs-on:") {
+                assert!(
+                    !code.contains("self-hosted") && !code.contains("openseat-host"),
+                    "{file}: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_deploy_job_may_write_to_pages() {
+        for (file, job, line) in lines_with_jobs() {
+            let code = line.split('#').next().unwrap_or("").to_owned();
+            if code.contains("pages: write") || code.contains("id-token: write") {
+                assert_eq!(job, "deploy", "{file}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_action_of_the_site_workflow_is_pinned_by_commit() {
+        for line in repo_file(".github/workflows/site.yml").lines() {
+            if let Some((_, rest)) = line.split_once("uses: ") {
+                let (target, comment) = rest.split_once(" # ").expect(line);
+                let sha = target.rsplit_once('@').expect(line).1;
+                assert!(
+                    sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+                    "{line}"
+                );
+                assert!(comment.starts_with('v'), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_tools_file_pins_each_tool_by_version_and_sha256() {
+        let text = tools::lines(&repo_file("site/tools.toml")).unwrap();
+        let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+        assert_eq!(
+            rows.iter().map(|r| r[0]).collect::<Vec<_>>(),
+            ["lychee", "pagefind", "zola"]
+        );
+        for r in rows {
+            assert_eq!(r.len(), 5, "{r:?}");
+            assert_eq!(r[3].len(), 64, "{r:?}");
+            assert!(r[2].contains(r[1]), "the url names the version: {r:?}");
+        }
+        let bad = "[x]\nversion = \"1\"\nurl = \"http://h/a\"\nsha256 = \"abc\"\nmember = \"x\"\n";
+        assert_eq!(tools::lines(bad).unwrap_err().len(), 2);
+    }
+}
