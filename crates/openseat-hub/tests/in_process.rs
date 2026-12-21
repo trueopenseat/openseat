@@ -1846,18 +1846,36 @@ async fn a_body_that_names_a_role_this_hub_does_not_know_is_refused_and_changes_
             "{role}"
         );
     }
-    let erin = send(&f, "GET", "/api/v1/users/erin", Some(&f.admin), &[], Body::empty()).await;
+    let erin = send(
+        &f,
+        "GET",
+        "/api/v1/users/erin",
+        Some(&f.admin),
+        &[],
+        Body::empty(),
+    )
+    .await;
     assert_eq!(erin.status, StatusCode::NOT_FOUND);
-    let bob = send(&f, "GET", "/api/v1/users/bob", Some(&f.admin), &[], Body::empty())
-        .await
-        .json();
+    let bob = send(
+        &f,
+        "GET",
+        "/api/v1/users/bob",
+        Some(&f.admin),
+        &[],
+        Body::empty(),
+    )
+    .await
+    .json();
     let revision = bob["revision"].to_string();
     let patched = send(
         &f,
         "PATCH",
         "/api/v1/users/bob",
         Some(&f.admin),
-        &[("if-match", &revision), ("content-type", "application/json")],
+        &[
+            ("if-match", &revision),
+            ("content-type", "application/json"),
+        ],
         serde_json::json!({"role": "auditor"}).to_string(),
     )
     .await;
@@ -1865,22 +1883,39 @@ async fn a_body_that_names_a_role_this_hub_does_not_know_is_refused_and_changes_
         (patched.status.as_u16(), patched.error.as_deref()),
         (400, Some("role.not_found"))
     );
-    let bob = send(&f, "GET", "/api/v1/users/bob", Some(&f.admin), &[], Body::empty())
-        .await
-        .json();
+    let bob = send(
+        &f,
+        "GET",
+        "/api/v1/users/bob",
+        Some(&f.admin),
+        &[],
+        Body::empty(),
+    )
+    .await
+    .json();
     assert_eq!(bob["role"], "publisher");
     assert_eq!(bob["revision"].to_string(), revision);
 
-    let before = send(&f, "GET", "/api/v1/spaces/demo/access", Some(&f.admin), &[], Body::empty())
-        .await
-        .json();
+    let before = send(
+        &f,
+        "GET",
+        "/api/v1/spaces/demo/access",
+        Some(&f.admin),
+        &[],
+        Body::empty(),
+    )
+    .await
+    .json();
     let revision = before["revision"].to_string();
     let put = send(
         &f,
         "PUT",
         "/api/v1/spaces/demo/access",
         Some(&f.admin),
-        &[("if-match", &revision), ("content-type", "application/json")],
+        &[
+            ("if-match", &revision),
+            ("content-type", "application/json"),
+        ],
         serde_json::json!({"visibility": "private", "rules": [
             {"principal_kind": "user", "principal": "bob", "role": "auditor"}
         ]})
@@ -1891,9 +1926,16 @@ async fn a_body_that_names_a_role_this_hub_does_not_know_is_refused_and_changes_
         (put.status.as_u16(), put.error.as_deref()),
         (400, Some("role.not_found"))
     );
-    let after = send(&f, "GET", "/api/v1/spaces/demo/access", Some(&f.admin), &[], Body::empty())
-        .await
-        .json();
+    let after = send(
+        &f,
+        "GET",
+        "/api/v1/spaces/demo/access",
+        Some(&f.admin),
+        &[],
+        Body::empty(),
+    )
+    .await
+    .json();
     assert_eq!(after, before);
 }
 
@@ -2359,7 +2401,9 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
         .prefix("osh")
         .tempdir_in("/tmp")
         .unwrap();
-    let app = startup::build(config(dir.path(), extra), None).await.unwrap();
+    let app = startup::build(config(dir.path(), extra), None)
+        .await
+        .unwrap();
     startup::recover(&app).await.unwrap();
     let otp = app.auth.init_admin("admin", None).await.unwrap().password;
     let admin = token_for(&app, "admin", &otp, true).await;
@@ -2380,7 +2424,10 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
         )
         .await;
         assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
-        let otp = made.json()["one_time_password"].as_str().unwrap().to_owned();
+        let otp = made.json()["one_time_password"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         tokens.insert(name, token_for(&app, name, &otp, false).await);
     }
     let olga = tokens["olga"].clone();
@@ -2402,7 +2449,12 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
             serde_json::json!({"name": name, "type": "fastapi"}),
         )
         .await;
-        assert_eq!(made.status, StatusCode::CREATED, "{name}: {:?}", made.json());
+        assert_eq!(
+            made.status,
+            StatusCode::CREATED,
+            "{name}: {:?}",
+            made.json()
+        );
     }
     let put_access = |space: &'static str, body: serde_json::Value| {
         let one = &one;
@@ -2424,7 +2476,10 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
                 "PUT",
                 &format!("/api/v1/spaces/{space}/access"),
                 Some(&olga),
-                &[("if-match", &revision), ("content-type", "application/json")],
+                &[
+                    ("if-match", &revision),
+                    ("content-type", "application/json"),
+                ],
                 body.to_string(),
             )
             .await;
@@ -2439,8 +2494,16 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
         ]}),
     )
     .await;
-    put_access("open", serde_json::json!({"visibility": "all_users", "rules": []})).await;
-    put_access("shown", serde_json::json!({"visibility": "public", "rules": []})).await;
+    put_access(
+        "open",
+        serde_json::json!({"visibility": "all_users", "rules": []}),
+    )
+    .await;
+    put_access(
+        "shown",
+        serde_json::json!({"visibility": "public", "rules": []}),
+    )
+    .await;
 
     // As a newer release would leave the database.
     let store = app.store.clone();
@@ -2470,7 +2533,9 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
     drop(one);
 
     // A Hub of this release starts on that schema.
-    let app = startup::build(config(dir.path(), extra), None).await.unwrap();
+    let app = startup::build(config(dir.path(), extra), None)
+        .await
+        .unwrap();
     startup::recover(&app).await.unwrap();
     let two = Fixture {
         router: api::router(Arc::clone(&app)),
@@ -2502,9 +2567,18 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
     let me = get("/api/v1/users/me", carol.clone()).await;
     assert_eq!(me.status, StatusCode::OK, "{:?}", me.json());
     assert_eq!(me.json()["role"], "unknown");
-    assert_eq!(get("/api/v1/spaces/sales", carol.clone()).await.status, StatusCode::NOT_FOUND);
-    assert_eq!(get("/api/v1/spaces/open", carol.clone()).await.status, StatusCode::NOT_FOUND);
-    assert_eq!(get("/api/v1/spaces/shown", carol.clone()).await.status, StatusCode::OK);
+    assert_eq!(
+        get("/api/v1/spaces/sales", carol.clone()).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get("/api/v1/spaces/open", carol.clone()).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get("/api/v1/spaces/shown", carol.clone()).await.status,
+        StatusCode::OK
+    );
     let made = json(
         &two,
         "POST",
@@ -2517,10 +2591,16 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
         (made.status, made.error.as_deref()),
         (StatusCode::FORBIDDEN, Some("auth.forbidden"))
     );
-    assert_eq!(get("/api/v1/users", carol.clone()).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        get("/api/v1/users", carol.clone()).await.status,
+        StatusCode::FORBIDDEN
+    );
     // dave: the group's rule and the group's role give nothing.
     let dave = tokens["dave"].clone();
-    assert_eq!(get("/api/v1/spaces/sales", dave).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get("/api/v1/spaces/sales", dave).await.status,
+        StatusCode::NOT_FOUND
+    );
     // olga: her ownership still counts, and the rules show as unknown.
     let rules = get("/api/v1/spaces/sales/access", olga.clone()).await;
     assert_eq!(rules.status, StatusCode::OK, "{:?}", rules.json());
@@ -2534,7 +2614,10 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
         "PUT",
         "/api/v1/spaces/sales/access",
         Some(&olga),
-        &[("if-match", &revision), ("content-type", "application/json")],
+        &[
+            ("if-match", &revision),
+            ("content-type", "application/json"),
+        ],
         serde_json::json!({"visibility": shown["visibility"], "rules": shown["rules"]}).to_string(),
     )
     .await;
@@ -2545,14 +2628,23 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
     let store = app.store.clone();
     for principal in [Principal::User(carol_id), Principal::Group(auditors)] {
         assert_eq!(
-            testing_roles::stored_key(&store, KeyAt::Rule { space: sales, principal })
-                .await
-                .unwrap()
-                .as_deref(),
+            testing_roles::stored_key(
+                &store,
+                KeyAt::Rule {
+                    space: sales,
+                    principal
+                }
+            )
+            .await
+            .unwrap()
+            .as_deref(),
             Some(K2)
         );
     }
-    assert_eq!(get("/api/v1/spaces/sales", olga.clone()).await.status, StatusCode::OK);
+    assert_eq!(
+        get("/api/v1/spaces/sales", olga.clone()).await.status,
+        StatusCode::OK
+    );
     // The administrator sees the account as unknown, and the group.
     let users = get("/api/v1/users", admin.clone()).await;
     assert_eq!(users.status, StatusCode::OK);
@@ -2564,7 +2656,10 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
         .find(|u| u["name"] == "carol")
         .unwrap();
     assert_eq!(carol_row["role"], "unknown");
-    assert_eq!(get("/api/v1/groups/auditors", admin.clone()).await.status, StatusCode::OK);
+    assert_eq!(
+        get("/api/v1/groups/auditors", admin.clone()).await.status,
+        StatusCode::OK
+    );
     let carol_now = get("/api/v1/users/carol", admin.clone()).await.json();
     let revision = carol_now["revision"].to_string();
     let patched = send(
@@ -2572,7 +2667,10 @@ async fn a_hub_starts_on_a_schema_with_role_keys_it_does_not_know_and_gives_them
         "PATCH",
         "/api/v1/users/carol",
         Some(&admin),
-        &[("if-match", &revision), ("content-type", "application/json")],
+        &[
+            ("if-match", &revision),
+            ("content-type", "application/json"),
+        ],
         serde_json::json!({"email": "carol@example.test"}).to_string(),
     )
     .await;

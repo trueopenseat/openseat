@@ -563,7 +563,11 @@ impl fmt::Display for UnknownRole {
         } else {
             "`viewer`, `collaborator` or `owner`"
         };
-        write!(f, "`{}` is not a {} role; use {words}", self.text, self.kind)
+        write!(
+            f,
+            "`{}` is not a {} role; use {words}",
+            self.text, self.kind
+        )
     }
 }
 
@@ -577,7 +581,10 @@ impl FromStr for ServerRole {
             "viewer" => Ok(ServerRole::Viewer),
             "publisher" => Ok(ServerRole::Publisher),
             "admin" => Ok(ServerRole::Admin),
-            _ => Err(UnknownRole { kind: "server", text: text.to_owned() }),
+            _ => Err(UnknownRole {
+                kind: "server",
+                text: text.to_owned(),
+            }),
         }
     }
 }
@@ -590,7 +597,10 @@ impl FromStr for SpaceRole {
             "viewer" => Ok(SpaceRole::Viewer),
             "collaborator" => Ok(SpaceRole::Collaborator),
             "owner" => Ok(SpaceRole::Owner),
-            _ => Err(UnknownRole { kind: "space", text: text.to_owned() }),
+            _ => Err(UnknownRole {
+                kind: "space",
+                text: text.to_owned(),
+            }),
         }
     }
 }
@@ -1195,16 +1205,31 @@ mod tests {
         round_trip(&ServerRole::Publisher, json!("publisher"));
         round_trip(&SpaceRole::Collaborator, json!("collaborator"));
         round_trip(&PrincipalKind::Group, json!("group"));
-        assert_eq!(serde_json::from_value::<ServerRole>(json!("root")).unwrap(), ServerRole::Unknown);
+        assert_eq!(
+            serde_json::from_value::<ServerRole>(json!("root")).unwrap(),
+            ServerRole::Unknown
+        );
     }
 
     #[test]
     fn a_role_this_program_does_not_know_reads_as_unknown_and_is_never_parsed_from_text() {
         const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
-        assert_eq!(serde_json::from_value::<ServerRole>(json!("log-reader")).unwrap(), ServerRole::Unknown);
-        assert_eq!(serde_json::from_value::<SpaceRole>(json!(K2)).unwrap(), SpaceRole::Unknown);
-        assert_eq!(serde_json::to_value(ServerRole::Unknown).unwrap(), json!("unknown"));
-        assert_eq!(serde_json::to_value(SpaceRole::Unknown).unwrap(), json!("unknown"));
+        assert_eq!(
+            serde_json::from_value::<ServerRole>(json!("log-reader")).unwrap(),
+            ServerRole::Unknown
+        );
+        assert_eq!(
+            serde_json::from_value::<SpaceRole>(json!(K2)).unwrap(),
+            SpaceRole::Unknown
+        );
+        assert_eq!(
+            serde_json::to_value(ServerRole::Unknown).unwrap(),
+            json!("unknown")
+        );
+        assert_eq!(
+            serde_json::to_value(SpaceRole::Unknown).unwrap(),
+            json!("unknown")
+        );
         assert!(ServerRole::Unknown < ServerRole::Viewer && SpaceRole::Unknown < SpaceRole::Viewer);
         for text in ["unknown", "root", "Admin", " admin", "", "owner"] {
             assert!(text.parse::<ServerRole>().is_err(), "{text:?}");
@@ -1213,9 +1238,18 @@ mod tests {
             assert!(text.parse::<SpaceRole>().is_err(), "{text:?}");
         }
         assert_eq!("publisher".parse::<ServerRole>(), Ok(ServerRole::Publisher));
-        assert_eq!("collaborator".parse::<SpaceRole>(), Ok(SpaceRole::Collaborator));
+        assert_eq!(
+            "collaborator".parse::<SpaceRole>(),
+            Ok(SpaceRole::Collaborator)
+        );
         assert!(ServerRole::Unknown.is_unknown() && !SpaceRole::Owner.is_unknown());
-        assert!("root".parse::<ServerRole>().unwrap_err().to_string().contains("`viewer`, `publisher` or `admin`"));
+        assert!(
+            "root"
+                .parse::<ServerRole>()
+                .unwrap_err()
+                .to_string()
+                .contains("`viewer`, `publisher` or `admin`")
+        );
     }
 
     #[test]

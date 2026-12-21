@@ -136,12 +136,14 @@ pub async fn write_key(store: &HubStore, at: KeyAt, key: &str) -> StoreResult<()
                     .await
                     .map(|d| d.rows_affected())
                 }
-                KeyAt::GroupRole(id) => sqlx::query("UPDATE groups SET server_role = ? WHERE id = ?")
-                    .bind(key)
-                    .bind(id.to_string())
-                    .execute(pool)
-                    .await
-                    .map(|d| d.rows_affected()),
+                KeyAt::GroupRole(id) => {
+                    sqlx::query("UPDATE groups SET server_role = ? WHERE id = ?")
+                        .bind(key)
+                        .bind(id.to_string())
+                        .execute(pool)
+                        .await
+                        .map(|d| d.rows_affected())
+                }
             }
         }
         HubStore::Postgres(s) => {
@@ -161,9 +163,11 @@ pub async fn write_key(store: &HubStore, at: KeyAt, key: &str) -> StoreResult<()
                     .bind(kind)
                     .bind(id)
                 }
-                KeyAt::GroupRole(id) => sqlx::query("UPDATE groups SET server_role = $1 WHERE id = $2")
-                    .bind(key)
-                    .bind(id.to_string()),
+                KeyAt::GroupRole(id) => {
+                    sqlx::query("UPDATE groups SET server_role = $1 WHERE id = $2")
+                        .bind(key)
+                        .bind(id.to_string())
+                }
             };
             writing(pool, query).await
         }
@@ -181,10 +185,12 @@ pub async fn stored_key(store: &HubStore, at: KeyAt) -> StoreResult<Option<Strin
         HubStore::Sqlite(s) => {
             let pool = s.writer_pool();
             let row = match at {
-                KeyAt::User(id) => sqlx::query("SELECT role AS k FROM users WHERE id = ?")
-                    .bind(id.to_string())
-                    .fetch_optional(pool)
-                    .await,
+                KeyAt::User(id) => {
+                    sqlx::query("SELECT role AS k FROM users WHERE id = ?")
+                        .bind(id.to_string())
+                        .fetch_optional(pool)
+                        .await
+                }
                 KeyAt::Rule { space, principal } => {
                     let (kind, id) = columns(principal);
                     sqlx::query(
@@ -197,10 +203,12 @@ pub async fn stored_key(store: &HubStore, at: KeyAt) -> StoreResult<Option<Strin
                     .fetch_optional(pool)
                     .await
                 }
-                KeyAt::GroupRole(id) => sqlx::query("SELECT server_role AS k FROM groups WHERE id = ?")
-                    .bind(id.to_string())
-                    .fetch_optional(pool)
-                    .await,
+                KeyAt::GroupRole(id) => {
+                    sqlx::query("SELECT server_role AS k FROM groups WHERE id = ?")
+                        .bind(id.to_string())
+                        .fetch_optional(pool)
+                        .await
+                }
             }
             .map_err(failed)?;
             row.map(|r| r.try_get("k").map_err(failed)).transpose()
@@ -208,10 +216,12 @@ pub async fn stored_key(store: &HubStore, at: KeyAt) -> StoreResult<Option<Strin
         HubStore::Postgres(s) => {
             let pool = s.pool_for_tests();
             let row = match at {
-                KeyAt::User(id) => sqlx::query("SELECT role AS k FROM users WHERE id = $1")
-                    .bind(id.to_string())
-                    .fetch_optional(pool)
-                    .await,
+                KeyAt::User(id) => {
+                    sqlx::query("SELECT role AS k FROM users WHERE id = $1")
+                        .bind(id.to_string())
+                        .fetch_optional(pool)
+                        .await
+                }
                 KeyAt::Rule { space, principal } => {
                     let (kind, id) = columns(principal);
                     sqlx::query(

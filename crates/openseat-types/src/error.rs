@@ -426,7 +426,10 @@ mod tests {
         assert_eq!(ErrorCode::RoleNotFound.as_str(), "role.not_found");
         assert_eq!(ErrorCode::RoleNotFound.http_status(), Some(400));
         assert_eq!(ErrorCode::RoleNotFound.fault(), Fault::Caller);
-        assert_eq!("role.not_found".parse::<ErrorCode>(), Ok(ErrorCode::RoleNotFound));
+        assert_eq!(
+            "role.not_found".parse::<ErrorCode>(),
+            Ok(ErrorCode::RoleNotFound)
+        );
     }
 
     #[test]

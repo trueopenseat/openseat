@@ -1,11 +1,11 @@
 //! The test of AC0 on the store, shared by the SQLite and the PostgreSQL
 //! conformance files: each runs it on its own database.
 
+use openseat_store::HubStore;
 use openseat_store::conformance;
 use openseat_store::model::{AccessRule, Principal, ServerRole, SpaceRole, note_unknown_role};
 use openseat_store::repo::{AccessRepo, GroupRepo, SpaceRepo, StoreError, UserRepo};
 use openseat_store::testing_roles::{self, KeyAt};
-use openseat_store::HubStore;
 use std::future::Future;
 
 const T0: i64 = 1_800_000_000_000;
@@ -47,7 +47,11 @@ where
             sales.id,
             &[
                 rule(sales.id, Principal::User(carol.id), SpaceRole::Viewer),
-                rule(sales.id, Principal::Group(auditors.id), SpaceRole::Collaborator),
+                rule(
+                    sales.id,
+                    Principal::Group(auditors.id),
+                    SpaceRole::Collaborator,
+                ),
             ],
         )
         .await
@@ -60,9 +64,16 @@ where
         .await
         .unwrap();
     for principal in [Principal::User(carol.id), Principal::Group(auditors.id)] {
-        testing_roles::write_key(&store, KeyAt::Rule { space: sales.id, principal }, K2)
-            .await
-            .unwrap();
+        testing_roles::write_key(
+            &store,
+            KeyAt::Rule {
+                space: sales.id,
+                principal,
+            },
+            K2,
+        )
+        .await
+        .unwrap();
     }
     testing_roles::write_key(&store, KeyAt::GroupRole(auditors.id), K3)
         .await
@@ -129,9 +140,15 @@ where
     let rules = store.list_access_rules(sales.id).await.unwrap();
     assert_eq!(rules.len(), 2);
     for r in &rules {
-        let at = KeyAt::Rule { space: sales.id, principal: r.principal };
+        let at = KeyAt::Rule {
+            space: sales.id,
+            principal: r.principal,
+        };
         assert_eq!(
-            testing_roles::stored_key(&store, at).await.unwrap().as_deref(),
+            testing_roles::stored_key(&store, at)
+                .await
+                .unwrap()
+                .as_deref(),
             Some(K2)
         );
     }

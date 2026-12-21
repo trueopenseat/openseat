@@ -2620,7 +2620,11 @@ mod role_tests {
         assert!(note_unknown_role("space", &key));
         assert_eq!(ServerRole::from_stored("viewer"), ServerRole::Viewer);
         for text in ["unknown", "Admin", " admin", "", K1] {
-            assert_eq!(ServerRole::from_stored(text), ServerRole::Unknown, "{text:?}");
+            assert_eq!(
+                ServerRole::from_stored(text),
+                ServerRole::Unknown,
+                "{text:?}"
+            );
             assert_eq!(SpaceRole::from_stored(text), SpaceRole::Unknown, "{text:?}");
         }
         assert_eq!(ServerRole::parse("unknown"), None);

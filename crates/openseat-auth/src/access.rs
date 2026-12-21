@@ -409,7 +409,12 @@ mod tests {
                         "{case}"
                     );
                     assert_eq!(
-                        named_role(subject.user_id, ServerRole::Unknown, &subject.groups, &rules),
+                        named_role(
+                            subject.user_id,
+                            ServerRole::Unknown,
+                            &subject.groups,
+                            &rules
+                        ),
                         None,
                         "{case}"
                     );
@@ -428,7 +433,11 @@ mod tests {
             groups: vec![group],
         };
         let rules = vec![
-            rule(space_id, Principal::User(subject.user_id), SpaceRole::Unknown),
+            rule(
+                space_id,
+                Principal::User(subject.user_id),
+                SpaceRole::Unknown,
+            ),
             rule(space_id, Principal::Group(group), SpaceRole::Unknown),
         ];
         let owner_id = UserId::new();
@@ -441,7 +450,12 @@ mod tests {
         assert_eq!(space_role(&subject, &access), None);
         assert!(!may_open(Who::User(&subject), &access));
         assert_eq!(
-            named_role(subject.user_id, ServerRole::Publisher, &subject.groups, &rules),
+            named_role(
+                subject.user_id,
+                ServerRole::Publisher,
+                &subject.groups,
+                &rules
+            ),
             None
         );
         let mut rules = rules;
@@ -455,7 +469,12 @@ mod tests {
         };
         assert_eq!(space_role(&subject, &access), Some(SpaceRole::Viewer));
         assert_eq!(
-            named_role(subject.user_id, ServerRole::Publisher, &subject.groups, &rules),
+            named_role(
+                subject.user_id,
+                ServerRole::Publisher,
+                &subject.groups,
+                &rules
+            ),
             Some(SpaceRole::Viewer)
         );
     }

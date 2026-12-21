@@ -2,8 +2,8 @@
 //! `login_attempts`.
 
 use super::{
-    SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed,
-    repeated_insert, unmatched,
+    SqliteStore, execute, fetch_list, fetch_opt, get, json, map_error, parsed, repeated_insert,
+    unmatched,
 };
 use crate::model::{
     AttemptPolicy, DeletedCredentials, Group, Identity, IdentityId, LoginAttempt, LoginReservation,

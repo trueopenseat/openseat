@@ -4787,7 +4787,12 @@ async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {
     let no_rules = [];
     for (space, opens) in [(&mine, false), (&open, false), (&shown, true)] {
         let access = SpaceAccess::of(space, &no_rules);
-        assert_eq!(may_open(Who::User(&subject), &access), opens, "{}", space.name);
+        assert_eq!(
+            may_open(Who::User(&subject), &access),
+            opens,
+            "{}",
+            space.name
+        );
     }
 }
 

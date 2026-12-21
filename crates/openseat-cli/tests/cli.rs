@@ -1972,14 +1972,14 @@ fn a_role_made_by_a_newer_hub_is_shown_as_unknown() {
     let mock = newer_hub_mock();
     let home = Home::new();
     let ran = run(
-        home.signed_in(&mock).args(["admin", "users", "show", "carol"]),
+        home.signed_in(&mock)
+            .args(["admin", "users", "show", "carol"]),
         "",
     )
     .expect(0);
     assert!(ran.stdout.contains("role:     unknown"), "{ran:#?}");
     let ran = run(
-        home.signed_in(&mock)
-            .args(["access", "show", "-s", "demo"]),
+        home.signed_in(&mock).args(["access", "show", "-s", "demo"]),
         "",
     )
     .expect(0);
@@ -2020,14 +2020,18 @@ fn a_role_the_command_line_does_not_know_is_refused_before_anything_is_sent() {
         "is not a server role",
     );
     refused(
-        &["access", "grant", "--user", "bob", "--role", "unknown", "-s", "demo"],
+        &[
+            "access", "grant", "--user", "bob", "--role", "unknown", "-s", "demo",
+        ],
         "is not a space role",
     );
     let sent = |mock: &Mock| mock.requests().iter().filter(|r| r.method != "GET").count();
     assert_eq!(sent(&mock), 0);
     // The rule of carol cannot be sent back, so a grant that leaves it is refused.
     let ran = refused(
-        &["access", "grant", "--user", "bob", "--role", "viewer", "-s", "demo"],
+        &[
+            "access", "grant", "--user", "bob", "--role", "viewer", "-s", "demo",
+        ],
         "a role this command line does not know",
     );
     assert!(ran.all().contains("carol"), "{ran:#?}");

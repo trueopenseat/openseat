@@ -3017,9 +3017,7 @@ async fn a_role_key_this_release_does_not_know_reads_as_no_access_and_is_kept() 
     let path = dir.path().join("hub.db");
     role_keys::run(|| {
         let path = path.clone();
-        async move {
-            openseat_store::HubStore::from(SqliteStore::open(&path, NOW).await.unwrap())
-        }
+        async move { openseat_store::HubStore::from(SqliteStore::open(&path, NOW).await.unwrap()) }
     })
     .await;
 }

@@ -1,6 +1,8 @@
 //! Users: the caller's own account, and administration.
 
-use super::{ApiResult, Caller, IfMatch, Json, Query, created, no_content, not_found, ok, page, unknown_role};
+use super::{
+    ApiResult, Caller, IfMatch, Json, Query, created, no_content, not_found, ok, page, unknown_role,
+};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
