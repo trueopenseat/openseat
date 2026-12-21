@@ -114,21 +114,48 @@ fn quoted(text: &str) -> String {
     toml::Value::String(text.to_owned()).to_string()
 }
 
+/// What a scan of a rustup home found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RustScan {
+    /// One entry per version, sorted by version.
+    pub found: Vec<Found>,
+    /// Toolchains that were not run or not listed, each with the reason.
+    pub skipped: Vec<String>,
+}
+
 /// The Rust toolchains of a rustup home: for each
-/// `toolchains/<name>/bin/cargo` with `rustc` beside it that
-/// [`toolchain::probe`] accepts, one entry. Its version is the release
-/// (`1.97.0`), or `beta` or `nightly-YYYY-MM-DD` for a toolchain of that
-/// channel. One per version, sorted by version.
-pub fn rust_toolchains_in(rustup_home: &Path) -> Vec<Found> {
+/// `toolchains/<name>/bin/cargo` with `rustc` beside it, one entry when
+/// [`toolchain::probe`] accepts it. Its version is the release (`1.97.0`),
+/// or `beta` or `nightly-YYYY-MM-DD` for a toolchain of that channel.
+///
+/// A toolchain is run only when its `cargo`, its `rustc` and every directory
+/// above them are owned by root or by the user who runs this command, and
+/// none of them can be written by the group or others (a sticky directory
+/// such as `/tmp` is let through). So a user's toolchain is never run by
+/// root, and nobody else's files are run by anybody. The rest are listed in
+/// `skipped`, as are toolchains whose version `[[interpreters.rust]]` would
+/// refuse. A relative home is not scanned.
+pub fn rust_toolchains_in(rustup_home: &Path) -> RustScan {
+    let mut scan = RustScan::default();
+    if !rustup_home.is_absolute() {
+        return scan;
+    }
+    let me = rustix::process::geteuid().as_raw();
     let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
     let Ok(entries) = std::fs::read_dir(rustup_home.join("toolchains")) else {
-        return Vec::new();
+        return scan;
     };
     let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     dirs.sort();
     for dir in dirs {
         let cargo = dir.join("bin/cargo");
-        if !cargo.is_file() || !dir.join("bin/rustc").is_file() {
+        let rustc = dir.join("bin/rustc");
+        if !cargo.is_file() || !rustc.is_file() {
+            continue;
+        }
+        if let Err(why) = trusted(&cargo, me).and_then(|()| trusted(&rustc, me)) {
+            scan.skipped
+                .push(format!("{}: not run, {why}", dir.display()));
             continue;
         }
         let Ok(probed) = toolchain::probe(&cargo) else {
@@ -136,12 +163,46 @@ pub fn rust_toolchains_in(rustup_home: &Path) -> Vec<Found> {
         };
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let version = channel_version(name).unwrap_or(probed.release);
+        if !openseat_types::config::is_rust_version(&version) {
+            scan.skipped.push(format!(
+                "{}: not listed, its version `{version}` is not one that [[interpreters.rust]] takes",
+                dir.display()
+            ));
+            continue;
+        }
         found.entry(version).or_insert(cargo);
     }
-    found
+    scan.found = found
         .into_iter()
         .map(|(version, path)| Found { version, path })
-        .collect()
+        .collect();
+    scan
+}
+
+/// Whether the file at `path`, and every directory above its real place,
+/// is owned by root or `me` and cannot be written by the group or others.
+fn trusted(path: &Path, me: u32) -> std::result::Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let real =
+        std::fs::canonicalize(path).map_err(|e| format!("{}: {}", path.display(), e.kind()))?;
+    let mut at: Option<&Path> = Some(&real);
+    while let Some(entry) = at {
+        let meta =
+            std::fs::metadata(entry).map_err(|e| format!("{}: {}", entry.display(), e.kind()))?;
+        if meta.uid() != 0 && meta.uid() != me {
+            return Err(format!("`{}` belongs to another user", entry.display()));
+        }
+        let writable = meta.mode() & 0o022 != 0;
+        let sticky_dir = meta.is_dir() && meta.mode() & 0o1000 != 0;
+        if writable && !sticky_dir {
+            return Err(format!(
+                "`{}` can be written by its group or others",
+                entry.display()
+            ));
+        }
+        at = entry.parent();
+    }
+    Ok(())
 }
 
 /// `beta` for `beta-x86_64-unknown-linux-gnu`, and `nightly-2026-11-01` for
@@ -188,9 +249,12 @@ fn in_a_home(path: &Path) -> bool {
 /// What the command prints.
 pub fn run_command() -> String {
     let (python, r) = detect_in(&search_dirs());
-    let rust = rust_toolchains_in(&rustup_home());
-    if python.is_empty() && r.is_empty() && rust.is_empty() {
-        return "# No Python or R interpreter was found on the PATH or in the usual places.\n\
+    let scan = rustup_home()
+        .map(|home| rust_toolchains_in(&home))
+        .unwrap_or_default();
+    let rust = scan.found;
+    if python.is_empty() && r.is_empty() && rust.is_empty() && scan.skipped.is_empty() {
+        return "# No Python, R or Rust interpreter was found on the PATH or in the usual places.\n\
                 # Install one, then list it in hub.toml:\n\
                 #\n\
                 # [[interpreters.python]]\n\
@@ -202,20 +266,33 @@ pub fn run_command() -> String {
         "# Paste into hub.toml, and remove what publishers should not use.\n\n{}",
         to_toml(&python, &r, &rust)
     );
+    for line in &scan.skipped {
+        out.push_str(&format!("# Rust toolchain {line}\n"));
+    }
     if !r.is_empty() {
         out.push_str(R_REPOSITORY_NOTE);
     }
     out
 }
 
-/// `$RUSTUP_HOME`, else `$HOME/.rustup`.
-fn rustup_home() -> PathBuf {
-    if let Some(home) = std::env::var_os("RUSTUP_HOME").filter(|h| !h.is_empty()) {
-        return PathBuf::from(home);
+/// `$RUSTUP_HOME`, else `$HOME/.rustup`. `None` when the one that applies
+/// is empty or not an absolute path: nothing is scanned then.
+fn rustup_home() -> Option<PathBuf> {
+    rustup_home_of(std::env::var_os("RUSTUP_HOME"), std::env::var_os("HOME"))
+}
+
+fn rustup_home_of(
+    rustup_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let absolute = |text: std::ffi::OsString| {
+        let path = PathBuf::from(text);
+        path.is_absolute().then_some(path)
+    };
+    match rustup_home {
+        Some(set) => absolute(set),
+        None => absolute(home?).map(|home| home.join(".rustup")),
     }
-    std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".rustup"))
-        .unwrap_or_default()
 }
 
 /// Printed when R is found: R content also needs a repository, and that
@@ -481,7 +558,9 @@ mod tests {
         for name in ["cargo", "rustc"] {
             std::fs::hard_link(proxy.join("rustup"), bad.join(name)).unwrap();
         }
-        let found = rust_toolchains_in(home.path());
+        let scan = rust_toolchains_in(home.path());
+        assert!(scan.skipped.is_empty(), "{:?}", scan.skipped);
+        let found = scan.found;
         let versions: Vec<&str> = found.iter().map(|f| f.version.as_str()).collect();
         assert_eq!(versions, ["1.97.0", "nightly-2026-11-01"]);
         assert!(found[0].path.ends_with("bin/cargo"));
@@ -491,7 +570,10 @@ mod tests {
                     .join("toolchains/nightly-2026-11-01-x86_64-unknown-linux-gnu")
             )
         );
-        assert!(rust_toolchains_in(&home.path().join("absent")).is_empty());
+        assert_eq!(
+            rust_toolchains_in(&home.path().join("absent")),
+            RustScan::default()
+        );
 
         let text = format!(
             "[server]\nhub_host = \"hub.example.com\"\n[content]\nmode = \"subdomain\"\n\
@@ -511,6 +593,103 @@ mod tests {
         let text = to_toml(&[], &[], &in_home);
         assert!(text.starts_with(RUST_HOME_NOTE), "{text}");
         assert!(text.contains("[[interpreters.rust]]"));
+    }
+
+    /// A fake toolchain named `name` under `home`.
+    fn fake_toolchain(home: &Path, name: &str, release: &str) -> PathBuf {
+        let bin = home.join("toolchains").join(name).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        script(
+            &bin,
+            "cargo",
+            &format!("echo 'cargo {release} (abc 2026-10-01)'"),
+        );
+        script(
+            &bin,
+            "rustc",
+            &format!(
+                "printf 'rustc {release}\\ncommit-hash: abc123def\\nhost: x86_64-unknown-linux-gnu\\nrelease: {release}\\n'"
+            ),
+        );
+        bin
+    }
+
+    #[test]
+    fn a_toolchain_others_can_write_is_not_run() {
+        let home = tempfile::tempdir().unwrap();
+        // The marker is written if the toolchain runs.
+        let marker = home.path().join("ran");
+        let bin = fake_toolchain(home.path(), "1.97.0-x", "1.97.0");
+        std::fs::write(
+            bin.join("cargo"),
+            format!(
+                "#!/bin/sh\ntouch {}\necho 'cargo 1.97.0 (a 2026-10-01)'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let scan = rust_toolchains_in(home.path());
+        assert!(scan.found.is_empty(), "{scan:?}");
+        assert!(
+            scan.skipped[0].contains("written by its group or others"),
+            "{scan:?}"
+        );
+        assert!(!marker.exists());
+        // The same, with the mode fixed: it runs.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(rust_toolchains_in(home.path()).found.len(), 1);
+        // A file of another user is not run either. Skipped when this
+        // process may not change owners.
+        if std::os::unix::fs::chown(bin.join("cargo"), Some(54321), None).is_ok() {
+            let scan = rust_toolchains_in(home.path());
+            if rustix::process::geteuid().as_raw() != 54321 {
+                assert!(scan.found.is_empty(), "{scan:?}");
+                assert!(
+                    scan.skipped[0].contains("belongs to another user"),
+                    "{scan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_relative_or_empty_rustup_home_scans_nothing() {
+        use std::ffi::OsString;
+        let os = |t: &str| Some(OsString::from(t));
+        assert_eq!(rustup_home_of(os("rustup"), os("/home/a")), None);
+        assert_eq!(rustup_home_of(os(""), os("/home/a")), None);
+        assert_eq!(rustup_home_of(None, os("home/a")), None);
+        assert_eq!(rustup_home_of(None, os("")), None);
+        assert_eq!(rustup_home_of(None, None), None);
+        assert_eq!(
+            rustup_home_of(os("/opt/rustup"), None),
+            Some("/opt/rustup".into())
+        );
+        assert_eq!(
+            rustup_home_of(None, os("/home/a")),
+            Some("/home/a/.rustup".into())
+        );
+        // A relative path given to the scan itself reads nothing.
+        assert_eq!(rust_toolchains_in(Path::new("rel")), RustScan::default());
+    }
+
+    #[test]
+    fn a_toolchain_the_configuration_would_refuse_is_printed_as_a_comment() {
+        let home = tempfile::tempdir().unwrap();
+        fake_toolchain(home.path(), "1.97.0-x", "1.97.0");
+        fake_toolchain(
+            home.path(),
+            "nightly-x86_64-unknown-linux-gnu",
+            "1.99.0-nightly",
+        );
+        fake_toolchain(home.path(), "dev-x86_64-unknown-linux-gnu", "1.99.0-dev");
+        let scan = rust_toolchains_in(home.path());
+        let versions: Vec<&str> = scan.found.iter().map(|f| f.version.as_str()).collect();
+        assert_eq!(versions, ["1.97.0"]);
+        assert_eq!(scan.skipped.len(), 2, "{scan:?}");
+        assert!(scan.skipped.iter().any(|l| l.contains("1.99.0-nightly")));
+        assert!(scan.skipped.iter().any(|l| l.contains("1.99.0-dev")));
     }
 
     #[test]

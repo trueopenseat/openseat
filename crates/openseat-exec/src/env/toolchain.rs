@@ -4,9 +4,14 @@
 //! proxy is refused: it is one program under many names, and it would fetch
 //! and choose a toolchain when it runs, which a build must never do.
 
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// What `cargo -V` and `rustc -vV` say about a listed toolchain.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,22 +113,80 @@ pub fn probe(cargo: &Path) -> Result<Toolchain, String> {
     })
 }
 
+/// How long `cargo -V` and `rustc -vV` may take.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most a probe reads from a program.
+const PROBE_OUTPUT_MAX: u64 = 64 * 1024;
+
 fn run(program: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program)
+    run_within(program, args, PROBE_TIMEOUT)
+}
+
+/// Runs a program with an empty environment from `/`, and reads at most
+/// [`PROBE_OUTPUT_MAX`] bytes of its output. A program that takes longer
+/// than `limit`, or says more, is killed.
+fn run_within(program: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    let shown = program.display();
+    let mut child = Command::new(program)
         .args(args)
         .env_clear()
+        .current_dir("/")
+        // Its own process group, so that a kill reaches what it started.
+        .process_group(0)
         .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{} does not run: {}", program.display(), e.kind()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{} {} failed: {}",
-            program.display(),
-            args.join(" "),
-            out.status
-        ));
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{shown} does not run: {}", e.kind()))?;
+    let stdout = child.stdout.take();
+    let flooded = Arc::new(AtomicBool::new(false));
+    let flag = flooded.clone();
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(out) = stdout {
+            let _ = out.take(PROBE_OUTPUT_MAX + 1).read_to_end(&mut text);
+        }
+        if text.len() as u64 > PROBE_OUTPUT_MAX {
+            flag.store(true, Ordering::SeqCst);
+        }
+        text
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < limit && !flooded.load(Ordering::SeqCst) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None) => {
+                if let Some(group) = rustix::process::Pid::from_raw(child.id() as i32) {
+                    let _ =
+                        rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                let text = reader.join().unwrap_or_default();
+                return Err(if text.len() as u64 > PROBE_OUTPUT_MAX {
+                    format!("{shown} says too much")
+                } else {
+                    format!(
+                        "{shown} took longer than {} seconds",
+                        limit.as_secs().max(1)
+                    )
+                });
+            }
+            Err(e) => return Err(format!("{shown} cannot be waited for: {}", e.kind())),
+        }
+    };
+    let text = reader.join().unwrap_or_default();
+    if text.len() as u64 > PROBE_OUTPUT_MAX {
+        return Err(format!("{shown} says too much"));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    if !status.success() {
+        return Err(format!("{shown} {} failed: {status}", args.join(" ")));
+    }
+    Ok(String::from_utf8_lossy(&text).into_owned())
 }
 
 /// The C linker a Rust build links with.
@@ -176,6 +239,26 @@ pub(crate) mod tests {
         assert!(t.verbose.contains("LLVM version"));
         assert!(!is_rustup_proxy(&dir.join("bin/cargo")));
         assert!(probe(&dir.join("bin/missing")).is_err());
+    }
+
+    #[test]
+    fn a_probe_that_hangs_or_says_too_much_is_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slow = tmp.path().join("slow");
+        script(&slow, "sleep 30");
+        let started = Instant::now();
+        let e = run_within(&slow, &[], Duration::from_millis(300)).unwrap_err();
+        assert!(e.contains("took longer"), "{e}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let loud = tmp.path().join("loud");
+        script(&loud, "yes");
+        let e = run_within(&loud, &[], Duration::from_secs(10)).unwrap_err();
+        assert!(e.contains("says too much"), "{e}");
+        // It runs from `/` with nothing in its environment.
+        let here = tmp.path().join("here");
+        script(&here, "pwd; env | wc -l");
+        let said = run_within(&here, &[], Duration::from_secs(10)).unwrap();
+        assert!(said.starts_with("/\n"), "{said}");
     }
 
     #[test]

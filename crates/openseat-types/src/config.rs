@@ -3005,9 +3005,44 @@ fn is_http_url(url: &str) -> bool {
     })
 }
 
+/// The host of a Cargo registry URL: `sparse+https://host[:port]/...` or
+/// `registry+https://host[:port]/...`. The authority is read strictly: it
+/// ends at the first `/`, `?` or `#`, holds no `@` (so no credentials end up
+/// in `hub.toml`), and its port is digits only. A `sparse+` URL ends in `/`.
+/// `None` for anything else.
+pub fn cargo_registry_host(url: &str) -> Option<&str> {
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let (rest, sparse) = match url.strip_prefix("sparse+https://") {
+        Some(rest) => (rest, true),
+        None => (url.strip_prefix("registry+https://")?, false),
+    };
+    if sparse && !rest.ends_with('/') {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port
+        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    is_host_name(host).then_some(host)
+}
+
 /// A Rust toolchain's name in `[[interpreters.rust]]`: `1.97`, `1.97.0`,
 /// `beta` or `nightly-YYYY-MM-DD`.
-fn is_rust_version(version: &str) -> bool {
+pub fn is_rust_version(version: &str) -> bool {
     if version == "beta" {
         return true;
     }
@@ -3986,18 +4021,10 @@ impl HubConfig {
             "repositories.r_platform",
             "must be one path segment, for example \"noble\"",
         )?;
-        let cargo = self.repositories.cargo.as_str();
-        let host = cargo
-            .strip_prefix("sparse+https://")
-            .or_else(|| cargo.strip_prefix("registry+https://"))
-            .map(|rest| rest.split(['/', ':', '?', '#']).next().unwrap_or(""));
         ensure(
-            host.is_some_and(is_host_name)
-                && !cargo
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()),
+            cargo_registry_host(&self.repositories.cargo).is_some(),
             "repositories.cargo",
-            "must be a URL that begins with sparse+https:// or registry+https://, with a host name",
+            "must be a URL that begins with sparse+https:// or registry+https://, with a host name, an optional port and no user name or password; a sparse+ URL ends in /",
         )
     }
 
@@ -6927,6 +6954,13 @@ path = "/usr/bin/python3.12"
             "sparse+http://index.crates.io/",
             "sparse+https://",
             "sparse+https://Bad_Host/",
+            "sparse+https://user:token@crates.example.test/",
+            "sparse+https://index.crates.io:x@mirror.example.test/",
+            "registry+https://user@crates.example.test/index",
+            "sparse+https://crates.example.test",
+            "sparse+https://crates.example.test:80x/",
+            "sparse+https://crates.example.test:/",
+            "sparse+https://crates.example.test/a b/",
         ] {
             refused(
                 &with("repositories", &format!("cargo = \"{bad}\"")),
@@ -6934,11 +6968,18 @@ path = "/usr/bin/python3.12"
                 "sparse+https://",
             );
         }
-        HubConfig::parse(&with(
-            "repositories",
-            "cargo = \"sparse+https://crates.example.test/\"",
-        ))
-        .unwrap();
+        for good in [
+            "sparse+https://crates.example.test/",
+            "sparse+https://crates.example.test:8443/index/",
+            "registry+https://crates.example.test/index",
+        ] {
+            HubConfig::parse(&with("repositories", &format!("cargo = \"{good}\""))).unwrap();
+        }
+        assert_eq!(
+            cargo_registry_host("sparse+https://crates.example.test:8443/index/"),
+            Some("crates.example.test")
+        );
+        assert_eq!(cargo_registry_host("sparse+https://a@b.test/"), None);
     }
 
     #[test]
