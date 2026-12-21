@@ -582,7 +582,7 @@ impl Instance {
             space_id: self.space,
             bundle_path: self.bundle.clone(),
             env_path: self.env.clone(),
-            interpreter_path: INTERPRETER.into(),
+            interpreter_path: Some(INTERPRETER.into()),
             command: vec!["python".into(), "main.py".into()],
             workdir: self.bundle.join("app"),
             limits: Limits {
@@ -628,7 +628,7 @@ impl Instance {
 struct StartFields<'a> {
     bundle: &'a mut PathBuf,
     env: &'a mut PathBuf,
-    interpreter: &'a mut PathBuf,
+    interpreter: &'a mut Option<PathBuf>,
     command: &'a mut Vec<String>,
     workdir: &'a mut PathBuf,
     limits: &'a mut Limits,
@@ -938,11 +938,11 @@ fn paths_with_dots_or_outside_their_place_are_refused() {
         ),
         (
             "interpreter",
-            instance.with(|s| *s.interpreter = "/bin/sh".into()),
+            instance.with(|s| *s.interpreter = Some("/bin/sh".into())),
         ),
         (
             "interpreter",
-            instance.with(|s| *s.interpreter = "/usr/bin/../bin/python3.12".into()),
+            instance.with(|s| *s.interpreter = Some("/usr/bin/../bin/python3.12".into())),
         ),
         ("command", instance.with(|s| s.command.clear())),
         (
@@ -1811,6 +1811,7 @@ fn start_build(world: &World, build: BuildId, key: &str, dir: &Path, lockfile: &
         environment_key: key.to_owned(),
         procedure: Procedure::PythonUvLock,
         proxy_port: 3128,
+        rust: None,
     }
 }
 

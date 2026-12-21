@@ -384,7 +384,7 @@ impl World {
             space_id: space,
             bundle_path: bundle.clone(),
             env_path: env,
-            interpreter_path: self.python.clone(),
+            interpreter_path: Some(self.python.clone()),
             command: vec![
                 "/bin/sh".to_owned(),
                 bundle.join("run.sh").to_string_lossy().into_owned(),
@@ -712,6 +712,7 @@ print("outside=" + tcp("192.0.2.1", 443), flush=True)
         environment_key: key.clone(),
         procedure: Procedure::PythonUvLock,
         proxy_port: 3128,
+        rust: None,
     };
     // What the Hub does before it asks for a build: a directory for this
     // build alone, and in it the socket of the build's proxy. Here the
@@ -1938,6 +1939,7 @@ fn a_directory_swapped_for_a_link_while_a_build_runs_never_shows_another_directo
         environment_key: key.clone(),
         procedure: Procedure::PythonUvLock,
         proxy_port: 3128,
+        rust: None,
     };
 
     // The Hub's user owns `builds` and `envs`, so it can give the names

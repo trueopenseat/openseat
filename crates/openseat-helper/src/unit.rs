@@ -1049,7 +1049,8 @@ pub struct InstanceParams<'a> {
     pub user: Owner,
     pub bundle: Checked<'a>,
     pub environment: Checked<'a>,
-    pub interpreter: &'a Path,
+    /// `None` for an environment with no interpreter (a Rust program).
+    pub interpreter: Option<&'a Path>,
     pub data: Checked<'a>,
     pub run_dir: Checked<'a>,
     /// The unit's Hub socket directory, bound read-only.
@@ -1062,7 +1063,7 @@ pub struct InstanceParams<'a> {
 
 /// The unit of an instance.
 pub fn instance(host: &Host, p: &InstanceParams<'_>) -> Unit {
-    let root = interpreter_root(p.interpreter);
+    let root = p.interpreter.and_then(interpreter_root);
     let mut extra: Vec<&Path> = vec![&host.launcher];
     if let Some(root) = &root {
         extra.push(root);
@@ -1546,6 +1547,7 @@ fn build_commands(p: &BuildParams<'_>) -> Result<Vec<Exec>, String> {
             let step = |code: String| exec(&rscript, vec!["--vanilla".into(), "-e".into(), code]);
             Ok(vec![step(install), step(restore)])
         }
+        Procedure::RustCargo => Err("this helper does not build Rust yet".to_owned()),
     }
 }
 
@@ -1608,6 +1610,7 @@ fn build_environment(p: &BuildParams<'_>) -> Vec<String> {
             env.push(format!("R_LIBS_SITE={}", dir("bootstrap-lib")));
             env.push(format!("R_LIBS_USER={}", dir("bootstrap-lib")));
         }
+        Procedure::RustCargo => {}
     }
     env
 }
@@ -1965,7 +1968,7 @@ mod tests {
                     },
                     bundle: dir("/var/lib/openseat/bundles/s/b", 2049, 11),
                     environment: dir("/var/lib/openseat/envs/k", 2049, 12),
-                    interpreter: Path::new(interpreter),
+                    interpreter: Some(Path::new(interpreter)),
                     data: dir("/var/lib/openseat/spaces/s/data", 2049, 13),
                     run_dir: dir("/run/openseat/i/abcdefghijkl", 25, 14),
                     workdir: Path::new("/var/lib/openseat/bundles/s/b/app"),

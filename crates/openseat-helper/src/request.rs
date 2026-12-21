@@ -1067,7 +1067,7 @@ impl Helper {
                 // names is compared with them inside the unit.
                 bundle: mounted::checked(bundle_path, &bundle)?,
                 environment: mounted::checked(env_path, &environment)?,
-                interpreter: interpreter_path,
+                interpreter: interpreter_path.as_deref(),
                 data: mounted::checked(&data_dir, &space)?,
                 run_dir: mounted::checked(&run_dir, &run)?,
                 hub_socket: match &hub_socket {
@@ -1111,10 +1111,14 @@ impl Helper {
             proxy_port,
             steps,
             bundle_path,
+            rust,
         } = operation
         else {
             unreachable!("called for `start_build` only");
         };
+        if *procedure == Procedure::RustCargo || rust.is_some() {
+            return Err(Refusal::refused("this helper does not build Rust yet"));
+        }
         let policy = &self.policy;
         let layout = &policy.layout;
         let data = self.data_root()?;
@@ -1141,6 +1145,7 @@ impl Helper {
             Procedure::PythonUvLock => "uv.lock",
             Procedure::PythonPylock => "pylock.toml",
             Procedure::RRenv => "renv.lock",
+            Procedure::RustCargo => "Cargo.lock",
         };
         let build_path = layout.build(*build_id);
         if *lockfile != build_path.join("project").join(expected) {
