@@ -854,8 +854,14 @@ The rules:
 
 **Roles.** This release reads a role it does not know, which a newer
 release made, as no access. The account still signs in, but it holds no
-server permission and reaches no space through that role, and a rule with
-such a role gives nothing. Each such role is logged once, as
+server permission. An account with an unknown server role opens no space
+at all: not its own spaces, not spaces granted to it by a known rule, and
+not spaces visible to all users. Only public spaces open, as for a
+visitor. A rule with an unknown role gives nothing. Following a Git
+source that such an account set up stops for good (`owner_lost_access`),
+and only that owner can turn it on again. A rebuild that such an account
+started is ended, and its remaining spaces are skipped. Each such role is
+logged once, as
 `role.unknown_key`. The release that lets administrators define roles
 needs this one first. During a rolling upgrade to it, an account with a
 custom role has less access on the members of this release until they

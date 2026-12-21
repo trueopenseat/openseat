@@ -457,7 +457,9 @@ openseat access grant --user bob --role viewer
 ```
 
 A role made by a newer Hub is shown as `unknown`. This command line cannot
-set it, and does not send it back.
+set it, and does not send it back. `access grant` and `access revoke` are
+refused on a space that holds a rule with such a role, unless the command
+replaces or removes that rule.
 
 `public` is refused with `isolation.protection_missing` on a Hub that uses
 the `process` backend.

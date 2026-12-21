@@ -475,6 +475,14 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 "Only an owner of the space may change who has access to it.",
             ));
         }
+        // A role this release does not know is never written: refuse it
+        // before anything is.
+        if rules.iter().any(|(_, role)| *role == SpaceRole::Unknown) {
+            return Err(Error::new(
+                ErrorCode::RoleNotFound,
+                "A rule names a role this release does not know.",
+            ));
+        }
         let mut seen = HashSet::new();
         for (principal, _) in rules {
             if !seen.insert(*principal) {

@@ -171,7 +171,11 @@ pub mod reference {
     /// The seeded role with this stored word. A role with none has an empty
     /// set, an empty reach and no every-space role.
     fn server(role: ServerRole) -> Option<&'static SeededRole> {
-        seeded(RoleKind::Server, role.as_str())
+        match role {
+            // A role this release does not know is no seeded role.
+            ServerRole::Unknown => None,
+            known => seeded(RoleKind::Server, known.as_str()),
+        }
     }
 
     fn space_set(key: &str) -> PermSet {
@@ -457,7 +461,10 @@ mod tests {
                 );
                 if server == ServerRole::Unknown {
                     assert_eq!(access::space_role(&s, &a), None, "{l}");
-                    // Only the three every account holds.
+                    // Only the three permissions every enabled account holds
+                    // (AC-44): the account still signs in and may read and
+                    // edit itself and make its own tokens, but its role
+                    // gives nothing more.
                     assert_eq!(reference::server_permissions(server).len(), 3, "{l}");
                 }
             }

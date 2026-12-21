@@ -8,7 +8,7 @@ use crate::testing::*;
 use crate::token::NewToken;
 use crate::{DAY, HOUR, MINUTE, SECOND};
 use openseat_store::model::{Principal as RulePrincipal, ServerRole, SpaceRole};
-use openseat_store::repo::{SessionRepo, SpaceRepo, TokenRepo, UserRepo};
+use openseat_store::repo::{AccessRepo, SessionRepo, SpaceRepo, TokenRepo, UserRepo};
 use openseat_types::ErrorCode;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::meta::Addressing;
@@ -4864,4 +4864,34 @@ async fn a_token_with_a_scope_entry_this_release_does_not_know_is_refused() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthInvalidCredentials);
+}
+
+#[tokio::test]
+async fn set_access_refuses_a_role_this_release_does_not_know_before_it_writes_anything() {
+    let hub = hub().await;
+    let alice = hub.user("alice", ServerRole::Publisher).await;
+    let bob = hub.user("bob", ServerRole::Publisher).await;
+    let space = hub.space("sales", &alice, Visibility::Private).await;
+    let owner = hub.principal(&alice).await;
+    let rules = [
+        (RulePrincipal::User(bob.id), SpaceRole::Viewer),
+        (RulePrincipal::User(alice.id), SpaceRole::Unknown),
+    ];
+    let err = hub
+        .auth
+        .set_access(&owner, space.id, space.revision, Visibility::Public, &rules)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RoleNotFound);
+    // Nothing was written: not the visibility, not the revision, no rule.
+    let stored = hub.store.space(space.id).await.unwrap().unwrap();
+    assert_eq!(stored.visibility, Visibility::Private);
+    assert_eq!(stored.revision, space.revision);
+    assert!(
+        hub.store
+            .list_access_rules(space.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
