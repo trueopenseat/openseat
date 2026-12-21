@@ -60,7 +60,7 @@ jobs:
       contents: read
       pages: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           submodules: true
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -69,7 +69,7 @@ jobs:
       - name: The default address of the Pages site
         id: pages
         if: ${{ vars.SITE_BASE_URL == '' }}
-        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Fetch the tools
         run: site/fetch-tools.sh "$RUNNER_TEMP/tools"
       - name: Build and check the site
@@ -77,7 +77,7 @@ jobs:
           SITE_TOOLS: ${{ runner.temp }}/tools
           SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
         run: site/build.sh dev "$RUNNER_TEMP/out"
-      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: ${{ runner.temp }}/out
 
@@ -100,7 +100,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   # Once a week: external links, with retries. It reports; it never blocks.
   external:
@@ -115,7 +115,7 @@ jobs:
       contents: read
       pages: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
         with:
           submodules: true
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -125,7 +125,7 @@ jobs:
       - name: The default address of the Pages site
         id: pages
         if: ${{ vars.SITE_BASE_URL == '' }}
-        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Fetch the tools
         run: site/fetch-tools.sh "$RUNNER_TEMP/tools"
       - name: Build the site and check its external links
