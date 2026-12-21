@@ -41,6 +41,7 @@ use crate::model::{
     SpaceHook, SpaceNotify,
 };
 use crate::model::{Inserted, MemberPod, RemoteChange, RemoteInstance, RemoteSweep, Room};
+use crate::model::{RoleRow, RoleUse, Written};
 #[cfg(feature = "postgres")]
 use crate::postgres::{HubLease, MembersRule, PgMemberHold, PgStore};
 use crate::repo::*;
@@ -56,6 +57,7 @@ use openseat_types::id::{
     ForeignBundleId, GrantId, GroupId, HookId, InstanceId, IntegrationId, MailId, OutputId,
     RebuildId, RunId, SessionId, SpaceId, TokenId, UserId, VersionId,
 };
+use openseat_types::permissions::RoleKind;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::IpAddr;
@@ -1128,6 +1130,18 @@ forward! {
         fn claim_saml_request(key: &str, provider_id: &str, now: Millis) -> StoreResult<bool>;
         fn finish_saml_sign_in(provider_id: &str, assertion_id: &str, replay_until: Millis, session: Option<&Session>, now: Millis) -> StoreResult<SamlFinish>;
         fn delete_expired_saml_rows(now: Millis) -> StoreResult<u64>;
+    }
+    RoleRepo {
+        fn list_roles() -> StoreResult<Vec<RoleRow>>;
+        fn role(kind: RoleKind, key: &str) -> StoreResult<Option<RoleRow>>;
+        fn role_by_name(kind: RoleKind, name: &str) -> StoreResult<Option<RoleRow>>;
+        fn role_use(kind: RoleKind, key: &str) -> StoreResult<RoleUse>;
+        fn group_server_roles() -> StoreResult<Vec<(GroupId, String)>>;
+        fn access_revision() -> StoreResult<i64>;
+        fn insert_role(role: &RoleRow) -> StoreResult<Written>;
+        fn update_role(role: &RoleRow) -> StoreResult<Written>;
+        fn delete_role(kind: RoleKind, key: &str, revision: i64, replace_with: Option<&str>, now: Millis) -> StoreResult<i64>;
+        fn set_group_server_role(group: GroupId, group_revision: i64, role: Option<(&str, i64)>, now: Millis) -> StoreResult<Written>;
     }
     HostAccountRepo {
         fn reserve_login_attempts(keys: &[(String, IpAddr, AttemptPolicy)], now: Millis) -> StoreResult<LoginReservations>;

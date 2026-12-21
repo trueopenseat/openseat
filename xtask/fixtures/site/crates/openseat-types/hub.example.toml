@@ -1,0 +1,6 @@
+# An example.
+
+[server]
+hub_host = "hub.example.test"
+#   [database]
+#   kind = "postgres"

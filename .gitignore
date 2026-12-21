@@ -1,1 +1,6 @@
 /target
+/site/content/
+/site/data/
+/site/public/
+/site/static/accent.css
+/site/static/giallo*.css

@@ -1,0 +1,42 @@
+# The documentation site of the Hub. The theme is the submodule below
+# site/themes/site-theme. `cargo xtask site` writes site/content and
+# site/data; the build gives the real base_url on its command line.
+base_url = "https://docs.example.test/dev/"
+title = "OpenSeat"
+description = "Documentation of True Open Seat Hub."
+theme = "site-theme"
+default_language = "en"
+build_search_index = false
+generate_feeds = false
+compile_sass = false
+
+[link_checker]
+internal_level = "error"
+
+[markdown]
+smart_punctuation = false
+
+[markdown.highlighting]
+style = "class"
+theme = "github-light"
+
+[extra]
+product = "True Open Seat Hub"
+product_label = "Hub docs"
+pronunciation = "/əu.pən'si:t/"
+pronunciation_label = "pronounced open seat"
+repository = "https://github.com/trueopenseat/openseat"
+licence = "Apache-2.0"
+owner = "trueseat"
+footer_links = [
+  { title = "Changelog", url = "@/project/changelog/_index.md" },
+  { title = "Security", url = "@/project/security.md" },
+]
+entry_points = [
+  { title = "Install", path = "@/start/install.md", text = "Build or install the Hub and start it on your own machine." },
+  { title = "Content types", path = "@/publish/content-types.md", text = "How a kind of content is built and run, and how to write a type of your own." },
+  { title = "Troubleshooting", path = "@/reference/troubleshooting.md", text = "Every error code, with what it means and what to do about it." },
+]
+products = [
+  { name = "True Open Seat Hub", url = "https://github.com/trueopenseat/openseat" },
+]

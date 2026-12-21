@@ -44,6 +44,7 @@ mod remains;
 mod remote;
 mod report;
 mod reviews;
+pub(crate) mod roles;
 mod runs;
 mod saml;
 mod schedules;
@@ -951,6 +952,7 @@ pub(crate) mod sqlstate {
 /// SQLite store gives for the same key. Every unique key of the baseline
 /// is listed; the test `every_unique_key_is_named` keeps it so.
 pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
+    ("access_revision_pkey", UniqueMeans::NameTaken),
     ("access_rules_pkey", UniqueMeans::NameTaken),
     (
         "access_rules_space_id_principal_kind_principal_id_key",
@@ -1036,6 +1038,8 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
     ("rebuilds_running", UniqueMeans::NameTaken),
     ("remains_pkey", UniqueMeans::NameTaken),
     ("retired_connect_keys_pkey", UniqueMeans::NameTaken),
+    ("roles_kind_name_key", UniqueMeans::NameTaken),
+    ("roles_pkey", UniqueMeans::Conflict),
     ("runs_pkey", UniqueMeans::NameTaken),
     ("saml_assertions_pkey", UniqueMeans::NameTaken),
     ("saml_requests_pkey", UniqueMeans::NameTaken),
@@ -1083,6 +1087,9 @@ pub const UNIQUE_KEYS: &[(&str, UniqueMeans)] = &[
 pub enum UniqueMeans {
     NameTaken,
     ExternalNameTaken,
+    /// The key of a record is taken: the store's own check answers
+    /// `Conflict` for it.
+    Conflict,
 }
 
 /// The error of a refused unique key, by the key's name. A key the list
@@ -1094,6 +1101,7 @@ fn unique_error(constraint: Option<&str>) -> StoreError {
         .map(|(_, means)| *means)
     {
         Some(UniqueMeans::ExternalNameTaken) => StoreError::ExternalNameTaken,
+        Some(UniqueMeans::Conflict) => StoreError::Conflict,
         Some(UniqueMeans::NameTaken) | None => StoreError::NameTaken,
     }
 }

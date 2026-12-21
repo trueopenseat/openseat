@@ -5,6 +5,8 @@
 //! dependencies. `cargo xtask check-kinds` enforces kind-neutral code
 //! (C37, C53): only the code of a backend kind names that kind.
 
+mod site;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -270,8 +272,15 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("site") => site::main(std::env::args().skip(2)),
+        Some("site-urls") => site::urls_main(std::env::args().skip(2)),
+        Some("site-tools") => site::tools_main(),
+        Some("site-versions") => site::versions_main(std::env::args().skip(2)),
+        Some("site-assemble") => site::assemble_main(std::env::args().skip(2)),
         _ => {
-            eprintln!("usage: cargo xtask check-deps | check-kinds | check-cluster-tests");
+            eprintln!(
+                "usage: cargo xtask check-deps | check-kinds | check-cluster-tests | site | site-urls | site-tools | site-versions | site-assemble"
+            );
             ExitCode::FAILURE
         }
     }

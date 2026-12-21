@@ -17,6 +17,7 @@ use openseat_types::id::{
     OutputId, RebuildId, RunId, SessionId, SpaceId, SpaceName, TokenId, UserId, VersionId,
 };
 use openseat_types::params::ParamDecls;
+use openseat_types::permissions::{Kind as PermKind, Perm, PermSet, RoleKind};
 use openseat_types::plan::VersionPlan;
 pub use openseat_types::podman::StoredUid;
 use openseat_types::project::Visibility;
@@ -127,6 +128,217 @@ pub fn note_unknown_role(kind: &'static str, key: &str) -> bool {
     );
     noted.push((kind, key));
     true
+}
+
+/// The most roles of one kind the Hub holds (§11 of the design of roles).
+pub const MAX_ROLES_PER_KIND: usize = 64;
+
+/// The permission names noted so far, at most [`NOTED_LIMIT`].
+static NOTED_PERMISSIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// The role kinds noted so far, at most [`NOTED_LIMIT`].
+static NOTED_ROLE_KINDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes a text in `seen`: true the first time, when it is also remembered.
+fn first_time(seen: &std::sync::Mutex<Vec<String>>, text: &str) -> Option<String> {
+    let text: String = text.chars().take(64).collect();
+    let Ok(mut noted) = seen.lock() else {
+        return None;
+    };
+    if noted.contains(&text) || noted.len() >= NOTED_LIMIT {
+        return None;
+    }
+    noted.push(text.clone());
+    Some(text)
+}
+
+/// Notes a permission name this release does not know. True the first time
+/// this process sees it, and then it logs it. At most 1024 names are
+/// remembered; after that, nothing more is logged.
+pub fn note_unknown_permission(name: &str) -> bool {
+    let Some(name) = first_time(&NOTED_PERMISSIONS, name) else {
+        return false;
+    };
+    tracing::warn!(
+        "role.unknown_permission: {name:?} is not a permission this release knows. It is left out \
+         of the role on this member."
+    );
+    true
+}
+
+/// Notes a `kind` text that is neither `server` nor `space`. True the first
+/// time this process sees it, and then it logs it.
+pub fn note_unknown_role_kind(kind: &str) -> bool {
+    let Some(kind) = first_time(&NOTED_ROLE_KINDS, kind) else {
+        return false;
+    };
+    tracing::warn!(
+        "role.unknown_kind: a role of the kind {kind:?} is not one this release knows. It is not \
+         read."
+    );
+    true
+}
+
+/// The text of a role's kind, as the database holds it.
+pub fn role_kind_text(kind: RoleKind) -> &'static str {
+    match kind {
+        RoleKind::Server => "server",
+        RoleKind::Space => "space",
+    }
+}
+
+/// The kind a text names, if it names one.
+pub fn parse_role_kind(text: &str) -> Option<RoleKind> {
+    match text {
+        "server" => Some(RoleKind::Server),
+        "space" => Some(RoleKind::Space),
+        _ => None,
+    }
+}
+
+/// What a role holds: every permission of its kind (`*`, stored as that
+/// one character), or a set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RolePerms {
+    All,
+    Set(PermSet),
+}
+
+impl RolePerms {
+    /// The permissions, for a role of `kind`: `All` is every permission of
+    /// the kind.
+    pub fn set(self, kind: RoleKind) -> PermSet {
+        match self {
+            RolePerms::All => PermSet::kind(match kind {
+                RoleKind::Server => PermKind::Server,
+                RoleKind::Space => PermKind::Space,
+            }),
+            RolePerms::Set(set) => set,
+        }
+    }
+
+    /// Reads the stored text of a role of `kind`. A name this release does
+    /// not know, or of another kind than the role's, is left out and noted.
+    pub fn from_stored(text: &str, kind: RoleKind) -> RolePerms {
+        if text == "*" {
+            return RolePerms::All;
+        }
+        let own = match kind {
+            RoleKind::Server => PermKind::Server,
+            RoleKind::Space => PermKind::Space,
+        };
+        let mut set = PermSet::EMPTY;
+        for name in text.split(' ').filter(|name| !name.is_empty()) {
+            match name.parse::<Perm>() {
+                Ok(perm) if perm.kind() == own => set = set.with(perm),
+                Ok(_) | Err(_) => {
+                    note_unknown_permission(name);
+                }
+            }
+        }
+        RolePerms::Set(set)
+    }
+
+    /// The text an update stores: the names of `self`, and every name of
+    /// `stored` that this release does not know (a newer release wrote
+    /// it), sorted and separated by one space.
+    pub fn to_stored_keeping(self, stored: &str) -> String {
+        let mut names: Vec<String> = match self {
+            RolePerms::All => return "*".to_owned(),
+            RolePerms::Set(set) => set.names().into_iter().map(str::to_owned).collect(),
+        };
+        for name in stored
+            .split(' ')
+            .filter(|name| !name.is_empty() && *name != "*")
+        {
+            if name.parse::<Perm>().is_err() {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        names.dedup();
+        names.join(" ")
+    }
+
+    /// The text stored: `*`, or the sorted names separated by one space.
+    pub fn to_stored(self) -> String {
+        match self {
+            RolePerms::All => "*".to_owned(),
+            RolePerms::Set(set) => set.names().join(" "),
+        }
+    }
+}
+
+/// A role as the database holds it (§11 of the design of roles).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleRow {
+    pub kind: RoleKind,
+    /// What other tables store.
+    pub key: String,
+    /// What people see. Unique within the kind.
+    pub name: String,
+    pub description: String,
+    pub permissions: RolePerms,
+    /// For a server role: `*`, or a space role's key. `None` for a space
+    /// role.
+    pub reach: Option<String>,
+    /// For a server role: the space role's key it gives in every space.
+    pub every_space: Option<String>,
+    pub locked: bool,
+    pub seeded: bool,
+    /// Moves by one with every change of the role.
+    pub revision: i64,
+    pub created_at: Millis,
+    pub updated_at: Millis,
+}
+
+/// What holds a role, and which roles name it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleUse {
+    /// Accounts whose `users.role` is the key (a server role).
+    pub users: u64,
+    /// Groups whose `groups.server_role` is the key (a server role).
+    pub groups: u64,
+    /// Access rules whose `role` is the key (a space role).
+    pub rules: u64,
+    /// The distinct spaces of those rules.
+    pub spaces: u64,
+    /// The roles whose `reach` or `every_space` is this key, by kind and
+    /// key.
+    pub named_by: Vec<(RoleKind, String)>,
+}
+
+/// The refusals of a role's shape, which need no database: the same for
+/// both stores, and for an insert and an update.
+pub(crate) fn refuse_role_shape(role: &RoleRow) -> Result<(), crate::repo::StoreError> {
+    use crate::repo::StoreError::Invalid;
+    if role.kind == RoleKind::Space && (role.reach.is_some() || role.every_space.is_some()) {
+        return Err(Invalid("a space role has no reach and no every-space role"));
+    }
+    if role.kind == RoleKind::Server && role.reach.is_none() {
+        return Err(Invalid("a server role has a reach"));
+    }
+    match role.permissions {
+        // `*` is what a locked role holds, and only the migration makes one.
+        RolePerms::All => return Err(Invalid("only a locked role holds every permission")),
+        RolePerms::Set(set) => {
+            let own = match role.kind {
+                RoleKind::Server => PermKind::Server,
+                RoleKind::Space => PermKind::Space,
+            };
+            if set.iter().any(|perm| perm.kind() != own) {
+                return Err(Invalid("a role holds only permissions of its own kind"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a write of a role answers: the role's new revision, and the
+/// access revision after the write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    pub revision: i64,
+    pub access_revision: i64,
 }
 
 role_enum! {
@@ -395,12 +607,14 @@ pub const LOCAL_SOURCE: &str = "local";
 /// flag in an `INTEGER` column holding 0 or 1; another database may keep
 /// it as a boolean. The schema description reads these, and only these,
 /// as flags.
-pub const FLAG_COLUMNS: [(&str, &str); 17] = [
+pub const FLAG_COLUMNS: [(&str, &str); 19] = [
     ("addresses", "is_primary"),
     ("deployments", "keep_settings"),
     ("device_codes", "fresh"),
     ("rebuilds", "allow_weaker"),
     ("rebuilds", "include_owner_integrations"),
+    ("roles", "locked"),
+    ("roles", "seeded"),
     ("runs", "params_given"),
     ("runs", "has_deadline"),
     ("saml_requests", "fresh"),

@@ -719,7 +719,7 @@ with a constant default, so no table is rewritten). From it on, a database
 is refused only when it holds a migration of a release more than one ahead
 of the binary, not when it holds any migration the binary does not know.
 Nothing changes for one node. See [A rolling upgrade across one
-release](#a-rolling-upgrade-across-one-release-stage-5-piece-5e2).
+release](#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
 
 The release before this one does not know the rule: it refuses a database
 at schema 34. So stepping onto this release is an upgrade with every node
@@ -866,6 +866,13 @@ logged once, as
 needs this one first. During a rolling upgrade to it, an account with a
 custom role has less access on the members of this release until they
 are replaced.
+
+Migration 39 adds the roles: the table `roles` with the six roles of
+today, the table `access_revision`, and the column `groups.server_role`.
+It changes no row of `users`, `access_rules` or `tokens`. A member of the
+release before, which reads a role it does not know as no access, runs
+beside it. To go back further, restore the backup taken before the
+upgrade.
 
 To upgrade:
 

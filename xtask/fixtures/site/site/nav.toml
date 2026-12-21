@@ -1,0 +1,24 @@
+[[section]]
+id = "start"
+title = "Start here"
+pages = [
+  { doc = "docs/a.md", nav_title = "The doc", aliases = ["docs/old-a.md"] },
+  { doc = "docs/b.md" },
+  { readme = "Known limitations", nav_title = "Limits" },
+]
+
+[[section]]
+id = "reference"
+title = "Reference"
+pages = [
+  { doc = "docs/reference/gen.md" },
+  { special = "hub-toml" },
+]
+
+[[section]]
+id = "project"
+title = "Project"
+pages = [
+  { special = "changelog" },
+  { special = "security" },
+]

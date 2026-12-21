@@ -26,6 +26,7 @@ mod rebuilds;
 mod remains;
 mod remote;
 mod reviews;
+mod roles;
 mod runs;
 mod safeguards;
 mod saml;
@@ -188,6 +189,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         38,
         include_str!("../../migrations/sqlite/0038_hub_lock.sql"),
     ),
+    (39, include_str!("../../migrations/sqlite/0039_roles.sql")),
 ];
 
 /// A store over one SQLite file.
@@ -973,6 +975,161 @@ mod tests {
     fn the_migrations_are_listed_in_strictly_ascending_order() {
         assert!(MIGRATIONS.windows(2).all(|pair| pair[0].0 < pair[1].0));
         assert!(MIGRATIONS[0].0 >= 1);
+    }
+
+    /// The text of the collaborator's permissions in migration 39.
+    const COLLABORATOR_TEXT: &str = "space.deploy space.deployments.read space.logs.read \
+        space.open space.outputs.read space.runs.read space.runs.start space.schedule.edit \
+        space.secrets.edit space.settings.edit space.settings.read";
+
+    #[tokio::test]
+    async fn the_roles_migration_seeds_the_six_roles_and_changes_no_other_row() {
+        use crate::conformance::{group, space, token, user};
+        use crate::model::{AccessRule, Principal, SpaceRole};
+        use crate::repo::{AccessRepo, GroupRepo, SpaceRepo, TokenRepo, UserRepo};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.db");
+        let store = SqliteStore::open(&path, 1).await.unwrap();
+        let carol = user("carol");
+        store.insert_user(&carol).await.unwrap();
+        let sales = space("sales", &carol);
+        store.insert_space(&sales).await.unwrap();
+        let rule = AccessRule {
+            created_at: 5,
+            space_id: sales.id,
+            principal: Principal::User(carol.id),
+            role: SpaceRole::Viewer,
+        };
+        store.put_access_rule(&rule).await.unwrap();
+        let tok = token(&carol, "hash-1");
+        store.insert_token(&tok).await.unwrap();
+        let team = group("team");
+        store.insert_group(&team).await.unwrap();
+        store.close().await;
+        drop(store);
+
+        // The database as the release before left it: migration 39 is
+        // taken out.
+        let url = format!("sqlite://{}", path.display());
+        let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        for statement in [
+            "DROP TABLE roles",
+            "DROP TABLE access_revision",
+            "ALTER TABLE groups DROP COLUMN server_role",
+            "DELETE FROM schema_migrations WHERE number = 39",
+        ] {
+            sqlx::query(statement).execute(&mut conn).await.unwrap();
+        }
+        conn.close().await.unwrap();
+
+        let store = SqliteStore::open(&path, 2).await.unwrap();
+        // No other row changed.
+        assert_eq!(store.user_by_name("carol").await.unwrap(), Some(carol));
+        assert_eq!(store.list_access_rules(sales.id).await.unwrap(), [rule]);
+        assert_eq!(store.token_by_hash("hash-1").await.unwrap(), Some(tok));
+
+        let mut conn = sqlx::SqliteConnection::connect(&url).await.unwrap();
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+            bool,
+            i64,
+        );
+        let roles: Vec<Row> = sqlx::query_as(
+            "SELECT kind, key, name, permissions, reach, every_space, locked, seeded, revision
+             FROM roles ORDER BY kind, key",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        let own = |k: &str,
+                   key: &str,
+                   perms: &str,
+                   reach: Option<&str>,
+                   every: Option<&str>,
+                   locked|
+         -> Row {
+            (
+                k.to_owned(),
+                key.to_owned(),
+                key.to_owned(),
+                perms.to_owned(),
+                reach.map(str::to_owned),
+                every.map(str::to_owned),
+                locked,
+                true,
+                1,
+            )
+        };
+        assert_eq!(
+            roles,
+            [
+                own("server", "admin", "*", Some("*"), Some("owner"), true),
+                own(
+                    "server",
+                    "publisher",
+                    "server.spaces.create",
+                    Some("*"),
+                    None,
+                    false
+                ),
+                own("server", "viewer", "", Some("viewer"), None, false),
+                own(
+                    "space",
+                    "collaborator",
+                    COLLABORATOR_TEXT,
+                    None,
+                    None,
+                    false
+                ),
+                own("space", "owner", "*", None, None, true),
+                own(
+                    "space",
+                    "viewer",
+                    "space.open space.runs.read",
+                    None,
+                    None,
+                    false
+                ),
+            ]
+        );
+        let revision: Vec<(i64, i64)> = sqlx::query_as("SELECT id, value FROM access_revision")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(revision, [(1, 1)]);
+        let held: Vec<Option<String>> = sqlx::query_scalar("SELECT server_role FROM groups")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(held, [None::<String>]);
+        // The rows are the ones the code states.
+        for r in openseat_types::permissions::SEEDED {
+            let kind = match r.kind {
+                openseat_types::permissions::RoleKind::Server => "server",
+                openseat_types::permissions::RoleKind::Space => "space",
+            };
+            let text: String =
+                sqlx::query_scalar("SELECT permissions FROM roles WHERE kind = ? AND key = ?")
+                    .bind(kind)
+                    .bind(r.key)
+                    .fetch_one(&mut conn)
+                    .await
+                    .unwrap();
+            let want = if r.locked {
+                "*".to_owned()
+            } else {
+                r.perms.names().join(" ")
+            };
+            assert_eq!(text, want, "{kind} {}", r.key);
+        }
+        conn.close().await.unwrap();
+        store.close().await;
     }
 
     #[tokio::test]

@@ -1,0 +1,96 @@
+/* Design tokens of the site theme. Custom properties only. */
+:root {
+  color-scheme: light;
+  --os-fg: #1c1b19;
+  --os-bg: #fbfaf7;
+  --os-surface: #ffffff;
+  --os-muted: #5f5b53;
+  --os-line: #e3dfd6;
+  --os-line-strong: #857f74;
+  --os-accent: #0b6e4f;
+  --os-link: #0b6e4f;
+  --os-focus: #0b6e4f;
+  --os-on-accent: #ffffff;
+  --os-bad: #a12a1f;
+  --os-code-bg: #f2efe8;
+  --os-note-bg: #e3ece6;
+  --os-chip: #e3ece6;
+  --os-warn-bg: #f2e5e1;
+  --os-spec-bg: #ece8f7;
+  --os-spec-fg: #47318a;
+  --os-dev-bg: #fdefd2;
+  --os-dev-fg: #7a4b00;
+  --os-released-bg: #d9f2e6;
+  --os-released-fg: #0b5c42;
+  --os-syn-keyword: #a1361b;
+  --os-syn-string: #0b5c42;
+  --os-syn-comment: #5f5b53;
+  --os-syn-constant: #47318a;
+  --os-syn-function: #7a4b00;
+  --os-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --os-serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --os-ipa: "Charis SIL", "Doulos SIL", "Gentium Plus", "Lucida Sans Unicode", "DejaVu Sans", var(--os-font);
+  --os-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --os-fg: #ecebe6;
+    --os-bg: #131412;
+    --os-surface: #1c1e1b;
+    --os-muted: #a5a39b;
+    --os-line: #2f322d;
+    --os-line-strong: #7a776f;
+    --os-accent: #5fd0a5;
+    --os-link: #5fd0a5;
+    --os-focus: #5fd0a5;
+    --os-on-accent: #0c1a14;
+    --os-bad: #ff8b7b;
+    --os-code-bg: #232521;
+    --os-note-bg: #1b2721;
+    --os-chip: #1b2721;
+    --os-warn-bg: #2b201c;
+    --os-spec-bg: #2c2547;
+    --os-spec-fg: #cbbcff;
+    --os-dev-bg: #3d2e0d;
+    --os-dev-fg: #ffd487;
+    --os-released-bg: #123527;
+    --os-released-fg: #8be3bd;
+    --os-syn-keyword: #ffa48a;
+    --os-syn-string: #8be3bd;
+    --os-syn-comment: #a5a39b;
+    --os-syn-constant: #cbbcff;
+    --os-syn-function: #ffd487;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --os-fg: #ecebe6;
+  --os-bg: #131412;
+  --os-surface: #1c1e1b;
+  --os-muted: #a5a39b;
+  --os-line: #2f322d;
+  --os-line-strong: #7a776f;
+  --os-accent: #5fd0a5;
+  --os-link: #5fd0a5;
+  --os-focus: #5fd0a5;
+  --os-on-accent: #0c1a14;
+  --os-bad: #ff8b7b;
+  --os-code-bg: #232521;
+  --os-note-bg: #1b2721;
+  --os-chip: #1b2721;
+  --os-warn-bg: #2b201c;
+  --os-spec-bg: #2c2547;
+  --os-spec-fg: #cbbcff;
+  --os-dev-bg: #3d2e0d;
+  --os-dev-fg: #ffd487;
+  --os-released-bg: #123527;
+  --os-released-fg: #8be3bd;
+  --os-syn-keyword: #ffa48a;
+  --os-syn-string: #8be3bd;
+  --os-syn-comment: #a5a39b;
+  --os-syn-constant: #cbbcff;
+  --os-syn-function: #ffd487;
+}

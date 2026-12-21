@@ -16,7 +16,11 @@ include!("common/safeguards_hub.rs");
 /// the thirty-second (the mark of a told end), and the
 /// thirty-first (webhooks W1): the hooks and the notification go; then
 /// [`UNDO_30`].
-const UNDO_31: [&str; 26] = [
+const UNDO_31: [&str; 30] = [
+    "DROP TABLE roles",
+    "DROP TABLE access_revision",
+    "ALTER TABLE groups DROP COLUMN server_role",
+    "DELETE FROM schema_migrations WHERE number = 39",
     "DROP TABLE hub_lock",
     "DELETE FROM schema_migrations WHERE number = 38",
     "DROP INDEX remote_instances_member",

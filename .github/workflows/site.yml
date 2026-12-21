@@ -1,0 +1,372 @@
+name: site
+
+# The documentation site: builds the documents into a website with Zola,
+# checks every link offline, and publishes the result to GitHub Pages.
+#
+# It is separate from ci.yml, fast.yml and the others, and it compiles
+# nothing of the Hub: its only cargo command is `cargo xtask site...`, a
+# small tool of this repository that reads and writes files. The work is in
+# site/build.sh, which can be run by hand with the same result.
+#
+# Versions: `dev` is built from `main`, and each of the newest five minor
+# versions from the newest patch tag `vX.Y.Z` of that minor (job
+# `versions` makes the list), each by its own job with the files of its own
+# tag. Job `assemble` puts them in one directory with `versions.json`, the
+# redirects at `/` and `/latest/` and the 404 page of the root. Before the
+# first release there is only `dev`, and the root sends to it. A version
+# that fails to build fails the deploy.
+#
+# The API documentation (rustdoc) is published for `dev` and the newest
+# release only: all versions together would come near the 1 GB limit of
+# Pages (`dev` alone is about 190 MB). The matrix of job `versions` says it
+# with `api` for each version; the other versions have no `api/` folder, and
+# their Rust API page says so and links to the newest release.
+#
+# The address of the site is the repository variable SITE_BASE_URL (an
+# address that starts with https://, with or without a final slash, and
+# with a path if the site is not at the root of its host).
+#
+# When SITE_BASE_URL is unset, the build uses the default address of the
+# repository's Pages site, the one the configure step reports (step
+# `pages` below). That step needs Pages switched on, with its source set
+# to "GitHub Actions"; until then the build fails at that step and says so.
+# A set variable is used as it is, and that step is skipped.
+on:
+  push:
+    branches: [main]
+    # A release tag too: its minor version is built again from the tag.
+    # The `paths` filter does not apply to tags.
+    tags: ["v*"]
+    paths:
+      - "docs/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "SECURITY.md"
+      - "site/**"
+      - ".gitmodules"
+      - "xtask/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/openseat-types/hub.example.toml"
+      - ".github/workflows/site.yml"
+  schedule:
+    # Once a week: the pages again, and the check of external links.
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  # The list of versions to build, from the tags.
+  versions:
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: site-versions
+      cancel-in-progress: true
+    outputs:
+      matrix: ${{ steps.list.outputs.matrix }}
+      plan: ${{ steps.list.outputs.plan }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: site
+      - name: The versions to build
+        id: list
+        env:
+          # `dev` is the commit that started this run. For a tag it is the
+          # head of `main`, so that a tag does not roll `dev` back.
+          DEV_REF: ${{ github.ref_type == 'tag' && 'refs/heads/main' || github.sha }}
+        run: |
+          echo "matrix=$(cargo xtask site-versions --dev-ref "$DEV_REF")" >> "$GITHUB_OUTPUT"
+          echo "plan=$(cargo xtask site-versions --plan --dev-ref "$DEV_REF")" >> "$GITHUB_OUTPUT"
+
+  # One job per version, from that version's own tag, with the tools and
+  # the scripts that tag holds.
+  build:
+    needs: versions
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.versions.outputs.matrix) }}
+    # A newer push replaces a build that is still running. A deploy is
+    # never cut short: it has its own group below.
+    concurrency:
+      group: site-build-${{ matrix.id }}
+      cancel-in-progress: true
+    # Reads the Pages settings (the default address) and nothing more.
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ matrix.ref }}
+          submodules: true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: site
+      - name: The default address of the Pages site
+        id: pages
+        if: ${{ vars.SITE_BASE_URL == '' }}
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: Fetch the tools
+        run: site/fetch-tools.sh "$RUNNER_TEMP/tools"
+      # Only a version with `matrix.api` (`dev` or the newest release) has
+      # rustdoc: the four steps below are skipped on the others.
+      #
+      # The rustdoc of this version comes from the cache: the build of the
+      # same sources if there is one, else the newest build of this version
+      # (by prefix). A push to `main` never builds it. It is built here only
+      # when the cache has no build of these very sources (its key holds the
+      # hash of the sources, the manifests, the toolchain file and the files
+      # of the bar), and only for: the one leg of a release tag whose minor
+      # version is the tag's own, or every leg of the weekly or a manual
+      # run. The other legs of a tag run restore, as on a push. A tag
+      # of an older minor builds no rustdoc: its leg has `api` false. That
+      # step may fail, and the cache may have no build: the Rust API page
+      # then says the API documentation is not built (for `dev`, "not there
+      # yet"), and the documents are published all the same.
+      #
+      # A cache made by a tag's run is visible to that tag's runs only, so
+      # the weekly run, which runs on the default branch, keeps every
+      # version's rustdoc where a push to `main` can find it.
+      - name: The key of the rustdoc cache
+        id: rustdoc-key
+        if: ${{ matrix.api }}
+        shell: bash
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
+        run: |
+          echo "prefix=rustdoc-${{ matrix.id }}-$(printf '%s' "$SITE_BASE_URL" | sha256sum | cut -c1-12)-" >> "$GITHUB_OUTPUT"
+          echo "hash=${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**/*.rs', 'crates/**/Cargo.toml', 'site/rustdoc.sh', 'site/rustdoc-bar.html.in', 'site/rustdoc-bar.css') }}" >> "$GITHUB_OUTPUT"
+          # The minor version of a release tag (vX.Y.Z), else nothing.
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            echo "tag_minor=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_minor=" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore the rustdoc
+        id: rustdoc-cache
+        if: ${{ matrix.api }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rustdoc
+          key: ${{ steps.rustdoc-key.outputs.prefix }}${{ steps.rustdoc-key.outputs.hash }}
+          restore-keys: ${{ steps.rustdoc-key.outputs.prefix }}
+      - name: Build the rustdoc of this version
+        id: rustdoc-build
+        if: ${{ matrix.api && steps.rustdoc-cache.outputs.cache-hit != 'true' && (github.event_name != 'push' || (github.ref_type == 'tag' && matrix.id == steps.rustdoc-key.outputs.tag_minor)) }}
+        continue-on-error: true
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpam0g-dev
+          site/rustdoc.sh "${{ matrix.id }}" "$(git rev-parse HEAD)" "$RUNNER_TEMP/rustdoc"
+      - name: Keep the rustdoc of this version
+        if: ${{ matrix.api && steps.rustdoc-build.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rustdoc
+          key: ${{ steps.rustdoc-key.outputs.prefix }}${{ steps.rustdoc-key.outputs.hash }}
+      - name: Build and check the site
+        env:
+          SITE_TOOLS: ${{ runner.temp }}/tools
+          SITE_RUSTDOC_DIR: ${{ runner.temp }}/rustdoc
+          # Set on a version with no API documentation: the version that has it.
+          SITE_API_IN: ${{ !matrix.api && matrix.api_in || '' }}
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
+        run: site/build.sh "${{ matrix.id }}" "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: site-${{ matrix.id }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: error
+
+  # The versions in one directory, with the files of the root, checked.
+  # It runs when a release failed to build: that release is left out and
+  # named in the job summary. It fails when `dev` was not built.
+  assemble:
+    needs: [versions, build]
+    # A build cancelled by a newer run is not a failed release: leave the
+    # publishing to that newer run.
+    if: ${{ !cancelled() && needs.versions.result == 'success' && needs.build.result != 'cancelled' }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: site-assemble
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: site
+          save-if: false
+      - name: The default address of the Pages site
+        id: pages
+        if: ${{ vars.SITE_BASE_URL == '' }}
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: Fetch the tools
+        run: site/fetch-tools.sh "$RUNNER_TEMP/tools"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: site-*
+          path: ${{ runner.temp }}/artifacts
+      - name: Put the versions together and write the files of the root
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
+          SITE_PLAN: ${{ needs.versions.outputs.plan }}
+        # The default shell has no pipefail: without it `tee` would hide a failure.
+        shell: bash
+        run: cargo xtask site-assemble "$RUNNER_TEMP/out" "$RUNNER_TEMP/artifacts" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The size of the API documentation
+        shell: bash
+        run: |
+          {
+            echo "### Size of the API documentation"
+            for d in "$RUNNER_TEMP"/out/*/api; do
+              [ -d "$d" ] || continue
+              echo "- $(basename "$(dirname "$d")"): $(du -sh "$d" | cut -f1)"
+            done
+            echo "- the whole site: $(du -sh "$RUNNER_TEMP/out" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check the links of the root
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
+        run: |
+          eval "$(cargo xtask site-urls dev)"
+          out="$RUNNER_TEMP/out"
+          "$RUNNER_TEMP/tools/lychee" --offline --no-progress --index-files index.html \
+            --remap "$ROOT_RE file://$out/" \
+            "$out/index.html" "$out/latest/index.html" "$out/versions/index.html" "$out/404.html"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/out
+
+  # The accessibility checks of the theme, run in a browser over the built
+  # `dev`: five kinds of check at 320, 375 and 1280 px, light and dark, with
+  # and without scripts. Blocking on a release tag (and a tag's deploy needs
+  # it); on `main` it is reported: the job fails inside, which shows in its
+  # log and summary, but the run goes on and deploys.
+  a11y:
+    needs: [versions, build]
+    if: ${{ !cancelled() && needs.versions.result == 'success' && needs.build.result != 'cancelled' }}
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    concurrency:
+      group: site-a11y
+      cancel-in-progress: true
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          submodules: true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: site
+          save-if: false
+      - name: The default address of the Pages site
+        id: pages
+        if: ${{ vars.SITE_BASE_URL == '' }}
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      # One artifact by its name is unpacked straight into `path`.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: site-dev
+          path: ${{ runner.temp }}/dev-artifact
+      # The same installation as the browser tests of ci.yml: the runner's
+      # user gets the browser, only its system packages need root.
+      - name: Install Playwright
+        run: |
+          npm install --global playwright@1.63.0
+          echo "NODE_PATH=$(npm root --global)" >> "$GITHUB_ENV"
+          sudo env "PATH=$PATH" npx playwright install-deps chromium
+          npx playwright install chromium
+      - name: Check the pages
+        env:
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
+        # The default shell has no pipefail: without it `tee` would hide a failure.
+        shell: bash
+        run: |
+          eval "$(cargo xtask site-urls dev)"
+          dir="$RUNNER_TEMP/dev-artifact/dev"
+          test -f "$dir/index.html" || { echo "the artifact site-dev holds no dev/index.html" >&2; find "$RUNNER_TEMP/dev-artifact" -maxdepth 2 | head -20 >&2; exit 1; }
+          node site/themes/site-theme/checks/a11y.mjs --root "$ROOT" --dir "$dir" --mount dev/ \
+            --pages dev/,dev/start/install/,dev/reference/troubleshooting/,dev/reference/error-codes/,dev/reference/cli/,dev/project/changelog/unreleased/,dev/404.html \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: [assemble, a11y]
+    # Without this, the implicit success() would also look at a release build
+    # that failed and was left out, and skip the deploy. A failed a11y job
+    # stops a tag's deploy; on `main` the job cannot fail (it is reported).
+    if: ${{ !cancelled() && needs.assemble.result == 'success' && needs.a11y.result != 'failure' }}
+    runs-on: ubuntu-24.04
+    # Only this job may write to Pages.
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    # A deploy that has started is finished before the next one starts.
+    concurrency:
+      group: site-deploy
+      cancel-in-progress: false
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+  # Once a week: external links, with retries. It reports; it never blocks.
+  external:
+    if: ${{ github.event_name == 'schedule' }}
+    needs: assemble
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: site-external
+      cancel-in-progress: true
+    continue-on-error: true
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          submodules: true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: site
+          save-if: false
+      - name: The default address of the Pages site
+        id: pages
+        if: ${{ vars.SITE_BASE_URL == '' }}
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: Fetch the tools
+        run: site/fetch-tools.sh "$RUNNER_TEMP/tools"
+      - name: Build the site and check its external links
+        env:
+          SITE_TOOLS: ${{ runner.temp }}/tools
+          SITE_BASE_URL: ${{ vars.SITE_BASE_URL || steps.pages.outputs.base_url }}
+        run: |
+          site/build.sh dev "$RUNNER_TEMP/out"
+          eval "$(cargo xtask site-urls dev)"
+          "$SITE_TOOLS/lychee" --no-progress --max-retries 3 \
+            --index-files index.html \
+            --remap "$BASE_RE file://$RUNNER_TEMP/out/dev/" \
+            --exclude "$ROOT_RE" \
+            "$RUNNER_TEMP/out/dev/**/*.html"

@@ -7,7 +7,7 @@
 
 use super::{
     accounts, backends, dashboard, environments, events, hub_socket, images, integrations, leases,
-    members, providers, rebuilds, remains, remote, reviews, runs, saml, schedules, sessions,
+    members, providers, rebuilds, remains, remote, reviews, roles, runs, saml, schedules, sessions,
     spaces,
 };
 
@@ -74,6 +74,14 @@ pub const KINDS: &[(&str, Kind, Guard)] = &[
         "delete_group",
         Kind::P,
         Guard::First(accounts::LOCK_GROUP_TO_DELETE),
+    ),
+    ("insert_role", Kind::K, Guard::Advisory(roles::ROLES.0)),
+    ("update_role", Kind::K, Guard::Advisory(roles::ROLES.0)),
+    ("delete_role", Kind::K, Guard::Advisory(roles::ROLES.0)),
+    (
+        "set_group_server_role",
+        Kind::K,
+        Guard::Advisory(roles::ROLES.0),
     ),
     ("add_group_member", Kind::R, Guard::None),
     ("remove_group_member", Kind::R, Guard::None),

@@ -15,8 +15,21 @@ See the status and the known limitations in the [README](./README.md).
   answers are the same, with one exception: a request to an
   administrator's or an account's route by a caller who may not make it
   is refused before its body is read, so a malformed body now gets `403`
-  where it got `400`. A route that answers without checking its caller
-  answers `500 access.unchecked` instead.
+  where it got `400`; the same holds for `POST /api/v1/spaces` by a caller
+  who may not create a space (a viewer, for one). A `HEAD` request is
+  checked as the `GET` of its route. A route that answers without
+  checking its caller answers `500 access.unchecked` instead.
+
+### Reference pages from the code
+
+- The pages `docs/reference/http-routes.md`, `error-codes.md` and
+  `permissions.md` are written from the route table, the error codes and the
+  permission catalogue. A test (`cargo test -p openseat-types --test
+  reference`) fails when a page is not what the code gives; refresh it with
+  `OPENSEAT_UPDATE_DOCS=1`.
+- `cargo xtask site` begins: it places the documents by `site/nav.toml`,
+  gives every heading GitHub's id, rewrites relative links and turns alerts
+  into callouts, and fails on a document nobody placed or a broken link.
 
 ### Fixes
 
@@ -61,6 +74,38 @@ See the status and the known limitations in the [README](./README.md).
   attachment's `state`, a Podman run's state) read as one sentence again,
   and a test keeps it so. A build pod on Kubernetes no longer gets the Hub's
   own `SSL_CERT_FILE`, a path on the Hub's machine.
+
+### Changes
+
+- The database holds the roles (migration 39): the six roles of today in
+  a table `roles`, a revision that moves with every change of a role, and
+  a server role a group may hold. Nothing uses them yet: every account
+  and every token has the access it had. `db copy` and the backup carry
+  them.
+- The documents can be built into a website with `cargo xtask site` and
+  Zola. Every document is placed in `site/nav.toml`, and a link to a
+  missing page or heading fails the build. Six links whose headings had
+  changed now point to them again.
+- The documents are published as a website by the workflow `site.yml`,
+  which builds and checks them on its own and compiles nothing of the
+  Hub. `site/build.sh` does the same work by hand.
+- The site has search: `site/build.sh` indexes the built pages with
+  Pagefind, and `site/checks/search.mjs` checks in a browser that a
+  command or an error code finds its page. The site workflow's actions now
+  run on Node.js 24.
+- The site has one version for `dev` and one for each of the newest five
+  minor releases, each built from its newest patch tag. The site's root
+  sends to the newest release (to `dev` before the first), `versions.json`
+  feeds the version switcher, and the site's 404 page names every version.
+- The site's front page shows three entry points (install, content types,
+  troubleshooting) and the newest changes. A job runs the theme's
+  accessibility checks over the built site in a browser: it blocks a
+  release tag and is reported on `main`.
+- Each docs version has its API documentation (rustdoc) under `api/`, with a
+  bar back to the documents and a "Rust API" page that links each crate. It
+  is built on a release tag and every week, and kept in the Actions cache;
+  a push to `main` never builds it. When there is none, the page says so
+  and the documents are published all the same.
 
 ### Dashboard: the Kubernetes views
 
@@ -217,7 +262,7 @@ See the status and the known limitations in the [README](./README.md).
   copy refused, the fence's refusals of a create and a claim, and the
   stand-down, and `chart-tests.sh` passed in full once the fixture pods of
   its fence cases fitted Pod Security `restricted`
-  ([the run](./docs/kubernetes.md#what-a-cluster-run-of-several-hubs-outside-showed-piece-6-4-j)).
+  ([the run](./docs/kubernetes.md#what-a-cluster-run-of-several-hubs-outside-showed-piece-64-j)).
   Not done: a second host, a physical restore, a lease lost on a real
   network; the floor is clock-based, so a host
   whose clock is far ahead stands the others down. A physical restore
@@ -2039,7 +2084,7 @@ refuses its own open at the limit; the launcher socket refuses `env` and
 - The settings of a space keep, when the Hub writes them again, the fields
   that a newer release wrote and this one does not know, at every depth.
   Requests, the project file and the configuration stay strict. See
-  [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-5e2).
+  [docs/upgrade.md](./docs/upgrade.md#a-rolling-upgrade-across-one-release-stage-5-piece-52e2).
 - `openseat-hub check --upgrade` says in advance whether the binary could
   join the cluster, whether the database holds migrations it does not know
   or that are too new, and which migrations a start would apply.
