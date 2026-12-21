@@ -2,7 +2,7 @@
 //! its custom domains.
 
 use super::changes::change_out;
-use super::{ApiResult, Caller, Json, Role, accepted, created, invalid, no_content, ok, space_for};
+use super::{ApiResult, Caller, Json, accepted, created, invalid, no_content, ok};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -10,9 +10,9 @@ use openseat_store::model;
 use openseat_store::repo::AddressRepo;
 use openseat_types::api::addresses::{AddAddress, Address, AddressKind};
 use openseat_types::api::meta::ContentMode;
-use openseat_types::api::tokens::Needed;
 use openseat_types::domain::{DomainName, Policy};
 use openseat_types::id::SpaceName;
+use openseat_types::permissions::Perm;
 use std::sync::Arc;
 
 fn address_out(app: &App, address: &model::Address) -> Address {
@@ -77,7 +77,7 @@ pub async fn list(
 ) -> ApiResult<Response> {
     // A read: the scope `read` is enough, so that the dashboard's token, which
     // answers every read the person's role allows (design §4), can show them.
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     let mut listed = app.deployer.addresses(granted.space.id).await?;
     // The one made from the name first, then the aliases, then the
     // domains, each by value.
@@ -98,7 +98,7 @@ pub async fn add(
     Path(name): Path<String>,
     Json(body): Json<AddAddress>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     if body.kind == Some(AddressKind::Domain) {
         return add_domain(&app, &caller, &granted.space, &body.value).await;
     }
@@ -127,7 +127,7 @@ async fn add_domain(
     space: &model::Space,
     text: &str,
 ) -> ApiResult<Response> {
-    let is_admin = caller.require_admin().is_ok();
+    let is_admin = caller.holds(Perm::ServerDomainsAttach);
     let domain = policy(app).check(text, is_admin)?;
     // The dashboard's host is reserved: a Hub that holds it as an address
     // refuses to start.
@@ -171,7 +171,7 @@ pub async fn remove(
     caller: Caller,
     Path((name, value)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     let value = any_value_of(&value)?;
     let before = app
         .store
@@ -219,7 +219,7 @@ pub async fn set_primary(
     caller: Caller,
     Path((name, value)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Deploy).await?;
+    let granted = caller.space(&app, &name).await?;
     let value = any_value_of(&value)?;
     let change = app
         .deployer

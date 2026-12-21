@@ -811,6 +811,13 @@ mod tests {
         "logs.rs",
         "variants.rs",
         "follow.rs",
+        "spaces.rs",
+        "schedules.rs",
+        "secrets.rs",
+        "access.rs",
+        "addresses.rs",
+        "notify.rs",
+        "mail.rs",
     ];
 
     /// What a handler of a moved file may not say: the checks by hand that

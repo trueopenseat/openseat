@@ -11,9 +11,10 @@ use openseat_hub::startup;
 use openseat_hub::state::App;
 use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
 use openseat_types::api::{
-    Method, Route, admin, backends, bundles, changes, content_types, deployments, foreign_bundles,
-    groups, hub_socket, identities, images, instances, integrations, interpreters, logs, nodes,
-    rebuilds, runs, sources, tokens, users, variants, versions,
+    Method, Route, access, addresses, admin, backends, bundles, changes, content_types,
+    deployments, foreign_bundles, groups, hooks, hub_socket, identities, images, instances,
+    integrations, interpreters, logs, mail, nodes, params, rebuilds, runs, schedules, secrets,
+    sources, spaces, tokens, users, variants, versions,
 };
 use openseat_types::config::HubConfig;
 use std::net::IpAddr;
@@ -359,6 +360,31 @@ async fn snapshot(fixture: &Fixture) -> Vec<serde_json::Value> {
 }
 
 /// Calls each route once with this token and expects `403`.
+/// A body that parses, so that a row checked in its handler, not before
+/// it, is reached: attaching needs the state it attaches as, approving the
+/// state it approves, and so on.
+fn body_for(route: &Route) -> Body {
+    let path = route.path;
+    let text = match (route.method, path) {
+        (Method::Get, _) => return Body::empty(),
+        (Method::Put, p) if p.ends_with("/integrations/{integration}") => r#"{"as":"service"}"#,
+        (Method::Put, p) if p.ends_with("/source") => {
+            r#"{"integration":"a-forge","repository":"a/b","ref":"main"}"#
+        }
+        (_, p) if p.ends_with("/owner-approval") => r#"{"state":"a state"}"#,
+        (Method::Post, "/api/v1/spaces") => r#"{"name":"fresh-space"}"#,
+        (Method::Put, p) if p.ends_with("/secrets/{secret}") => r#"{"value":"a value"}"#,
+        (Method::Put, p) if p.ends_with("/schedule") => r#"{"schedule":"0 3 * * *"}"#,
+        (Method::Put, p) if p.ends_with("/access") => r#"{"visibility":"private","rules":[]}"#,
+        (Method::Post, p) if p.ends_with("/addresses") => r#"{"value":"app.example.org"}"#,
+        (Method::Put, p) if p.ends_with("/notify") => r#"{"url":"https://hooks.example.org/in"}"#,
+        (Method::Put, "/api/v1/users/me/mail") => r#"{"off":true}"#,
+        (Method::Post, "/api/v1/admin/mail/test") => r#"{"to":"someone@example.org"}"#,
+        _ => "{}",
+    };
+    Body::from(text)
+}
+
 async fn all_refuse(n: &Narrow, token: &str, routes: &[Route]) {
     let fixture = &n.fixture;
     for route in routes {
@@ -371,20 +397,7 @@ async fn all_refuse(n: &Narrow, token: &str, routes: &[Route]) {
         if route.if_match {
             headers.push(("if-match", "1"));
         }
-        // A row checked in its handler, not before it, is reached only by a
-        // body that parses: attaching needs the state it attaches as, approving the state it approves.
-        let body = if route.method == Method::Get {
-            Body::empty()
-        } else if route.path.ends_with("/integrations/{integration}") && route.method == Method::Put
-        {
-            Body::from(r#"{"as":"service"}"#)
-        } else if route.path.ends_with("/source") && route.method == Method::Put {
-            Body::from(r#"{"integration":"a-forge","repository":"a/b","ref":"main"}"#)
-        } else if route.path.ends_with("/owner-approval") {
-            Body::from(r#"{"state":"a state"}"#)
-        } else {
-            Body::from("{}")
-        };
+        let body = body_for(route);
         let answer = send(
             fixture,
             route.method.as_str(),
@@ -558,9 +571,19 @@ async fn every_row_of_the_accounts_routes_refuses_a_credential_without_its_need(
     assert_eq!(snapshot(&n.fixture).await, before);
 }
 
-/// The routes of a space's deployments, runs and logs (Task D6) that a
+/// The routes of a space's deployments, runs, logs and settings (Tasks D6
+/// and D7) that a
 /// credential with the scope `read` may use, to read.
 const SPACE_READ_ROUTES: &[Route] = &[
+    spaces::LIST,
+    spaces::GET,
+    params::GET,
+    schedules::GET,
+    secrets::LIST,
+    access::GET,
+    addresses::LIST,
+    hooks::NOTIFY_GET,
+    mail::GET,
     deployments::LIST,
     deployments::GET,
     deployments::LOG,
@@ -590,6 +613,27 @@ const SPACE_WRITE_ROUTES: &[Route] = &[
     instances::RESTART,
     runs::CREATE,
     runs::CANCEL,
+    spaces::CREATE,
+    spaces::UPDATE,
+    spaces::DELETE,
+    schedules::PUT,
+    schedules::DELETE,
+    schedules::PAUSE,
+    schedules::RESUME,
+    secrets::PUT,
+    secrets::BATCH,
+    secrets::DELETE,
+    access::PUT,
+    addresses::ADD,
+    addresses::REMOVE,
+    addresses::SET_PRIMARY,
+    hooks::NOTIFY_PUT,
+    hooks::NOTIFY_ROTATE,
+    hooks::NOTIFY_TEST,
+    hooks::NOTIFY_DELETE,
+    mail::PUT,
+    mail::ME,
+    mail::TEST,
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

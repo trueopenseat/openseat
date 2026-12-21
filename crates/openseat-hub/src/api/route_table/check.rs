@@ -616,10 +616,17 @@ impl Caller {
     /// person, and the credential's scope gives the row's permission there
     /// (AC-46). `what` finishes "Only the owner of space `x` can ...".
     pub fn owner_person(&self, granted: &Granted, what: &str) -> ApiResult<()> {
-        let Need::OwnerPerson { .. } = self.row.need else {
-            return Err(self.not_named(Perm::SpaceDeploy));
+        // A row of a space that names no owner's act has this one for a
+        // part of what it does: the permission the scope gives is then
+        // `space.deploy`, as the owner's acts have always taken.
+        let need = match self.row.need {
+            Need::OwnerPerson { .. } => self.row.need,
+            Need::Space(_) => Need::OwnerPerson {
+                scope: Perm::SpaceDeploy,
+            },
+            _ => return Err(self.not_named(Perm::SpaceDeploy)),
         };
-        self.decide_in(self.row.need, Some(granted), what)?;
+        self.decide_in(need, Some(granted), what)?;
         self.mark.mark();
         Ok(())
     }

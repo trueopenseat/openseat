@@ -1,14 +1,13 @@
 //! Who may open and change a space.
 
 use super::spaces::check_visibility;
-use super::{ApiResult, Caller, IfMatch, Json, Role, invalid, ok, space_for, unknown_role};
+use super::{ApiResult, Caller, IfMatch, Json, invalid, ok, unknown_role};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use openseat_store::model::{self, Principal, SpaceRole as StoredRole};
 use openseat_store::repo::{AccessRepo, GroupRepo, UserRepo};
 use openseat_types::api::access::{Access, AccessRule, PutAccess};
-use openseat_types::api::tokens::Needed;
 use openseat_types::api::{PrincipalKind, SpaceRole};
 use std::sync::Arc;
 
@@ -74,7 +73,7 @@ pub async fn get(
     Path(name): Path<String>,
 ) -> ApiResult<Response> {
     // A read: the scope `read` is enough (DB-35); the owner role is still needed.
-    let granted = space_for(&app, &caller.p, &name, Role::Owner, Needed::Read).await?;
+    let granted = caller.space(&app, &name).await?;
     Ok(ok(&access_out(&app, &granted.space, granted.rules).await?))
 }
 
@@ -108,7 +107,7 @@ pub async fn put_noting(
     body: PutAccess,
     noted: &[super::reviews::Noted],
 ) -> ApiResult<Response> {
-    let granted = space_for(app, &caller.p, name, Role::Owner, Needed::Deploy).await?;
+    let granted = caller.space(app, name).await?;
     check_visibility(app, body.visibility)?;
     // A space with one instance per user cannot be opened to visitors
     // who are not signed in.

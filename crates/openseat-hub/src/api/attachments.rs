@@ -1,7 +1,7 @@
 //! Attaching integrations to spaces, the owner's approval and viewers'
 //! grants (stage 2b, milestone 2b.3).
 
-use super::{ApiResult, Caller, Json, forbidden, no_content, ok, user_name};
+use super::{ApiResult, Caller, Json, no_content, ok, user_name};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
@@ -81,13 +81,6 @@ fn refused(message: impl Into<String>) -> super::ApiError {
 
 fn kind_mismatch(message: impl Into<String>) -> super::ApiError {
     Error::new(ErrorCode::IntegrationKindMismatch, message).into()
-}
-
-fn only_the_owner(space: &Space, what: &str) -> super::ApiError {
-    forbidden(format!(
-        "Only the owner of space `{}` can {what}.",
-        space.name
-    ))
 }
 
 /// Whether the space has a custom domain, which `host` mode requires of
@@ -498,16 +491,6 @@ pub async fn approve(
             .detail(json!({ "state": view.current_state })),
     );
     Ok(ok(&view))
-}
-
-/// Switches the space's access to its own state; for `PATCH
-/// /spaces/{name}`. Only the owner, with a recent sign-in (B14).
-pub fn may_set_self_access(app: &App, caller: &Caller, space: &Space) -> ApiResult<()> {
-    if caller.user_id() != space.owner_id {
-        return Err(only_the_owner(space, "switch its access to its own state"));
-    }
-    caller.p.require_recent_sign_in(app.now())?;
-    Ok(())
 }
 
 /// Records that the owner switched the space's self-access, once it is
