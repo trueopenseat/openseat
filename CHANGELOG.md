@@ -281,6 +281,10 @@ See the status and the known limitations in the [README](./README.md).
   `rust`, `vendor` and, for the service, `health`. `rust` is detected by a
   web framework in `[dependencies]`. A Rust environment takes no `build`
   steps.
+- A Rust deployment waits until every node of a cluster runs this release.
+  While a node of an earlier release is a member, a deployment of Rust
+  content is refused with the new code `plan.cluster_mixed` (HTTP 409),
+  naming the nodes; finish the upgrade and deploy again.
 
 ### Dashboard: the Kubernetes views
 

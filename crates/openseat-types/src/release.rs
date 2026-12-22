@@ -9,6 +9,12 @@
 /// Every release before the first with several nodes counts as serial 1.
 pub const SERIAL: u32 = 1;
 
+/// The serial of the first release whose members build and start
+/// `rust_cargo` environments. The release step that ships RS4 and RS5 sets
+/// it to that release's serial, which then no later release changes. RS0
+/// ships in the release one serial before it.
+pub const RUST_KINDS_SERIAL: u32 = SERIAL;
+
 /// The marker of a build that reads the serial from the environment. It is
 /// in the binary of such a build, whatever crate turned the feature on, so
 /// that the release scripts, which look for it, refuse the binary.

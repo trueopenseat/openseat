@@ -31,7 +31,7 @@ use openseat_types::id::{
     BundleId, DeploymentId, EnvironmentId, ForeignBundleId, SpaceId, SpaceName, UserId, VersionId,
 };
 use openseat_types::params::ParamDecls;
-use openseat_types::plan::{PLAN_VERSION, VersionPlan};
+use openseat_types::plan::{EnvironmentPlan, PLAN_VERSION, VersionPlan};
 use openseat_types::project::{self, ProjectFile, Visibility};
 use openseat_types::settings::{
     EffectiveSettings, SettingsFor, SpaceSettings, VariantsAllowed, check_schedule, check_variants,
@@ -1774,6 +1774,45 @@ impl<S: Store + 'static> Deployer<S> {
                     word(space.kind),
                 ),
             ));
+        }
+
+        // A Rust program is built and started by a release that knows the
+        // kind. While a node of an older release is a member, a node of
+        // the new one could hand the version to it, so nothing is built.
+        let environment = match &plan {
+            VersionPlan::Service(service) => Some(&service.environment),
+            VersionPlan::Job(job) => job.environment.as_ref(),
+        };
+        if matches!(environment, Some(EnvironmentPlan::RustCargo { .. })) {
+            let older: Vec<String> = inner
+                .store
+                .members()
+                .await?
+                .into_iter()
+                .filter(|(member, _)| {
+                    !member.state.is_ended()
+                        && member.release.serial < openseat_types::release::RUST_KINDS_SERIAL
+                })
+                .map(|(member, _)| format!("`{}`", member.name))
+                .collect();
+            if !older.is_empty() {
+                let mut names = older;
+                names.sort();
+                names.dedup();
+                return Err(Error::new(
+                    ErrorCode::PlanClusterMixed,
+                    format!(
+                        "{} {} a release that cannot build or start Rust content; finish the \
+                         upgrade of every node, then deploy again",
+                        if names.len() == 1 {
+                            format!("node {}", names[0])
+                        } else {
+                            format!("nodes {}", names.join(", "))
+                        },
+                        if names.len() == 1 { "runs" } else { "run" },
+                    ),
+                ));
+            }
         }
 
         let definition = inner

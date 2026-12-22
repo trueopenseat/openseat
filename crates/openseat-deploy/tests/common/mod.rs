@@ -578,6 +578,17 @@ pub async fn join_node(store: &openseat_store::HubStore) {
 /// Makes `id` a member of the name `name`, `active`. With `first`, the
 /// only member: it needs no confirmation or witness.
 pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &str, first: bool) {
+    join_member_of_serial(store, id, name, first, openseat_types::release::SERIAL).await;
+}
+
+/// As [`join_member_as`], for a member of the release with this serial.
+pub async fn join_member_of_serial(
+    store: &openseat_store::HubStore,
+    id: &str,
+    name: &str,
+    first: bool,
+    serial: u32,
+) {
     use openseat_store::model::{HostMark, JoinRule, Joined, NewMember, NodeId, Release};
     use openseat_store::repo::MemberRepo;
     let id = NodeId(id.to_owned());
@@ -588,7 +599,7 @@ pub async fn join_member_as(store: &openseat_store::HubStore, id: &str, name: &s
                 name: name.to_owned(),
                 release: Release {
                     text: "test".to_owned(),
-                    serial: openseat_types::release::SERIAL,
+                    serial,
                 },
                 platform: "test".to_owned(),
                 fingerprints: BTreeMap::new(),

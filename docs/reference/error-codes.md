@@ -105,6 +105,7 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`plan.script_error`](../troubleshooting.md#planscript_error) | none | hub |
 | [`plan.tool_unavailable`](../troubleshooting.md#plantool_unavailable) | none | operator |
 | [`plan.mode_unsupported`](../troubleshooting.md#planmode_unsupported) | none | operator |
+| [`plan.cluster_mixed`](../troubleshooting.md#plancluster_mixed) | 409 | operator |
 
 ## restore
 
