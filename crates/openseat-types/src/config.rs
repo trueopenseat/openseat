@@ -6081,6 +6081,12 @@ path = "/usr/bin/python3.12"
                 "{name}: {err}"
             );
         }
+        // `admin` is refused for its own reason, not as a reserved name.
+        let err = provider_error(&format!("{OIDC}default_role = \"admin\"\n"));
+        assert!(
+            err.contains("created account: `admin` cannot be the role of a created account"),
+            "{err}"
+        );
         // Left out, it is `viewer`, and it is written as before.
         let config = HubConfig::parse(&with_provider(OIDC)).unwrap();
         assert_eq!(config.auth.providers[0].default_role, "viewer");

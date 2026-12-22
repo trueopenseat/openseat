@@ -449,7 +449,7 @@ space that cannot start as it is.
 | --- | --- |
 | `access show` | Show the visibility and the rules. |
 | `access visibility <VISIBILITY>` | Set who may open the space: `private`, `all_users` or `public`. |
-| `access grant --role <ROLE> (--user <NAME> \| --group <NAME>)` | Give a user or a group a role on the space: `viewer`, `collaborator` or `owner`. |
+| `access grant --role <ROLE> (--user <NAME> \| --group <NAME>)` | Give a user or a group a role on the space: `viewer`, `collaborator`, `owner` or the name of a space role an administrator made. You can give only a role that holds nothing you do not hold in the space. |
 | `access revoke (--user <NAME> \| --group <NAME>)` | Remove the rule of a user or a group. |
 
 ```bash
@@ -664,7 +664,7 @@ set it, and does not send it back.
 | --- | --- |
 | `admin users list [-q <TEXT>]` | List the accounts, or those whose name contains the text. |
 | `admin users show <NAME>` | Show one account. |
-| `admin users create <NAME> --role <ROLE> [--email <EMAIL>]` | Create an account. The role is `viewer`, `publisher` or `admin`. The one-time password is printed once. |
+| `admin users create <NAME> --role <ROLE> [--email <EMAIL>]` | Create an account. The role is the name of a server role: `viewer`, `publisher`, `admin` or one an administrator made. The one-time password is printed once. |
 | `admin users update <NAME>` | Change an account. Your own account cannot be disabled or demoted (`user.self_lockout`; another administrator does it). Options: `--role <ROLE>`, `--email <EMAIL>`, `--no-email`, `--disable` (this ends its sessions), `--enable`, `--reset-password` (prints a new one-time password). |
 | `admin users delete <NAME> [-y]` | Delete an account. Refused with `user.self_lockout` for your own account. Refused while a space it owns, or a deployment, a change or a run it asked for, refers to it; disable the account instead. |
 | `admin users link <NAME> --provider <ID> --subject <SUBJECT> [--remove-password]` | Link an identity at a sign-in provider to an account: the person the provider reports under the subject signs in as it. The subject is the provider's unchanging identifier, not the email address. `--remove-password` removes the account's local password as well. |

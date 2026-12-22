@@ -5124,7 +5124,9 @@ async fn two_rule_writes_at_once_do_not_wait_on_each_other_and_a_role_write_wait
     let a = store.clone();
     let first = rule(&one);
     let writing = tokio::spawn(async move { a.put_access_rule(&first).await });
-    held.reached().await;
+    tokio::time::timeout(Duration::from_secs(10), held.reached())
+        .await
+        .expect("the rule write never took the shared guard of the roles");
     // A second rule write does not wait for it.
     let started = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(10), store.put_access_rule(&rule(&two)))

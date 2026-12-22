@@ -83,7 +83,9 @@ async fn fixture_with(extra: &str) -> Fixture {
         .prefix("osh")
         .tempdir_in("/tmp")
         .unwrap();
-    let app = startup::build(config(dir.path(), extra), None).await.unwrap();
+    let app = startup::build(config(dir.path(), extra), None)
+        .await
+        .unwrap();
     startup::recover(&app).await.unwrap();
     let otp = app.auth.init_admin("admin", None).await.unwrap().password;
     let admin = token_for(&app, "admin", &otp, true).await;
@@ -635,4 +637,45 @@ async fn an_administrator_by_a_group_does_not_lose_admin_by_their_own_act() {
     auth.set_group_role(&root, bosses.id, held.revision, None)
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusals_are_recorded_once_a_minute_for_each_actor() {
+    use openseat_store::repo::EventRepo;
+    let f = fixture().await;
+    manager(&f, "mgr").await;
+    account(&f, "pub-plain", "publisher").await;
+    let mgr = session_of(&f, "mgr").await;
+    let plain = id_of(&f, "pub-plain").await;
+    for _ in 0..3 {
+        let refused = f
+            .app
+            .auth
+            .update_user(
+                &mgr,
+                plain,
+                revision_of(&f, "pub-plain").await,
+                openseat_auth::admin::UserChange {
+                    role: Some(openseat_store::model::ServerRole::Admin),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code.as_str(), "role.not_held");
+    }
+    let mut count = 0;
+    for _ in 0..30 {
+        let events = f.app.store.list_events(None, None, 200).await.unwrap();
+        count = events.iter().filter(|e| e.kind == "role.denied").count();
+        if count > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // Let a late second event show itself before the count is read.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let events = f.app.store.list_events(None, None, 200).await.unwrap();
+    count = count.max(events.iter().filter(|e| e.kind == "role.denied").count());
+    assert_eq!(count, 1, "one `role.denied` a minute for each actor");
 }
