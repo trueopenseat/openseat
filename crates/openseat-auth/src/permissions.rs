@@ -170,10 +170,7 @@ impl RoleSnapshot {
                 "" => PermSet::EMPTY,
                 key => resolve(key),
             };
-            let every_space = role
-                .every_space
-                .as_deref()
-                .map_or(PermSet::EMPTY, |key| resolve(key));
+            let every_space = role.every_space.as_deref().map_or(PermSet::EMPTY, &resolve);
             server.insert(
                 role.key.clone(),
                 ServerRoleEntry {

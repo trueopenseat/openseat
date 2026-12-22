@@ -137,6 +137,15 @@ the table is refused, and a test fails until a new route has a row.
 | --- | --- |
 | Answers every read the person's role allows | `GET` of spaces, runs, deployments, logs, events, versions, schedules, the person's own tokens (labels, never values), integrations, and so on. Secrets' names, never their values. |
 | Answers an administrator's reads only after a fresh sign-in | Users, groups, identities, the server-wide event log, server status, backends, nodes, images, rebuilds. The session must have signed in by proof (the password, or a provider asked to sign the person in again) within fifteen minutes. Otherwise `403 auth.fresh_signin_required`. |
+
+The fresh sign-in is asked for what an account holds beyond its own. Through
+the dashboard, a permission that comes only from an every-space role, or any
+server permission other than `server.spaces.create`, is used only within 15
+minutes of a sign-in by proof. For the six roles of an upgrade, this is the
+rule an administrator had before. An account that holds such a role through a
+group is asked in the same way, and without a fresh sign-in the dashboard
+shows it what its own grants give: the spaces its rules and its ownership
+reach, and the public ones.
 | Performs | Starting a run (`POST /spaces/{name}/runs`), cancelling a run, cancelling a deployment, pausing and resuming a schedule. Each takes the one scope it needs and no other. |
 | Refuses everything else | `403 auth.review_required`, before anything is read or changed: every write to a setting, a secret, access, an address, a source, an integration, a user, a group, a backend or the mail settings; uploads; deploying; `POST /tokens`; the password. |
 

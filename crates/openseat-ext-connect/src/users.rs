@@ -121,30 +121,39 @@ mod tests {
             "updated_at": "2026-11-29T12:00:00Z"
         }))
         .unwrap();
-        let mut named = |held: &[&str]| {
+        fn named(user: &mut User, held: &[&str]) -> &'static str {
             user.permissions = held.iter().map(|p| (*p).to_owned()).collect();
-            user_role(&user)
-        };
+            user_role(user)
+        }
         let account = ["account.read", "account.tokens", "account.edit"];
         let with = |more: &[&'static str]| -> Vec<&'static str> {
             account.iter().chain(more).copied().collect()
         };
         assert_eq!(
-            named(&with(&["server.roles.manage", "server.spaces.create"])),
+            named(
+                &mut user,
+                &with(&["server.roles.manage", "server.spaces.create"])
+            ),
             "administrator"
         );
-        assert_eq!(named(&with(&["server.spaces.create"])), "publisher");
         assert_eq!(
-            named(&with(&[
-                "server.users.read",
-                "server.users.manage",
-                "server.spaces.create"
-            ])),
+            named(&mut user, &with(&["server.spaces.create"])),
             "publisher"
         );
-        assert_eq!(named(&with(&[])), "viewer");
+        assert_eq!(
+            named(
+                &mut user,
+                &with(&[
+                    "server.users.read",
+                    "server.users.manage",
+                    "server.spaces.create"
+                ])
+            ),
+            "publisher"
+        );
+        assert_eq!(named(&mut user, &with(&[])), "viewer");
         // An older Hub sends no permissions: the role decides.
         user.role = ServerRole::Admin;
-        assert_eq!(named(&[]), "administrator");
+        assert_eq!(named(&mut user, &[]), "administrator");
     }
 }
