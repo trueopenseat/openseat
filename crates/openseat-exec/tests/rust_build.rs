@@ -542,26 +542,63 @@ async fn a_download_host_the_proxy_refuses_fails_the_fetch_naming_it() {
     assert!(e.message.contains("during the fetch"), "{}", e.message);
 }
 
-/// The shim built in this workspace, built now when no test run has.
+/// The shim built in this workspace. A shim a test run has built next to
+/// the tests is used as it is. Otherwise it is built once into a directory
+/// of its own under `CARGO_TARGET_TMPDIR`, never into the target directory
+/// the tests were built in.
 fn shim_binary() -> PathBuf {
+    static BUILT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     let exe = std::env::current_exe().unwrap();
-    let profile_dir = exe.parent().and_then(Path::parent).unwrap().to_path_buf();
-    let shim = profile_dir.join("shim");
-    if !shim.exists() {
-        let release = profile_dir.file_name().is_some_and(|n| n == "release");
-        let mut build =
-            std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-        build
-            .args(["build", "--locked", "-p", "openseat-shim", "--bin", "shim"])
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")));
-        if release {
-            build.arg("--release");
-        }
-        let status = build.status().expect("cargo can build the shim");
-        assert!(status.success(), "the shim did not build");
+    let beside = exe.parent().and_then(Path::parent).unwrap().join("shim");
+    if beside.is_file() {
+        return beside;
     }
-    assert!(shim.exists(), "no shim at {}", shim.display());
-    shim
+    BUILT
+        .get_or_init(|| {
+            let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shim-build");
+            let status = std::process::Command::new(
+                std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()),
+            )
+            .args(["build", "--locked", "-p", "openseat-shim", "--bin", "shim"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("CARGO_TARGET_DIR", &target)
+            .status()
+            .expect("run `cargo build -p openseat-shim` first: cargo could not be started");
+            assert!(
+                status.success(),
+                "the shim did not build; run `cargo build -p openseat-shim` first"
+            );
+            let shim = target.join("debug/shim");
+            assert!(shim.is_file(), "no shim at {}", shim.display());
+            shim
+        })
+        .clone()
+}
+
+/// The files below `dir`, except those below `skip`, that hold `needle`.
+fn files_holding(dir: &Path, skip: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == skip {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            found.extend(files_holding(&path, skip, needle));
+        } else if kind.is_file()
+            && std::fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle.as_bytes()))
+        {
+            found.push(path);
+        }
+    }
+    found
 }
 
 const PRIVATE_TOKEN: &str = "tk-7f3a91c2d4e8b605";
@@ -572,6 +609,9 @@ struct Private {
     log: String,
     /// The `Authorization` headers the registry saw.
     seen: Vec<String>,
+    /// The files of the build's tree, Cargo home and environment among
+    /// them, that hold the token it was given.
+    leaks: Vec<PathBuf>,
 }
 
 /// A build whose one dependency is in a private sparse registry that
@@ -724,7 +764,14 @@ async fn private_build(given: &str) -> Option<Private> {
     let result = b.prepare(spec, sink, &KeepsSecrets).await.map(|_| ());
     let log = lines.lock().unwrap().join("\n");
     let seen = seen.lock().unwrap().clone();
-    Some(Private { result, log, seen })
+    // Everything the build left, but the credential it was shown.
+    let leaks = files_holding(tmp.path(), &credentials, given);
+    Some(Private {
+        result,
+        log,
+        seen,
+        leaks,
+    })
 }
 
 /// The local runner, for a test that stands in for a backend that keeps
@@ -774,6 +821,9 @@ async fn a_private_registry_gives_cargo_its_token_through_the_shim() {
     // The fetch's own words are in the log, and the token is not.
     assert!(done.log.contains("fetch"), "{}", done.log);
     assert!(!done.log.contains(PRIVATE_TOKEN), "{}", done.log);
+    // And in no file of the build's tree: not the Cargo home, not the
+    // environment, not the configuration.
+    assert!(done.leaks.is_empty(), "the token is in {:?}", done.leaks);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -787,5 +837,7 @@ async fn a_wrong_token_fails_the_fetch_and_is_not_printed() {
     assert!(!done.log.contains(WRONG), "{}", done.log);
     assert!(!e.message.contains(PRIVATE_TOKEN) && !done.log.contains(PRIVATE_TOKEN));
     // The registry saw only the wrong one, and never served a crate for it.
+    assert!(!done.seen.is_empty(), "the registry saw no token");
+    assert!(done.leaks.is_empty(), "the token is in {:?}", done.leaks);
     assert!(done.seen.iter().all(|a| a == WRONG), "{:?}", done.seen);
 }

@@ -857,7 +857,8 @@ message names the registry.
 The registry's name in the project's `Cargo.toml` (`registry = "<name>"`)
 must be the `name` the operator gave it in `[[repositories.cargo_registries]]`.
 The Hub writes the registry under the operator's name, and the project cannot
-use the token under another one.
+use the token under another one. With another name Cargo fails with
+"registry index was not found in any configuration".
 
 ### `restore.interpreter_unavailable`
 

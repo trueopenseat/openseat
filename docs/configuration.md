@@ -495,7 +495,7 @@ A private Cargo registry, besides `cargo`. One entry for each registry.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `name` | text | none, required | The name Cargo uses for it: 1 to 64 letters, digits, `_` or `-`, not starting with `-`. Not `crates-io`. Listed once. It must be the same name the project's `Cargo.toml` gives the registry (`registry = "<name>"`): the Hub writes the registry's name from this entry, and a project that uses another name for the same index is not given the token. |
+| `name` | text | none, required | The name Cargo uses for it: 1 to 64 letters, digits, `_` or `-`, not starting with `-`. Not `crates-io`. Listed once. It must be the same name the project's `Cargo.toml` gives the registry (`registry = "<name>"`): the Hub writes the registry's name from this entry, and a project that uses another name for the same index is not given the token, and Cargo fails with "registry index was not found in any configuration". |
 | `index` | text | none, required | `sparse+https://` or `registry+https://`, with a host name and an optional port, and no user name or password (a `sparse+` URL ends in `/`). Listed once, and not the same as `cargo`. |
 | `token_file` | path | unset | The file that holds the registry's token. A plain absolute path. Leave it out for a registry that needs no token. Only a `sparse+` index can have one, and at most 16 entries may. |
 
