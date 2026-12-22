@@ -11,7 +11,7 @@
 //   space      the name of a space the publisher has
 'use strict';
 
-const { run, watchConsole, endedByThePage, enter } = require('./common.cjs');
+const { run, watchConsole, endedByThePage, enter, spaceLink } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -40,7 +40,7 @@ async function names(browser, out, step) {
   await page.getByRole('heading', { name: 'Spaces' }).waitFor();
   // The wordmark: one link, three spans, in this order.
   out.wordmark = await page.evaluate(() => {
-    const link = document.querySelector('header a.wordmark');
+    const link = document.querySelector('#top a.wordmark');
     if (link === null) return null;
     return {
       href: link.getAttribute('href'),
@@ -58,7 +58,9 @@ async function names(browser, out, step) {
   // took the gap away).
   out.wordmark_gap = await page.evaluate(() => {
     const at = (c) => document.querySelector('.wordmark ' + c).getBoundingClientRect();
-    return at('.wordmark-ipa').left - at('.wordmark-name').right;
+    // Side by side, or one under the other (the sidebar): the larger gap.
+    const [name, ipa] = [at('.wordmark-name'), at('.wordmark-ipa')];
+    return Math.max(ipa.left - name.right, ipa.top - name.bottom);
   });
   step('the wordmark');
   const titles = {};
@@ -134,12 +136,12 @@ async function regions(browser, out, step) {
   // With the script: the exchange, then the list.
   await enter(page, input.dashboard + '/');
   await page.getByRole('heading', { name: 'Spaces' }).waitFor();
-  await page.getByRole('link', { name: input.space, exact: true }).waitFor();
+  await spaceLink(page, input.space).waitFor();
   await page.evaluate(() => {
     window.__note = document.getElementById('note');
     window.__alert = document.getElementById('alert');
   });
-  await page.getByRole('link', { name: input.space, exact: true }).click();
+  await spaceLink(page, input.space).click();
   await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
   await page.evaluate(() => { window.location.hash = '#/spaces/' + 'x'; });
   await page.evaluate(() => { window.location.hash = '#/'; });
@@ -280,7 +282,7 @@ async function empty(browser, out, step) {
     await page.evaluate((t) => { window.location.hash = '#/spaces/' + 'report' + (t === '' ? '' : '/' + t); }, tab);
     await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
     await page.waitForFunction(() => document.querySelector('#view [aria-busy]') === null);
-    await page.locator('#view .empty').first().waitFor();
+    await page.locator('#view .empty').first().waitFor().catch((e) => { throw new Error('tab ' + tab + ': ' + e.message); });
     out['tab_' + (tab === '' ? 'status' : tab)] = await read(page);
   }
   step('the empty parts of a space');
@@ -291,6 +293,7 @@ async function empty(browser, out, step) {
     const res = await route.fetch();
     const body = await res.json();
     body.state = states.current;
+    states.url = body.url;
     await route.fulfill({ response: res, json: body });
   });
   for (const state of ['failed', 'starting', 'serving']) {
@@ -300,7 +303,19 @@ async function empty(browser, out, step) {
     await page.evaluate(() => { window.location.hash = '#/spaces/report'; });
     await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
     await page.waitForFunction(() => document.querySelector('#view [aria-busy]') === null);
-    out['header_' + state] = await page.evaluate(() => document.querySelector('#view h1 + p').textContent.replace(/\s+/g, ' ').trim());
+    const header = await page.evaluate(() => {
+      const line = document.querySelector('#view h1 + p');
+      const open = document.querySelector('#view .top a.btn');
+      const address = line.querySelector('span.m:last-child');
+      return {
+        line: line.textContent.replace(/\s+/g, ' ').trim(),
+        address: address === null ? null : address.textContent,
+        open_href: open === null ? null : open.getAttribute('href'),
+      };
+    });
+    header.host = new URL(states.url).host;
+    header.href = new URL(states.url).href;
+    out['header_' + state] = header;
   }
   step('the header of a space');
   await context.close();
@@ -333,7 +348,7 @@ async function openList(browser, out, cookie) {
   watch(page, out);
   await enter(page, input.dashboard + '/');
   await page.getByRole('heading', { name: 'Spaces' }).waitFor();
-  await page.getByRole('link', { name: input.space, exact: true }).waitFor();
+  await spaceLink(page, input.space).waitFor();
   return { context, page };
 }
 
@@ -455,6 +470,20 @@ async function alerts(browser, out, step) {
   });
   out.params_alert = await page.evaluate(() => Array.from(document.querySelectorAll('#alert p')).map((p) => p.textContent));
   step('refusals are announced');
+  // The two cards of the Overview that ask the Hub fail: both are said, and
+  // each card shows its own words.
+  await refuse('**/api/v1/spaces/' + input.space + '/instances*', 'Instances are resting.');
+  await refuse('**/api/v1/spaces/' + input.space + '/logs*', 'Lines are resting.');
+  await page.evaluate(() => { window.location.hash = '#/'; });
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  await page.evaluate((space) => { window.location.hash = '#/spaces/' + space; }, input.space);
+  await page.waitForFunction(() => {
+    const t = document.getElementById('alert').textContent;
+    return t.includes('Instances are resting.') && t.includes('Lines are resting.');
+  });
+  out.overview_alert = await page.evaluate(() => Array.from(document.querySelectorAll('#alert p')).map((p) => p.textContent));
+  out.overview_cards = await page.evaluate(() => Array.from(document.querySelectorAll('#tab .card .problem')).map((p) => p.textContent));
+  step('the overview announces its refusals');
   await context.close();
   normalised(out);
 }

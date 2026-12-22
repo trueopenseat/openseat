@@ -127,7 +127,7 @@ run([], async (browser, out, step) => {
         // Every part of a service and of a job, as the page offers them.
         for (const space of [input.service, input.job]) {
           await go(page, '#/spaces/' + space);
-          for (const href of await hashes(page, 'ul.tabs a')) await seen(href);
+          for (const href of await hashes(page, 'nav[aria-label="Parts of the space"] a, nav.more a')) await seen(href);
         }
         // One run, one deployment, the log of one instance.
         await go(page, '#/spaces/' + input.job + '/runs');

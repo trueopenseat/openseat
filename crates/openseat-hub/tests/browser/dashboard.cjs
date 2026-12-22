@@ -11,7 +11,7 @@
 //   title      the foreign text that space has as its title
 'use strict';
 
-const { run, watchConsole, endedByThePage, enter } = require('./common.cjs');
+const { run, watchConsole, endedByThePage, enter, spaceLink, openTab } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -49,13 +49,13 @@ run([], async (browser, out, step) => {
   // The exchange, then the list.
   await enter(page, input.dashboard + '/');
   await page.getByRole('heading', { name: 'Spaces' }).waitFor();
-  await page.getByRole('link', { name: input.space, exact: true }).waitFor();
+  await spaceLink(page, input.space).waitFor();
   step('the list is shown after the exchange');
   out.landed_url = page.url();
   out.list_text = await page.evaluate(() => document.getElementById('view').innerText);
   out.title_cell = await page.evaluate((space) => {
-    const link = Array.from(document.querySelectorAll('td a')).find((a) => a.textContent === space);
-    return link ? link.closest('tr').children[1].textContent : null;
+    const row = Array.from(document.querySelectorAll('#view li.row')).find((r) => r.querySelector('.mt bdi').textContent === space);
+    return row ? row.querySelector('.nm').textContent : null;
   }, input.space);
   out.foreign_elements = await page.evaluate(() => ({
     images: document.querySelectorAll('img').length,
@@ -71,13 +71,13 @@ run([], async (browser, out, step) => {
   out.hash_after_exchange = await page.evaluate(() => window.location.hash);
 
   // A space's page.
-  await page.getByRole('link', { name: input.space, exact: true }).click();
-  await page.getByRole('heading', { name: input.space }).waitFor();
+  await spaceLink(page, input.space).click();
+  await page.locator('#view .head h1').waitFor();
   step('the space page');
   out.status_url = page.url();
   out.status_text = await page.evaluate(() => document.getElementById('view').innerText);
   for (const tab of ['Versions', 'Deployments', 'Logs']) {
-    await page.getByRole('link', { name: tab, exact: true }).click();
+    await openTab(page, tab);
     await page.getByRole('heading', { name: tab === 'Logs' ? 'Logs' : tab, level: 2 }).waitFor();
     await page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
     out['tab_' + tab.toLowerCase()] = await page.evaluate(() => document.getElementById('tab').innerText);
@@ -85,16 +85,16 @@ run([], async (browser, out, step) => {
   }
   step('the tabs');
   // The interpreter's name is text: no element is made of its markup.
-  await page.getByRole('link', { name: 'Versions', exact: true }).click();
+  await openTab(page, 'Versions');
   await page.getByRole('cell', { name: '<b>3.13</b>' }).waitFor();
   out.version_bold_elements = await page.evaluate(() => document.querySelectorAll('#view b').length);
   // One deployment: its page follows the log.
-  await page.getByRole('link', { name: 'Deployments', exact: true }).click();
+  await openTab(page, 'Deployments');
   await page.getByRole('link', { name: 'Open', exact: true }).click();
   await page.getByText('The log has ended.').waitFor();
   out.deployment_page = await page.evaluate(() => document.getElementById('tab').innerText);
   step('the deployment page');
-  await page.getByRole('link', { name: 'Logs', exact: true }).click();
+  await openTab(page, 'Logs');
   await page.getByRole('heading', { name: 'Logs', level: 2 }).waitFor();
   await page.getByText('Following.').waitFor();
   step('the log is followed');
@@ -107,8 +107,8 @@ run([], async (browser, out, step) => {
 
   // The token is old: the next call renews it first.
   await page.evaluate(() => { endsAt = 0; });
-  await page.getByRole('link', { name: 'Status', exact: true }).click();
-  await page.getByRole('heading', { name: input.space }).waitFor();
+  await openTab(page, 'Status');
+  await page.locator('#view .head h1').waitFor();
   await page.getByRole('heading', { name: 'Instances' }).waitFor();
   await page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   step('after a renewal the page still reads');
@@ -174,7 +174,7 @@ run([], async (browser, out, step) => {
   });
   await tripStarted;
   await page.waitForFunction(() => window.__lost === undefined);
-  await page.getByRole('heading', { name: input.space }).waitFor();
+  await page.locator('#view .head h1').waitFor();
   await page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
   await page.unroute(renewalPattern);
   out.lost = {

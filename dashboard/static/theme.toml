@@ -2,8 +2,8 @@
 # that name; the checksum binds the copy to the release. Renew the three
 # values together when the theme is renewed.
 name = "site-theme"
-version = "0.2.0"
-commit = "892bd175c11cafecff7db301dbfe478a8243bf84"
+version = "0.3.0"
+commit = "5a0b5c1ff5d8fa989e99252d976bef25cafc405f"
 
 [sha256]
-"tokens.css" = "70ddc5f95f9185748a7c6e6ce8b7b36a51dfb4575a1cb3e4edc03b5612781221"
+"tokens.css" = "3317fa764c6e6f2aadbd1c78259a98f249cc87c80a129d4d08fe0ab98df2a5eb"
