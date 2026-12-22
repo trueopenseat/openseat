@@ -349,3 +349,31 @@ pub async fn raw_permissions(store: &HubStore, kind: &str, key: &str) -> StoreRe
         HubStore::Following(_) => Err(StoreError::Invalid("a following handle was not pinned")),
     }
 }
+
+/// Writes `kind` in the kind column of an environment, as raw SQL, whatever
+/// it holds: what a newer release would have left.
+pub async fn write_environment_kind(
+    store: &HubStore,
+    id: openseat_types::id::EnvironmentId,
+    kind: &str,
+) -> StoreResult<()> {
+    let changed = match store.pinned() {
+        HubStore::Sqlite(s) => sqlx::query("UPDATE environments SET kind = ? WHERE id = ?")
+            .bind(kind)
+            .bind(id.to_string())
+            .execute(s.writer_pool())
+            .await
+            .map(|d| d.rows_affected()),
+        HubStore::Postgres(s) => {
+            let query = sqlx::query("UPDATE environments SET kind = $1 WHERE id = $2")
+                .bind(kind)
+                .bind(id.to_string());
+            writing(s.pool_for_tests(), query).await
+        }
+        HubStore::Following(_) => {
+            return Err(StoreError::Invalid("a following handle was not pinned"));
+        }
+    }
+    .map_err(failed)?;
+    if changed == 0 { Err(missing()) } else { Ok(()) }
+}

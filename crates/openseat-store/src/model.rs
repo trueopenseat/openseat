@@ -572,13 +572,100 @@ impl ChangeState {
     }
 }
 
-text_enum! {
-    /// The tool that restores an environment.
-    EnvironmentKind {
-        PythonUv => "python_uv",
-        RRenv => "r_renv",
-        RustCargo => "rust_cargo",
+/// The tool that restores an environment. Text this release does not know
+/// is `Unknown`: a newer release may have written it. Like the role enums,
+/// `Unknown` is read, listed and kept, and never written, built or deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EnvironmentKind {
+    PythonUv,
+    RRenv,
+    RustCargo,
+    /// A kind this release does not know.
+    Unknown,
+}
+
+impl EnvironmentKind {
+    /// Every kind this release knows. A new kind is added here, and the
+    /// listing of the environments that can be removed follows from it.
+    pub const KNOWN: [EnvironmentKind; 3] = [
+        EnvironmentKind::PythonUv,
+        EnvironmentKind::RRenv,
+        EnvironmentKind::RustCargo,
+    ];
+
+    /// The known words, for a query that must leave out the rows of a kind
+    /// a newer release wrote. It is bound, not written into the text.
+    pub fn known_words() -> Vec<String> {
+        Self::KNOWN
+            .iter()
+            .map(|kind| kind.as_str().to_owned())
+            .collect()
     }
+
+    /// The word, for display only: `unknown` for `Unknown`. A write uses
+    /// [`Self::as_stored`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EnvironmentKind::PythonUv => "python_uv",
+            EnvironmentKind::RRenv => "r_renv",
+            EnvironmentKind::RustCargo => "rust_cargo",
+            EnvironmentKind::Unknown => "unknown",
+        }
+    }
+
+    /// The text a write stores: `None` for `Unknown`.
+    pub const fn as_stored(self) -> Option<&'static str> {
+        match self {
+            EnvironmentKind::Unknown => None,
+            known => Some(known.as_str()),
+        }
+    }
+
+    /// One of the known words; never `Unknown`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "python_uv" => Some(EnvironmentKind::PythonUv),
+            "r_renv" => Some(EnvironmentKind::RRenv),
+            "rust_cargo" => Some(EnvironmentKind::RustCargo),
+            _ => None,
+        }
+    }
+
+    /// The kind of a stored text. Never fails: any other text is `Unknown`,
+    /// and is noted once. The match is exact.
+    pub fn from_stored(text: &str) -> Self {
+        Self::parse(text).unwrap_or_else(|| {
+            note_unknown_environment_kind(text);
+            EnvironmentKind::Unknown
+        })
+    }
+
+    /// Whether this release can build, run and delete such an environment.
+    pub const fn is_known(self) -> bool {
+        !matches!(self, EnvironmentKind::Unknown)
+    }
+}
+
+/// Why a write that holds an `Unknown` environment kind is refused.
+pub(crate) const UNKNOWN_KIND_NOT_WRITTEN: &str =
+    "an environment kind this release does not know is never written";
+
+static NOTED_KINDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes a kind this release does not know, once per text; at most
+/// [`NOTED_LIMIT`] texts are remembered.
+fn note_unknown_environment_kind(text: &str) {
+    let text: String = text.chars().take(64).collect();
+    let Ok(mut noted) = NOTED_KINDS.lock() else {
+        return;
+    };
+    if noted.contains(&text) || noted.len() >= NOTED_LIMIT {
+        return;
+    }
+    tracing::warn!(
+        "environment.unknown_kind: the environment kind {text:?} is not one this release knows.          The environment is kept and is neither built, run nor deleted here."
+    );
+    noted.push(text);
 }
 
 text_enum! {
@@ -2849,5 +2936,36 @@ mod role_tests {
         assert_eq!(ServerRole::Unknown.as_stored(), None);
         assert_eq!(ServerRole::Admin.as_stored(), Some("admin"));
         assert_eq!(SpaceRole::Unknown.as_str(), "unknown");
+    }
+}
+
+#[cfg(test)]
+mod environment_kind_tests {
+    use super::EnvironmentKind;
+
+    #[test]
+    fn every_known_kind_is_in_the_list_the_listing_uses() {
+        // An exhaustive match: a new variant does not compile until it is
+        // placed here, and then it is looked for in `KNOWN`.
+        for kind in [
+            EnvironmentKind::PythonUv,
+            EnvironmentKind::RRenv,
+            EnvironmentKind::RustCargo,
+            EnvironmentKind::Unknown,
+        ] {
+            let known = match kind {
+                EnvironmentKind::PythonUv | EnvironmentKind::RRenv | EnvironmentKind::RustCargo => {
+                    true
+                }
+                EnvironmentKind::Unknown => false,
+            };
+            assert_eq!(EnvironmentKind::KNOWN.contains(&kind), known, "{kind:?}");
+            assert_eq!(kind.is_known(), known);
+            assert_eq!(
+                EnvironmentKind::known_words().contains(&kind.as_str().to_owned()),
+                known,
+                "{kind:?}"
+            );
+        }
     }
 }

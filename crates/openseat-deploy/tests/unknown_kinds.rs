@@ -7,6 +7,7 @@ mod common;
 
 use common::*;
 use openseat_dispatch::InstanceState;
+use openseat_store::testing_postgres::StoreAt;
 
 const RUST_ENVIRONMENT: &str =
     r#"{"kind":"rust_cargo","lockfile":"Cargo.lock","bin":"hello","profile":"release"}"#;
@@ -16,12 +17,19 @@ const BINARY_ENVIRONMENT: &str = r#"{"kind":"prebuilt_binary","path":"dist/worke
 /// Writes `environment` into the stored plan of the version, as the next
 /// release would have written it.
 async fn write_environment(hub: &Hub, version: &openseat_store::model::Version, kind: &str) {
-    hub.on_the_database(&format!(
-        "UPDATE versions SET plan = json_set(plan, '$.environment', json('{kind}')) \
-         WHERE id = '{}'",
-        version.id
-    ))
-    .await;
+    let statement = match &*hub.host.at {
+        StoreAt::Sqlite(_) => format!(
+            "UPDATE versions SET plan = json_set(plan, '$.environment', json('{kind}')) \
+             WHERE id = '{}'",
+            version.id
+        ),
+        StoreAt::Postgres(_) => format!(
+            "UPDATE versions SET plan = jsonb_set(plan::jsonb, '{{environment}}', \
+             '{kind}'::jsonb)::text WHERE id = '{}'",
+            version.id
+        ),
+    };
+    hub.on_the_database(&statement).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
