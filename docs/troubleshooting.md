@@ -728,8 +728,8 @@ kind. See [Podman](podman.md).
 Rust content is refused with this code on a `podman` or `kubernetes` backend
 when the deployment is planned: those backends do not build Rust in this
 release. Deploy it on a `systemd` or `process` backend. On a backend that
-does build Rust, the same code says that the build is not built yet in this
-release, or that a Rust environment is not built in an image.
+does build Rust, the same code says that this release does not build Rust
+environments yet, or that a Rust environment is not built in an image.
 
 ### `plan.mode_unsupported`
 
