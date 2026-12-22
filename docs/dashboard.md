@@ -20,7 +20,10 @@ shows what the API answers for the signed-in person, and does nothing the API
 would refuse them: a button is shown only to a collaborator or an owner of the space (a
 space seen only through its visibility, or by an administrator with no role of
 its own, has none), and where the API
-refuses all the same, its code and message are shown. The server's list of
+refuses all the same, its message and its code are shown. The code is a link to
+its entry in the documentation site's page of error codes (the link sends no referrer), and a few refusals add a sentence that says what to
+do. A code that is not of the form `area.reason` is shown as text. The
+server's list of
 features (`GET /meta`) holds `notifications` when the operator turned them on, which
 the Notifications part uses to say that they are off; no part is hidden by it.
 A viewer of a script or a document sees its Runs, which the Hub lets

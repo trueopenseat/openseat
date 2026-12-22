@@ -103,20 +103,45 @@ function titleOf(parts: string[]): string[] {
   return ["Spaces"];
 }
 
+// The code of a refusal: a link to its entry in the documentation when it has
+// the form of a code, otherwise the text, made visible and cut.
+function codeLink(code: string): Kid {
+  if (CODE_FORM.test(code)) {
+    return link(TROUBLESHOOTING + codeAnchor(code), code);
+  }
+  return visible(cut(code, 60));
+}
+
+// A refusal of the Hub in words: its message, its code in brackets, and what
+// to do about it.
+function failureParts(e: unknown): Kid[] {
+  const f = e as Partial<ApiFailure>;
+  if (typeof f.status === "number" && typeof f.message === "string") {
+    const code = typeof f.code === "string" ? f.code : "";
+    const hint = hintFor(f.status, code);
+    return [
+      visible(cut(f.message, 400)),
+      code === "" ? null : " (",
+      code === "" ? null : codeLink(code),
+      code === "" ? null : ")",
+      hint === null ? null : " " + hint,
+    ];
+  }
+  return ["Something went wrong."];
+}
+
+// The same words as plain text, for the assertive region and the sign-in
+// problems.
 function failureText(e: unknown): string {
   const f = e as Partial<ApiFailure>;
-  // Two refusals of the dashboard's token that are no fault of the request.
-  // An administrator's read needs a sign-in within the last 15 minutes: the
-  // Hub's page that asks again sends the browser back to this screen.
-  if (f.code === "auth.fresh_signin_required") {
-    return "This needs a sign-in within the last 15 minutes. Sign in again, and you come back to this screen.";
-  }
-  if (f.code === "auth.review_required") {
-    return "This change needs a review, which this screen does not make.";
-  }
   if (typeof f.status === "number" && typeof f.message === "string") {
-    const code = f.code ? " (" + visible(cut(f.code, 60)) + ")" : "";
-    return visible(cut(f.message, 400)) + code;
+    const code = typeof f.code === "string" ? f.code : "";
+    const hint = hintFor(f.status, code);
+    return (
+      visible(cut(f.message, 400)) +
+      (code === "" ? "" : " (" + visible(cut(code, 60)) + ")") +
+      (hint === null ? "" : " " + hint)
+    );
   }
   return "Something went wrong.";
 }
@@ -135,7 +160,7 @@ function stopped(place: Element, e: unknown, ...before: Kid[]): void {
 
 function failed(e: unknown): HTMLElement {
   const again = (e as Partial<ApiFailure>).code === "auth.fresh_signin_required" ? [" ", freshSignInButton()] : [];
-  return h("p", { class: "problem" }, failureText(e), ...again);
+  return h("p", { class: "problem" }, ...failureParts(e), ...again);
 }
 
 function table(head: string[], rows: Kid[][]): HTMLElement {
@@ -629,7 +654,7 @@ async function deploymentTab(mine: number, body: HTMLElement, name: string, id: 
     }
   } catch (e) {
     if (!controller.signal.aborted) {
-      mount(result, failureText(e));
+      mount(result, ...failureParts(e));
     }
   }
 }
@@ -797,7 +822,7 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
       if (controller.signal.aborted) {
         mount(note, "Stopped following.");
       } else {
-        mount(note, failureText(e), " ", link(route("spaces", name, "logs"), "All instances"));
+        mount(note, ...failureParts(e), " ", link(route("spaces", name, "logs"), "All instances"));
       }
     }
   };

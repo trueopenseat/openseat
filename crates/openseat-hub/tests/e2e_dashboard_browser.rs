@@ -2186,3 +2186,62 @@ fn the_live_regions_are_there_from_the_first_paint_and_are_kept_across_screens()
     assert_eq!(back["note_tabindex"], "-1", "{seen}");
     assert!(!back["note_text"].as_str().unwrap().is_empty(), "{seen}");
 }
+
+#[test]
+fn a_refusal_shows_the_hubs_message_its_code_and_a_link_to_its_entry() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": "errors",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "space": "report",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let entry = "https://trueopenseat.github.io/openseat/dev/reference/troubleshooting/#";
+
+    // A known code: the message, the code as a link to its entry, and nothing
+    // that leaks the page's address.
+    let known = &seen["forbidden"];
+    assert_eq!(
+        known["text"], "You may not do that. (auth.forbidden)",
+        "{seen}"
+    );
+    assert_eq!(known["links"].as_array().unwrap().len(), 1, "{seen}");
+    let link = &known["links"][0];
+    assert_eq!(link["text"], "auth.forbidden", "{seen}");
+    assert_eq!(link["href"], format!("{entry}authforbidden"), "{seen}");
+    assert_eq!(link["rel"], "noreferrer noopener", "{seen}");
+    // A code the dashboard does not know still has the form of a code: a link.
+    let unknown = &seen["unknown"]["links"][0];
+    assert_eq!(unknown["text"], "future.code", "{seen}");
+    assert_eq!(unknown["href"], format!("{entry}futurecode"), "{seen}");
+    // A code that is markup is text: no link, no element.
+    let hostile = &seen["hostile"];
+    assert_eq!(hostile["links"], json!([]), "{seen}");
+    assert_eq!(hostile["images"], 0, "{seen}");
+    assert!(
+        hostile["text"].as_str().unwrap().contains("<img src=x>"),
+        "{seen}"
+    );
+    // The refusal that asks for a new sign-in: the message, the hint, and the
+    // button.
+    let fresh = &seen["fresh"];
+    assert_eq!(
+        fresh["text"],
+        "Sign in first. (auth.fresh_signin_required) This needs a sign-in within the last 15 minutes. Sign in again, and you come back to this screen. Sign in again",
+        "{seen}"
+    );
+    assert_eq!(fresh["buttons"], json!(["Sign in again"]), "{seen}");
+}

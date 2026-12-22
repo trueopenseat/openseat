@@ -191,6 +191,23 @@ function spaceStateWords(state) {
 function words(state) {
     return visible(cut(state.replace(/_/g, " "), 40));
 }
+const TROUBLESHOOTING = "https://trueopenseat.github.io/openseat/dev/reference/troubleshooting/#";
+const CODE_FORM = /^[a-z0-9_]{1,40}\.[a-z0-9_]{1,40}$/;
+function codeAnchor(code) {
+    return code.replace(".", "");
+}
+function hintFor(status, code) {
+    switch (code) {
+        case "auth.fresh_signin_required":
+            return "This needs a sign-in within the last 15 minutes. Sign in again, and you come back to this screen.";
+        case "auth.review_required":
+            return "This change needs a review, which this screen does not make.";
+        case "review.object_changed":
+            return "Someone changed it meanwhile. Open the screen again and make the change once more.";
+        default:
+            return status === 401 ? "Sign in again to go on." : null;
+    }
+}
 const RENEW_BEFORE_MS = 120_000;
 const MAX_FRAME_BYTES = 1_000_000;
 const ASSUMED_LIFE_MS = 300_000;
@@ -703,17 +720,35 @@ function titleOf(parts) {
     }
     return ["Spaces"];
 }
+function codeLink(code) {
+    if (CODE_FORM.test(code)) {
+        return link(TROUBLESHOOTING + codeAnchor(code), code);
+    }
+    return visible(cut(code, 60));
+}
+function failureParts(e) {
+    const f = e;
+    if (typeof f.status === "number" && typeof f.message === "string") {
+        const code = typeof f.code === "string" ? f.code : "";
+        const hint = hintFor(f.status, code);
+        return [
+            visible(cut(f.message, 400)),
+            code === "" ? null : " (",
+            code === "" ? null : codeLink(code),
+            code === "" ? null : ")",
+            hint === null ? null : " " + hint,
+        ];
+    }
+    return ["Something went wrong."];
+}
 function failureText(e) {
     const f = e;
-    if (f.code === "auth.fresh_signin_required") {
-        return "This needs a sign-in within the last 15 minutes. Sign in again, and you come back to this screen.";
-    }
-    if (f.code === "auth.review_required") {
-        return "This change needs a review, which this screen does not make.";
-    }
     if (typeof f.status === "number" && typeof f.message === "string") {
-        const code = f.code ? " (" + visible(cut(f.code, 60)) + ")" : "";
-        return visible(cut(f.message, 400)) + code;
+        const code = typeof f.code === "string" ? f.code : "";
+        const hint = hintFor(f.status, code);
+        return (visible(cut(f.message, 400)) +
+            (code === "" ? "" : " (" + visible(cut(code, 60)) + ")") +
+            (hint === null ? "" : " " + hint));
     }
     return "Something went wrong.";
 }
@@ -726,7 +761,7 @@ function stopped(place, e, ...before) {
 }
 function failed(e) {
     const again = e.code === "auth.fresh_signin_required" ? [" ", freshSignInButton()] : [];
-    return h("p", { class: "problem" }, failureText(e), ...again);
+    return h("p", { class: "problem" }, ...failureParts(e), ...again);
 }
 function table(head, rows) {
     return h("div", { class: "scroll", role: "region", "aria-label": "Table", tabindex: "0" }, h("table", null, h("thead", null, h("tr", null, ...head.map((name) => h("th", { scope: "col" }, name)))), h("tbody", null, ...rows.map((cells) => h("tr", null, ...cells.map((cell) => h("td", null, cell)))))));
@@ -1086,7 +1121,7 @@ async function deploymentTab(mine, body, name, id) {
     }
     catch (e) {
         if (!controller.signal.aborted) {
-            mount(result, failureText(e));
+            mount(result, ...failureParts(e));
         }
     }
 }
@@ -1212,7 +1247,7 @@ async function logsTab(mine, body, name, instance) {
                 mount(note, "Stopped following.");
             }
             else {
-                mount(note, failureText(e), " ", link(route("spaces", name, "logs"), "All instances"));
+                mount(note, ...failureParts(e), " ", link(route("spaces", name, "logs"), "All instances"));
             }
         }
     };
@@ -1340,7 +1375,7 @@ function cancelButton(run, message, redraw) {
                     redraw();
                 }
                 catch (e) {
-                    mount(message, failureText(e));
+                    mount(message, ...failureParts(e));
                 }
             })();
         },
@@ -1399,7 +1434,7 @@ async function startRun(name, body, message) {
         goToRoute(route("spaces", name, "runs", run.id));
     }
     catch (e) {
-        mount(message, failureText(e));
+        mount(message, ...failureParts(e));
     }
 }
 async function runTab(mine, body, space, name, id) {
@@ -1451,7 +1486,7 @@ async function runTab(mine, body, space, name, id) {
                             draw(answer);
                         }
                         catch (e) {
-                            mount(message, failureText(e));
+                            mount(message, ...failureParts(e));
                         }
                     })();
                 },
@@ -1502,7 +1537,7 @@ async function runTab(mine, body, space, name, id) {
     }
     catch (e) {
         if (!controller.signal.aborted) {
-            mount(result, failureText(e));
+            mount(result, ...failureParts(e));
         }
     }
 }
@@ -1566,7 +1601,7 @@ async function reviewChange(space, change, at, message) {
         }
     }
     catch (e) {
-        mount(message, failureText(e));
+        mount(message, ...failureParts(e));
     }
 }
 async function scheduleTab(mine, body, space, name) {
@@ -1595,7 +1630,7 @@ async function scheduleTab(mine, body, space, name) {
                             draw(answer);
                         }
                         catch (e) {
-                            mount(message, failureText(e));
+                            mount(message, ...failureParts(e));
                         }
                     })();
                 },
@@ -1736,7 +1771,7 @@ function variantActions(base, name, variant, message, redraw) {
                         redraw();
                     }
                     catch (e) {
-                        mount(message, failureText(e));
+                        mount(message, ...failureParts(e));
                     }
                 })();
             },

@@ -97,7 +97,7 @@ async function reviewChange(space: string, change: object, at: string, message: 
       mount(message, "The Hub's answer was not a review the dashboard can send you to.");
     }
   } catch (e) {
-    mount(message, failureText(e));
+    mount(message, ...failureParts(e));
   }
 }
 
@@ -153,7 +153,7 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
                     mount(message, paused ? "The schedule is resumed." : "The schedule is paused.");
                     draw(answer);
                   } catch (e) {
-                    mount(message, failureText(e));
+                    mount(message, ...failureParts(e));
                   }
                 })();
               },
@@ -371,7 +371,7 @@ function variantActions(base: string, name: string, variant: VariantData, messag
                 mount(message, "The schedule of the variant is " + (paused ? "resumed." : "paused."));
                 redraw();
               } catch (e) {
-                mount(message, failureText(e));
+                mount(message, ...failureParts(e));
               }
             })();
           },

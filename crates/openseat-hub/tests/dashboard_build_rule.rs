@@ -884,3 +884,68 @@ fn the_style_sheet_takes_every_colour_from_the_theme() {
     }
     assert!(used > 20, "{used}");
 }
+
+/// The site's address as the README gives it, and the entry of a code in
+/// the page of the documentation that explains the codes.
+#[test]
+fn a_codes_link_is_its_entry_in_the_troubleshooting_page() {
+    use openseat_types::error::ErrorCode;
+    let readme =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
+            .unwrap();
+    let site = readme
+        .split("The documentation website is at <")
+        .nth(1)
+        .and_then(|rest| rest.split('>').next())
+        .expect("the README gives the site's address");
+    assert!(
+        site.starts_with("https://") && site.ends_with('/'),
+        "{site}"
+    );
+    let text = std::fs::read_to_string(dashboard_dir().join("src/text.ts")).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("const TROUBLESHOOTING = \""))
+        .expect("text.ts has TROUBLESHOOTING");
+    let address = line.split('"').nth(1).unwrap();
+    assert_eq!(address, format!("{site}dev/reference/troubleshooting/#"));
+
+    let page = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/troubleshooting.md"),
+    )
+    .unwrap();
+    let form = |code: &str| {
+        let part = |p: &str| {
+            (1..=40).contains(&p.len())
+                && p.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        matches!(code.split_once('.'), Some((a, b)) if part(a) && part(b))
+    };
+    for code in ErrorCode::ALL {
+        let code = code.as_str();
+        assert!(form(code), "{code} does not have the form of a code");
+        // GitHub's and the site's anchor of the heading is the code without
+        // its dot.
+        assert!(
+            page.contains(&format!("### `{code}`\n")),
+            "docs/troubleshooting.md has no entry for {code}"
+        );
+        assert!(!code.replace('.', "").contains('.'));
+    }
+    // Every code a hint is for is a code of the Hub.
+    let start = text.find("function hintFor(").expect("hintFor");
+    let body = &text[start..];
+    let body = &body[..body.find("\n}\n").expect("hintFor ends")];
+    let mut named = 0;
+    for part in body.split('"').skip(1).step_by(2) {
+        if form(part) {
+            named += 1;
+            assert!(
+                ErrorCode::ALL.iter().any(|c| c.as_str() == part),
+                "hintFor names {part}, which is no code"
+            );
+        }
+    }
+    assert!(named >= 3, "{named}");
+}

@@ -3,7 +3,7 @@
 // See e2e_dashboard_browser.rs, which decides from what this prints.
 //
 // Input: the environment variable OPENSEAT_BROWSER_TEST, a JSON object:
-//   part       "names" (the wordmark and the titles) or "regions" (the live regions)
+//   part       "names" (the wordmark and the titles) "regions" (the live regions) or "errors" (a refusal with its code)
 //   hub        the Hub's origin
 //   dashboard  the dashboard's origin
 //   cookie     the Hub's session cookie of a publisher, "name=value"
@@ -191,8 +191,47 @@ async function regions(browser, out, step) {
   await context.close();
 }
 
+async function errors(browser, out, step) {
+  const context = await signedIn(browser, input.cookie);
+  const page = await context.newPage();
+  watch(page, out);
+  await enter(page, input.dashboard + '/');
+  await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+  // The Hub's answer to the versions of the space is made by this script.
+  let next = null;
+  await page.route('**/api/v1/spaces/' + input.space + '/versions*', (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    return route.fulfill(answer(next.status, next.body));
+  });
+  const seeIt = async (what, status, body) => {
+    next = { status, body };
+    await page.evaluate(() => { window.location.hash = '#/'; });
+    await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+    await page.evaluate((space) => { window.location.hash = '#/spaces/' + space + '/versions'; }, input.space);
+    await page.waitForFunction(() => document.querySelector('#tab .problem') !== null);
+    out[what] = await page.evaluate(() => {
+      const place = document.querySelector('#tab .problem');
+      return {
+        text: place.textContent,
+        links: Array.from(place.querySelectorAll('a')).map((a) => ({
+          text: a.textContent, href: a.getAttribute('href'), rel: a.getAttribute('rel'),
+        })),
+        buttons: Array.from(place.querySelectorAll('button')).map((b) => b.textContent),
+        images: place.querySelectorAll('img').length,
+      };
+    });
+  };
+  await seeIt('forbidden', 403, { code: 'auth.forbidden', message: 'You may not do that.' });
+  await seeIt('unknown', 500, { code: 'future.code', message: 'Something new.' });
+  await seeIt('hostile', 500, { code: '<img src=x>', message: 'A code of markup.' });
+  await seeIt('fresh', 403, { code: 'auth.fresh_signin_required', message: 'Sign in first.' });
+  step('refusals with their codes');
+  await context.close();
+}
+
 run([], async (browser, out, step) => {
   if (input.part === 'names') await names(browser, out, step);
   else if (input.part === 'regions') await regions(browser, out, step);
+  else if (input.part === 'errors') await errors(browser, out, step);
   else throw new Error('unknown part ' + input.part);
 });

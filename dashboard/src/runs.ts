@@ -130,7 +130,7 @@ function cancelButton(run: RunRow, message: HTMLElement, redraw: () => void): HT
           mount(message, "Cancel asked: the run is " + words(answer.state) + ".");
           redraw();
         } catch (e) {
-          mount(message, failureText(e));
+          mount(message, ...failureParts(e));
         }
       })();
     },
@@ -205,7 +205,7 @@ async function startRun(name: string, body: { params?: { [name: string]: string 
     const run = await send<RunRow>("/api/v1/spaces/" + encodeURIComponent(name) + "/runs", body);
     goToRoute(route("spaces", name, "runs", run.id));
   } catch (e) {
-    mount(message, failureText(e));
+    mount(message, ...failureParts(e));
   }
 }
 
@@ -279,7 +279,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
                     mount(message, "Cancel asked: the run is " + words(answer.state) + ".");
                     draw(answer);
                   } catch (e) {
-                    mount(message, failureText(e));
+                    mount(message, ...failureParts(e));
                   }
                 })();
               },
@@ -328,7 +328,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
     }
   } catch (e) {
     if (!controller.signal.aborted) {
-      mount(result, failureText(e));
+      mount(result, ...failureParts(e));
     }
   }
 }

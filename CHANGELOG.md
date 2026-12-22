@@ -49,6 +49,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   never replaced. When a screen cannot be drawn, the Hub's words are shown in
   its place and put in the assertive region once, so that a screen reader says
   them once. After a review, the keyboard goes to its outcome.
+- A refusal of the Hub is shown with its message, its code in brackets and
+  the code as a link to its entry in the documentation site's page of error
+  codes. A code that is not of the form `area.reason` stays text. A few
+  refusals add a sentence that says what to do: a sign-in within the last 15
+  minutes, a change that needs a review, an object changed meanwhile, and a
+  sign-in that ended. The sentences that replaced the Hub's message now
+  follow it.
 
 ### Fixes
 
