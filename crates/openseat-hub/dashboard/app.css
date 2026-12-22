@@ -241,3 +241,5 @@ summary { cursor: pointer; font-weight: 560; min-height: 24px; }
 .find:has(input:focus-visible) { outline: 3px solid var(--os-focus); outline-offset: 2px; }
 nav > .seg { margin: 8px 0 12px; display: inline-flex; }
 #tab > h2:first-child { margin-bottom: 6px; }
+.scroll table { min-width: 36rem; }
+td, th { min-width: auto; }
