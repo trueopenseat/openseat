@@ -3061,6 +3061,28 @@ mod tests {
             Arc::new(move |request: &Request| {
                 let done = Outcome::Ok { reply: Reply::Done };
                 let mut units = units.lock().unwrap();
+                // The requests are judged as the helper judges them.
+                let context = openseat_types::helper_protocol::ValidationContext {
+                    layout: data.clone(),
+                    interpreters: vec!["/opt/rust/1.97.0/bin/cargo".into()],
+                    max_limits: openseat_types::spec::Limits {
+                        cpu: 4.0,
+                        memory: openseat_types::units::ByteSize::from_gib(8),
+                        pids: 1024,
+                    },
+                    tools: Vec::new(),
+                    max_run_timeout: openseat_types::units::Duration::from_secs(3600),
+                    output_size: openseat_types::units::ByteSize::from_gib(1),
+                    output_files: 100,
+                };
+                if let Operation::StartBuild { .. } = &request.operation
+                    && let Err(message) = request.operation.validate(&context)
+                {
+                    return Outcome::Error {
+                        code: HelperErrorCode::Invalid,
+                        message,
+                    };
+                }
                 match &request.operation {
                     Operation::StartBuild {
                         build_id,
@@ -3113,6 +3135,11 @@ mod tests {
         let mut job = job(layout);
         job.kind = EnvKind::RustCargo;
         job.interpreter = "/opt/rust/1.97.0/bin/cargo".into();
+        // As the Hub's own jobs: the compile has no proxy and names no port.
+        job.proxy_port = match phase {
+            openseat_types::helper_protocol::RustPhase::Fetch => 40000,
+            openseat_types::helper_protocol::RustPhase::Compile => 0,
+        };
         job.rust = Some(openseat_types::helper_protocol::RustStart {
             phase,
             toolchain_dir: "/opt/rust/1.97.0".into(),

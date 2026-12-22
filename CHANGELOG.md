@@ -248,6 +248,10 @@ See the status and the known limitations in the [README](./README.md).
   configuration above it, also when it is reached through a link. Writing
   the compile's Cargo configuration is done through a file renamed over the
   old one, and a failure stops the build.
+- The helper no longer asks a port of the compile unit of a Rust build,
+  which has no proxy; the Hub sends none. The host tests of Rust builds
+  need `OPENSEAT_HOST_WORK` outside the checkout (the script refuses a
+  directory below a `.cargo` configuration).
 
 ### Dashboard: the Kubernetes views
 

@@ -110,6 +110,10 @@
 #                        /usr, or in a directory of its own under /opt), listed
 #                        as `interpreters.rust` of the test configuration.
 #   OPENSEAT_SKIP_RUST_TESTS=1   skip the tests of Rust builds, and say so.
+#                        With OPENSEAT_TEST_CARGO, OPENSEAT_HOST_WORK must be
+#                        outside the checkout (its `.cargo/config.toml` would
+#                        be read by the build), and mode 0755; the script
+#                        refuses a directory below any `.cargo` configuration.
 #   OPENSEAT_TEST_QUARTO         the path of the `quarto` program (1.11.9).
 #   OPENSEAT_TEST_PANDOC         the path of the `pandoc` program (3.9).
 #                        Each is listed as a tool of the test configuration.
@@ -144,6 +148,23 @@ done
 
 say() { echo "host-tests: $*"; }
 die() { echo "host-tests: $*" >&2; exit 1; }
+# A Rust build refuses to start when a `.cargo/config.toml` or `.cargo/config`
+# lies in a directory above its scratch directory, as Cargo would read it. The
+# checkout has one, so with a toolchain the work directory must be outside it
+# (and, as a unit's user walks to it, readable: mode 0755).
+if [ -n "${OPENSEAT_TEST_CARGO:-}" ]; then
+  mkdir -p "$work"
+  above=$(cd "$work" && pwd -P)
+  while :; do
+    for name in config.toml config; do
+      if [ -e "$above/.cargo/$name" ] || [ -L "$above/.cargo/$name" ]; then
+        die "OPENSEAT_HOST_WORK ($work) is below $above/.cargo/$name, which Cargo would read in a Rust build and the build refuses (restore.cargo_config_above). Set OPENSEAT_HOST_WORK to a directory outside the checkout, such as /var/tmp/openseat-host-tests, mode 0755"
+      fi
+    done
+    [ "$above" = / ] && break
+    above=$(dirname "$above")
+  done
+fi
 
 [ "$(id -u)" = 0 ] || die "this script needs root: it starts the root helper and switches to the user openseat"
 
