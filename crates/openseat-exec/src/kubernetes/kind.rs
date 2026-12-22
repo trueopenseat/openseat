@@ -605,7 +605,7 @@ impl KubernetesBackend {
         let for_logs = layout.clone();
         let mut work = super::tasks::Work::new(
             builds.clone(),
-            crate::env::BuildSlots::new(builds.max_concurrent.max(1)),
+            crate::env::BuildSlots::for_settings(&builds),
             (0, 0),
         );
         work.host_agent = Some(cluster.agent_program().to_path_buf());

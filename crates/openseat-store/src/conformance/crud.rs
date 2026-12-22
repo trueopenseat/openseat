@@ -3964,3 +3964,38 @@ pub async fn reviews<S: Store>(store: &S) {
     assert!(store.review("rv-4").await.unwrap().is_none());
     assert!(store.review("rv-5").await.unwrap().is_some());
 }
+
+/// A Rust environment is written and read back as it is: its kind is stored
+/// as the word `rust_cargo`, and it is private to its space.
+pub async fn rust_environment<S: Store>(store: &S) {
+    let ada = user("ada");
+    store.insert_user(&ada).await.unwrap();
+    let sales = space("sales", &ada);
+    store.insert_space(&sales).await.unwrap();
+    let mut rust = environment("key-rust");
+    rust.kind = EnvironmentKind::RustCargo;
+    rust.private_space_id = Some(sales.id);
+    store.insert_environment(&rust).await.unwrap();
+    assert_eq!(
+        store.environment(rust.id).await.unwrap(),
+        Some(rust.clone())
+    );
+    assert_eq!(
+        store.environment_by_key("key-rust").await.unwrap(),
+        Some(rust.clone())
+    );
+    let ready = store
+        .set_environment_state(rust.id, 1, EnvironmentState::Ready, Some(4_096), T0 + 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        (ready.kind, ready.state, ready.size),
+        (
+            EnvironmentKind::RustCargo,
+            EnvironmentState::Ready,
+            Some(4_096)
+        )
+    );
+    store.delete_environment(rust.id, 2).await.unwrap();
+    assert_eq!(store.environment_by_key("key-rust").await.unwrap(), None);
+}

@@ -184,7 +184,7 @@ pub struct SystemdBackend {
 
 impl SystemdBackend {
     pub fn new(layout: Layout, client: HelperClient, builds: BuildSettings) -> Self {
-        let slots = crate::env::BuildSlots::new(builds.max_concurrent);
+        let slots = crate::env::BuildSlots::for_settings(&builds);
         Self::with_slots(layout, client, builds, slots)
     }
 
@@ -535,6 +535,10 @@ impl Backend for SystemdBackend {
                  must give one",
             ));
         }
+        // A program that needs no interpreter is a request of version 7.
+        if spec.interpreter_path.as_os_str().is_empty() {
+            require_rust_helper(&self.client).await?;
+        }
         // The unit runs as the owner of the space's data directory, which
         // only the helper can make. Asking again for one that exists
         // changes nothing.
@@ -803,6 +807,15 @@ impl Backend for SystemdBackend {
         if spec.command.is_empty() {
             return Err(Error::new(ErrorCode::RunFailed, "the run command is empty"));
         }
+        // An empty path is none: a program that needs no interpreter, which
+        // is a request of version 7.
+        let interpreter_path = spec
+            .interpreter_path
+            .clone()
+            .filter(|path| !path.as_os_str().is_empty());
+        if spec.env_path.is_some() && interpreter_path.is_none() {
+            require_rust_helper(&self.client).await?;
+        }
         // The run is the space's user, the owner of the space's data
         // directory, which only the helper can make.
         Backend::prepare_space(self, spec.space_id).await?;
@@ -825,7 +838,7 @@ impl Backend for SystemdBackend {
             space_id: spec.space_id,
             bundle_path: spec.bundle_path,
             env_path: spec.env_path,
-            interpreter_path: spec.interpreter_path,
+            interpreter_path,
             tool_paths: spec.tool_paths,
             command: spec.command,
             workdir: spec.workdir,
@@ -1121,6 +1134,115 @@ impl BuildRunner for HelperRunner {
         Ok(outcome)
     }
 
+    fn sandboxed(&self) -> bool {
+        true
+    }
+
+    /// A Rust build: the build's directory is handed to the build user once,
+    /// then a fetch unit with the build's proxy, `close`, and a compile unit
+    /// with no network; the environment is handed back once. One deadline
+    /// covers both units, and the compile has what is left of it.
+    async fn run_two_phases(
+        &self,
+        fetch: Option<&BuildJob>,
+        compile: &BuildJob,
+        close: crate::backend::BoxFuture<'_, Result<()>>,
+    ) -> Result<BuildOutcome> {
+        // The helper's version is found first: a helper of an earlier
+        // release cannot read the request, and says `invalid` with no id.
+        require_rust_helper(&self.client).await?;
+        let key = compile.environment_key.clone();
+        let id = compile.build_id;
+        let cleanup = || async {
+            let _ = self
+                .client
+                .perform(Operation::RemoveBuild {
+                    build_id: id,
+                    environment_key: key.clone(),
+                })
+                .await;
+        };
+        self.client
+            .perform(Operation::PrepareBuild {
+                build_id: id,
+                environment_key: key.clone(),
+            })
+            .await
+            .map_err(Error::from)?;
+        let unit = self.client.prefix().build_unit(id);
+        let deadline = Instant::now() + fetch.map_or(compile.timeout, |f| f.timeout);
+        let mut close = Some(close);
+        let phases = fetch.into_iter().map(|job| (job, 0)).chain([(compile, 1)]);
+        for (job, step) in phases {
+            if step == 1 {
+                // The proxy is stopped, and its directory goes with it.
+                if let Some(close) = close.take()
+                    && let Err(e) = close.await
+                {
+                    // The compile never starts after a close that failed.
+                    cleanup().await;
+                    return Err(e);
+                }
+                if Instant::now() >= deadline {
+                    cleanup().await;
+                    return Ok(BuildOutcome::TimedOut);
+                }
+            }
+            let Some(rust) = job.rust.clone() else {
+                cleanup().await;
+                return Err(crate::env::rust_cargo::not_built_yet());
+            };
+            let started = self
+                .client
+                .start(Operation::StartBuild {
+                    build_id: id,
+                    lockfile: self.layout.build(id).join("project").join("Cargo.lock"),
+                    interpreter_path: job.interpreter.clone(),
+                    environment_key: key.clone(),
+                    procedure: Procedure::RustCargo,
+                    proxy_port: job.proxy_port,
+                    steps: Vec::new(),
+                    bundle_path: None,
+                    rust: Some(rust),
+                })
+                .await;
+            if let Err(e) = started {
+                cleanup().await;
+                return Err(rust_start_error(e));
+            }
+            let waited = self.wait_for_unit(&unit, deadline, step).await;
+            // The unit's record is released in every case.
+            let _ = self.client.stop(&unit, Duration::ZERO).await;
+            match waited {
+                Err(e) => {
+                    cleanup().await;
+                    return Err(e);
+                }
+                Ok(BuildOutcome::Succeeded) => {}
+                Ok(other) => {
+                    cleanup().await;
+                    return Ok(other);
+                }
+            }
+        }
+        if let Err(e) = self
+            .client
+            .perform(Operation::FinishBuild {
+                build_id: id,
+                environment_key: key.clone(),
+            })
+            .await
+        {
+            // What the helper did not hand over is still the unit's.
+            cleanup().await;
+            return Err(e.into());
+        }
+        let environment = self.layout.environment(&key);
+        allow_owner_to_write(&environment)
+            .map_err(|e| io_error("cannot open the handed-over environment for its record", &e))?;
+        Ok(BuildOutcome::Succeeded)
+    }
+
     async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
         let (procedure, lockfile) = match job.kind {
             EnvKind::PythonUvLock => (Procedure::PythonUvLock, "uv.lock"),
@@ -1236,6 +1358,87 @@ impl BuildRunner for HelperRunner {
             cleanup().await;
         }
         Ok(outcome)
+    }
+}
+
+impl HelperRunner {
+    /// Waits until the build unit of a Rust phase has ended or `deadline`
+    /// has passed. The unit's end is told from its record: the kernel's
+    /// out-of-memory kill, the disk watch's own status, or any other failure.
+    /// A unit that cannot be looked at is the error; the caller stops it.
+    async fn wait_for_unit(
+        &self,
+        unit: &str,
+        deadline: Instant,
+        step: usize,
+    ) -> Result<BuildOutcome> {
+        loop {
+            match self.client.unit_status(unit).await {
+                Ok(info) => match info.state {
+                    UnitState::Exited => return Ok(BuildOutcome::Succeeded),
+                    UnitState::Failed => {
+                        // A unit found failed once the one deadline has
+                        // passed was ended by it, or by the stop that came
+                        // with it: the limit is what is told.
+                        if Instant::now() >= deadline && !info.oom_killed {
+                            return Ok(BuildOutcome::TimedOut);
+                        }
+                        return Ok(if info.oom_killed {
+                            BuildOutcome::OutOfMemory { step }
+                        } else if info.exit_code
+                            == Some(i32::from(
+                                openseat_types::helper_protocol::DISK_LIMIT_STATUS,
+                            ))
+                        {
+                            BuildOutcome::DiskLimit { step }
+                        } else {
+                            BuildOutcome::Failed {
+                                step,
+                                code: info.exit_code,
+                            }
+                        });
+                    }
+                    UnitState::Activating | UnitState::Active => {}
+                },
+                Err(e) => {
+                    let _ = self.client.stop(unit, Duration::ZERO).await;
+                    return Err(explain_lost_build(e));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(BuildOutcome::TimedOut);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+/// The error of a helper that cannot build Rust: the server's fault, so the
+/// operator's code.
+fn older_helper_for_rust() -> Error {
+    Error::new(
+        ErrorCode::PlanToolUnavailable,
+        "this server's openseat-helper is of an earlier release and cannot build Rust; the \
+         operator upgrades the helper to the Hub's release",
+    )
+}
+
+/// Refuses, as the operator's to fix, when the helper is of a release before
+/// the Rust kind.
+async fn require_rust_helper(client: &HelperClient) -> Result<()> {
+    match client.can_build_rust().await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(older_helper_for_rust()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What a helper's refusal of the start of a Rust phase is.
+fn rust_start_error(e: HelperError) -> Error {
+    if e.is_older_helper() {
+        older_helper_for_rust()
+    } else {
+        e.into()
     }
 }
 
@@ -2791,6 +2994,8 @@ mod tests {
             log: layout.data_dir().join("build.log"),
             timeout: Duration::from_secs(5),
             disk_limit: None,
+            watch: None,
+            rust: None,
         }
     }
 
@@ -2848,6 +3053,345 @@ mod tests {
         let mode = std::fs::metadata(&env).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
         std::fs::write(env.join("record"), "x").unwrap();
+    }
+
+    /// What one Rust unit ends as: `(state, exit status, killed for memory)`.
+    type RustEnd = (UnitState, Option<i32>, bool);
+
+    /// A stand-in helper that ends the fetch unit and the compile unit as
+    /// `ends` says, and answers the rest as the fixture's does.
+    fn rust_fixture(ends: [RustEnd; 2], newest: u32) -> (Fixture, FakeHelper) {
+        let f = fixture(UnitState::Exited);
+        let units = Arc::clone(&f.units);
+        let data = f.layout.clone();
+        let helper = FakeHelper::speaking(
+            Arc::new(move |request: &Request| {
+                let done = Outcome::Ok { reply: Reply::Done };
+                let mut units = units.lock().unwrap();
+                // The requests are judged as the helper judges them.
+                let context = openseat_types::helper_protocol::ValidationContext {
+                    layout: data.clone(),
+                    interpreters: vec!["/opt/rust/1.97.0/bin/cargo".into()],
+                    max_limits: openseat_types::spec::Limits {
+                        cpu: 4.0,
+                        memory: openseat_types::units::ByteSize::from_gib(8),
+                        pids: 1024,
+                    },
+                    tools: Vec::new(),
+                    max_run_timeout: openseat_types::units::Duration::from_secs(3600),
+                    output_size: openseat_types::units::ByteSize::from_gib(1),
+                    output_files: 100,
+                };
+                if let Operation::StartBuild { .. } = &request.operation
+                    && let Err(message) = request.operation.validate(&context)
+                {
+                    return Outcome::Error {
+                        code: HelperErrorCode::Invalid,
+                        message,
+                    };
+                }
+                match &request.operation {
+                    Operation::StartBuild {
+                        build_id,
+                        rust: Some(rust),
+                        ..
+                    } => {
+                        let (state, status, oom) = match rust.phase {
+                            openseat_types::helper_protocol::RustPhase::Fetch => ends[0],
+                            openseat_types::helper_protocol::RustPhase::Compile => ends[1],
+                        };
+                        let name = build_unit(*build_id);
+                        let mut info = unit(&name, state);
+                        info.exit_code = status;
+                        info.oom_killed = oom;
+                        units.insert(name, info);
+                        done
+                    }
+                    Operation::Stop { unit, .. } => {
+                        units.remove(unit);
+                        done
+                    }
+                    Operation::UnitStatus { unit } => match units.get(unit) {
+                        Some(info) => Outcome::Ok {
+                            reply: Reply::Unit { unit: info.clone() },
+                        },
+                        None => Outcome::Error {
+                            code: HelperErrorCode::NotFound,
+                            message: "no such unit".into(),
+                        },
+                    },
+                    Operation::FinishBuild {
+                        environment_key, ..
+                    } => {
+                        use std::os::unix::fs::PermissionsExt;
+                        let env = data.environment(environment_key);
+                        std::fs::create_dir_all(&env).unwrap();
+                        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o555))
+                            .unwrap();
+                        done
+                    }
+                    _ => done,
+                }
+            }),
+            newest,
+        );
+        (f, helper)
+    }
+
+    fn rust_job(layout: &Layout, phase: openseat_types::helper_protocol::RustPhase) -> BuildJob {
+        let mut job = job(layout);
+        job.kind = EnvKind::RustCargo;
+        job.interpreter = "/opt/rust/1.97.0/bin/cargo".into();
+        // As the Hub's own jobs: the compile has no proxy and names no port.
+        job.proxy_port = match phase {
+            openseat_types::helper_protocol::RustPhase::Fetch => 40000,
+            openseat_types::helper_protocol::RustPhase::Compile => 0,
+        };
+        job.rust = Some(openseat_types::helper_protocol::RustStart {
+            phase,
+            toolchain_dir: "/opt/rust/1.97.0".into(),
+            host: "x86_64-unknown-linux-gnu".into(),
+            package: None,
+            bin: "app".into(),
+            features: Vec::new(),
+            default_features: true,
+            profile: "release".into(),
+        });
+        job
+    }
+
+    fn rust_runner(helper: &FakeHelper, layout: &Layout) -> HelperRunner {
+        HelperRunner {
+            client: Arc::new(HelperClient::new(&helper.socket)),
+            layout: layout.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rust_build_is_two_units_prepared_and_finished_once() {
+        use openseat_types::helper_protocol::{DISK_LIMIT_STATUS, RustPhase};
+        let ok: RustEnd = (UnitState::Exited, None, false);
+        let ran = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let closing = |ran: &Arc<Mutex<Vec<&'static str>>>, helper: &FakeHelper| {
+            let (ran, requests) = (Arc::clone(ran), Arc::clone(&helper.requests));
+            Box::pin(async move {
+                // The helper has seen the fetch and not the compile.
+                let starts = requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.operation.name() == "start_build")
+                    .count();
+                ran.lock().unwrap().push(if starts == 1 {
+                    "close after fetch"
+                } else {
+                    "close elsewhere"
+                });
+                Ok(())
+            }) as crate::backend::BoxFuture<'static, Result<()>>
+        };
+        // Both phases: Prepare once, Fetch, close, Compile, Finish once.
+        let (f, helper) = rust_fixture([ok, ok], u32::MAX);
+        let runner = rust_runner(&helper, &f.layout);
+        let (fetch, compile) = (
+            rust_job(&f.layout, RustPhase::Fetch),
+            rust_job(&f.layout, RustPhase::Compile),
+        );
+        let outcome = runner
+            .run_two_phases(Some(&fetch), &compile, closing(&ran, &helper))
+            .await
+            .unwrap();
+        assert_eq!(outcome, BuildOutcome::Succeeded);
+        let operations = helper.operations();
+        let starts: Vec<_> = helper
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| match &r.operation {
+                Operation::StartBuild { rust, lockfile, .. } => {
+                    assert!(lockfile.ends_with("project/Cargo.lock"));
+                    Some(rust.as_ref().unwrap().phase)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [RustPhase::Fetch, RustPhase::Compile]);
+        assert_eq!(
+            operations.first(),
+            Some(&"list"),
+            "the version is asked first"
+        );
+        for once in ["prepare_build", "finish_build"] {
+            assert_eq!(operations.iter().filter(|o| **o == once).count(), 1);
+        }
+        assert!(!operations.contains(&"remove_build"));
+        assert_eq!(operations.last(), Some(&"finish_build"));
+        assert_eq!(*ran.lock().unwrap(), ["close after fetch"]);
+        // The version was asked in version 7.
+        assert_eq!(
+            helper.requests.lock().unwrap()[0].version,
+            openseat_types::helper_protocol::RUST_PROTOCOL_VERSION
+        );
+
+        // Without a fetch: one start, the compile.
+        let (f, helper) = rust_fixture([ok, ok], u32::MAX);
+        let runner = rust_runner(&helper, &f.layout);
+        let compile = rust_job(&f.layout, RustPhase::Compile);
+        let outcome = runner
+            .run_two_phases(None, &compile, closing(&ran, &helper))
+            .await
+            .unwrap();
+        assert_eq!(outcome, BuildOutcome::Succeeded);
+        assert_eq!(
+            helper
+                .operations()
+                .iter()
+                .filter(|o| **o == "start_build")
+                .count(),
+            1
+        );
+
+        // A fetch that fails: no compile, the build removed, step 0.
+        let (f, helper) = rust_fixture([(UnitState::Failed, Some(101), false), ok], u32::MAX);
+        let runner = rust_runner(&helper, &f.layout);
+        let (fetch, compile) = (
+            rust_job(&f.layout, RustPhase::Fetch),
+            rust_job(&f.layout, RustPhase::Compile),
+        );
+        let outcome = runner
+            .run_two_phases(Some(&fetch), &compile, closing(&ran, &helper))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            BuildOutcome::Failed {
+                step: 0,
+                code: Some(101)
+            }
+        );
+        let operations = helper.operations();
+        assert_eq!(
+            operations.iter().filter(|o| **o == "start_build").count(),
+            1
+        );
+        assert_eq!(operations.last(), Some(&"remove_build"));
+        assert!(!operations.contains(&"finish_build"));
+
+        // The compile ends as the unit says: killed for memory, stopped by
+        // the disk watch, or failed.
+        for (end, wanted) in [
+            (
+                (UnitState::Failed, Some(137), true),
+                BuildOutcome::OutOfMemory { step: 1 },
+            ),
+            (
+                (UnitState::Failed, Some(i32::from(DISK_LIMIT_STATUS)), false),
+                BuildOutcome::DiskLimit { step: 1 },
+            ),
+            (
+                (UnitState::Failed, Some(101), false),
+                BuildOutcome::Failed {
+                    step: 1,
+                    code: Some(101),
+                },
+            ),
+        ] {
+            let (f, helper) = rust_fixture([ok, end], u32::MAX);
+            let runner = rust_runner(&helper, &f.layout);
+            let (fetch, compile) = (
+                rust_job(&f.layout, RustPhase::Fetch),
+                rust_job(&f.layout, RustPhase::Compile),
+            );
+            let outcome = runner
+                .run_two_phases(Some(&fetch), &compile, closing(&ran, &helper))
+                .await
+                .unwrap();
+            assert_eq!(outcome, wanted);
+            assert_eq!(helper.operations().last(), Some(&"remove_build"));
+        }
+    }
+
+    #[tokio::test]
+    async fn one_deadline_covers_both_units() {
+        use openseat_types::helper_protocol::RustPhase;
+        // The fetch takes its time and the compile runs on: both are
+        // active when asked, and the one deadline passes during the first.
+        let active: RustEnd = (UnitState::Active, None, false);
+        let (f, helper) = rust_fixture([active, active], u32::MAX);
+        let runner = rust_runner(&helper, &f.layout);
+        let mut fetch = rust_job(&f.layout, RustPhase::Fetch);
+        fetch.timeout = Duration::from_millis(300);
+        let compile = rust_job(&f.layout, RustPhase::Compile);
+        let started = Instant::now();
+        let outcome = runner
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        assert_eq!(outcome, BuildOutcome::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // The compile was never started: the fetch used the time.
+        assert_eq!(
+            helper
+                .operations()
+                .iter()
+                .filter(|o| **o == "start_build")
+                .count(),
+            1
+        );
+        assert_eq!(helper.operations().last(), Some(&"remove_build"));
+
+        // A fetch that ends at once leaves the compile what is left: the
+        // compile times out at the deadline of the whole, not 5 s later.
+        let (f, helper) = rust_fixture([(UnitState::Exited, None, false), active], u32::MAX);
+        let runner = rust_runner(&helper, &f.layout);
+        let mut fetch = rust_job(&f.layout, RustPhase::Fetch);
+        fetch.timeout = Duration::from_millis(600);
+        let mut compile = rust_job(&f.layout, RustPhase::Compile);
+        compile.timeout = Duration::from_secs(60);
+        let started = Instant::now();
+        let outcome = runner
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        assert_eq!(outcome, BuildOutcome::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn an_older_helper_is_named_when_a_rust_build_or_instance_is_refused() {
+        use openseat_types::helper_protocol::RustPhase;
+        let ok: RustEnd = (UnitState::Exited, None, false);
+        // A helper of version 6 answers a request of version 7 in its own.
+        let (f, helper) = rust_fixture([ok, ok], 6);
+        let runner = rust_runner(&helper, &f.layout);
+        let (fetch, compile) = (
+            rust_job(&f.layout, RustPhase::Fetch),
+            rust_job(&f.layout, RustPhase::Compile),
+        );
+        let e = runner
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async { Ok(()) }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable);
+        assert!(e.message.contains("openseat-helper"), "{}", e.message);
+        assert!(e.message.contains("earlier release"), "{}", e.message);
+        // Nothing was prepared.
+        assert_eq!(helper.operations(), ["list"]);
+
+        // An instance without an interpreter: the same code and words.
+        let mut backend = SystemdBackend::new(
+            f.layout.clone(),
+            HelperClient::new(&helper.socket),
+            BuildSettings::default(),
+        );
+        backend.owner_policy = OwnerPolicy::AnyOwner;
+        let mut spec = spec();
+        spec.interpreter_path = PathBuf::new();
+        let e = backend.start(spec).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::PlanToolUnavailable);
+        assert!(e.message.contains("openseat-helper"), "{}", e.message);
+        assert!(e.message.contains("earlier release"), "{}", e.message);
     }
 
     #[tokio::test]
@@ -3317,5 +3861,22 @@ mod tests {
             .await
             .unwrap();
         assert!(f.backend.cached_owners().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_unit_found_failed_after_the_deadline_is_a_timeout() {
+        use openseat_types::helper_protocol::RustPhase;
+        let failed: RustEnd = (UnitState::Failed, Some(143), false);
+        let ok: RustEnd = (UnitState::Exited, None, false);
+        let (f, helper) = rust_fixture([failed, ok], u32::MAX);
+        let runner = rust_runner(&helper, &f.layout);
+        let mut fetch = rust_job(&f.layout, RustPhase::Fetch);
+        fetch.timeout = Duration::ZERO;
+        let compile = rust_job(&f.layout, RustPhase::Compile);
+        let outcome = runner
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        assert_eq!(outcome, BuildOutcome::TimedOut);
     }
 }
