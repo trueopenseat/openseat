@@ -498,6 +498,17 @@ pub enum BuildOutcome {
 }
 
 impl BuildOutcome {
+    /// The outcome of a phase of a two-phase build: a failure, a disk stop
+    /// or a memory stop of the phase is reported as that phase's number.
+    fn plain_to(self, phase: usize) -> Self {
+        match self {
+            BuildOutcome::Failed { code, .. } => BuildOutcome::Failed { step: phase, code },
+            BuildOutcome::DiskLimit { .. } => BuildOutcome::DiskLimit { step: phase },
+            BuildOutcome::OutOfMemory { .. } => BuildOutcome::OutOfMemory { step: phase },
+            other => other,
+        }
+    }
+
     /// A stop for disk or memory as the failure of its step with no code,
     /// for the callers that know no more about it.
     fn plain(self) -> Self {
@@ -664,6 +675,26 @@ pub trait BuildRunner: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Runs the two phases of a Rust build: `fetch` (when there is one),
+    /// then `close`, which ends the build's proxy, then `compile`. A failure
+    /// of `fetch` is `Failed { step: 0, .. }` and `compile` is not run; a
+    /// failure of `compile` is `Failed { step: 1, .. }`. A runner that does
+    /// not build Rust refuses.
+    fn run_two_phases(
+        &self,
+        fetch: Option<&BuildJob>,
+        compile: &BuildJob,
+        close: BoxFuture<'_, ()>,
+    ) -> impl Future<Output = Result<BuildOutcome>> + Send {
+        let _ = (fetch, compile, close);
+        async {
+            Err(Error::new(
+                ErrorCode::PlanToolUnavailable,
+                "this backend does not build Rust environments",
+            ))
+        }
+    }
+
     /// Runs the command of a resolution (stage 3b): `job.steps` is
     /// [`python_uv::resolve_steps`], which writes `pylock.toml` into the
     /// directory of `job.environment_key`. The runner makes that
@@ -752,6 +783,26 @@ pub struct LocalRunner;
 impl BuildRunner for LocalRunner {
     async fn resolve(&self, job: &BuildJob, _python_version: &str) -> Result<BuildOutcome> {
         self.resolve_local(job).await
+    }
+
+    async fn run_two_phases(
+        &self,
+        fetch: Option<&BuildJob>,
+        compile: &BuildJob,
+        close: BoxFuture<'_, ()>,
+    ) -> Result<BuildOutcome> {
+        if let Some(fetch) = fetch {
+            match self.run(fetch).await?.plain_to(0) {
+                BuildOutcome::Succeeded => {}
+                other => {
+                    // The proxy is stopped by the caller, which holds it.
+                    drop(close);
+                    return Ok(other);
+                }
+            }
+        }
+        close.await;
+        Ok(self.run(compile).await?.plain_to(1))
     }
 
     async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
@@ -1777,7 +1828,10 @@ impl EnvBuilder {
         lease: &Lease,
     ) -> Result<()> {
         if spec.kind == EnvKind::RustCargo {
-            return Err(rust_cargo::not_built_yet());
+            return rust_cargo::build(
+                self, spec, env_dir, build_dir, log_path, sink, runner, lease,
+            )
+            .await;
         }
         // The lockfile is read again: a spec may be older than the file, and
         // the checks must hold for what is built.

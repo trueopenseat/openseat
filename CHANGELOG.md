@@ -149,6 +149,21 @@ See the status and the known limitations in the [README](./README.md).
   directory must be a plain relative path of the bundle, not `target` or
   under `.cargo`, and its parts may hold only letters, digits, `.`, `_` and
   `-`. A lockfile version that is not read is told as it is written.
+- The `process` backend builds a Rust environment. The Hub copies the
+  source files it planned (and stops if one changed), writes a Cargo
+  configuration of its own into the build's Cargo home, runs `cargo fetch
+  --locked` through the build's proxy, closes the proxy, then runs `cargo
+  build --frozen` with no proxy variable at all, and copies the one program
+  to `bin/<name>` of the environment with the mode 0555. The build log has
+  the lines `restore`, `fetch`, `compile` and `binary`. A lockfile that
+  Cargo would change is `restore.lockfile_outdated`, and a host the fetch was
+  refused is `restore.repository_denied` with the host named. The
+  `systemd` backend does not build Rust yet.
+- **The store records a Rust environment:** `environments.kind` is plain
+  text, so the store's `EnvironmentKind` takes the word `rust_cargo` with no
+  migration. This is the one change of `openseat-store` of this work. A
+  conformance test writes and reads a `rust_cargo` environment on both
+  stores.
 
 - Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
   socket it must serve on. No running instance is replaced for it.

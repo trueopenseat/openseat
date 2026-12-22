@@ -1,0 +1,217 @@
+//! Real Rust builds on the `process` runner: a real `cargo`, no network.
+
+#[path = "support/toolchain.rs"]
+mod toolchain;
+
+use openseat_exec::backend::{Interpreter, LogSink};
+use openseat_exec::env::{BuildSettings, EnvBuilder, LocalRunner, RECORD_FILE};
+use openseat_types::error::ErrorCode;
+use openseat_types::id::SpaceId;
+use openseat_types::paths::Layout;
+use openseat_types::plan::EnvironmentPlan;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures")
+        .join(name)
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+fn builder(dir: &Path, toolchain: &toolchain::TestToolchain) -> EnvBuilder {
+    EnvBuilder::new(
+        Layout::new(dir.join("data"), dir.join("run")),
+        BuildSettings {
+            rust: vec![Interpreter {
+                version: toolchain.release.clone(),
+                path: toolchain.cargo.clone(),
+            }],
+            timeout: Duration::from_secs(600),
+            ..BuildSettings::default()
+        },
+    )
+}
+
+fn plan(bin: &str, package: Option<&str>, features: &[&str]) -> EnvironmentPlan {
+    EnvironmentPlan::RustCargo {
+        lockfile: "Cargo.lock".into(),
+        package: package.map(str::to_owned),
+        bin: bin.into(),
+        features: features.iter().map(|f| (*f).to_owned()).collect(),
+        default_features: true,
+        profile: "release".into(),
+        rust: None,
+        vendor: None,
+    }
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_std_is_built_on_process_into_one_program() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("rust_std_is_built_on_process") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("bundle");
+    copy(&fixture("rust-std"), &bundle);
+    let b = builder(tmp.path(), &toolchain);
+    let spec = b
+        .plan(&plan("rust-std", None, &[]), &bundle, SpaceId::new())
+        .unwrap();
+    let (sink, lines) = LogSink::collect();
+    let built = b.prepare(spec.clone(), sink, &LocalRunner).await.unwrap();
+    assert!(!built.reused);
+    let mut expected = vec!["bin".to_owned(), RECORD_FILE.to_owned()];
+    expected.sort();
+    assert_eq!(entries(&built.path), expected);
+    assert_eq!(entries(&built.path.join("bin")), ["rust-std"]);
+    let mode = std::fs::metadata(built.path.join("bin/rust-std"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o555);
+    let log = lines.lock().unwrap().join("\n");
+    assert!(log.contains("restore  rust_cargo: Rust 1.97"), "{log}");
+    assert!(log.contains("fetch    "), "{log}");
+    assert!(log.contains("compile  network closed"), "{log}");
+    assert!(log.contains("binary   rust-std,"), "{log}");
+    assert!(log.contains("ELF "), "{log}");
+    // The lines the Hub writes name no path.
+    for line in log.lines().filter(|l| {
+        ["restore ", "fetch ", "compile ", "binary "]
+            .iter()
+            .any(|p| l.starts_with(p))
+    }) {
+        assert!(!line.contains('/'), "a path: {line}");
+    }
+    // G-3: the second call finds it and runs nothing.
+    let run = b.builds_run();
+    let again = b
+        .prepare(spec, LogSink::discard(), &LocalRunner)
+        .await
+        .unwrap();
+    assert!(again.reused);
+    assert_eq!(b.builds_run(), run);
+    // The scratch directory is gone.
+    assert!(
+        !tmp.path().join("data/builds").exists()
+            || entries(&tmp.path().join("data/builds")).is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rust_workspace_builds_the_chosen_member_and_binary() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("rust_workspace_builds_the_chosen_member")
+    else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("bundle");
+    copy(&fixture("rust-workspace"), &bundle);
+    let b = builder(tmp.path(), &toolchain);
+    let bundle_ref = &bundle;
+    let b_ref = &b;
+    let say = |features: &'static [&'static str]| async move {
+        let spec = b_ref
+            .plan(
+                &plan("web-server", Some("web"), features),
+                bundle_ref,
+                SpaceId::new(),
+            )
+            .unwrap();
+        b_ref
+            .prepare(spec, LogSink::discard(), &LocalRunner)
+            .await
+            .unwrap()
+    };
+    let quiet = say(&[]).await;
+    assert_eq!(entries(&quiet.path.join("bin")), ["web-server"]);
+    let loud = say(&["loud"]).await;
+    assert_ne!(quiet.path, loud.path, "features are part of the key");
+    let run = |env: &openseat_exec::backend::EnvironmentRef| {
+        let out = std::process::Command::new(env.path.join("bin/web-server"))
+            .arg("--once")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    assert_eq!(run(&quiet), "hello");
+    assert_eq!(run(&loud), "HELLO");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lockfile_cargo_would_change_is_refused_as_outdated() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_lockfile_cargo_would_change") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("bundle");
+    copy(&fixture("rust-std"), &bundle);
+    let manifest = bundle.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(
+        &manifest,
+        format!("{text}\n[dependencies]\nextra = {{ path = \"extra\" }}\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(bundle.join("extra/src")).unwrap();
+    std::fs::write(
+        bundle.join("extra/Cargo.toml"),
+        "[package]\nname = \"extra\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(bundle.join("extra/src/lib.rs"), "").unwrap();
+    let b = builder(tmp.path(), &toolchain);
+    let spec = b
+        .plan(&plan("rust-std", None, &[]), &bundle, SpaceId::new())
+        .unwrap();
+    let e = b
+        .prepare(spec, LogSink::discard(), &LocalRunner)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestoreLockfileOutdated, "{}", e.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bin_the_build_does_not_make_is_said() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_bin_the_build_does_not_make") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("bundle");
+    copy(&fixture("rust-std"), &bundle);
+    let b = builder(tmp.path(), &toolchain);
+    let spec = b
+        .plan(&plan("nothing", None, &[]), &bundle, SpaceId::new())
+        .unwrap();
+    let e = b
+        .prepare(spec, LogSink::discard(), &LocalRunner)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e.code, ErrorCode::RestorePackageBuildFailed),
+        "{e:?}"
+    );
+}

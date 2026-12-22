@@ -8,12 +8,17 @@
 use super::cargo_lock::{self, CargoRepositories, LockSource};
 use super::toolchain::{self, Toolchain};
 use super::{CacheScope, EnvBuilder, KeyInput, PROCEDURE_VERSION, RustKey, environment_key, hex};
-use crate::backend::{EnvKind, EnvironmentSpec, Interpreter};
+use crate::backend::{EnvKind, EnvironmentSpec, Interpreter, LogSink};
+use crate::logs;
 use openseat_types::error::{Error, ErrorCode, Result};
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::plan::{EnvironmentPlan, RUST_LOCKFILE, rust_name_refused};
 use sha2::{Digest, Sha256};
-use std::path::{Component, Path};
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// What to build from a bundle: one binary of one package, with features
 /// and a profile.
@@ -58,6 +63,8 @@ pub struct RustSpec {
     /// The hosts the fetch phase needs, sorted.
     pub hosts: Vec<String>,
     pub lock_version: u32,
+    /// What the plan asked for (`[runtime] rust`), for the log.
+    pub asked: Option<String>,
 }
 
 /// A file of the bundle that a build copies.
@@ -380,6 +387,7 @@ impl EnvBuilder {
                 registries,
                 hosts,
                 lock_version: lock.version,
+                asked: rust.clone(),
             }),
         })
     }
@@ -391,6 +399,777 @@ pub(crate) fn not_built_yet() -> Error {
         ErrorCode::PlanToolUnavailable,
         "this release does not build Rust environments yet",
     )
+}
+
+// ----- The build (RS4b) -----
+
+/// The directories of a build's scratch: the copy of the source, Cargo's
+/// home and the target directory, with the `home` and `tmp` of every build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scratch {
+    pub root: PathBuf,
+    pub project: PathBuf,
+    pub cargo_home: PathBuf,
+    pub target: PathBuf,
+}
+
+impl Scratch {
+    pub fn of(build_dir: &Path) -> Scratch {
+        Scratch {
+            root: build_dir.to_path_buf(),
+            project: build_dir.join("project"),
+            cargo_home: build_dir.join("cargo-home"),
+            target: build_dir.join("target"),
+        }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn tmp(&self) -> PathBuf {
+        self.root.join("tmp")
+    }
+}
+
+/// Copies exactly `files` from `bundle` into `into`, with their modes, and
+/// returns the digest of what it copied. Each file is opened without
+/// following a link, and its content must be what was planned: a file that
+/// has changed since is `request.invalid`.
+pub fn copy_source(bundle: &Path, files: &[SourceFile], into: &Path) -> Result<String> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let changed = || {
+        Error::new(
+            ErrorCode::RequestInvalid,
+            "the bundle changed after it was planned; deploy again",
+        )
+    };
+    let io = |what: &str, e: std::io::Error| super::io_error(what, &e);
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let mut copied = Vec::with_capacity(files.len());
+    for file in files {
+        let from = bundle.join(&file.path);
+        let to = into.join(&file.path);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| io("cannot make a directory of the copy", e))?;
+        }
+        let mut source = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(&from)
+            .map_err(|_| changed())?;
+        let meta = source.metadata().map_err(|_| changed())?;
+        if !meta.is_file() {
+            return Err(changed());
+        }
+        let mut target = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(file.mode)
+            .open(&to)
+            .map_err(|e| io("cannot write the copy", e))?;
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let n = source.read(&mut buffer).map_err(|_| changed())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+            target
+                .write_all(&buffer[..n])
+                .map_err(|e| io("cannot write the copy", e))?;
+            size += n as u64;
+        }
+        // The mode is set, not left to the umask.
+        target
+            .set_permissions(std::fs::Permissions::from_mode(file.mode))
+            .map_err(|e| io("cannot set the mode of the copy", e))?;
+        let sha256 = hex(&hasher.finalize());
+        if sha256 != file.sha256 || size != file.size {
+            return Err(changed());
+        }
+        copied.push(SourceFile {
+            path: file.path.clone(),
+            mode: file.mode,
+            sha256,
+            size,
+        });
+    }
+    Ok(source_digest(&copied))
+}
+
+/// What the Hub writes into `cargo-home/config.toml`.
+#[derive(Clone, Debug, Default)]
+pub struct CargoConfig<'a> {
+    /// `repositories.cargo`.
+    pub cargo_repository: &'a str,
+    /// The loopback port of the build's proxy, for the fetch phase.
+    pub proxy_port: Option<u16>,
+    /// A file of certificates the proxy's peers are checked against.
+    pub cainfo: Option<&'a str>,
+    /// The absolute path of the vendored sources.
+    pub vendor: Option<&'a str>,
+}
+
+/// The text of `cargo-home/config.toml`. Cargo reads no other
+/// configuration: the bundle's `.cargo` is not copied.
+pub fn cargo_config(c: &CargoConfig<'_>) -> String {
+    use toml::Value;
+    fn table<const N: usize>(pairs: [(&str, Value); N]) -> toml::Table {
+        pairs
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect()
+    }
+    let text = |t: &str| Value::String(t.to_owned());
+    let mut root = toml::Table::new();
+    let mut source = toml::Table::new();
+    if let Some(vendor) = c.vendor {
+        source.insert(
+            "crates-io".into(),
+            Value::Table(table([("replace-with", text("vendored-sources"))])),
+        );
+        source.insert(
+            "vendored-sources".into(),
+            Value::Table(table([("directory", text(vendor))])),
+        );
+    } else if c.cargo_repository != openseat_types::config::DEFAULT_CARGO_REPOSITORY {
+        source.insert(
+            "crates-io".into(),
+            Value::Table(table([("replace-with", text("hub"))])),
+        );
+        source.insert(
+            "hub".into(),
+            Value::Table(table([("registry", text(c.cargo_repository))])),
+        );
+    }
+    if !source.is_empty() {
+        root.insert("source".into(), Value::Table(source));
+    }
+    let mut http = toml::Table::new();
+    if let Some(port) = c.proxy_port {
+        http.insert("proxy".into(), text(&format!("http://127.0.0.1:{port}")));
+    }
+    if let Some(cainfo) = c.cainfo {
+        http.insert("cainfo".into(), text(cainfo));
+    }
+    if !http.is_empty() {
+        root.insert("http".into(), Value::Table(http));
+    }
+    root.insert(
+        "net".into(),
+        Value::Table(table([("git-fetch-with-cli", Value::Boolean(false))])),
+    );
+    root.insert(
+        "term".into(),
+        Value::Table(table([("color", text("never"))])),
+    );
+    toml::to_string(&root).unwrap_or_default()
+}
+
+/// The names of the proxy variables a build has, and the compile phase has
+/// not.
+const PROXY_VARIABLES: [&str; 7] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// Whether an operator's variable may reach a Rust build: nothing that
+/// changes where Cargo or the compiler look, or what they run.
+fn extra_env_allowed(name: &str) -> bool {
+    !(name.starts_with("CARGO_")
+        || name.starts_with("RUSTC")
+        || name.starts_with("RUSTDOC")
+        || name.starts_with("RUSTUP")
+        || name == "RUSTFLAGS"
+        || name == "CARGO"
+        || name.starts_with("LD_"))
+}
+
+fn rust_env(
+    spec: &EnvironmentSpec,
+    dirs: &Scratch,
+    proxy_port: u16,
+    settings: &super::BuildSettings,
+) -> BTreeMap<String, String> {
+    let mut env = super::base_env(settings, &dirs.root, proxy_port);
+    env.retain(|name, _| {
+        extra_env_allowed(name) || PROXY_VARIABLES.contains(&name.as_str()) || is_base(name)
+    });
+    let path = |p: &Path| p.to_string_lossy().into_owned();
+    if let Some(rust) = &spec.rust {
+        let bin = rust.toolchain.cargo.parent().unwrap_or(Path::new("/"));
+        env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+        env.insert("RUSTC".into(), path(&rust.toolchain.rustc));
+    }
+    env.insert("CARGO_HOME".into(), path(&dirs.cargo_home));
+    env.insert("CARGO_TARGET_DIR".into(), path(&dirs.target));
+    env
+}
+
+fn is_base(name: &str) -> bool {
+    matches!(name, "HOME" | "TMPDIR" | "PATH" | "LANG")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn job_of(
+    spec: &EnvironmentSpec,
+    rust: &RustSpec,
+    dirs: &Scratch,
+    log: &Path,
+    proxy_port: u16,
+    settings: &super::BuildSettings,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+) -> super::BuildJob {
+    super::BuildJob {
+        build_id: spec.build_id,
+        kind: EnvKind::RustCargo,
+        environment_key: spec.key.clone(),
+        interpreter: rust.toolchain.cargo.clone(),
+        proxy_port,
+        steps: vec![super::BuildStep {
+            program: rust.toolchain.cargo.clone(),
+            args,
+        }],
+        env,
+        workdir: dirs.project.clone(),
+        log: log.to_path_buf(),
+        timeout: settings.timeout,
+        extra: Vec::new(),
+        bundle: None,
+        disk_limit: None,
+    }
+}
+
+/// The fetch phase: `cargo fetch --locked` for the host's target, through
+/// the build's proxy.
+pub fn fetch_job(
+    spec: &EnvironmentSpec,
+    dirs: &Scratch,
+    proxy_port: u16,
+    settings: &super::BuildSettings,
+    log: &Path,
+) -> Option<super::BuildJob> {
+    let rust = spec.rust.as_ref()?;
+    let args = [
+        "fetch",
+        "--locked",
+        "--target",
+        rust.toolchain.host.as_str(),
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let env = rust_env(spec, dirs, proxy_port, settings);
+    Some(job_of(
+        spec, rust, dirs, log, proxy_port, settings, args, env,
+    ))
+}
+
+/// The compile phase: `cargo build --frozen`, with no proxy variable at all.
+pub fn compile_job(
+    spec: &EnvironmentSpec,
+    dirs: &Scratch,
+    settings: &super::BuildSettings,
+    log: &Path,
+    jobs: usize,
+) -> Option<super::BuildJob> {
+    let rust = spec.rust.as_ref()?;
+    let selection = &rust.selection;
+    let mut args: Vec<String> = ["build", "--frozen", "--profile", &selection.profile]
+        .map(str::to_owned)
+        .to_vec();
+    if let Some(package) = &selection.package {
+        args.extend(["-p".to_owned(), package.clone()]);
+    }
+    args.extend(["--bin".to_owned(), selection.bin.clone()]);
+    let mut features = selection.features.clone();
+    features.sort();
+    features.dedup();
+    if !features.is_empty() {
+        args.extend(["--features".to_owned(), features.join(",")]);
+    }
+    if !selection.default_features {
+        args.push("--no-default-features".to_owned());
+    }
+    args.extend(["--jobs".to_owned(), jobs.max(1).to_string()]);
+    let mut env = rust_env(spec, dirs, 0, settings);
+    for name in PROXY_VARIABLES {
+        env.remove(name);
+    }
+    Some(job_of(spec, rust, dirs, log, 0, settings, args, env))
+}
+
+/// The error of a failed phase. `step` 0 is the fetch and 1 the compile.
+pub(crate) fn rust_failure(
+    step: usize,
+    code: Option<i32>,
+    tail: &str,
+    proxy: &super::ProxyReport,
+) -> Error {
+    if tail.contains("--locked was passed") || tail.contains("needs to be updated but") {
+        return Error::new(
+            ErrorCode::RestoreLockfileOutdated,
+            "`Cargo.lock` does not match `Cargo.toml`, and a Rust build never changes it. Run `cargo update -w` locally, commit the new `Cargo.lock` and deploy again",
+        );
+    }
+    if !proxy.denied.is_empty() {
+        let hosts = proxy
+            .denied
+            .iter()
+            .map(|h| format!("`{h}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let each = proxy
+            .denied
+            .iter()
+            .map(|h| {
+                format!(
+                    "the build was refused a connection to `{h}` during the fetch; add it to `repositories.allowed_hosts`"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut error = Error::new(
+            ErrorCode::RestoreRepositoryDenied,
+            format!("{each} (refused: {hosts})"),
+        );
+        error.detail = Some(serde_json::json!({ "denied_hosts": proxy.denied }));
+        return error;
+    }
+    let mut error = super::classify_failure(step, code, tail, proxy);
+    if error.code == ErrorCode::RestorePackageBuildFailed {
+        let phase = if step == 0 { "fetch" } else { "compile" };
+        let last: Vec<&str> = tail.lines().rev().take(12).collect();
+        let last: Vec<&str> = last.into_iter().rev().collect();
+        error.message = format!(
+            "the {phase} of the Rust build failed. Cargo's message:\n{}",
+            last.join("\n")
+        );
+    }
+    error
+}
+
+/// Whether the bundle holds a `.cargo` directory anywhere below it (not
+/// below a root `target`).
+fn has_dot_cargo(dir: &Path, at_root: bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Ok(kind) = entry.file_type() else {
+            return false;
+        };
+        if !kind.is_dir() {
+            return false;
+        }
+        name == ".cargo" || (!(at_root && name == "target") && has_dot_cargo(&entry.path(), false))
+    })
+}
+
+/// Whether `rust-toolchain.toml` or `rust-toolchain` of the bundle asks for
+/// components, targets or a profile, which a build does not use.
+fn toolchain_file_asks_for_more(bundle: &Path) -> bool {
+    ["rust-toolchain.toml", "rust-toolchain"]
+        .iter()
+        .any(|name| {
+            let Ok(meta) = std::fs::symlink_metadata(bundle.join(name)) else {
+                return false;
+            };
+            if !meta.is_file() || meta.len() > 64 * 1024 {
+                return false;
+            }
+            let Ok(text) = std::fs::read_to_string(bundle.join(name)) else {
+                return false;
+            };
+            let Ok(table) = text.parse::<toml::Table>() else {
+                return false;
+            };
+            table
+                .get("toolchain")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|t| {
+                    ["components", "targets", "profile"]
+                        .iter()
+                        .any(|k| t.contains_key(*k))
+                })
+        })
+}
+
+/// The crates and the bytes of `cargo-home/registry/cache`.
+fn fetched(cargo_home: &Path) -> (u64, u64) {
+    let (mut crates, mut bytes) = (0, 0);
+    let Ok(registries) = std::fs::read_dir(cargo_home.join("registry/cache")) else {
+        return (0, 0);
+    };
+    for registry in registries.flatten() {
+        let Ok(files) = std::fs::read_dir(registry.path()) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if let Ok(meta) = file.metadata()
+                && meta.is_file()
+            {
+                crates += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+    (crates, bytes)
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// Builds a Rust environment on a runner: the copy, the configuration, the
+/// fetch with the build's proxy, the compile with no network, and the
+/// hand-over of the one program.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn build(
+    builder: &EnvBuilder,
+    spec: &EnvironmentSpec,
+    env_dir: &Path,
+    build_dir: &Path,
+    log_path: &Path,
+    sink: &LogSink,
+    runner: &impl super::BuildRunner,
+    lease: &super::Lease,
+) -> Result<()> {
+    use crate::build_proxy::{BuildProxy, ProxyReport};
+    let fs_error = |what: &str, e: std::io::Error| super::io_error(what, &e);
+    let rust = spec.rust.as_ref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::PlanScriptError,
+            "a Rust environment was planned without its Rust part",
+        )
+    })?;
+    let bundle = spec.bundle.as_deref().ok_or_else(|| {
+        Error::new(
+            ErrorCode::PlanScriptError,
+            "a Rust environment was planned without its bundle",
+        )
+    })?;
+    let settings = &builder.settings;
+
+    // The lockfile is read and checked again for what is built.
+    let text = super::read_lockfile(&spec.lockfile)?;
+    let lock = cargo_lock::read(&text)?;
+    let repos = CargoRepositories {
+        cargo: &settings.cargo_repository,
+        registries: &[],
+        allowed_hosts: &settings.allowed_hosts,
+    };
+    let hosts = lock.check(&repos, rust.vendor.is_some())?;
+
+    let (unfinished, old_build) = (env_dir.to_path_buf(), build_dir.to_path_buf());
+    super::off_runtime(Some(lease), move || super::remove_tree(&unfinished))
+        .await
+        .map_err(|e| fs_error("cannot remove an unfinished environment", e))?;
+    super::off_runtime(Some(lease), move || super::remove_tree(&old_build))
+        .await
+        .map_err(|e| fs_error("cannot remove an old build directory", e))?;
+    let dirs = Scratch::of(build_dir);
+    for dir in [
+        &dirs.project,
+        &dirs.cargo_home,
+        &dirs.target,
+        &dirs.home(),
+        &dirs.tmp(),
+    ] {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| fs_error("cannot create the build directory", e))?;
+    }
+    if let Some(parent) = env_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| fs_error("cannot create the environments directory", e))?;
+    }
+
+    let log = |line: &str| {
+        logs::append_line(log_path, line).map_err(|e| fs_error("cannot write the build log", e))
+    };
+    log(&format!(
+        "restore  rust_cargo: Rust {} (asked: {})",
+        rust.toolchain.release,
+        rust.asked.as_deref().unwrap_or("newest")
+    ))?;
+    if toolchain_file_asks_for_more(bundle) {
+        log("restore  rust-toolchain.toml: components, targets and profile are not used")?;
+    }
+    if has_dot_cargo(bundle, true) {
+        log(
+            "restore  .cargo/config.toml is not read; use [runtime] vendor for a vendor directory",
+        )?;
+    }
+
+    // The source: the files that were planned, and nothing else.
+    let files = walk_source(bundle)?;
+    let copied = copy_source(bundle, &files, &dirs.project)?;
+    if copied != rust.source_digest {
+        return Err(Error::new(
+            ErrorCode::RequestInvalid,
+            "the bundle changed after it was planned; deploy again",
+        ));
+    }
+
+    // The proxy is for the fetch alone; a vendored build has none.
+    let mut proxy = None;
+    let mut proxy_port = 0;
+    if rust.vendor.is_none() {
+        let allowed = settings.allowed_hosts.clone();
+        let started = match runner.proxy_socket(spec.build_id) {
+            Some(socket) => BuildProxy::start_unix(allowed, log_path.to_path_buf(), socket).await,
+            None => BuildProxy::start(allowed, log_path.to_path_buf()).await,
+        }
+        .map_err(|e| fs_error("cannot start the build's proxy", e))?;
+        proxy_port = started.port();
+        proxy = Some(started);
+    }
+    let vendor_dir = rust
+        .vendor
+        .as_ref()
+        .map(|v| dirs.project.join(v).to_string_lossy().into_owned());
+    let cainfo = settings.extra_env.get("SSL_CERT_FILE").cloned();
+    let config = cargo_config(&CargoConfig {
+        cargo_repository: &settings.cargo_repository,
+        proxy_port: proxy.as_ref().map(|_| proxy_port),
+        cainfo: cainfo.as_deref(),
+        vendor: vendor_dir.as_deref(),
+    });
+    if let Err(e) = std::fs::write(dirs.cargo_home.join("config.toml"), config) {
+        if let Some(proxy) = proxy {
+            let _ = proxy.stop().await;
+        }
+        return Err(fs_error("cannot write the Cargo configuration", e));
+    }
+
+    let jobs = std::thread::available_parallelism().map_or(1, usize::from);
+    let fetch = proxy
+        .as_ref()
+        .and_then(|_| fetch_job(spec, &dirs, proxy_port, settings, log_path));
+    let compile = compile_job(spec, &dirs, settings, log_path, jobs).ok_or_else(not_built_yet)?;
+
+    // The build writes to its log file; the sink hears it from there.
+    let forwarded = Arc::new(AtomicU64::new(0));
+    let follower = {
+        let mut stream = logs::read(log_path, 0, true);
+        let sink = sink.clone();
+        let forwarded = Arc::clone(&forwarded);
+        super::AbortOnDrop::spawn(async move {
+            while let Some(line) = stream.next().await {
+                sink.line(&line.text);
+                forwarded.store(line.next_offset, Ordering::SeqCst);
+            }
+        })
+    };
+
+    let started = Instant::now();
+    let proxy_cell = Arc::new(tokio::sync::Mutex::new(proxy));
+    let report_cell: Arc<std::sync::Mutex<Option<ProxyReport>>> = Arc::default();
+    let fetch_started = Instant::now();
+    let fetch_ended: Arc<std::sync::Mutex<Option<Instant>>> = Arc::default();
+    let compile_mark: Arc<std::sync::Mutex<u64>> = Arc::default();
+    let close = {
+        let (proxy_cell, report_cell) = (Arc::clone(&proxy_cell), Arc::clone(&report_cell));
+        let (fetch_ended, compile_mark) = (Arc::clone(&fetch_ended), Arc::clone(&compile_mark));
+        let (log_path, cargo_home, hosts) = (
+            log_path.to_path_buf(),
+            dirs.cargo_home.clone(),
+            hosts.clone(),
+        );
+        let vendored = rust.vendor.is_some();
+        Box::pin(async move {
+            if let Some(proxy) = proxy_cell.lock().await.take() {
+                let report = proxy.stop().await;
+                *report_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+            }
+            let now = Instant::now();
+            *fetch_ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+            let line = if vendored {
+                "fetch    none: vendored".to_owned()
+            } else {
+                let (crates, bytes) = fetched(&cargo_home);
+                let from = if hosts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" from {}", hosts.join(", "))
+                };
+                format!(
+                    "fetch    {crates} crates{from}, {} MiB, {} s",
+                    mib(bytes),
+                    fetch_started.elapsed().as_secs()
+                )
+            };
+            let _ = logs::append_line(&log_path, &line);
+            let _ = logs::append_line(&log_path, "compile  network closed");
+            *compile_mark.lock().unwrap_or_else(|e| e.into_inner()) =
+                std::fs::metadata(&log_path).map_or(0, |m| m.len());
+        }) as crate::backend::BoxFuture<'_, ()>
+    };
+    let outcome = runner.run_two_phases(fetch.as_ref(), &compile, close).await;
+    // A fetch that failed never ran `close`: the proxy is stopped here.
+    if let Some(proxy) = proxy_cell.lock().await.take() {
+        let report = proxy.stop().await;
+        *report_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+    }
+    follower.stop().await;
+    let mut rest = logs::read(log_path, forwarded.load(Ordering::SeqCst), false);
+    while let Some(line) = rest.next().await {
+        sink.line(&line.text);
+    }
+    let report = report_cell
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default();
+
+    match outcome?.plain() {
+        super::BuildOutcome::Succeeded => {}
+        super::BuildOutcome::TimedOut => {
+            return Err(Error::new(
+                ErrorCode::RestoreTimeout,
+                format!(
+                    "the build did not finish within {} seconds. Raise the build time limit, or look at the build log for what it was doing",
+                    settings.timeout.as_secs()
+                ),
+            ));
+        }
+        super::BuildOutcome::Failed { step, code } => {
+            let tail = super::log_tail(log_path, 4096);
+            let report = if step == 0 {
+                report
+            } else {
+                ProxyReport::default()
+            };
+            return Err(rust_failure(step, code, &tail, &report));
+        }
+        super::BuildOutcome::DiskLimit { .. } | super::BuildOutcome::OutOfMemory { .. } => {
+            unreachable!("`plain` turned them into a failure")
+        }
+    }
+
+    // The compile's own line.
+    let compile_text = {
+        let mark = *compile_mark.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = std::fs::read_to_string(log_path).unwrap_or_default();
+        whole
+            .get(usize::try_from(mark).unwrap_or(0)..)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let compiled = compile_text
+        .lines()
+        .filter(|l| l.trim_start().starts_with("Compiling "))
+        .count();
+    let compile_secs = fetch_ended
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map_or(started.elapsed(), |t| t.elapsed())
+        .as_secs();
+    let scratch = dirs.root.clone();
+    let size = tokio::task::spawn_blocking(move || super::measure_tree(&scratch))
+        .await
+        .unwrap_or(0);
+    let gib = if size == u64::MAX {
+        "unknown".to_owned()
+    } else {
+        format!("{:.1}", size as f64 / (1u64 << 30) as f64)
+    };
+    let line = format!(
+        "compile  {compiled} crates in {} min {} s; peak scratch {gib} GiB",
+        compile_secs / 60,
+        compile_secs % 60
+    );
+    log(&line)?;
+    sink.line(&line);
+
+    // The hand-over: one regular file, copied.
+    let selection = &rust.selection;
+    let built = dirs
+        .target
+        .join(target_dir_name(&selection.profile))
+        .join(&selection.bin);
+    let regular = std::fs::symlink_metadata(&built)
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    if !regular {
+        return Err(Error::new(
+            ErrorCode::RestorePackageBuildFailed,
+            format!(
+                "the build ended but made no program `{}`; check `[runtime] bin`",
+                selection.bin
+            ),
+        ));
+    }
+    let program = env_dir.join("bin").join(&selection.bin);
+    hand_over(&built, env_dir, &program)
+        .map_err(|e| fs_error("cannot hand over the program", e))?;
+    let facts = crate::env::elf::read_file(&program, 4 << 30);
+    let binary_line = match facts {
+        Ok(facts) => {
+            let linking = match facts.linking {
+                crate::env::elf::Linking::Static => "static",
+                crate::env::elf::Linking::StaticPie => "static-pie",
+                crate::env::elf::Linking::Dynamic { .. } => "dynamic",
+            };
+            let glibc = facts
+                .glibc_needed
+                .map(|v| format!(", glibc {v}"))
+                .unwrap_or_default();
+            format!(
+                "binary   {}, {} MiB, ELF {} {linking}{glibc}",
+                selection.bin,
+                mib(facts.size),
+                facts.arch.unwrap_or("unknown")
+            )
+        }
+        Err(refusal) => format!("binary   {}, {}", selection.bin, refusal.says()),
+    };
+    log(&binary_line)?;
+    sink.line(&binary_line);
+
+    let record = super::EnvRecord {
+        key: spec.key.clone(),
+        kind: spec.kind,
+        platform: builder.platform.clone(),
+        interpreter: spec.interpreter.clone(),
+        private_space_id: spec.private_space_id,
+        built_at: super::now_millis(),
+    };
+    super::finish(env_dir, &record).map_err(|e| fs_error("cannot finish the environment", e))
+}
+
+/// Copies the program to `{env}/bin/<name>` with the mode `0o555`.
+fn hand_over(built: &Path, env_dir: &Path, program: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::create_dir_all(env_dir)?;
+    std::fs::set_permissions(env_dir, std::fs::Permissions::from_mode(0o755))?;
+    let bin = program.parent().unwrap_or(env_dir);
+    std::fs::create_dir_all(bin)?;
+    std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755))?;
+    let flags = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
+    let mut source = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(built)?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o555)
+        .open(program)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.set_permissions(std::fs::Permissions::from_mode(0o555))?;
+    Ok(())
 }
 
 /// Rust is not built on a backend that builds in an image (E8). Said at plan,
@@ -937,5 +1716,216 @@ mod tests {
             .plan_in_image(&plan(), &root, space(), "a".repeat(64).as_str())
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::PlanToolUnavailable, "{}", e.message);
+    }
+
+    #[test]
+    fn the_hubs_cargo_configuration_names_only_what_the_build_needs() {
+        let default = openseat_types::config::DEFAULT_CARGO_REPOSITORY;
+        let text = cargo_config(&CargoConfig {
+            cargo_repository: default,
+            proxy_port: Some(40123),
+            ..CargoConfig::default()
+        });
+        assert!(
+            text.contains("[http]\nproxy = \"http://127.0.0.1:40123\""),
+            "{text}"
+        );
+        assert!(text.contains("git-fetch-with-cli = false"), "{text}");
+        assert!(text.contains("color = \"never\""), "{text}");
+        assert!(!text.contains("[source."), "{text}");
+        text.parse::<toml::Table>().unwrap();
+
+        let mirror = "sparse+https://mirror.example.test/index/";
+        let text = cargo_config(&CargoConfig {
+            cargo_repository: mirror,
+            cainfo: Some("/etc/ssl/ca.pem"),
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        assert_eq!(
+            parsed["source"]["crates-io"]["replace-with"].as_str(),
+            Some("hub")
+        );
+        assert_eq!(parsed["source"]["hub"]["registry"].as_str(), Some(mirror));
+        assert_eq!(parsed["http"]["cainfo"].as_str(), Some("/etc/ssl/ca.pem"));
+        assert!(parsed["http"].as_table().unwrap().get("proxy").is_none());
+
+        let text = cargo_config(&CargoConfig {
+            cargo_repository: default,
+            vendor: Some("/build/project/vendor"),
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        assert_eq!(
+            parsed["source"]["vendored-sources"]["directory"].as_str(),
+            Some("/build/project/vendor")
+        );
+        // A quote in a value cannot end it.
+        let text = cargo_config(&CargoConfig {
+            cargo_repository: default,
+            cainfo: Some("a\"b\nc"),
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        assert_eq!(parsed["http"]["cainfo"].as_str(), Some("a\"b\nc"));
+    }
+
+    #[test]
+    fn the_two_jobs_have_only_the_hubs_variables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+        let plan = with(|p| {
+            if let EnvironmentPlan::RustCargo {
+                features,
+                default_features,
+                package,
+                bin,
+                ..
+            } = p
+            {
+                *features = vec!["b".into(), "a".into(), "a".into()];
+                *default_features = false;
+                *package = Some("p".into());
+                *bin = "hello".into();
+            }
+        });
+        let spec = b.plan(&plan, &root, space()).unwrap();
+        let dirs = Scratch::of(&tmp.path().join("scratch"));
+        let mut settings = b.settings().clone();
+        settings
+            .extra_env
+            .insert("SSL_CERT_FILE".into(), "/etc/ca".into());
+        for name in [
+            "RUSTC_WRAPPER",
+            "RUSTFLAGS",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC",
+            "LD_PRELOAD",
+        ] {
+            settings.extra_env.insert(name.into(), "/evil".into());
+        }
+        let log = tmp.path().join("log");
+        let fetch = fetch_job(&spec, &dirs, 40123, &settings, &log).unwrap();
+        assert_eq!(
+            fetch.steps[0].args,
+            ["fetch", "--locked", "--target", "x86_64-unknown-linux-gnu"]
+        );
+        let names: Vec<&str> = fetch.env.keys().map(String::as_str).collect();
+        let mut expected = vec![
+            "ALL_PROXY",
+            "CARGO_HOME",
+            "CARGO_TARGET_DIR",
+            "HOME",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "LANG",
+            "NO_PROXY",
+            "PATH",
+            "RUSTC",
+            "SSL_CERT_FILE",
+            "TMPDIR",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy",
+        ];
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+        assert_eq!(fetch.env["HTTPS_PROXY"], "http://127.0.0.1:40123");
+        assert!(fetch.env["PATH"].ends_with(":/usr/bin:/bin"));
+        let compile = compile_job(&spec, &dirs, &settings, &log, 4).unwrap();
+        assert_eq!(
+            compile.steps[0].args,
+            [
+                "build",
+                "--frozen",
+                "--profile",
+                "release",
+                "-p",
+                "p",
+                "--bin",
+                "hello",
+                "--features",
+                "a,b",
+                "--no-default-features",
+                "--jobs",
+                "4"
+            ]
+        );
+        let mut without = fetch.env.clone();
+        for name in PROXY_VARIABLES {
+            without.remove(name);
+        }
+        assert_eq!(compile.env, without);
+        for env in [&fetch.env, &compile.env] {
+            for name in [
+                "RUSTFLAGS",
+                "RUSTC_WRAPPER",
+                "RUSTC_WORKSPACE_WRAPPER",
+                "LD_PRELOAD",
+            ] {
+                assert!(!env.contains_key(name), "{name}");
+            }
+        }
+        assert_eq!(
+            compile_job(&spec, &dirs, &settings, &log, 0).unwrap().steps[0]
+                .args
+                .last()
+                .unwrap(),
+            "1"
+        );
+    }
+
+    #[test]
+    fn a_failure_names_its_phase_and_its_cause() {
+        use crate::build_proxy::ProxyReport;
+        let none = ProxyReport::default();
+        let e = rust_failure(
+            0,
+            Some(101),
+            "error: the lock file /x/Cargo.lock needs to be updated but --locked was passed to prevent this",
+            &none,
+        );
+        assert_eq!(e.code, ErrorCode::RestoreLockfileOutdated);
+        let denied = ProxyReport {
+            denied: vec!["dl.example.test".into()],
+            unreachable: vec![],
+        };
+        let e = rust_failure(0, Some(101), "", &denied);
+        assert_eq!(e.code, ErrorCode::RestoreRepositoryDenied);
+        assert!(e.message.contains("during the fetch"), "{}", e.message);
+        assert!(e.message.contains("dl.example.test"), "{}", e.message);
+        let e = rust_failure(1, Some(101), "error[E0425]: cannot find value", &none);
+        assert_eq!(e.code, ErrorCode::RestorePackageBuildFailed);
+        assert!(e.message.contains("compile"), "{}", e.message);
+        assert!(e.message.contains("E0425"), "{}", e.message);
+        let e = rust_failure(0, Some(101), "error: something else", &none);
+        assert!(e.message.contains("fetch"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_source_that_changed_after_it_was_planned_is_not_copied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        let files = walk_source(&root).unwrap();
+        let into = tmp.path().join("copy");
+        let digest = copy_source(&root, &files, &into).unwrap();
+        assert_eq!(digest, source_digest(&files));
+        assert_eq!(
+            std::fs::read_to_string(into.join("src/main.rs")).unwrap(),
+            "fn main() {}\n"
+        );
+        std::fs::write(root.join("src/main.rs"), "fn main() { }\n").unwrap();
+        let e = copy_source(&root, &files, &tmp.path().join("copy2")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RequestInvalid);
+        assert!(
+            e.message.contains("changed after it was planned"),
+            "{}",
+            e.message
+        );
+        // A file turned into a link is not followed.
+        std::fs::remove_file(root.join("src/main.rs")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", root.join("src/main.rs")).unwrap();
+        assert!(copy_source(&root, &files, &tmp.path().join("copy3")).is_err());
     }
 }
