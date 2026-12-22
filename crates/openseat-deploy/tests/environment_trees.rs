@@ -1781,3 +1781,35 @@ async fn a_node_that_runs_a_version_does_not_lack_its_tree() {
     hub.deployer.converge(a.id).await;
     assert_eq!(hub.deployer.unavailable_versions(), vec![version.id]);
 }
+
+/// RS-36: a start that takes over the work of an ended member does not let
+/// go of the claim of a row whose kind a newer release wrote, nor remove
+/// its tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_leaves_the_tree_of_a_kind_it_does_not_know() {
+    let hub = Hub::new().await;
+    let store = &hub.store.inner;
+    let key = "c".repeat(64);
+    let row = environment_row(&hub, &key).await;
+    join_member_as(store, "a1", "a", false).await;
+    let a1 = NodeId("a1".into());
+    assert_eq!(
+        store
+            .claim_environment(row.id, &a1, hub.now())
+            .await
+            .unwrap(),
+        EnvironmentClaimed::Yes(1)
+    );
+    let (dir, note) = build_under_way(&hub, &format!("{key}.1"));
+    openseat_store::testing_roles::write_environment_kind(store, row.id, "prebuilt_binary_future")
+        .await
+        .unwrap();
+    assert!(store.leave_member(&a1, true).await.unwrap());
+    join_member_as(store, "b1", "b", false).await;
+    let one = as_member(&hub, "b1", true);
+    one.deployer.recover().await.unwrap();
+    assert!(dir.join("lib/half-written").exists(), "the tree stays");
+    assert!(note.exists(), "the note stays");
+    let kept = hub.store.environment(row.id).await.unwrap().unwrap();
+    assert_eq!(kept.kind, openseat_store::model::EnvironmentKind::Unknown);
+}

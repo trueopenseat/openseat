@@ -585,6 +585,24 @@ pub enum EnvironmentKind {
 }
 
 impl EnvironmentKind {
+    /// Every kind this release knows. A new kind is added here, and the
+    /// listing of the environments that can be removed follows from it.
+    pub const KNOWN: [EnvironmentKind; 3] = [
+        EnvironmentKind::PythonUv,
+        EnvironmentKind::RRenv,
+        EnvironmentKind::RustCargo,
+    ];
+
+    /// The known words as an SQL list, `'python_uv', 'r_renv', ...`, for a
+    /// query that must leave out the rows of a kind a newer release wrote.
+    pub fn known_sql_list() -> String {
+        Self::KNOWN
+            .iter()
+            .map(|kind| format!("'{}'", kind.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// The word, for display only: `unknown` for `Unknown`. A write uses
     /// [`Self::as_stored`].
     pub const fn as_str(self) -> &'static str {
@@ -2919,5 +2937,36 @@ mod role_tests {
         assert_eq!(ServerRole::Unknown.as_stored(), None);
         assert_eq!(ServerRole::Admin.as_stored(), Some("admin"));
         assert_eq!(SpaceRole::Unknown.as_str(), "unknown");
+    }
+}
+
+#[cfg(test)]
+mod environment_kind_tests {
+    use super::EnvironmentKind;
+
+    #[test]
+    fn every_known_kind_is_in_the_list_the_listing_uses() {
+        // An exhaustive match: a new variant does not compile until it is
+        // placed here, and then it is looked for in `KNOWN`.
+        for kind in [
+            EnvironmentKind::PythonUv,
+            EnvironmentKind::RRenv,
+            EnvironmentKind::RustCargo,
+            EnvironmentKind::Unknown,
+        ] {
+            let known = match kind {
+                EnvironmentKind::PythonUv | EnvironmentKind::RRenv | EnvironmentKind::RustCargo => {
+                    true
+                }
+                EnvironmentKind::Unknown => false,
+            };
+            assert_eq!(EnvironmentKind::KNOWN.contains(&kind), known, "{kind:?}");
+            assert_eq!(kind.is_known(), known);
+            assert_eq!(
+                EnvironmentKind::known_sql_list().contains(&format!("'{}'", kind.as_str())),
+                known,
+                "{kind:?}"
+            );
+        }
     }
 }

@@ -280,10 +280,15 @@ See the status and the known limitations in the [README](./README.md).
   alone however old it is, and a version that uses it is reported by
   `node.version_unavailable`. Nothing is written to the database for this:
   there is no migration, and `environments.kind` stays plain text.
+  A run of such an environment is refused with the same text, and a start
+  that takes over the work of an ended member leaves its claim and its tree
+  alone. The list of the kinds the clean-up looks at comes from one place.
 - `openseat-hub detect-interpreters` looks at a Rust toolchain's library as
   the helper does: `lib` must hold `rustlib`, and `lib` and each
-  `librustc_driver-*.so` are checked at their real places. A probe that ran
-  too long is stopped before its process is reaped.
+  shared library in it (`*.so`, `*.so.*`) are checked at their real places.
+  A probe that ran too long is stopped before its process is reaped.
+- The helper's `watch-disk` ends with 1 when the command it runs ends with
+  88, 89 or 126, so that only the watch itself gives those numbers.
 - The disk measure of the `process` backend notices a directory that was
   swapped for a file between its listing and its status.
 - On the `systemd` backend a Rust build stopped because the disk had too

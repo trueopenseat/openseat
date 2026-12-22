@@ -1025,7 +1025,7 @@ impl<S: Store + 'static> Deployer<S> {
         };
         // A kind a newer release wrote cannot be started here.
         if !environment.kind.is_known() {
-            return Ok(Some("environment"));
+            return Ok(Some("environment_kind"));
         }
         // What is read of the shared data directory is read through the
         // guarded calls, awaited, so that no thread of the runtime waits

@@ -299,6 +299,14 @@ pub fn watch_disk(
                 break status
                     .code()
                     .map(|c| u8::try_from(c & 0xff).unwrap_or(1))
+                    // Only the watch itself ends with these numbers.
+                    .map(|c| {
+                        if matches!(c, DISK_LOW_STATUS | DISK_LIMIT_STATUS | NOT_RUN) {
+                            1
+                        } else {
+                            c
+                        }
+                    })
                     .or_else(|| {
                         status
                             .signal()
@@ -596,6 +604,21 @@ mod tests {
         assert_eq!(reserve_for(100 << 30), 1 << 30);
         assert_eq!(reserve_for(10 << 30), (10 << 30) / 20);
         assert!(default_reserve(dir.path()) > 0);
+    }
+
+    #[test]
+    fn a_command_cannot_end_with_a_number_only_the_watch_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        for own in [88, 89, 126] {
+            let status = watch_disk(
+                &paths(&[dir.path()]),
+                u64::MAX,
+                0,
+                STEP,
+                &sh(&format!("exit {own}"), &[dir.path()]),
+            );
+            assert_eq!(status, 1, "a command that ends with {own}");
+        }
     }
 
     #[test]

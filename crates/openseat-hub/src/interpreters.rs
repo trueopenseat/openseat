@@ -211,7 +211,8 @@ fn real_toolchain(
 
 /// The checks on a toolchain's library, as the helper makes them: `<root>/lib`
 /// is a directory with `rustlib` in it, it is looked at by its real place, and
-/// so is each `librustc_driver-*.so` in it (the compiler loads them).
+/// so is each shared library in it (`*.so`, `*.so.*`): the compiler loads
+/// `librustc_driver`, `libstd`, `libLLVM` and others from there.
 fn trusted_library(root: &Path, me: u32) -> std::result::Result<(), String> {
     let real = |path: &Path| {
         std::fs::canonicalize(path).map_err(|e| format!("{}: {}", path.display(), e.kind()))
@@ -229,7 +230,7 @@ fn trusted_library(root: &Path, me: u32) -> std::result::Result<(), String> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("librustc_driver-") && name.ends_with(".so") {
+        if name.ends_with(".so") || name.contains(".so.") {
             trusted(&real(&entry.path())?, me)?;
         }
     }
@@ -800,6 +801,14 @@ mod tests {
         let scan = rust_toolchains_in(home.path());
         assert!(scan.found.is_empty(), "{scan:?}");
         std::fs::remove_file(lib.join("librustc_driver-link.so")).unwrap();
+        // The libraries `rustc` loads besides its driver.
+        let llvm = lib.join("libLLVM-21.so.1");
+        std::fs::write(&llvm, "x").unwrap();
+        std::fs::set_permissions(&llvm, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let scan = rust_toolchains_in(home.path());
+        assert!(scan.found.is_empty(), "{scan:?}");
+        assert!(scan.skipped[0].contains("libLLVM"), "{scan:?}");
+        std::fs::remove_file(&llvm).unwrap();
         // No `rustlib`: not a toolchain.
         std::fs::remove_dir(lib.join("rustlib")).unwrap();
         let scan = rust_toolchains_in(home.path());

@@ -195,17 +195,17 @@ impl EnvironmentRepo for PgStore {
         &self,
         cutoff: Millis,
     ) -> StoreResult<Vec<Environment>> {
-        self.fetch_list(
-            sql("SELECT * FROM environments
+        let text = format!(
+            "SELECT * FROM environments
                  WHERE last_used_at < $1
-                   AND kind IN ('python_uv', 'r_renv', 'rust_cargo')
+                   AND kind IN ({})
                    AND NOT EXISTS
                        (SELECT 1 FROM versions WHERE versions.environment_id = environments.id)
-                 ORDER BY last_used_at, id")
-            .bind(cutoff),
-            environment_from,
-        )
-        .await
+                 ORDER BY last_used_at, id",
+            EnvironmentKind::known_sql_list()
+        );
+        self.fetch_list(sqlx::query(&text).bind(cutoff), environment_from)
+            .await
     }
 
     async fn set_environment_state(

@@ -843,7 +843,10 @@ smaller). The build was not begun, or it was stopped. The detail `cause` is
 `low_free_space`. The operator frees space on the disk of the data directory
 and the deploy is tried again. A helper older than this release stops a build
 for a low disk with the same status as for its size limit, so that case is
-told as `restore.disk_limit`; the build log says which it was.
+told as `restore.disk_limit`; the build log says which it was. The helper
+and the Hub ship together, so run the same release of both. A newer helper
+with an older Hub gives a low disk the status the older Hub reads as the
+size limit, so it also shows as `restore.disk_limit`; update the Hub.
 
 ### `restore.interpreter_unavailable`
 

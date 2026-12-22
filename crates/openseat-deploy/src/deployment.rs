@@ -4069,6 +4069,11 @@ impl<S: Store + 'static> Deployer<S> {
             let Some(row) = inner.store.environment(id).await? else {
                 continue;
             };
+            // A row of a kind a newer release wrote is that release's: its
+            // claim is not let go and its tree is not removed here.
+            if !row.kind.is_known() {
+                continue;
+            }
             let had_tree = row.state == EnvironmentState::Ready
                 || inner
                     .store

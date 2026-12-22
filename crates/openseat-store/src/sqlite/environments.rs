@@ -152,16 +152,17 @@ impl EnvironmentRepo for SqliteStore {
         &self,
         cutoff: Millis,
     ) -> StoreResult<Vec<Environment>> {
-        fetch_list(
-            sqlx::query(
-                "SELECT * FROM environments
+        let text = format!(
+            "SELECT * FROM environments
                  WHERE last_used_at < ?
-                   AND kind IN ('python_uv', 'r_renv', 'rust_cargo')
+                   AND kind IN ({})
                    AND NOT EXISTS
                        (SELECT 1 FROM versions WHERE versions.environment_id = environments.id)
                  ORDER BY last_used_at, id",
-            )
-            .bind(cutoff),
+            EnvironmentKind::known_sql_list()
+        );
+        fetch_list(
+            sqlx::query(&text).bind(cutoff),
             &self.readers,
             environment_from,
         )
