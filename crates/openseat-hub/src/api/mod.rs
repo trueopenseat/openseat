@@ -838,6 +838,7 @@ mod tests {
                 replaced_at: None,
             }),
             source_addr: None,
+            roles: openseat_auth::permissions::RoleSnapshot::seeded(),
         }
     }
 

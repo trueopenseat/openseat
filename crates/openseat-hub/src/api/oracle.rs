@@ -360,6 +360,12 @@ pub(super) fn rows() -> Vec<Row> {
 /// What the old functions say about one request, worked out once for all the
 /// rows.
 struct OldFacts {
+    /// An account whose server role this release does not know. Today it is
+    /// taken for a visitor who signed in as none. AC4 states what stands
+    /// (the design plan's Notes 19): it holds what a visitor holds, which is
+    /// `space.open` in a public space, and no other space permission. The
+    /// old checks gave it every viewer-level route of a public space too.
+    visitor_only: bool,
     opens: bool,
     deploy: bool,
     owner_role: bool,
@@ -384,6 +390,7 @@ impl OldFacts {
         let s = &case.subject;
         let access = case.space.access();
         OldFacts {
+            visitor_only: s.role == openseat_store::model::ServerRole::Unknown,
             opens: kept::may_open(Who::User(s), &access),
             deploy: kept::may_deploy(s, &access),
             owner_role: kept::may_manage_access(s, &access),
@@ -420,7 +427,9 @@ impl OldFacts {
             Old::CreateSpace => judged(self.may_create && covers(Needed::Deploy)),
             Old::Space(role, n) => {
                 let holds = match role {
-                    Role::Viewer => true,
+                    // The one row of the oracle that AC4 changes: what a
+                    // visitor holds is `space.open` only.
+                    Role::Viewer => !self.visitor_only || row.new == New::Space(Perm::SpaceOpen),
                     Role::Collaborator => self.deploy,
                     Role::Owner => self.owner_role,
                 };
@@ -542,12 +551,6 @@ fn differences() -> (usize, Vec<String>) {
     let sets = grid::scope_sets();
     let (mut compared, mut found) = (0, Vec::new());
     for case in &cases {
-        // The seeded sets give a role this release does not know nothing;
-        // today it opens what is public. The comparison of the route table
-        // below, which uses the sets in use, includes it.
-        if case.subject.role == openseat_store::model::ServerRole::Unknown {
-            continue;
-        }
         for scopes in &sets {
             for name in &names {
                 let old = OldFacts::of(case, scopes.as_deref(), name);
@@ -705,12 +708,6 @@ fn detaching_a_service_integration_is_also_the_owners_and_the_permission_alone_w
     let names: [SpaceName; 2] = [grid::IN.parse().unwrap(), grid::OTHER.parse().unwrap()];
     let (mut changed, mut other) = (0, 0);
     for case in grid::cases() {
-        // The seeded sets give a role this release does not know nothing;
-        // today it opens what is public. The comparison of the route table
-        // below, which uses the sets in use, includes it.
-        if case.subject.role == openseat_store::model::ServerRole::Unknown {
-            continue;
-        }
         for scopes in grid::scope_sets() {
             for name in &names {
                 let old = old_outcome(&alone, &case, scopes.as_deref(), name);

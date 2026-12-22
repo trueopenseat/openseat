@@ -245,6 +245,7 @@ mod tests {
             session_started_at: None,
             dashboard: None,
             source_addr: None,
+            roles: openseat_auth::permissions::RoleSnapshot::seeded(),
         };
         assert!(apply_rule(&mut p, Rule::Refuse, 0).is_err());
         apply_rule(&mut p, Rule::Read, 0).expect("a read");

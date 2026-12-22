@@ -312,11 +312,8 @@ pub mod grid {
                         ] {
                             let space_id = SpaceId::new();
                             let group = GroupId::new();
-                            let subject = Subject {
-                                user_id: UserId::new(),
-                                role,
-                                groups: vec![GroupId::new(), group],
-                            };
+                            let subject =
+                                Subject::seeded(UserId::new(), role, vec![GroupId::new(), group]);
                             let mut rules = vec![
                                 rule(space_id, Principal::User(UserId::new()), SpaceRole::Owner),
                                 rule(space_id, Principal::Group(GroupId::new()), SpaceRole::Owner),
@@ -408,6 +405,7 @@ mod tests {
             session_started_at: None,
             dashboard: None,
             source_addr: None,
+            roles: crate::permissions::RoleSnapshot::seeded(),
         }
     }
 
@@ -438,6 +436,46 @@ mod tests {
                 reference::named_permissions(s.user_id, s.role, &s.groups, a.rules),
                 "{l}"
             );
+        }
+    }
+
+    #[test]
+    fn my_role_is_todays_for_every_case() {
+        for case in grid::cases() {
+            let (s, a) = (&case.subject, case.space.access());
+            assert_eq!(
+                access::my_role(s, &a),
+                kept::space_role(s, &a),
+                "{}",
+                case.label
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_loaded_from_a_new_store_evaluates_as_the_seeded_one() {
+        use crate::permissions::{RoleSnapshot, RoleWatch};
+        let hub = crate::testing::hub().await;
+        let watch = RoleWatch::new(300_000, false);
+        watch.load(&hub.store, 0).await.unwrap();
+        let loaded = watch.held();
+        assert_eq!(*loaded, *RoleSnapshot::seeded());
+        for case in grid::cases() {
+            let c = &case.subject;
+            let s = access::Subject::new(c.user_id, c.role, c.groups.clone(), loaded.clone());
+            let a = case.space.access();
+            let l = &case.label;
+            assert_eq!(
+                access::space_permissions(&s, &a),
+                reference::space_permissions(&s, &a),
+                "{l}"
+            );
+            assert_eq!(
+                access::server_permissions(&s),
+                reference::server_permissions(s.role),
+                "{l}"
+            );
+            assert_eq!(access::my_role(&s, &a), kept::space_role(&s, &a), "{l}");
         }
     }
 
@@ -501,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn the_kept_copies_decide_as_the_functions_in_use() {
+    fn the_kept_copies_decide_as_the_evaluation_in_use() {
         for case in grid::cases() {
             let (s, a) = (&case.subject, case.space.access());
             let l = &case.label;
@@ -533,11 +571,20 @@ mod tests {
                 access::may_create_space(s),
                 "{l}"
             );
+            // The subject without a fresh sign-in is the old one with the
+            // `admin` role taken off, in what it holds.
+            let (old, new) = (kept::without_admin_role(s), access::limited(s));
             assert_eq!(
-                kept::without_admin_role(s),
-                access::without_admin_role(s),
+                access::space_permissions(&old, &a),
+                access::space_permissions(&new, &a),
                 "{l}"
             );
+            assert_eq!(
+                access::server_permissions(&old),
+                access::server_permissions(&new),
+                "{l}"
+            );
+            assert_eq!(access::beyond_limited(s), kept::may_administer(s), "{l}");
             let groups = &s.groups;
             assert_eq!(
                 kept::named_role(s.user_id, s.role, groups, &case.space.rules),
@@ -718,11 +765,7 @@ mod tests {
             ServerRole::Admin,
             ServerRole::Unknown,
         ] {
-            let s = access::Subject {
-                user_id: UserId::new(),
-                role,
-                groups: vec![],
-            };
+            let s = access::Subject::seeded(UserId::new(), role, vec![]);
             assert_eq!(
                 access::server_permissions(&s),
                 reference::server_permissions(role),

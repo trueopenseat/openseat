@@ -241,6 +241,9 @@ pub struct Principal {
     pub dashboard: Option<DashboardSession>,
     /// The address the request came from, for the event log.
     pub source_addr: Option<IpAddr>,
+    /// The snapshot of the roles the request started with: every check of
+    /// the request evaluates from it.
+    pub roles: Arc<RoleSnapshot>,
 }
 
 /// The session a dashboard token is bound to.
@@ -337,11 +340,12 @@ impl Principal {
 
     /// The user as the access rules see it.
     pub fn subject(&self) -> Subject {
-        Subject {
-            user_id: self.user.id,
-            role: self.role,
-            groups: self.groups.iter().map(|g| g.id).collect(),
-        }
+        Subject::new(
+            self.user.id,
+            self.role,
+            self.groups.iter().map(|g| g.id).collect(),
+            Arc::clone(&self.roles),
+        )
     }
 
     /// Whether the credential's scopes cover a request that needs `needed`
@@ -523,6 +527,37 @@ impl<S: Store + Clone + 'static> Auth<S> {
         })
     }
 
+    /// Whether the account holds `admin`, directly or through a group:
+    /// what a token's `admin` scope asks of its owner. The groups are read
+    /// only when the snapshot lets a group give `admin`.
+    pub(crate) async fn user_holds_admin(&self, user: &User) -> Result<bool> {
+        if user.role == ServerRole::Admin {
+            return Ok(true);
+        }
+        let roles = self.roles()?;
+        if !roles.admin_by_group() {
+            return Ok(false);
+        }
+        let groups = self
+            .inner
+            .store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        Ok(access::holds_admin(&Subject::new(
+            user.id, user.role, groups, roles,
+        )))
+    }
+
+    /// The watch the snapshot is held in, for the parts of the Hub that
+    /// decide off a request (the mail lists and following).
+    pub fn role_watch(&self) -> Arc<RoleWatch> {
+        Arc::clone(&self.inner.roles)
+    }
+
     /// Reads the roles from the database and swaps the snapshot. Drops the
     /// cached accounts and groups. Answers the access revision now held.
     pub async fn load_roles(&self) -> Result<i64> {
@@ -624,6 +659,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .list_groups_of_user(user.id)
             .await
             .map_err(db)?;
+        let roles = self.roles()?;
         Ok(Principal {
             role: user.role,
             user,
@@ -636,6 +672,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             session_started_at: Some(session.created_at),
             dashboard: None,
             source_addr,
+            roles,
         })
     }
 
@@ -699,6 +736,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     fn principal_of(&self, found: TokenLookup, source_addr: Option<IpAddr>) -> Result<Principal> {
         match found {
             TokenLookup::Found(found) => Ok(Principal {
+                roles: self.roles()?,
                 role: found.user.role,
                 user: found.user,
                 groups: found.groups,

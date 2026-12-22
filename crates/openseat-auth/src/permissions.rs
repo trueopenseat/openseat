@@ -220,6 +220,11 @@ impl RoleSnapshot {
         self.space.values().find(|entry| entry.name == name)
     }
 
+    /// Whether a group's `admin` role counts (`auth.groups_may_hold_admin`).
+    pub fn admin_by_group(&self) -> bool {
+        self.admin_by_group
+    }
+
     /// The server roles, by name.
     pub fn server_roles(&self) -> impl Iterator<Item = &ServerRoleEntry> {
         let mut all: Vec<&ServerRoleEntry> = self.server.values().collect();
@@ -539,7 +544,7 @@ impl RoleWatch {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use openseat_store::model::RolePerms;
     use std::sync::Mutex;

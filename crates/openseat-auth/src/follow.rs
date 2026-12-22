@@ -15,24 +15,38 @@
 
 use crate::access::{self, SpaceAccess, Subject};
 use crate::db;
+use crate::permissions::{RoleSnapshot, RoleWatch};
 use openseat_store::model::Millis;
 use openseat_store::repo::Store;
 use openseat_types::Result;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::sources::FollowStop;
+use openseat_types::permissions::Perm;
 use openseat_types::ports::{FollowGuard, FollowedSource, PortFuture};
 use std::sync::Arc;
 
 /// [`FollowGuard`] over the Hub's database.
 pub struct StoreFollowGuard<S> {
     store: Arc<S>,
+    roles: Option<Arc<RoleWatch>>,
     /// `sources.follow_max_idle`, in milliseconds.
     max_idle: Millis,
 }
 
 impl<S: Store> StoreFollowGuard<S> {
     pub fn new(store: Arc<S>, max_idle: Millis) -> Self {
-        Self { store, max_idle }
+        Self {
+            store,
+            max_idle,
+            roles: None,
+        }
+    }
+
+    /// Decides by the snapshot of the roles of `roles`; without it, by the
+    /// seeded roles.
+    pub fn with_roles(mut self, roles: Arc<RoleWatch>) -> Self {
+        self.roles = Some(roles);
+        self
     }
 
     async fn check(&self, source: &FollowedSource, now: Millis) -> Result<Option<FollowStop>> {
@@ -51,13 +65,14 @@ impl<S: Store> StoreFollowGuard<S> {
             .into_iter()
             .map(|g| g.id)
             .collect();
-        let subject = Subject {
-            user_id: user.id,
-            role: user.role,
-            groups,
-        };
+        let roles = self
+            .roles
+            .as_ref()
+            .map_or_else(RoleSnapshot::seeded, |watch| watch.held());
+        let subject = Subject::new(user.id, user.role, groups, roles);
         let rules = store.list_access_rules(space.id).await.map_err(db)?;
-        if !access::may_deploy(&subject, &SpaceAccess::of(&space, &rules)) {
+        let held = access::space_permissions(&subject, &SpaceAccess::of(&space, &rules));
+        if !held.contains(Perm::SpaceDeploy) {
             return Ok(Some(FollowStop::OwnerLostAccess));
         }
         let connected = store

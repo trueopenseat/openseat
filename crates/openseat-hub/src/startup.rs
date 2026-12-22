@@ -1708,6 +1708,7 @@ async fn build_app(
                 sender,
                 recipients: Arc::new(
                     openseat_auth::recipients::StoreRecipients::new(Arc::new(store.clone()))
+                        .with_roles(auth.role_watch())
                         .with_unverified(!config.email.verified_addresses_only),
                 ),
                 compose: Arc::new(openseat_mail::compose),
