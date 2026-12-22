@@ -1164,7 +1164,12 @@ impl Operation {
                 if !is_within(lockfile, &layout.build(*build_id).join("project")) {
                     return Err("the lockfile is not in the build's project directory".to_owned());
                 }
-                if *proxy_port < 1024 {
+                // The compile of a Rust build has no proxy and no network: it
+                // names no port, and none is looked at.
+                let no_proxy = rust
+                    .as_ref()
+                    .is_some_and(|start| start.phase == RustPhase::Compile);
+                if !no_proxy && *proxy_port < 1024 {
                     return Err("the proxy port is not an unprivileged port".to_owned());
                 }
                 Ok(())

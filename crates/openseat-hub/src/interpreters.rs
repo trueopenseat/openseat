@@ -373,7 +373,7 @@ pub async fn in_image(config_path: &Path, name: &str) -> Result<String, String> 
     };
     let (records, _, _) = crate::check::records_for_check(&config).await;
     let builds = crate::config::build_settings(&config);
-    let slots = openseat_exec::env::BuildSlots::new(builds.max_concurrent);
+    let slots = openseat_exec::env::BuildSlots::for_settings(&builds);
     let settings = openseat_exec::kinds::podman_settings(
         &config,
         entry,

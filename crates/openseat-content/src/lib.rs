@@ -137,6 +137,7 @@ pub fn confirmed_definitions() -> Vec<DefinitionSource> {
         DefinitionSource::new("plumber.star", include_str!("../builtin/plumber.star")),
         DefinitionSource::new("quarto.star", include_str!("../builtin/quarto.star")),
         DefinitionSource::new("rmarkdown.star", include_str!("../builtin/rmarkdown.star")),
+        DefinitionSource::new("rust.star", include_str!("../builtin/rust.star")),
         DefinitionSource::new(
             "script-bash.star",
             include_str!("../builtin/script-bash.star"),
@@ -146,6 +147,10 @@ pub fn confirmed_definitions() -> Vec<DefinitionSource> {
             include_str!("../builtin/script-python.star"),
         ),
         DefinitionSource::new("script-r.star", include_str!("../builtin/script-r.star")),
+        DefinitionSource::new(
+            "script-rust.star",
+            include_str!("../builtin/script-rust.star"),
+        ),
         DefinitionSource::new(
             "shiny-python.star",
             include_str!("../builtin/shiny-python.star"),

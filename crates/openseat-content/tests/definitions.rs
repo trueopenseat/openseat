@@ -1359,3 +1359,142 @@ impl Bulk for MemoryBundle {
         self.with_listed(path, size, 0o644)
     }
 }
+
+#[test]
+fn rust_cargo_makes_a_rust_plan_and_is_an_unstable_part() {
+    use openseat_types::plan::EnvironmentPlan;
+    let bundle = || {
+        MemoryBundle::new()
+            .with_file("Cargo.toml", "[package]\nname = \"hello\"\n")
+            .with_file("Cargo.lock", "version = 4\n")
+    };
+    let planned = |call: &str| {
+        let registry = probe_plan(&plan_with("environment", call));
+        let result = plan(&registry, "probe", &bundle(), &[]);
+        (registry, result)
+    };
+    let (registry, result) =
+        planned("rust_cargo(bin = \"hello\", features = \" a, b \", default_features = False)");
+    assert_eq!(
+        result.unwrap().environment,
+        EnvironmentPlan::RustCargo {
+            lockfile: "Cargo.lock".into(),
+            package: None,
+            bin: "hello".into(),
+            features: vec!["a".into(), "b".into()],
+            default_features: false,
+            profile: "release".into(),
+            rust: None,
+            vendor: None,
+        }
+    );
+    assert_eq!(registry.get("probe").unwrap().unstable, ["rust_cargo(...)"]);
+    // Every part given.
+    let (_, result) = planned(
+        "rust_cargo(bin = \"web\", package = \"app\", profile = \"dev\", rust = \">=1.85\", \
+         vendor = \"vendor/crates\")",
+    );
+    let EnvironmentPlan::RustCargo {
+        package,
+        profile,
+        rust,
+        vendor,
+        ..
+    } = result.unwrap().environment
+    else {
+        panic!("not a Rust environment")
+    };
+    assert_eq!(
+        (
+            package.as_deref(),
+            profile.as_str(),
+            rust.as_deref(),
+            vendor.as_deref()
+        ),
+        (Some("app"), "dev", Some(">=1.85"), Some("vendor/crates"))
+    );
+    // What the plan refuses.
+    for bad in [
+        "rust_cargo(bin = \"--x\")",
+        "rust_cargo(bin = \"a\", profile = \"test\")",
+        "rust_cargo(bin = \"a\", package = \"-p\")",
+        "rust_cargo(bin = \"a\", features = \"a,,b\")",
+        "rust_cargo(bin = \"a\", features = \"-a\")",
+        "rust_cargo(bin = \"a\", lockfile = \"other.lock\")",
+        "rust_cargo(bin = \"a\", vendor = \"../x\")",
+        "rust_cargo(bin = \"a\", vendor = \"/x\")",
+        "rust_cargo(bin = \"a\", vendor = \".\")",
+        "rust_cargo(bin = \"a\", rust = \"1.9 7\")",
+        "rust_cargo(bin = \"a\", rust = \"\")",
+    ] {
+        let (_, result) = planned(bad);
+        assert_eq!(
+            result.unwrap_err().code,
+            ErrorCode::PlanScriptError,
+            "{bad}"
+        );
+    }
+    let long = format!("rust_cargo(bin = \"a\", rust = \"{}\")", "1".repeat(65));
+    assert_eq!(
+        planned(&long).1.unwrap_err().code,
+        ErrorCode::PlanScriptError
+    );
+    // No `bin`, or a wrong type: the script is at fault.
+    for bad in ["rust_cargo()", "rust_cargo(bin = 3)", "rust_cargo(\"a\")"] {
+        let (_, result) = planned(bad);
+        assert_eq!(
+            result.unwrap_err().code,
+            ErrorCode::PlanScriptError,
+            "{bad}"
+        );
+    }
+    // No lockfile in the bundle.
+    let registry = probe_plan(&plan_with("environment", "rust_cargo(bin = \"a\")"));
+    let bare = MemoryBundle::new().with_file("Cargo.toml", "");
+    assert_eq!(
+        plan(&registry, "probe", &bare, &[]).unwrap_err().code,
+        ErrorCode::PlanLockfileMissing
+    );
+    // Build steps beside it.
+    let with_steps = "service_plan(\n        environment = rust_cargo(bin = \"a\"),\n        \
+        launch = launch(command = [\"x\"], listen = unix_socket()),\n        \
+        readiness = http_get(path = \"/\", expect_status = [200], interval = \"1s\"),\n        \
+        routing = routing(websocket = False),\n        \
+        build = [step(command = [\"/usr/bin/true\"])],\n    )";
+    let registry = probe_plan(&format!("    return {with_steps}"));
+    let error = plan(&registry, "probe", &bundle(), &[]).unwrap_err();
+    assert_eq!(error.code, ErrorCode::PlanScriptError);
+    assert!(
+        error.message.contains("takes no build steps"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_glob_over_a_large_listing_ends_at_the_time_limit() {
+    // One call, no loop: the evaluator would not look at the clock, so the
+    // glob does, every thousand files.
+    let mut facts = small_bundle();
+    for n in 0..40_000 {
+        facts = facts.with_file(format!("d{}/{}/file{n}.txt", n % 97, "x".repeat(60)), "");
+    }
+    let registry = try_registry(
+        &[&format!(
+            "{HEAD}def detect(bundle):\n    return None\n\ndef plan(ctx):\n    return ctx.bundle.glob(\"**a**b**c**d**e**z\")\n"
+        )],
+        Limits {
+            eval_timeout: Duration::from_millis(150),
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    let started = Instant::now();
+    let e = plan(&registry, "probe", &facts, &[]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::PlanScriptLimit, "{}", e.message);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+}

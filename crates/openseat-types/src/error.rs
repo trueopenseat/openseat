@@ -96,14 +96,18 @@ codes! {
     PlanScriptError => "plan.script_error", None, Hub;
     PlanToolUnavailable => "plan.tool_unavailable", None, Operator;
     PlanModeUnsupported => "plan.mode_unsupported", None, Operator;
+    PlanClusterMixed => "plan.cluster_mixed", Some(409), Operator;
     RestorePackageBuildFailed => "restore.package_build_failed", None, Bundle;
     RestoreUnsupportedSource => "restore.unsupported_source", None, Bundle;
     RestoreLockfileOutdated => "restore.lockfile_outdated", None, Bundle;
     RestoreLockfileVersion => "restore.lockfile_version", None, Bundle;
+    RestoreCargoConfigAbove => "restore.cargo_config_above", None, Operator;
     RestoreInterpreterUnavailable => "restore.interpreter_unavailable", None, Operator;
     RestoreRepositoryDenied => "restore.repository_denied", None, Operator;
     RestoreRepositoryUnreachable => "restore.repository_unreachable", None, Operator;
     RestoreTimeout => "restore.timeout", None, Operator;
+    RestoreDiskLimit => "restore.disk_limit", None, Bundle;
+    RestoreDiskLow => "restore.disk_low", None, Operator;
     InstanceReadinessTimeout => "instance.readiness_timeout", None, Bundle;
     InstanceExitedAtStart => "instance.exited_at_start", None, Bundle;
     InstanceOomKilled => "instance.oom_killed", None, Bundle;
@@ -421,7 +425,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 188);
+        assert_eq!(seen.len(), 192);
     }
 
     #[test]

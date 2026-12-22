@@ -149,6 +149,29 @@ See the status and the known limitations in the [README](./README.md).
   directory must be a plain relative path of the bundle, not `target` or
   under `.cargo`, and its parts may hold only letters, digits, `.`, `_` and
   `-`. A lockfile version that is not read is told as it is written.
+- The `process` backend builds a Rust environment. The Hub copies the
+  source files it planned (and stops if one changed), writes a Cargo
+  configuration of its own into the build's Cargo home, runs `cargo fetch
+  --locked` through the build's proxy, closes the proxy, then runs `cargo
+  build --frozen` with no proxy variable at all, and copies the one program
+  to `bin/<name>` of the environment with the mode 0555. The build log has
+  the lines `restore`, `fetch`, `compile` and `binary`. A lockfile that
+  Cargo would change is `restore.lockfile_outdated`, and a host the fetch was
+  refused is `restore.repository_denied` with the host named.
+- A Rust build has one time limit for both phases (the compile gets what
+  the fetch left), writes its Cargo configuration again for the compile
+  with no proxy and `net.offline = true`, and shows only the program's name
+  (`cargo`) in the log. A compile failure is always
+  `restore.package_build_failed`, with the hint that a build script cannot
+  download during the compile. A build is refused with the new error code
+  `restore.cargo_config_above` when a `.cargo/config.toml` or `.cargo/config`
+  lies in a directory above its scratch directory, because Cargo would read
+  it.
+- **The store records a Rust environment:** `environments.kind` is plain
+  text, so the store's `EnvironmentKind` takes the word `rust_cargo` with no
+  migration. This is the one change of `openseat-store` of this work. A
+  conformance test writes and reads a `rust_cargo` environment on both
+  stores.
 
 - Every service instance gets `OPENSEAT_SOCKET`, the path of the Unix
   socket it must serve on. No running instance is replaced for it.
@@ -200,6 +223,69 @@ See the status and the known limitations in the [README](./README.md).
   build for now. A toolchain's directory is also refused when the Hub's
   data or runtime directory is found above it by device and inode, as a bind
   mount of it would be.
+
+- The `systemd` backend builds a Rust environment in two build units. The
+  Hub asks the helper first whether it reads protocol version 7, and says
+  so (`plan.tool_unavailable`, "the helper is of an earlier release") when
+  it does not; an instance or run with no interpreter is refused the same
+  way. A fetch unit with the build's proxy runs, the Hub closes the proxy
+  and removes its directory, then a compile unit with no network runs. One
+  time limit covers both. A unit killed for memory, or stopped by the disk
+  watch, is told from one that failed. The helper hands the environment
+  over once, and the Hub checks that it holds `bin/<name>` and nothing
+  else, on this backend and on `process`.
+- The number of Rust builds at one time is now enforced:
+  `builds.rust.concurrent` turns for Rust builds, beside the turns of
+  `builds.concurrent` for all builds. A Rust build that waits holds no turn
+  of the others.
+- A Python or R environment with no interpreter recorded is refused when its
+  instance or run is started, as a fault of the Hub; only a Rust program
+  starts with none.
+- The disk measure of the `process` backend looks once more at a directory
+  that turns into a link or a file while it is walked, as the helper's does,
+  and stops the build when a second walk of the whole tree is unsettled too.
+- A Rust build checks the real place of the data directory for a Cargo
+  configuration above it, also when it is reached through a link. Writing
+  the compile's Cargo configuration is done through a file renamed over the
+  old one, and a failure stops the build.
+- The helper no longer asks a port of the compile unit of a Rust build,
+  which has no proxy; the Hub sends none. The host tests of Rust builds
+  need `OPENSEAT_HOST_WORK` outside the checkout (the script refuses a
+  directory below a `.cargo` configuration).
+- A Rust build uses the limits of `[builds.rust]` as its own: one time
+  limit (`builds.rust.timeout`) for the fetch and the compile together, and
+  `--jobs` from `builds.rust.cpu`. A build that is stopped says which key to
+  change: `restore.timeout` names `builds.rust.timeout`; a build killed for
+  memory is `restore.package_build_failed` with the cause `out_of_memory`
+  and names `builds.rust.memory`; a build stopped for disk is the new
+  `restore.disk_limit` and names `builds.rust.disk`. On the `process`
+  backend the Hub counts the scratch directory and the environment together
+  against `builds.rust.disk`, and also stops a build when the disk has less
+  than 1 GiB or 5 % free, as the helper does. The build log's compile line
+  gives the peak scratch size.
+- `builds.rust.timeout` is one deadline for the fetch and the compile
+  together, and `builds.rust.memory` (or `builds.memory` where it is not set)
+  must be at least 256MiB. A Rust build is not begun on a disk that has less
+  free than the reserve (1 GiB or 5 %), and is stopped when it falls below it
+  on the scratch directory's disk or the environment's. That is the new code
+  `restore.disk_low`, for the operator, with the detail `cause` set to
+  `low_free_space`. Limits under 1 GiB are said in MiB.
+- A Rust instance or run is started with `PATH` set to the program's `bin`
+  directory in its environment, then `/usr/local/bin`, `/usr/bin` and `/bin`,
+  and its spec names no interpreter. The spec hash still covers the toolchain
+  the version was built with, so a new toolchain is a new hash.
+- New built-in types `rust` (a web service) and `script-rust` (a job), and
+  `rust_cargo(...)` for definitions, an environment for a program that
+  Cargo builds from `Cargo.lock`. The types read the choices from
+  `[runtime]`: `package`, `bin`, `features`, `default_features`, `profile`,
+  `rust`, `vendor` and, for the service, `health`. `rust` is detected by a
+  web framework in `[dependencies]`. A Rust environment takes no `build`
+  steps.
+- A Rust deployment waits until every node of a cluster runs this release.
+  While a node of an earlier release is a member, a deployment of Rust
+  content, and a rollback to a version of it, is refused with the new code
+  `plan.cluster_mixed` (HTTP 409), naming the nodes; finish the upgrade and
+  deploy again.
 
 - A Rust build can use a private Cargo registry.
   `[[repositories.cargo_registries]]` lists each one with its `name`, its

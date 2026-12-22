@@ -52,6 +52,8 @@ pub fn job(inputs: &BuildInputs<'_>) -> Result<BuildJob> {
         extra: Vec::new(),
         bundle: None,
         disk_limit: None,
+        watch: None,
+        rust: None,
         build_id: inputs.spec.build_id,
         kind: inputs.spec.kind,
         environment_key: inputs.spec.key.clone(),

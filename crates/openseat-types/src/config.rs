@@ -684,13 +684,16 @@ impl Default for BuildsConfig {
     }
 }
 
+/// The least memory a Rust build may be given: 256 MiB.
+pub const RUST_MEMORY_FLOOR: u64 = 256 << 20;
+
 /// The `[builds.rust]` table: the limits of a Rust build. `memory` and `cpu`
 /// are read from `[builds]` when they are not set here.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RustBuildsConfig {
-    /// How long one step of a build may take, the fetch and the compile
-    /// each; for now they are not one deadline.
+    /// How long a build may take: one deadline for the fetch and the
+    /// compile together.
     pub timeout: Duration,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<ByteSize>,
@@ -4075,6 +4078,18 @@ impl HubConfig {
                 "must be greater than 0",
             )?;
         }
+        // A compiler needs more than a few megabytes; a smaller key is a
+        // slip in the unit. The memory a build gets is this key, or
+        // `builds.memory` where this is not set. A Hub that builds no Rust
+        // (no `builds.rust.memory`, no `[[interpreters.rust]]`) is not held
+        // to it, so a configuration valid before Rust stays valid (G-6).
+        if r.memory.is_some() || !self.interpreters.rust.is_empty() {
+            ensure(
+                r.memory.unwrap_or(b.memory).as_bytes() >= RUST_MEMORY_FLOOR,
+                "builds.rust.memory",
+                "must be at least 256MiB (it is read from builds.memory where it is not set)",
+            )?;
+        }
         if let Some(cpu) = r.cpu {
             positive_cpu("builds.rust.cpu", cpu)?;
         }
@@ -7143,6 +7158,7 @@ path = "/usr/bin/python3.12"
             ("disk = \"512MiB\"", "builds.rust.disk"),
             ("timeout = \"30s\"", "builds.rust.timeout"),
             ("memory = \"0B\"", "builds.rust.memory"),
+            ("memory = \"128MiB\"", "builds.rust.memory"),
             ("cpu = 0", "builds.rust.cpu"),
             ("cpu = nan", "builds.rust.cpu"),
             ("flags = 1", "unknown field"),
@@ -7150,6 +7166,14 @@ path = "/usr/bin/python3.12"
             let error = error_of(&with("builds.rust", line));
             assert!(error.contains(key), "{line}: {error}");
         }
+        // A small `builds.memory` is no fault of a Hub that builds no Rust,
+        // and is one once a toolchain is listed.
+        let small = with("builds", "memory = \"128MiB\"");
+        HubConfig::parse(&small).unwrap();
+        let rust = format!(
+            "{small}\n[[interpreters.rust]]\nversion = \"1.97.0\"\npath = \"/opt/rust/1.97.0/bin/cargo\"\n"
+        );
+        assert!(error_of(&rust).contains("builds.rust.memory"));
     }
 
     #[test]

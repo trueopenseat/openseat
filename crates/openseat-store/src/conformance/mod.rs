@@ -304,6 +304,7 @@ where
     )
     .await;
     boxed(crud::environments, &open().await).await;
+    boxed(crud::rust_environment, &open().await).await;
     boxed(integrations::integrations_and_connections, &open().await).await;
     boxed(integrations::sources_and_removal, &open().await).await;
     boxed(integrations::following_a_source, &open().await).await;

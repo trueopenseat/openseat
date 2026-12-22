@@ -1,0 +1,42 @@
+{
+  "files": [
+    {
+      "path": "Cargo.toml"
+    },
+    {
+      "path": "Cargo.lock"
+    },
+    {
+      "path": "tool/Cargo.toml"
+    },
+    {
+      "path": "tool/src/main.rs"
+    },
+    {
+      "path": "web/Cargo.toml"
+    },
+    {
+      "path": "web/src/bin/web-server.rs"
+    },
+    {
+      "path": "web/src/bin/web-admin.rs"
+    },
+    {
+      "path": "front/Cargo.toml"
+    },
+    {
+      "path": "front/src/main.rs"
+    }
+  ],
+  "contents": {
+    "Cargo.toml": "[workspace]\nresolver = \"3\"\nmembers = [\"tool\", \"web\"]\nexclude = [\"front\"]\n",
+    "Cargo.lock": "version = 4\n\n[[package]]\nname = \"hello\"\nversion = \"0.1.0\"\n",
+    "tool/Cargo.toml": "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    "tool/src/main.rs": "fn main() {}\n",
+    "web/Cargo.toml": "[package]\nname = \"web\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naxum = \"0.8\"\n",
+    "web/src/bin/web-server.rs": "fn main() {}\n",
+    "web/src/bin/web-admin.rs": "fn main() {}\n",
+    "front/Cargo.toml": "[package]\nname = \"front\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\naxum = \"0.8\"\n",
+    "front/src/main.rs": "fn main() {}\n"
+  }
+}

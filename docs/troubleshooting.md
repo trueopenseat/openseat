@@ -731,6 +731,14 @@ release. Deploy it on a `systemd` or `process` backend. On a backend that
 does build Rust, the same code says that this release does not build Rust
 environments yet, or that a Rust environment is not built in an image.
 
+### `plan.cluster_mixed`
+
+HTTP 409. Fault: operator.
+
+A node of the cluster runs a release that cannot build or start this
+content. Finish the rolling upgrade, so that every node runs the new
+release, and deploy again.
+
 ### `plan.mode_unsupported`
 
 HTTP none. Fault: operator.
@@ -763,6 +771,11 @@ content type` with the name of its program, and the build log has its
 status and what the step wrote. The step's whole command is in the Hub's
 log, where the deployment began. That is for the operator who wrote the definition, unless
 the step reads a file of the project that is missing or wrong.
+
+A Rust build that was killed because it ran out of memory is this code too,
+and its message names `builds.rust.memory`. The detail `cause` is
+`out_of_memory`. Use fewer codegen units or no `lto` in the release profile,
+or ask the operator to raise the key.
 
 ### `restore.unsupported_source`
 
@@ -798,6 +811,40 @@ Version 4 needs Rust 1.78 or later: name a newer toolchain in
 generate-lockfile`. A lockfile version newer than 4 is newer than this Hub
 reads: write it again with a Cargo of 1.97 or older.
 
+### `restore.cargo_config_above`
+
+HTTP none. Fault: operator.
+
+A Rust build refused to start because a Cargo configuration file
+(`.cargo/config.toml` or `.cargo/config`) lies in a directory above the
+build's scratch directory. Cargo reads such files from every directory above
+its working directory, so that file would change the build, also while it
+fetches. The message names the file. The operator removes it, or moves the
+Hub's data directory to a place where no directory above it holds one.
+
+### `restore.disk_limit`
+
+HTTP none. Fault: bundle.
+
+A Rust build wrote more than `builds.rust.disk` into its scratch directory
+and its environment together, and it was stopped. The limit is measured every
+15 seconds, so a build may pass it by a little before it is stopped. A
+directory of the build that could not be read is counted as over the limit.
+Remove large build dependencies, or ask the operator to raise
+`builds.rust.disk`.
+
+### `restore.disk_low`
+
+HTTP none. Fault: operator.
+
+The disk a Rust build works on, or the one its environment is made on, had
+less free space than the reserve (1 GiB or 5 % of the disk, whichever is
+smaller). The build was not begun, or it was stopped. The detail `cause` is
+`low_free_space`. The operator frees space on the disk of the data directory
+and the deploy is tried again. On the `systemd` backend the helper stops a
+build for a low disk with the same status as for its size limit, so that
+case is told as `restore.disk_limit`; the build log says which it was.
+
 ### `restore.interpreter_unavailable`
 
 HTTP none. Fault: operator.
@@ -832,7 +879,9 @@ HTTP none. Fault: operator.
 
 The build took longer than `builds.timeout`. Deploy again: what was
 downloaded may be cached. If it repeats, the operator raises
-`builds.timeout`, or `builds.cpu` and `builds.memory`.
+`builds.timeout`, or `builds.cpu` and `builds.memory`. A Rust build has its
+own limit, `builds.rust.timeout`, for the fetch and the compile together; the
+message says which key to raise.
 
 ### `restore.build_note_unknown`
 

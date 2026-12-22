@@ -574,7 +574,11 @@ impl ChangeState {
 
 text_enum! {
     /// The tool that restores an environment.
-    EnvironmentKind { PythonUv => "python_uv", RRenv => "r_renv" }
+    EnvironmentKind {
+        PythonUv => "python_uv",
+        RRenv => "r_renv",
+        RustCargo => "rust_cargo",
+    }
 }
 
 text_enum! {

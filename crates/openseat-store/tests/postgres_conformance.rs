@@ -451,6 +451,7 @@ cases! {
     mail_a_variant_has_mail_settings_of_its_own =>
         conformance::mail::a_variant_has_mail_settings_of_its_own,
     crud_environments => conformance::crud::environments,
+    crud_rust_environment => conformance::crud::rust_environment,
     members_one_member_from_join_to_leave => conformance::members::one_member_from_join_to_leave,
     members_a_host_mark_above_the_signed_range =>
         conformance::members::a_host_mark_above_the_signed_range,
