@@ -31,8 +31,8 @@ release is for evaluation, not for production.
 | Deployment, bundle activation | Deployment, version | A deployment that succeeds makes a version. `openseat rollback` activates an earlier one. |
 | App mode | Content type | Always stated in the project file. |
 | Process | Instance | One running process of a version. |
-| Publisher, viewer, administrator | The roles `publisher`, `viewer`, `admin` | |
-| Collaborator, owner, viewer of a content item | The space roles `collaborator`, `owner`, `viewer` | Set with `openseat access grant`. |
+| Publisher, viewer, administrator | The roles `publisher`, `viewer`, `admin` | Six roles are seeded and map as before. Connect's user API names an account `administrator` when it holds `admin`, `publisher` when it may create spaces, and `viewer` otherwise. |
+| Collaborator, owner, viewer of a content item | The space roles `collaborator`, `owner`, `viewer` | Set with `openseat access grant`. These too are seeded and map as before. |
 | Access: "Anyone - no login required", "All users - login required", "Specific users or groups" | Visibility `public`, `all_users`, `private` with rules | Set with `openseat access visibility` and `openseat access grant`. |
 | API key | Token | Created with `openseat tokens create`. A token has scopes and expires. For Connect's clients, a token of Connect's form (below). |
 | Environment variables (the "Vars" pane) | `[launch] env` for plain values, `openseat secrets set` for secrets | |

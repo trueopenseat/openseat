@@ -411,6 +411,13 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   A `token_file` needs a `sparse+` index, at most 16 registries may have
   one, and the registry's name in the project's `Cargo.toml` must be the
   name in `[[repositories.cargo_registries]]`.
+- Every access check reads the roles from the database, through a copy
+  each node keeps and refreshes within five seconds of a change. The
+  checks can give a group's members a server role, and bound what rules
+  give by a server role's reach or give a role in every space; nothing
+  sets a group's role, a reach or an every-space role yet, so with the
+  six roles of an upgrade every answer is the same. `GET /users/me`
+  lists the account's permissions.
 
 ### Dashboard: the Kubernetes views
 

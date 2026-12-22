@@ -15,24 +15,38 @@
 
 use crate::access::{self, SpaceAccess, Subject};
 use crate::db;
+use crate::permissions::{RoleSnapshot, RoleView};
 use openseat_store::model::Millis;
 use openseat_store::repo::Store;
 use openseat_types::Result;
 use openseat_types::api::integrations::ConnectionState;
 use openseat_types::api::sources::FollowStop;
+use openseat_types::permissions::Perm;
 use openseat_types::ports::{FollowGuard, FollowedSource, PortFuture};
 use std::sync::Arc;
 
 /// [`FollowGuard`] over the Hub's database.
 pub struct StoreFollowGuard<S> {
     store: Arc<S>,
+    roles: Option<RoleView>,
     /// `sources.follow_max_idle`, in milliseconds.
     max_idle: Millis,
 }
 
 impl<S: Store> StoreFollowGuard<S> {
     pub fn new(store: Arc<S>, max_idle: Millis) -> Self {
-        Self { store, max_idle }
+        Self {
+            store,
+            max_idle,
+            roles: None,
+        }
+    }
+
+    /// Decides by the snapshot of the roles of `roles`; without it, by the
+    /// seeded roles.
+    pub fn with_roles(mut self, roles: RoleView) -> Self {
+        self.roles = Some(roles);
+        self
     }
 
     async fn check(&self, source: &FollowedSource, now: Millis) -> Result<Option<FollowStop>> {
@@ -51,13 +65,16 @@ impl<S: Store> StoreFollowGuard<S> {
             .into_iter()
             .map(|g| g.id)
             .collect();
-        let subject = Subject {
-            user_id: user.id,
-            role: user.role,
-            groups,
+        // Roles that cannot be used are no verdict on the owner: the error
+        // is tried again, and the source is not given up.
+        let roles = match &self.roles {
+            Some(view) => view.snapshot()?,
+            None => RoleSnapshot::seeded(),
         };
+        let subject = Subject::new(user.id, user.role, groups, roles);
         let rules = store.list_access_rules(space.id).await.map_err(db)?;
-        if !access::may_deploy(&subject, &SpaceAccess::of(&space, &rules)) {
+        let held = access::space_permissions(&subject, &SpaceAccess::of(&space, &rules));
+        if !held.contains(Perm::SpaceDeploy) {
             return Ok(Some(FollowStop::OwnerLostAccess));
         }
         let connected = store
@@ -284,6 +301,34 @@ mod tests {
         assert_eq!(
             hub.store.last_sign_in(alice.id).await.unwrap(),
             Some(hub.now())
+        );
+    }
+
+    #[tokio::test]
+    async fn roles_that_cannot_be_used_are_an_error_to_try_again_not_a_reason_to_stop() {
+        use crate::permissions::{RoleView, RoleWatch};
+        let hub = hub().await;
+        let owner = hub.user("olga", ServerRole::Publisher).await;
+        let space = hub.space("report", &owner, Visibility::Private).await;
+        let github = integration();
+        hub.store.insert_integration(&github).await.unwrap();
+        let view = RoleView::new(Arc::new(RoleWatch::new(60_000, false)), hub.clock.clone());
+        let guard = StoreFollowGuard::new(Arc::new(hub.store.clone()), 90 * DAY).with_roles(view);
+        let source = FollowedSource {
+            space: space.id,
+            owner: owner.id,
+            integration: github.id,
+            repository: "acme/reports".into(),
+            git_ref: "main".into(),
+            path: ".".into(),
+        };
+        let err = guard
+            .owner_can_deploy(&source, 1_000 * DAY)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            openseat_types::ErrorCode::StorageDatabaseUnavailable
         );
     }
 }

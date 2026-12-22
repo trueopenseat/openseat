@@ -50,6 +50,7 @@ fn user() -> User {
         created_at: ts(),
         updated_at: ts(),
         one_time_password: None,
+        permissions: Vec::new(),
         number: Some(1),
     }
 }

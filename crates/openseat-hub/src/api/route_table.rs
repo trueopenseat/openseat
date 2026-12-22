@@ -111,8 +111,9 @@ macro_rules! row {
 
 /// The one route whose read shows an administrator more, and so gives the
 /// `admin` scope to an administrator with a fresh sign-in: the node of a
-/// pod. Kept from the old dashboard table (`ReadAsAdmin`) until AC4
-/// generalises the fresh sign-in (§3).
+/// pod. Kept from the old dashboard table (`ReadAsAdmin`) as a list of one:
+/// whether the admin scope is given is decided by the power beyond a
+/// fresh sign-in's (§3), not by the seeded `admin` role.
 pub const READ_AS_ADMIN: [Route; 1] = [types::instances::LIST];
 
 /// Every route of the API, with its row.
@@ -791,18 +792,41 @@ mod tests {
     const NOT_A_CHECK: &[(&str, &str)] = &[
         ("spaces.rs", "viewer == space.owner_id"),
         ("spaces.rs", "o != space.owner_id"),
-        ("spaces.rs", "access::may_administer(&subject)"),
-        ("spaces.rs", "!access::may_deploy(&subject, &access)"),
-        ("mod.rs", "rules::may_administer(&p.subject())"),
         ("reviews.rs", "caller.user_id() == space.owner_id"),
-        (
-            "reviews.rs",
-            "if !rules::may_administer(&caller.p.subject())",
-        ),
-        ("reviews.rs", "if !rules::may_administer(&person.subject())"),
-        ("reviews.rs", "if rules::may_administer(&subject)"),
-        ("reviews.rs", "rules::may_manage_access(&plain, &access)"),
-        ("reviews.rs", "rules::may_deploy(&plain, &access)"),
+        // The cache answers whether the account may open the space, by the
+        // evaluation; the page only asks.
+        ("web/consent.rs", "user_may_open("),
+        // A controller is named by a rule whose role holds `space.deploy`;
+        // the owner is the entry `owner`, not one of the others.
+        ("web/consent.rs", "if id == space.owner_id"),
+        // Counts the accounts that hold `admin`, asked of the evaluation.
+        ("web/consent.rs", "user_holds_admin("),
+        // Whether the make-a-token form offers the `admin` scope, asked of
+        // the evaluation.
+        ("web/tokens.rs", "access::holds_admin("),
+        // The `role=collaborator` filter of the list: `role` is the
+        // query's, not an account's.
+        ("spaces.rs", "query.role =="),
+        // The words of the stored server roles as the API names them.
+        ("users.rs", "StoredRole::Admin => ServerRole::Admin"),
+        ("users.rs", "ServerRole::Admin => Ok(StoredRole::Admin)"),
+        // A change of an account or a group is made by an account that holds
+        // `admin` now; reviews ask the evaluation when they carry it out
+        // (the review's own rule for a person's sign-in).
+        ("mod.rs", "rules::holds_admin(&p.subject())"),
+        // These two are access checks, kept by hand: changes of accounts,
+        // groups, integrations and backends are admin-only until AC5.
+        ("reviews.rs", "rules::holds_admin(&caller.p.subject())"),
+        ("reviews.rs", "rules::holds_admin(&person.subject())"),
+        // The name of a server role in the words of a review's change.
+        ("reviews.rs", "ServerRole::Admin => \"administrator\""),
+        // Fixtures of tests that make an administrator.
+        ("reviews.rs", "role: ServerRole::Admin,"),
+        // A rule's role compared with the earlier one of the same principal.
+        ("reviews.rs", "was.role != rule.role"),
+        // The `role` of a loss of the status reads (a stage of the node),
+        // not an account's.
+        ("status_reads.rs", "loss.role == role"),
     ];
 
     /// The files that may name the old checks: the table, its decision, the
@@ -829,6 +853,12 @@ mod tests {
         "caller.p.allows(",
         ".allows(Needed::",
         "may_administer",
+        "may_open",
+        "space_role",
+        "ServerRole::Admin",
+        ".role ==",
+        ".role !=",
+        "holds_admin",
         "may_deploy",
         "may_manage_access",
         "may_change_settings",
@@ -858,9 +888,12 @@ mod tests {
 
     #[test]
     fn no_file_of_the_api_but_the_table_checks_by_hand() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // The pages of the dashboard are read as the API is: they decide
+        // by the evaluation, not by a role's name.
+        let dir = root.clone();
         let mut files = Vec::new();
-        let mut dirs = vec![dir.clone()];
+        let mut dirs = vec![root.join("api"), root.join("web")];
         while let Some(at) = dirs.pop() {
             for entry in std::fs::read_dir(&at).unwrap() {
                 let path = entry.unwrap().path();
@@ -876,7 +909,9 @@ mod tests {
         assert!(files.len() > 40, "the files of the API were not found");
         let mut found = Vec::new();
         for path in files {
+            // Files of the API by their name there, the pages as `web/..`.
             let file = path.strip_prefix(&dir).unwrap().display().to_string();
+            let file = file.strip_prefix("api/").unwrap_or(&file).to_owned();
             if MAY_NAME_THEM.contains(&file.as_str()) {
                 continue;
             }

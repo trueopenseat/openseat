@@ -278,6 +278,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .bound_session(found.session_id)
             .await?
             .ok_or_else(invalid_credentials)?;
+        let roles = self.roles()?;
         Ok(Principal {
             role: found.user.role,
             user: found.user,
@@ -294,6 +295,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 replaced_at: found.replaced_at,
             }),
             source_addr,
+            roles,
         })
     }
 

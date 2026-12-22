@@ -17,6 +17,7 @@ use openseat_store::repo::{AccessRepo, DeploymentRepo, SpaceRepo};
 use openseat_types::api::deployments::DeploymentLogEvent;
 use openseat_types::api::encode_segment;
 use openseat_types::id::SpaceId;
+use openseat_types::permissions::Perm;
 use std::sync::Arc;
 
 pub const PAGE_ROUTE: &str = "/auth/spaces/{id}";
@@ -107,10 +108,11 @@ async fn render(app: &App, ctx: &Ctx, headers: &HeaderMap, id: &str) -> Response
     };
     let subject = p.subject();
     let access = SpaceAccess::of(&space, &stored);
-    if !rules::may_open(rules::Who::User(&subject), &access) {
+    let held = rules::space_permissions(&subject, &access);
+    if !held.contains(Perm::SpaceOpen) {
         return not_found(app, ctx);
     }
-    let collaborator = rules::may_deploy(&subject, &access);
+    let collaborator = held.contains(Perm::SpaceDeploy);
     let address = app.deployer.primary_url(&space).await.unwrap_or_default();
     let mut body = String::from("<dl>");
     body.push_str(&format!(

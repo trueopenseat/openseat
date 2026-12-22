@@ -19,6 +19,7 @@ pub mod oidc;
 #[cfg(any(test, feature = "testing"))]
 pub mod oracle;
 pub mod pam;
+pub mod permissions;
 pub mod proof;
 pub mod provider;
 pub mod recipients;
@@ -48,6 +49,7 @@ mod tests;
 use crate::access::Subject;
 use crate::cache::{AccessCache, Decider, StoreSource, TokenLookup};
 use crate::local::{HashParams, Hasher};
+use crate::permissions::{RoleSnapshot, RoleWatch};
 use crate::provider::{External, ProviderSetup};
 use openseat_secrets::Sealer;
 use openseat_store::model::{Group, Millis, ServerRole, User};
@@ -57,7 +59,7 @@ use openseat_types::api::meta::Addressing;
 use openseat_types::api::tokens::{Needed, TokenForm, TokenScope, is_connect_token_shape};
 use openseat_types::config::LocalSignIn;
 use openseat_types::event::{Event, EventSink};
-use openseat_types::id::{SessionId, SpaceName, TokenId};
+use openseat_types::id::{SessionId, SpaceName, TokenId, UserId};
 use openseat_types::ports::{AccessDecider, Signer};
 use openseat_types::{Error, ErrorCode, Result};
 use std::net::IpAddr;
@@ -239,6 +241,9 @@ pub struct Principal {
     pub dashboard: Option<DashboardSession>,
     /// The address the request came from, for the event log.
     pub source_addr: Option<IpAddr>,
+    /// The snapshot of the roles the request started with: every check of
+    /// the request evaluates from it.
+    pub roles: Arc<RoleSnapshot>,
 }
 
 /// The session a dashboard token is bound to.
@@ -335,11 +340,12 @@ impl Principal {
 
     /// The user as the access rules see it.
     pub fn subject(&self) -> Subject {
-        Subject {
-            user_id: self.user.id,
-            role: self.role,
-            groups: self.groups.iter().map(|g| g.id).collect(),
-        }
+        Subject::new(
+            self.user.id,
+            self.role,
+            self.groups.iter().map(|g| g.id).collect(),
+            Arc::clone(&self.roles),
+        )
     }
 
     /// Whether the credential's scopes cover a request that needs `needed`
@@ -429,6 +435,8 @@ pub(crate) struct Inner<S> {
     pub(crate) evictions: device::Evictions,
     /// The provider of host accounts, if one is configured.
     pub(crate) pam: Option<pam::Host>,
+    /// The snapshot of the roles every check evaluates from.
+    pub(crate) roles: Arc<RoleWatch>,
 }
 
 /// Everything about sign-in and access, over one store.
@@ -456,6 +464,10 @@ impl<S: Store + Clone + 'static> Auth<S> {
     ) -> Result<Self> {
         let hasher = Hasher::new(config.hash);
         let dummy_hash = hasher.hash(&random_value()?)?;
+        let roles = Arc::new(RoleWatch::new(
+            i64::try_from(config.max_stale.max(config.cache_ttl).as_millis()).unwrap_or(i64::MAX),
+            false,
+        ));
         let cache = AccessCache::new(
             StoreSource(store.clone()),
             Arc::clone(&clock),
@@ -465,7 +477,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         )
         .with_fetch_cap(config.fetch_timeout)
         .with_session_max(config.session_max)
-        .with_host_wide_sessions(config.space_origins.host_wide_sessions());
+        .with_host_wide_sessions(config.space_origins.host_wide_sessions())
+        .with_roles(Arc::clone(&roles));
         let pam = pam::Host::build(config.providers.iter().map(|s| &s.config));
         let providers = External::build(
             std::mem::take(&mut config.providers),
@@ -490,6 +503,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 refusal_events: limit::EventCap::default(),
                 evictions: device::Evictions::default(),
                 pam,
+                roles,
                 config,
             }),
         })
@@ -498,6 +512,182 @@ impl<S: Store + Clone + 'static> Auth<S> {
     /// The view of access the proxy uses.
     pub fn decider(&self) -> Arc<dyn AccessDecider> {
         Arc::new(Decider::new(self.clone()))
+    }
+
+    /// The snapshot of the roles to decide by. Fails with
+    /// `storage.database_unavailable` when the database has not answered
+    /// for `access.max_stale` and what was read last is too old to use.
+    pub fn roles(&self) -> Result<Arc<RoleSnapshot>> {
+        self.inner
+            .roles
+            .current(self.now())
+            .ok_or_else(permissions::roles_unavailable)
+    }
+
+    /// Whether the account holds `admin`, directly or through a group:
+    /// what a token's `admin` scope asks of its owner. The groups are read
+    /// only when the snapshot lets a group give `admin`.
+    pub async fn user_holds_admin(&self, user: &User) -> Result<bool> {
+        if user.disabled {
+            return Ok(false);
+        }
+        if user.role == ServerRole::Admin {
+            return Ok(true);
+        }
+        let roles = self.roles()?;
+        if !roles.admin_by_group() {
+            return Ok(false);
+        }
+        let groups = self
+            .inner
+            .store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        Ok(access::holds_admin(&Subject::new(
+            user.id, user.role, groups, roles,
+        )))
+    }
+
+    /// Whether the enabled account `user` holds the server permission
+    /// `perm` now, by its own role or through a group. `Ok(false)` for an
+    /// account that is gone or disabled. An error when the database or the
+    /// roles cannot be read.
+    pub async fn user_holds_server_permission(
+        &self,
+        user: UserId,
+        perm: openseat_types::permissions::Perm,
+    ) -> Result<bool> {
+        let Some(user) = self.inner.store.user(user).await.map_err(db)? else {
+            return Ok(false);
+        };
+        if user.disabled {
+            return Ok(false);
+        }
+        let roles = self.roles()?;
+        let groups = self
+            .inner
+            .store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        let subject = Subject::new(user.id, user.role, groups, roles);
+        Ok(access::server_permissions(&subject).contains(perm))
+    }
+
+    /// What the enabled account `user` holds now, for work done for an
+    /// account that is not at hand, as a rebuild is: its server permissions,
+    /// and, when `space` is named, what it holds in that space. The account
+    /// is read once, with its groups, and the space with its rules once.
+    ///
+    /// This is the account's own power: it ignores the scope of any token
+    /// and the fresh sign-in of the dashboard, and the callers apply the
+    /// scope themselves. `None` when the account is gone or disabled. The
+    /// space part is `None` when the space is gone.
+    pub async fn user_permissions_now(
+        &self,
+        user: UserId,
+        space: Option<openseat_types::id::SpaceId>,
+    ) -> Result<
+        Option<(
+            openseat_types::permissions::PermSet,
+            Option<openseat_types::permissions::PermSet>,
+        )>,
+    > {
+        let store = &self.inner.store;
+        let Some(user) = store.user(user).await.map_err(db)?.filter(|u| !u.disabled) else {
+            return Ok(None);
+        };
+        let groups = store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        let subject = Subject::new(user.id, user.role, groups, self.roles()?);
+        let server = access::server_permissions(&subject);
+        let in_space = match space {
+            None => None,
+            Some(id) => match store.space(id).await.map_err(db)? {
+                None => None,
+                Some(space) => {
+                    let rules = store.list_access_rules(space.id).await.map_err(db)?;
+                    Some(access::space_permissions(
+                        &subject,
+                        &access::SpaceAccess::of(&space, &rules),
+                    ))
+                }
+            },
+        };
+        Ok(Some((server, in_space)))
+    }
+
+    /// The watch the snapshot is held in, for the parts of the Hub that
+    /// decide off a request (the mail lists and following).
+    pub fn role_view(&self) -> permissions::RoleView {
+        permissions::RoleView::new(Arc::clone(&self.inner.roles), Arc::clone(&self.inner.clock))
+    }
+
+    /// Reads the roles from the database and swaps the snapshot. Drops the
+    /// cached accounts and groups. Answers the access revision now held.
+    pub async fn load_roles(&self) -> Result<i64> {
+        let revision = self
+            .inner
+            .roles
+            .load(&self.inner.store, self.now())
+            .await
+            .map_err(db)?;
+        self.inner.cache.invalidate_groups();
+        Ok(revision)
+    }
+
+    /// Call it after a write of a role or a group's role committed, with
+    /// the access revision the write answered: it loads the roles when the
+    /// snapshot held is older.
+    pub async fn roles_changed(&self, access_revision: i64) -> Result<()> {
+        if self.inner.roles.held().revision() < access_revision {
+            self.load_roles().await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the access revision every `every`, for ever, and loads the
+    /// roles when it changed, as a change made on another member is seen.
+    /// Spawn it once.
+    pub fn watch_roles(
+        &self,
+        every: Duration,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let auth = self.clone();
+        async move {
+            let mut ticker = tokio::time::interval(every);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let was_failing = auth.inner.roles.failing();
+                let swapped = auth.inner.roles.poll(&auth.inner.store, auth.now()).await;
+                if swapped {
+                    auth.inner.cache.invalidate_groups();
+                }
+                match (was_failing, auth.inner.roles.failing()) {
+                    (false, true) => tracing::warn!(
+                        "roles.poll_failed: the Hub cannot read the access revision. The roles \
+                         it read last are used until access.max_stale."
+                    ),
+                    (true, false) => tracing::info!(
+                        "roles.poll_resumed: the Hub reads the access revision again."
+                    ),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// The access cache, for the API to invalidate after a change it made
@@ -546,6 +736,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .list_groups_of_user(user.id)
             .await
             .map_err(db)?;
+        let roles = self.roles()?;
         Ok(Principal {
             role: user.role,
             user,
@@ -558,6 +749,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             session_started_at: Some(session.created_at),
             dashboard: None,
             source_addr,
+            roles,
         })
     }
 
@@ -621,6 +813,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
     fn principal_of(&self, found: TokenLookup, source_addr: Option<IpAddr>) -> Result<Principal> {
         match found {
             TokenLookup::Found(found) => Ok(Principal {
+                roles: self.roles()?,
                 role: found.user.role,
                 user: found.user,
                 groups: found.groups,

@@ -4744,8 +4744,9 @@ const K1: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a61";
 
 #[tokio::test]
 async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {
-    use crate::access::{SpaceAccess, Who, may_create_space, may_open};
+    use crate::access::{SpaceAccess, server_permissions, space_permissions};
     use openseat_store::testing_roles::{self, KeyAt};
+    use openseat_types::permissions::Perm;
     let hub = hub().await;
     let carol = hub.user("carol", ServerRole::Publisher).await;
     let mine = hub.space("mine", &carol, Visibility::Private).await;
@@ -4783,12 +4784,12 @@ async fn an_account_with_an_unknown_role_signs_in_and_holds_nothing() {
     let err = crate::admin::require_admin(&principal).unwrap_err();
     assert_eq!(err.code, ErrorCode::AuthForbidden);
     let subject = principal.subject();
-    assert!(!may_create_space(&subject));
+    assert!(!server_permissions(&subject).contains(Perm::ServerSpacesCreate));
     let no_rules = [];
     for (space, opens) in [(&mine, false), (&open, false), (&shown, true)] {
         let access = SpaceAccess::of(space, &no_rules);
         assert_eq!(
-            may_open(Who::User(&subject), &access),
+            space_permissions(&subject, &access).contains(Perm::SpaceOpen),
             opens,
             "{}",
             space.name
@@ -4893,5 +4894,213 @@ async fn set_access_refuses_a_role_this_release_does_not_know_before_it_writes_a
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_applies_here_at_once_and_on_another_member_within_five_seconds() {
+    use crate::permissions::ROLE_POLL;
+    use openseat_store::model::RolePerms;
+    use openseat_store::repo::RoleRepo;
+    use openseat_types::permissions::{Perm, RoleKind};
+
+    let first = hub().await;
+    let second = first.second_member().await;
+    let watching = tokio::spawn(second.auth.watch_roles(ROLE_POLL));
+    for round in 0..10 {
+        let adding = round % 2 == 0;
+        let mut row = first
+            .store
+            .role(RoleKind::Space, "viewer")
+            .await
+            .unwrap()
+            .unwrap();
+        let RolePerms::Set(set) = row.permissions else {
+            panic!("the viewer role holds a set");
+        };
+        row.permissions = RolePerms::Set(if adding {
+            set.with(Perm::SpaceLogsRead)
+        } else {
+            set.without(Perm::SpaceLogsRead)
+        });
+        let written = first.store.update_role(&row).await.unwrap();
+        first
+            .auth
+            .roles_changed(written.access_revision)
+            .await
+            .unwrap();
+        let held = |h: &Hub| {
+            h.auth
+                .roles()
+                .unwrap()
+                .space("viewer")
+                .unwrap()
+                .perms
+                .contains(Perm::SpaceLogsRead)
+        };
+        assert_eq!(held(&first), adding, "round {round}: here, at once");
+        let mut waited = 0;
+        while held(&second) != adding {
+            assert!(
+                waited < 50,
+                "round {round}: the other member did not follow"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            waited += 1;
+        }
+    }
+    watching.abort();
+}
+
+/// A source of roles that never answers, for the staleness of the snapshot.
+struct DownRoles;
+
+impl crate::permissions::RoleSource for DownRoles {
+    fn access_revision(
+        &self,
+    ) -> crate::permissions::BoxFuture<'_, openseat_store::repo::StoreResult<i64>> {
+        Box::pin(async {
+            Err(openseat_store::repo::StoreError::Unavailable(
+                "down".to_owned(),
+            ))
+        })
+    }
+
+    fn roles(
+        &self,
+    ) -> crate::permissions::BoxFuture<
+        '_,
+        openseat_store::repo::StoreResult<(
+            Vec<openseat_store::model::RoleRow>,
+            Vec<(openseat_types::id::GroupId, String)>,
+        )>,
+    > {
+        Box::pin(async {
+            Err(openseat_store::repo::StoreError::Unavailable(
+                "down".to_owned(),
+            ))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_groups_server_role_reaches_its_members_and_leaves_with_them() {
+    use openseat_store::repo::{GroupRepo, RoleRepo};
+    use openseat_types::permissions::Perm;
+
+    let hub = hub().await;
+    let vwr = hub.user("vwr", ServerRole::Viewer).await;
+    let publishers = hub.group("publishers", &[&vwr]).await;
+    let written = hub
+        .store
+        .set_group_server_role(
+            publishers.id,
+            publishers.revision,
+            Some(("publisher", 1)),
+            hub.now(),
+        )
+        .await
+        .unwrap();
+    hub.auth
+        .roles_changed(written.access_revision)
+        .await
+        .unwrap();
+    let held = hub.principal(&vwr).await;
+    assert!(crate::access::server_permissions(&held.subject()).contains(Perm::ServerSpacesCreate));
+
+    hub.store
+        .remove_group_member(publishers.id, vwr.id)
+        .await
+        .unwrap();
+    hub.auth.cache().invalidate_groups();
+    let left = hub.principal(&vwr).await;
+    assert!(!crate::access::server_permissions(&left.subject()).contains(Perm::ServerSpacesCreate));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_proxy_opens_a_private_space_by_an_every_space_role() {
+    use crate::permissions::tests::{K3, row};
+    use openseat_store::repo::RoleRepo;
+    use openseat_types::permissions::{PermSet, RoleKind};
+
+    let hub = hub().await;
+    let owner = hub.user("pub-owner", ServerRole::Publisher).await;
+    let vwr = hub.user("vwr", ServerRole::Viewer).await;
+    let sales = hub.space("sales", &owner, Visibility::Private).await;
+    let public = hub.space("open", &owner, Visibility::Public).await;
+    let signed_in = hub.sign_in("vwr").await;
+    // A content session is issued for one address, and only to an account
+    // that may open it: the rule that lets `vwr` in is taken off again.
+    hub.grant(&sales, RulePrincipal::User(vwr.id), SpaceRole::Viewer)
+        .await;
+    let session = hub.content_session(&signed_in, &sales).await;
+    let public_session = hub.content_session(&signed_in, &public).await;
+    hub.store
+        .delete_access_rule(sales.id, RulePrincipal::User(vwr.id))
+        .await
+        .unwrap();
+    let cache = hub.auth.cache();
+    cache.invalidate(sales.id);
+    let viewer = cache.session(&session).await.unwrap();
+    let public_viewer = cache.session(&public_session).await.unwrap();
+    let at_sales = hub.at(&sales).await;
+    let at_public = hub.at(&public).await;
+
+    let auditor = row(
+        RoleKind::Server,
+        K3,
+        "auditor",
+        PermSet::EMPTY,
+        Some("viewer"),
+        Some("viewer"),
+    );
+    let written = hub.store.insert_role(&auditor).await.unwrap();
+    let auditors = hub.group("auditors", &[&vwr]).await;
+    // Without the role the group holds, a private space stays shut.
+    hub.auth
+        .roles_changed(written.access_revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        cache.may_open(Visitor::Viewer(&viewer), at_sales).await,
+        AccessDecision::Deny
+    );
+    let written = hub
+        .store
+        .set_group_server_role(
+            auditors.id,
+            auditors.revision,
+            Some((K3, written.revision)),
+            hub.now(),
+        )
+        .await
+        .unwrap();
+    hub.auth
+        .roles_changed(written.access_revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        cache.may_open(Visitor::Viewer(&viewer), at_sales).await,
+        AccessDecision::Allow
+    );
+
+    // The roles cannot be read for longer than `access.max_stale`: what
+    // needs authorisation is unavailable, and a public space is served.
+    assert!(!hub.auth.inner.roles.poll(&DownRoles, hub.now()).await);
+    hub.clock.advance(MAX_STALE + 1);
+    assert!(!hub.auth.inner.roles.poll(&DownRoles, hub.now()).await);
+    assert_eq!(
+        cache.may_open(Visitor::Viewer(&viewer), at_sales).await,
+        AccessDecision::Unavailable
+    );
+    assert_eq!(
+        cache
+            .may_open(Visitor::Viewer(&public_viewer), at_public)
+            .await,
+        AccessDecision::Allow
+    );
+    assert_eq!(
+        hub.auth.roles().unwrap_err().code,
+        ErrorCode::StorageDatabaseUnavailable
     );
 }

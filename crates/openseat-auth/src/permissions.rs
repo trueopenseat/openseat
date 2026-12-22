@@ -1,0 +1,1186 @@
+//! The evaluation of the roles design, section 3, over a snapshot of the
+//! roles, and the watch that keeps a node's snapshot up to date (section 7).
+//!
+//! The evaluation is pure: it takes the snapshot, the account's roles and
+//! groups, and the space's rules. Nothing here reads the database except
+//! [`RoleWatch`], which reads through a [`RoleSource`].
+
+use crate::access::SpaceAccess;
+use openseat_store::model::{
+    AccessRule, Millis, Principal as RulePrincipal, RoleRow, ServerRole, SpaceRole,
+    note_unknown_role,
+};
+use openseat_store::repo::{RoleRepo, Store, StoreError, StoreResult};
+use openseat_types::id::{GroupId, UserId};
+use openseat_types::permissions::{Kind, Perm, PermSet, Reach, RoleKind, SEEDED};
+use openseat_types::project::Visibility;
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, LazyLock, RwLock};
+use std::time::Duration;
+
+/// How often each node reads the access revision (section 7).
+pub const ROLE_POLL: Duration = Duration::from_secs(2);
+
+/// The three permissions every enabled account holds.
+const ACCOUNT: PermSet = PermSet::of(&[Perm::AccountRead, Perm::AccountEdit, Perm::AccountTokens]);
+
+/// A server role in a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerRoleEntry {
+    pub key: String,
+    pub name: String,
+    /// Server permissions only.
+    pub perms: PermSet,
+    /// The space permissions the role may use: resolved from `reach_key`.
+    pub reach: PermSet,
+    /// The space permissions the role gives in every space: resolved from
+    /// `every_space_key`.
+    pub every_space: PermSet,
+    /// `*`, or the key of a space role.
+    pub reach_key: String,
+    pub every_space_key: Option<String>,
+    pub locked: bool,
+    pub seeded: bool,
+    pub revision: i64,
+}
+
+/// A space role in a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpaceRoleEntry {
+    pub key: String,
+    pub name: String,
+    pub perms: PermSet,
+    pub locked: bool,
+    pub seeded: bool,
+    pub revision: i64,
+}
+
+/// A role as the snapshot is built from it, whether it came from a row or
+/// from the seeded list.
+struct RoleData {
+    kind: RoleKind,
+    key: String,
+    name: String,
+    perms: PermSet,
+    reach: Option<String>,
+    every_space: Option<String>,
+    locked: bool,
+    seeded: bool,
+    revision: i64,
+}
+
+/// Every role, every group's server role and the access revision, as one
+/// value that is swapped whole. A request keeps the snapshot it started
+/// with. This is the `Catalogue` of the design, named so that it is not
+/// taken for the permission catalogue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleSnapshot {
+    revision: i64,
+    server: BTreeMap<String, ServerRoleEntry>,
+    space: BTreeMap<String, SpaceRoleEntry>,
+    groups: BTreeMap<GroupId, String>,
+    admin_by_group: bool,
+}
+
+static SEEDED_SNAPSHOT: LazyLock<Arc<RoleSnapshot>> = LazyLock::new(|| {
+    let data = SEEDED.iter().map(|role| RoleData {
+        kind: role.kind,
+        key: role.key.to_owned(),
+        name: role.key.to_owned(),
+        perms: role.perms,
+        reach: role.reach.map(|r| match r {
+            Reach::All => "*".to_owned(),
+            Reach::Role(key) => key.to_owned(),
+        }),
+        every_space: role.every_space.map(str::to_owned),
+        locked: role.locked,
+        seeded: true,
+        revision: 1,
+    });
+    Arc::new(RoleSnapshot::build(data, BTreeMap::new(), 1, false))
+});
+
+impl RoleSnapshot {
+    /// The six seeded roles, revision 1, no group role. One shared value.
+    pub fn seeded() -> Arc<RoleSnapshot> {
+        Arc::clone(&SEEDED_SNAPSHOT)
+    }
+
+    /// The snapshot of the rows the store holds. A `RolePerms::All` is the
+    /// whole set of the role's kind. A reach or every-space key that names
+    /// no space role gives the empty set and is noted.
+    pub fn from_rows(
+        rows: &[RoleRow],
+        group_roles: &[(GroupId, String)],
+        revision: i64,
+        admin_by_group: bool,
+    ) -> RoleSnapshot {
+        let data = rows.iter().map(|row| RoleData {
+            kind: row.kind,
+            key: row.key.clone(),
+            name: row.name.clone(),
+            perms: row.permissions.set(row.kind),
+            reach: row.reach.clone(),
+            every_space: row.every_space.clone(),
+            locked: row.locked,
+            seeded: row.seeded,
+            revision: row.revision,
+        });
+        let groups = group_roles.iter().cloned().collect();
+        RoleSnapshot::build(data, groups, revision, admin_by_group)
+    }
+
+    fn build(
+        data: impl Iterator<Item = RoleData>,
+        groups: BTreeMap<GroupId, String>,
+        revision: i64,
+        admin_by_group: bool,
+    ) -> RoleSnapshot {
+        let data: Vec<RoleData> = data.collect();
+        let mut space = BTreeMap::new();
+        for role in data.iter().filter(|r| r.kind == RoleKind::Space) {
+            space.insert(
+                role.key.clone(),
+                SpaceRoleEntry {
+                    key: role.key.clone(),
+                    name: role.name.clone(),
+                    perms: role.perms,
+                    locked: role.locked,
+                    seeded: role.seeded,
+                    revision: role.revision,
+                },
+            );
+        }
+        let resolve = |key: &str| -> PermSet {
+            match space.get(key) {
+                Some(entry) => entry.perms,
+                None => {
+                    note_unknown_role("space", key);
+                    PermSet::EMPTY
+                }
+            }
+        };
+        let mut server = BTreeMap::new();
+        for role in data.iter().filter(|r| r.kind == RoleKind::Server) {
+            let reach_key = role.reach.clone().unwrap_or_default();
+            let reach = match reach_key.as_str() {
+                "*" => PermSet::kind(Kind::Space),
+                "" => PermSet::EMPTY,
+                key => resolve(key),
+            };
+            let every_space = role.every_space.as_deref().map_or(PermSet::EMPTY, &resolve);
+            server.insert(
+                role.key.clone(),
+                ServerRoleEntry {
+                    key: role.key.clone(),
+                    name: role.name.clone(),
+                    perms: role.perms.intersection(PermSet::kind(Kind::Server)),
+                    reach,
+                    every_space,
+                    reach_key,
+                    every_space_key: role.every_space.clone(),
+                    locked: role.locked,
+                    seeded: role.seeded,
+                    revision: role.revision,
+                },
+            );
+        }
+        RoleSnapshot {
+            revision,
+            server,
+            space,
+            groups,
+            admin_by_group,
+        }
+    }
+
+    /// The access revision the snapshot was read at.
+    pub fn revision(&self) -> i64 {
+        self.revision
+    }
+
+    pub fn server(&self, key: &str) -> Option<&ServerRoleEntry> {
+        self.server.get(key)
+    }
+
+    pub fn space(&self, key: &str) -> Option<&SpaceRoleEntry> {
+        self.space.get(key)
+    }
+
+    pub fn server_by_name(&self, name: &str) -> Option<&ServerRoleEntry> {
+        self.server.values().find(|entry| entry.name == name)
+    }
+
+    pub fn space_by_name(&self, name: &str) -> Option<&SpaceRoleEntry> {
+        self.space.values().find(|entry| entry.name == name)
+    }
+
+    /// Whether a group's `admin` role counts (`auth.groups_may_hold_admin`).
+    pub fn admin_by_group(&self) -> bool {
+        self.admin_by_group
+    }
+
+    /// The server roles, by name.
+    pub fn server_roles(&self) -> impl Iterator<Item = &ServerRoleEntry> {
+        let mut all: Vec<&ServerRoleEntry> = self.server.values().collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all.into_iter()
+    }
+
+    /// The space roles, by name.
+    pub fn space_roles(&self) -> impl Iterator<Item = &SpaceRoleEntry> {
+        let mut all: Vec<&SpaceRoleEntry> = self.space.values().collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all.into_iter()
+    }
+
+    /// The server role a group holds, if it holds one and the snapshot has
+    /// the role.
+    pub fn group_role(&self, group: GroupId) -> Option<&ServerRoleEntry> {
+        self.groups.get(&group).and_then(|key| self.server.get(key))
+    }
+
+    /// Steps 1 to 4 of section 3. A group whose role is `admin` counts only
+    /// when the snapshot allows it (fail closed). The account permissions
+    /// are always held.
+    pub fn power(&self, role: ServerRole, groups: &[GroupId]) -> Power {
+        let direct = server_key(role).and_then(|key| self.server.get(key));
+        let by_group = groups
+            .iter()
+            .filter_map(|group| self.group_role(*group))
+            .filter(|entry| self.admin_by_group || !is_admin(entry));
+        let mut power = Power {
+            server: ACCOUNT,
+            ..Power::default()
+        };
+        for entry in direct.into_iter().chain(by_group) {
+            power.server = power.server | entry.perms;
+            power.reach = power.reach | entry.reach;
+            power.every_space = power.every_space | entry.every_space;
+            power.admin |= is_admin(entry);
+        }
+        power
+    }
+
+    /// Step 5 of section 3: what the account is granted in the space, by
+    /// ownership, by the rules that name it or one of its groups, and by
+    /// visibility. Not yet bounded by reach.
+    pub(crate) fn granted(
+        &self,
+        user: UserId,
+        groups: &[GroupId],
+        space: &SpaceAccess<'_>,
+    ) -> PermSet {
+        let mut granted = self.granted_without_visibility(user, groups, space);
+        if matches!(space.visibility, Visibility::AllUsers | Visibility::Public) {
+            granted = granted | self.space_set("viewer");
+        }
+        granted
+    }
+
+    /// As [`RoleSnapshot::granted`], without what visibility gives: for
+    /// `my_role`, which is absent when visibility alone gives access.
+    pub(crate) fn granted_without_visibility(
+        &self,
+        user: UserId,
+        groups: &[GroupId],
+        space: &SpaceAccess<'_>,
+    ) -> PermSet {
+        let mut granted = self.granted_by_name(user, groups, space);
+        if space.owner_id == user {
+            granted = granted | self.space_set("owner");
+        }
+        granted
+    }
+
+    /// What the rules of the space give the account by name, directly or
+    /// through a group: no ownership and no visibility. For the mail lists
+    /// and for `named_permissions`.
+    pub(crate) fn granted_by_name(
+        &self,
+        user: UserId,
+        groups: &[GroupId],
+        space: &SpaceAccess<'_>,
+    ) -> PermSet {
+        self.rules_set(user, groups, space.rules)
+    }
+
+    /// The sets of the rules that name `user` or one of `groups`.
+    pub(crate) fn rules_set(
+        &self,
+        user: UserId,
+        groups: &[GroupId],
+        rules: &[AccessRule],
+    ) -> PermSet {
+        rules
+            .iter()
+            .filter(|rule| match rule.principal {
+                RulePrincipal::User(id) => id == user,
+                RulePrincipal::Group(id) => groups.contains(&id),
+            })
+            .fold(PermSet::EMPTY, |all, rule| {
+                all | space_key(rule.role).map_or(PermSet::EMPTY, |key| self.space_set(key))
+            })
+    }
+
+    /// What the roles give a rule that names `role`: its set in this snapshot.
+    pub fn set_of_rule_role(&self, role: SpaceRole) -> PermSet {
+        space_key(role).map_or(PermSet::EMPTY, |key| self.space_set(key))
+    }
+
+    /// The set of a space role by key; empty for a key in no row.
+    fn space_set(&self, key: &str) -> PermSet {
+        self.space.get(key).map_or(PermSet::EMPTY, |e| e.perms)
+    }
+}
+
+fn is_admin(entry: &ServerRoleEntry) -> bool {
+    entry.seeded && entry.key == "admin"
+}
+
+/// What an account may use, by its server roles (steps 2 to 4 of section 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Power {
+    pub server: PermSet,
+    pub reach: PermSet,
+    pub every_space: PermSet,
+    /// Whether the account holds `admin`.
+    pub admin: bool,
+}
+
+impl Power {
+    /// Step 6 of section 3, with what a visitor holds: `(granted ∩ reach) ∪
+    /// every-space`.
+    pub fn in_space(&self, granted: PermSet, space: &SpaceAccess<'_>) -> PermSet {
+        (granted & self.reach) | self.every_space | visitor_permissions(space)
+    }
+
+    /// The power without a fresh sign-in, for the dashboard's token
+    /// (section 3, the generalised DB-25 (3)): of the server permissions,
+    /// only `server.spaces.create` and the account's; no every-space role;
+    /// not an administrator. Reach stays.
+    pub fn limited(&self) -> Power {
+        Power {
+            server: self.server & (ACCOUNT | PermSet::of(&[Perm::ServerSpacesCreate])),
+            reach: self.reach,
+            every_space: PermSet::EMPTY,
+            admin: false,
+        }
+    }
+
+    /// Whether the account holds more than its limited power: what asks for
+    /// a fresh sign-in on the dashboard.
+    pub fn beyond_limited(&self) -> bool {
+        *self != self.limited()
+    }
+}
+
+/// What somebody who is not signed in holds in the space.
+pub fn visitor_permissions(space: &SpaceAccess<'_>) -> PermSet {
+    if space.visibility == Visibility::Public {
+        PermSet::of(&[Perm::SpaceOpen])
+    } else {
+        PermSet::EMPTY
+    }
+}
+
+/// The key a stored server role is looked up by. One of the two places
+/// that turn a store role into a key.
+fn server_key(role: ServerRole) -> Option<&'static str> {
+    role.as_stored()
+}
+
+/// The key a stored space role is looked up by.
+fn space_key(role: SpaceRole) -> Option<&'static str> {
+    role.as_stored()
+}
+
+/// A boxed future, as the source of roles answers.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// What a [`RoleWatch`] reads. The store provides it; a test can put a
+/// source in front that fails on demand.
+pub trait RoleSource: Send + Sync {
+    fn access_revision(&self) -> BoxFuture<'_, StoreResult<i64>>;
+    #[allow(clippy::type_complexity)]
+    fn roles(&self) -> BoxFuture<'_, StoreResult<(Vec<RoleRow>, Vec<(GroupId, String)>)>>;
+}
+
+impl<S: Store> RoleSource for S {
+    fn access_revision(&self) -> BoxFuture<'_, StoreResult<i64>> {
+        Box::pin(RoleRepo::access_revision(self))
+    }
+
+    fn roles(&self) -> BoxFuture<'_, StoreResult<(Vec<RoleRow>, Vec<(GroupId, String)>)>> {
+        Box::pin(async move {
+            let rows = RoleRepo::list_roles(self).await?;
+            let groups = RoleRepo::group_server_roles(self).await?;
+            Ok((rows, groups))
+        })
+    }
+}
+
+/// How many times a read is repeated when the revision moves under it.
+const TORN_READS: usize = 3;
+
+/// The longest one poll may take, whatever the database does (SQLite waits
+/// for its lock without a limit of its own).
+const POLL_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+struct WatchState {
+    snapshot: Arc<RoleSnapshot>,
+    /// The time of the last good read. While the last poll failed, the
+    /// first failure stands in when there was no good read.
+    last_good: Option<Millis>,
+    failing: bool,
+    /// Whether the roles were read from the database once. Until then the
+    /// seeded snapshot stands in and nothing is decided by it.
+    loaded: bool,
+}
+
+/// The snapshot a node holds, with the time of its last good read.
+pub struct RoleWatch {
+    state: RwLock<WatchState>,
+    /// Held across a read and the swap of what it read, so that a read made
+    /// earlier is never swapped in after one made later.
+    reading: tokio::sync::Mutex<()>,
+    max_stale: Millis,
+    admin_by_group: bool,
+    /// The longest a load or a poll may take, the wait for the lock included.
+    limit: std::time::Duration,
+}
+
+impl RoleWatch {
+    /// Holds the seeded snapshot, which answers nothing ([`RoleWatch::current`]
+    /// is `None`) until the first load.
+    pub fn new(max_stale: Millis, admin_by_group: bool) -> RoleWatch {
+        RoleWatch {
+            state: RwLock::new(WatchState {
+                snapshot: RoleSnapshot::seeded(),
+                last_good: None,
+                failing: false,
+                loaded: false,
+            }),
+            reading: tokio::sync::Mutex::new(()),
+            max_stale,
+            admin_by_group,
+            limit: POLL_LIMIT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limit(mut self, limit: std::time::Duration) -> RoleWatch {
+        self.limit = limit;
+        self
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, WatchState> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, WatchState> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reads the revision, then the roles and the groups, then the revision
+    /// again. When the two revisions differ it reads again, at most three
+    /// times, and then gives `StoreError::Conflict`. It swaps only a
+    /// snapshot whose two revisions agree, and answers the revision now
+    /// held.
+    pub async fn load(&self, source: &impl RoleSource, now: Millis) -> StoreResult<i64> {
+        // The wait for the lock and the read share one limit: a read that
+        // hangs is a failed read, and the snapshot may go stale.
+        match tokio::time::timeout(self.limit, async {
+            let _reading = self.reading.lock().await;
+            self.load_held(source, now).await
+        })
+        .await
+        {
+            Ok(done) => done,
+            Err(_) => {
+                self.mark_failed(now);
+                Err(StoreError::Unavailable(
+                    "the roles were not read in time".to_owned(),
+                ))
+            }
+        }
+    }
+
+    async fn load_held(&self, source: &impl RoleSource, now: Millis) -> StoreResult<i64> {
+        for _ in 0..TORN_READS {
+            let before = source.access_revision().await?;
+            let (rows, groups) = source.roles().await?;
+            let after = source.access_revision().await?;
+            if before != after {
+                continue;
+            }
+            let snapshot = Arc::new(RoleSnapshot::from_rows(
+                &rows,
+                &groups,
+                after,
+                self.admin_by_group,
+            ));
+            let mut state = self.write();
+            state.snapshot = snapshot;
+            state.last_good = Some(now);
+            state.failing = false;
+            state.loaded = true;
+            return Ok(after);
+        }
+        Err(StoreError::Conflict)
+    }
+
+    /// Reads the revision. A good read sets the time; a revision other than
+    /// the held one loads. True when it swapped.
+    pub async fn poll(&self, source: &impl RoleSource, now: Millis) -> bool {
+        let limited = async {
+            let _reading = self.reading.lock().await;
+            self.poll_held(source, now).await
+        };
+        match tokio::time::timeout(self.limit, limited).await {
+            Ok(swapped) => swapped,
+            // A database that does not answer in time is a failed poll.
+            Err(_) => {
+                self.mark_failed(now);
+                false
+            }
+        }
+    }
+
+    async fn poll_held(&self, source: &impl RoleSource, now: Millis) -> bool {
+        match source.access_revision().await {
+            Err(_) => {
+                self.mark_failed(now);
+                false
+            }
+            Ok(revision) => {
+                if self.read().loaded && revision == self.held().revision() {
+                    let mut state = self.write();
+                    state.last_good = Some(now);
+                    state.failing = false;
+                    return false;
+                }
+                match self.load_held(source, now).await {
+                    Ok(_) => true,
+                    // The database answers, but the revision keeps moving:
+                    // the next poll reads again. It counts as a failure,
+                    // for the roles are not read.
+                    Err(StoreError::Conflict) => {
+                        tracing::warn!(
+                            "roles.poll_conflict: the access revision moved during each of \
+                             {TORN_READS} reads. The next poll reads again."
+                        );
+                        self.mark_failed(now);
+                        false
+                    }
+                    Err(_) => {
+                        self.mark_failed(now);
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    fn mark_failed(&self, now: Millis) {
+        let mut state = self.write();
+        state.failing = true;
+        if state.last_good.is_none() {
+            state.last_good = Some(now);
+        }
+    }
+
+    /// The snapshot held, whatever its age.
+    pub fn held(&self) -> Arc<RoleSnapshot> {
+        Arc::clone(&self.read().snapshot)
+    }
+
+    /// Whether the last poll failed.
+    pub fn failing(&self) -> bool {
+        self.read().failing
+    }
+
+    /// The snapshot, or `None` before the first load, and when the last
+    /// poll failed and the last good read is older than `max_stale`.
+    pub fn current(&self, now: Millis) -> Option<Arc<RoleSnapshot>> {
+        let state = self.read();
+        if !state.loaded {
+            return None;
+        }
+        let stale = state.failing
+            && state
+                .last_good
+                .is_some_and(|at| now.saturating_sub(at) > self.max_stale);
+        (!stale).then(|| Arc::clone(&state.snapshot))
+    }
+
+    /// Whether `current` would refuse at `now`.
+    pub fn is_stale(&self, now: Millis) -> bool {
+        self.current(now).is_none()
+    }
+}
+
+/// The error of a node that has no roles it may use: before its first read,
+/// or when what it read last is older than `access.max_stale`.
+pub(crate) fn roles_unavailable() -> openseat_types::Error {
+    openseat_types::Error::new(
+        openseat_types::ErrorCode::StorageDatabaseUnavailable,
+        "The Hub cannot read the roles from the database, and what it read last is too \
+         old to use. Try again when the database answers.",
+    )
+}
+
+/// The watch with the clock it goes by, for the parts that decide off a
+/// request: following and the mail lists. They ask for the snapshot at the
+/// time of each decision, and get an error that is tried again when there is
+/// none that may be used.
+#[derive(Clone)]
+pub struct RoleView {
+    watch: Arc<RoleWatch>,
+    clock: Arc<dyn crate::Clock>,
+}
+
+impl RoleView {
+    pub(crate) fn new(watch: Arc<RoleWatch>, clock: Arc<dyn crate::Clock>) -> RoleView {
+        RoleView { watch, clock }
+    }
+
+    /// The snapshot, or `storage.database_unavailable`.
+    pub fn snapshot(&self) -> openseat_types::Result<Arc<RoleSnapshot>> {
+        self.watch
+            .current(self.clock.now())
+            .ok_or_else(roles_unavailable)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use openseat_store::model::RolePerms;
+    use std::sync::Mutex;
+
+    pub(crate) const K2: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a62";
+    pub(crate) const K3: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a63";
+    pub(crate) const K4: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a64";
+    pub(crate) const K5: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a65";
+
+    pub(crate) fn row(
+        kind: RoleKind,
+        key: &str,
+        name: &str,
+        perms: PermSet,
+        reach: Option<&str>,
+        every_space: Option<&str>,
+    ) -> RoleRow {
+        RoleRow {
+            kind,
+            key: key.to_owned(),
+            name: name.to_owned(),
+            description: String::new(),
+            permissions: RolePerms::Set(perms),
+            reach: reach.map(str::to_owned),
+            every_space: every_space.map(str::to_owned),
+            locked: false,
+            seeded: false,
+            revision: 1,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    pub(crate) fn seeded_rows() -> Vec<RoleRow> {
+        SEEDED
+            .iter()
+            .map(|role| RoleRow {
+                kind: role.kind,
+                key: role.key.to_owned(),
+                name: role.key.to_owned(),
+                description: String::new(),
+                permissions: if role.perms
+                    == PermSet::kind(match role.kind {
+                        RoleKind::Server => Kind::Server,
+                        RoleKind::Space => Kind::Space,
+                    }) {
+                    RolePerms::All
+                } else {
+                    RolePerms::Set(role.perms)
+                },
+                reach: role.reach.map(|r| match r {
+                    Reach::All => "*".to_owned(),
+                    Reach::Role(key) => key.to_owned(),
+                }),
+                every_space: role.every_space.map(str::to_owned),
+                locked: role.locked,
+                seeded: true,
+                revision: 1,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .collect()
+    }
+
+    /// The seeded rows and the four custom roles of the plan.
+    fn custom_rows() -> Vec<RoleRow> {
+        let mut rows = seeded_rows();
+        rows.push(row(
+            RoleKind::Space,
+            K2,
+            "log-reader",
+            PermSet::of(&[
+                Perm::SpaceOpen,
+                Perm::SpaceLogsRead,
+                Perm::SpaceDeploymentsRead,
+            ]),
+            None,
+            None,
+        ));
+        rows.push(row(
+            RoleKind::Server,
+            K3,
+            "auditor",
+            PermSet::EMPTY,
+            Some("viewer"),
+            Some("viewer"),
+        ));
+        rows.push(row(
+            RoleKind::Server,
+            K4,
+            "account-manager",
+            PermSet::of(&[
+                Perm::ServerSpacesCreate,
+                Perm::ServerUsersRead,
+                Perm::ServerUsersManage,
+            ]),
+            Some("*"),
+            None,
+        ));
+        rows.push(row(
+            RoleKind::Server,
+            K5,
+            "status-reader",
+            PermSet::of(&[Perm::ServerStatusRead]),
+            Some("viewer"),
+            None,
+        ));
+        rows
+    }
+
+    fn snapshot(groups: &[(GroupId, &str)], admin_by_group: bool) -> RoleSnapshot {
+        let groups: Vec<(GroupId, String)> =
+            groups.iter().map(|(g, k)| (*g, (*k).to_owned())).collect();
+        RoleSnapshot::from_rows(&custom_rows(), &groups, 2, admin_by_group)
+    }
+
+    fn private(owner: UserId, rules: &[AccessRule]) -> SpaceAccess<'_> {
+        SpaceAccess {
+            owner_id: owner,
+            visibility: Visibility::Private,
+            rules,
+        }
+    }
+
+    fn rule(principal: RulePrincipal, role: SpaceRole) -> AccessRule {
+        AccessRule {
+            created_at: 0,
+            space_id: openseat_types::id::SpaceId::new(),
+            principal,
+            role,
+        }
+    }
+
+    fn viewer_set() -> PermSet {
+        PermSet::of(&[Perm::SpaceOpen, Perm::SpaceRunsRead])
+    }
+
+    #[test]
+    fn a_snapshot_read_from_the_seeded_rows_is_the_seeded_one() {
+        assert_eq!(
+            RoleSnapshot::from_rows(&seeded_rows(), &[], 1, false),
+            *RoleSnapshot::seeded()
+        );
+    }
+
+    #[test]
+    fn a_group_role_adds_its_permissions_but_not_its_reach_beyond_its_own() {
+        let support = GroupId::new();
+        let publishers = GroupId::new();
+        let user = UserId::new();
+        let owner = UserId::new();
+        let rules = [rule(RulePrincipal::User(user), SpaceRole::Collaborator)];
+        let access = private(owner, &rules);
+        let snap = snapshot(&[(support, K5), (publishers, "publisher")], false);
+
+        let plain = snap.power(ServerRole::Viewer, &[]);
+        assert_eq!(
+            plain.in_space(snap.granted(user, &[], &access), &access),
+            viewer_set()
+        );
+
+        let power = snap.power(ServerRole::Viewer, &[support]);
+        assert!(power.server.contains(Perm::ServerStatusRead));
+        assert!(!power.server.contains(Perm::ServerSpacesCreate));
+        assert_eq!(
+            power.in_space(snap.granted(user, &[support], &access), &access),
+            viewer_set()
+        );
+
+        let power = snap.power(ServerRole::Viewer, &[publishers]);
+        assert!(power.server.contains(Perm::ServerSpacesCreate));
+        assert_eq!(
+            power.in_space(snap.granted(user, &[publishers], &access), &access),
+            snap.space("collaborator").unwrap().perms
+        );
+    }
+
+    #[test]
+    fn an_every_space_role_reaches_every_space_and_a_reach_bounds_only_grants() {
+        let auditors = GroupId::new();
+        let user = UserId::new();
+        let snap = snapshot(&[(auditors, K3)], false);
+        let access = private(UserId::new(), &[]);
+        let power = snap.power(ServerRole::Viewer, &[auditors]);
+        assert_eq!(
+            power.in_space(snap.granted(user, &[auditors], &access), &access),
+            viewer_set()
+        );
+        let rules = [rule(RulePrincipal::User(user), SpaceRole::Owner)];
+        let owned = private(UserId::new(), &rules);
+        assert_eq!(
+            power.in_space(snap.granted(user, &[auditors], &owned), &owned),
+            viewer_set()
+        );
+        let without = snap.power(ServerRole::Viewer, &[]);
+        assert_eq!(
+            without.in_space(snap.granted(user, &[], &access), &access),
+            PermSet::EMPTY
+        );
+    }
+
+    #[test]
+    fn admin_through_a_group_gives_nothing_unless_the_snapshot_allows_it() {
+        let admins = GroupId::new();
+        let user = UserId::new();
+        let access = private(UserId::new(), &[]);
+        let off = snapshot(&[(admins, "admin")], false);
+        let power = off.power(ServerRole::Publisher, &[admins]);
+        assert_eq!(power, off.power(ServerRole::Publisher, &[]));
+        assert!(!power.admin);
+        let on = snapshot(&[(admins, "admin")], true);
+        let power = on.power(ServerRole::Publisher, &[admins]);
+        assert_eq!(power.server, PermSet::kind(Kind::Server) | ACCOUNT);
+        assert!(power.admin);
+        assert_eq!(
+            power.in_space(on.granted(user, &[admins], &access), &access),
+            on.space("owner").unwrap().perms
+        );
+    }
+
+    #[test]
+    fn a_key_that_names_no_role_gives_nothing() {
+        let snap = snapshot(&[], false);
+        let user = UserId::new();
+        let power = snap.power(ServerRole::Unknown, &[]);
+        assert_eq!(power.server, ACCOUNT);
+        assert!(power.reach.is_empty() && power.every_space.is_empty());
+
+        let missing = GroupId::new();
+        let mut rows = seeded_rows();
+        rows.push(row(
+            RoleKind::Server,
+            K3,
+            "auditor",
+            PermSet::EMPTY,
+            Some("viewer"),
+            None,
+        ));
+        let groups = [(missing, K4.to_owned())];
+        let snap = RoleSnapshot::from_rows(&rows, &groups, 2, false);
+        assert_eq!(
+            snap.power(ServerRole::Viewer, &[missing]),
+            snap.power(ServerRole::Viewer, &[])
+        );
+
+        let rules = [rule(RulePrincipal::User(user), SpaceRole::Unknown)];
+        let access = private(UserId::new(), &rules);
+        let power = snap.power(ServerRole::Publisher, &[]);
+        assert_eq!(
+            power.in_space(snap.granted(user, &[], &access), &access),
+            PermSet::EMPTY
+        );
+
+        let public = SpaceAccess {
+            owner_id: UserId::new(),
+            visibility: Visibility::Public,
+            rules: &[],
+        };
+        let power = snap.power(ServerRole::Unknown, &[]);
+        assert_eq!(
+            power.in_space(snap.granted(user, &[], &public), &public),
+            PermSet::of(&[Perm::SpaceOpen])
+        );
+        let all_users = SpaceAccess {
+            visibility: Visibility::AllUsers,
+            ..public
+        };
+        assert_eq!(
+            power.in_space(snap.granted(user, &[], &all_users), &all_users),
+            PermSet::EMPTY
+        );
+
+        let mut rows = seeded_rows();
+        rows.push(row(
+            RoleKind::Server,
+            K5,
+            "broken",
+            PermSet::EMPTY,
+            Some(K2),
+            None,
+        ));
+        let snap = RoleSnapshot::from_rows(&rows, &[], 2, false);
+        assert!(snap.server(K5).unwrap().reach.is_empty());
+    }
+
+    #[test]
+    fn the_limited_power_is_the_old_rule_for_the_seeded_roles_and_general_for_others() {
+        let snap = snapshot(&[], false);
+        let publisher = snap.power(ServerRole::Publisher, &[]);
+        assert_eq!(snap.power(ServerRole::Admin, &[]).limited(), publisher);
+        for role in [ServerRole::Publisher, ServerRole::Viewer] {
+            let power = snap.power(role, &[]);
+            assert_eq!(power.limited(), power);
+            assert!(!power.beyond_limited());
+        }
+        assert!(snap.power(ServerRole::Admin, &[]).beyond_limited());
+        let manager = GroupId::new();
+        let auditors = GroupId::new();
+        let snap = snapshot(&[(manager, K4), (auditors, K3)], false);
+        assert!(snap.power(ServerRole::Viewer, &[manager]).beyond_limited());
+        assert!(snap.power(ServerRole::Viewer, &[auditors]).beyond_limited());
+        assert!(!snap.power(ServerRole::Viewer, &[]).beyond_limited());
+    }
+
+    /// A source whose answers a test sets.
+    struct Fake {
+        revisions: Mutex<Vec<StoreResult<i64>>>,
+        last_revision: Mutex<i64>,
+        rows: Mutex<Vec<RoleRow>>,
+        roles_fail: Mutex<bool>,
+        revision_fail: Mutex<bool>,
+        moving: Mutex<bool>,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            Fake {
+                revisions: Mutex::new(Vec::new()),
+                last_revision: Mutex::new(1),
+                rows: Mutex::new(seeded_rows()),
+                roles_fail: Mutex::new(false),
+                revision_fail: Mutex::new(false),
+                moving: Mutex::new(false),
+            }
+        }
+    }
+
+    impl RoleSource for Fake {
+        fn access_revision(&self) -> BoxFuture<'_, StoreResult<i64>> {
+            Box::pin(async move {
+                if *self.revision_fail.lock().unwrap() {
+                    return Err(StoreError::Unavailable("down".to_owned()));
+                }
+                if *self.moving.lock().unwrap() {
+                    let mut last = self.last_revision.lock().unwrap();
+                    *last += 1;
+                    return Ok(*last);
+                }
+                let mut queue = self.revisions.lock().unwrap();
+                if queue.is_empty() {
+                    return Ok(*self.last_revision.lock().unwrap());
+                }
+                let next = queue.remove(0);
+                if let Ok(value) = &next {
+                    *self.last_revision.lock().unwrap() = *value;
+                }
+                next
+            })
+        }
+
+        fn roles(&self) -> BoxFuture<'_, StoreResult<(Vec<RoleRow>, Vec<(GroupId, String)>)>> {
+            Box::pin(async move {
+                if *self.roles_fail.lock().unwrap() {
+                    return Err(StoreError::Unavailable("down".to_owned()));
+                }
+                Ok((self.rows.lock().unwrap().clone(), Vec::new()))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_torn_read_is_read_again_and_a_failed_read_swaps_nothing() {
+        let fake = Fake::new();
+        let watch = RoleWatch::new(300_000, false);
+        // Revision 2, then 3 (torn), then 3 and 3.
+        *fake.revisions.lock().unwrap() = vec![Ok(2), Ok(3), Ok(3), Ok(3)];
+        let mut rows = custom_rows();
+        *fake.rows.lock().unwrap() = rows.clone();
+        assert_eq!(watch.load(&fake, 0).await.unwrap(), 3);
+        let held = watch.held();
+        assert_eq!(held.revision(), 3);
+        assert!(held.server(K3).is_some());
+
+        // A source whose roles() fails: load is Err and the snapshot stays.
+        *fake.roles_fail.lock().unwrap() = true;
+        rows.pop();
+        *fake.rows.lock().unwrap() = rows;
+        *fake.revisions.lock().unwrap() = vec![Ok(4), Ok(4)];
+        assert!(watch.load(&fake, 1).await.is_err());
+        assert!(Arc::ptr_eq(&held, &watch.current(1).unwrap()));
+
+        // A revision that moves at every read: Conflict after three reads.
+        *fake.roles_fail.lock().unwrap() = false;
+        *fake.moving.lock().unwrap() = true;
+        assert!(matches!(
+            watch.load(&fake, 2).await,
+            Err(StoreError::Conflict)
+        ));
+        assert!(Arc::ptr_eq(&held, &watch.current(2).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn a_watch_answers_nothing_before_its_first_load() {
+        let fake = Fake::new();
+        let watch = RoleWatch::new(300_000, false);
+        assert!(watch.current(0).is_none());
+        assert!(watch.is_stale(0));
+        watch.load(&fake, 0).await.unwrap();
+        assert!(watch.current(0).is_some());
+    }
+
+    tokio::task_local! {
+        /// Which of two readers asks: 1 is the slow one that began first.
+        static READER: u8;
+    }
+
+    /// Two reads of the roles: the first slow and consistent at revision 1,
+    /// the second fast and consistent at 2. The one that began later is the
+    /// one that must stay, as when a change and a poll meet.
+    struct Ordered {
+        first: Vec<RoleRow>,
+        second: Vec<RoleRow>,
+    }
+
+    impl RoleSource for Ordered {
+        fn access_revision(&self) -> BoxFuture<'_, StoreResult<i64>> {
+            Box::pin(async move { Ok(if READER.get() == 1 { 1 } else { 2 }) })
+        }
+
+        fn roles(&self) -> BoxFuture<'_, StoreResult<(Vec<RoleRow>, Vec<(GroupId, String)>)>> {
+            Box::pin(async move {
+                if READER.get() == 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    Ok((self.first.clone(), Vec::new()))
+                } else {
+                    Ok((self.second.clone(), Vec::new()))
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_read_is_never_swapped_in_after_a_newer_one() {
+        let source = Ordered {
+            first: seeded_rows(),
+            second: custom_rows(),
+        };
+        let watch = RoleWatch::new(300_000, false);
+        let (a, b) = tokio::join!(
+            READER.scope(1, watch.load(&source, 0)),
+            READER.scope(2, async {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                watch.load(&source, 1).await
+            })
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(watch.held().revision(), 2);
+        assert!(watch.held().server(K3).is_some());
+    }
+
+    /// A source that never answers.
+    struct Hung;
+
+    impl RoleSource for Hung {
+        fn access_revision(&self) -> BoxFuture<'_, StoreResult<i64>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn roles(&self) -> BoxFuture<'_, StoreResult<(Vec<RoleRow>, Vec<(GroupId, String)>)>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_that_hangs_is_a_failed_one_and_the_snapshot_goes_stale() {
+        const MINUTE: Millis = 60_000;
+        let fake = Fake::new();
+        let watch =
+            RoleWatch::new(5 * MINUTE, false).with_limit(std::time::Duration::from_millis(50));
+        watch.load(&fake, 0).await.unwrap();
+        assert!(watch.current(0).is_some());
+        // A poll that hangs ends at its limit and counts as a failure.
+        assert!(!watch.poll(&Hung, MINUTE).await);
+        assert!(watch.failing());
+        // A load that hangs is an error and a failure too.
+        assert!(watch.load(&Hung, 2 * MINUTE).await.is_err());
+        assert!(watch.current(3 * MINUTE).is_some());
+        assert!(watch.current(7 * MINUTE).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_is_served_until_max_stale_and_then_refused() {
+        const MINUTE: Millis = 60_000;
+        let fake = Fake::new();
+        let watch = RoleWatch::new(5 * MINUTE, false);
+        // A watch that was not loaded answers nothing; the first poll loads.
+        assert!(watch.current(0).is_none());
+        assert!(watch.poll(&fake, 0).await);
+        assert!(watch.current(0).is_some());
+        *fake.revision_fail.lock().unwrap() = true;
+        assert!(!watch.poll(&fake, MINUTE).await);
+        assert!(watch.failing());
+        assert!(watch.current(MINUTE).is_some());
+        assert!(!watch.poll(&fake, 6 * MINUTE).await);
+        assert!(watch.current(6 * MINUTE).is_none());
+        // The source answers again with the same revision.
+        *fake.revision_fail.lock().unwrap() = false;
+        assert!(!watch.poll(&fake, 7 * MINUTE).await);
+        assert!(!watch.failing());
+        assert!(watch.current(7 * MINUTE).is_some());
+        // A change is loaded by the next poll.
+        *fake.revisions.lock().unwrap() = vec![Ok(2), Ok(2), Ok(2)];
+        *fake.rows.lock().unwrap() = custom_rows();
+        assert!(watch.poll(&fake, 8 * MINUTE).await);
+        assert_eq!(watch.held().revision(), 2);
+    }
+
+    #[test]
+    fn a_snapshot_finds_roles_by_name() {
+        let snap = snapshot(&[], false);
+        assert_eq!(snap.server_by_name("auditor").unwrap().key, K3);
+        assert_eq!(snap.space_by_name("log-reader").unwrap().key, K2);
+        let names: Vec<&str> = snap.server_roles().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "account-manager",
+                "admin",
+                "auditor",
+                "publisher",
+                "status-reader",
+                "viewer"
+            ]
+        );
+    }
+}

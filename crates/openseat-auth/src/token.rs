@@ -3,7 +3,7 @@
 
 use crate::local::is_change_token;
 use crate::{Auth, DAY, Principal, db, internal, random_value};
-use openseat_store::model::{Millis, ServerRole, Token, User};
+use openseat_store::model::{Millis, Token, User};
 use openseat_store::repo::Store;
 use openseat_types::api::Timestamp;
 use openseat_types::api::auth::{TOKEN_PREFIX, TokenRequest, TokenResponse};
@@ -112,7 +112,7 @@ fn forbidden(message: &str) -> Error {
 }
 
 fn is_admin(principal: &Principal) -> bool {
-    principal.role == ServerRole::Admin && principal.allows(Needed::Admin, None)
+    crate::access::holds_admin(&principal.subject()) && principal.allows(Needed::Admin, None)
 }
 
 /// What an event says about a token: never its value or hash.
@@ -277,7 +277,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                      token that has it."
                 )));
             }
-            if *scope == TokenScope::Admin && owner.role != ServerRole::Admin {
+            if *scope == TokenScope::Admin && !self.user_holds_admin(&owner).await? {
                 return Err(forbidden(
                     "The scope `admin` is only for users with the `admin` role.",
                 ));
@@ -467,7 +467,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             .await?;
         let mut scopes = vec![TokenScope::Read, TokenScope::DEPLOY, TokenScope::RUN];
         if request.admin {
-            if user.role != ServerRole::Admin {
+            if !self.user_holds_admin(&user).await? {
                 return Err(forbidden(
                     "Only a user with the `admin` role may ask for the `admin` scope. Sign in \
                      without `--admin`.",

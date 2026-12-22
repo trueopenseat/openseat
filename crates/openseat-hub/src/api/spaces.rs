@@ -10,12 +10,10 @@ use crate::shared::{PUBLISHED_FOR_BEATS, Published};
 use crate::state::App;
 use axum::extract::{Path, State};
 use axum::response::Response;
-use openseat_auth::access::{self, SpaceAccess, Who};
+use openseat_auth::access::{self, SpaceAccess};
 use openseat_deploy::change::mixed_with_a_change;
 use openseat_deploy::{SettingsOutcome, WithSettings};
-use openseat_store::model::{
-    self, AccessRule, MemberState, Millis, ServerRole, SpaceRole as StoredRole,
-};
+use openseat_store::model::{self, AccessRule, MemberState, Millis, SpaceRole as StoredRole};
 use openseat_store::repo::{
     AccessRepo, DeploymentRepo, IntegrationRepo, MemberRepo, SpaceRepo, StoreError, UserRepo,
 };
@@ -435,10 +433,10 @@ pub async fn list_for(
         None => app.store.list_spaces().await?,
     };
     let mut rules: HashMap<SpaceId, Vec<AccessRule>> = HashMap::new();
-    if subject.role != ServerRole::Admin {
-        for rule in app.store.list_access_rules_of_user(subject.user_id).await? {
-            rules.entry(rule.space_id).or_default().push(rule);
-        }
+    // Always: an account that holds more than its own access, and signed in
+    // without a fresh proof, is listed by the rules that name it.
+    for rule in app.store.list_access_rules_of_user(subject.user_id).await? {
+        rules.entry(rule.space_id).or_default().push(rule);
     }
     let mut visible: Vec<(model::Space, Option<SpaceRole>)> = Vec::new();
     for space in candidates {
@@ -483,24 +481,26 @@ pub async fn list_for(
         }
         let of_space = rules.get(&space.id).map_or(&[][..], Vec::as_slice);
         let access = SpaceAccess::of(&space, of_space);
-        if !access::may_open(Who::User(&subject), &access) {
+        let held = access::space_permissions(&subject, &access);
+        if !held.contains(Perm::SpaceOpen) {
             continue;
         }
-        // The dashboard's token of an administrator without a fresh sign-in
-        // sees the spaces it has access to by its own account, and the
-        // public ones, not the rest (DB-25 (3)).
+        // The dashboard's token of an account with more than its limited
+        // power, and no fresh sign-in, sees the spaces it has access to by
+        // its own account, and the public ones, not the rest (DB-25 (3)).
         if p.is_dashboard()
-            && access::may_administer(&subject)
+            && access::beyond_limited(&subject)
             && !p.has_fresh_dashboard_sign_in(app.now())
-            && !access::may_open(Who::User(&access::without_admin_role(&subject)), &access)
+            && !access::space_permissions(&access::limited(&subject), &access)
+                .contains(Perm::SpaceOpen)
         {
             continue;
         }
         // `role=collaborator`: only spaces the caller may deploy to.
-        if query.role == Some(RoleFilter::Collaborator) && !access::may_deploy(&subject, &access) {
+        if query.role == Some(RoleFilter::Collaborator) && !held.contains(Perm::SpaceDeploy) {
             continue;
         }
-        let role = access::space_role(&subject, &access).map(role_out);
+        let role = access::my_role(&subject, &access).map(role_out);
         visible.push((space, role));
     }
     visible.sort_by(|(a, _), (b, _)| order(sort, order_key(sort, a), order_key(sort, b)));

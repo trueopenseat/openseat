@@ -7,8 +7,9 @@
 //! Public spaces keep serving. Changes made through this node's API call
 //! the `invalidate` functions, so they apply at once.
 
-use crate::access::{self, SpaceAccess, Subject, Who};
+use crate::access::{self, SpaceAccess, Subject};
 use crate::local::is_change_token;
+use crate::permissions::{RoleSnapshot, RoleWatch};
 use crate::session::{TOUCH_INTERVAL, session_expiry};
 use crate::{Auth, Clock};
 use openseat_store::model::{
@@ -19,6 +20,7 @@ use openseat_types::Result;
 use openseat_types::api::auth::TOKEN_PREFIX;
 use openseat_types::api::tokens::{Needed, TokenForm, TokenScope, is_connect_token_shape};
 use openseat_types::id::{ContentSessionId, SessionId, SpaceId, TokenId, UserId};
+use openseat_types::permissions::Perm;
 use openseat_types::ports::{
     AccessDecider, AccessDecision, AuthCode, ContentSessionGrant, ContentSessionStart,
     ContentSessionValue, Credential, HostSessionGrant, Place, PortFuture, ReturnPath, SessionScope,
@@ -266,6 +268,8 @@ pub struct AccessCache<D> {
     fetch_delay: Mutex<Option<Duration>>,
     /// The tokens whose use is being recorded, one write each at most.
     touching: Arc<Mutex<std::collections::HashSet<TokenId>>>,
+    /// The snapshot of the roles. Without one, the seeded roles decide.
+    roles: Option<Arc<RoleWatch>>,
 }
 
 fn millis(d: Duration) -> Millis {
@@ -299,6 +303,22 @@ impl<D: AccessSource> AccessCache<D> {
             fetch_cap: None,
             fetch_delay: Mutex::new(None),
             touching: Arc::default(),
+            roles: None,
+        }
+    }
+
+    /// Gives the cache the watch of the roles it decides by.
+    pub fn with_roles(mut self, roles: Arc<RoleWatch>) -> Self {
+        self.roles = Some(roles);
+        self
+    }
+
+    /// The snapshot of the roles to decide by now, or `None` when it is
+    /// too old to use (the database has not answered for `access.max_stale`).
+    pub fn roles_now(&self) -> Option<Arc<RoleSnapshot>> {
+        match &self.roles {
+            Some(watch) => watch.current(self.clock.now()),
+            None => Some(RoleSnapshot::seeded()),
         }
     }
 
@@ -711,13 +731,19 @@ impl<D: AccessSource> AccessCache<D> {
             Lookup::Missing => return AccessDecision::Deny,
             Lookup::Unavailable(_) => return AccessDecision::Unavailable,
         };
-        let subject = Subject {
-            user_id: user.user.id,
-            role: user.user.role,
-            groups: user.groups.iter().map(|g| g.id).collect(),
+        // A public space is decided above. For the rest, the roles must
+        // be young enough to vouch for.
+        let Some(roles) = self.roles_now() else {
+            return AccessDecision::Unavailable;
         };
+        let subject = Subject::new(
+            user.user.id,
+            user.user.role,
+            user.groups.iter().map(|g| g.id).collect(),
+            roles,
+        );
         let space = SpaceAccess::of(&entry.space, &entry.rules);
-        if access::may_open(Who::User(&subject), &space) {
+        if access::space_permissions(&subject, &space).contains(Perm::SpaceOpen) {
             AccessDecision::Allow
         } else {
             AccessDecision::Deny
@@ -755,13 +781,15 @@ impl<D: AccessSource> AccessCache<D> {
             Lookup::Missing => return Some(false),
             Lookup::Unavailable(_) => return None,
         };
-        let subject = Subject {
-            user_id: user.user.id,
-            role: user.user.role,
-            groups: user.groups.iter().map(|g| g.id).collect(),
-        };
+        let roles = self.roles_now()?;
+        let subject = Subject::new(
+            user.user.id,
+            user.user.role,
+            user.groups.iter().map(|g| g.id).collect(),
+            roles,
+        );
         let space = SpaceAccess::of(&entry.space, &entry.rules);
-        Some(access::may_open(Who::User(&subject), &space))
+        Some(access::space_permissions(&subject, &space).contains(Perm::SpaceOpen))
     }
 
     /// Forgets a space, its rules and the content sessions issued for it.
