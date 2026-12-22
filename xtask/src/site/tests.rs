@@ -1413,9 +1413,7 @@ fn the_accessibility_job_blocks_a_tag_and_reports_on_main() {
     assert!(job.contains("continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}"));
     assert!(job.contains("needs: [versions, build]"));
     // Not on a push to `main`: once a week, by hand, and on a tag.
-    assert!(job.contains(
-        "(github.event_name != 'push' || startsWith(github.ref, 'refs/tags/'))"
-    ));
+    assert!(job.contains("(github.event_name != 'push' || startsWith(github.ref, 'refs/tags/'))"));
     // One artifact by name is unpacked into `path` itself.
     assert!(job.contains("name: site-dev"));
     // `tee` must not hide a failure.
