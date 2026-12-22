@@ -126,9 +126,15 @@ fn kind_env(plan: &EnvironmentPlan, env_path: &Path, interpreter: &Path) -> (Env
             );
             fixed.insert("RENV_CONFIG_AUTOLOADER_ENABLED".into(), "FALSE".into());
         }
-        // Filled when a Rust instance is started (RS4b): it needs no
-        // variable of its environment yet.
-        EnvironmentPlan::RustCargo { .. } => {}
+        // The program is the only thing in the environment, and a Rust
+        // instance or run is shown no toolchain: its path is the program's
+        // directory and the system's.
+        EnvironmentPlan::RustCargo { .. } => {
+            fixed.insert(
+                "PATH".into(),
+                format!("{env}/bin:/usr/local/bin:/usr/bin:/bin"),
+            );
+        }
     }
     (fixed, soft)
 }
@@ -354,7 +360,13 @@ pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Resu
         },
         bundle_path: inputs.bundle_path,
         env_path: inputs.env_path,
-        interpreter_path: inputs.interpreter_path,
+        // A Rust program needs no interpreter: the spec names none. The
+        // hash above still covers the toolchain the version was built with.
+        interpreter_path: if matches!(inputs.plan.environment, EnvironmentPlan::RustCargo { .. }) {
+            PathBuf::new()
+        } else {
+            inputs.interpreter_path
+        },
         space_data_path: inputs.space_data_path,
         r,
         limits,
@@ -567,7 +579,11 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         workdir: project,
         bundle_path: inputs.bundle_path,
         env_path: inputs.env_path,
-        interpreter_path: inputs.interpreter_path,
+        interpreter_path: if matches!(job.environment, Some(EnvironmentPlan::RustCargo { .. })) {
+            None
+        } else {
+            inputs.interpreter_path
+        },
         space_data_path,
         work_path,
         output_path,
@@ -1091,6 +1107,108 @@ mod tests {
                 Path::new("")
             )
             .is_ok()
+        );
+    }
+
+    fn rust_plan() -> EnvironmentPlan {
+        EnvironmentPlan::RustCargo {
+            lockfile: "Cargo.lock".into(),
+            package: None,
+            bin: "app".into(),
+            features: Vec::new(),
+            default_features: true,
+            profile: "release".into(),
+            rust: None,
+            vendor: None,
+        }
+    }
+
+    #[test]
+    fn a_rust_instance_and_run_get_the_program_on_the_path_and_no_toolchain() {
+        let toolchain = "/usr/lib/rust-toolchains/1.97.0/bin/cargo";
+        let mut plan = fastapi_plan();
+        plan.environment = rust_plan();
+        let mut made = inputs(plan);
+        made.interpreter_path = toolchain.into();
+        let spec = build(made.clone(), &config(), &layout()).unwrap();
+        let instance = InstanceId::new();
+        let one = spec.template.instance_spec(&instance).unwrap();
+        assert_eq!(
+            one.env["PATH"],
+            "/data/envs/abab/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+        for name in ["VIRTUAL_ENV", "R_LIBS", "PYTHONUNBUFFERED"] {
+            assert!(!one.env.contains_key(name), "{name}");
+        }
+        assert_eq!(one.interpreter_path, PathBuf::new());
+        assert_eq!(
+            one.env["OPENSEAT_SOCKET"],
+            format!("/run/openseat/i/{instance}/s")
+        );
+        // A new toolchain is a new hash.
+        made.interpreter_path = "/usr/lib/rust-toolchains/1.97.1/bin/cargo".into();
+        let newer = build(made, &config(), &layout()).unwrap();
+        assert_ne!(spec.spec_hash, newer.spec_hash);
+
+        // A run of the same plan.
+        let mut job = Registry::builtin()
+            .unwrap()
+            .plan(
+                "quarto",
+                &MemoryBundle::new().with_file("report.qmd", "# x\n"),
+                &Default::default(),
+                &SpaceInfo {
+                    name: "report".into(),
+                    ..Default::default()
+                },
+                &Platform {
+                    tools: vec!["quarto".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .into_job();
+        job.environment = Some(rust_plan());
+        let mut with_quarto = config();
+        with_quarto
+            .tools
+            .insert("quarto".into(), "/opt/quarto/bin".into());
+        let run = run_spec(
+            RunInputs {
+                run_id: RunId::new(),
+                instance_id: instance,
+                space_id: SpaceId::new(),
+                space_name: "report".into(),
+                address: PrimaryAddress::generated("report"),
+                content_type: "quarto".into(),
+                version_id: VersionId::new(),
+                version_number: 1,
+                job: job.clone(),
+                settings: resolve(
+                    &SpaceSettings::default(),
+                    &fastapi_plan().defaults,
+                    &config().server_defaults,
+                    &config().operator_limits,
+                )
+                .unwrap(),
+                bundle_path: "/data/bundles/s/b".into(),
+                env_path: Some("/data/envs/abab".into()),
+                interpreter_path: Some(toolchain.into()),
+                secrets: Env::new(),
+                params: Default::default(),
+                variant: String::new(),
+                image: None,
+                image_tools: None,
+            },
+            &with_quarto,
+            &layout(),
+        )
+        .unwrap();
+        assert_eq!(run.interpreter_path, None);
+        assert_eq!(run.env_path, Some(PathBuf::from("/data/envs/abab")));
+        assert_eq!(
+            run.env["PATH"],
+            "/data/envs/abab/bin:/usr/local/bin:/usr/bin:/bin"
         );
     }
 }

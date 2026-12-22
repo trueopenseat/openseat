@@ -270,6 +270,10 @@ See the status and the known limitations in the [README](./README.md).
   on the scratch directory's disk or the environment's. That is the new code
   `restore.disk_low`, for the operator, with the detail `cause` set to
   `low_free_space`. Limits under 1 GiB are said in MiB.
+- A Rust instance or run is started with `PATH` set to the program's `bin`
+  directory in its environment, then `/usr/local/bin`, `/usr/bin` and `/bin`,
+  and its spec names no interpreter. The spec hash still covers the toolchain
+  the version was built with, so a new toolchain is a new hash.
 
 ### Dashboard: the Kubernetes views
 
