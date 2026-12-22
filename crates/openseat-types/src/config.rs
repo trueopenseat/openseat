@@ -4060,12 +4060,16 @@ impl HubConfig {
         }
         // A compiler needs more than a few megabytes; a smaller key is a
         // slip in the unit. The memory a build gets is this key, or
-        // `builds.memory` where this is not set.
-        ensure(
-            r.memory.unwrap_or(b.memory).as_bytes() >= RUST_MEMORY_FLOOR,
-            "builds.rust.memory",
-            "must be at least 256MiB (it is read from builds.memory where it is not set)",
-        )?;
+        // `builds.memory` where this is not set. A Hub that builds no Rust
+        // (no `builds.rust.memory`, no `[[interpreters.rust]]`) is not held
+        // to it, so a configuration valid before Rust stays valid (G-6).
+        if r.memory.is_some() || !self.interpreters.rust.is_empty() {
+            ensure(
+                r.memory.unwrap_or(b.memory).as_bytes() >= RUST_MEMORY_FLOOR,
+                "builds.rust.memory",
+                "must be at least 256MiB (it is read from builds.memory where it is not set)",
+            )?;
+        }
         if let Some(cpu) = r.cpu {
             positive_cpu("builds.rust.cpu", cpu)?;
         }
@@ -7086,6 +7090,14 @@ path = "/usr/bin/python3.12"
             let error = error_of(&with("builds.rust", line));
             assert!(error.contains(key), "{line}: {error}");
         }
+        // A small `builds.memory` is no fault of a Hub that builds no Rust,
+        // and is one once a toolchain is listed.
+        let small = with("builds", "memory = \"128MiB\"");
+        HubConfig::parse(&small).unwrap();
+        let rust = format!(
+            "{small}\n[[interpreters.rust]]\nversion = \"1.97.0\"\npath = \"/opt/rust/1.97.0/bin/cargo\"\n"
+        );
+        assert!(error_of(&rust).contains("builds.rust.memory"));
     }
 
     #[test]
