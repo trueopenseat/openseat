@@ -1800,26 +1800,39 @@ fn uuid_bits(text: &str) -> u128 {
     u128::from_str_radix(&text.replace('-', ""), 16).unwrap()
 }
 
-#[test]
-fn a_rust_build_over_a_directory_with_a_cargo_configuration_is_refused() {
-    let world = World::new();
-    let (build, key, dir) = hub_build(&world, "Cargo.lock");
-    world.done(Operation::PrepareBuild {
-        build_id: build,
-        environment_key: key.clone(),
-    });
-    let rust_build = || Operation::StartBuild {
+/// A toolchain's directory beneath `parent`: `bin/cargo`, and `lib/rustlib`
+/// when asked. Returns the directory and its `cargo`.
+fn rust_toolchain(parent: &Path, name: &str, rustlib: bool) -> (PathBuf, PathBuf) {
+    let root = parent.join(name);
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::write(root.join("bin/cargo"), b"").unwrap();
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    if rustlib {
+        std::fs::create_dir(root.join("lib/rustlib")).unwrap();
+    }
+    let cargo = root.join("bin/cargo");
+    (root, cargo)
+}
+
+fn rust_start(
+    build: BuildId,
+    key: &str,
+    dir: &Path,
+    toolchain: &(PathBuf, PathBuf),
+    phase: RustPhase,
+) -> Operation {
+    Operation::StartBuild {
         steps: Vec::new(),
         bundle_path: None,
         build_id: build,
         lockfile: dir.join("project/Cargo.lock"),
-        interpreter_path: INTERPRETER.into(),
-        environment_key: key.clone(),
+        interpreter_path: toolchain.1.clone(),
+        environment_key: key.to_owned(),
         procedure: Procedure::RustCargo,
         proxy_port: 3128,
         rust: Some(RustStart {
-            phase: RustPhase::Fetch,
-            toolchain_dir: "/usr".into(),
+            phase,
+            toolchain_dir: toolchain.0.clone(),
             host: "x86_64-unknown-linux-gnu".into(),
             package: None,
             bin: "hello".into(),
@@ -1827,13 +1840,137 @@ fn a_rust_build_over_a_directory_with_a_cargo_configuration_is_refused() {
             default_features: true,
             profile: "release".into(),
         }),
-    };
-    // Without a configuration the helper gets as far as its own refusal.
-    world.refused(rust_build(), Refused, "does not build Rust yet");
+    }
+}
+
+#[test]
+fn a_rust_build_over_a_directory_with_a_cargo_configuration_is_refused() {
+    let tools = tempfile::tempdir().unwrap();
+    let good = rust_toolchain(tools.path(), "rust-1.97.0", true);
+    let world = World::with(|policy| policy.interpreters.push(good.1.clone()));
+    let (build, key, dir) = hub_build(&world, "Cargo.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let start = || rust_start(build, &key, &dir, &good, RustPhase::Fetch);
     // With one, in the project, it is refused for that, and nothing starts.
     std::fs::create_dir(dir.join("project/.cargo")).unwrap();
-    world.refused(rust_build(), Refused, ".cargo");
+    world.refused(start(), Refused, ".cargo");
+    std::fs::remove_dir(dir.join("project/.cargo")).unwrap();
+    // A link for the Cargo home of the Hub's configuration.
+    symlink("/etc", dir.join("cargo-home")).unwrap();
+    world.refused(start(), Refused, "cargo-home");
     assert!(world.started().is_empty());
+}
+
+#[test]
+fn a_rust_build_unit_takes_the_rust_limits_and_the_listed_toolchain() {
+    let tools = tempfile::tempdir().unwrap();
+    let good = rust_toolchain(tools.path(), "rust-1.97.0", true);
+    let other = rust_toolchain(tools.path(), "rust-1.96.0", true);
+    let world = World::with(|policy| {
+        policy.interpreters.push(good.1.clone());
+        policy.rust = openseat_types::config::EffectiveRustBuilds {
+            timeout: openseat_types::units::Duration::from_mins(120),
+            memory: ByteSize::from_gib(12),
+            cpu: 5.5,
+            disk: ByteSize::from_gib(7),
+            concurrent: 1,
+        };
+    });
+    let (build, key, dir) = hub_build(&world, "Cargo.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let (_proxy_dir, _proxy) = hub_proxy(&world, build);
+    // A `cargo` that is not listed, and the directory of another toolchain.
+    let mut unlisted = rust_start(build, &key, &dir, &other, RustPhase::Fetch);
+    world.refused(unlisted.clone(), Invalid, "not a configured interpreter");
+    if let Operation::StartBuild {
+        interpreter_path, ..
+    } = &mut unlisted
+    {
+        *interpreter_path = good.1.clone();
+    }
+    world.refused(unlisted, Invalid, "directory of the interpreter");
+    assert!(world.started().is_empty());
+
+    world.done(rust_start(build, &key, &dir, &good, RustPhase::Fetch));
+    let started = world.started();
+    let unit = &started[0].unit;
+    assert_eq!(unit.name, build_unit(build));
+    assert_eq!(unit.get("MemoryMax"), Some(&Value::U64(12 << 30)));
+    assert_eq!(unit.get("CPUQuotaPerSecUSec"), Some(&Value::U64(5_500_000)));
+    assert_eq!(
+        unit.get("TimeoutStartUSec"),
+        Some(&Value::U64(7_200_000_000))
+    );
+    let Some(Value::Binds(binds)) = unit.get("BindReadOnlyPaths") else {
+        panic!()
+    };
+    assert!(
+        binds.iter().any(|b| b.source == good.0.to_string_lossy()),
+        "the build does not see its toolchain"
+    );
+    let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+        panic!()
+    };
+    let text = format!("{commands:?}");
+    assert!(text.contains("watch-disk") && text.contains(&(7u64 << 30).to_string()));
+    assert!(text.contains(&good.1.to_string_lossy().into_owned()));
+}
+
+#[test]
+fn a_toolchain_directory_is_refused_unless_it_is_one_and_lies_outside_the_hubs() {
+    let tools = tempfile::tempdir().unwrap();
+    let bare = rust_toolchain(tools.path(), "no-rustlib", false);
+    let linked_lib = rust_toolchain(tools.path(), "linked-lib", false);
+    std::fs::remove_dir(linked_lib.0.join("lib")).unwrap();
+    symlink("/usr/lib", linked_lib.0.join("lib")).unwrap();
+    let file_rustlib = rust_toolchain(tools.path(), "file-rustlib", false);
+    std::fs::write(file_rustlib.0.join("lib/rustlib"), b"").unwrap();
+    let good = rust_toolchain(tools.path(), "rust-1.97.0", true);
+    // Links that lead to the Hub's own directories, made once the world's
+    // directories are known.
+    let world_links = std::cell::RefCell::new(Vec::new());
+    let world = World::with(|policy| {
+        for entry in [&bare, &linked_lib, &file_rustlib, &good] {
+            policy.interpreters.push(entry.1.clone());
+        }
+        for (name, target) in [
+            ("to-data", policy.layout.data_dir().to_path_buf()),
+            ("to-run", policy.layout.run_dir().to_path_buf()),
+            ("to-inside-data", policy.layout.data_dir().join("builds")),
+        ] {
+            let link = tools.path().join(name);
+            symlink(&target, &link).unwrap();
+            let cargo = link.join("bin/cargo");
+            policy.interpreters.push(cargo.clone());
+            world_links.borrow_mut().push((link, cargo));
+        }
+    });
+    let (build, key, dir) = hub_build(&world, "Cargo.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let (_proxy_dir, _proxy) = hub_proxy(&world, build);
+    let start = |entry: &(PathBuf, PathBuf)| rust_start(build, &key, &dir, entry, RustPhase::Fetch);
+    for (entry, word) in [
+        (&bare, "lib/rustlib"),
+        (&linked_lib, "lib/rustlib"),
+        (&file_rustlib, "lib/rustlib"),
+    ] {
+        world.refused(start(entry), Refused, word);
+    }
+    // A link to the Hub's directories is the directory it leads to.
+    for link in world_links.borrow().iter() {
+        world.refused(start(link), Refused, "Hub's own");
+    }
+    assert!(world.started().is_empty());
+    world.done(start(&good));
 }
 
 fn start_build(world: &World, build: BuildId, key: &str, dir: &Path, lockfile: &str) -> Operation {
