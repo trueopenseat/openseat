@@ -19,7 +19,7 @@ use axum::response::Response;
 use openseat_auth::Principal;
 use openseat_auth::proof::FreshWay;
 use openseat_auth::token::NewToken;
-use openseat_store::model::{ServerRole, Token};
+use openseat_store::model::Token;
 use openseat_types::api::encode_segment;
 use openseat_types::api::integrations::ACCOUNT_PAGE_PATH;
 use openseat_types::api::tokens::{TokenForm, TokenScope};
@@ -197,7 +197,7 @@ pub(super) async fn proof_section(
 
 /// The section that makes a token.
 async fn create_section(app: &App, p: &Principal) -> String {
-    let admin = p.user.role == ServerRole::Admin;
+    let admin = openseat_auth::access::holds_admin(&p.subject());
     format!(
         "<h2>Make a token</h2>{}",
         proof_section(app, p, "tokens", |proof| create_form(app, admin, proof)).await

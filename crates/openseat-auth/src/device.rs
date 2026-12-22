@@ -22,7 +22,7 @@ use crate::token::{DEFAULT_TOKEN_LIFE, token_detail};
 use crate::{Auth, MINUTE, Principal, SECOND, db, random_value};
 use openseat_store::model::{
     DeviceCode, DeviceCodeId, DeviceCodeState, DevicePoll, DeviceStart, DeviceStartLimit,
-    LoginAttempt, LoginReservation, Millis, ServerRole, User,
+    LoginAttempt, LoginReservation, Millis, User,
 };
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::Timestamp;
@@ -433,7 +433,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
                 None => AdminGrant::SignInAgain,
             });
         }
-        if admin && user.role != ServerRole::Admin {
+        if admin && !self.user_holds_admin(user).await? {
             return Ok(AdminGrant::NotAllowed);
         }
         if self.local_password_usable(user) {
@@ -736,7 +736,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         let Some(row) = row else {
             return Err(gone());
         };
-        if parse_scopes(&row.scopes).contains(&TokenScope::Admin) && user.role != ServerRole::Admin
+        if parse_scopes(&row.scopes).contains(&TokenScope::Admin)
+            && !self.user_holds_admin(&user).await?
         {
             return Err(refused("Your account does not have the `admin` role."));
         }
@@ -781,7 +782,7 @@ impl<S: Store + Clone + 'static> Auth<S> {
             return Ok(Err(DevicePollError::AccessDenied));
         };
         let mut scopes = parse_scopes(&row.scopes);
-        if user.role != ServerRole::Admin {
+        if !self.user_holds_admin(&user).await? {
             scopes.retain(|s| *s != TokenScope::Admin);
         }
         if scopes.is_empty() {

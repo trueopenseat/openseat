@@ -887,6 +887,11 @@ needs this one first. During a rolling upgrade to it, an account with a
 custom role has less access on the members of this release until they
 are replaced.
 
+Each node reads the roles at start and checks the access revision every two
+seconds. A change of a role reaches every node within five seconds. When the
+database does not answer, a node uses the roles it read last until
+`access.max_stale`.
+
 Migration 39 adds the roles: the table `roles` with the six roles of
 today, the table `access_revision`, and the column `groups.server_role`.
 It changes no row of `users`, `access_rules` or `tokens`. A member of the

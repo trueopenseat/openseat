@@ -1,9 +1,10 @@
 //! The permission catalogue (design `roles.md`, §1): every permission, its
 //! kind and class, and the legacy token words that give it.
 //!
-//! Nothing in the Hub calls this module yet. It is the one list the later
-//! pieces build on, and the oracle of the access functions compares the
-//! seeded roles with the checks of today.
+//! Every access check of the Hub decides from this catalogue, through the
+//! roles read from the database (`openseat-auth`'s evaluation); the six
+//! seeded roles are the sets written here, and the oracle of the access
+//! functions compares them with the checks of before.
 
 mod legacy;
 mod seeded;

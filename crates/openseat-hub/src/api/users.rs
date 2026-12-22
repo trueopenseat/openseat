@@ -63,6 +63,7 @@ async fn numbered_user_out(
         created_at: Timestamp::from_millis(user.created_at),
         updated_at: Timestamp::from_millis(user.updated_at),
         one_time_password: otp,
+        permissions: Vec::new(),
     })
 }
 
@@ -74,7 +75,13 @@ async fn by_name(app: &App, name: &str) -> ApiResult<model::User> {
 }
 
 pub async fn me(State(app): State<Arc<App>>, caller: Caller) -> ApiResult<Response> {
-    Ok(ok(&user_out(&app, caller.p.user.clone(), None).await?))
+    let mut me = user_out(&app, caller.p.user.clone(), None).await?;
+    // What the account holds by its roles, not narrowed by the credential.
+    let held = openseat_auth::access::server_permissions(&caller.p.subject());
+    let mut names: Vec<String> = held.names().into_iter().map(str::to_owned).collect();
+    names.sort();
+    me.permissions = names;
+    Ok(ok(&me))
 }
 
 pub async fn list(

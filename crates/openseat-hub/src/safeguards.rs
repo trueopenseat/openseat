@@ -954,6 +954,57 @@ pub fn connect_deployer(app: &Arc<App>) {
             // can no longer judge.
             None => true,
         }));
+    app.deployer.set_may_rebuild(Arc::new(RebuildCheck {
+        app: Arc::downgrade(app),
+    }));
+}
+
+/// Whether the account that started a rebuild may still rebuild: it is
+/// enabled and holds `server.rebuilds.manage` by a role, directly or
+/// through a group.
+struct RebuildCheck {
+    app: std::sync::Weak<App>,
+}
+
+impl openseat_deploy::rebuild::MayRebuild for RebuildCheck {
+    fn may_rebuild(
+        &self,
+        user: openseat_types::id::UserId,
+        space: Option<openseat_types::id::SpaceId>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Option<openseat_deploy::rebuild::RebuildMay>>
+                + Send
+                + '_,
+        >,
+    > {
+        use openseat_deploy::rebuild::RebuildMay;
+        use openseat_types::permissions::Perm;
+        Box::pin(async move {
+            // A Hub that is going away cannot say.
+            let app = self.app.upgrade()?;
+            let Some((server, in_space)) = app.auth.user_permissions_now(user, space).await.ok()?
+            else {
+                return Some(RebuildMay::NotAtAll);
+            };
+            if !server.contains(Perm::ServerRebuildsManage) {
+                return Some(RebuildMay::NotAtAll);
+            }
+            if space.is_none() {
+                return Some(RebuildMay::Yes);
+            }
+            // A space that is gone (deleted during a rebuild) is one the
+            // account cannot open.
+            let held = in_space.unwrap_or(openseat_types::permissions::PermSet::EMPTY);
+            Some(if !held.contains(Perm::SpaceOpen) {
+                RebuildMay::CannotOpen
+            } else if !held.contains(Perm::SpaceDeploy) {
+                RebuildMay::NoDeploy
+            } else {
+                RebuildMay::Yes
+            })
+        })
+    }
 }
 
 #[cfg(test)]

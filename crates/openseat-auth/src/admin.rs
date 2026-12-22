@@ -11,6 +11,7 @@ use openseat_store::model::{
 use openseat_store::repo::{Store, StoreError};
 use openseat_types::api::tokens::Needed;
 use openseat_types::id::{GroupId, SpaceId, UserId};
+use openseat_types::permissions::Perm;
 use openseat_types::project::Visibility;
 use openseat_types::{Error, ErrorCode, Result};
 use serde_json::json;
@@ -49,7 +50,7 @@ pub(crate) fn check_name(what: &str, name: &str) -> Result<()> {
 }
 
 pub(crate) fn require_admin(actor: &Principal) -> Result<()> {
-    if access::may_administer(&actor.subject()) && actor.allows(Needed::Admin, None) {
+    if access::holds_admin(&actor.subject()) && actor.allows(Needed::Admin, None) {
         Ok(())
     } else {
         Err(Error::new(
@@ -467,7 +468,8 @@ impl<S: Store + Clone + 'static> Auth<S> {
         };
         let current = store.list_access_rules(space.id).await.map_err(db)?;
         let allowed =
-            access::may_manage_access(&actor.subject(), &SpaceAccess::of(&space, &current))
+            access::space_permissions(&actor.subject(), &SpaceAccess::of(&space, &current))
+                .contains(Perm::SpaceAccessManage)
                 && actor.allows(Needed::Deploy, Some(&space.name));
         if !allowed {
             return Err(Error::new(

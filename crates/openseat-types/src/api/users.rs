@@ -56,6 +56,12 @@ pub struct User {
     /// after `PATCH` with `reset_password`. Valid for 24 hours.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub one_time_password: Option<String>,
+    /// The server and account permissions the account holds, by name and
+    /// sorted: what its server roles give, whatever the credential of the
+    /// request allows. Filled only by `GET /users/me`; absent in the
+    /// answers of a Hub before roles could be changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
 }
 
 impl std::fmt::Debug for User {
@@ -143,6 +149,7 @@ mod tests {
             created_at: ts("2026-11-29T12:00:00Z"),
             updated_at: ts("2026-11-29T12:00:00Z"),
             one_time_password: None,
+            permissions: Vec::new(),
         }
     }
 

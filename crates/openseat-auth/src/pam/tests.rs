@@ -6,6 +6,7 @@ use super::client::{Client, Failure, Priority};
 use super::*;
 use crate::provider::ProviderSetup;
 use crate::testing::{Hub, T0, addr, config, hub_with};
+use openseat_store::model::ServerRole;
 use openseat_store::repo::{GroupRepo, HostAccountRepo, SessionRepo, TokenRepo, UserRepo};
 use openseat_types::pam_protocol::{Answer, Group, Request, decode_request, encode_answer};
 use std::collections::HashMap;
