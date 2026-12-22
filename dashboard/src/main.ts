@@ -124,6 +124,7 @@ async function start(): Promise<void> {
     return;
   }
   administrator = me.role === "admin";
+  signedInRole = me.role ?? "";
   signedInName = me.name;
   frame(me.name, administrator);
   // Back from the Hub's page of a review: the screen it left, and how it ended.

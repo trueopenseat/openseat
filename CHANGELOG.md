@@ -56,6 +56,11 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   minutes, a change that needs a review, an object changed meanwhile, and a
   sign-in that ended. The sentences that replaced the Hub's message now
   follow it.
+- An empty list says why it is empty and what to do about it, in one
+  paragraph each, with the command in code where there is one (`openseat
+  deploy`, `openseat run`, `openseat secrets set` and the like). Who cannot
+  do the thing is told who can. A test checks every command named against
+  the command reference.
 
 ### Fixes
 

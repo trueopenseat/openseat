@@ -2245,3 +2245,86 @@ fn a_refusal_shows_the_hubs_message_its_code_and_a_link_to_its_entry() {
     );
     assert_eq!(fresh["buttons"], json!(["Sign in again"]), "{seen}");
 }
+
+#[test]
+fn an_empty_list_says_why_and_what_to_do() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    let dave = hub.person("dave", "publisher");
+    let bob = hub.person("bob", "viewer");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": "empty",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "owner": alice.cookie,
+            "publisher": dave.cookie,
+            "viewer": bob.cookie,
+            "space": "report",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let first = |key: &str| seen[key][0].clone();
+
+    // A publisher is told how to make a space, with the command in code.
+    let publisher = first("publisher_list");
+    assert_eq!(
+        publisher["text"],
+        "You have no spaces. | Deploy one with openseat deploy from the project's folder.",
+        "{seen}"
+    );
+    assert_eq!(publisher["commands"], json!(["openseat deploy"]), "{seen}");
+    // A viewer is told whom to ask, and no command.
+    let viewer = first("viewer_list");
+    assert_eq!(
+        viewer["text"], "You have no spaces. | Ask the owner of a space to give you access.",
+        "{seen}"
+    );
+    assert_eq!(viewer["commands"], json!([]), "{seen}");
+
+    // The owner's parts of a space with nothing in it.
+    let deploy = "Deploy one with openseat deploy from the project's folder.";
+    for (part, why) in [
+        ("tab_versions", "No version yet."),
+        ("tab_deployments", "No deployment yet."),
+    ] {
+        assert_eq!(
+            first(part)["text"],
+            format!("{why} | {deploy}"),
+            "{part}: {seen}"
+        );
+    }
+    assert_eq!(
+        first("tab_status")["text"],
+        format!("No instance runs. | {deploy}"),
+        "{seen}"
+    );
+    assert_eq!(
+        first("tab_access")["text"],
+        "No rule gives a user or a group a role. | Give one here, or with openseat access grant.",
+        "{seen}"
+    );
+    assert_eq!(
+        first("tab_secrets")["text"],
+        "The space has no secret. | Set one here, or with openseat secrets set.",
+        "{seen}"
+    );
+    assert_eq!(
+        first("tab_integrations")["text"],
+        "No integration is attached to the space. | Attach one here, or with openseat integrations attach.",
+        "{seen}"
+    );
+    assert_eq!(
+        first("tab_source")["text"],
+        "The space has no Git source. | Set one here, or with openseat source set.",
+        "{seen}"
+    );
+}

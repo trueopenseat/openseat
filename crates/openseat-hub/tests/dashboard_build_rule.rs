@@ -949,3 +949,105 @@ fn a_codes_link_is_its_entry_in_the_troubleshooting_page() {
     }
     assert!(named >= 3, "{named}");
 }
+
+/// Every command the dashboard names is a literal argument of `command(`, and
+/// the command reference knows it.
+#[test]
+fn every_command_the_dashboard_names_is_in_the_command_reference() {
+    let cli = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md"),
+    )
+    .unwrap();
+    let mut found = 0;
+    for (name, text) in sources() {
+        let tokens = lex(&text);
+        for (i, window) in tokens.windows(3).enumerate() {
+            let [call, open, arg] = window else { continue };
+            if call.kind != Kind::Ident || call.text != "command" || open.text != "(" {
+                continue;
+            }
+            // The definition in dom.ts has a name where a call has a literal.
+            if arg.kind != Kind::Str {
+                assert!(name == "dom.ts", "{name}: command( takes a literal");
+                continue;
+            }
+            let next = tokens.get(i + 3).map(|t| t.text.as_str());
+            assert_eq!(next, Some(")"), "{name}: command( takes one literal");
+            let literal = arg.text.trim_matches('"');
+            found += 1;
+            if let Some(rest) = literal.strip_prefix("openseat ") {
+                assert!(
+                    cli.contains(rest),
+                    "{name}: `{literal}` is not in docs/cli.md"
+                );
+            } else {
+                assert!(literal.starts_with('['), "{name}: {literal}");
+            }
+        }
+    }
+    assert!(found >= 12, "{found} commands");
+}
+
+/// The first sentences of the empty lists, which the browser scripts wait for.
+const EMPTY_SENTENCES: &[&str] = &[
+    "You have no spaces.",
+    "No instance runs.",
+    "No version yet.",
+    "No deployment yet.",
+    "Nothing to show.",
+    "No run yet.",
+    "No schedule is set.",
+    "The active version declares no parameters.",
+    "This space has no variants.",
+    "The space has no address.",
+    "No rule gives a user or a group a role.",
+    "No integration is attached to the space.",
+    "The space has no Git source.",
+    "The space has no notification. When a run or a deployment of it ends, nobody is told.",
+    "No variable is set for the launch command.",
+    "The space has no secret.",
+    "There are no users.",
+    "There are no groups.",
+    "There are no integrations.",
+    "There are no backends.",
+    "There are no images.",
+    "There are no content types.",
+    "There are no nodes.",
+    "There are no events in this window.",
+];
+
+#[test]
+fn an_empty_list_is_drawn_by_the_constructor() {
+    let mut given: BTreeSet<String> = BTreeSet::new();
+    for (name, text) in sources() {
+        let tokens = lex(&text);
+        for w in tokens.windows(7) {
+            let literal = |t: &Tok| t.text.trim_matches('"').to_owned();
+            // `h("p", null, "<sentence>"`: a paragraph that is a sentence of a list.
+            if w[0].text == "h"
+                && w[1].text == "("
+                && w[2].text == "\"p\""
+                && w[3].text == ","
+                && w[4].text == "null"
+                && w[5].text == ","
+                && w[6].kind == Kind::Str
+            {
+                let sentence = literal(&w[6]);
+                assert!(
+                    name == "dom.ts" || !EMPTY_SENTENCES.contains(&sentence.as_str()),
+                    "{name}: `{sentence}` is a paragraph of its own: use emptyState"
+                );
+            }
+            if w[0].text == "emptyState" && w[1].text == "(" && w[2].kind == Kind::Str {
+                given.insert(literal(&w[2]));
+            }
+        }
+    }
+    // Each sentence is the first argument of one call of the constructor.
+    for sentence in EMPTY_SENTENCES {
+        assert!(
+            given.contains(*sentence),
+            "{sentence} is not given to emptyState"
+        );
+    }
+}

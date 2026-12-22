@@ -105,6 +105,12 @@ function addressLink(address) {
     }
     return link(checked, "Open ", bdi(new URL(checked).host));
 }
+function command(text) {
+    return h("code", null, text);
+}
+function emptyState(why, ...todo) {
+    return h("div", { class: "empty" }, h("p", null, why), todo.length === 0 ? null : h("p", null, ...todo));
+}
 function bdi(text) {
     return h("bdi", null, visible(cut(text, 200)));
 }
@@ -726,6 +732,12 @@ function codeLink(code) {
     }
     return visible(cut(code, 60));
 }
+function deployLine() {
+    return ["Deploy one with ", command("openseat deploy"), " from the project's folder."];
+}
+function mayPublish() {
+    return signedInRole === "publisher" || signedInRole === "admin";
+}
 function failureParts(e) {
     const f = e;
     if (typeof f.status === "number" && typeof f.message === "string") {
@@ -777,7 +789,11 @@ async function listScreen(mine) {
     const more = h("button", { type: "button", hidden: true }, "Load more");
     const holder = h("div", null);
     const draw = () => {
-        const body = rows.length === 0 ? h("p", null, "You have no spaces.") : spacesTable(rows);
+        const body = rows.length === 0
+            ? mayPublish()
+                ? emptyState("You have no spaces.", ...deployLine())
+                : emptyState("You have no spaces.", "Ask the owner of a space to give you access.")
+            : spacesTable(rows);
         mount(holder, body);
         more.hidden = next === null;
     };
@@ -968,7 +984,7 @@ async function statusTab(mine, body, space, name) {
             counts.set(key, (counts.get(key) ?? 0) + 1);
         }
         const summary = rows.length === 0
-            ? h("p", null, "No instance runs.")
+            ? emptyState("No instance runs.", ...(space.active_version !== null ? ["One starts on the next request."] : deployLine()))
             : h("ul", null, ...Array.from(counts, ([label, n]) => h("li", null, String(n) + " × " + label)));
         mount(body, facts, h("h2", null, "Instances"), summary, rows.length === 0
             ? null
@@ -1024,7 +1040,7 @@ async function versionsTab(mine, body, space, name) {
         const keep = h("input", { type: "checkbox", id: "rollback-keep" });
         const change = mayChange(space);
         mount(body, h("h2", null, "Versions"), rows.length === 0
-            ? h("p", null, "No version yet.")
+            ? emptyState("No version yet.", ...deployLine())
             : table(["Number", "Serving", "Made", "How", "Source", "Interpreter", "Action"], rows.map((v) => [
                 String(v.number),
                 v.active ? "Serving" : "",
@@ -1066,7 +1082,7 @@ async function deploymentsTab(mine, body, name) {
         }
         const rows = itemsOf(answer);
         mount(body, h("h2", null, "Deployments"), rows.length === 0
-            ? h("p", null, "No deployment yet.")
+            ? emptyState("No deployment yet.", ...deployLine())
             : table(["Started", "State", "Phase", "Version", "By", "Ended", "Log"], rows.map((d) => [
                 when(d.created_at),
                 stateMark(d.state),
@@ -1197,7 +1213,7 @@ async function logsTab(mine, body, name, instance) {
     const log = h("pre", { class: "log", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
     const note = h("p", { "aria-live": "polite" }, "Connecting.");
     const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
-    const empty = h("p", null, "Nothing to show.");
+    const empty = emptyState("Nothing to show.", "Lines appear here when an instance writes them.");
     const lines = logView(log, MAX_LINES, empty);
     on(search, {
         input: () => {
@@ -1315,7 +1331,9 @@ async function runsTab(mine, body, space, name) {
     const message = h("p", { "aria-live": "polite" });
     const draw = () => {
         mount(holder, rows.length === 0
-            ? h("p", null, "No run yet.")
+            ? emptyState("No run yet.", ...(mayRun(space)
+                ? ["Start one here, or with ", command("openseat run"), "."]
+                : ["A collaborator or the owner can start one."]))
             : table(["Started", "State", "How", "Version", "By", "Variant", "Ended", "Details", "Action"], rows.map((r) => [
                 when(r.created_at),
                 stateMark(r.state),
@@ -1614,7 +1632,7 @@ async function scheduleTab(mine, body, space, name) {
     const form = scheduleForm(name, at, message);
     const draw = (data) => {
         if (data === null) {
-            mount(holder, h("p", null, "No schedule is set."), mayRun(space) ? form : null);
+            mount(holder, emptyState("No schedule is set.", "Set one here, or with ", command("openseat schedule"), "."), mayRun(space) ? form : null);
             return;
         }
         const paused = data.state === "paused";
@@ -1701,7 +1719,7 @@ async function paramsTab(mine, body, space, name) {
             }
             const keys = Object.keys(answer).sort();
             mount(declared, keys.length === 0
-                ? h("p", null, "The active version declares no parameters.")
+                ? emptyState("The active version declares no parameters.", "Declare them in the project file under ", command("[params]"), ", then deploy again.")
                 : table(["Name", "Type", "Default", "Choices"], keys.map((key) => {
                     const decl = answer[key];
                     return [
@@ -1725,7 +1743,7 @@ async function paramsTab(mine, body, space, name) {
                 return;
             }
             mount(variants, answer.length === 0
-                ? h("p", null, "This space has no variants.")
+                ? emptyState("This space has no variants.", "Declare them in the project file under ", command("[variants.<name>]"), ", then deploy again.")
                 : table(["Name", "Values", "Schedule", "Serves", "Address", "Action"], answer.map((v) => [
                     bdi(v.name),
                     valuesText(v.params),
@@ -1809,7 +1827,7 @@ async function addressesTab(mine, body, space, name) {
         }
         const owner = isOwner(space);
         mount(holder, rows.length === 0
-            ? h("p", null, "The space has no address.")
+            ? emptyState("The space has no address.", ...(owner ? ["Add one here, or with ", command("openseat addresses add"), "."] : []))
             : table(["Address", "Kind", "Names the space", "Certificate", "Link", "Action"], rows.map((a) => [
                 bdi(a.value),
                 kindWords(a.kind),
@@ -1917,7 +1935,7 @@ async function sourceTab(mine, body, space, name) {
             return;
         }
         if (e.code === "source.not_set") {
-            mount(holder, h("p", null, "The space has no Git source."), form);
+            mount(holder, emptyState("The space has no Git source.", "Set one here, or with ", command("openseat source set"), "."), form);
         }
         else {
             stopped(holder, e);
@@ -2060,7 +2078,7 @@ async function notifyTab(mine, body, space, name) {
         : null;
     if ("error" in shown) {
         if (shown.error.code === "notify.not_set") {
-            mount(holder, offNote, h("p", null, "The space has no notification. When a run or a deployment of it ends, nobody is told."), notifyCommands(name, false));
+            mount(holder, offNote, emptyState("The space has no notification. When a run or a deployment of it ends, nobody is told.", ...(isOwner(space) ? ["Set one with ", command("openseat notify"), "."] : [])), notifyCommands(name, false));
         }
         else {
             mount(holder, failed(shown.error));
@@ -2171,7 +2189,7 @@ async function settingsTab(mine, body, space, name) {
             .sort();
         const change = mayChange(space);
         mount(holder, h("p", null, "What the space has set; a key that is not listed has its default. A change is agreed to on a page of the Hub; a setting marked with a star needs your password and the name of the space typed there."), table(["Setting", "Value now", "New value", "Action"], SETTING_KEYS.map((k) => settingRow(k, set[k.key], change, name, at, message))), h("h3", null, "Environment of the launch command"), env.length === 0
-            ? h("p", null, "No variable is set for the launch command.")
+            ? emptyState("No variable is set for the launch command.", "Set one with ", command("openseat settings set"), ".")
             : table(["Variable", "Value", "Action"], env.map((key) => [
                 h("code", null, visible(cut(key.slice(ENV_PREFIX.length), 100))),
                 h("code", null, valueText(set[key])),
@@ -2262,7 +2280,7 @@ async function secretsTab(mine, body, space, name) {
         const rows = itemsOf(answer);
         const change = mayChange(space);
         mount(holder, h("p", null, "A secret reaches the space's instances as an environment variable. Its value is never shown, here or anywhere: the names are all the Hub gives back."), rows.length === 0
-            ? h("p", null, "The space has no secret.")
+            ? emptyState("The space has no secret.", "Set one here, or with ", command("openseat secrets set"), ".")
             : table(["Name", "Changed", "Action"], rows.map((s) => [
                 h("code", null, visible(cut(s.name, 100))),
                 when(s.updated_at),
@@ -2340,7 +2358,7 @@ async function accessTab(mine, body, space, name) {
         mount(holder, h("dl", null, h("dt", null, "Who may open it"), h("dd", null, visibilityWords(data.visibility)), h("dt", null, "The owner"), h("dd", null, bdi(space.owner), " has every role, with no rule.")), h("div", { class: "actions" }, ...VISIBILITIES.filter(([key]) => key !== data.visibility).map(([key, label]) => on(h("button", { type: "button", "aria-label": "Review making the space " + label }, "Make it " + label.toLowerCase()), {
             click: () => ask((now) => ({ visibility: key, rules: now.rules })),
         }))), h("h3", null, "Rules"), data.rules.length === 0
-            ? h("p", null, "No rule gives a user or a group a role.")
+            ? emptyState("No rule gives a user or a group a role.", "Give one here, or with ", command("openseat access grant"), ".")
             : table(["Who", "Kind", "Role", "Action"], data.rules.map((rule) => [
                 bdi(rule.principal),
                 words(rule.principal_kind),
@@ -2418,7 +2436,7 @@ async function integrationsTab(mine, body, space, name) {
         }
         const owner = isOwner(space);
         mount(holder, rows.length === 0
-            ? h("p", null, "No integration is attached to the space.")
+            ? emptyState("No integration is attached to the space.", ...(owner ? ["Attach one here, or with ", command("openseat integrations attach"), "."] : []))
             : table(["Integration", "Acts as", "Attached by", "Attached", "Action"], rows.map((a) => [
                 bdi(a.integration),
                 attachedWords(a.as),
@@ -2466,6 +2484,7 @@ function roleWords(role) {
 }
 let administrator = false;
 let signedInName = "";
+let signedInRole = "";
 function mayAdminister() {
     return administrator;
 }
@@ -2555,7 +2574,7 @@ async function usersScreen(mine, body) {
     const rows = [];
     let next = null;
     const draw = () => {
-        mount(holder, rows.length === 0 ? h("p", null, "There are no users.") : usersTable(rows, at, message));
+        mount(holder, rows.length === 0 ? emptyState("There are no users.", "Create one here, or with ", command("openseat admin users create"), ".") : usersTable(rows, at, message));
         more.hidden = next === null;
     };
     const page = async () => {
@@ -2634,7 +2653,7 @@ async function groupsScreen(mine, body) {
     const rows = [];
     let next = null;
     const draw = () => {
-        mount(holder, rows.length === 0 ? h("p", null, "There are no groups.") : groupsTable(rows, at, message));
+        mount(holder, rows.length === 0 ? emptyState("There are no groups.", "Create one here, or with ", command("openseat admin groups create"), ".") : groupsTable(rows, at, message));
         more.hidden = next === null;
     };
     const page = async () => {
@@ -2729,7 +2748,7 @@ async function integrationsScreen(mine, body) {
             return;
         }
         const rows = itemsOf(answer);
-        mount(holder, rows.length === 0 ? h("p", null, "There are no integrations.") : integrationsTable(rows, at, message));
+        mount(holder, rows.length === 0 ? emptyState("There are no integrations.", "Create one here.") : integrationsTable(rows, at, message));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -2837,7 +2856,7 @@ async function backendsScreen(mine, body) {
         if (stale(mine)) {
             return;
         }
-        mount(holder, rows.length === 0 ? h("p", null, "There are no backends.") : backendsTable(rows, at, message), ...rows.map((b) => kubernetesPanel(b)));
+        mount(holder, rows.length === 0 ? emptyState("There are no backends.", "The operator sets them in the Hub's configuration.") : backendsTable(rows, at, message), ...rows.map((b) => kubernetesPanel(b)));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -2970,7 +2989,7 @@ async function nodesScreen(mine, body) {
         if (stale(mine)) {
             return;
         }
-        mount(holder, answer.nodes.length === 0 ? h("p", null, "There are no nodes.") : nodesTable(answer.nodes, at, message));
+        mount(holder, answer.nodes.length === 0 ? emptyState("There are no nodes.", "A node appears here when its Hub joins.") : nodesTable(answer.nodes, at, message));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -3079,7 +3098,7 @@ async function imagesScreen(mine, body) {
                 ]);
             }
         }
-        mount(holder, lines.length === 0 ? h("p", null, "There are no images.") : table(["Name", "Reference", "Which", "Id", "State", "System", "Used by"], lines));
+        mount(holder, lines.length === 0 ? emptyState("There are no images.", "The operator sets them in the Hub's configuration.") : table(["Name", "Reference", "Which", "Id", "State", "System", "Used by"], lines));
     }
     catch (e) {
         if (!stale(mine)) {
@@ -3104,7 +3123,7 @@ async function typesScreen(mine, body) {
             ["R", versions(interpreters.r)],
             ...interpreters.tools.map((t) => [bdi(t.name), bdi(t.version)]),
         ]), h("h3", null, "Content types"), types.items.length === 0
-            ? h("p", null, "There are no content types.")
+            ? emptyState("There are no content types.", "The operator sets them in the Hub's configuration.")
             : table(["Name", "Kind", "Api", "Definition", "Origin", "Notes"], types.items.map((t) => [
                 bdi(t.name),
                 bdi(t.kind),
@@ -3141,7 +3160,7 @@ async function eventsScreen(mine, body) {
         const needle = valueOf(search).toLowerCase();
         const shown = needle === "" ? rows : rows.filter((e) => eventText(e).toLowerCase().includes(needle));
         mount(holder, rows.length === 0
-            ? h("p", null, "There are no events in this window.")
+            ? emptyState("There are no events in this window.", "Choose an earlier time.")
             : h("div", null, h("p", null, String(shown.length) + " of " + String(rows.length) + " events loaded, oldest first."), eventsTable(shown)));
         more.hidden = next === null;
     };
@@ -3325,6 +3344,7 @@ async function start() {
         return;
     }
     administrator = me.role === "admin";
+    signedInRole = me.role ?? "";
     signedInName = me.name;
     frame(me.name, administrator);
     const review = takeReview();

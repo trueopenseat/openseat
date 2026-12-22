@@ -137,6 +137,18 @@ function addressLink(address: string): HTMLElement | null {
   return link(checked, "Open ", bdi(new URL(checked).host));
 }
 
+// A command of the command line, as the page names it. The text is always a
+// literal of the code (a test checks each one against the command reference).
+function command(text: string): HTMLElement {
+  return h("code", null, text);
+}
+
+// What a list says when it has nothing: why it is empty, and below it what to
+// do about that. The one way a list says so.
+function emptyState(why: string, ...todo: Kid[]): HTMLElement {
+  return h("div", { class: "empty" }, h("p", null, why), todo.length === 0 ? null : h("p", null, ...todo));
+}
+
 // Foreign text with its direction contained.
 function bdi(text: string): HTMLElement {
   return h("bdi", null, visible(cut(text, 200)));

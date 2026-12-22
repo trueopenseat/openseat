@@ -65,7 +65,12 @@ async function runsTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
     mount(
       holder,
       rows.length === 0
-        ? h("p", null, "No run yet.")
+        ? emptyState(
+            "No run yet.",
+            ...(mayRun(space)
+              ? ["Start one here, or with ", command("openseat run"), "."]
+              : ["A collaborator or the owner can start one."]),
+          )
         : table(
             ["Started", "State", "How", "Version", "By", "Variant", "Ended", "Details", "Action"],
             rows.map((r) => [

@@ -80,7 +80,7 @@ async function accessTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       ),
       h("h3", null, "Rules"),
       data.rules.length === 0
-        ? h("p", null, "No rule gives a user or a group a role.")
+        ? emptyState("No rule gives a user or a group a role.", "Give one here, or with ", command("openseat access grant"), ".")
         : table(
             ["Who", "Kind", "Role", "Action"],
             data.rules.map((rule) => [

@@ -79,6 +79,9 @@ button { cursor: pointer; }
 .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.75rem 0; }
 .field { margin: 0.5rem 0; }
 .field label { display: block; }
+.empty { margin: 0.5rem 0; }
+.empty p { margin: 0.25rem 0; }
+.empty p:first-child { font-weight: 600; }
 .note { border-left: 3px solid var(--os-link); padding: 0.25rem 0.75rem; margin: 0.5rem 0; }
 details { margin: 0.75rem 0; }
 summary { cursor: pointer; }

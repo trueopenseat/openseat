@@ -51,7 +51,10 @@ async function addressesTab(mine: number, body: HTMLElement, space: SpaceRow, na
     mount(
       holder,
       rows.length === 0
-        ? h("p", null, "The space has no address.")
+        ? emptyState(
+            "The space has no address.",
+            ...(owner ? ["Add one here, or with ", command("openseat addresses add"), "."] : []),
+          )
         : table(
             ["Address", "Kind", "Names the space", "Certificate", "Link", "Action"],
             rows.map((a) => [

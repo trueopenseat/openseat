@@ -114,6 +114,16 @@ function codeLink(code: string): Kid {
 
 // A refusal of the Hub in words: its message, its code in brackets, and what
 // to do about it.
+// What to do to have a version: the one line that every list of a space with
+// nothing deployed gives.
+function deployLine(): Kid[] {
+  return ["Deploy one with ", command("openseat deploy"), " from the project's folder."];
+}
+
+function mayPublish(): boolean {
+  return signedInRole === "publisher" || signedInRole === "admin";
+}
+
 function failureParts(e: unknown): Kid[] {
   const f = e as Partial<ApiFailure>;
   if (typeof f.status === "number" && typeof f.message === "string") {
@@ -190,7 +200,12 @@ async function listScreen(mine: number): Promise<void> {
   const more = h("button", { type: "button", hidden: true }, "Load more");
   const holder = h("div", null);
   const draw = (): void => {
-    const body = rows.length === 0 ? h("p", null, "You have no spaces.") : spacesTable(rows);
+    const body =
+      rows.length === 0
+        ? mayPublish()
+          ? emptyState("You have no spaces.", ...deployLine())
+          : emptyState("You have no spaces.", "Ask the owner of a space to give you access.")
+        : spacesTable(rows);
     mount(holder, body);
     more.hidden = next === null;
   };
@@ -449,7 +464,10 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     }
     const summary =
       rows.length === 0
-        ? h("p", null, "No instance runs.")
+        ? emptyState(
+            "No instance runs.",
+            ...(space.active_version !== null ? ["One starts on the next request."] : deployLine()),
+          )
         : h("ul", null, ...Array.from(counts, ([label, n]) => h("li", null, String(n) + " × " + label)));
     mount(
       body,
@@ -535,7 +553,7 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
       body,
       h("h2", null, "Versions"),
       rows.length === 0
-        ? h("p", null, "No version yet.")
+        ? emptyState("No version yet.", ...deployLine())
         : table(
             ["Number", "Serving", "Made", "How", "Source", "Interpreter", "Action"],
             rows.map((v) => [
@@ -594,7 +612,7 @@ async function deploymentsTab(mine: number, body: HTMLElement, name: string): Pr
       body,
       h("h2", null, "Deployments"),
       rows.length === 0
-        ? h("p", null, "No deployment yet.")
+        ? emptyState("No deployment yet.", ...deployLine())
         : table(
             ["Started", "State", "Phase", "Version", "By", "Ended", "Log"],
             rows.map((d) => [
@@ -752,7 +770,7 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
   const log = h("pre", { class: "log", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
   const note = h("p", { "aria-live": "polite" }, "Connecting.");
   const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
-  const empty = h("p", null, "Nothing to show.");
+  const empty = emptyState("Nothing to show.", "Lines appear here when an instance writes them.");
   const lines = logView(log, MAX_LINES, empty);
   on(search, {
     input: () => {

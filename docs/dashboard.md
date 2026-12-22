@@ -254,6 +254,12 @@ An administrator sees **Administration** in the frame, with **Users** and
 found" for them (the Hub refuses their calls all the same, with
 `auth.forbidden`).
 
+**Empty lists.** A list with nothing in it says why, in its first sentence, and
+below it what to do: the command that makes the thing (named in code), or who
+may make it ("A collaborator or the owner can start one."). The commands are
+those of the [command reference](cli.md). A person who may not make the thing
+is not told to.
+
 **The sign-in again.** An administrator's reads (the users, a user, the groups,
 a group, a user's identities) are answered to a dashboard token only if its
 session proved who the person is within the last 15 minutes: a password typed,

@@ -113,7 +113,11 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
   const form = scheduleForm(name, at, message);
   const draw = (data: ScheduleData | null): void => {
     if (data === null) {
-      mount(holder, h("p", null, "No schedule is set."), mayRun(space) ? form : null);
+      mount(
+        holder,
+        emptyState("No schedule is set.", "Set one here, or with ", command("openseat schedule"), "."),
+        mayRun(space) ? form : null,
+      );
       return;
     }
     const paused = data.state === "paused";
@@ -268,7 +272,12 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       mount(
         declared,
         keys.length === 0
-          ? h("p", null, "The active version declares no parameters.")
+          ? emptyState(
+              "The active version declares no parameters.",
+              "Declare them in the project file under ",
+              command("[params]"),
+              ", then deploy again.",
+            )
           : table(
               ["Name", "Type", "Default", "Choices"],
               keys.map((key) => {
@@ -297,7 +306,12 @@ async function paramsTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       mount(
         variants,
         answer.length === 0
-          ? h("p", null, "This space has no variants.")
+          ? emptyState(
+            "This space has no variants.",
+            "Declare them in the project file under ",
+            command("[variants.<name>]"),
+            ", then deploy again.",
+          )
           : table(
               ["Name", "Values", "Schedule", "Serves", "Address", "Action"],
               answer.map((v) => [

@@ -40,7 +40,10 @@ async function integrationsTab(mine: number, body: HTMLElement, space: SpaceRow,
     mount(
       holder,
       rows.length === 0
-        ? h("p", null, "No integration is attached to the space.")
+        ? emptyState(
+            "No integration is attached to the space.",
+            ...(owner ? ["Attach one here, or with ", command("openseat integrations attach"), "."] : []),
+          )
         : table(
             ["Integration", "Acts as", "Attached by", "Attached", "Action"],
             rows.map((a) => [

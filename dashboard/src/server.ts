@@ -68,7 +68,7 @@ async function integrationsScreen(mine: number, body: HTMLElement): Promise<void
       return;
     }
     const rows = itemsOf(answer);
-    mount(holder, rows.length === 0 ? h("p", null, "There are no integrations.") : integrationsTable(rows, at, message));
+    mount(holder, rows.length === 0 ? emptyState("There are no integrations.", "Create one here.") : integrationsTable(rows, at, message));
   } catch (e) {
     if (!stale(mine)) {
       stopped(holder, e);
@@ -287,7 +287,7 @@ async function backendsScreen(mine: number, body: HTMLElement): Promise<void> {
     }
     mount(
       holder,
-      rows.length === 0 ? h("p", null, "There are no backends.") : backendsTable(rows, at, message),
+      rows.length === 0 ? emptyState("There are no backends.", "The operator sets them in the Hub's configuration.") : backendsTable(rows, at, message),
       ...rows.map((b) => kubernetesPanel(b)),
     );
   } catch (e) {
@@ -559,7 +559,7 @@ async function nodesScreen(mine: number, body: HTMLElement): Promise<void> {
     if (stale(mine)) {
       return;
     }
-    mount(holder, answer.nodes.length === 0 ? h("p", null, "There are no nodes.") : nodesTable(answer.nodes, at, message));
+    mount(holder, answer.nodes.length === 0 ? emptyState("There are no nodes.", "A node appears here when its Hub joins.") : nodesTable(answer.nodes, at, message));
   } catch (e) {
     if (!stale(mine)) {
       stopped(holder, e);
@@ -710,7 +710,7 @@ async function imagesScreen(mine: number, body: HTMLElement): Promise<void> {
         ]);
       }
     }
-    mount(holder, lines.length === 0 ? h("p", null, "There are no images.") : table(["Name", "Reference", "Which", "Id", "State", "System", "Used by"], lines));
+    mount(holder, lines.length === 0 ? emptyState("There are no images.", "The operator sets them in the Hub's configuration.") : table(["Name", "Reference", "Which", "Id", "State", "System", "Used by"], lines));
   } catch (e) {
     if (!stale(mine)) {
       stopped(holder, e);
@@ -764,7 +764,7 @@ async function typesScreen(mine: number, body: HTMLElement): Promise<void> {
       ),
       h("h3", null, "Content types"),
       types.items.length === 0
-        ? h("p", null, "There are no content types.")
+        ? emptyState("There are no content types.", "The operator sets them in the Hub's configuration.")
         : table(
             ["Name", "Kind", "Api", "Definition", "Origin", "Notes"],
             types.items.map((t) => [
@@ -826,7 +826,7 @@ async function eventsScreen(mine: number, body: HTMLElement): Promise<void> {
     mount(
       holder,
       rows.length === 0
-        ? h("p", null, "There are no events in this window.")
+        ? emptyState("There are no events in this window.", "Choose an earlier time.")
         : h("div", null, h("p", null, String(shown.length) + " of " + String(rows.length) + " events loaded, oldest first."), eventsTable(shown)),
     );
     more.hidden = next === null;

@@ -3,7 +3,7 @@
 // See e2e_dashboard_browser.rs, which decides from what this prints.
 //
 // Input: the environment variable OPENSEAT_BROWSER_TEST, a JSON object:
-//   part       "names" (the wordmark and the titles) "regions" (the live regions) or "errors" (a refusal with its code)
+//   part       "names" (the wordmark and the titles) "regions" (the live regions) "errors" (a refusal with its code) or "empty" (empty lists)
 //   hub        the Hub's origin
 //   dashboard  the dashboard's origin
 //   cookie     the Hub's session cookie of a publisher, "name=value"
@@ -229,9 +229,44 @@ async function errors(browser, out, step) {
   await context.close();
 }
 
+async function empty(browser, out, step) {
+  const read = async (page) => page.evaluate(() => Array.from(document.querySelectorAll('#view .empty')).map((e) => ({
+    text: Array.from(e.querySelectorAll('p')).map((p) => p.textContent).join(' | '),
+    commands: Array.from(e.querySelectorAll('code')).map((c) => c.textContent),
+  })));
+  const list = async (cookie, key) => {
+    const context = await signedIn(browser, cookie);
+    const page = await context.newPage();
+    watch(page, out);
+    await enter(page, input.dashboard + '/');
+    await page.getByRole('heading', { name: 'Spaces' }).waitFor();
+    if (key !== null) {
+      await page.locator('#view .empty').first().waitFor();
+      out[key] = await read(page);
+    }
+    return { context, page };
+  };
+  // A publisher with no space is told how to make one; a viewer, whom to ask.
+  await (await list(input.publisher, 'publisher_list')).context.close();
+  await (await list(input.viewer, 'viewer_list')).context.close();
+  step('the empty list of spaces');
+  // The owner of a space with nothing in it.
+  const { context, page } = await list(input.owner, null);
+  for (const tab of ['', 'versions', 'deployments', 'access', 'secrets', 'settings', 'integrations', 'source']) {
+    await page.evaluate((t) => { window.location.hash = '#/spaces/' + 'report' + (t === '' ? '' : '/' + t); }, tab);
+    await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
+    await page.waitForFunction(() => document.querySelector('#view [aria-busy]') === null);
+    await page.locator('#view .empty').first().waitFor();
+    out['tab_' + (tab === '' ? 'status' : tab)] = await read(page);
+  }
+  step('the empty parts of a space');
+  await context.close();
+}
+
 run([], async (browser, out, step) => {
   if (input.part === 'names') await names(browser, out, step);
   else if (input.part === 'regions') await regions(browser, out, step);
   else if (input.part === 'errors') await errors(browser, out, step);
+  else if (input.part === 'empty') await empty(browser, out, step);
   else throw new Error('unknown part ' + input.part);
 });
