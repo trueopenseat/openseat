@@ -122,6 +122,7 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`restore.timeout`](../troubleshooting.md#restoretimeout) | none | operator |
 | [`restore.disk_limit`](../troubleshooting.md#restoredisk_limit) | none | bundle |
 | [`restore.disk_low`](../troubleshooting.md#restoredisk_low) | none | operator |
+| [`restore.private_registry_unsupported`](../troubleshooting.md#restoreprivate_registry_unsupported) | none | operator |
 | [`restore.build_note_unknown`](../troubleshooting.md#restorebuild_note_unknown) | none | operator |
 
 ## instance
