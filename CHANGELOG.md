@@ -29,6 +29,11 @@ limitations in [docs/known-limitations.md](./docs/known-limitations.md).
   into callouts, and fails on a document nobody placed or a broken link.
 
 ### The dashboard, piece FE-P1
+- An empty list offers a person only what they may do: a reader of a space is
+  not told to deploy or to set something. The header of a space says its state
+  once. A reader sees a note, not a refusal, where the instances would be.
+  Small targets (the header's links, a checkbox's label, a list's links) are
+  at least 24 by 24 pixels, and a second error is announced without the first.
 
 - The dashboard wears the colours and fonts of the site theme
   (`tokens.css`, release 0.2.0). Its own colours are gone, so it follows

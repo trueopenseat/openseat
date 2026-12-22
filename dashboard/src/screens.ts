@@ -120,8 +120,14 @@ function codeLink(code: string): Kid {
 // to do about it.
 // What to do to have a version: the one line that every list of a space with
 // nothing deployed gives.
+// Only a person who may deploy to the space is told how; the others read the
+// reason alone.
 function deployLine(): Kid[] {
   return ["Deploy one with ", command("openseat deploy"), " from the project's folder."];
+}
+
+function deployLineFor(space: SpaceRow): Kid[] {
+  return mayRun(space) ? deployLine() : [];
 }
 
 function mayPublish(): boolean {
@@ -377,8 +383,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
       null,
       stateMark(space.state),
       " ",
-      spaceStateWords(space.state),
-      " ",
+      ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]),
       addressLink(space.url),
     ),
     tabs,
@@ -402,7 +407,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
       break;
     case "deployments":
       if (id === null) {
-        await deploymentsTab(mine, body, name);
+        await deploymentsTab(mine, body, space, name);
       } else {
         await deploymentTab(mine, body, name, id);
       }
@@ -457,6 +462,11 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     h("dt", null, "Last changed"),
     h("dd", null, when(space.updated_at)),
   );
+  if (!mayRun(space)) {
+    // The Hub shows the instances to a collaborator or the owner only.
+    mount(body, facts, h("h2", null, "Instances"), h("p", null, "Only a collaborator or the owner of the space sees its instances."));
+    return;
+  }
   mount(body, facts, h("h2", null, "Instances"), h("p", { "aria-busy": "true" }, "Loading."));
   try {
     const answer = await call<Page<InstanceRow> | InstanceRow[]>(
@@ -475,7 +485,7 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       rows.length === 0
         ? emptyState(
             "No instance runs.",
-            ...(space.active_version !== null ? ["One starts on the next request."] : deployLine()),
+            ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space)),
           )
         : h("ul", null, ...Array.from(counts, ([label, n]) => h("li", null, String(n) + " × " + label)));
     mount(
@@ -562,7 +572,7 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
       body,
       h("h2", null, "Versions"),
       rows.length === 0
-        ? emptyState("No version yet.", ...deployLine())
+        ? emptyState("No version yet.", ...deployLineFor(space))
         : table(
             ["Number", "Serving", "Made", "How", "Source", "Interpreter", "Action"],
             rows.map((v) => [
@@ -607,7 +617,7 @@ function sourceText(source: { repository?: string; ref?: string; commit?: string
   return [source.repository, source.ref, commit].filter((p) => p).join(" ");
 }
 
-async function deploymentsTab(mine: number, body: HTMLElement, name: string): Promise<void> {
+async function deploymentsTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
   mount(body, h("h2", null, "Deployments"), h("p", { "aria-busy": "true" }, "Loading."));
   try {
     const answer = await call<Page<DeploymentRow> | DeploymentRow[]>(
@@ -621,7 +631,7 @@ async function deploymentsTab(mine: number, body: HTMLElement, name: string): Pr
       body,
       h("h2", null, "Deployments"),
       rows.length === 0
-        ? emptyState("No deployment yet.", ...deployLine())
+        ? emptyState("No deployment yet.", ...deployLineFor(space))
         : table(
             ["Started", "State", "Phase", "Version", "By", "Ended", "Log"],
             rows.map((d) => [

@@ -501,7 +501,9 @@ default. Set at least:
     `server.hub_host`, for example to `dashboard.<your hub_host>`. It needs a
     DNS record of its own, and the certificate in `server.tls_cert` must name
     it, so that browsers accept the connection. `openseat-hub check` warns when
-    it does not. Set `[dashboard] enabled = false` for a Hub without it.
+    it does not. Set `[dashboard] enabled = false` for a Hub without it. A Hub that uses
+    [same-origin mode](./configuration.md#same-origin-mode) must set it, as
+    the Hub refuses the dashboard there.
 *   The certificates, or none. The Hub can terminate TLS itself: set
     `server.tls_cert` and `server.tls_key`, and `content.tls_cert` and
     `content.tls_key` for a wildcard certificate of the content domain.

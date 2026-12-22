@@ -233,6 +233,10 @@ async function errors(browser, out, step) {
 }
 
 async function empty(browser, out, step) {
+  out.refusals = [];
+  const note = (page) => page.on('response', (r) => {
+    if (r.status() >= 400) out.refusals.push(r.status() + ' ' + new URL(r.url()).pathname);
+  });
   const read = async (page) => page.evaluate(() => Array.from(document.querySelectorAll('#view .empty')).map((e) => ({
     text: Array.from(e.querySelectorAll('p')).map((p) => p.textContent).join(' | '),
     commands: Array.from(e.querySelectorAll('code')).map((c) => c.textContent),
@@ -241,6 +245,17 @@ async function empty(browser, out, step) {
     const context = await signedIn(browser, cookie);
     const page = await context.newPage();
     watch(page, out);
+    note(page);
+    if (key !== null) {
+      // The space every user may read (made for the parts below) is left out,
+      // so that these people have none.
+      await page.route(/\/api\/v1\/spaces\?/, async (route) => {
+        const res = await route.fetch();
+        const body = await res.json();
+        body.items = body.items.filter((row) => row.name !== 'shared');
+        await route.fulfill({ response: res, json: body });
+      });
+    }
     await enter(page, input.dashboard + '/');
     await page.getByRole('heading', { name: 'Spaces' }).waitFor();
     if (key !== null) {
@@ -263,7 +278,39 @@ async function empty(browser, out, step) {
     out['tab_' + (tab === '' ? 'status' : tab)] = await read(page);
   }
   step('the empty parts of a space');
+  // The header says the state once: the chip alone for failed, the chip and a
+  // sentence for a state that needs one.
+  const states = { failed: 'failed', starting: 'starting' };
+  await page.route(/\/api\/v1\/spaces\/report$/, async (route) => {
+    const res = await route.fetch();
+    const body = await res.json();
+    body.state = states.current;
+    await route.fulfill({ response: res, json: body });
+  });
+  for (const state of ['failed', 'starting', 'serving']) {
+    states.current = state;
+    await page.evaluate(() => { window.location.hash = '#/spaces/report/settings'; });
+    await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
+    await page.evaluate(() => { window.location.hash = '#/spaces/report'; });
+    await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
+    await page.waitForFunction(() => document.querySelector('#view [aria-busy]') === null);
+    out['header_' + state] = await page.evaluate(() => document.querySelector('#view h1 + p').textContent.replace(/\s+/g, ' ').trim());
+  }
+  step('the header of a space');
   await context.close();
+  // A person who may only read a space is offered nothing to do in it.
+  const viewing = await list(input.reader, null);
+  for (const tab of ['', 'versions', 'deployments', 'source']) {
+    await viewing.page.evaluate((t) => { window.location.hash = '#/spaces/shared' + (t === '' ? '' : '/' + t); }, tab);
+    await viewing.page.getByRole('heading', { name: 'shared', level: 1 }).waitFor();
+    await viewing.page.waitForFunction(() => document.querySelector('#view [aria-busy]') === null);
+    await viewing.page.waitForTimeout(500);
+    out['viewer_' + (tab === '' ? 'status' : tab)] = await read(viewing.page);
+    out['viewer_text_' + (tab === '' ? 'status' : tab)] = await viewing.page.evaluate(() => document.querySelector('#view').innerText);
+  }
+  step('the empty parts of a space, for a viewer');
+  await viewing.context.close();
+  normalised(out);
 }
 
 // The console's complaints without what changes from run to run: the port of

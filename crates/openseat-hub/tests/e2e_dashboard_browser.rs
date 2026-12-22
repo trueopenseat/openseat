@@ -46,6 +46,33 @@ fn complaints(seen: &serde_json::Value) -> Vec<String> {
     all
 }
 
+/// What the console of this run may hold, given what the test provoked.
+/// Chromium puts a refused request on its console, so its list is exact. The
+/// others print no such line (and word a blocked script in their own way), so
+/// they must only show nothing that was not provoked: no page error, and no
+/// other complaint.
+fn complaints_are(seen: &serde_json::Value, mut expected: Vec<String>) {
+    expected.sort();
+    let got = complaints(seen);
+    if reports_refusals(seen) {
+        assert_eq!(got, expected, "{seen}");
+    } else {
+        // A script the test blocked is worded per browser: net::ERR_FAILED
+        // is Chromium's.
+        let blocked = expected.iter().any(|e| e.contains("net::ERR_"));
+        assert!(
+            got.iter().all(|e| {
+                expected.contains(e)
+                    || e.starts_with("failed: /assets/app.js ")
+                    || (blocked
+                        && e.starts_with("Failed to load resource: ")
+                        && !e.contains("status of"))
+            }),
+            "{seen}"
+        );
+    }
+}
+
 /// The browser's words for a refusal of the Hub that a screen asked for.
 fn refused(status: &str) -> String {
     format!("Failed to load resource: the server responded with a status of {status}")
@@ -2150,11 +2177,7 @@ fn the_dashboard_has_its_name_its_wordmark_and_a_title_for_each_screen() {
     assert_eq!(narrow["overflow"], 0, "{seen}");
     // The one thing the browser objected to: the Hub's 404 for the space whose
     // name is a control character, which the page asked for and showed.
-    assert_eq!(
-        complaints(&seen),
-        vec![refused("404 (Not Found)")],
-        "{seen}"
-    );
+    complaints_are(&seen, vec![refused("404 (Not Found)")]);
 }
 
 #[test]
@@ -2219,8 +2242,7 @@ fn the_live_regions_are_there_from_the_first_paint_and_are_kept_across_screens()
         refused("404 (Not Found)"),
         refused("503 (Service Unavailable)"),
     ];
-    expected.sort();
-    assert_eq!(complaints(&seen), expected, "{seen}");
+    complaints_are(&seen, expected);
 }
 
 #[test]
@@ -2287,8 +2309,7 @@ fn a_refusal_shows_the_hubs_message_its_code_and_a_link_to_its_entry() {
         refused("500 (Internal Server Error)"),
         refused("500 (Internal Server Error)"),
     ];
-    expected.sort();
-    assert_eq!(complaints(&seen), expected, "{seen}");
+    complaints_are(&seen, expected);
 }
 
 #[test]
@@ -2301,7 +2322,9 @@ fn an_empty_list_says_why_and_what_to_do() {
     let alice = hub.person("alice", "publisher");
     let dave = hub.person("dave", "publisher");
     let bob = hub.person("bob", "viewer");
+    let carol = hub.person("carol", "viewer");
     hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    hub.add_space("shared", "alice", Visibility::AllUsers, None, "static", 1);
     let seen = drive(
         "dashboard_shell.cjs",
         &json!({
@@ -2311,6 +2334,7 @@ fn an_empty_list_says_why_and_what_to_do() {
             "owner": alice.cookie,
             "publisher": dave.cookie,
             "viewer": bob.cookie,
+            "reader": carol.cookie,
             "space": "report",
         }),
         String::new,
@@ -2371,6 +2395,59 @@ fn an_empty_list_says_why_and_what_to_do() {
         first("tab_source")["text"],
         "The space has no Git source. | Set one here, or with openseat source set.",
         "{seen}"
+    );
+
+    // Someone who may only read a space is offered nothing to do in it: no
+    // command and no "here", whichever part they open. (The Hub gives them the
+    // facts of the space and nothing else of it, so the parts say so or show
+    // its refusal.)
+    for part in ["status", "versions", "deployments", "source"] {
+        let text = seen[format!("viewer_text_{part}")].as_str().unwrap();
+        assert!(
+            !text.contains("openseat ")
+                && !text.contains("here, or with")
+                && !text.contains("Deploy one"),
+            "{part}: {text}"
+        );
+        assert_eq!(seen[format!("viewer_{part}")], json!([]), "{part}: {seen}");
+    }
+    assert!(
+        seen["viewer_text_status"]
+            .as_str()
+            .unwrap()
+            .contains("Only a collaborator or the owner of the space sees its instances."),
+        "{seen}"
+    );
+
+    // The header names the state once.
+    let header = |state: &str| seen[format!("header_{state}")].as_str().unwrap().to_owned();
+    assert!(header("failed").starts_with("failed Open "), "{seen}");
+    assert!(
+        header("starting").starts_with("starting The first instance is starting. Open "),
+        "{seen}"
+    );
+    assert!(header("serving").starts_with("serving Open "), "{seen}");
+    // What the browser objected to is what the script made the Hub give: the
+    // 409 of a space with no source (the code the screen reads as empty), and
+    // the three parts a reader of a space may not open.
+    assert_eq!(
+        seen["refusals"],
+        json!([
+            "409 /api/v1/spaces/report/source",
+            "403 /api/v1/spaces/shared/versions",
+            "403 /api/v1/spaces/shared/deployments",
+            "403 /api/v1/spaces/shared/source"
+        ]),
+        "{seen}"
+    );
+    complaints_are(
+        &seen,
+        vec![
+            refused("409 (Conflict)"),
+            refused("403 (Forbidden)"),
+            refused("403 (Forbidden)"),
+            refused("403 (Forbidden)"),
+        ],
     );
 }
 
@@ -2466,11 +2543,7 @@ fn every_refusal_of_a_screen_is_announced_and_two_in_one_screen_both() {
         "{seen}"
     );
     // Three refusals of the Hub, 503 each.
-    assert_eq!(
-        complaints(&seen),
-        vec![refused("503 (Service Unavailable)"); 3],
-        "{seen}"
-    );
+    complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 3]);
 }
 
 #[test]
@@ -2484,11 +2557,7 @@ fn a_long_code_wraps_at_320_pixels() {
         seen["long_code"]["overflow"].as_i64().unwrap() <= 0,
         "{seen}"
     );
-    assert_eq!(
-        complaints(&seen),
-        vec![refused("500 (Internal Server Error)")],
-        "{seen}"
-    );
+    complaints_are(&seen, vec![refused("500 (Internal Server Error)")]);
 }
 
 #[test]

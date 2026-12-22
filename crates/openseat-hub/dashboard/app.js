@@ -183,7 +183,7 @@ function spaceStateWords(state) {
         case "starting":
             return "The first instance is starting.";
         case "serving":
-            return "Serving.";
+            return "";
         case "at_capacity":
             return "Every slot is in use and no further instance may start.";
         case "crash_loop":
@@ -191,7 +191,7 @@ function spaceStateWords(state) {
         case "platform_changed":
             return "Its environment was built for another platform. Deploy it again.";
         default:
-            return visible(cut(state.replace(/_/g, " "), 40));
+            return "";
     }
 }
 function words(state) {
@@ -735,6 +735,9 @@ function codeLink(code) {
 function deployLine() {
     return ["Deploy one with ", command("openseat deploy"), " from the project's folder."];
 }
+function deployLineFor(space) {
+    return mayRun(space) ? deployLine() : [];
+}
 function mayPublish() {
     return signedInRole === "publisher" || signedInRole === "admin";
 }
@@ -913,7 +916,7 @@ async function spaceScreen(mine, name, tab, id) {
     const shownTab = TABS.find(([key]) => key === tab);
     setTitle(shownTab === undefined ? "Status" : shownTab[1], name);
     const tabs = h("nav", { "aria-label": "Parts of the space" }, h("ul", { class: "tabs" }, ...shown.map(([key, label]) => h("li", null, h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, label)))));
-    mount(view, link(route(), "All spaces"), h("h1", null, bdi(space.name)), h("p", null, stateMark(space.state), " ", spaceStateWords(space.state), " ", addressLink(space.url)), tabs, body);
+    mount(view, link(route(), "All spaces"), h("h1", null, bdi(space.name)), h("p", null, stateMark(space.state), " ", ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]), addressLink(space.url)), tabs, body);
     switch (tab) {
         case "versions":
             await versionsTab(mine, body, space, name);
@@ -932,7 +935,7 @@ async function spaceScreen(mine, name, tab, id) {
             break;
         case "deployments":
             if (id === null) {
-                await deploymentsTab(mine, body, name);
+                await deploymentsTab(mine, body, space, name);
             }
             else {
                 await deploymentTab(mine, body, name, id);
@@ -973,6 +976,10 @@ async function spaceScreen(mine, name, tab, id) {
 }
 async function statusTab(mine, body, space, name) {
     const facts = h("dl", null, h("dt", null, "Owner"), h("dd", null, bdi(space.owner)), h("dt", null, "Title"), h("dd", null, space.title === null ? "None" : bdi(space.title)), h("dt", null, "Type"), h("dd", null, space.type === "" ? "None yet" : bdi(space.type)), h("dt", null, "Visible to"), h("dd", null, words(space.visibility)), h("dt", null, "Active version"), h("dd", null, space.active_version === null ? "None" : String(space.active_version)), h("dt", null, "Last changed"), h("dd", null, when(space.updated_at)));
+    if (!mayRun(space)) {
+        mount(body, facts, h("h2", null, "Instances"), h("p", null, "Only a collaborator or the owner of the space sees its instances."));
+        return;
+    }
     mount(body, facts, h("h2", null, "Instances"), h("p", { "aria-busy": "true" }, "Loading."));
     try {
         const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/instances");
@@ -986,7 +993,7 @@ async function statusTab(mine, body, space, name) {
             counts.set(key, (counts.get(key) ?? 0) + 1);
         }
         const summary = rows.length === 0
-            ? emptyState("No instance runs.", ...(space.active_version !== null ? ["One starts on the next request."] : deployLine()))
+            ? emptyState("No instance runs.", ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space)))
             : h("ul", null, ...Array.from(counts, ([label, n]) => h("li", null, String(n) + " × " + label)));
         mount(body, facts, h("h2", null, "Instances"), summary, rows.length === 0
             ? null
@@ -1042,7 +1049,7 @@ async function versionsTab(mine, body, space, name) {
         const keep = h("input", { type: "checkbox", id: "rollback-keep" });
         const change = mayChange(space);
         mount(body, h("h2", null, "Versions"), rows.length === 0
-            ? emptyState("No version yet.", ...deployLine())
+            ? emptyState("No version yet.", ...deployLineFor(space))
             : table(["Number", "Serving", "Made", "How", "Source", "Interpreter", "Action"], rows.map((v) => [
                 String(v.number),
                 v.active ? "Serving" : "",
@@ -1075,7 +1082,7 @@ function sourceText(source) {
     const commit = source.commit === undefined ? "" : source.commit.slice(0, 12);
     return [source.repository, source.ref, commit].filter((p) => p).join(" ");
 }
-async function deploymentsTab(mine, body, name) {
+async function deploymentsTab(mine, body, space, name) {
     mount(body, h("h2", null, "Deployments"), h("p", { "aria-busy": "true" }, "Loading."));
     try {
         const answer = await call("/api/v1/spaces/" + encodeURIComponent(name) + "/deployments");
@@ -1084,7 +1091,7 @@ async function deploymentsTab(mine, body, name) {
         }
         const rows = itemsOf(answer);
         mount(body, h("h2", null, "Deployments"), rows.length === 0
-            ? emptyState("No deployment yet.", ...deployLine())
+            ? emptyState("No deployment yet.", ...deployLineFor(space))
             : table(["Started", "State", "Phase", "Version", "By", "Ended", "Log"], rows.map((d) => [
                 when(d.created_at),
                 stateMark(d.state),
@@ -1688,7 +1695,7 @@ async function scheduleTab(mine, body, space, name) {
     const form = scheduleForm(name, at, message);
     const draw = (data) => {
         if (data === null) {
-            mount(holder, emptyState("No schedule is set.", "Set one here, or with ", command("openseat schedule"), "."), mayRun(space) ? form : null);
+            mount(holder, emptyState("No schedule is set.", ...(mayRun(space) ? ["Set one here, or with ", command("openseat schedule"), "."] : [])), mayRun(space) ? form : null);
             return;
         }
         const paused = data.state === "paused";
@@ -1991,7 +1998,7 @@ async function sourceTab(mine, body, space, name) {
             return;
         }
         if (e.code === "source.not_set") {
-            mount(holder, emptyState("The space has no Git source.", "Set one here, or with ", command("openseat source set"), "."), form);
+            mount(holder, emptyState("The space has no Git source.", ...(form !== null ? ["Set one here, or with ", command("openseat source set"), "."] : [])), form);
         }
         else {
             stopped(holder, e);
@@ -2245,7 +2252,7 @@ async function settingsTab(mine, body, space, name) {
             .sort();
         const change = mayChange(space);
         mount(holder, h("p", null, "What the space has set; a key that is not listed has its default. A change is agreed to on a page of the Hub; a setting marked with a star needs your password and the name of the space typed there."), table(["Setting", "Value now", "New value", "Action"], SETTING_KEYS.map((k) => settingRow(k, set[k.key], change, name, at, message))), h("h3", null, "Environment of the launch command"), env.length === 0
-            ? emptyState("No variable is set for the launch command.", "Set one with ", command("openseat settings set"), ".")
+            ? emptyState("No variable is set for the launch command.", ...(change ? ["Set one with ", command("openseat settings set"), "."] : []))
             : table(["Variable", "Value", "Action"], env.map((key) => [
                 h("code", null, visible(cut(key.slice(ENV_PREFIX.length), 100))),
                 h("code", null, valueText(set[key])),
@@ -2336,7 +2343,7 @@ async function secretsTab(mine, body, space, name) {
         const rows = itemsOf(answer);
         const change = mayChange(space);
         mount(holder, h("p", null, "A secret reaches the space's instances as an environment variable. Its value is never shown, here or anywhere: the names are all the Hub gives back."), rows.length === 0
-            ? emptyState("The space has no secret.", "Set one here, or with ", command("openseat secrets set"), ".")
+            ? emptyState("The space has no secret.", ...(change ? ["Set one here, or with ", command("openseat secrets set"), "."] : []))
             : table(["Name", "Changed", "Action"], rows.map((s) => [
                 h("code", null, visible(cut(s.name, 100))),
                 when(s.updated_at),

@@ -68,6 +68,6 @@ WARNING: nfsGuard.enabled is false. Unless the cluster has the same rule by othe
 means, any pod can act on the NFS export as any user (C54).
 {{- end }}
 
-The dashboard is off. To turn it on, give hub.extraConfig a [dashboard] table with
+The dashboard is off unless hub.extraConfig turns it on. To turn it on, give hub.extraConfig a [dashboard] table with
 enabled = true and a host name beside the Hub's that has a DNS record and is in the
 Hub's certificate (see values.yaml). The chart never turns it on by itself.

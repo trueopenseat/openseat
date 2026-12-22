@@ -122,7 +122,7 @@ async function scheduleTab(mine: number, body: HTMLElement, space: SpaceRow, nam
     if (data === null) {
       mount(
         holder,
-        emptyState("No schedule is set.", "Set one here, or with ", command("openseat schedule"), "."),
+        emptyState("No schedule is set.", ...(mayRun(space) ? ["Set one here, or with ", command("openseat schedule"), "."] : [])),
         mayRun(space) ? form : null,
       );
       return;

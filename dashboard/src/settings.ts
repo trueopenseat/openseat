@@ -134,7 +134,7 @@ async function settingsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
       ),
       h("h3", null, "Environment of the launch command"),
       env.length === 0
-        ? emptyState("No variable is set for the launch command.", "Set one with ", command("openseat settings set"), ".")
+        ? emptyState("No variable is set for the launch command.", ...(change ? ["Set one with ", command("openseat settings set"), "."] : []))
         : table(
             ["Variable", "Value", "Action"],
             env.map((key) => [
@@ -291,7 +291,7 @@ async function secretsTab(mine: number, body: HTMLElement, space: SpaceRow, name
         "A secret reaches the space's instances as an environment variable. Its value is never shown, here or anywhere: the names are all the Hub gives back.",
       ),
       rows.length === 0
-        ? emptyState("The space has no secret.", "Set one here, or with ", command("openseat secrets set"), ".")
+        ? emptyState("The space has no secret.", ...(change ? ["Set one here, or with ", command("openseat secrets set"), "."] : []))
         : table(
             ["Name", "Changed", "Action"],
             rows.map((s) => [

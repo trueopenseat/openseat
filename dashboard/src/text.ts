@@ -57,7 +57,8 @@ function when(stamp: string | null | undefined): string {
   return m === null ? visible(cut(stamp, 40)) : (m[1] ?? "") + " " + (m[2] ?? "") + " UTC";
 }
 
-// What a state of a space says, in words.
+// What a state of a space says beyond the chip that names it: nothing for a
+// state the chip says well enough (serving, failed), a sentence for the rest.
 function spaceStateWords(state: string): string {
   switch (state) {
     case "not_deployed":
@@ -67,7 +68,7 @@ function spaceStateWords(state: string): string {
     case "starting":
       return "The first instance is starting.";
     case "serving":
-      return "Serving.";
+      return "";
     case "at_capacity":
       return "Every slot is in use and no further instance may start.";
     case "crash_loop":
@@ -75,7 +76,8 @@ function spaceStateWords(state: string): string {
     case "platform_changed":
       return "Its environment was built for another platform. Deploy it again.";
     default:
-      return visible(cut(state.replace(/_/g, " "), 40));
+      // The chip beside the words already names the state; say it once.
+      return "";
   }
 }
 

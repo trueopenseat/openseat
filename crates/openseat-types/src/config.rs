@@ -6387,7 +6387,9 @@ path = "/usr/bin/python3.12"
         want.dashboard.enabled = true;
         want.dashboard.host = Some("dashboard.hub.example.com".into());
         assert_eq!(config, want);
-        assert!(HubConfig::default().dashboard.is_default());
+        // And a file with no `[dashboard]` table keeps it off.
+        let bare = HubConfig::parse(MINIMAL).unwrap();
+        assert!(bare.dashboard.is_default() && bare.dashboard.served_host().is_none());
 
         // The defaults, spelled out once against the table of the
         // specification.

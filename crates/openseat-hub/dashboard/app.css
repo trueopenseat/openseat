@@ -2,7 +2,7 @@
 html { color-scheme: light dark; font: 16px/1.5 var(--os-font); }
 body { margin: 0; color: var(--os-fg); background: var(--os-bg); }
 a { color: var(--os-link); }
-a:focus-visible, button:focus-visible, input:focus-visible, [tabindex]:focus-visible {
+a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
   outline: 3px solid var(--os-focus);
   outline-offset: 2px;
 }
@@ -36,6 +36,9 @@ ul.tabs { gap: 0.25rem 0.25rem; }
 ul.tabs { border-bottom: 1px solid var(--os-line); margin: 0.75rem 0; }
 ul.tabs a { display: inline-block; padding: 0.4rem 0.5rem; text-decoration: none; }
 ul.tabs a[aria-current="page"] { border-bottom: 3px solid var(--os-link); font-weight: 600; }
+/* Targets that stand alone are at least 24 by 24 px (WCAG 2.2, 2.5.8): the
+   header's links, the links in a table cell or a list, and a checkbox's label. */
+#top a, #view td > a, #view ul a, label:has(> input[type="checkbox"]) { display: inline-block; min-height: 24px; }
 .scroll { overflow-x: auto; max-width: 100%; }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--os-line); vertical-align: top; }

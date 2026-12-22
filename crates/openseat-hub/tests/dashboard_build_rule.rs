@@ -950,6 +950,43 @@ fn a_codes_link_is_its_entry_in_the_troubleshooting_page() {
     assert!(named >= 3, "{named}");
 }
 
+/// Whether docs/cli.md writes the command as a command: in a fenced block (a
+/// line that starts with it), in a heading, or in inline code. A word of
+/// ordinary text does not count.
+fn in_the_reference(cli: &str, command: &str) -> bool {
+    let ends = |rest: &str| {
+        rest.chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '-'))
+    };
+    let mut fenced = false;
+    for line in cli.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            if line.trim_start().strip_prefix(command).is_some_and(ends) {
+                return true;
+            }
+        } else if line.starts_with('#') {
+            if line.contains(&format!("`{command}")) {
+                return true;
+            }
+        } else {
+            // In inline code, with or without the program's name (a table of
+            // commands leaves it out).
+            let bare = command.strip_prefix("openseat ").unwrap_or(command);
+            for name in [command, bare] {
+                if line.contains(&format!("`{name}`")) || line.contains(&format!("`{name} ")) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Every command the dashboard names is a literal argument of `command(`, and
 /// the command reference knows it.
 #[test]
@@ -975,10 +1012,10 @@ fn every_command_the_dashboard_names_is_in_the_command_reference() {
             assert_eq!(next, Some(")"), "{name}: command( takes one literal");
             let literal = arg.text.trim_matches('"');
             found += 1;
-            if let Some(rest) = literal.strip_prefix("openseat ") {
+            if literal.starts_with("openseat ") {
                 assert!(
-                    cli.contains(rest),
-                    "{name}: `{literal}` is not in docs/cli.md"
+                    in_the_reference(&cli, literal),
+                    "{name}: `{literal}` is not written as a command in docs/cli.md"
                 );
             } else {
                 assert!(literal.starts_with('['), "{name}: {literal}");

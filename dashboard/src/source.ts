@@ -117,7 +117,10 @@ async function sourceTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     if ((e as Partial<ApiFailure>).code === "source.not_set") {
       mount(
         holder,
-        emptyState("The space has no Git source.", "Set one here, or with ", command("openseat source set"), "."),
+        emptyState(
+          "The space has no Git source.",
+          ...(form !== null ? ["Set one here, or with ", command("openseat source set"), "."] : []),
+        ),
         form,
       );
     } else {
