@@ -202,8 +202,13 @@ summary { cursor: pointer; font-weight: 560; min-height: 24px; }
 .log .at { color: var(--os-log-dim); }
 .log .err { color: var(--os-log-err); }
 .log .hub { color: var(--os-log-dim); font-style: italic; }
+.log .hit { background: var(--os-log-mark-bg); color: var(--os-log-mark-fg); border-radius: 3px; }
 .log mark { background: var(--os-log-mark-bg); color: var(--os-log-mark-fg); border-radius: 3px; }
-.logs-bar .find { max-width: 300px; }
+.log.tall { min-height: 360px; }
+.seg li { display: contents; }
+.seg a { padding: 0 12px; min-height: 32px; border-radius: 8px; color: var(--os-app-mute); font-size: 14px; font-weight: 540; display: inline-flex; align-items: center; text-decoration: none; white-space: nowrap; }
+.seg a[aria-current] { background: var(--os-app-card); color: var(--os-app-ink); box-shadow: var(--os-shadow); }
+.instance { font-size: 13px; }
 
 @media (forced-colors: active) {
   .state, .tabs a, button, input, .card, .scroll { border: 1px solid; }
@@ -231,3 +236,8 @@ summary { cursor: pointer; font-weight: 560; min-height: 24px; }
   dl { grid-template-columns: 1fr; }
   .card dl { grid-template-columns: max-content minmax(0, 1fr); }
 }
+
+.find input:focus-visible { outline: none; }
+.find:has(input:focus-visible) { outline: 3px solid var(--os-focus); outline-offset: 2px; }
+nav > .seg { margin: 8px 0 12px; display: inline-flex; }
+#tab > h2:first-child { margin-bottom: 6px; }

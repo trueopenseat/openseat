@@ -1362,7 +1362,7 @@ async function deploymentTab(mine, body, name, id) {
     }
     const back = link(route("spaces", name, "deployments"), "All deployments");
     const phases = h("ol", { class: "phases" });
-    const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Deployment log" });
+    const log = h("pre", { class: "log tall", role: "region", tabindex: "0", "aria-label": "Deployment log" });
     const result = h("p", { "aria-live": "polite" }, "Following the log.");
     mount(body, back, h("h2", null, "Deployment"), result, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
     const controller = new AbortController();
@@ -1398,6 +1398,22 @@ async function deploymentTab(mine, body, name, id) {
         }
     }
 }
+function lineNode(line, needle) {
+    const kids = [];
+    if (needle === "") {
+        kids.push(line.text);
+    }
+    else {
+        let from = 0;
+        for (let at = line.text.indexOf(needle); at >= 0; at = line.text.indexOf(needle, from)) {
+            kids.push(line.text.slice(from, at), h("span", { class: "hit" }, needle));
+            from = at + needle.length;
+        }
+        kids.push(line.text.slice(from));
+    }
+    kids.push("\n");
+    return h("span", { class: line.stream === "stderr" ? "err" : "" }, ...kids);
+}
 function logView(pre, cap, empty) {
     const lines = [];
     let waiting = [];
@@ -1416,7 +1432,7 @@ function logView(pre, cap, empty) {
         waiting = [];
         for (const line of batch) {
             if (matches(line)) {
-                add(pre, line.text + "\n");
+                add(pre, lineNode(line, needle));
             }
         }
         while (pre.childNodes.length > cap && pre.firstChild !== null) {
@@ -1445,7 +1461,7 @@ function logView(pre, cap, empty) {
             needle = text;
             hidden = away;
             waiting = [];
-            mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line.text + "\n"));
+            mount(pre, ...lines.filter(matches).slice(-cap).map((line) => lineNode(line, needle)));
             showEmpty();
         },
     };
@@ -1494,7 +1510,7 @@ async function logsTab(mine, body, name, instance) {
     if (stale(mine)) {
         return;
     }
-    const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
+    const log = h("pre", { class: "log tall", role: "region", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
     const note = h("p", { "aria-live": "polite" }, "Connecting.");
     const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
     const empty = emptyState("Nothing to show.", "Lines appear here when an instance writes them.");
@@ -1519,7 +1535,7 @@ async function logsTab(mine, body, name, instance) {
     on(search, { input: refilter });
     on(outBox, { click: refilter });
     on(errBox, { click: refilter });
-    const streams = h("div", { role: "group", "aria-label": "Streams to show" }, outLabel, " ", errLabel);
+    const streams = h("div", { class: "seg", role: "group", "aria-label": "Streams to show" }, outLabel, " ", errLabel);
     const controller = new AbortController();
     stopCurrent = () => controller.abort();
     const stop = on(h("button", { type: "button" }, "Stop following"), {
@@ -1530,10 +1546,10 @@ async function logsTab(mine, body, name, instance) {
     if (instance !== null && !(rows ?? []).some((i) => i.id === instance)) {
         options.push(choice(instance, shortId(instance)));
     }
-    const chooser = h("nav", { "aria-label": "Instance to read the log of" }, h("ul", null, choice(null, "All instances"), ...options));
+    const chooser = h("nav", { "aria-label": "Instance to read the log of" }, h("ul", { class: "seg" }, choice(null, "All instances"), ...options));
     const shown = instance === null ? undefined : (rows ?? []).find((i) => i.id === instance);
     const header = shown === undefined ? null : instanceHeader(shown);
-    mount(body, h("h2", null, "Logs"), chooser, header, h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop), streams, note, empty, log);
+    mount(body, h("h2", null, "Logs"), chooser, header, h("div", { class: "bar" }, h("label", { class: "find" }, icon("find"), h("span", { class: "visually-hidden" }, "Find in the lines loaded "), search), streams, stop), note, empty, log);
     const run = async () => {
         try {
             mount(note, instance === null
