@@ -3,7 +3,7 @@
 ## Read this first
 
 Nothing has been released: you build from source, or build the package
-yourself. The [README](../README.md#status) says what has been verified and
+yourself. The [status](./status.md) says what has been verified and
 what has not; [platforms.md](./platforms.md) says on which systems.
 
 *   **The `systemd` backend is the one for real use.** It needs systemd 252
