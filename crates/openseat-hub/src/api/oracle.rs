@@ -108,6 +108,18 @@ macro_rules! row {
     };
 }
 
+/// The routes mounted after the release before AC4. They have no earlier
+/// answer, so the oracle has no row for them: a test of their own says what
+/// each needs (`tests/roles.rs`, `tests/route_table.rs`).
+pub(super) const ADDED: &[Route] = &[
+    types::roles::PERMISSIONS,
+    types::roles::LIST,
+    types::roles::GET,
+    types::roles::CREATE,
+    types::roles::UPDATE,
+    types::roles::DELETE,
+];
+
 /// One row per mounted route, and one per case for a route whose check
 /// depends on its target.
 pub(super) fn rows() -> Vec<Row> {
@@ -591,6 +603,18 @@ fn differences() -> (usize, Vec<String>) {
 #[test]
 fn every_mounted_route_has_a_row_of_the_oracle() {
     let listed: BTreeSet<String> = rows().iter().map(|r| normal(r.name)).collect();
+    let added: BTreeSet<String> = super::route_table::table()
+        .iter()
+        .filter(|r| ADDED.contains(&r.route))
+        .map(|r| normal(r.name))
+        .collect();
+    assert_eq!(added.len(), ADDED.len(), "every added route has a row");
+    assert!(
+        listed.is_disjoint(&added),
+        "a route is in the oracle and in ADDED: {:?}",
+        listed.intersection(&added).collect::<Vec<_>>()
+    );
+    let listed: BTreeSet<String> = listed.union(&added).cloned().collect();
     let mounted = mounted();
     assert!(
         mounted.len() > 80,

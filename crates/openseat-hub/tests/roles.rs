@@ -1,0 +1,414 @@
+//! The roles design, AC5: administrators make, change and delete roles
+//! through the API, and every member of a role decides by what it holds
+//! (design `roles.md`, section 8 and the journeys of section "Critical User
+//! Journeys").
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use openseat_hub::api::{self, Ctx, ErrorMark};
+use openseat_hub::startup;
+use openseat_hub::state::App;
+use openseat_store::model::{Group, SpaceRole};
+use openseat_store::repo::{AccessRepo, GroupRepo, SpaceRepo, UserRepo};
+use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
+use openseat_types::config::HubConfig;
+use openseat_types::id::{GroupId, UserId};
+use std::net::IpAddr;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+const PASSWORD: &str = "a password of the test";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    app: Arc<App>,
+    router: axum::Router,
+    /// A token of the administrator with every scope.
+    admin: String,
+}
+
+fn config(dir: &std::path::Path) -> HubConfig {
+    let database = openseat_store::testing_postgres::database_table_for(dir);
+    // The safeguards are lifted, as the other Hubs of the tests lift them.
+    let backends = "[[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n\
+                    [safeguards]\nallow_unprotected = true\n";
+    HubConfig::parse(&format!(
+        "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
+         data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+         [access]\ncache_ttl = \"200ms\"\nmax_stale = \"5s\"\n\
+         [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+         [limits]\nbundle_size = \"64KiB\"\n\
+         [dashboard]\nenabled = true\nhost = \"dash.test\"\n\
+         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n{1}{2}",
+        dir.display(),
+        backends,
+        database,
+    ))
+    .unwrap()
+}
+
+/// A password exchanged for a token, replacing the one-time password.
+async fn token_for(app: &App, user: &str, otp: &str, admin: bool) -> String {
+    let client: IpAddr = [127, 0, 0, 1].into();
+    let mut request = TokenRequest {
+        username: user.to_owned(),
+        password: otp.to_owned(),
+        label: "test".to_owned(),
+        admin,
+        provider: None,
+    };
+    let refused = app
+        .auth
+        .exchange_password(&request, client)
+        .await
+        .unwrap_err();
+    let change: PasswordChangeRequired = serde_json::from_value(refused.detail.unwrap()).unwrap();
+    app.auth
+        .change_password_with_token(&change.change_token, PASSWORD, Some(client))
+        .await
+        .unwrap();
+    request.password = PASSWORD.to_owned();
+    app.auth
+        .exchange_password(&request, client)
+        .await
+        .unwrap()
+        .token
+}
+
+async fn fixture() -> Fixture {
+    let dir = tempfile::Builder::new()
+        .prefix("osh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let app = startup::build(config(dir.path()), None).await.unwrap();
+    startup::recover(&app).await.unwrap();
+    let otp = app.auth.init_admin("admin", None).await.unwrap().password;
+    let admin = token_for(&app, "admin", &otp, true).await;
+    Fixture {
+        router: api::router(Arc::clone(&app)),
+        app,
+        admin,
+        _dir: dir,
+    }
+}
+
+struct Answer {
+    status: StatusCode,
+    error: Option<String>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&self.body)))
+    }
+
+    /// The status and the error code, for an assertion.
+    fn outcome(&self) -> (u16, Option<&str>) {
+        (self.status.as_u16(), self.error.as_deref())
+    }
+}
+
+async fn send(
+    fixture: &Fixture,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: impl Into<Body>,
+) -> Answer {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    let mut request = request.body(body.into()).unwrap();
+    request.extensions_mut().insert(Ctx {
+        request_id: "test-request".to_owned(),
+        client: [127, 0, 0, 1].into(),
+        https: false,
+    });
+    let response = fixture.router.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    Answer {
+        status: parts.status,
+        error: parts
+            .extensions
+            .get::<ErrorMark>()
+            .map(|mark| mark.0.code.as_str().to_owned()),
+        body: body.collect().await.unwrap().to_bytes().to_vec(),
+    }
+}
+
+async fn get(fixture: &Fixture, path: &str, token: &str) -> Answer {
+    send(fixture, "GET", path, token, Body::empty()).await
+}
+
+/// An account made directly, with its token and its id.
+async fn account(fixture: &Fixture, name: &str, role: &str) -> (String, UserId) {
+    let made = send(
+        fixture,
+        "POST",
+        "/api/v1/users",
+        &fixture.admin,
+        serde_json::json!({"name": name, "role": role}).to_string(),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = fixture
+        .app
+        .store
+        .user_by_name(name)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    (token_for(&fixture.app, name, &otp, false).await, id)
+}
+
+/// A private space of `owner` named `name`.
+async fn make_space(
+    fixture: &Fixture,
+    owner_token: &str,
+    name: &str,
+) -> openseat_store::model::Space {
+    let made = send(
+        fixture,
+        "POST",
+        "/api/v1/spaces",
+        owner_token,
+        serde_json::json!({"name": name, "type": "fastapi"}).to_string(),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    fixture
+        .app
+        .store
+        .space_by_name(name)
+        .await
+        .unwrap()
+        .expect("the space")
+}
+
+async fn rule(
+    fixture: &Fixture,
+    space: &openseat_store::model::Space,
+    user: UserId,
+    role: SpaceRole,
+) {
+    fixture
+        .app
+        .store
+        .put_access_rule(&openseat_store::model::AccessRule {
+            created_at: 0,
+            space_id: space.id,
+            principal: openseat_store::model::Principal::User(user),
+            role,
+        })
+        .await
+        .unwrap();
+    fixture.app.auth.cache().invalidate(space.id);
+}
+
+/// A request with a body (and `If-Match` when a revision is given).
+async fn call(
+    fixture: &Fixture,
+    method: &str,
+    path: &str,
+    token: &str,
+    revision: Option<i64>,
+    body: serde_json::Value,
+) -> Answer {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(revision) = revision {
+        request = request.header(header::IF_MATCH, revision.to_string());
+    }
+    let mut request = request.body(Body::from(body.to_string())).unwrap();
+    request.extensions_mut().insert(Ctx {
+        request_id: "test-request".to_owned(),
+        client: [127, 0, 0, 1].into(),
+        https: false,
+    });
+    let response = fixture.router.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    Answer {
+        status: parts.status,
+        error: parts
+            .extensions
+            .get::<ErrorMark>()
+            .map(|mark| mark.0.code.as_str().to_owned()),
+        body: body.collect().await.unwrap().to_bytes().to_vec(),
+    }
+}
+
+/// A local group with these members.
+async fn group_of(fixture: &Fixture, name: &str, members: &[UserId]) -> Group {
+    let store = &fixture.app.store;
+    let group = Group {
+        id: GroupId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        name: name.to_owned(),
+        source: openseat_store::model::LOCAL_SOURCE.to_owned(),
+    };
+    store.insert_group(&group).await.unwrap();
+    for member in members {
+        store.add_group_member(group.id, *member, 0).await.unwrap();
+    }
+    fixture.app.auth.cache().invalidate_groups();
+    group
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalogue_and_the_roles_are_read_by_any_account() {
+    let f = fixture().await;
+    let (plain, _) = account(&f, "pub-plain", "publisher").await;
+    let permissions = get(&f, "/api/v1/permissions", &plain).await;
+    assert_eq!(permissions.outcome(), (200, None));
+    let items = permissions.json()["items"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 35);
+    assert_eq!(items[0]["name"], "space.open");
+    assert_eq!(items[0]["kind"], "space");
+    assert_eq!(items[0]["class"], "read");
+    assert!(items[0]["description"].as_str().unwrap().len() > 3);
+
+    let roles = get(&f, "/api/v1/roles", &plain).await;
+    assert_eq!(roles.outcome(), (200, None));
+    let items = roles.json()["items"].as_array().unwrap().clone();
+    let names: Vec<(String, String)> = items
+        .iter()
+        .map(|r| {
+            (
+                r["kind"].as_str().unwrap().to_owned(),
+                r["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("server", "admin"),
+            ("server", "publisher"),
+            ("server", "viewer"),
+            ("space", "collaborator"),
+            ("space", "owner"),
+            ("space", "viewer"),
+        ]
+        .map(|(k, n)| (k.to_owned(), n.to_owned()))
+    );
+    assert!(items.iter().all(|r| r.get("holders").is_none()));
+    let only_space = get(&f, "/api/v1/roles?kind=space", &plain).await.json();
+    assert_eq!(only_space["items"].as_array().unwrap().len(), 3);
+
+    let viewer = get(&f, "/api/v1/roles/space/viewer", &plain).await;
+    assert_eq!(viewer.outcome(), (200, None));
+    assert_eq!(
+        viewer.json()["permissions"],
+        serde_json::json!(["space.open", "space.runs.read"])
+    );
+    let admin = get(&f, "/api/v1/roles/server/admin", &plain).await.json();
+    assert_eq!(admin["permissions"], serde_json::json!(["*"]));
+    assert_eq!(admin["locked"], true);
+    assert_eq!(admin["every_space"], "owner");
+
+    // An administrator also sees who holds each role.
+    let listed = get(&f, "/api/v1/roles", &f.admin).await.json();
+    let publisher = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == "server" && r["name"] == "publisher")
+        .unwrap()
+        .clone();
+    assert_eq!(publisher["holders"]["users"], 1);
+    assert_eq!(
+        get(&f, "/api/v1/roles/space/nope", &f.admin)
+            .await
+            .outcome(),
+        (404, Some("request.not_found"))
+    );
+    assert_eq!(
+        get(&f, "/api/v1/roles/galaxy/viewer", &f.admin)
+            .await
+            .outcome(),
+        (404, Some("request.not_found"))
+    );
+    // Only an administrator changes a role.
+    let refused = call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &plain,
+        None,
+        serde_json::json!({"kind": "space", "name": "x", "permissions": ["space.open"]}),
+    )
+    .await;
+    assert_eq!(refused.outcome(), (403, Some("auth.forbidden")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_needs_the_revision_read() {
+    let f = fixture().await;
+    let made = call(
+        &f,
+        "POST",
+        "/api/v1/roles",
+        &f.admin,
+        None,
+        serde_json::json!({"kind": "space", "name": "log-reader", "permissions": ["space.open"]}),
+    )
+    .await;
+    assert_eq!(made.outcome().0, 201);
+    assert_eq!(made.json()["revision"], 1);
+    let path = "/api/v1/roles/space/log-reader";
+    let edited = call(
+        &f,
+        "PATCH",
+        path,
+        &f.admin,
+        Some(1),
+        serde_json::json!({"permissions": ["space.open", "space.logs.read"]}),
+    )
+    .await;
+    assert_eq!(edited.outcome(), (200, None), "{:?}", edited.json());
+    assert_eq!(edited.json()["revision"], 2);
+    let again = call(
+        &f,
+        "PATCH",
+        path,
+        &f.admin,
+        Some(1),
+        serde_json::json!({"description": "late"}),
+    )
+    .await;
+    assert_eq!(again.outcome(), (409, Some("conflict.revision")));
+    // No `If-Match` is no edit.
+    let bare = call(&f, "PATCH", path, &f.admin, None, serde_json::json!({})).await;
+    assert_eq!(bare.outcome(), (400, Some("request.invalid")));
+    // The new set is read back; a delete answers what it moved.
+    let read = get(&f, path, &f.admin).await.json();
+    assert_eq!(
+        read["permissions"],
+        serde_json::json!(["space.logs.read", "space.open"])
+    );
+    let gone = call(&f, "DELETE", path, &f.admin, None, serde_json::json!({})).await;
+    assert_eq!(gone.outcome(), (200, None));
+    assert_eq!(
+        gone.json(),
+        serde_json::json!({"users": 0, "groups": 0, "rules": 0})
+    );
+    assert_eq!(
+        get(&f, path, &f.admin).await.outcome(),
+        (404, Some("request.not_found"))
+    );
+}

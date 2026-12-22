@@ -801,7 +801,12 @@ mod tests {
             principal(ServerRole::Admin, Some(20 * minute), now),
             principal(ServerRole::Publisher, Some(minute), now),
         ];
-        for row in table() {
+        // A route made since the old table has no rule in it; its column
+        // is checked by the table's own test.
+        for row in table()
+            .iter()
+            .filter(|r| !crate::api::oracle::ADDED.contains(&r.route))
+        {
             for p in &people {
                 let mut old = p.clone();
                 let was =

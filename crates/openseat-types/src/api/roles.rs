@@ -4,13 +4,13 @@ use super::{Method, Route, path};
 use crate::permissions::{Class, Kind, RoleKind};
 use serde::{Deserialize, Serialize};
 
-/// `GET /permissions`. `account.read`. Answers `200` with a list of
-/// [`PermissionOut`], in the order of the catalogue.
+/// `GET /permissions`. `account.read`. Answers `200` with a page of
+/// [`PermissionOut`] that holds them all, in the order of the catalogue.
 pub const PERMISSIONS: Route = Route::new(Method::Get, "/api/v1/permissions");
 
 /// `GET /roles`. `account.read`. Query [`RoleListQuery`]; answers `200` with
-/// a list of [`Role`], server roles first, each kind by name. `holders` is
-/// present for a caller who holds `server.users.read`.
+/// a page of [`Role`] that holds them all, server roles first, each kind by
+/// name. `holders` is present for a caller who holds `server.users.read`.
 pub const LIST: Route = Route::new(Method::Get, "/api/v1/roles");
 
 /// `GET /roles/{kind}/{name}`. `account.read`. Answers `200` with [`Role`].

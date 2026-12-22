@@ -918,6 +918,12 @@ pub const ROUTES: &[Route] = &[
     groups::GET,
     groups::PUT,
     groups::DELETE,
+    roles::PERMISSIONS,
+    roles::LIST,
+    roles::GET,
+    roles::CREATE,
+    roles::UPDATE,
+    roles::DELETE,
     tokens::LIST,
     tokens::CREATE,
     tokens::DELETE,
@@ -1039,7 +1045,7 @@ mod tests {
             assert!(!route.relative().starts_with("/api"));
             assert!(seen.insert((route.method, route.path)), "{route:?} twice");
         }
-        assert_eq!(ROUTES.len(), 112);
+        assert_eq!(ROUTES.len(), 118);
     }
 
     #[test]
@@ -1052,6 +1058,7 @@ mod tests {
                 &access::PUT,
                 &users::UPDATE,
                 &groups::PUT,
+                &roles::UPDATE,
                 &mail::PUT,
                 &hooks::NOTIFY_PUT
             ]

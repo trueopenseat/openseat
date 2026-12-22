@@ -150,6 +150,22 @@ Every path begins with `/api/v1`. A route that needs `If-Match` takes the expect
 | PUT | `/api/v1/groups/{name}` | yes |
 | DELETE | `/api/v1/groups/{name}` |  |
 
+## permissions
+
+| Method | Path | If-Match |
+| --- | --- | --- |
+| GET | `/api/v1/permissions` |  |
+
+## roles
+
+| Method | Path | If-Match |
+| --- | --- | --- |
+| GET | `/api/v1/roles` |  |
+| GET | `/api/v1/roles/{kind}/{name}` |  |
+| POST | `/api/v1/roles` |  |
+| PATCH | `/api/v1/roles/{kind}/{name}` | yes |
+| DELETE | `/api/v1/roles/{kind}/{name}` |  |
+
 ## tokens
 
 | Method | Path | If-Match |
