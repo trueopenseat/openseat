@@ -1004,7 +1004,11 @@ interface KeptLine {
 
 // One line of the log as a node: the text, with each hit of the search marked,
 // and the lines of the error stream in their own colour. Still only text.
-function lineNode(line: KeptLine, needle: string): HTMLElement {
+function lineNode(line: KeptLine, needle: string): Kid {
+  // An ordinary line is one text node; only a marked or an error line is a span.
+  if (needle === "" && line.stream !== "stderr") {
+    return line.text + "\n";
+  }
   const kids: Kid[] = [];
   if (needle === "") {
     kids.push(line.text);

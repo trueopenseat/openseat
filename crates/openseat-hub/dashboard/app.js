@@ -1399,6 +1399,9 @@ async function deploymentTab(mine, body, name, id) {
     }
 }
 function lineNode(line, needle) {
+    if (needle === "" && line.stream !== "stderr") {
+        return line.text + "\n";
+    }
     const kids = [];
     if (needle === "") {
         kids.push(line.text);
