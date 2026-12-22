@@ -14,7 +14,7 @@ use openseat_auth::access::{self, SpaceAccess};
 use openseat_deploy::change::mixed_with_a_change;
 use openseat_deploy::{SettingsOutcome, WithSettings};
 use openseat_store::model::{
-    self, AccessRule, MemberState, Millis, ServerRole, SpaceRole as StoredRole,
+    self, AccessRule, MemberState, Millis, SpaceRole as StoredRole,
 };
 use openseat_store::repo::{
     AccessRepo, DeploymentRepo, IntegrationRepo, MemberRepo, SpaceRepo, StoreError, UserRepo,
@@ -435,10 +435,10 @@ pub async fn list_for(
         None => app.store.list_spaces().await?,
     };
     let mut rules: HashMap<SpaceId, Vec<AccessRule>> = HashMap::new();
-    if subject.role != ServerRole::Admin {
-        for rule in app.store.list_access_rules_of_user(subject.user_id).await? {
-            rules.entry(rule.space_id).or_default().push(rule);
-        }
+    // Always: an account that holds more than its own access, and signed in
+    // without a fresh proof, is listed by the rules that name it.
+    for rule in app.store.list_access_rules_of_user(subject.user_id).await? {
+        rules.entry(rule.space_id).or_default().push(rule);
     }
     let mut visible: Vec<(model::Space, Option<SpaceRole>)> = Vec::new();
     for space in candidates {

@@ -970,17 +970,38 @@ impl openseat_deploy::rebuild::MayRebuild for RebuildCheck {
     fn may_rebuild(
         &self,
         user: openseat_types::id::UserId,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + '_>> {
+        space: Option<openseat_types::id::SpaceId>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Option<openseat_deploy::rebuild::RebuildMay>>
+                + Send
+                + '_,
+        >,
+    > {
+        use openseat_deploy::rebuild::RebuildMay;
+        use openseat_types::permissions::Perm;
         Box::pin(async move {
             // A Hub that is going away cannot say.
             let app = self.app.upgrade()?;
-            app.auth
-                .user_holds_server_permission(
-                    user,
-                    openseat_types::permissions::Perm::ServerRebuildsManage,
-                )
+            let allowed = app
+                .auth
+                .user_holds_server_permission(user, Perm::ServerRebuildsManage)
                 .await
-                .ok()
+                .ok()?;
+            if !allowed {
+                return Some(RebuildMay::NotAtAll);
+            }
+            let Some(space) = space else {
+                return Some(RebuildMay::Yes);
+            };
+            let held = app.auth.user_space_permissions(user, space).await.ok()??;
+            Some(if !held.contains(Perm::SpaceOpen) {
+                RebuildMay::CannotOpen
+            } else if !held.contains(Perm::SpaceDeploy) {
+                RebuildMay::NoDeploy
+            } else {
+                RebuildMay::Yes
+            })
         })
     }
 }

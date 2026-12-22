@@ -546,15 +546,15 @@ mod tests {
         assert_eq!(role_in(&subject, &space), Some(SpaceRole::Collaborator));
     }
 
-    /// The nine role checks that the evaluation replaced are not defined
-    /// again in this module: whoever asks what an account may do asks the
-    /// evaluation for its permissions.
+    /// The nine role checks that the evaluation replaced are defined and
+    /// called nowhere in the crates: whoever asks what an account may do
+    /// asks the evaluation for its permissions. The kept copies of the
+    /// oracle (`oracle.rs`) and the port `AccessDecider::may_open` (a
+    /// method of its own, never called as `access::may_open`) are the
+    /// exceptions.
     #[test]
     fn the_old_role_functions_are_gone() {
-        let source = include_str!("access.rs");
-        // Only what comes before the tests is the module itself.
-        let module = source.split("#[cfg(test)]").next().unwrap();
-        for name in [
+        const NAMES: [&str; 9] = [
             "space_role",
             "named_role",
             "may_open",
@@ -564,9 +564,51 @@ mod tests {
             "may_administer",
             "may_create_space",
             "without_admin_role",
-        ] {
-            let defined = format!("fn {name}(");
-            assert!(!module.contains(&defined), "`{name}` is defined again");
+        ];
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut found = Vec::new();
+        let mut dirs = vec![];
+        for entry in std::fs::read_dir(&crates).unwrap() {
+            let src = entry.unwrap().path().join("src");
+            if src.is_dir() {
+                dirs.push(src);
+            }
         }
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let file = path.file_name().unwrap().to_string_lossy().into_owned();
+                if path.extension().is_none_or(|e| e != "rs") || file == "oracle.rs" {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                // Only what comes before the tests of a file is the file.
+                for name in NAMES {
+                    let mut patterns = vec![
+                        format!("access::{name}("),
+                        format!("rules::{name}("),
+                        format!("use crate::access::{name}"),
+                    ];
+                    if name != "may_open" {
+                        patterns.push(format!("fn {name}("));
+                    }
+                    for pattern in patterns {
+                        if text.contains(&pattern)
+                            && !text.contains("fn the_old_role_functions_are_gone")
+                        {
+                            found.push(format!("{}: `{pattern}`", path.display()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "the old role functions are back: {found:#?}"
+        );
     }
 }

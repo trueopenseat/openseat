@@ -413,7 +413,10 @@ async fn check_space(
             Need::Space(perm) => perm,
             _ => Perm::SpaceOpen,
         };
-        if !(plain.contains(Perm::SpaceOpen) && plain.contains(wanted)) {
+        // Asked only when the role gives what the request needs and the
+        // account's own access does not; otherwise the check below
+        // answers as it would for anybody.
+        if held.contains(wanted) && !plain.contains(wanted) {
             return Err(fresh_sign_in_needed());
         }
     }

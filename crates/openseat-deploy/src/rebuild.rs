@@ -97,12 +97,34 @@ pub const CANCELLED: &str = "the rebuild was cancelled";
 /// Whether an account may still rebuild: it exists, is enabled, and holds
 /// the permission `server.rebuilds.manage` by its roles now. `None` when
 /// the database or the roles cannot be read.
+///
+/// With a space, it also asks for the space: a rebuild is a deployment, so the
+/// account must hold `space.deploy` in each space it rebuilds.
 pub trait MayRebuild: Send + Sync {
     fn may_rebuild(
         &self,
         user: UserId,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + '_>>;
+        space: Option<SpaceId>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<RebuildMay>> + Send + '_>>;
 }
+
+/// What a [`MayRebuild`] answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebuildMay {
+    /// The account may rebuild (in the space, when one was asked).
+    Yes,
+    /// The account is gone or disabled, or holds no role that rebuilds.
+    NotAtAll,
+    /// The account may rebuild, but may not deploy to the space.
+    NoDeploy,
+    /// The account may not even open the space, so the space is not named.
+    CannotOpen,
+}
+
+/// Why a space is skipped when the account that started the rebuild may not
+/// deploy to it.
+pub const NO_DEPLOY_HERE: &str = "the account that started the rebuild may not deploy to this \
+     space";
 
 /// Why a space is skipped once the account that started the rebuild may no
 /// longer rebuild.
@@ -224,6 +246,12 @@ impl<S: Store + 'static> Deployer<S> {
                     .space_by_name(name.as_str())
                     .await?
                     .ok_or_else(|| not_found(format!("there is no space `{name}`")))?;
+                // A space the account cannot open is as good as absent.
+                if let Some(check) = self.inner.may_rebuild.get()
+                    && check.may_rebuild(by, Some(space.id)).await == Some(RebuildMay::CannotOpen)
+                {
+                    return Err(not_found(format!("there is no space `{name}`")));
+                }
                 named.push(space);
             }
             named
@@ -234,6 +262,12 @@ impl<S: Store + 'static> Deployer<S> {
         let mut skipped = Vec::new();
         let mut rebuilt = Vec::new();
         for space in spaces {
+            // The list of a rebuild names no space the account cannot open.
+            if let Some(check) = self.inner.may_rebuild.get()
+                && check.may_rebuild(by, Some(space.id)).await == Some(RebuildMay::CannotOpen)
+            {
+                continue;
+            }
             if let Some(to) = request.to_backend.as_deref()
                 && request.all
                 && store.space_backend(space.id).await?.as_deref() == Some(to)
@@ -241,7 +275,7 @@ impl<S: Store + 'static> Deployer<S> {
                 continue;
             }
             match self
-                .rebuild_skip_reason(&space, request.include_owner_integrations)
+                .rebuild_skip_reason(&space, request.include_owner_integrations, by)
                 .await?
             {
                 Some(reason) => skipped.push((space.id, space.name, Some(reason))),
@@ -465,7 +499,24 @@ impl<S: Store + 'static> Deployer<S> {
         &self,
         space: &Space,
         include_owner_integrations: bool,
+        by: UserId,
     ) -> Result<Option<String>> {
+        // A rebuild is a deployment: the account must hold `space.deploy`.
+        if let Some(check) = self.inner.may_rebuild.get() {
+            match check.may_rebuild(by, Some(space.id)).await {
+                Some(RebuildMay::Yes) => {}
+                // Not named to an account that cannot open it.
+                Some(RebuildMay::NotAtAll) => return Ok(Some(NO_LONGER_ADMIN.to_owned())),
+                Some(RebuildMay::NoDeploy | RebuildMay::CannotOpen) => {
+                    return Ok(Some(NO_DEPLOY_HERE.to_owned()));
+                }
+                None => {
+                    return Err(
+                        StoreError::Unavailable("the roles cannot be read".to_owned()).into(),
+                    );
+                }
+            }
+        }
         let Some(active) = space.active_version_id else {
             return Ok(Some(NO_ACTIVE_VERSION.to_owned()));
         };
@@ -1035,9 +1086,9 @@ impl<S: Store + 'static> Deployer<S> {
             // administrator is the account that may.
             let by = match row.requested_by {
                 Some(user) => match self.inner.may_rebuild.get() {
-                    Some(check) => match check.may_rebuild(user).await {
-                        Some(true) => Some(user),
-                        Some(false) => None,
+                    Some(check) => match check.may_rebuild(user, None).await {
+                        Some(RebuildMay::Yes) => Some(user),
+                        Some(_) => None,
                         None => {
                             return Err(StoreError::Unavailable(
                                 "the roles cannot be read".to_owned(),
@@ -1113,7 +1164,7 @@ impl<S: Store + 'static> Deployer<S> {
                 return Ok(());
             };
             if let Some(reason) = self
-                .rebuild_skip_reason(&space, rebuild.include_owner_integrations)
+                .rebuild_skip_reason(&space, rebuild.include_owner_integrations, by)
                 .await?
             {
                 next.state = RebuildSpaceState::Skipped;

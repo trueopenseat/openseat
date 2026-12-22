@@ -16,7 +16,6 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use openseat_auth::Principal;
 use openseat_store::model::Principal as RulePrincipal;
-use openseat_store::model::SpaceRole;
 use openseat_store::model::{self, Space};
 use openseat_store::repo::{
     AccessRepo, AddressRepo, GroupRepo, IntegrationRepo, SpaceRepo, StoreError, UserRepo,
@@ -28,6 +27,7 @@ use openseat_types::api::hub_socket::{
 use openseat_types::api::integrations::{ACCOUNT_PAGE_PATH, ConnectionState};
 use openseat_types::event::{Event, EventSink};
 use openseat_types::id::{AddressId, GrantId, SpaceId, UserId};
+use openseat_types::permissions::Perm;
 use openseat_types::{Error, ErrorCode};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -234,9 +234,12 @@ async fn controllers(app: &App, space: &Space) -> Result<Controllers, Error> {
         .map_err(Error::from)?;
     let mut people = Vec::new();
     let mut groups = Vec::new();
+    // Who may deploy to the space by a rule: the rules whose role holds
+    // `space.deploy` (not the rules by their name).
+    let roles = app.auth.roles()?;
     for rule in rules
         .iter()
-        .filter(|r| matches!(r.role, SpaceRole::Collaborator | SpaceRole::Owner))
+        .filter(|r| roles.set_of_rule_role(r.role).contains(Perm::SpaceDeploy))
     {
         match rule.principal {
             RulePrincipal::User(id) if id == space.owner_id => {}

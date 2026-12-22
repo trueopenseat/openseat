@@ -1147,13 +1147,19 @@ async fn a_rebuild_goes_on_while_the_check_it_is_given_allows_the_account_and_st
         fn may_rebuild(
             &self,
             _user: UserId,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<bool>> + Send + '_>>
-        {
+            _space: Option<SpaceId>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Option<openseat_deploy::rebuild::RebuildMay>>
+                    + Send
+                    + '_,
+            >,
+        > {
             let answer = self.0.load(Ordering::SeqCst);
             Box::pin(async move {
                 match answer {
-                    0 => Some(true),
-                    1 => Some(false),
+                    0 => Some(openseat_deploy::rebuild::RebuildMay::Yes),
+                    1 => Some(openseat_deploy::rebuild::RebuildMay::NotAtAll),
                     _ => None,
                 }
             })
@@ -1190,6 +1196,78 @@ async fn a_rebuild_goes_on_while_the_check_it_is_given_allows_the_account_and_st
     assert_eq!(state_of(&second, "b"), RebuildSpaceState::Skipped);
     assert_eq!(second.spaces[0].reason.as_deref(), Some(NO_LONGER_ADMIN));
     assert!(NO_LONGER_ADMIN.contains("no longer allowed to rebuild"));
+}
+
+/// A rebuild is a deployment: a space the account may open but not deploy to
+/// is skipped with the reason, and one it cannot open is not named at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_skips_a_space_the_account_may_not_deploy_to_and_does_not_name_one_it_cannot_open()
+ {
+    use openseat_deploy::rebuild::{MayRebuild, NO_DEPLOY_HERE, RebuildMay};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct PerSpace(HashMap<SpaceId, RebuildMay>);
+    impl MayRebuild for PerSpace {
+        fn may_rebuild(
+            &self,
+            _user: UserId,
+            space: Option<SpaceId>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<RebuildMay>> + Send + '_>>
+        {
+            let answer = match space {
+                None => RebuildMay::Yes,
+                Some(space) => self.0.get(&space).copied().unwrap_or(RebuildMay::Yes),
+            };
+            Box::pin(async move { Some(answer) })
+        }
+    }
+
+    let hub = Hub::new().await;
+    let admin = admin(&hub).await;
+    let a = deployed(&hub, "a").await;
+    let b = deployed(&hub, "b").await;
+    let c = deployed(&hub, "c").await;
+    hub.deployer
+        .set_may_rebuild(Arc::new(PerSpace(HashMap::from([
+            (b.id, RebuildMay::NoDeploy),
+            (c.id, RebuildMay::CannotOpen),
+        ]))));
+    let refused = hub
+        .deployer
+        .start_rebuild(admin, named(&["c"]))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::RequestNotFound);
+    let rebuild = hub
+        .deployer
+        .start_rebuild(admin, named(&["a", "b"]))
+        .await
+        .unwrap();
+    let rebuild = ended(&hub, rebuild.id).await;
+    assert_eq!(state_of(&rebuild, "a"), RebuildSpaceState::Succeeded);
+    assert_eq!(state_of(&rebuild, "b"), RebuildSpaceState::Skipped);
+    let b_row = rebuild
+        .spaces
+        .iter()
+        .find(|s| s.space.as_str() == "b")
+        .unwrap();
+    assert_eq!(b_row.reason.as_deref(), Some(NO_DEPLOY_HERE));
+    // A rebuild of all names no space the account cannot open.
+    let all = hub
+        .deployer
+        .start_rebuild(
+            admin,
+            RebuildRequest {
+                all: true,
+                ..RebuildRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let all = ended(&hub, all.id).await;
+    assert!(all.spaces.iter().all(|s| s.space.as_str() != "c"));
+    assert_eq!(hub.active_version(a.id).await.number, 3);
 }
 
 /// An administrator who is demoted or disabled during a rebuild deploys

@@ -232,14 +232,17 @@ async fn fresh_person(
             ),
         ));
     };
-    // Only an administrator has anything to prove here: the proof opens
-    // nothing for anyone else.
-    if !openseat_auth::access::holds_admin(&p.subject()) {
+    // Only an account that holds more than its own access has anything to
+    // prove here (an administrator, or one with a role that reaches every
+    // space or the server): the proof opens nothing for anyone else.
+    if !openseat_auth::access::beyond_limited(&p.subject()) {
         return Err(fresh_page(
             app,
             ctx,
             StatusCode::FORBIDDEN,
-            Note::Error("Only an administrator signs in again for the dashboard's administration."),
+            Note::Error(
+                "Only an account with more than its own access signs in again for the dashboard's administration.",
+            ),
             "",
         ));
     }

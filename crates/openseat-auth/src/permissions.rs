@@ -325,6 +325,11 @@ impl RoleSnapshot {
             })
     }
 
+    /// What the roles give a rule that names `role`: its set in this snapshot.
+    pub fn set_of_rule_role(&self, role: SpaceRole) -> PermSet {
+        space_key(role).map_or(PermSet::EMPTY, |key| self.space_set(key))
+    }
+
     /// The set of a space role by key; empty for a key in no row.
     fn space_set(&self, key: &str) -> PermSet {
         self.space.get(key).map_or(PermSet::EMPTY, |e| e.perms)

@@ -757,12 +757,12 @@ mod tests {
     }
 
     /// A user whose server role this release does not know holds no server
-    /// permission but the account's, and is treated as anonymous for spaces:
-    /// it opens a public space and reads its runs, and gets nothing in a
-    /// space shown to all users or in a private one. The seeded model
-    /// gives such a role nothing at all; piece AC4 decides which of the two
-    /// stands, and until then the comparison with the old functions is the
-    /// one that counts.
+    /// permission but the account's, and in a space holds what a visitor
+    /// holds (roles design, AC-44): `space.open` in a public space and
+    /// nothing more, and nothing in a space shown to all users or in a
+    /// private one. It no longer reads the runs of a public space, which
+    /// the interim sets of AC3 gave it. The old functions agree on what is
+    /// opened and deployed.
     #[test]
     fn a_role_this_release_does_not_know_holds_what_the_old_functions_give() {
         let account = openseat_types::permissions::PermSet::of(&[
@@ -785,15 +785,18 @@ mod tests {
                 case.label
             );
             assert_eq!(access::server_permissions(s), account, "{}", case.label);
+            let visitor = if case.space.visibility == openseat_types::project::Visibility::Public {
+                openseat_types::permissions::PermSet::of(&[Perm::SpaceOpen])
+            } else {
+                openseat_types::permissions::PermSet::EMPTY
+            };
+            assert_eq!(held, visitor, "{}", case.label);
         }
     }
 
     #[test]
     fn the_permission_sets_in_use_are_the_reference_sets() {
         for case in grid::cases() {
-            if case.subject.role == ServerRole::Unknown {
-                continue;
-            }
             let (s, a) = (&case.subject, case.space.access());
             assert_eq!(
                 access::space_permissions(s, &a),

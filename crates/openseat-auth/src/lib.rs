@@ -581,6 +581,37 @@ impl<S: Store + Clone + 'static> Auth<S> {
         Ok(access::server_permissions(&subject).contains(perm))
     }
 
+    /// What the enabled account `user` holds in the space `space` now, in
+    /// full power (no fresh sign-in is asked): for work done for an account
+    /// that is not at hand, as a rebuild is. `None` when the account or the
+    /// space is gone, or the account is disabled.
+    pub async fn user_space_permissions(
+        &self,
+        user: UserId,
+        space: openseat_types::id::SpaceId,
+    ) -> Result<Option<openseat_types::permissions::PermSet>> {
+        let store = &self.inner.store;
+        let Some(user) = store.user(user).await.map_err(db)?.filter(|u| !u.disabled) else {
+            return Ok(None);
+        };
+        let Some(space) = store.space(space).await.map_err(db)? else {
+            return Ok(None);
+        };
+        let rules = store.list_access_rules(space.id).await.map_err(db)?;
+        let groups = store
+            .list_groups_of_user(user.id)
+            .await
+            .map_err(db)?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        let subject = Subject::new(user.id, user.role, groups, self.roles()?);
+        Ok(Some(access::space_permissions(
+            &subject,
+            &access::SpaceAccess::of(&space, &rules),
+        )))
+    }
+
     /// The watch the snapshot is held in, for the parts of the Hub that
     /// decide off a request (the mail lists and following).
     pub fn role_view(&self) -> permissions::RoleView {
