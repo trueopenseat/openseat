@@ -174,6 +174,9 @@ pub enum Value {
     TmpFs(Vec<(String, String)>),
     /// `a(ss)`: a device path and the access allowed to it.
     Devices(Vec<(String, String)>),
+    /// `a(ss)`: the name of a credential and the file systemd reads it
+    /// from (`LoadCredential`).
+    Credentials(Vec<(String, String)>),
     /// `a(iayu)`.
     Nets(Vec<Net>),
     /// `h`.
@@ -305,6 +308,8 @@ pub const PROPERTIES: &[Since] = &[
     old("InaccessiblePaths"),
     old("KeyringMode"),
     old("KillMode"),
+    old("LimitCORE"),
+    old("LoadCredential"),
     old("LockPersonality"),
     old("MemoryDenyWriteExecute"),
     old("MemoryMax"),
@@ -1448,6 +1453,9 @@ pub struct RustUnit<'a> {
     /// `CARGO_REGISTRIES_<NAME>_CREDENTIAL_PROVIDER` for each, and the unit
     /// removes it.
     pub registries: &'a [String],
+    /// The private registries whose tokens the fetch step is given: each
+    /// name and the file of its token. Empty for the compile step.
+    pub credentials: &'a [(String, PathBuf)],
 }
 
 /// The directory of `target/` that a profile builds into.
@@ -1488,6 +1496,9 @@ fn rust_unset(host: &str, registries: &[String]) -> Vec<String> {
         "CARGO_REGISTRY_CREDENTIAL_PROVIDER",
         "CARGO_NET_GIT_FETCH_WITH_CLI",
         "CARGO_HTTP_PROXY",
+        // Logs of Cargo's network traffic could show the token.
+        "CARGO_LOG",
+        "CARGO_HTTP_DEBUG",
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
         "CARGO_BUILD_BUILD_DIR",
@@ -2067,6 +2078,22 @@ pub fn build(host: &Host, p: &BuildParams<'_>) -> Result<Unit, String> {
             "UnsetEnvironment",
             Value::List(rust_unset(&rust.start.host, rust.registries)),
         ));
+        // A token is a credential of the unit, read by systemd as root and
+        // shown to the unit's user in its credentials directory: never an
+        // environment variable, and not in the compile step.
+        if !compile_only && !rust.credentials.is_empty() {
+            // No core file, which could hold the token.
+            properties.push(prop("LimitCORE", Value::U64(0)));
+            properties.push(prop(
+                "LoadCredential",
+                Value::Credentials(
+                    rust.credentials
+                        .iter()
+                        .map(|(name, file)| (format!("cargo-registry-{name}"), path_text(file)))
+                        .collect(),
+                ),
+            ));
+        }
     }
     properties.extend(sandbox(
         p.user,
@@ -2208,7 +2235,9 @@ pub fn render<'a>(
                     .map(|b| (b.source.clone(), b.destination.clone(), b.optional, MS_REC))
                     .collect::<Vec<_>>(),
             ),
-            Value::TmpFs(pairs) | Value::Devices(pairs) => V::from(pairs.clone()),
+            Value::TmpFs(pairs) | Value::Devices(pairs) | Value::Credentials(pairs) => {
+                V::from(pairs.clone())
+            }
             Value::Nets(nets) => V::from(
                 nets.iter()
                     .map(|n| match n.address {
@@ -3595,10 +3624,19 @@ mod tests {
         let fixture = Fixture::new();
         let mut seen = std::collections::BTreeMap::new();
         let build = build(&host(), &build_params(Procedure::PythonUvLock, None)).unwrap();
+        let start = rust_start(RustPhase::Fetch);
+        let credentials = [("corp".to_owned(), PathBuf::from("/etc/openseat/corp.token"))];
+        let with_token = rust_unit_with(
+            &start,
+            build_params(Procedure::RustCargo, None),
+            &credentials,
+        )
+        .unwrap();
         for unit in [
             fixture.unit(Network::Allow, "/usr/bin/python3.12"),
             fixture.unit(Network::Deny, "/usr/bin/python3.12"),
             build,
+            with_token,
             network(&host(), "openseat-i-abcdefghijkl.service").unwrap(),
         ] {
             for (name, value) in render(&unit, handles).unwrap() {
@@ -3635,6 +3673,8 @@ mod tests {
             ("ExecStopPostEx", "a(sasas)"),
             ("DeviceAllow", "a(ss)"),
             ("DevicePolicy", "s"),
+            ("LoadCredential", "a(ss)"),
+            ("LimitCORE", "t"),
             ("StandardInputFileDescriptor", "h"),
             ("StandardOutputFileDescriptor", "h"),
             ("StandardErrorFileDescriptor", "h"),
@@ -3667,6 +3707,16 @@ mod tests {
             units
                 .push(build(&host(), &build_params(procedure, Some("https://r.example"))).unwrap());
         }
+        let start = rust_start(RustPhase::Fetch);
+        let credentials = [("corp".to_owned(), PathBuf::from("/etc/openseat/corp.token"))];
+        units.push(
+            rust_unit_with(
+                &start,
+                build_params(Procedure::RustCargo, None),
+                &credentials,
+            )
+            .unwrap(),
+        );
         units
     }
 
@@ -3850,10 +3900,19 @@ mod tests {
             features: Vec::new(),
             default_features: true,
             profile: "release".into(),
+            registry_credentials: Vec::new(),
         }
     }
 
-    fn rust_unit<'a>(start: &'a RustStart, mut params: BuildParams<'a>) -> Result<Unit, String> {
+    fn rust_unit<'a>(start: &'a RustStart, params: BuildParams<'a>) -> Result<Unit, String> {
+        rust_unit_with(start, params, &[])
+    }
+
+    fn rust_unit_with<'a>(
+        start: &'a RustStart,
+        mut params: BuildParams<'a>,
+        credentials: &'a [(String, PathBuf)],
+    ) -> Result<Unit, String> {
         params.procedure = Procedure::RustCargo;
         params.interpreter = Path::new("/usr/lib/rust-toolchains/1.97.0/bin/cargo");
         params.rust = Some(RustUnit {
@@ -3862,6 +3921,7 @@ mod tests {
             jobs: 4,
             disk_bytes: 20 << 30,
             registries: &[],
+            credentials,
         });
         build(&host(), &params)
     }
@@ -4103,6 +4163,60 @@ mod tests {
                 .argv
                 .contains(&"/data/builds/b/target/debug/web-server".to_owned())
         );
+    }
+
+    #[test]
+    fn the_token_is_a_credential_of_the_fetch_unit_and_nothing_else() {
+        let credentials = [("corp".to_owned(), PathBuf::from("/etc/openseat/corp.token"))];
+        let fetch_start = rust_start(RustPhase::Fetch);
+        let fetch = rust_unit_with(
+            &fetch_start,
+            build_params(Procedure::RustCargo, None),
+            &credentials,
+        )
+        .unwrap();
+        assert_eq!(
+            fetch.get("LoadCredential"),
+            Some(&Value::Credentials(vec![(
+                "cargo-registry-corp".into(),
+                "/etc/openseat/corp.token".into()
+            )]))
+        );
+        // A core file could hold the token.
+        assert_eq!(fetch.get("LimitCORE"), Some(&Value::U64(0)));
+        // No other property holds the path or the name.
+        for property in &fetch.properties {
+            if property.name == "LoadCredential" {
+                continue;
+            }
+            let text = format!("{:?}", property.value);
+            assert!(
+                !text.contains("corp") && !text.contains("openseat/corp.token"),
+                "{}: {text}",
+                property.name
+            );
+        }
+        // The compile step is given none, even when the helper has them.
+        let compile_start = rust_start(RustPhase::Compile);
+        let mut params = build_params(Procedure::RustCargo, None);
+        params.proxy_socket = None;
+        params.proxy_dir = None;
+        let compile = rust_unit_with(&compile_start, params, &credentials).unwrap();
+        assert!(compile.get("LoadCredential").is_none());
+        assert!(compile.get("LimitCORE").is_none());
+        for property in &compile.properties {
+            let text = format!("{:?}", property.value);
+            assert!(!text.contains("corp"), "{}: {text}", property.name);
+        }
+        // No credentials: neither property.
+        let plain = rust_unit(&fetch_start, build_params(Procedure::RustCargo, None)).unwrap();
+        assert!(plain.get("LoadCredential").is_none());
+        for name in ["CARGO_LOG", "CARGO_HTTP_DEBUG"] {
+            let Some(Value::List(unset)) = plain.get("UnsetEnvironment") else {
+                panic!()
+            };
+            assert!(unset.iter().any(|n| n == name), "{name}");
+        }
     }
 
     #[test]

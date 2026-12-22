@@ -295,6 +295,26 @@ See the status and the known limitations in the [README](./README.md).
 - On the `systemd` backend a Rust build stopped because the disk had too
   little free space is reported as `restore.disk_low`, not as the size
   limit. A helper older than this one still ends it as the size limit.
+- A Rust build can use a private Cargo registry.
+  `[[repositories.cargo_registries]]` lists each one with its `name`, its
+  `index` and an optional `token_file` (root's, mode 0600, in directories
+  that only root can write, with no link on the way). The helper gives the
+  token to the fetch step only, as a systemd credential, and
+  `shim cargo-credential <name>` prints it for Cargo. The helper protocol
+  is version 8.
+- A Rust project can bring its dependencies in a vendor directory
+  (`[runtime] vendor`). The build then uses no network at all: the Hub
+  writes the Cargo configuration so that crates.io, every git source of the
+  lockfile and every listed alternative registry it uses are replaced by the
+  vendor directory. The Hub writes this configuration with a TOML writer, so
+  a string of the lockfile cannot add a setting such as `rustc-wrapper`.
+- On the `systemd` backend the fetch line of a Rust build again gives the
+  number of crates and their size, and the compile line gives the peak size of
+  the scratch directory. The helper reports them in the build's log.
+- A crates.io mirror in `repositories.cargo` is covered by tests: Cargo keeps
+  the lockfile's checksums, only the mirror's host is needed at plan, and a
+  download host the mirror names that is not allowed fails the fetch with
+  `restore.repository_denied` and names that host.
 - New built-in types `rust` (a web service) and `script-rust` (a job), and
   `rust_cargo(...)` for definitions, an environment for a program that
   Cargo builds from `Cargo.lock`. The types read the choices from
@@ -307,6 +327,20 @@ See the status and the known limitations in the [README](./README.md).
   content, and a rollback to a version of it, is refused with the new code
   `plan.cluster_mixed` (HTTP 409), naming the nodes; finish the upgrade and
   deploy again.
+
+- Rust builds can fetch crates from the private registries listed in
+  `[[repositories.cargo_registries]]`. The Hub writes the registry's index
+  and, when it has a `token_file`, a Cargo credential provider that is
+  `shim cargo-credential <name>`; it never reads the token. On the
+  `systemd` backend the token reaches the fetch step only, as a systemd
+  credential, and the Hub first asks the helper whether it reads protocol
+  version 8. A `process` backend cannot keep a token from the build's code,
+  and refuses such a project at plan with the new code
+  `restore.private_registry_unsupported`; deploy on a `systemd` backend, or
+  vendor the dependencies.
+  A `token_file` needs a `sparse+` index, at most 16 registries may have
+  one, and the registry's name in the project's `Cargo.toml` must be the
+  name in `[[repositories.cargo_registries]]`.
 
 ### Dashboard: the Kubernetes views
 

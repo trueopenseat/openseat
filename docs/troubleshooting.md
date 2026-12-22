@@ -849,6 +849,21 @@ with an older Hub does not give a low disk its own result: the older Hub
 does not know the status 88, and the build fails with the code 88 in its
 message. Update the Hub.
 
+### `restore.private_registry_unsupported`
+
+HTTP none. Fault: operator.
+
+The project's dependencies come from a registry that needs a token, and this
+backend cannot keep the token from the build. Use a `systemd` backend, or
+vendor the dependencies with `cargo vendor` and set `[runtime] vendor`. The
+message names the registry.
+
+The registry's name in the project's `Cargo.toml` (`registry = "<name>"`)
+must be the `name` the operator gave it in `[[repositories.cargo_registries]]`.
+The Hub writes the registry under the operator's name, and the project cannot
+use the token under another one. With another name Cargo fails with
+"registry index was not found in any configuration".
+
 ### `restore.interpreter_unavailable`
 
 HTTP none. Fault: operator.

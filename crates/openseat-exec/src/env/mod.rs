@@ -359,6 +359,15 @@ pub struct BuildSettings {
     pub rust: Vec<Interpreter>,
     /// `repositories.cargo`.
     pub cargo_repository: String,
+    /// The alternative registries the operator lists, besides crates.io.
+    pub cargo_registries: Vec<cargo_lock::CargoRegistry>,
+    /// The program Cargo asks for a private registry's token. Never set
+    /// from the configuration: a test of the whole flow names its own.
+    pub credential_shim: String,
+    /// The ports a Rust build's own proxy lets Cargo connect to. It applies
+    /// on the `process` backend only, and exists for tests, which cannot
+    /// bind port 443. A port below 1024 other than 443 is refused.
+    pub proxy_ports: Vec<u16>,
     /// The time limit of one build.
     pub timeout: Duration,
     /// How many builds may run at once on this server.
@@ -397,6 +406,9 @@ impl Default for BuildSettings {
             r: Vec::new(),
             rust: Vec::new(),
             cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY.to_owned(),
+            cargo_registries: Vec::new(),
+            credential_shim: openseat_types::podman::SHIM_PATH.to_owned(),
+            proxy_ports: vec![443],
             timeout: Duration::from_secs(30 * 60),
             max_concurrent: 2,
             max_rust_concurrent: 1,
@@ -856,6 +868,14 @@ pub trait BuildRunner: Send + Sync {
     /// configuration again between the two phases, and the runner's own
     /// unit installs the program, which its `finish_build` hands over.
     fn sandboxed(&self) -> bool {
+        false
+    }
+
+    /// Whether the runner can keep a registry's token from the build's own
+    /// code: true for a runner that gives it to the fetch step alone, as a
+    /// credential of a unit. A runner that cannot is never given a build
+    /// whose registry needs a token.
+    fn keeps_secrets_from_builds(&self) -> bool {
         false
     }
 
@@ -1356,6 +1376,11 @@ pub struct EnvBuilder {
     toolchains: Mutex<HashMap<PathBuf, toolchain::Toolchain>>,
     /// How many builds actually ran, for tests of reuse.
     builds_run: AtomicU64,
+    /// Whether this backend's builds run where their code cannot read a
+    /// registry token (a unit of their own, with the token given to the
+    /// fetch step alone). Only then is a lockfile that uses a registry
+    /// with a token planned without `vendor`.
+    secrets_kept: bool,
 }
 
 impl EnvBuilder {
@@ -1386,7 +1411,16 @@ impl EnvBuilder {
             uv_version: OnceLock::new(),
             toolchains: Mutex::new(HashMap::new()),
             builds_run: AtomicU64::new(0),
+            secrets_kept: false,
         }
+    }
+
+    /// The builder of a backend that keeps registry tokens from the code
+    /// it builds.
+    #[must_use]
+    pub fn with_secrets_kept(mut self, kept: bool) -> Self {
+        self.secrets_kept = kept;
+        self
     }
 
     /// The builder with the version of uv given, not read from `tools.uv`
