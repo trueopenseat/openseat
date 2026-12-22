@@ -791,6 +791,8 @@ impl BuildRunner for LocalRunner {
         compile: &BuildJob,
         close: BoxFuture<'_, ()>,
     ) -> Result<BuildOutcome> {
+        // One deadline for both phases: the compile has what is left.
+        let deadline = Instant::now() + fetch.map_or(compile.timeout, |f| f.timeout);
         if let Some(fetch) = fetch {
             match self.run(fetch).await?.plain_to(0) {
                 BuildOutcome::Succeeded => {}
@@ -802,7 +804,13 @@ impl BuildRunner for LocalRunner {
             }
         }
         close.await;
-        Ok(self.run(compile).await?.plain_to(1))
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(BuildOutcome::TimedOut);
+        }
+        let mut compile = compile.clone();
+        compile.timeout = compile.timeout.min(left);
+        Ok(self.run(&compile).await?.plain_to(1))
     }
 
     async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
@@ -819,7 +827,17 @@ impl BuildRunner for LocalRunner {
         });
         let all: Vec<(BuildStep, Option<(usize, &PlanStep)>)> = own.chain(extra).collect();
         for (n, (step, plan_step)) in all.iter().enumerate() {
-            let shown = std::iter::once(step.program.display().to_string())
+            // A Rust build shows the program's name, not where the
+            // operator keeps the toolchain.
+            let program = if job.kind == EnvKind::RustCargo {
+                step.program.file_name().map_or_else(
+                    || step.program.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            } else {
+                step.program.display().to_string()
+            };
+            let shown = std::iter::once(program)
                 .chain(step.args.iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" ");

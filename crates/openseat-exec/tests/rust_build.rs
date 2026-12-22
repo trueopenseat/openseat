@@ -100,7 +100,7 @@ async fn rust_std_is_built_on_process_into_one_program() {
     assert!(log.contains("ELF "), "{log}");
     // The lines the Hub writes name no path.
     for line in log.lines().filter(|l| {
-        ["restore ", "fetch ", "compile ", "binary "]
+        ["restore ", "fetch ", "compile ", "binary ", "$ "]
             .iter()
             .any(|p| l.starts_with(p))
     }) {
@@ -192,6 +192,60 @@ async fn a_lockfile_cargo_would_change_is_refused_as_outdated() {
         .await
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::RestoreLockfileOutdated, "{}", e.message);
+    // The scratch directory does not outlive a failed build.
+    let builds = tmp.path().join("data/builds");
+    assert!(!builds.exists() || entries(&builds).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bundles_own_cargo_configuration_is_not_read_and_is_said() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_bundles_own_cargo_configuration") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("bundle");
+    copy(&fixture("rust-std"), &bundle);
+    std::fs::create_dir_all(bundle.join(".cargo")).unwrap();
+    std::fs::write(
+        bundle.join(".cargo/config.toml"),
+        "[build]\nrustc-wrapper = \"/bin/false\"\n",
+    )
+    .unwrap();
+    let b = builder(tmp.path(), &toolchain);
+    let spec = b
+        .plan(&plan("rust-std", None, &[]), &bundle, SpaceId::new())
+        .unwrap();
+    let (sink, lines) = LogSink::collect();
+    b.prepare(spec, sink, &LocalRunner).await.unwrap();
+    let log = lines.lock().unwrap().join("\n");
+    assert!(
+        log.contains("restore  .cargo/config.toml is not read"),
+        "{log}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cargo_configuration_above_the_data_directory_refuses_the_build() {
+    let Some(toolchain) = toolchain::toolchain_or_skip("a_cargo_configuration_above") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path().join("bundle");
+    copy(&fixture("rust-std"), &bundle);
+    let b = builder(tmp.path(), &toolchain);
+    let spec = b
+        .plan(&plan("rust-std", None, &[]), &bundle, SpaceId::new())
+        .unwrap();
+    std::fs::create_dir_all(tmp.path().join(".cargo")).unwrap();
+    std::fs::write(tmp.path().join(".cargo/config.toml"), "[build]\njobs = 1\n").unwrap();
+    let e = b
+        .prepare(spec, LogSink::discard(), &LocalRunner)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::RestoreCargoConfigAbove, "{}", e.message);
+    assert!(e.message.contains(".cargo/config.toml"), "{}", e.message);
+    let builds = tmp.path().join("data/builds");
+    assert!(!builds.exists() || entries(&builds).is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

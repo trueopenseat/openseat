@@ -159,6 +159,15 @@ See the status and the known limitations in the [README](./README.md).
   Cargo would change is `restore.lockfile_outdated`, and a host the fetch was
   refused is `restore.repository_denied` with the host named. The
   `systemd` backend does not build Rust yet.
+- A Rust build has one time limit for both phases (the compile gets what
+  the fetch left), writes its Cargo configuration again for the compile
+  with no proxy and `net.offline = true`, and shows only the program's name
+  (`cargo`) in the log. A compile failure is always
+  `restore.package_build_failed`, with the hint that a build script cannot
+  download during the compile. A build is refused with the new error code
+  `restore.cargo_config_above` when a `.cargo/config.toml` or `.cargo/config`
+  lies in a directory above its scratch directory, because Cargo would read
+  it.
 - **The store records a Rust environment:** `environments.kind` is plain
   text, so the store's `EnvironmentKind` takes the word `rust_cargo` with no
   migration. This is the one change of `openseat-store` of this work. A

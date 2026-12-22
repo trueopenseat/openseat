@@ -100,6 +100,7 @@ codes! {
     RestoreUnsupportedSource => "restore.unsupported_source", None, Bundle;
     RestoreLockfileOutdated => "restore.lockfile_outdated", None, Bundle;
     RestoreLockfileVersion => "restore.lockfile_version", None, Bundle;
+    RestoreCargoConfigAbove => "restore.cargo_config_above", None, Operator;
     RestoreInterpreterUnavailable => "restore.interpreter_unavailable", None, Operator;
     RestoreRepositoryDenied => "restore.repository_denied", None, Operator;
     RestoreRepositoryUnreachable => "restore.repository_unreachable", None, Operator;
@@ -421,7 +422,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen.len(), 188);
+        assert_eq!(seen.len(), 189);
     }
 
     #[test]

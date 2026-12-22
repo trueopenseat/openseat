@@ -798,6 +798,17 @@ Version 4 needs Rust 1.78 or later: name a newer toolchain in
 generate-lockfile`. A lockfile version newer than 4 is newer than this Hub
 reads: write it again with a Cargo of 1.97 or older.
 
+### `restore.cargo_config_above`
+
+HTTP none. Fault: operator.
+
+A Rust build refused to start because a Cargo configuration file
+(`.cargo/config.toml` or `.cargo/config`) lies in a directory above the
+build's scratch directory. Cargo reads such files from every directory above
+its working directory, so that file would change the build, also while it
+fetches. The message names the file. The operator removes it, or moves the
+Hub's data directory to a place where no directory above it holds one.
+
 ### `restore.interpreter_unavailable`
 
 HTTP none. Fault: operator.

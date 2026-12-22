@@ -513,6 +513,8 @@ pub struct CargoConfig<'a> {
     pub cainfo: Option<&'a str>,
     /// The absolute path of the vendored sources.
     pub vendor: Option<&'a str>,
+    /// `[net] offline = true`, for the compile phase.
+    pub offline: bool,
 }
 
 /// The text of `cargo-home/config.toml`. Cargo reads no other
@@ -560,10 +562,11 @@ pub fn cargo_config(c: &CargoConfig<'_>) -> String {
     if !http.is_empty() {
         root.insert("http".into(), Value::Table(http));
     }
-    root.insert(
-        "net".into(),
-        Value::Table(table([("git-fetch-with-cli", Value::Boolean(false))])),
-    );
+    let mut net = table([("git-fetch-with-cli", Value::Boolean(false))]);
+    if c.offline {
+        net.insert("offline".into(), Value::Boolean(true));
+    }
+    root.insert("net".into(), Value::Table(net));
     root.insert(
         "term".into(),
         Value::Table(table([("color", text("never"))])),
@@ -573,12 +576,13 @@ pub fn cargo_config(c: &CargoConfig<'_>) -> String {
 
 /// The names of the proxy variables a build has, and the compile phase has
 /// not.
-const PROXY_VARIABLES: [&str; 7] = [
+const PROXY_VARIABLES: [&str; 8] = [
     "HTTPS_PROXY",
     "https_proxy",
     "HTTP_PROXY",
     "http_proxy",
     "ALL_PROXY",
+    "all_proxy",
     "NO_PROXY",
     "no_proxy",
 ];
@@ -587,6 +591,7 @@ const PROXY_VARIABLES: [&str; 7] = [
 /// changes where Cargo or the compiler look, or what they run.
 fn extra_env_allowed(name: &str) -> bool {
     !(name.starts_with("CARGO_")
+        || name.starts_with("__CARGO_")
         || name.starts_with("RUSTC")
         || name.starts_with("RUSTDOC")
         || name.starts_with("RUSTUP")
@@ -606,6 +611,7 @@ fn rust_env(
         extra_env_allowed(name) || PROXY_VARIABLES.contains(&name.as_str()) || is_base(name)
     });
     let path = |p: &Path| p.to_string_lossy().into_owned();
+    env.insert("all_proxy".into(), format!("http://127.0.0.1:{proxy_port}"));
     if let Some(rust) = &spec.rust {
         let bin = rust.toolchain.cargo.parent().unwrap_or(Path::new("/"));
         env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
@@ -722,41 +728,63 @@ pub(crate) fn rust_failure(
             "`Cargo.lock` does not match `Cargo.toml`, and a Rust build never changes it. Run `cargo update -w` locally, commit the new `Cargo.lock` and deploy again",
         );
     }
+    let last = || {
+        let last: Vec<&str> = tail.lines().rev().take(12).collect();
+        last.into_iter().rev().collect::<Vec<_>>().join("\n")
+    };
+    if step != 0 {
+        // The compile has no network: whatever it says about one is a build
+        // script that tried to download.
+        return Error::new(
+            ErrorCode::RestorePackageBuildFailed,
+            format!(
+                "the compile of the Rust build failed. A build script cannot download during the compile; vendor what it needs. Cargo's message:\n{}",
+                last()
+            ),
+        );
+    }
     if !proxy.denied.is_empty() {
-        let hosts = proxy
+        let each = proxy
             .denied
             .iter()
             .map(|h| format!("`{h}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        let each = proxy
-            .denied
-            .iter()
-            .map(|h| {
-                format!(
-                    "the build was refused a connection to `{h}` during the fetch; add it to `repositories.allowed_hosts`"
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
         let mut error = Error::new(
             ErrorCode::RestoreRepositoryDenied,
-            format!("{each} (refused: {hosts})"),
+            format!(
+                "the build was refused a connection to {each} during the fetch; add it to `repositories.allowed_hosts`"
+            ),
         );
         error.detail = Some(serde_json::json!({ "denied_hosts": proxy.denied }));
         return error;
     }
     let mut error = super::classify_failure(step, code, tail, proxy);
     if error.code == ErrorCode::RestorePackageBuildFailed {
-        let phase = if step == 0 { "fetch" } else { "compile" };
-        let last: Vec<&str> = tail.lines().rev().take(12).collect();
-        let last: Vec<&str> = last.into_iter().rev().collect();
         error.message = format!(
-            "the {phase} of the Rust build failed. Cargo's message:\n{}",
-            last.join("\n")
+            "the fetch of the Rust build failed. Cargo's message:\n{}",
+            last()
         );
     }
     error
+}
+
+/// The first Cargo configuration file in `dir` or a directory above it.
+fn cargo_config_above(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors().find_map(|above| {
+        ["config.toml", "config"].iter().find_map(|name| {
+            let file = above.join(".cargo").join(name);
+            std::fs::symlink_metadata(&file).ok().map(|_| file)
+        })
+    })
+}
+
+/// Runs a small blocking job of the build off the runtime, as a call of the
+/// Hub's file gate.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    openseat_types::shared::files::call(move || Ok(work()))
+        .await
+        .map_err(|e| super::io_error("a file call of the build failed", &e))
 }
 
 /// Whether the bundle holds a `.cargo` directory anywhere below it (not
@@ -903,18 +931,42 @@ pub(super) async fn build(
         rust.toolchain.release,
         rust.asked.as_deref().unwrap_or("newest")
     ))?;
-    if toolchain_file_asks_for_more(bundle) {
+    // Cargo reads `.cargo/config.toml` of every directory above its working
+    // directory: one above the scratch would act in the fetch too.
+    let above = dirs.project.clone();
+    if let Some(file) = blocking(move || cargo_config_above(&above)).await? {
+        return Err(Error::new(
+            ErrorCode::RestoreCargoConfigAbove,
+            format!(
+                "Cargo would read the configuration file `{}` above the build's directory, and it would change the build. Move the Hub's data directory, or remove that file",
+                file.display()
+            ),
+        ));
+    }
+    let probe = bundle.to_path_buf();
+    let (asks_more, dot_cargo) = blocking(move || {
+        (
+            toolchain_file_asks_for_more(&probe),
+            has_dot_cargo(&probe, true),
+        )
+    })
+    .await?;
+    if asks_more {
         log("restore  rust-toolchain.toml: components, targets and profile are not used")?;
     }
-    if has_dot_cargo(bundle, true) {
+    if dot_cargo {
         log(
             "restore  .cargo/config.toml is not read; use [runtime] vendor for a vendor directory",
         )?;
     }
 
     // The source: the files that were planned, and nothing else.
-    let files = walk_source(bundle)?;
-    let copied = copy_source(bundle, &files, &dirs.project)?;
+    let (from, into) = (bundle.to_path_buf(), dirs.project.clone());
+    let copied = blocking(move || {
+        let files = walk_source(&from)?;
+        copy_source(&from, &files, &into)
+    })
+    .await??;
     if copied != rust.source_digest {
         return Err(Error::new(
             ErrorCode::RequestInvalid,
@@ -945,6 +997,7 @@ pub(super) async fn build(
         proxy_port: proxy.as_ref().map(|_| proxy_port),
         cainfo: cainfo.as_deref(),
         vendor: vendor_dir.as_deref(),
+        offline: false,
     });
     if let Err(e) = std::fs::write(dirs.cargo_home.join("config.toml"), config) {
         if let Some(proxy) = proxy {
@@ -987,6 +1040,11 @@ pub(super) async fn build(
             dirs.cargo_home.clone(),
             hosts.clone(),
         );
+        let (repository, cainfo, vendor_dir) = (
+            settings.cargo_repository.clone(),
+            cainfo.clone(),
+            vendor_dir.clone(),
+        );
         let vendored = rust.vendor.is_some();
         Box::pin(async move {
             if let Some(proxy) = proxy_cell.lock().await.take() {
@@ -995,10 +1053,25 @@ pub(super) async fn build(
             }
             let now = Instant::now();
             *fetch_ended.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+            // The compile has no proxy and no network: the configuration is
+            // written again without the one and with the other closed.
+            let again = cargo_config(&CargoConfig {
+                cargo_repository: &repository,
+                proxy_port: None,
+                cainfo: cainfo.as_deref(),
+                vendor: vendor_dir.as_deref(),
+                offline: true,
+            });
+            let home = cargo_home.clone();
+            let counted = blocking(move || {
+                let _ = std::fs::write(home.join("config.toml"), again);
+                fetched(&home)
+            })
+            .await;
             let line = if vendored {
                 "fetch    none: vendored".to_owned()
             } else {
-                let (crates, bytes) = fetched(&cargo_home);
+                let (crates, bytes) = counted.unwrap_or((0, 0));
                 let from = if hosts.is_empty() {
                     String::new()
                 } else {
@@ -1039,7 +1112,7 @@ pub(super) async fn build(
             return Err(Error::new(
                 ErrorCode::RestoreTimeout,
                 format!(
-                    "the build did not finish within {} seconds. Raise the build time limit, or look at the build log for what it was doing",
+                    "the build did not finish within {} seconds. Raise `builds.rust.timeout`, or look at the build log for what it was doing",
                     settings.timeout.as_secs()
                 ),
             ));
@@ -1054,14 +1127,18 @@ pub(super) async fn build(
             return Err(rust_failure(step, code, &tail, &report));
         }
         super::BuildOutcome::DiskLimit { .. } | super::BuildOutcome::OutOfMemory { .. } => {
-            unreachable!("`plain` turned them into a failure")
+            return Err(Error::new(
+                ErrorCode::RestorePackageBuildFailed,
+                "the build was stopped",
+            ));
         }
     }
 
     // The compile's own line.
     let compile_text = {
         let mark = *compile_mark.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = std::fs::read_to_string(log_path).unwrap_or_default();
+        let path = log_path.to_path_buf();
+        let whole = blocking(move || std::fs::read_to_string(path).unwrap_or_default()).await?;
         whole
             .get(usize::try_from(mark).unwrap_or(0)..)
             .unwrap_or_default()
@@ -1086,7 +1163,7 @@ pub(super) async fn build(
         format!("{:.1}", size as f64 / (1u64 << 30) as f64)
     };
     let line = format!(
-        "compile  {compiled} crates in {} min {} s; peak scratch {gib} GiB",
+        "compile  {compiled} crates in {} min {} s; scratch {gib} GiB",
         compile_secs / 60,
         compile_secs % 60
     );
@@ -1099,10 +1176,12 @@ pub(super) async fn build(
         .target
         .join(target_dir_name(&selection.profile))
         .join(&selection.bin);
-    let regular = std::fs::symlink_metadata(&built)
-        .map(|m| m.is_file())
-        .unwrap_or(false);
-    if !regular {
+    let program = env_dir.join("bin").join(&selection.bin);
+    let (from, to, env_path) = (built, program.clone(), env_dir.to_path_buf());
+    let handed = blocking(move || hand_over(&from, &env_path, &to))
+        .await?
+        .map_err(|e| fs_error("cannot hand over the program", e))?;
+    if !handed {
         return Err(Error::new(
             ErrorCode::RestorePackageBuildFailed,
             format!(
@@ -1111,9 +1190,6 @@ pub(super) async fn build(
             ),
         ));
     }
-    let program = env_dir.join("bin").join(&selection.bin);
-    hand_over(&built, env_dir, &program)
-        .map_err(|e| fs_error("cannot hand over the program", e))?;
     let facts = crate::env::elf::read_file(&program, 4 << 30);
     let binary_line = match facts {
         Ok(facts) => {
@@ -1149,19 +1225,34 @@ pub(super) async fn build(
     super::finish(env_dir, &record).map_err(|e| fs_error("cannot finish the environment", e))
 }
 
-/// Copies the program to `{env}/bin/<name>` with the mode `0o555`.
-fn hand_over(built: &Path, env_dir: &Path, program: &Path) -> std::io::Result<()> {
+/// Copies the program to `{env}/bin/<name>` with the mode `0o555`. The file
+/// is opened without following a link and checked as a regular file on the
+/// open handle; `Ok(false)` when it is not one (or is not there).
+fn hand_over(built: &Path, env_dir: &Path, program: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let mut source = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(built)
+    {
+        Ok(file) => file,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    if !source.metadata()?.is_file() {
+        return Ok(false);
+    }
     std::fs::create_dir_all(env_dir)?;
     std::fs::set_permissions(env_dir, std::fs::Permissions::from_mode(0o755))?;
     let bin = program.parent().unwrap_or(env_dir);
     std::fs::create_dir_all(bin)?;
     std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755))?;
-    let flags = rustix::fs::OFlags::NOFOLLOW.bits() as i32;
-    let mut source = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(built)?;
     let mut target = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1169,7 +1260,7 @@ fn hand_over(built: &Path, env_dir: &Path, program: &Path) -> std::io::Result<()
         .open(program)?;
     std::io::copy(&mut source, &mut target)?;
     target.set_permissions(std::fs::Permissions::from_mode(0o555))?;
-    Ok(())
+    Ok(true)
 }
 
 /// Rust is not built on a backend that builds in an image (E8). Said at plan,
@@ -1814,6 +1905,7 @@ mod tests {
         let names: Vec<&str> = fetch.env.keys().map(String::as_str).collect();
         let mut expected = vec![
             "ALL_PROXY",
+            "all_proxy",
             "CARGO_HOME",
             "CARGO_TARGET_DIR",
             "HOME",
@@ -1926,6 +2018,209 @@ mod tests {
         // A file turned into a link is not followed.
         std::fs::remove_file(root.join("src/main.rs")).unwrap();
         std::os::unix::fs::symlink("/etc/hostname", root.join("src/main.rs")).unwrap();
-        assert!(copy_source(&root, &files, &tmp.path().join("copy3")).is_err());
+        let e = copy_source(&root, &files, &tmp.path().join("copy3")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RequestInvalid);
+    }
+
+    #[test]
+    fn a_compile_failure_is_a_build_failure_whatever_it_says_of_the_network() {
+        use crate::build_proxy::ProxyReport;
+        let e = rust_failure(
+            1,
+            Some(101),
+            "error: failed to run custom build command\nerror sending request for url\nconnection refused",
+            &ProxyReport::default(),
+        );
+        assert_eq!(e.code, ErrorCode::RestorePackageBuildFailed);
+        assert!(
+            e.message.contains("cannot download during the compile"),
+            "{}",
+            e.message
+        );
+        // The fetch still tells a network fault.
+        let e = rust_failure(
+            0,
+            Some(101),
+            "error sending request\nconnection refused",
+            &ProxyReport::default(),
+        );
+        assert_eq!(e.code, ErrorCode::RestoreRepositoryUnreachable);
+        // The hosts are said once.
+        let denied = ProxyReport {
+            denied: vec!["dl.example.test".into()],
+            unreachable: vec![],
+        };
+        let e = rust_failure(0, None, "", &denied);
+        assert_eq!(
+            e.message.matches("dl.example.test").count(),
+            1,
+            "{}",
+            e.message
+        );
+    }
+
+    #[test]
+    fn a_configuration_above_the_scratch_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deep = tmp.path().join("a/b/project");
+        std::fs::create_dir_all(&deep).unwrap();
+        let inside = |dir: &Path| cargo_config_above(dir).filter(|f| f.starts_with(tmp.path()));
+        assert_eq!(inside(&deep), None);
+        std::fs::create_dir_all(tmp.path().join("a/.cargo")).unwrap();
+        std::fs::write(tmp.path().join("a/.cargo/config"), "").unwrap();
+        assert_eq!(inside(&deep), Some(tmp.path().join("a/.cargo/config")));
+        std::fs::write(tmp.path().join("a/b/.cargo-not"), "").unwrap();
+        std::fs::create_dir_all(deep.join(".cargo")).unwrap();
+        std::fs::write(deep.join(".cargo/config.toml"), "").unwrap();
+        assert_eq!(inside(&deep), Some(deep.join(".cargo/config.toml")));
+    }
+
+    #[test]
+    fn the_hand_over_takes_a_regular_file_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp.path().join("env");
+        let program = env.join("bin/app");
+        let real = tmp.path().join("real");
+        std::fs::write(&real, "program").unwrap();
+        assert!(hand_over(&real, &env, &program).unwrap());
+        assert_eq!(
+            std::fs::metadata(&program).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        for (name, make) in [("missing", 0), ("link", 1), ("directory", 2)] {
+            let other = tmp.path().join(format!("env-{name}"));
+            let built = tmp.path().join(name);
+            match make {
+                1 => std::os::unix::fs::symlink(&real, &built).unwrap(),
+                2 => std::fs::create_dir(&built).unwrap(),
+                _ => {}
+            }
+            assert!(
+                !hand_over(&built, &other, &other.join("bin/app")).unwrap(),
+                "{name}"
+            );
+            assert!(!other.exists(), "{name}: nothing was made");
+        }
+    }
+
+    #[test]
+    fn the_compile_has_no_proxy_and_the_net_closed() {
+        let text = cargo_config(&CargoConfig {
+            cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY,
+            offline: true,
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        assert_eq!(parsed["net"]["offline"].as_bool(), Some(true));
+        assert!(parsed.get("http").is_none(), "{text}");
+        assert!(!cargo_config(&CargoConfig::default()).contains("offline"));
+        assert!(!extra_env_allowed(
+            "__CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS"
+        ));
+    }
+
+    fn sh(dir: &Path, name: &str, script: &str, timeout_ms: u64) -> super::super::BuildJob {
+        super::super::BuildJob {
+            build_id: BuildId::new(),
+            kind: EnvKind::RustCargo,
+            environment_key: "k".into(),
+            interpreter: "/bin/sh".into(),
+            proxy_port: 0,
+            steps: vec![super::super::BuildStep {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+            }],
+            env: BTreeMap::new(),
+            workdir: dir.to_path_buf(),
+            log: dir.join(format!("{name}.log")),
+            timeout: std::time::Duration::from_millis(timeout_ms),
+            extra: Vec::new(),
+            bundle: None,
+            disk_limit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_two_phases_run_in_order_and_a_failed_fetch_stops_the_build() {
+        use super::super::{BuildOutcome, BuildRunner, LocalRunner};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let closed = Arc::new(AtomicU64::new(0));
+        let close = |closed: &Arc<AtomicU64>, mark: std::path::PathBuf| {
+            let closed = Arc::clone(closed);
+            Box::pin(async move {
+                closed.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(mark, "closed").unwrap();
+            }) as crate::backend::BoxFuture<'static, ()>
+        };
+        // The compile starts after `close` has finished.
+        let mark = dir.join("mark");
+        let fetch = sh(dir, "f1", "exit 0", 5000);
+        let compile = sh(dir, "c1", &format!("test -f {}", mark.display()), 5000);
+        let done = LocalRunner
+            .run_two_phases(Some(&fetch), &compile, close(&closed, mark.clone()))
+            .await
+            .unwrap();
+        assert_eq!(done, BuildOutcome::Succeeded);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        // A failed fetch is step 0; `close` and the compile do not run.
+        let ran = dir.join("compile-ran");
+        let fetch = sh(dir, "f2", "exit 3", 5000);
+        let compile = sh(dir, "c2", &format!("touch {}", ran.display()), 5000);
+        let done = LocalRunner
+            .run_two_phases(Some(&fetch), &compile, close(&closed, dir.join("m2")))
+            .await
+            .unwrap();
+        assert_eq!(
+            done,
+            BuildOutcome::Failed {
+                step: 0,
+                code: Some(3)
+            }
+        );
+        assert!(!ran.exists());
+        assert_eq!(closed.load(Ordering::SeqCst), 1, "close did not run");
+        // A failed compile is step 1.
+        let fetch = sh(dir, "f3", "exit 0", 5000);
+        let compile = sh(dir, "c3", "exit 4", 5000);
+        let done = LocalRunner
+            .run_two_phases(Some(&fetch), &compile, close(&closed, dir.join("m3")))
+            .await
+            .unwrap();
+        assert_eq!(
+            done,
+            BuildOutcome::Failed {
+                step: 1,
+                code: Some(4)
+            }
+        );
+        // Without a fetch, the compile runs after `close` alone.
+        let compile = sh(dir, "c4", "exit 0", 5000);
+        let done = LocalRunner
+            .run_two_phases(None, &compile, close(&closed, dir.join("m4")))
+            .await
+            .unwrap();
+        assert_eq!(done, BuildOutcome::Succeeded);
+    }
+
+    #[tokio::test]
+    async fn the_two_phases_share_one_time_limit() {
+        use super::super::{BuildOutcome, BuildRunner, LocalRunner};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let fetch = sh(dir, "f", "sleep 1.5", 2000);
+        let compile = sh(dir, "c", "sleep 10", 2000);
+        let started = Instant::now();
+        let done = LocalRunner
+            .run_two_phases(Some(&fetch), &compile, Box::pin(async {}))
+            .await
+            .unwrap();
+        assert_eq!(done, BuildOutcome::TimedOut);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(3200),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
