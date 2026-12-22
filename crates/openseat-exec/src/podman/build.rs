@@ -1121,19 +1121,12 @@ impl PodmanBackend {
             )
         })?;
         self.reserve_left(&live.client).await?;
-        let slot = self
-            .settings
-            .slots
-            .0
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| {
-                Error::new(
-                    ErrorCode::BackendRuntimeRefused,
-                    "the build slots are closed",
-                )
-            })?;
+        let slot = self.settings.slots.take_owned().await.map_err(|_| {
+            Error::new(
+                ErrorCode::BackendRuntimeRefused,
+                "the build slots are closed",
+            )
+        })?;
         let uid = self
             .builds
             .take_uid(self.settings.podman.build_uids)

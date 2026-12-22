@@ -328,6 +328,8 @@ pub struct BuildSettings {
     pub timeout: Duration,
     /// How many builds may run at once on this server.
     pub max_concurrent: usize,
+    /// How many of them may be Rust builds (`builds.rust.concurrent`).
+    pub max_rust_concurrent: usize,
     /// The backend kind, which is part of every key.
     pub backend: String,
     /// Variables added to every build's environment by the operator, such
@@ -360,6 +362,7 @@ impl Default for BuildSettings {
             cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY.to_owned(),
             timeout: Duration::from_secs(30 * 60),
             max_concurrent: 2,
+            max_rust_concurrent: 1,
             backend: "process".to_owned(),
             extra_env: BTreeMap::new(),
             python_scripts: Vec::new(),
@@ -407,6 +410,9 @@ pub struct BuildJob {
     /// disk. Set for a Rust build only; the `process` backend measures it
     /// (`builds.rust.disk`), and the helper's `watch-disk` does on `systemd`.
     pub disk_limit: Option<u64>,
+    /// What a sandbox that holds the commands needs of a Rust build: the
+    /// phase, the toolchain and the selection. `None` for every other kind.
+    pub rust: Option<openseat_types::helper_protocol::RustStart>,
 }
 
 /// Gives a planned environment the extra build steps of a plan.
@@ -707,6 +713,14 @@ fn scratch_of(workdir: &Path) -> &Path {
 /// Runs the commands of a build somewhere.
 pub trait BuildRunner: Send + Sync {
     fn run(&self, job: &BuildJob) -> impl Future<Output = Result<BuildOutcome>> + Send;
+
+    /// Whether the build runs as a user of its own, in a scratch directory
+    /// that is not the Hub's to write: the Hub then cannot write the Cargo
+    /// configuration again between the two phases, and the runner's own
+    /// unit installs the program, which its `finish_build` hands over.
+    fn sandboxed(&self) -> bool {
+        false
+    }
 
     /// Where the build's proxy must listen for this runner: `None` for a
     /// loopback TCP port, which is all a runner without a sandbox can
@@ -1034,22 +1048,76 @@ impl LocalRunner {
 /// once. Clones share the turns, so that every backend's builder of a Hub
 /// can count against one `builds.concurrent`.
 #[derive(Clone, Debug)]
-pub struct BuildSlots(pub(crate) Arc<tokio::sync::Semaphore>);
+pub struct BuildSlots {
+    all: Arc<tokio::sync::Semaphore>,
+    rust: Arc<tokio::sync::Semaphore>,
+}
+
+/// A turn at building, held until the build has ended.
+pub(crate) struct Turn<'a> {
+    _rust: Option<tokio::sync::SemaphorePermit<'a>>,
+    _all: tokio::sync::SemaphorePermit<'a>,
+}
 
 impl BuildSlots {
-    /// `count` turns; at least one.
+    /// `count` turns; at least one. One of them at a time may be a Rust
+    /// build's.
     pub fn new(count: usize) -> Self {
-        Self(Arc::new(tokio::sync::Semaphore::new(count.max(1))))
+        Self::with_rust(count, 1)
+    }
+
+    /// `count` turns of all builds, of which `rust` at most go to Rust
+    /// builds; both at least one.
+    pub fn with_rust(count: usize, rust: usize) -> Self {
+        Self {
+            all: Arc::new(tokio::sync::Semaphore::new(count.max(1))),
+            rust: Arc::new(tokio::sync::Semaphore::new(rust.max(1))),
+        }
+    }
+
+    /// The turns `builds.concurrent` and `builds.rust.concurrent` give.
+    pub fn for_settings(settings: &BuildSettings) -> Self {
+        Self::with_rust(settings.max_concurrent, settings.max_rust_concurrent)
     }
 
     /// Whether the two share their turns.
     pub fn shared_with(&self, other: &BuildSlots) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.all, &other.all) && Arc::ptr_eq(&self.rust, &other.rust)
     }
 
     /// How many turns are free now.
     pub fn available(&self) -> usize {
-        self.0.available_permits()
+        self.all.available_permits()
+    }
+
+    /// How many turns of Rust builds are free now.
+    pub fn available_rust(&self) -> usize {
+        self.rust.available_permits()
+    }
+
+    /// Waits for a turn of a build that is not Rust, held by the permit.
+    /// The builds of the images, which do not build Rust, take theirs here.
+    pub(crate) async fn take_owned(
+        &self,
+    ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        Arc::clone(&self.all).acquire_owned().await
+    }
+
+    /// Waits for a turn. A Rust build takes the Rust turn first, so that
+    /// one that waits for it does not hold a turn of the others.
+    pub(crate) async fn take(&self, rust: bool) -> Result<Turn<'_>> {
+        let shutting_down =
+            |_| Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down");
+        let first = if rust {
+            Some(self.rust.acquire().await.map_err(shutting_down)?)
+        } else {
+            None
+        };
+        let all = self.all.acquire().await.map_err(shutting_down)?;
+        Ok(Turn {
+            _rust: first,
+            _all: all,
+        })
     }
 }
 
@@ -1129,7 +1197,7 @@ impl EnvBuilder {
     }
 
     pub fn with_platform(layout: Layout, settings: BuildSettings, platform: Platform) -> Self {
-        let slots = BuildSlots::new(settings.max_concurrent);
+        let slots = BuildSlots::for_settings(&settings);
         Self::with_slots(layout, settings, platform, slots)
     }
 
@@ -1595,10 +1663,7 @@ impl EnvBuilder {
         if usable(&spec.key).await {
             return Ok(reused(&env_dir));
         }
-        let _slot =
-            self.slots.0.acquire().await.map_err(|_| {
-                Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
-            })?;
+        let _slot = self.slots.take(spec.kind == EnvKind::RustCargo).await?;
 
         // A finished environment for another platform: moved aside until
         // the new one is finished, once the caller has checked again,
@@ -1718,10 +1783,7 @@ impl EnvBuilder {
                 ),
             ));
         }
-        let _slot =
-            self.slots.0.acquire().await.map_err(|_| {
-                Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
-            })?;
+        let _slot = self.slots.take(false).await?;
         let key = resolve_key(request.id);
         let out_dir = self.layout.environment(&key);
         let build_dir = self.layout.build(request.id);
@@ -1817,6 +1879,7 @@ impl EnvBuilder {
             extra: Vec::new(),
             bundle: None,
             disk_limit: None,
+            rust: None,
         };
 
         let forwarded = Arc::new(AtomicU64::new(0));
@@ -3433,6 +3496,7 @@ mod tests {
             extra: Vec::new(),
             bundle: None,
             disk_limit: limit,
+            rust: None,
         };
         let script = "head -c 4000000 /dev/zero > big; sleep 5";
         let started = Instant::now();
@@ -3472,6 +3536,7 @@ mod tests {
             extra,
             bundle: Some(dir.path().to_path_buf()),
             disk_limit: None,
+            rust: None,
         };
         let good = job(vec![
             step(
@@ -5584,5 +5649,37 @@ mod tests {
             assert!(builder.record(&key).is_none(), "a build's tree");
             assert_eq!(builder.platform_changed(&key), None);
         }
+    }
+
+    #[tokio::test]
+    async fn one_rust_build_runs_at_a_time_beside_other_builds() {
+        let slots = BuildSlots::with_rust(2, 1);
+        assert_eq!(slots.available(), 2);
+        assert_eq!(slots.available_rust(), 1);
+        let first = slots.take(true).await.unwrap();
+        // A second Rust build waits for the first, and holds no turn of the
+        // others while it waits.
+        let waiting = {
+            let slots = slots.clone();
+            tokio::spawn(async move {
+                let _turn = slots.take(true).await.unwrap();
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(slots.available(), 1, "the waiting build holds no turn");
+        // A build that is not Rust still runs.
+        let other = slots.take(false).await.unwrap();
+        assert_eq!(slots.available(), 0);
+        drop(other);
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(slots.available_rust(), 1);
+        // Turns are shared by the clones.
+        assert!(slots.shared_with(&slots.clone()));
+        assert!(!slots.shared_with(&BuildSlots::with_rust(2, 1)));
     }
 }

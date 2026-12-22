@@ -106,6 +106,10 @@
 #   OPENSEAT_TEST_RENV_VERSION   the renv version that repository holds, where
 #                        it is not the Hub's default.
 #   OPENSEAT_SKIP_R_TESTS=1      skip the R tests, and say so.
+#   OPENSEAT_TEST_CARGO  the `cargo` of a Rust toolchain a unit can see (under
+#                        /usr, or in a directory of its own under /opt), listed
+#                        as `interpreters.rust` of the test configuration.
+#   OPENSEAT_SKIP_RUST_TESTS=1   skip the tests of Rust builds, and say so.
 #   OPENSEAT_TEST_QUARTO         the path of the `quarto` program (1.11.9).
 #   OPENSEAT_TEST_PANDOC         the path of the `pandoc` program (3.9).
 #                        Each is listed as a tool of the test configuration.
@@ -328,6 +332,22 @@ if [ -n "$inner" ]; then
     say "NOTE: there is no R on the PATH: the R tests fail, or are skipped with OPENSEAT_SKIP_R_TESTS=1"
   fi
 
+  # A Rust toolchain, when OPENSEAT_TEST_CARGO names its `cargo`. The tests
+  # of Rust builds fail, or are skipped with OPENSEAT_SKIP_RUST_TESTS=1,
+  # without one.
+  rust_config=
+  if [ -n "${OPENSEAT_TEST_CARGO:-}" ]; then
+    cargo_path=$(readlink -f "$OPENSEAT_TEST_CARGO")
+    [ -x "$cargo_path" ] || die "OPENSEAT_TEST_CARGO names $cargo_path, which cannot be run"
+    case "$cargo_path" in /usr/*|/opt/*/*/*) ;; *) die "the cargo at $cargo_path is not under /usr or in a directory of its own under /opt, where a unit can see it";; esac
+    rust_version=$("$cargo_path" --version | awk '{ print $2 }')
+    [ -n "$rust_version" ] || die "cannot read the version of $cargo_path"
+    rust_config=$(printf '[[interpreters.rust]]\nversion = "%s"\npath = "%s"\n' "$rust_version" "$cargo_path")
+    say "Rust $rust_version at $cargo_path"
+  else
+    say "NOTE: OPENSEAT_TEST_CARGO is not set: the tests of Rust builds fail, or are skipped with OPENSEAT_SKIP_RUST_TESTS=1"
+  fi
+
   # Quarto and pandoc, when the variables name them. The tests that
   # render documents are skipped, and say so, without them.
   tools_config=
@@ -454,6 +474,8 @@ version = "$version"
 path = "$python"
 
 $r_config
+
+$rust_config
 
 [repositories]
 allowed_hosts = ["pypi.org", "files.pythonhosted.org"$r_hosts]
@@ -637,14 +659,14 @@ for line in sys.stdin:
 # The neutral suite last: its tests empty the helper's data directory.
 programs root host -p openseat-helper --test host_systemd \
   && programs root host -p openseat-pam --test host_pam \
-  && programs openseat host -p openseat-exec --test systemd_conformance --test g3_isolation \
+  && programs openseat host -p openseat-exec --test systemd_conformance --test g3_isolation --test host_rust \
   && programs openseat host -p openseat-hub --test e2e_systemd \
   && programs openseat host -p openseat-hub --test e2e_pam \
   && programs openseat neutral -p openseat-hub --test e2e_fastapi --test e2e_sessions \
        --test e2e_per_user --test e2e_jobs --test e2e_hub_socket --test e2e_unstable_parts \
        --test e2e_variants --test e2e_scheduler --test e2e_rebuild \
   || { cat "$state/build.err" >&2; die "a test program did not build"; }
-[ "$(wc -l < "$list")" = 15 ] || die "expected fifteen test programs, built: $(cat "$list")"
+[ "$(wc -l < "$list")" = 16 ] || die "expected sixteen test programs, built: $(cat "$list")"
 
 if [ "$mode" = host ]; then
   [ -d /run/systemd/system ] || die "--on-host needs systemd as this machine's service manager"

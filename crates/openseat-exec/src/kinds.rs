@@ -1396,9 +1396,9 @@ mod tests {
         assert!(process.env_builder().slots().shared_with(&slots));
         assert!(systemd.env_builder().slots().shared_with(&slots));
         // A turn taken on one backend's builder is gone for the other's.
-        let held = process.env_builder().slots().0.acquire().await.unwrap();
+        let held = process.env_builder().slots().take(false).await.unwrap();
         assert_eq!(systemd.env_builder().slots().available(), 0);
-        assert!(systemd.env_builder().slots().0.try_acquire().is_err());
+        assert_eq!(systemd.env_builder().slots().available(), 0);
         drop(held);
         assert_eq!(systemd.env_builder().slots().available(), 1);
         // Separate backends made without shared turns do not share.

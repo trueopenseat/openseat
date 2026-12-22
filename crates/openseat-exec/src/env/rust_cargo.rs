@@ -11,6 +11,7 @@ use super::{CacheScope, EnvBuilder, KeyInput, PROCEDURE_VERSION, RustKey, enviro
 use crate::backend::{EnvKind, EnvironmentSpec, Interpreter, LogSink};
 use crate::logs;
 use openseat_types::error::{Error, ErrorCode, Result};
+use openseat_types::helper_protocol::RustPhase;
 use openseat_types::id::{BuildId, SpaceId};
 use openseat_types::plan::{EnvironmentPlan, RUST_LOCKFILE, rust_name_refused};
 use sha2::{Digest, Sha256};
@@ -634,6 +635,7 @@ fn job_of(
     log: &Path,
     proxy_port: u16,
     settings: &super::BuildSettings,
+    phase: openseat_types::helper_protocol::RustPhase,
     args: Vec<String>,
     env: BTreeMap<String, String>,
 ) -> super::BuildJob {
@@ -654,6 +656,28 @@ fn job_of(
         extra: Vec::new(),
         bundle: None,
         disk_limit: None,
+        rust: Some(rust_start(rust, phase)),
+    }
+}
+
+/// What the helper needs to build `rust` in `phase`.
+fn rust_start(
+    rust: &RustSpec,
+    phase: openseat_types::helper_protocol::RustPhase,
+) -> openseat_types::helper_protocol::RustStart {
+    let selection = &rust.selection;
+    let mut features = selection.features.clone();
+    features.sort();
+    features.dedup();
+    openseat_types::helper_protocol::RustStart {
+        phase,
+        toolchain_dir: rust.toolchain.root.clone(),
+        host: rust.toolchain.host.clone(),
+        package: selection.package.clone(),
+        bin: selection.bin.clone(),
+        features,
+        default_features: selection.default_features,
+        profile: selection.profile.clone(),
     }
 }
 
@@ -677,7 +701,15 @@ pub fn fetch_job(
     .to_vec();
     let env = rust_env(spec, dirs, proxy_port, settings);
     Some(job_of(
-        spec, rust, dirs, log, proxy_port, settings, args, env,
+        spec,
+        rust,
+        dirs,
+        log,
+        proxy_port,
+        settings,
+        RustPhase::Fetch,
+        args,
+        env,
     ))
 }
 
@@ -712,7 +744,17 @@ pub fn compile_job(
     for name in PROXY_VARIABLES {
         env.remove(name);
     }
-    Some(job_of(spec, rust, dirs, log, 0, settings, args, env))
+    Some(job_of(
+        spec,
+        rust,
+        dirs,
+        log,
+        0,
+        settings,
+        RustPhase::Compile,
+        args,
+        env,
+    ))
 }
 
 /// The error of a failed phase. `step` 0 is the fetch and 1 the compile.
@@ -1050,6 +1092,7 @@ pub(super) async fn build(
     let fetch_ended: Arc<std::sync::Mutex<Option<Instant>>> = Arc::default();
     let compile_mark: Arc<std::sync::Mutex<u64>> = Arc::default();
     let rewrite_failed: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let sandboxed = runner.sandboxed();
     let close = {
         let failed_cell = Arc::clone(&rewrite_failed);
         let (proxy_cell, report_cell) = (Arc::clone(&proxy_cell), Arc::clone(&report_cell));
@@ -1082,16 +1125,34 @@ pub(super) async fn build(
                 offline: true,
             });
             let home = cargo_home.clone();
-            let counted = blocking(move || {
-                if let Err(e) = rewrite_config(&home, &again) {
-                    *failed_cell.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(e.kind().to_string());
-                }
-                fetched(&home)
-            })
-            .await;
+            // In a sandbox the scratch is the build user's, and the Hub
+            // writes nothing there: the compile unit has no network and
+            // Cargo is told `--frozen`, so the fetch's configuration is
+            // never used for a connection.
+            let counted = if sandboxed {
+                Ok((0, 0))
+            } else {
+                blocking(move || {
+                    if let Err(e) = rewrite_config(&home, &again) {
+                        *failed_cell.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(e.kind().to_string());
+                    }
+                    fetched(&home)
+                })
+                .await
+            };
             let line = if vendored {
                 "fetch    none: vendored".to_owned()
+            } else if sandboxed {
+                let from = if hosts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" from {}", hosts.join(", "))
+                };
+                format!(
+                    "fetch    done{from}, {} s",
+                    fetch_started.elapsed().as_secs()
+                )
             } else {
                 let (crates, bytes) = counted.unwrap_or((0, 0));
                 let from = if hosts.is_empty() {
@@ -1189,17 +1250,24 @@ pub(super) async fn build(
         .unwrap_or_else(|e| e.into_inner())
         .map_or(started.elapsed(), |t| t.elapsed())
         .as_secs();
-    let scratch = dirs.root.clone();
-    let size = tokio::task::spawn_blocking(move || super::measure_tree(&scratch))
-        .await
-        .unwrap_or(0);
-    let gib = if size == u64::MAX {
-        "unknown".to_owned()
+    // A sandboxed build's scratch is gone: its unit's helper removed it
+    // with the hand-over.
+    let scratch_text = if sandboxed {
+        String::new()
     } else {
-        format!("{:.1}", size as f64 / (1u64 << 30) as f64)
+        let scratch = dirs.root.clone();
+        let size = tokio::task::spawn_blocking(move || super::measure_tree(&scratch))
+            .await
+            .unwrap_or(0);
+        let gib = if size == u64::MAX {
+            "unknown".to_owned()
+        } else {
+            format!("{:.1}", size as f64 / (1u64 << 30) as f64)
+        };
+        format!("; scratch {gib} GiB")
     };
     let line = format!(
-        "compile  {compiled} crates in {} min {} s; scratch {gib} GiB",
+        "compile  {compiled} crates in {} min {} s{scratch_text}",
         compile_secs / 60,
         compile_secs % 60
     );
@@ -1214,14 +1282,31 @@ pub(super) async fn build(
         .join(&selection.bin);
     let program = env_dir.join("bin").join(&selection.bin);
     let (from, to, env_path) = (built, program.clone(), env_dir.to_path_buf());
-    let handed = blocking(move || hand_over(&from, &env_path, &to))
-        .await?
-        .map_err(|e| fs_error("cannot hand over the program", e))?;
+    // A sandboxed build's unit installed the program, and the helper handed
+    // the environment over: what is there is looked at, not copied.
+    let handed = if sandboxed {
+        true
+    } else {
+        blocking(move || hand_over(&from, &env_path, &to))
+            .await?
+            .map_err(|e| fs_error("cannot hand over the program", e))?
+    };
     if !handed {
         return Err(Error::new(
             ErrorCode::RestorePackageBuildFailed,
             format!(
                 "the build ended but made no program `{}`; check `[runtime] bin`",
+                selection.bin
+            ),
+        ));
+    }
+    // An environment holds the program and nothing else (RS-12).
+    let (checked, bin_name) = (env_dir.to_path_buf(), selection.bin.clone());
+    if let Some(extra) = blocking(move || only_the_program(&checked, &bin_name)).await? {
+        return Err(Error::new(
+            ErrorCode::RestorePackageBuildFailed,
+            format!(
+                "the finished environment must hold `bin/{}` and nothing else, but it has {extra}",
                 selection.bin
             ),
         ));
@@ -1259,6 +1344,41 @@ pub(super) async fn build(
         built_at: super::now_millis(),
     };
     super::finish(env_dir, &record).map_err(|e| fs_error("cannot finish the environment", e))
+}
+
+/// What an environment holds besides `bin/<bin>`, said as a short text, or
+/// `None` when `bin/<bin>` is a plain file and the only entry. Nothing is
+/// followed: a link is something besides.
+fn only_the_program(env_dir: &Path, bin: &str) -> Option<String> {
+    let shown = |name: &std::ffi::OsStr| format!("`{}`", name.to_string_lossy());
+    let top = match std::fs::read_dir(env_dir) {
+        Ok(entries) => entries,
+        Err(e) => return Some(format!("nothing that can be read ({e})")),
+    };
+    for entry in top.flatten() {
+        if entry.file_name() != "bin" {
+            return Some(shown(&entry.file_name()));
+        }
+    }
+    let bin_dir = env_dir.join("bin");
+    let is_dir = std::fs::symlink_metadata(&bin_dir).is_ok_and(|m| m.is_dir());
+    if !is_dir {
+        return Some("a `bin` that is not a directory".to_owned());
+    }
+    let inner = match std::fs::read_dir(&bin_dir) {
+        Ok(entries) => entries,
+        Err(e) => return Some(format!("a `bin` that cannot be read ({e})")),
+    };
+    for entry in inner.flatten() {
+        if entry.file_name() != bin {
+            return Some(format!("`bin/{}`", entry.file_name().to_string_lossy()));
+        }
+    }
+    match std::fs::symlink_metadata(bin_dir.join(bin)) {
+        Ok(m) if m.is_file() => None,
+        Ok(_) => Some(format!("a `bin/{bin}` that is not a plain file")),
+        Err(_) => Some(format!("no `bin/{bin}`")),
+    }
 }
 
 /// Copies the program to `{env}/bin/<name>` with the mode `0o555`. The file
@@ -2174,6 +2294,7 @@ mod tests {
             extra: Vec::new(),
             bundle: None,
             disk_limit: None,
+            rust: None,
         }
     }
 
@@ -2279,5 +2400,35 @@ mod tests {
         assert!(!home.join("config.toml.new").exists());
         // A home that is not there.
         assert!(rewrite_config(&tmp.path().join("none"), "x").is_err());
+    }
+
+    #[test]
+    fn a_finished_environment_holds_the_program_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp.path().join("env");
+        std::fs::create_dir_all(env.join("bin")).unwrap();
+        assert_eq!(
+            only_the_program(&env, "app").as_deref(),
+            Some("no `bin/app`")
+        );
+        std::fs::write(env.join("bin/app"), b"x").unwrap();
+        assert_eq!(only_the_program(&env, "app"), None);
+        std::fs::write(env.join("bin/other"), b"x").unwrap();
+        assert_eq!(
+            only_the_program(&env, "app").as_deref(),
+            Some("`bin/other`")
+        );
+        std::fs::remove_file(env.join("bin/other")).unwrap();
+        std::fs::write(env.join("extra"), b"x").unwrap();
+        assert_eq!(only_the_program(&env, "app").as_deref(), Some("`extra`"));
+        std::fs::remove_file(env.join("extra")).unwrap();
+        // A link in place of the program is not the program.
+        std::fs::remove_file(env.join("bin/app")).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", env.join("bin/app")).unwrap();
+        assert!(only_the_program(&env, "app").is_some());
+        // A `bin` that is a link is not a directory.
+        std::fs::remove_dir_all(env.join("bin")).unwrap();
+        std::os::unix::fs::symlink("/bin", env.join("bin")).unwrap();
+        assert!(only_the_program(&env, "app").is_some());
     }
 }

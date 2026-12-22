@@ -157,8 +157,7 @@ See the status and the known limitations in the [README](./README.md).
   to `bin/<name>` of the environment with the mode 0555. The build log has
   the lines `restore`, `fetch`, `compile` and `binary`. A lockfile that
   Cargo would change is `restore.lockfile_outdated`, and a host the fetch was
-  refused is `restore.repository_denied` with the host named. The
-  `systemd` backend does not build Rust yet.
+  refused is `restore.repository_denied` with the host named.
 - A Rust build has one time limit for both phases (the compile gets what
   the fetch left), writes its Cargo configuration again for the compile
   with no proxy and `net.offline = true`, and shows only the program's name
@@ -224,6 +223,31 @@ See the status and the known limitations in the [README](./README.md).
   build for now. A toolchain's directory is also refused when the Hub's
   data or runtime directory is found above it by device and inode, as a bind
   mount of it would be.
+
+- The `systemd` backend builds a Rust environment in two build units. The
+  Hub asks the helper first whether it reads protocol version 7, and says
+  so (`plan.tool_unavailable`, "the helper is of an earlier release") when
+  it does not; an instance or run with no interpreter is refused the same
+  way. A fetch unit with the build's proxy runs, the Hub closes the proxy
+  and removes its directory, then a compile unit with no network runs. One
+  time limit covers both. A unit killed for memory, or stopped by the disk
+  watch, is told from one that failed. The helper hands the environment
+  over once, and the Hub checks that it holds `bin/<name>` and nothing
+  else, on this backend and on `process`.
+- The number of Rust builds at one time is now enforced:
+  `builds.rust.concurrent` turns for Rust builds, beside the turns of
+  `builds.concurrent` for all builds. A Rust build that waits holds no turn
+  of the others.
+- A Python or R environment with no interpreter recorded is refused when its
+  instance or run is started, as a fault of the Hub; only a Rust program
+  starts with none.
+- The disk measure of the `process` backend looks once more at a directory
+  that turns into a link or a file while it is walked, as the helper's does,
+  and stops the build when a second walk of the whole tree is unsettled too.
+- A Rust build checks the real place of the data directory for a Cargo
+  configuration above it, also when it is reached through a link. Writing
+  the compile's Cargo configuration is done through a file renamed over the
+  old one, and a failure stops the build.
 
 ### Dashboard: the Kubernetes views
 

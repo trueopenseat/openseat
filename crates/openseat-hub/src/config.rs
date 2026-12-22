@@ -484,6 +484,7 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
         cargo_repository: config.repositories.cargo.clone(),
         timeout: config.builds.timeout.as_std(),
         max_concurrent: config.builds.concurrent as usize,
+        max_rust_concurrent: config.builds.rust.concurrent as usize,
         backend: backend.to_owned(),
         extra_env: build_env_from(&config.default_backend().kind, |name| {
             std::env::var(name).ok()

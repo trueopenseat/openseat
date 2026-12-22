@@ -3,8 +3,8 @@
 
 use super::protocol::{
     FrameError, HELPER_SOCKET, HelperErrorCode, MOVE_PROTOCOL_VERSION, Operation, Outcome,
-    PROTOCOL_VERSION, ProbeCheck, Reply, Request, Response, UnitInfo, decode_body, decode_len,
-    encode_frame,
+    PROTOCOL_VERSION, ProbeCheck, RUST_PROTOCOL_VERSION, Reply, Request, Response, UnitInfo,
+    decode_body, decode_len, encode_frame,
 };
 use openseat_types::error::{Error, ErrorCode};
 use openseat_types::helper_protocol::MIN_DEADLINE_GRACE_MS;
@@ -225,6 +225,24 @@ impl HelperClient {
             // It armed a timer for a unit that was not there: it knows
             // the request, and it is not what this release's helper does.
             Ok(_) => Ok(true),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Asks whether the helper reads version 7 of the protocol, which a
+    /// Rust build, and an instance or a run without an interpreter, need.
+    /// A helper of an earlier release cannot parse such a request: it
+    /// answers `invalid` with the id 0, not `unsupported_version`, so the
+    /// request that says is one of an old operation in version 7. An
+    /// earlier helper answers it in its own version ([`HelperError::OlderHelper`])
+    /// and is `false`; any other failure says nothing about the helper.
+    pub async fn can_build_rust(&self) -> std::result::Result<bool, HelperError> {
+        match self
+            .call_in(Operation::List, RUST_PROTOCOL_VERSION, self.timeout)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_unsupported_version() => Ok(false),
             Err(other) => Err(other),
         }
     }

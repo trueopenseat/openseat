@@ -272,10 +272,28 @@ impl SpecTemplate for Template {
     }
 }
 
+/// A Python or R environment always has an interpreter: an empty path is
+/// the Rust kind's way of saying that its program needs none, and for another
+/// kind it would start the instance with none. The Hub's own fault.
+fn refuse_no_interpreter(plan: &EnvironmentPlan, interpreter: &Path) -> Result<()> {
+    let needs = matches!(
+        plan,
+        EnvironmentPlan::PythonUv { .. } | EnvironmentPlan::RRenv { .. }
+    );
+    if needs && interpreter.as_os_str().is_empty() {
+        return Err(internal(
+            "the environment of a Python or R bundle has no interpreter recorded; it must be \
+             built again",
+        ));
+    }
+    Ok(())
+}
+
 /// What a space should run for one version.
 ///
 /// Errors: those of [`effective_settings`].
 pub fn build(inputs: SpecInputs, config: &DeployConfig, layout: &Layout) -> Result<WantedSpec> {
+    refuse_no_interpreter(&inputs.plan.environment, &inputs.interpreter_path)?;
     let effective = effective_settings(&inputs.settings, &inputs.plan, config)?;
     let address = config.space_address(&inputs.address);
     let (kind_fixed, kind_soft) = kind_env(
@@ -451,6 +469,12 @@ pub fn run_spec(inputs: RunInputs, config: &DeployConfig, layout: &Layout) -> Re
         tool_paths.push(path.clone());
     }
 
+    if let Some(plan) = &job.environment {
+        refuse_no_interpreter(
+            plan,
+            inputs.interpreter_path.as_deref().unwrap_or(Path::new("")),
+        )?;
+    }
     let (kind_fixed, kind_soft) = match (&job.environment, &inputs.env_path) {
         (Some(plan), Some(env_path)) => kind_env(
             plan,
@@ -1042,5 +1066,31 @@ mod tests {
         assert_eq!(mode_of(&env_dir).unwrap(), 0o555);
         fs::set_permissions(&env_dir, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(env_dir.join("openseat"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_python_environment_with_no_interpreter_is_refused_and_a_rust_one_is_not() {
+        let mut python = inputs(fastapi_plan());
+        python.interpreter_path = PathBuf::new();
+        let e = build(python, &config(), &Layout::new("/d", "/r")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DeployInterrupted);
+        assert!(e.message.contains("no interpreter"), "{}", e.message);
+        // The check is on the plan's kind: a Rust program needs none.
+        assert!(
+            refuse_no_interpreter(
+                &EnvironmentPlan::RustCargo {
+                    lockfile: "Cargo.lock".into(),
+                    package: None,
+                    bin: "app".into(),
+                    features: Vec::new(),
+                    default_features: true,
+                    profile: "release".into(),
+                    rust: None,
+                    vendor: None,
+                },
+                Path::new("")
+            )
+            .is_ok()
+        );
     }
 }
