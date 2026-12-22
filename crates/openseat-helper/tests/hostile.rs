@@ -1923,6 +1923,91 @@ fn a_rust_build_unit_takes_the_rust_limits_and_the_listed_toolchain() {
 }
 
 #[test]
+fn the_compile_step_of_a_rust_build_needs_no_proxy_and_has_no_network() {
+    let tools = tempfile::tempdir().unwrap();
+    let good = rust_toolchain(tools.path(), "rust-1.97.0", true);
+    let world = World::with(|policy| {
+        policy.interpreters.push(good.1.clone());
+        policy.rust = openseat_types::config::EffectiveRustBuilds {
+            timeout: openseat_types::units::Duration::from_mins(90),
+            memory: ByteSize::from_gib(10),
+            cpu: 3.0,
+            disk: ByteSize::from_gib(5),
+            concurrent: 1,
+        };
+    });
+    let (build, key, dir) = hub_build(&world, "Cargo.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    // No directory of the proxy: the fetch cannot start, the compile can.
+    world.refused(
+        rust_start(build, &key, &dir, &good, RustPhase::Fetch),
+        Refused,
+        "proxy's socket",
+    );
+    assert!(world.started().is_empty());
+    world.done(rust_start(build, &key, &dir, &good, RustPhase::Compile));
+    let started = world.started();
+    let unit = &started[0].unit;
+    assert_eq!(unit.get("PrivateNetwork"), Some(&Value::Bool(true)));
+    assert!(unit.get("IPAddressAllow").is_none());
+    assert_eq!(unit.get("MemoryMax"), Some(&Value::U64(10 << 30)));
+    assert_eq!(unit.get("CPUQuotaPerSecUSec"), Some(&Value::U64(3_000_000)));
+    assert_eq!(
+        unit.get("TimeoutStartUSec"),
+        Some(&Value::U64(5_400_000_000))
+    );
+    let Some(Value::Exec(commands)) = unit.get("ExecStartEx") else {
+        panic!()
+    };
+    let text = format!("{commands:?}");
+    assert!(!text.contains("relay"), "{text}");
+    assert!(text.contains("watch-disk"));
+}
+
+#[test]
+fn a_link_in_the_middle_of_a_toolchain_path_is_followed_to_the_real_directory() {
+    let tools = tempfile::tempdir().unwrap();
+    let real = tools.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let toolchain = rust_toolchain(&real, "rust-1.97.0", true);
+    // `<tools>/via/rust-1.97.0` reaches the toolchain through a link.
+    symlink(&real, tools.path().join("via")).unwrap();
+    let via = (
+        tools.path().join("via/rust-1.97.0"),
+        tools.path().join("via/rust-1.97.0/bin/cargo"),
+    );
+    // And a link in the middle that leads to the Hub's data directory.
+    let world = World::with(|policy| {
+        policy.interpreters.push(toolchain.1.clone());
+        policy.interpreters.push(via.1.clone());
+        symlink(policy.layout.data_dir(), tools.path().join("hub")).unwrap();
+        policy
+            .interpreters
+            .push(tools.path().join("hub/builds/bin/cargo"));
+    });
+    let (build, key, dir) = hub_build(&world, "Cargo.lock");
+    world.done(Operation::PrepareBuild {
+        build_id: build,
+        environment_key: key.clone(),
+    });
+    let (_proxy_dir, _proxy) = hub_proxy(&world, build);
+    let hub = (
+        tools.path().join("hub/builds"),
+        tools.path().join("hub/builds/bin/cargo"),
+    );
+    world.refused(
+        rust_start(build, &key, &dir, &hub, RustPhase::Fetch),
+        Refused,
+        "Hub's own",
+    );
+    assert!(world.started().is_empty());
+    world.done(rust_start(build, &key, &dir, &via, RustPhase::Fetch));
+}
+
+#[test]
 fn a_toolchain_directory_is_refused_unless_it_is_one_and_lies_outside_the_hubs() {
     let tools = tempfile::tempdir().unwrap();
     let bare = rust_toolchain(tools.path(), "no-rustlib", false);
