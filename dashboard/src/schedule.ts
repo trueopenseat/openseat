@@ -66,12 +66,11 @@ function reviewWords(review: { state?: string; error?: string | null; changes_ma
 
 // Shows how the review the browser came back from ended, in the place the
 // frame keeps for notes.
-async function showReviewOutcome(id: string): Promise<void> {
+async function showReviewOutcome(id: string, mine: number): Promise<void> {
   const place = document.getElementById("note");
   if (place === null) {
     return;
   }
-  const mine = screenCount;
   try {
     const review = await call<{ state?: string; error?: string | null; changes_made?: number | null; changes_total?: number | null }>(
       "/api/v1/reviews/" + encodeURIComponent(id),

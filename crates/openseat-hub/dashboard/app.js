@@ -1649,12 +1649,11 @@ function reviewWords(review) {
             return "The Hub did not say how the review ended.";
     }
 }
-async function showReviewOutcome(id) {
+async function showReviewOutcome(id, mine) {
     const place = document.getElementById("note");
     if (place === null) {
         return;
     }
-    const mine = screenCount;
     try {
         const review = await call("/api/v1/reviews/" + encodeURIComponent(id));
         if (stale(mine)) {
@@ -3432,9 +3431,11 @@ async function start() {
     whenTheRouteChanges(() => {
         void show();
     });
-    await show();
+    const shown = show();
+    const first = screenCount;
+    await shown;
     if (review !== null) {
-        await showReviewOutcome(review);
+        await showReviewOutcome(review, first);
     }
 }
 void start();

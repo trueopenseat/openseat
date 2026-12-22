@@ -398,6 +398,12 @@ async function review(browser, out, step) {
   // The outcome comes late, after the person moved on: it is not shown, and
   // the keyboard stays where the new screen put it.
   await page.route('**/api/v1/reviews/*', outcome(1500));
+  // The list is slow, so that the person moves on while it still loads.
+  await page.route('**/api/v1/spaces?*', async (route) => {
+    if (route.request().method() === 'OPTIONS') return route.continue();
+    await new Promise((r) => setTimeout(r, 1000));
+    return route.continue();
+  });
   await back();
   await enter(page, input.dashboard + '/');
   await page.getByRole('heading', { name: 'Spaces' }).waitFor();

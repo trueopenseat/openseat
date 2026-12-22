@@ -154,9 +154,14 @@ async function start(): Promise<void> {
   whenTheRouteChanges(() => {
     void show();
   });
-  await show();
+  // The outcome belongs to the screen the browser came back to. A person who
+  // moves on while it still loads has left that screen, and the outcome is not
+  // shown on another.
+  const shown = show();
+  const first = screenCount;
+  await shown;
   if (review !== null) {
-    await showReviewOutcome(review);
+    await showReviewOutcome(review, first);
   }
 }
 
