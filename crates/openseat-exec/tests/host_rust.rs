@@ -108,6 +108,9 @@ async fn rust_std_is_built_in_two_sandboxed_units() {
     assert!(log.contains("fetch    "), "{log}");
     assert!(log.contains("compile  network closed"), "{log}");
     assert!(log.contains("binary   rust-std,"), "{log}");
+    // The helper's figures, which the Hub cannot read for itself (E13).
+    assert!(log.contains("fetch    0 crates"), "{log}");
+    assert!(log.contains("; peak scratch "), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

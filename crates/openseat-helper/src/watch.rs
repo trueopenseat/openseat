@@ -253,6 +253,36 @@ fn gib(bytes: u64) -> String {
     }
 }
 
+/// The crates a build fetched and their bytes, counted once its command has
+/// ended (the build user cannot change them meanwhile, and a link is never
+/// followed): the `.crate` files below
+/// `cargo-home/registry/cache/*/` of each directory. A directory without
+/// such a cache counts nothing.
+pub fn fetched_crates(dirs: &[PathBuf]) -> (u64, u64) {
+    let (mut crates, mut bytes) = (0u64, 0u64);
+    for dir in dirs {
+        let Ok(registries) = std::fs::read_dir(dir.join("cargo-home/registry/cache")) else {
+            continue;
+        };
+        for registry in registries.flatten() {
+            let Ok(files) = std::fs::read_dir(registry.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                // A link is not a file of the cache, and is not followed.
+                if let Ok(meta) = std::fs::symlink_metadata(file.path())
+                    && meta.is_file()
+                    && file.path().extension().is_some_and(|e| e == "crate")
+                {
+                    crates += 1;
+                    bytes = bytes.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    (crates, bytes)
+}
+
 /// Runs `argv`, measuring `dirs` together every `interval`. Returns the
 /// status to end with: the command's own (a signal is `128 + n`), `126`
 /// when it could not be run, and [`DISK_LIMIT_STATUS`] when it was stopped
@@ -346,6 +376,10 @@ pub fn watch_disk(
         std::thread::sleep(Duration::from_millis(10).min(interval));
     };
     peak = peak.max(measure());
+    // For the Hub's log, which cannot read the build user's directories.
+    let (crates, bytes) = fetched_crates(dirs);
+    // Always: a Hub that finds no such line knows the helper is older.
+    eprintln!("openseat: fetched {crates} crates, {bytes} bytes");
     eprintln!("openseat: peak scratch {peak}");
     status
 }
@@ -602,5 +636,21 @@ mod tests {
         std::os::unix::fs::symlink("/usr", dir.path().join("link")).unwrap();
         let size = measure_tree(dir.path());
         assert!((200_000..400_000).contains(&size), "{size}");
+    }
+
+    #[test]
+    fn the_crates_a_build_fetched_are_counted_for_the_hubs_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cargo-home/registry/cache/index-1");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("a-0.1.0.crate"), vec![0u8; 100]).unwrap();
+        std::fs::write(cache.join("b-0.2.0.crate"), vec![0u8; 50]).unwrap();
+        std::fs::write(cache.join("note.txt"), "x").unwrap();
+        let none = tempfile::tempdir().unwrap();
+        assert_eq!(
+            fetched_crates(&[dir.path().to_owned(), none.path().to_owned()]),
+            (2, 150)
+        );
+        assert_eq!(fetched_crates(&[none.path().to_owned()]), (0, 0));
     }
 }
