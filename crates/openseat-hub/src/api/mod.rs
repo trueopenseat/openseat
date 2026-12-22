@@ -743,6 +743,7 @@ pub fn router(app: Arc<App>) -> Router {
         .mount(&t_tokens::DELETE, tokens::delete)
         .mount(&t_integrations::LIST, integrations::list)
         .mount(&t_integrations::CREATE, integrations::create)
+        .mount(&t_integrations::DISCOVER, integrations::discover)
         .mount(&t_integrations::GET, integrations::get)
         .mount(&t_integrations::UPDATE, integrations::update)
         .mount(&t_integrations::DELETE, integrations::delete)

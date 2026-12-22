@@ -651,7 +651,7 @@ impl Outbound {
 
 /// A reqwest error as text, without the address, so that nothing of a
 /// query can show.
-fn unreachable(e: reqwest::Error) -> CallError {
+pub(crate) fn unreachable(e: reqwest::Error) -> CallError {
     let e = e.without_url();
     let mut text = e.to_string();
     let mut source = std::error::Error::source(&e);

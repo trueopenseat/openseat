@@ -7,6 +7,7 @@
 //! message, a log line or an error.
 
 pub mod archive;
+pub mod discovery;
 pub mod http;
 pub mod oauth;
 pub mod template;
