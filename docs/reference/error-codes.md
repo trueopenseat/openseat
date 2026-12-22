@@ -114,10 +114,13 @@ Each code has an entry in [Troubleshooting](../troubleshooting.md) that says wha
 | [`restore.unsupported_source`](../troubleshooting.md#restoreunsupported_source) | none | bundle |
 | [`restore.lockfile_outdated`](../troubleshooting.md#restorelockfile_outdated) | none | bundle |
 | [`restore.lockfile_version`](../troubleshooting.md#restorelockfile_version) | none | bundle |
+| [`restore.cargo_config_above`](../troubleshooting.md#restorecargo_config_above) | none | operator |
 | [`restore.interpreter_unavailable`](../troubleshooting.md#restoreinterpreter_unavailable) | none | operator |
 | [`restore.repository_denied`](../troubleshooting.md#restorerepository_denied) | none | operator |
 | [`restore.repository_unreachable`](../troubleshooting.md#restorerepository_unreachable) | none | operator |
 | [`restore.timeout`](../troubleshooting.md#restoretimeout) | none | operator |
+| [`restore.disk_limit`](../troubleshooting.md#restoredisk_limit) | none | bundle |
+| [`restore.disk_low`](../troubleshooting.md#restoredisk_low) | none | operator |
 | [`restore.build_note_unknown`](../troubleshooting.md#restorebuild_note_unknown) | none | operator |
 
 ## instance

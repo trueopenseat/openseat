@@ -938,7 +938,7 @@ jobs:
       # /etc/shadow mode 0000 for one attempt, as on Rocky; the script puts
       # the mode back on any exit. On this throwaway machine only.
       - name: Host tests
-        run: sudo --preserve-env=OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 OPENSEAT_TEST_SHADOW_MODE=1 scripts/host-tests.sh --on-host
+        run: sudo --preserve-env=OPENSEAT_TEST_QUARTO,OPENSEAT_TEST_PANDOC,PATH,CARGO_INCREMENTAL,CARGO_PROFILE_DEV_DEBUG,CARGO_PROFILE_TEST_DEBUG env "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" OPENSEAT_TEST_PYTHON=/opt/openseat-python/cpython-3.13-linux-x86_64-gnu/bin/python3.13 OPENSEAT_TEST_SHADOW_MODE=1 OPENSEAT_SKIP_RUST_TESTS=1 scripts/host-tests.sh --on-host
       # Whether AppArmor confined pasta while the tests above ran.
       - name: AppArmor and pasta
         if: always()

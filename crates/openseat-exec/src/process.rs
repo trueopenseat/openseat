@@ -109,7 +109,7 @@ impl ProcessBackend {
     }
 
     pub fn with_options(layout: Layout, builds: BuildSettings, options: ProcessOptions) -> Self {
-        let slots = crate::env::BuildSlots::new(builds.max_concurrent);
+        let slots = crate::env::BuildSlots::for_settings(&builds);
         Self::with_slots(layout, builds, options, slots)
     }
 
