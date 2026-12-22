@@ -1,0 +1,538 @@
+//! The roles design, AC4: every check of the Hub evaluates from the
+//! snapshot of the roles (design `roles.md`, sections 3 and 7). Accounts
+//! hold server roles through groups, and the generalised fresh sign-in of
+//! the dashboard's token is asked of what only such a role gives.
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt;
+use openseat_hub::api::{self, Ctx, ErrorMark};
+use openseat_hub::startup;
+use openseat_hub::state::App;
+use openseat_store::model::{Group, RolePerms, RoleRow, SpaceRole};
+use openseat_store::repo::{AccessRepo, GroupRepo, RoleRepo, SessionRepo, SpaceRepo, UserRepo};
+use openseat_types::api::auth::{PasswordChangeRequired, TokenRequest};
+use openseat_types::config::HubConfig;
+use openseat_types::id::{GroupId, SessionId, UserId};
+use openseat_types::permissions::{Perm, PermSet, RoleKind};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tower::ServiceExt;
+
+const PASSWORD: &str = "a password of the test";
+
+/// A server role `auditor`: no permission, reach `viewer`, every-space role
+/// `viewer`.
+const K3: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a63";
+/// A server role `status-reader`: `server.status.read`, reach `viewer`.
+const K5: &str = "0193e9a2-7c41-7d3e-9b8a-4f2c1d0e5a65";
+
+const MINUTE: i64 = 60_000;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    app: Arc<App>,
+    router: axum::Router,
+    /// A token of the administrator with every scope.
+    admin: String,
+}
+
+fn config(dir: &std::path::Path) -> HubConfig {
+    let database = openseat_store::testing_postgres::database_table_for(dir);
+    // The safeguards are lifted, as the other Hubs of the tests lift them.
+    let backends = "[[backends]]\nname = \"testing\"\nkind = \"process\"\ndefault = true\n\n\
+                    [safeguards]\nallow_unprotected = true\n";
+    HubConfig::parse(&format!(
+        "[server]\nhub_host = \"localhost\"\nlisten = \"127.0.0.1:8443\"\n\
+         data_dir = \"{0}/data\"\nkeys_dir = \"{0}/keys\"\nallow_insecure_cookies = true\n\
+         [access]\ncache_ttl = \"200ms\"\nmax_stale = \"5s\"\n\
+         [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
+         [limits]\nbundle_size = \"64KiB\"\n\
+         [dashboard]\nenabled = true\nhost = \"dash.test\"\n\
+         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n{1}{2}",
+        dir.display(),
+        backends,
+        database,
+    ))
+    .unwrap()
+}
+
+/// A password exchanged for a token, replacing the one-time password.
+async fn token_for(app: &App, user: &str, otp: &str, admin: bool) -> String {
+    let client: IpAddr = [127, 0, 0, 1].into();
+    let mut request = TokenRequest {
+        username: user.to_owned(),
+        password: otp.to_owned(),
+        label: "test".to_owned(),
+        admin,
+        provider: None,
+    };
+    let refused = app
+        .auth
+        .exchange_password(&request, client)
+        .await
+        .unwrap_err();
+    let change: PasswordChangeRequired = serde_json::from_value(refused.detail.unwrap()).unwrap();
+    app.auth
+        .change_password_with_token(&change.change_token, PASSWORD, Some(client))
+        .await
+        .unwrap();
+    request.password = PASSWORD.to_owned();
+    app.auth
+        .exchange_password(&request, client)
+        .await
+        .unwrap()
+        .token
+}
+
+async fn fixture() -> Fixture {
+    let dir = tempfile::Builder::new()
+        .prefix("osh")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let app = startup::build(config(dir.path()), None).await.unwrap();
+    startup::recover(&app).await.unwrap();
+    let otp = app.auth.init_admin("admin", None).await.unwrap().password;
+    let admin = token_for(&app, "admin", &otp, true).await;
+    Fixture {
+        router: api::router(Arc::clone(&app)),
+        app,
+        admin,
+        _dir: dir,
+    }
+}
+
+struct Answer {
+    status: StatusCode,
+    error: Option<String>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body)
+            .unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&self.body)))
+    }
+
+    /// The status and the error code, for an assertion.
+    fn outcome(&self) -> (u16, Option<&str>) {
+        (self.status.as_u16(), self.error.as_deref())
+    }
+}
+
+async fn send(
+    fixture: &Fixture,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: impl Into<Body>,
+) -> Answer {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    let mut request = request.body(body.into()).unwrap();
+    request.extensions_mut().insert(Ctx {
+        request_id: "test-request".to_owned(),
+        client: [127, 0, 0, 1].into(),
+        https: false,
+    });
+    let response = fixture.router.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    Answer {
+        status: parts.status,
+        error: parts
+            .extensions
+            .get::<ErrorMark>()
+            .map(|mark| mark.0.code.as_str().to_owned()),
+        body: body.collect().await.unwrap().to_bytes().to_vec(),
+    }
+}
+
+async fn get(fixture: &Fixture, path: &str, token: &str) -> Answer {
+    send(fixture, "GET", path, token, Body::empty()).await
+}
+
+/// An account made directly, with its token and its id.
+async fn account(fixture: &Fixture, name: &str, role: &str) -> (String, UserId) {
+    let made = send(
+        fixture,
+        "POST",
+        "/api/v1/users",
+        &fixture.admin,
+        serde_json::json!({"name": name, "role": role}).to_string(),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    let otp = made.json()["one_time_password"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = fixture
+        .app
+        .store
+        .user_by_name(name)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    (token_for(&fixture.app, name, &otp, false).await, id)
+}
+
+/// A private space of `owner` named `name`.
+async fn make_space(
+    fixture: &Fixture,
+    owner_token: &str,
+    name: &str,
+) -> openseat_store::model::Space {
+    let made = send(
+        fixture,
+        "POST",
+        "/api/v1/spaces",
+        owner_token,
+        serde_json::json!({"name": name, "type": "fastapi"}).to_string(),
+    )
+    .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.json());
+    fixture
+        .app
+        .store
+        .space_by_name(name)
+        .await
+        .unwrap()
+        .expect("the space")
+}
+
+async fn rule(
+    fixture: &Fixture,
+    space: &openseat_store::model::Space,
+    user: UserId,
+    role: SpaceRole,
+) {
+    fixture
+        .app
+        .store
+        .put_access_rule(&openseat_store::model::AccessRule {
+            created_at: 0,
+            space_id: space.id,
+            principal: openseat_store::model::Principal::User(user),
+            role,
+        })
+        .await
+        .unwrap();
+    fixture.app.auth.cache().invalidate(space.id);
+}
+
+/// Adds a server role the plan's tests need, and loads it.
+async fn insert_server_role(
+    fixture: &Fixture,
+    key: &str,
+    name: &str,
+    perms: PermSet,
+    every_space: Option<&str>,
+) {
+    let row = RoleRow {
+        kind: RoleKind::Server,
+        key: key.to_owned(),
+        name: name.to_owned(),
+        description: String::new(),
+        permissions: RolePerms::Set(perms),
+        reach: Some("viewer".to_owned()),
+        every_space: every_space.map(str::to_owned),
+        locked: false,
+        seeded: false,
+        revision: 1,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let written = fixture.app.store.insert_role(&row).await.unwrap();
+    fixture
+        .app
+        .auth
+        .roles_changed(written.access_revision)
+        .await
+        .unwrap();
+}
+
+/// A group of `member` that holds the server role `role`.
+async fn group_with_role(fixture: &Fixture, name: &str, member: UserId, role: &str) {
+    let store = &fixture.app.store;
+    let group = Group {
+        id: GroupId::new(),
+        created_at: 0,
+        updated_at: 0,
+        revision: 1,
+        name: name.to_owned(),
+        source: openseat_store::model::LOCAL_SOURCE.to_owned(),
+    };
+    store.insert_group(&group).await.unwrap();
+    store.add_group_member(group.id, member, 0).await.unwrap();
+    let held = store
+        .role(RoleKind::Server, role)
+        .await
+        .unwrap()
+        .expect("the role");
+    let written = store
+        .set_group_server_role(group.id, group.revision, Some((role, held.revision)), 0)
+        .await
+        .unwrap();
+    fixture
+        .app
+        .auth
+        .roles_changed(written.access_revision)
+        .await
+        .unwrap();
+    fixture.app.auth.cache().invalidate_groups();
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// The dashboard's token of `name`, whose session signed in by proof
+/// `ago` milliseconds ago.
+async fn dashboard_token(fixture: &Fixture, name: &str, ago: i64) -> String {
+    use openseat_auth::dashboard::{DashboardAuthorized, challenge_of};
+    let store = &fixture.app.store;
+    let user = store.user_by_name(name).await.unwrap().unwrap();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let value = format!("{:v>43}", format!("session-{n}"));
+    let at = now();
+    store
+        .insert_session(&openseat_store::model::Session {
+            id: SessionId::new(),
+            created_at: at,
+            updated_at: at,
+            revision: 1,
+            user_id: user.id,
+            value_hash: openseat_secrets::token_hash(&value),
+            expires_at: at + 60 * MINUTE,
+            last_seen_at: at,
+            signed_in_at: Some(at - ago),
+            not_after: None,
+        })
+        .await
+        .unwrap();
+    let secret = format!("{:s>43}", format!("secret-{n}"));
+    let DashboardAuthorized::Code(code) = fixture
+        .app
+        .auth
+        .authorize_dashboard(Some(&value), &challenge_of(&secret))
+        .await
+        .unwrap()
+    else {
+        panic!("no code");
+    };
+    fixture
+        .app
+        .auth
+        .exchange_dashboard_code(&code, &secret)
+        .await
+        .unwrap()
+        .value
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_every_space_role_needs_a_fresh_sign_in_on_the_dashboard() {
+    let f = fixture().await;
+    let (owner, owner_id) = account(&f, "pub-owner", "publisher").await;
+    let (vwr, vwr_id) = account(&f, "vwr", "viewer").await;
+    let _ = owner_id;
+    let sales = make_space(&f, &owner, "sales").await;
+    let shared = make_space(&f, &owner, "shared").await;
+    rule(&f, &shared, vwr_id, SpaceRole::Viewer).await;
+    // Without the role, a private space is closed to the account.
+    assert_eq!(get(&f, "/api/v1/spaces/sales", &vwr).await.outcome().0, 404);
+
+    insert_server_role(&f, K3, "auditor", PermSet::EMPTY, Some("viewer")).await;
+    group_with_role(&f, "auditors", vwr_id, K3).await;
+    let _ = sales;
+
+    // With a token, the role reaches the private space at once.
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales", &vwr).await.outcome(),
+        (200, None)
+    );
+    // Through the dashboard, twenty minutes after the sign-in by proof, it
+    // does not: only what the account's own grants give.
+    let stale = dashboard_token(&f, "vwr", 20 * MINUTE).await;
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales", &stale).await.outcome(),
+        (403, Some("auth.fresh_signin_required"))
+    );
+    assert_eq!(
+        get(&f, "/api/v1/spaces/shared", &stale).await.outcome(),
+        (200, None)
+    );
+    // The list shows the shared space and not the other.
+    let listed = get(&f, "/api/v1/spaces", &stale).await.json();
+    let names: Vec<&str> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["shared"]);
+    // A minute after the sign-in by proof, it does.
+    let fresh = dashboard_token(&f, "vwr", MINUTE).await;
+    assert_eq!(
+        get(&f, "/api/v1/spaces/sales", &fresh).await.outcome(),
+        (200, None)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_read_by_a_custom_role_needs_a_fresh_sign_in_on_the_dashboard() {
+    let f = fixture().await;
+    let (vwr, vwr_id) = account(&f, "vwr", "viewer").await;
+    insert_server_role(
+        &f,
+        K5,
+        "status-reader",
+        PermSet::of(&[Perm::ServerStatusRead]),
+        None,
+    )
+    .await;
+    group_with_role(&f, "status", vwr_id, K5).await;
+
+    let stale = dashboard_token(&f, "vwr", 20 * MINUTE).await;
+    assert_eq!(
+        get(&f, "/api/v1/admin/status", &stale).await.outcome(),
+        (403, Some("auth.fresh_signin_required"))
+    );
+    let fresh = dashboard_token(&f, "vwr", MINUTE).await;
+    assert_eq!(
+        get(&f, "/api/v1/admin/status", &fresh).await.outcome(),
+        (200, None)
+    );
+    // What the role does not give is refused as before, fresh or not.
+    assert_eq!(
+        get(&f, "/api/v1/users", &vwr).await.outcome(),
+        (403, Some("auth.forbidden"))
+    );
+    assert_eq!(
+        get(&f, "/api/v1/users", &stale).await.outcome(),
+        (403, Some("auth.forbidden"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reach_bounds_a_rule_and_a_publishers_group_lifts_it() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (vwr, vwr_id) = account(&f, "vwr", "viewer").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    rule(&f, &sales, vwr_id, SpaceRole::Collaborator).await;
+
+    // The deployments of a space are read by a collaborator, not a viewer.
+    let deploys = || async {
+        get(&f, "/api/v1/spaces/sales/deployments", &vwr)
+            .await
+            .status
+            .as_u16()
+    };
+    let logs = || async {
+        get(&f, "/api/v1/spaces/sales/logs", &vwr)
+            .await
+            .status
+            .as_u16()
+    };
+    let role_in_list = || async {
+        let listed = get(&f, "/api/v1/spaces", &vwr).await.json();
+        listed["items"][0]["my_role"].as_str().map(str::to_owned)
+    };
+    assert_eq!(deploys().await, 403);
+    assert_eq!(logs().await, 403);
+    assert_eq!(role_in_list().await.as_deref(), Some("viewer"));
+
+    // A narrow role does not lift the reach.
+    insert_server_role(
+        &f,
+        K5,
+        "status-reader",
+        PermSet::of(&[Perm::ServerStatusRead]),
+        None,
+    )
+    .await;
+    group_with_role(&f, "support", vwr_id, K5).await;
+    assert_eq!(deploys().await, 403);
+    assert_eq!(logs().await, 403);
+
+    // The publisher's reach does.
+    group_with_role(&f, "publishers", vwr_id, "publisher").await;
+    assert_eq!(deploys().await, 200);
+    assert_ne!(logs().await, 403);
+    assert_eq!(role_in_list().await.as_deref(), Some("collaborator"));
+}
+
+/// Whether the stream ends by itself within `within`.
+async fn ends(response: axum::response::Response, within: Duration) -> bool {
+    let mut body = response.into_body();
+    tokio::time::timeout(within, async {
+        while let Some(frame) = body.frame().await {
+            frame.unwrap();
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followed_log_stream_ends_after_its_role_loses_the_permission() {
+    let f = fixture().await;
+    let (owner, _) = account(&f, "pub-owner", "publisher").await;
+    let (plain, plain_id) = account(&f, "pub-plain", "publisher").await;
+    let sales = make_space(&f, &owner, "sales").await;
+    rule(&f, &sales, plain_id, SpaceRole::Collaborator).await;
+
+    let path = "/api/v1/spaces/sales/logs?follow=true";
+    let open = |token: String| {
+        let router = f.router.clone();
+        async move {
+            let request = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            router.oneshot(request).await.unwrap()
+        }
+    };
+    let followed = open(plain.clone()).await;
+    assert_eq!(followed.status(), StatusCode::OK);
+    let kept = open(owner.clone()).await;
+    assert_eq!(kept.status(), StatusCode::OK);
+
+    // The collaborator role loses `space.logs.read`.
+    let mut role = f
+        .app
+        .store
+        .role(RoleKind::Space, "collaborator")
+        .await
+        .unwrap()
+        .unwrap();
+    let RolePerms::Set(set) = role.permissions else {
+        panic!("a set");
+    };
+    role.permissions = RolePerms::Set(set.without(Perm::SpaceLogsRead));
+    let written = f.app.store.update_role(&role).await.unwrap();
+    f.app
+        .auth
+        .roles_changed(written.access_revision)
+        .await
+        .unwrap();
+
+    assert!(
+        ends(followed, Duration::from_secs(5)).await,
+        "the stream goes on after its role lost the permission"
+    );
+    // The owner's stream is not touched by it.
+    assert!(!ends(kept, Duration::from_secs(1)).await);
+    assert_eq!(open(plain).await.status(), StatusCode::FORBIDDEN);
+}

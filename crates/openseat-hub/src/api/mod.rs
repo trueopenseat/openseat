@@ -853,7 +853,7 @@ mod tests {
         use openseat_store::model::ServerRole::{Admin, Publisher};
         use openseat_types::api::tokens::TokenScope::{Admin as AdminScope, Read};
         let shows = |p: &Principal| {
-            rules::may_administer(&p.subject())
+            rules::holds_admin(&p.subject())
                 && openseat_types::permissions::ScopeGrant::of_scopes(p.scopes.as_deref())
                     .covers(None)
                     .contains(openseat_types::permissions::Perm::ServerStatusRead)

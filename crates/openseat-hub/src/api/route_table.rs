@@ -111,8 +111,9 @@ macro_rules! row {
 
 /// The one route whose read shows an administrator more, and so gives the
 /// `admin` scope to an administrator with a fresh sign-in: the node of a
-/// pod. Kept from the old dashboard table (`ReadAsAdmin`) until AC4
-/// generalises the fresh sign-in (§3).
+/// pod. Kept from the old dashboard table (`ReadAsAdmin`) as a list of one:
+/// whether the admin scope is given is decided by the power beyond a
+/// fresh sign-in's (§3), not by the seeded `admin` role.
 pub const READ_AS_ADMIN: [Route; 1] = [types::instances::LIST];
 
 /// Every route of the API, with its row.
@@ -791,18 +792,7 @@ mod tests {
     const NOT_A_CHECK: &[(&str, &str)] = &[
         ("spaces.rs", "viewer == space.owner_id"),
         ("spaces.rs", "o != space.owner_id"),
-        ("spaces.rs", "access::may_administer(&subject)"),
-        ("spaces.rs", "!access::may_deploy(&subject, &access)"),
-        ("mod.rs", "rules::may_administer(&p.subject())"),
         ("reviews.rs", "caller.user_id() == space.owner_id"),
-        (
-            "reviews.rs",
-            "if !rules::may_administer(&caller.p.subject())",
-        ),
-        ("reviews.rs", "if !rules::may_administer(&person.subject())"),
-        ("reviews.rs", "if rules::may_administer(&subject)"),
-        ("reviews.rs", "rules::may_manage_access(&plain, &access)"),
-        ("reviews.rs", "rules::may_deploy(&plain, &access)"),
     ];
 
     /// The files that may name the old checks: the table, its decision, the
