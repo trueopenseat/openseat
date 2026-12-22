@@ -274,6 +274,19 @@ See the status and the known limitations in the [README](./README.md).
   directory in its environment, then `/usr/local/bin`, `/usr/bin` and `/bin`,
   and its spec names no interpreter. The spec hash still covers the toolchain
   the version was built with, so a new toolchain is a new hash.
+- A Rust project can bring its dependencies in a vendor directory
+  (`[runtime] vendor`). The build then uses no network at all: the Hub
+  writes the Cargo configuration so that crates.io, every git source of the
+  lockfile and every listed alternative registry it uses are replaced by the
+  vendor directory. The Hub writes this configuration with a TOML writer, so
+  a string of the lockfile cannot add a setting such as `rustc-wrapper`.
+- On the `systemd` backend the fetch line of a Rust build again gives the
+  number of crates and their size, and the compile line gives the peak size of
+  the scratch directory. The helper reports them in the build's log.
+- A crates.io mirror in `repositories.cargo` is covered by tests: Cargo keeps
+  the lockfile's checksums, only the mirror's host is needed at plan, and a
+  download host the mirror names that is not allowed fails the fetch with
+  `restore.repository_denied` and names that host.
 - New built-in types `rust` (a web service) and `script-rust` (a job), and
   `rust_cargo(...)` for definitions, an environment for a program that
   Cargo builds from `Cargo.lock`. The types read the choices from

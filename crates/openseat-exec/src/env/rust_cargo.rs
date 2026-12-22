@@ -5,7 +5,7 @@
 //! selection, the digest of the sources and the key. The build itself is
 //! not here yet.
 
-use super::cargo_lock::{self, CargoRepositories, LockSource};
+use super::cargo_lock::{self, CargoRegistry, CargoRepositories, GitRef, GitSource, LockSource};
 use super::toolchain::{self, Toolchain};
 use super::{CacheScope, EnvBuilder, KeyInput, PROCEDURE_VERSION, RustKey, environment_key, hex};
 use crate::backend::{EnvKind, EnvironmentSpec, Interpreter, LogSink};
@@ -305,7 +305,7 @@ impl EnvBuilder {
         let lock = cargo_lock::read(&text)?;
         let repos = CargoRepositories {
             cargo: &self.settings.cargo_repository,
-            registries: &[],
+            registries: &self.settings.cargo_registries,
             allowed_hosts: &self.settings.allowed_hosts,
         };
         let hosts = lock.check(&repos, vendor.is_some())?;
@@ -339,6 +339,12 @@ impl EnvBuilder {
         {
             registries.push(format!("crates-io {}", self.settings.cargo_repository));
         }
+        // A registry of the lockfile is part of the key by its name and index.
+        registries.extend(
+            lock.used_registries(&self.settings.cargo_registries)
+                .iter()
+                .map(|r| format!("{} {}", r.name, r.index)),
+        );
         registries.sort();
 
         let canonical = selection.canonical();
@@ -503,6 +509,9 @@ pub fn copy_source(bundle: &Path, files: &[SourceFile], into: &Path) -> Result<S
     Ok(source_digest(&copied))
 }
 
+/// The name of the source of vendored crates.
+const VENDORED: &str = "vendored";
+
 /// What the Hub writes into `cargo-home/config.toml`.
 #[derive(Clone, Debug, Default)]
 pub struct CargoConfig<'a> {
@@ -516,6 +525,12 @@ pub struct CargoConfig<'a> {
     pub vendor: Option<&'a str>,
     /// `[net] offline = true`, for the compile phase.
     pub offline: bool,
+    /// The git sources of the lockfile. With `vendor` each is replaced by
+    /// the vendored sources.
+    pub git_sources: &'a [GitSource],
+    /// The listed registries the lockfile uses. Each is named in
+    /// `[registries]`; with `vendor` its source is replaced as well.
+    pub registries: &'a [CargoRegistry],
 }
 
 /// The text of `cargo-home/config.toml`. Cargo reads no other
@@ -531,24 +546,58 @@ pub fn cargo_config(c: &CargoConfig<'_>) -> String {
     let text = |t: &str| Value::String(t.to_owned());
     let mut root = toml::Table::new();
     let mut source = toml::Table::new();
+    let replacing = |name: &str| table([("replace-with", text(name))]);
     if let Some(vendor) = c.vendor {
+        source.insert("crates-io".into(), Value::Table(replacing(VENDORED)));
         source.insert(
-            "crates-io".into(),
-            Value::Table(table([("replace-with", text("vendored-sources"))])),
-        );
-        source.insert(
-            "vendored-sources".into(),
+            VENDORED.into(),
             Value::Table(table([("directory", text(vendor))])),
         );
+        for git in c.git_sources {
+            let (key, value) = match &git.reference {
+                GitRef::Branch(v) => (Some("branch"), v),
+                GitRef::Tag(v) => (Some("tag"), v),
+                GitRef::Rev(v) => (Some("rev"), v),
+                GitRef::Default => (None, &git.url),
+            };
+            // The table's name is the source as Cargo names it, and it is
+            // written by the serializer, so no string ends its key.
+            let name = match key {
+                Some(key) => format!("{}?{key}={value}", git.url),
+                None => git.url.clone(),
+            };
+            let mut entry = table([("git", text(&git.url))]);
+            if let Some(key) = key {
+                entry.insert(key.into(), text(value));
+            }
+            entry.insert("replace-with".into(), text(VENDORED));
+            source.insert(name, Value::Table(entry));
+        }
+        for registry in c.registries {
+            source.insert(
+                format!("{}-hub", registry.name),
+                Value::Table(table([
+                    ("registry", text(&registry.index)),
+                    ("replace-with", text(VENDORED)),
+                ])),
+            );
+        }
     } else if c.cargo_repository != openseat_types::config::DEFAULT_CARGO_REPOSITORY {
-        source.insert(
-            "crates-io".into(),
-            Value::Table(table([("replace-with", text("hub"))])),
-        );
+        source.insert("crates-io".into(), Value::Table(replacing("hub")));
         source.insert(
             "hub".into(),
             Value::Table(table([("registry", text(c.cargo_repository))])),
         );
+    }
+    if !c.registries.is_empty() {
+        let mut registries = toml::Table::new();
+        for registry in c.registries {
+            registries.insert(
+                registry.name.clone(),
+                Value::Table(table([("index", text(&registry.index))])),
+            );
+        }
+        root.insert("registries".into(), Value::Table(registries));
     }
     if !source.is_empty() {
         root.insert("source".into(), Value::Table(source));
@@ -887,6 +936,30 @@ fn toolchain_file_asks_for_more(bundle: &Path) -> bool {
         })
 }
 
+/// The figures the helper's watch writes into the unit's output, as the
+/// Hub reads them from the log: the last such line counts.
+///
+/// They are for the log a person reads and nothing else. The build's own
+/// output shares the file, so a line forged there can change a figure of the
+/// log; nothing may decide on them (no limit, no key, no error).
+fn reported_fetch(log: &str) -> Option<(u64, u64)> {
+    log.lines().rev().find_map(|line| {
+        let rest = line.strip_prefix("openseat: fetched ")?;
+        let (crates, rest) = rest.split_once(" crates, ")?;
+        let bytes = rest.strip_suffix(" bytes")?;
+        Some((crates.parse().ok()?, bytes.parse().ok()?))
+    })
+}
+
+fn reported_peak(log: &str) -> Option<u64> {
+    log.lines().rev().find_map(|line| {
+        line.strip_prefix("openseat: peak scratch ")?
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
 /// The crates and the bytes of `cargo-home/registry/cache`.
 fn fetched(cargo_home: &Path) -> (u64, u64) {
     let (mut crates, mut bytes) = (0, 0);
@@ -1027,10 +1100,12 @@ pub(super) async fn build(
     let lock = cargo_lock::read(&text)?;
     let repos = CargoRepositories {
         cargo: &settings.cargo_repository,
-        registries: &[],
+        registries: &settings.cargo_registries,
         allowed_hosts: &settings.allowed_hosts,
     };
     let hosts = lock.check(&repos, rust.vendor.is_some())?;
+    let git_sources = lock.git_sources();
+    let used_registries = lock.used_registries(&settings.cargo_registries);
 
     let (unfinished, old_build) = (env_dir.to_path_buf(), build_dir.to_path_buf());
     super::off_runtime(Some(lease), move || super::remove_tree(&unfinished))
@@ -1123,6 +1198,16 @@ pub(super) async fn build(
         ));
     }
 
+    if let Some(port) = settings
+        .proxy_ports
+        .iter()
+        .find(|p| **p < 1024 && **p != 443)
+    {
+        return Err(Error::new(
+            ErrorCode::RestorePackageBuildFailed,
+            format!("the build's proxy may not allow the privileged port {port}"),
+        ));
+    }
     // The proxy is for the fetch alone; a vendored build has none.
     let mut proxy = None;
     let mut proxy_port = 0;
@@ -1130,7 +1215,15 @@ pub(super) async fn build(
         let allowed = settings.allowed_hosts.clone();
         let started = match runner.proxy_socket(spec.build_id) {
             Some(socket) => BuildProxy::start_unix(allowed, log_path.to_path_buf(), socket).await,
-            None => BuildProxy::start(allowed, log_path.to_path_buf()).await,
+            None => {
+                BuildProxy::start_with(crate::build_proxy::BuildProxyConfig {
+                    allowed_hosts: allowed,
+                    allowed_ports: settings.proxy_ports.clone(),
+                    log: log_path.to_path_buf(),
+                    connect_timeout: std::time::Duration::from_secs(30),
+                })
+                .await
+            }
         }
         .map_err(|e| fs_error("cannot start the build's proxy", e))?;
         proxy_port = started.port();
@@ -1147,6 +1240,8 @@ pub(super) async fn build(
         cainfo: cainfo.as_deref(),
         vendor: vendor_dir.as_deref(),
         offline: false,
+        git_sources: &git_sources,
+        registries: &used_registries,
     });
     if let Err(e) = std::fs::write(dirs.cargo_home.join("config.toml"), config) {
         if let Some(proxy) = proxy {
@@ -1207,6 +1302,7 @@ pub(super) async fn build(
             cainfo.clone(),
             vendor_dir.clone(),
         );
+        let (git_sources, used_registries) = (git_sources.clone(), used_registries.clone());
         let vendored = rust.vendor.is_some();
         Box::pin(async move {
             if let Some(proxy) = proxy_cell.lock().await.take() {
@@ -1223,14 +1319,23 @@ pub(super) async fn build(
                 cainfo: cainfo.as_deref(),
                 vendor: vendor_dir.as_deref(),
                 offline: true,
+                git_sources: &git_sources,
+                registries: &used_registries,
             });
             let home = cargo_home.clone();
             // In a sandbox the scratch is the build user's, and the Hub
             // writes nothing there: the compile unit has no network and
             // Cargo is told `--frozen`, so the fetch's configuration is
             // never used for a connection.
-            let (rewritten, counted) = if sandboxed {
-                (Ok(()), Ok((0, 0)))
+            let (rewritten, counted): (_, Result<Option<(u64, u64)>>) = if sandboxed {
+                // The build user's Cargo home is not the Hub's to read: its
+                // unit's watch wrote the figures into the log.
+                let from = log_path.clone();
+                let counted = blocking(move || {
+                    reported_fetch(&std::fs::read_to_string(from).unwrap_or_default())
+                })
+                .await;
+                (Ok(()), counted)
             } else {
                 let both = blocking(move || {
                     (
@@ -1240,7 +1345,7 @@ pub(super) async fn build(
                 })
                 .await;
                 match both {
-                    Ok((rewritten, counted)) => (rewritten, Ok(counted)),
+                    Ok((rewritten, counted)) => (rewritten, Ok(Some(counted))),
                     Err(e) => (Err(e.message.clone()), Err(e)),
                 }
             };
@@ -1256,28 +1361,24 @@ pub(super) async fn build(
             }
             let line = if vendored {
                 "fetch    none: vendored".to_owned()
-            } else if sandboxed {
-                let from = if hosts.is_empty() {
-                    String::new()
-                } else {
-                    format!(" from {}", hosts.join(", "))
-                };
-                format!(
-                    "fetch    done{from}, {} s",
-                    fetch_started.elapsed().as_secs()
-                )
             } else {
-                let (crates, bytes) = counted.unwrap_or((0, 0));
                 let from = if hosts.is_empty() {
                     String::new()
                 } else {
                     format!(" from {}", hosts.join(", "))
                 };
-                format!(
-                    "fetch    {crates} crates{from}, {} MiB, {} s",
-                    mib(bytes),
-                    fetch_started.elapsed().as_secs()
-                )
+                let secs = fetch_started.elapsed().as_secs();
+                match counted {
+                    Ok(Some((crates, bytes))) => {
+                        format!(
+                            "fetch    {crates} crates{from}, {} MiB, {secs} s",
+                            mib(bytes)
+                        )
+                    }
+                    // The helper's line is missing: no figure is made up.
+                    Ok(None) => format!("fetch    done{from}, {secs} s"),
+                    Err(_) => format!("fetch    done{from}, {secs} s"),
+                }
             };
             let _ = logs::append_line(&log_path, &line);
             let _ = logs::append_line(&log_path, "compile  network closed");
@@ -1345,7 +1446,11 @@ pub(super) async fn build(
     // A sandboxed build's scratch is gone: its unit's helper removed it
     // with the hand-over.
     let scratch_text = if sandboxed {
-        String::new()
+        match reported_peak(&compile_text) {
+            Some(u64::MAX) => "; peak scratch unknown".to_owned(),
+            Some(bytes) => format!("; peak scratch {}", gib(bytes)),
+            None => String::new(),
+        }
     } else {
         let scratch = dirs.root.clone();
         let size = tokio::task::spawn_blocking(move || super::measure_tree(&scratch))
@@ -2098,7 +2203,7 @@ mod tests {
         });
         let parsed: toml::Table = text.parse().unwrap();
         assert_eq!(
-            parsed["source"]["vendored-sources"]["directory"].as_str(),
+            parsed["source"]["vendored"]["directory"].as_str(),
             Some("/build/project/vendor")
         );
         // A quote in a value cannot end it.
@@ -2606,5 +2711,230 @@ mod tests {
             Some(serde_json::json!({ "cause": "low_free_space" }))
         );
         assert!(low.message.contains("frees space"));
+    }
+
+    const VENDOR_LOCK: &str = "version = 4\n\n\
+        [[package]]\nname = \"altdep\"\nversion = \"0.1.0\"\nsource = \"sparse+https://cargo.example.test/index/\"\nchecksum = \"2222222222222222222222222222222222222222222222222222222222222222\"\n\n\
+        [[package]]\nname = \"gitdep\"\nversion = \"0.1.0\"\nsource = \"git+https://git.example.test/gitdep?rev=v1#3333333333333333333333333333333333333333\"\n\n\
+        [[package]]\nname = \"tinyhex\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n";
+
+    #[test]
+    fn a_registry_source_is_written_as_the_lockfile_names_it() {
+        // The operator wrote a plain URL; the lockfile says `sparse+`.
+        let listed = [CargoRegistry {
+            name: "corp".into(),
+            index: "https://cargo.example.test/index".into(),
+        }];
+        let lock = cargo_lock::read(VENDOR_LOCK).unwrap();
+        let used = lock.used_registries(&listed);
+        assert_eq!(used[0].name, "corp");
+        assert_eq!(used[0].index, "sparse+https://cargo.example.test/index/");
+        let text = cargo_config(&CargoConfig {
+            vendor: Some("/v"),
+            registries: &used,
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        assert_eq!(
+            parsed["source"]["corp-hub"]["registry"].as_str(),
+            Some("sparse+https://cargo.example.test/index/")
+        );
+    }
+
+    fn corp() -> Vec<CargoRegistry> {
+        vec![CargoRegistry {
+            name: "corp".into(),
+            index: "sparse+https://cargo.example.test/index/".into(),
+        }]
+    }
+
+    #[test]
+    fn vendoring_replaces_every_source_of_the_lockfile() {
+        let lock = cargo_lock::read(VENDOR_LOCK).unwrap();
+        let (git, registries) = (lock.git_sources(), lock.used_registries(&corp()));
+        let text = cargo_config(&CargoConfig {
+            cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY,
+            vendor: Some("/build/project/vendor"),
+            git_sources: &git,
+            registries: &registries,
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        let source = parsed["source"].as_table().unwrap();
+        let replaced = |name: &str| source[name]["replace-with"].as_str() == Some("vendored");
+        assert!(replaced("crates-io"));
+        assert_eq!(
+            source["vendored"]["directory"].as_str(),
+            Some("/build/project/vendor")
+        );
+        let key = "https://git.example.test/gitdep?rev=v1";
+        assert!(replaced(key));
+        assert_eq!(
+            source[key]["git"].as_str(),
+            Some("https://git.example.test/gitdep")
+        );
+        assert_eq!(source[key]["rev"].as_str(), Some("v1"));
+        assert!(replaced("corp-hub"));
+        assert_eq!(
+            source["corp-hub"]["registry"].as_str(),
+            Some("sparse+https://cargo.example.test/index/")
+        );
+        assert_eq!(
+            parsed["registries"]["corp"]["index"].as_str(),
+            Some("sparse+https://cargo.example.test/index/")
+        );
+        assert!(parsed.get("http").is_none(), "{text}");
+        // A branch, a tag and a bare URL are named as Cargo names them.
+        let more = [
+            GitSource {
+                url: "https://h.example.test/a".into(),
+                reference: GitRef::Branch("main".into()),
+            },
+            GitSource {
+                url: "https://h.example.test/b".into(),
+                reference: GitRef::Tag("t1".into()),
+            },
+            GitSource {
+                url: "https://h.example.test/c".into(),
+                reference: GitRef::Default,
+            },
+        ];
+        let text = cargo_config(&CargoConfig {
+            vendor: Some("/v"),
+            git_sources: &more,
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        let source = parsed["source"].as_table().unwrap();
+        assert_eq!(
+            source["https://h.example.test/a?branch=main"]["branch"].as_str(),
+            Some("main")
+        );
+        assert_eq!(
+            source["https://h.example.test/b?tag=t1"]["tag"].as_str(),
+            Some("t1")
+        );
+        assert!(source["https://h.example.test/c"].get("rev").is_none());
+    }
+
+    #[test]
+    fn a_lockfile_string_cannot_add_a_setting_to_the_cargo_configuration() {
+        // Through the lockfile: a newline, a quote and a percent-encoded
+        // newline make the source one the Hub refuses.
+        let injected = "x\n[build]\nrustc-wrapper = \"/bin/sh\"\n";
+        for raw in [
+            format!(
+                "git+https://h.example.test/a?rev={injected}#{}",
+                "a".repeat(40)
+            ),
+            format!(
+                "git+https://h.example.test/a?rev=x%0A[build]%0Arustc-wrapper%3D%22/bin/sh%22#{}",
+                "a".repeat(40)
+            ),
+            format!(
+                "git+https://h.example.test/a\"]\n[build]#{}",
+                "a".repeat(40)
+            ),
+        ] {
+            let escaped = raw
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n");
+            let text = format!(
+                "version = 4\n\n[[package]]\nname = \"x\"\nversion = \"0.1.0\"\nsource = \"{escaped}\"\n"
+            );
+            let lock = cargo_lock::read(&text).unwrap();
+            assert!(lock.git_sources().is_empty(), "{raw:?}");
+            let repos = CargoRepositories {
+                cargo: openseat_types::config::DEFAULT_CARGO_REPOSITORY,
+                registries: &[],
+                allowed_hosts: &["h.example.test".to_owned()],
+            };
+            let e = lock.check(&repos, true).unwrap_err();
+            assert_eq!(e.code, ErrorCode::RestoreUnsupportedSource, "{raw:?}");
+        }
+        // Through the serializer: whatever reaches it stays a string.
+        let hostile = GitSource {
+            url: "https://h.example.test/a\"\n[build]\nrustc-wrapper = \"/bin/sh\"\n[source.\""
+                .into(),
+            reference: GitRef::Rev(injected.into()),
+        };
+        let registry = CargoRegistry {
+            name: "c\"]\n[build]\nrustc-wrapper = \"/bin/sh\"\n[x".into(),
+            index: injected.into(),
+        };
+        let text = cargo_config(&CargoConfig {
+            vendor: Some(injected),
+            cainfo: Some(injected),
+            git_sources: &[hostile],
+            registries: &[registry],
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        assert!(parsed.get("build").is_none(), "{text}");
+        let keys: Vec<&String> = parsed.keys().collect();
+        assert_eq!(
+            keys,
+            ["http", "net", "registries", "source", "term"],
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_mirror_replaces_crates_io_and_keeps_its_checksums() {
+        let mirror = "sparse+https://mirror.example.test/index/";
+        let text = cargo_config(&CargoConfig {
+            cargo_repository: mirror,
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        assert_eq!(
+            parsed["source"]["crates-io"]["replace-with"].as_str(),
+            Some("hub")
+        );
+        assert_eq!(parsed["source"]["hub"]["registry"].as_str(), Some(mirror));
+        assert!(!text.contains("checksum"), "{text}");
+        assert!(!text.contains("verify"), "{text}");
+        // RS-42: the mirror's host is the one that is needed, and the
+        // crates.io download host is not.
+        let one = "version = 4\n\n[[package]]\nname = \"tinyhex\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n";
+        let lock = cargo_lock::read(one).unwrap();
+        let repos = CargoRepositories {
+            cargo: mirror,
+            registries: &[],
+            allowed_hosts: &["mirror.example.test".to_owned()],
+        };
+        assert_eq!(lock.check(&repos, false).unwrap(), ["mirror.example.test"]);
+        let default = CargoRepositories {
+            cargo: openseat_types::config::DEFAULT_CARGO_REPOSITORY,
+            registries: &[],
+            allowed_hosts: &["mirror.example.test".to_owned()],
+        };
+        assert_eq!(
+            lock.check(&default, false).unwrap_err().code,
+            ErrorCode::RestoreRepositoryDenied
+        );
+    }
+
+    #[test]
+    fn the_figures_of_a_sandboxed_build_are_read_from_its_log() {
+        let log = "Compiling a\nopenseat: fetched 3 crates, 4096 bytes\n\
+                   openseat: fetched 5 crates, 8192 bytes\n\
+                   openseat: peak scratch 1073741824\nopenseat: peak scratch 2147483648\n";
+        assert_eq!(reported_fetch(log), Some((5, 8192)));
+        assert_eq!(reported_peak(log), Some(2 << 30));
+        assert_eq!(reported_fetch("openseat: fetched x crates, 1 bytes"), None);
+        assert_eq!(reported_peak("nothing here"), None);
+        assert_eq!(reported_peak("openseat: peak scratch -1"), None);
+    }
+
+    #[test]
+    fn the_helpers_own_lines_in_the_log_change_no_classification() {
+        let tail = "openseat: fetched 3 crates, 99 bytes\nopenseat: peak scratch 1\n\
+                    error: could not compile `x`\n";
+        let report = super::super::ProxyReport::default();
+        let e = rust_failure(1, Some(101), tail, &report);
+        assert_eq!(e.code, ErrorCode::RestorePackageBuildFailed);
+        assert!(e.message.contains("compile"), "{}", e.message);
     }
 }
