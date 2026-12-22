@@ -937,9 +937,11 @@ fn toolchain_file_asks_for_more(bundle: &Path) -> bool {
 }
 
 /// The figures the helper's watch writes into the unit's output, as the
-/// Hub reads them from the log: the last such line counts. The build's own
-/// output shares the file, so a line forged there can change a figure of
-/// the log and nothing else.
+/// Hub reads them from the log: the last such line counts.
+///
+/// They are for the log a person reads and nothing else. The build's own
+/// output shares the file, so a line forged there can change a figure of the
+/// log; nothing may decide on them (no limit, no key, no error).
 fn reported_fetch(log: &str) -> Option<(u64, u64)> {
     log.lines().rev().find_map(|line| {
         let rest = line.strip_prefix("openseat: fetched ")?;
@@ -1203,7 +1205,15 @@ pub(super) async fn build(
         let allowed = settings.allowed_hosts.clone();
         let started = match runner.proxy_socket(spec.build_id) {
             Some(socket) => BuildProxy::start_unix(allowed, log_path.to_path_buf(), socket).await,
-            None => BuildProxy::start(allowed, log_path.to_path_buf()).await,
+            None => {
+                BuildProxy::start_with(crate::build_proxy::BuildProxyConfig {
+                    allowed_hosts: allowed,
+                    allowed_ports: settings.proxy_ports.clone(),
+                    log: log_path.to_path_buf(),
+                    connect_timeout: std::time::Duration::from_secs(30),
+                })
+                .await
+            }
         }
         .map_err(|e| fs_error("cannot start the build's proxy", e))?;
         proxy_port = started.port();
@@ -1307,13 +1317,12 @@ pub(super) async fn build(
             // writes nothing there: the compile unit has no network and
             // Cargo is told `--frozen`, so the fetch's configuration is
             // never used for a connection.
-            let (rewritten, counted) = if sandboxed {
+            let (rewritten, counted): (_, Result<Option<(u64, u64)>>) = if sandboxed {
                 // The build user's Cargo home is not the Hub's to read: its
                 // unit's watch wrote the figures into the log.
                 let from = log_path.clone();
                 let counted = blocking(move || {
                     reported_fetch(&std::fs::read_to_string(from).unwrap_or_default())
-                        .unwrap_or((0, 0))
                 })
                 .await;
                 (Ok(()), counted)
@@ -1326,7 +1335,7 @@ pub(super) async fn build(
                 })
                 .await;
                 match both {
-                    Ok((rewritten, counted)) => (rewritten, Ok(counted)),
+                    Ok((rewritten, counted)) => (rewritten, Ok(Some(counted))),
                     Err(e) => (Err(e.message.clone()), Err(e)),
                 }
             };
@@ -1343,17 +1352,23 @@ pub(super) async fn build(
             let line = if vendored {
                 "fetch    none: vendored".to_owned()
             } else {
-                let (crates, bytes) = counted.unwrap_or((0, 0));
                 let from = if hosts.is_empty() {
                     String::new()
                 } else {
                     format!(" from {}", hosts.join(", "))
                 };
-                format!(
-                    "fetch    {crates} crates{from}, {} MiB, {} s",
-                    mib(bytes),
-                    fetch_started.elapsed().as_secs()
-                )
+                let secs = fetch_started.elapsed().as_secs();
+                match counted {
+                    Ok(Some((crates, bytes))) => {
+                        format!(
+                            "fetch    {crates} crates{from}, {} MiB, {secs} s",
+                            mib(bytes)
+                        )
+                    }
+                    // The helper's line is missing: no figure is made up.
+                    Ok(None) => format!("fetch    done{from}, {secs} s"),
+                    Err(_) => format!("fetch    0 crates{from}, 0 MiB, {secs} s"),
+                }
             };
             let _ = logs::append_line(&log_path, &line);
             let _ = logs::append_line(&log_path, "compile  network closed");
@@ -2692,6 +2707,29 @@ mod tests {
         [[package]]\nname = \"altdep\"\nversion = \"0.1.0\"\nsource = \"sparse+https://cargo.example.test/index/\"\nchecksum = \"2222222222222222222222222222222222222222222222222222222222222222\"\n\n\
         [[package]]\nname = \"gitdep\"\nversion = \"0.1.0\"\nsource = \"git+https://git.example.test/gitdep?rev=v1#3333333333333333333333333333333333333333\"\n\n\
         [[package]]\nname = \"tinyhex\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"1111111111111111111111111111111111111111111111111111111111111111\"\n";
+
+    #[test]
+    fn a_registry_source_is_written_as_the_lockfile_names_it() {
+        // The operator wrote a plain URL; the lockfile says `sparse+`.
+        let listed = [CargoRegistry {
+            name: "corp".into(),
+            index: "https://cargo.example.test/index".into(),
+        }];
+        let lock = cargo_lock::read(VENDOR_LOCK).unwrap();
+        let used = lock.used_registries(&listed);
+        assert_eq!(used[0].name, "corp");
+        assert_eq!(used[0].index, "sparse+https://cargo.example.test/index/");
+        let text = cargo_config(&CargoConfig {
+            vendor: Some("/v"),
+            registries: &used,
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        assert_eq!(
+            parsed["source"]["corp-hub"]["registry"].as_str(),
+            Some("sparse+https://cargo.example.test/index/")
+        );
+    }
 
     fn corp() -> Vec<CargoRegistry> {
         vec![CargoRegistry {

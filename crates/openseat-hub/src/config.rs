@@ -484,6 +484,7 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
         cargo_repository: config.repositories.cargo.clone(),
         // Alternative registries are listed by the configuration of RS5 (F13).
         cargo_registries: Vec::new(),
+        proxy_ports: vec![443],
         timeout: config.builds.timeout.as_std(),
         max_concurrent: config.builds.concurrent as usize,
         max_rust_concurrent: config.builds.rust.concurrent as usize,

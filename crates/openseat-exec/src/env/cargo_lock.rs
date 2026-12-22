@@ -384,19 +384,26 @@ impl CargoLock {
     }
 
     /// The listed registries the lockfile takes packages from, each once,
-    /// in the order of the list.
+    /// in the order of the list. The index of each is the lockfile's own
+    /// text of its source, so that Cargo matches it as it wrote it (the
+    /// `sparse+` prefix and the trailing slash), whatever the operator
+    /// wrote.
     pub fn used_registries(&self, listed: &[CargoRegistry]) -> Vec<CargoRegistry> {
         listed
             .iter()
-            .filter(|registry| {
-                self.packages.iter().any(|p| match &p.source {
-                    Some(LockSource::Registry { url }) => {
-                        bare_index(url) == bare_index(&registry.index)
+            .filter_map(|registry| {
+                self.packages.iter().find_map(|p| match &p.source {
+                    Some(LockSource::Registry { url })
+                        if bare_index(url) == bare_index(&registry.index) =>
+                    {
+                        Some(CargoRegistry {
+                            name: registry.name.clone(),
+                            index: url.clone(),
+                        })
                     }
-                    _ => false,
+                    _ => None,
                 })
             })
-            .cloned()
             .collect()
     }
 

@@ -368,17 +368,18 @@ async fn rust_vendor_with_a_git_source_and_an_alternative_registry_builds_with_n
 
 const TINYHEX_SUM: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
-/// A stand-in for a sparse index, on port 443 of this machine, with TLS from
-/// a certificate for `localhost`. It serves `config.json`, which names a
-/// download host, and one crate. Returns the PEM of its authority, or
-/// `None` where port 443 cannot be taken.
-async fn stand_in_index() -> Option<String> {
+/// A stand-in for a sparse index, on a port of this machine the system
+/// chooses, with TLS from a certificate for `localhost`. It serves
+/// `config.json`, which names a download host, and one crate. Returns the
+/// PEM of its authority and its port.
+async fn stand_in_index() -> (String, u16) {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, SanType};
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 443))
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
-        .ok()?;
+        .expect("a loopback port can be bound");
+    let port = listener.local_addr().unwrap().port();
     let ca_key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -448,7 +449,7 @@ async fn stand_in_index() -> Option<String> {
             });
         }
     });
-    Some(ca.pem())
+    (ca.pem(), port)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -456,10 +457,7 @@ async fn a_download_host_the_proxy_refuses_fails_the_fetch_naming_it() {
     let Some(toolchain) = toolchain::toolchain_or_skip("a_download_host_the_proxy_refuses") else {
         return;
     };
-    let Some(authority) = stand_in_index().await else {
-        eprintln!("skipped a_download_host_the_proxy_refuses: port 443 cannot be taken here");
-        return;
-    };
+    let (authority, port) = stand_in_index().await;
     let tmp = tempfile::tempdir().unwrap();
     let bundle = tmp.path().join("bundle");
     copy(&fixture("rust-std"), &bundle);
@@ -491,7 +489,8 @@ async fn a_download_host_the_proxy_refuses_fails_the_fetch_naming_it() {
                 version: toolchain.release.clone(),
                 path: toolchain.cargo.clone(),
             }],
-            cargo_repository: "sparse+https://localhost/index/".into(),
+            cargo_repository: format!("sparse+https://localhost:{port}/index/"),
+            proxy_ports: vec![port],
             allowed_hosts: vec!["localhost".into()],
             extra_env: [(
                 "SSL_CERT_FILE".to_owned(),

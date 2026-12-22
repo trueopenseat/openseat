@@ -253,7 +253,9 @@ fn gib(bytes: u64) -> String {
     }
 }
 
-/// The crates a build fetched and their bytes: the `.crate` files below
+/// The crates a build fetched and their bytes, counted once its command has
+/// ended (the build user cannot change them meanwhile, and a link is never
+/// followed): the `.crate` files below
 /// `cargo-home/registry/cache/*/` of each directory. A directory without
 /// such a cache counts nothing.
 pub fn fetched_crates(dirs: &[PathBuf]) -> (u64, u64) {
@@ -267,7 +269,8 @@ pub fn fetched_crates(dirs: &[PathBuf]) -> (u64, u64) {
                 continue;
             };
             for file in files.flatten() {
-                if let Ok(meta) = file.metadata()
+                // A link is not a file of the cache, and is not followed.
+                if let Ok(meta) = std::fs::symlink_metadata(file.path())
                     && meta.is_file()
                     && file.path().extension().is_some_and(|e| e == "crate")
                 {
