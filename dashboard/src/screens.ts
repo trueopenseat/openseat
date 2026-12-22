@@ -474,6 +474,72 @@ async function roleIn(space: SpaceRow): Promise<string | null> {
   }
 }
 
+// The five parts of a space (FE-38) and the screens each holds (FE-39). A part
+// is drawn when it holds a screen the Hub would give this person; a screen the
+// Hub would refuse them is not drawn, though its address still shows the
+// Hub's refusal.
+const PARTS: [string, string, string[]][] = [
+  ["overview", "Overview", ["status"]],
+  ["deploys", "Deploys", ["versions", "deployments", "source", "runs", "schedule"]],
+  ["logs", "Logs", ["logs"]],
+  ["access", "Access", ["access", "addresses"]],
+  ["settings", "Settings", ["settings", "params", "secrets", "integrations", "mail", "notify"]],
+];
+// The screens the Hub refuses to a reader, and the two it shows to a reader but
+// that are a place to change things: the links of those are drawn for who may
+// change them. (An address typed by hand still opens each of them.)
+const READ_BY_MAKERS = ["versions", "deployments", "source", "mail"];
+const CHANGED_BY_OWNERS = ["addresses"];
+
+function partsOf(space: SpaceRow, name: string, tab: string): HTMLElement[] {
+  const maker = mayRun(space);
+  const drawn = tabsOf(space)
+    .map(([key]) => key)
+    .filter((key) => key === tab || ((maker || !READ_BY_MAKERS.includes(key)) && (isOwner(space) || !CHANGED_BY_OWNERS.includes(key))));
+  const labelOf = (key: string): string => TABS.find(([k]) => k === key)?.[1] ?? key;
+  const links = PARTS.map(([key, label, keys]) => ({ key, label, tabs: keys.filter((k) => drawn.includes(k)) })).filter(
+    (part) => part.tabs.length > 0,
+  );
+  const current = links.find((part) => part.tabs.includes(tab));
+  const nav = h(
+    "nav",
+    { "aria-label": "Parts of the space" },
+    h(
+      "div",
+      { class: "tabs" },
+      ...links.map((part) =>
+        h(
+          "a",
+          { href: route("spaces", name, part.tabs[0] ?? "status"), "aria-current": part === current ? "page" : false },
+          part.label,
+        ),
+      ),
+    ),
+  );
+  // The links of each part. A row is drawn for the part that is shown when it
+  // has more than one; the others wait, hidden.
+  const rows = links
+    .map((part) =>
+      h(
+        "nav",
+        { class: "more", "aria-label": "More of " + part.label, hidden: part !== current || part.tabs.length < 2 },
+        ...part.tabs.map((key) =>
+          h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, labelOf(key)),
+        ),
+      ),
+    );
+  return [nav, ...rows];
+}
+
+// The button that opens the app itself, when it has an address.
+function openApp(space: SpaceRow): HTMLElement | null {
+  const checked = checkedHref(space.url);
+  if (checked === null || checked.startsWith("#") || !ADDRESSES.has(new URL(checked).protocol)) {
+    return null;
+  }
+  return h("a", { href: checked, class: "btn p" }, "Open app", icon("out"));
+}
+
 async function spaceScreen(mine: number, name: string, tab: string, id: string | null): Promise<void> {
   const view = root();
   mount(view, h("p", { "aria-busy": "true" }, "Loading."));
@@ -500,34 +566,34 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
   // The title names the part that is shown, which may not be the one asked for.
   const shownTab = TABS.find(([key]) => key === tab);
   setTitle(shownTab === undefined ? "Status" : shownTab[1], name);
-  const tabs = h(
-    "nav",
-    { "aria-label": "Parts of the space" },
-    h(
-      "ul",
-      { class: "tabs" },
-      ...shown.map(([key, label]) =>
-        h(
-          "li",
-          null,
-          h("a", { href: route("spaces", name, key), "aria-current": key === tab ? "page" : false }, label),
-        ),
-      ),
-    ),
-  );
+  const open = openApp(space);
   mount(
     view,
-    link(route(), "All spaces"),
-    h("h1", null, bdi(space.name)),
+    h("a", { href: route(), class: "crumb" }, icon("back"), "All spaces"),
     h(
-      "p",
-      null,
-      stateMark(space.state),
-      " ",
-      ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]),
-      addressLink(space.url),
+      "div",
+      { class: "top" },
+      h(
+        "div",
+        { class: "head" },
+        tile(space.title, space.name),
+        h(
+          "div",
+          null,
+          h("h1", null, bdi(space.name)),
+          h(
+            "p",
+            { class: "sub" },
+            stateMark(space.state),
+            " ",
+            ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]),
+            addressLink(space.url),
+          ),
+        ),
+      ),
+      open,
     ),
-    tabs,
+    ...partsOf(space, name, tab),
     body,
   );
   switch (tab) {
@@ -586,29 +652,115 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
   }
 }
 
+// A card of the Overview: a heading, a link on the right when there is one,
+// and its content.
+function card(title: string, more: Kid, ...kids: Kid[]): HTMLElement {
+  return h("section", { class: "card" }, h("header", null, h("h2", null, title), more), ...kids);
+}
+
+// The slots of an instance as bars; the words are the label.
+function slotBars(used: number, total: number): HTMLElement {
+  const count = Math.max(0, Math.min(total, 12));
+  const bars = [];
+  for (let i = 0; i < count; i += 1) {
+    bars.push(h("span", { class: i < used ? "f" : "" }));
+  }
+  return h("span", { class: "slots", role: "img", "aria-label": String(used) + " of " + String(total) + " slots in use" }, ...bars);
+}
+
+function fact(label: string, value: Kid): Kid[] {
+  return [h("dt", null, label), h("dd", null, value)];
+}
+
+// The last lines of the log, written out once: a plain call, no stream, so
+// nothing is left open when the screen is left.
+async function latestLines(mine: number, holder: HTMLElement, name: string): Promise<void> {
+  try {
+    const answer = await call<Page<LogLineData>>("/api/v1/spaces/" + encodeURIComponent(name) + "/logs?limit=8");
+    if (stale(mine)) {
+      return;
+    }
+    if (answer.items.length === 0) {
+      mount(holder, h("p", { class: "quiet" }, "No line yet. Lines appear here when an instance writes them."));
+      return;
+    }
+    mount(
+      holder,
+      h(
+        "pre",
+        { class: "log", role: "region", tabindex: "0", "aria-label": "Latest log lines" },
+        ...answer.items.map((line) =>
+          h(
+            "span",
+            null,
+            h("span", { class: "at" }, when(line.at).slice(11, 19) + " "),
+            h("span", { class: line.stream === "stderr" ? "err" : "" }, lineText(line.text)),
+            "\n",
+          ),
+        ),
+      ),
+    );
+  } catch (e) {
+    if (!stale(mine)) {
+      mount(holder, ...failureParts(e));
+    }
+  }
+}
+
 async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
-  const facts = h(
-    "dl",
+  const maker = mayRun(space);
+  const running = card(
+    "Running now",
     null,
-    h("dt", null, "Owner"),
-    h("dd", null, bdi(space.owner)),
-    h("dt", null, "Title"),
-    h("dd", null, space.title === null ? "None" : bdi(space.title)),
-    h("dt", null, "Type"),
-    h("dd", null, space.type === "" ? "None yet" : bdi(space.type)),
-    h("dt", null, "Visible to"),
-    h("dd", null, words(space.visibility)),
-    h("dt", null, "Active version"),
-    h("dd", null, space.active_version === null ? "None" : String(space.active_version)),
-    h("dt", null, "Last changed"),
-    h("dd", null, when(space.updated_at)),
+    h(
+      "dl",
+      null,
+      ...fact("Version", space.active_version === null ? "None" : String(space.active_version)),
+      ...fact("State", words(space.state)),
+      ...fact("Type", space.type === "" ? "None yet" : bdi(space.type)),
+      ...fact("Title", space.title === null ? "None" : bdi(space.title)),
+      ...fact("Last changed", when(space.updated_at)),
+    ),
   );
-  if (!mayRun(space)) {
-    // The Hub shows the instances to a collaborator or the owner only.
-    mount(body, facts, h("h2", null, "Instances"), h("p", null, "Only a collaborator or the owner of the space sees its instances."));
+  const access = card(
+    "Who can open it",
+    null,
+    h(
+      "dl",
+      null,
+      ...fact("Visible to", words(space.visibility)),
+      ...fact("Owner", bdi(space.owner)),
+      ...fact("Your role", space.my_role ? words(space.my_role) : "None"),
+    ),
+  );
+  if (!maker) {
+    // The Hub shows the instances and the log to a collaborator or the owner
+    // only: the page asks for neither.
+    mount(
+      body,
+      h(
+        "div",
+        { class: "g" },
+        card("Instances", null, h("p", { class: "quiet" }, "Only a collaborator or the owner of the space sees its instances.")),
+        h("div", null, running, access),
+      ),
+    );
     return;
   }
-  mount(body, facts, h("h2", null, "Instances"), h("p", { "aria-busy": "true" }, "Loading."));
+  const instances = h("div", null, h("p", { "aria-busy": "true", class: "quiet" }, "Loading."));
+  const lines = h("div", null, h("p", { "aria-busy": "true", class: "quiet" }, "Loading."));
+  const pods = h("div", null);
+  mount(
+    body,
+    h(
+      "div",
+      { class: "g" },
+      h("div", null, card("Instances", link(route("spaces", name, "logs"), "Log"), instances), card("Latest log lines", link(route("spaces", name, "logs"), "Open the log"), lines)),
+      h("div", null, running, access),
+    ),
+    pods,
+  );
+  void latestLines(mine, lines, name);
   try {
     const answer = await call<Page<InstanceRow> | InstanceRow[]>(
       "/api/v1/spaces/" + encodeURIComponent(name) + "/instances",
@@ -617,50 +769,46 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       return;
     }
     const rows = itemsOf(answer);
-    const counts = new Map<string, number>();
-    for (const i of rows) {
-      const key = "Version " + String(i.version) + ", " + words(i.state);
-      counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (rows.length === 0) {
+      mount(
+        instances,
+        emptyState(
+          "No instance runs.",
+          ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space)),
+        ),
+      );
+      return;
     }
-    const summary =
-      rows.length === 0
-        ? emptyState(
-            "No instance runs.",
-            ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space)),
-          )
-        : h("ul", null, ...Array.from(counts, ([label, n]) => h("li", null, String(n) + " × " + label)));
     mount(
-      body,
-      facts,
-      h("h2", null, "Instances"),
-      summary,
-      rows.length === 0
-        ? null
-        : table(
-            ["Instance", "Version", "State", "Slots in use", "Started", "Log"],
-            rows.map((i) => [
-              h("span", { title: i.id }, shortId(i.id)),
-              String(i.version),
-              stateMark(i.state),
-              String(i.slots_in_use) + " of " + String(i.slots),
-              when(i.started_at),
-              link(route("spaces", name, "logs", i.id), "Log", h("span", { class: "visually-hidden" }, " of instance " + shortId(i.id))),
-            ]),
+      instances,
+      h(
+        "ul",
+        null,
+        ...rows.map((i) =>
+          h(
+            "li",
+            { class: "li" },
+            h(
+              "div",
+              { class: "x" },
+              h("span", { class: "nm", title: i.id }, "Instance " + shortId(i.id)),
+              h("span", { class: "mt" }, "Version " + String(i.version) + " \u00b7 started " + when(i.started_at)),
+              slotBars(i.slots_in_use, i.slots),
+            ),
+            stateMark(i.state),
+            link(route("spaces", name, "logs", i.id), "Log", h("span", { class: "visually-hidden" }, " of instance " + shortId(i.id))),
           ),
-      podsTable(rows),
+        ),
+      ),
     );
+    mount(pods, podsTable(rows));
   } catch (e) {
     if (!stale(mine)) {
-      stopped(body, e, facts, h("h2", null, "Instances"));
+      mount(instances, ...failureParts(e));
     }
   }
 }
 
-// The pods of the instances on a Kubernetes backend, as the Hub last saw them
-// in a list of the cluster's pods: its name, phase, restarts, age and, where
-// the Hub gave one (it does for an administrator with a fresh sign-in only),
-// the node. A pod the Hub has not seen in a complete list for three of its
-// rounds is said to be as last seen. Words of the cluster are foreign text.
 function podsTable(rows: InstanceRow[]): Kid {
   const withPod = rows.filter((i) => i.pod !== undefined);
   if (withPod.length === 0) {

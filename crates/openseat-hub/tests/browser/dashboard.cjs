@@ -11,7 +11,7 @@
 //   title      the foreign text that space has as its title
 'use strict';
 
-const { run, watchConsole, endedByThePage, enter, spaceLink } = require('./common.cjs');
+const { run, watchConsole, endedByThePage, enter, spaceLink, openTab } = require('./common.cjs');
 
 const input = JSON.parse(process.env.OPENSEAT_BROWSER_TEST);
 
@@ -77,7 +77,7 @@ run([], async (browser, out, step) => {
   out.status_url = page.url();
   out.status_text = await page.evaluate(() => document.getElementById('view').innerText);
   for (const tab of ['Versions', 'Deployments', 'Logs']) {
-    await page.getByRole('link', { name: tab, exact: true }).click();
+    await openTab(page, tab);
     await page.getByRole('heading', { name: tab === 'Logs' ? 'Logs' : tab, level: 2 }).waitFor();
     await page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);
     out['tab_' + tab.toLowerCase()] = await page.evaluate(() => document.getElementById('tab').innerText);
@@ -85,16 +85,16 @@ run([], async (browser, out, step) => {
   }
   step('the tabs');
   // The interpreter's name is text: no element is made of its markup.
-  await page.getByRole('link', { name: 'Versions', exact: true }).click();
+  await openTab(page, 'Versions');
   await page.getByRole('cell', { name: '<b>3.13</b>' }).waitFor();
   out.version_bold_elements = await page.evaluate(() => document.querySelectorAll('#view b').length);
   // One deployment: its page follows the log.
-  await page.getByRole('link', { name: 'Deployments', exact: true }).click();
+  await openTab(page, 'Deployments');
   await page.getByRole('link', { name: 'Open', exact: true }).click();
   await page.getByText('The log has ended.').waitFor();
   out.deployment_page = await page.evaluate(() => document.getElementById('tab').innerText);
   step('the deployment page');
-  await page.getByRole('link', { name: 'Logs', exact: true }).click();
+  await openTab(page, 'Logs');
   await page.getByRole('heading', { name: 'Logs', level: 2 }).waitFor();
   await page.getByText('Following.').waitFor();
   step('the log is followed');
@@ -107,7 +107,7 @@ run([], async (browser, out, step) => {
 
   // The token is old: the next call renews it first.
   await page.evaluate(() => { endsAt = 0; });
-  await page.getByRole('link', { name: 'Status', exact: true }).click();
+  await openTab(page, 'Status');
   await page.getByRole('heading', { name: input.space }).waitFor();
   await page.getByRole('heading', { name: 'Instances' }).waitFor();
   await page.waitForFunction(() => document.querySelector('#tab [aria-busy]') === null);

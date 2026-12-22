@@ -135,4 +135,31 @@ function spaceLink(page, name) {
   return row.locator('a.nm-link');
 }
 
-module.exports = { spaceLink, browserName, run, watchConsole, cookies, endedByThePage, enter };
+// A part or a screen of a space, by the word on its link. A screen of the
+// second row is reached through its part.
+const PART_OF = {
+  Status: 'Overview', Versions: 'Deploys', Deployments: 'Deploys', Source: 'Deploys', Runs: 'Deploys', Schedule: 'Deploys',
+  Addresses: 'Access', Parameters: 'Settings', Secrets: 'Settings', Integrations: 'Settings', Mail: 'Settings', Notifications: 'Settings',
+};
+async function openTab(page, label) {
+  const parts = page.locator('nav[aria-label="Parts of the space"]');
+  const part = PART_OF[label];
+  if (part === undefined) {
+    await parts.getByRole('link', { name: label, exact: true }).click();
+    return;
+  }
+  const row = () => page.locator('nav.more:not([hidden])').getByRole('link', { name: label, exact: true });
+  if (!(await row().count())) {
+    await parts.getByRole('link', { name: part, exact: true }).click();
+    await parts.locator('a[aria-current]').filter({ hasText: part }).waitFor();
+  }
+  // A part that holds one screen has no second row: the part was the screen.
+  if (await row().count()) await row().click();
+}
+
+// The words of every link of the parts of a space, hidden rows included.
+function tabsOfSpace(page) {
+  return page.evaluate(() => Array.from(document.querySelectorAll('nav[aria-label="Parts of the space"] a, nav.more a')).map((a) => a.textContent));
+}
+
+module.exports = { openTab, tabsOfSpace, spaceLink, browserName, run, watchConsole, cookies, endedByThePage, enter };

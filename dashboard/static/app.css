@@ -130,6 +130,9 @@ details.deploy > .card p + p { margin-top: 8px; }
 .head h1 { overflow-wrap: anywhere; }
 
 /* The five parts of a space, and the second row of links of a part. */
+.quiet { padding: 4px 18px 18px; color: var(--os-app-mute); }
+.card .empty { border: 0; box-shadow: none; margin: 0; }
+.card .log { margin: 0 18px 18px; border-radius: 10px; max-height: 280px; }
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--os-app-line); margin-bottom: 22px; overflow-x: auto; }
 .tabs a { padding: 10px 13px; color: var(--os-app-mute); font-weight: 560; border-bottom: 2px solid transparent; white-space: nowrap; text-decoration: none; min-height: 24px; }
 .tabs a:hover { color: var(--os-app-ink); }
@@ -141,8 +144,8 @@ details.deploy > .card p + p { margin-top: 8px; }
 .g { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 18px; align-items: start; }
 .g > div { display: grid; gap: 18px; }
 .slots { display: flex; gap: 4px; margin-top: 6px; }
-.slots i { height: 7px; flex: 1; max-width: 34px; border-radius: 4px; background: var(--os-state-off-bg); }
-.slots i.f { background: var(--os-accent); }
+.slots span { height: 7px; flex: 1; max-width: 34px; border-radius: 4px; background: var(--os-state-off-bg); }
+.slots span.f { background: var(--os-accent); }
 .set { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 16px; }
 .set .card { padding: 18px; display: flex; gap: 13px; color: inherit; text-decoration: none; }
 .set svg { color: var(--os-accent); margin-top: 2px; }
@@ -189,6 +192,7 @@ summary { cursor: pointer; font-weight: 560; min-height: 24px; }
 .instance { margin: 12px 0; padding: 0 18px 4px; font-size: 14px; background: var(--os-app-card); border: 1px solid var(--os-app-line); border-radius: 12px; }
 .instance dl { padding: 12px 0; }
 .instance dd { text-align: left; }
+.li .mt { white-space: normal; }
 
 /* the log: dark in both schemes */
 .log {
@@ -225,5 +229,5 @@ summary { cursor: pointer; font-weight: 560; min-height: 24px; }
 }
 @media (max-width: 40rem) {
   dl { grid-template-columns: 1fr; }
-  .card dd { text-align: left; }
+  .card dl { grid-template-columns: max-content minmax(0, 1fr); }
 }
