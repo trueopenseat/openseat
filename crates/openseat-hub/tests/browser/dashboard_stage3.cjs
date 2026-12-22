@@ -69,7 +69,7 @@ run([], async (browser, out, step) => {
   await page.getByRole('cell', { name: 'nightly-two', exact: true }).waitFor();
   out.addresses_after = await text();
   step('an alias is added by a strong review');
-  await page.getByRole('button', { name: /^Take nightly-two off/ }).click();
+  await page.getByRole('button', { name: /^Take off the space: nightly-two/ }).click();
   await agree('alias_off_review', true);
   await page.getByText('Made from the name').waitFor();
   out.addresses_end = await text();

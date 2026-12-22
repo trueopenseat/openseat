@@ -65,7 +65,12 @@ async function runsTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
     mount(
       holder,
       rows.length === 0
-        ? h("p", null, "No run yet.")
+        ? emptyState(
+            "No run yet.",
+            ...(mayRun(space)
+              ? ["Start one here, or with ", command("openseat run"), "."]
+              : ["A collaborator or the owner can start one."]),
+          )
         : table(
             ["Started", "State", "How", "Version", "By", "Variant", "Ended", "Details", "Action"],
             rows.map((r) => [
@@ -95,7 +100,7 @@ async function runsTab(mine: number, body: HTMLElement, space: SpaceRow, name: s
       draw();
     } catch (e) {
       if (!stale(mine)) {
-        mount(holder, failed(e));
+        stopped(holder, e);
       }
     }
   };
@@ -130,7 +135,7 @@ function cancelButton(run: RunRow, message: HTMLElement, redraw: () => void): HT
           mount(message, "Cancel asked: the run is " + words(answer.state) + ".");
           redraw();
         } catch (e) {
-          mount(message, failureText(e));
+          mount(message, ...failureParts(e));
         }
       })();
     },
@@ -205,7 +210,7 @@ async function startRun(name: string, body: { params?: { [name: string]: string 
     const run = await send<RunRow>("/api/v1/spaces/" + encodeURIComponent(name) + "/runs", body);
     goToRoute(route("spaces", name, "runs", run.id));
   } catch (e) {
-    mount(message, failureText(e));
+    mount(message, ...failureParts(e));
   }
 }
 
@@ -216,7 +221,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
   const facts = h("div", null, h("p", { "aria-busy": "true" }, "Loading."));
   const message = h("p", { "aria-live": "polite" });
   const result = h("p", { "aria-live": "polite" }, "Following the log.");
-  const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Run log" });
+  const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Run log" });
   mount(body, back, h("h2", null, "Run"), facts, message, h("h3", null, "Log"), result, log);
   const draw = (run: RunRow): void => {
     const rows: Kid[] = [
@@ -279,7 +284,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
                     mount(message, "Cancel asked: the run is " + words(answer.state) + ".");
                     draw(answer);
                   } catch (e) {
-                    mount(message, failureText(e));
+                    mount(message, ...failureParts(e));
                   }
                 })();
               },
@@ -296,7 +301,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
       }
     } catch (e) {
       if (!stale(mine)) {
-        mount(facts, failed(e));
+        stopped(facts, e);
       }
     }
   };
@@ -328,7 +333,7 @@ async function runTab(mine: number, body: HTMLElement, space: SpaceRow, name: st
     }
   } catch (e) {
     if (!controller.signal.aborted) {
-      mount(result, failureText(e));
+      mount(result, ...failureParts(e));
     }
   }
 }

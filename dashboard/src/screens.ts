@@ -29,6 +29,9 @@ interface InstanceRow {
   slots_in_use: number;
   slots: number;
   started_at: string;
+  // Whether the instance runs the space's current settings (absent: the Hub
+  // does not say).
+  spec_current?: boolean;
   pod?: { name: string; phase?: string; restarts?: number; created_at: string; seen_at: string; stale?: boolean; node?: string };
 }
 
@@ -81,27 +84,105 @@ function root(): HTMLElement {
   return el;
 }
 
+// The tab's title is the name of the product's application, behind what the
+// screen is. Every part is foreign text or may be: it is cut and made visible.
+const APPLICATION = "OpenSeat dashboard";
+
+function setTitle(...parts: string[]): void {
+  document.title = [...parts.map((part) => visible(cut(part, 80))), APPLICATION].join(" \u00b7 ");
+}
+
+// The parts of a screen's title, from its address.
+function titleOf(parts: string[]): string[] {
+  const [first, name, tab] = parts;
+  if (first === "admin") {
+    const known = ADMIN_PARTS.find(([key]) => key === (name ?? "users"));
+    return [known === undefined ? "Users" : known[1], "Administration"];
+  }
+  if (first === "spaces" && name !== undefined) {
+    const label = TABS.find(([key]) => key === (tab ?? "status"));
+    // A part the space does not show is the status (see `spaceScreen`).
+    return [label === undefined ? "Status" : label[1], name];
+  }
+  return ["Spaces"];
+}
+
+// The code of a refusal: a link to its entry in the documentation when it has
+// the form of a code, otherwise the text, made visible and cut.
+function codeLink(code: string): Kid {
+  if (CODE_FORM.test(code)) {
+    return link(TROUBLESHOOTING + codeAnchor(code), code);
+  }
+  return visible(cut(code, 60));
+}
+
+// A refusal of the Hub in words: its message, its code in brackets, and what
+// to do about it.
+// What to do to have a version: the one line that every list of a space with
+// nothing deployed gives.
+// Only a person who may deploy to the space is told how; the others read the
+// reason alone.
+function deployLine(): Kid[] {
+  return ["Deploy one with ", command("openseat deploy"), " from the project's folder."];
+}
+
+function deployLineFor(space: SpaceRow): Kid[] {
+  return mayRun(space) ? deployLine() : [];
+}
+
+function mayPublish(): boolean {
+  return signedInRole === "publisher" || signedInRole === "admin";
+}
+
+function failureParts(e: unknown): Kid[] {
+  const f = e as Partial<ApiFailure>;
+  if (typeof f.status === "number" && typeof f.message === "string") {
+    const code = typeof f.code === "string" ? f.code : "";
+    const hint = hintFor(f.status, code);
+    return [
+      visible(cut(f.message, 400)),
+      code === "" ? null : " (",
+      code === "" ? null : codeLink(code),
+      code === "" ? null : ")",
+      hint === null ? null : " " + hint,
+    ];
+  }
+  return ["Something went wrong."];
+}
+
+// The same words as plain text, for the assertive region and the sign-in
+// problems.
 function failureText(e: unknown): string {
   const f = e as Partial<ApiFailure>;
-  // Two refusals of the dashboard's token that are no fault of the request.
-  // An administrator's read needs a sign-in within the last 15 minutes: the
-  // Hub's page that asks again sends the browser back to this screen.
-  if (f.code === "auth.fresh_signin_required") {
-    return "This needs a sign-in within the last 15 minutes. Sign in again, and you come back to this screen.";
-  }
-  if (f.code === "auth.review_required") {
-    return "This change needs a review, which this screen does not make.";
-  }
   if (typeof f.status === "number" && typeof f.message === "string") {
-    const code = f.code ? " (" + visible(cut(f.code, 60)) + ")" : "";
-    return visible(cut(f.message, 400)) + code;
+    const code = typeof f.code === "string" ? f.code : "";
+    const hint = hintFor(f.status, code);
+    return (
+      visible(cut(f.message, 400)) +
+      (code === "" ? "" : " (" + visible(cut(code, 60)) + ")") +
+      (hint === null ? "" : " " + hint)
+    );
   }
   return "Something went wrong.";
 }
 
+// A screen that could not be drawn: the words in its place, for everyone who
+// sees the page, and once more in the page's assertive region, so that a
+// screen reader says them without being asked. The visible copy has no role,
+// so nothing is said twice. `before` is what the place shows ahead of them.
+function stopped(place: Element, e: unknown, ...before: Kid[]): void {
+  mount(place, ...before, failed(e));
+  // Several parts of one screen can fail: each adds its words. `show()` empties
+  // the region at the next screen.
+  const alert = document.getElementById("alert");
+  if (alert !== null) {
+    add(alert, h("p", null, failureText(e)));
+  }
+}
+
 function failed(e: unknown): HTMLElement {
   const again = (e as Partial<ApiFailure>).code === "auth.fresh_signin_required" ? [" ", freshSignInButton()] : [];
-  return h("p", { role: "alert", class: "problem" }, failureText(e), ...again);
+  return h("p", { class: "problem" }, ...failureParts(e), ...again);
 }
 
 function table(head: string[], rows: Kid[][]): HTMLElement {
@@ -131,7 +212,12 @@ async function listScreen(mine: number): Promise<void> {
   const more = h("button", { type: "button", hidden: true }, "Load more");
   const holder = h("div", null);
   const draw = (): void => {
-    const body = rows.length === 0 ? h("p", null, "You have no spaces.") : spacesTable(rows);
+    const body =
+      rows.length === 0
+        ? mayPublish()
+          ? emptyState("You have no spaces.", ...deployLine())
+          : emptyState("You have no spaces.", "Ask the owner of a space to give you access.")
+        : spacesTable(rows);
     mount(holder, body);
     more.hidden = next === null;
   };
@@ -152,7 +238,7 @@ async function listScreen(mine: number): Promise<void> {
       draw();
     } catch (e) {
       if (!stale(mine)) {
-        mount(holder, failed(e));
+        stopped(holder, e);
       }
     }
   };
@@ -256,7 +342,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
     space.my_role = await roleIn(space);
   } catch (e) {
     if (!stale(mine)) {
-      mount(view, link(route(), "All spaces"), failed(e));
+      stopped(view, e, link(route(), "All spaces"));
     }
     return;
   }
@@ -270,6 +356,9 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
     tab = "status";
     id = null;
   }
+  // The title names the part that is shown, which may not be the one asked for.
+  const shownTab = TABS.find(([key]) => key === tab);
+  setTitle(shownTab === undefined ? "Status" : shownTab[1], name);
   const tabs = h(
     "nav",
     { "aria-label": "Parts of the space" },
@@ -294,8 +383,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
       null,
       stateMark(space.state),
       " ",
-      spaceStateWords(space.state),
-      " ",
+      ...(spaceStateWords(space.state) === "" ? [] : [spaceStateWords(space.state), " "]),
       addressLink(space.url),
     ),
     tabs,
@@ -319,7 +407,7 @@ async function spaceScreen(mine: number, name: string, tab: string, id: string |
       break;
     case "deployments":
       if (id === null) {
-        await deploymentsTab(mine, body, name);
+        await deploymentsTab(mine, body, space, name);
       } else {
         await deploymentTab(mine, body, name, id);
       }
@@ -374,6 +462,11 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     h("dt", null, "Last changed"),
     h("dd", null, when(space.updated_at)),
   );
+  if (!mayRun(space)) {
+    // The Hub shows the instances to a collaborator or the owner only.
+    mount(body, facts, h("h2", null, "Instances"), h("p", null, "Only a collaborator or the owner of the space sees its instances."));
+    return;
+  }
   mount(body, facts, h("h2", null, "Instances"), h("p", { "aria-busy": "true" }, "Loading."));
   try {
     const answer = await call<Page<InstanceRow> | InstanceRow[]>(
@@ -390,7 +483,10 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     }
     const summary =
       rows.length === 0
-        ? h("p", null, "No instance runs.")
+        ? emptyState(
+            "No instance runs.",
+            ...(space.active_version !== null ? ["One starts on the next request."] : deployLineFor(space)),
+          )
         : h("ul", null, ...Array.from(counts, ([label, n]) => h("li", null, String(n) + " × " + label)));
     mount(
       body,
@@ -414,7 +510,7 @@ async function statusTab(mine: number, body: HTMLElement, space: SpaceRow, name:
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(body, facts, h("h2", null, "Instances"), failed(e));
+      stopped(body, e, facts, h("h2", null, "Instances"));
     }
   }
 }
@@ -476,7 +572,7 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
       body,
       h("h2", null, "Versions"),
       rows.length === 0
-        ? h("p", null, "No version yet.")
+        ? emptyState("No version yet.", ...deployLineFor(space))
         : table(
             ["Number", "Serving", "Made", "How", "Source", "Interpreter", "Action"],
             rows.map((v) => [
@@ -487,7 +583,7 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
               v.source ? bdi(sourceText(v.source)) : "",
               v.interpreter_version === null ? "" : bdi(v.interpreter_version),
               change && !v.active && !v.not_understood
-                ? on(h("button", { type: "button", "aria-label": "Review rolling back to version " + String(v.number) }, "Roll back"), {
+                ? on(h("button", { type: "button", "aria-label": "Roll back to version " + String(v.number) }, "Roll back"), {
                     click: () => {
                       const rollback: { kind: string; version: number; keep_settings?: boolean } = { kind: "rollback", version: v.number };
                       if ((keep as HTMLInputElement).checked) {
@@ -511,7 +607,7 @@ async function versionsTab(mine: number, body: HTMLElement, space: SpaceRow, nam
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(body, h("h2", null, "Versions"), failed(e));
+      stopped(body, e, h("h2", null, "Versions"));
     }
   }
 }
@@ -521,7 +617,7 @@ function sourceText(source: { repository?: string; ref?: string; commit?: string
   return [source.repository, source.ref, commit].filter((p) => p).join(" ");
 }
 
-async function deploymentsTab(mine: number, body: HTMLElement, name: string): Promise<void> {
+async function deploymentsTab(mine: number, body: HTMLElement, space: SpaceRow, name: string): Promise<void> {
   mount(body, h("h2", null, "Deployments"), h("p", { "aria-busy": "true" }, "Loading."));
   try {
     const answer = await call<Page<DeploymentRow> | DeploymentRow[]>(
@@ -535,7 +631,7 @@ async function deploymentsTab(mine: number, body: HTMLElement, name: string): Pr
       body,
       h("h2", null, "Deployments"),
       rows.length === 0
-        ? h("p", null, "No deployment yet.")
+        ? emptyState("No deployment yet.", ...deployLineFor(space))
         : table(
             ["Started", "State", "Phase", "Version", "By", "Ended", "Log"],
             rows.map((d) => [
@@ -551,7 +647,7 @@ async function deploymentsTab(mine: number, body: HTMLElement, name: string): Pr
     );
   } catch (e) {
     if (!stale(mine)) {
-      mount(body, h("h2", null, "Deployments"), failed(e));
+      stopped(body, e, h("h2", null, "Deployments"));
     }
   }
 }
@@ -563,7 +659,7 @@ async function deploymentTab(mine: number, body: HTMLElement, name: string, id: 
   }
   const back = link(route("spaces", name, "deployments"), "All deployments");
   const phases = h("ol", { class: "phases" });
-  const log = h("pre", { class: "log", tabindex: "0", "aria-label": "Deployment log" });
+  const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": "Deployment log" });
   const result = h("p", { "aria-live": "polite" }, "Following the log.");
   mount(body, back, h("h2", null, "Deployment"), result, h("h3", null, "Phases"), phases, h("h3", null, "Log"), log);
   const controller = new AbortController();
@@ -595,7 +691,7 @@ async function deploymentTab(mine: number, body: HTMLElement, name: string, id: 
     }
   } catch (e) {
     if (!controller.signal.aborted) {
-      mount(result, failureText(e));
+      mount(result, ...failureParts(e));
     }
   }
 }
@@ -606,16 +702,25 @@ async function deploymentTab(mine: number, body: HTMLElement, name: string, id: 
 // from the whole log, except when the filter changes. `empty`, if given, is
 // shown while no line is.
 interface LogView {
-  push(line: string): void;
-  filter(needle: string): void;
+  push(line: string, stream?: string): void;
+  filter(needle: string, hidden?: readonly string[]): void;
+}
+
+// A line is kept with the stream it came from. It shows when it holds the
+// needle and its stream is not one of the hidden ones.
+interface KeptLine {
+  text: string;
+  stream: string;
 }
 
 function logView(pre: HTMLElement, cap: number, empty: HTMLElement | null): LogView {
-  const lines: string[] = [];
-  let waiting: string[] = [];
+  const lines: KeptLine[] = [];
+  let waiting: KeptLine[] = [];
   let scheduled = false;
   let needle = "";
-  const matches = (line: string): boolean => needle === "" || line.includes(needle);
+  let hidden: readonly string[] = [];
+  const matches = (line: KeptLine): boolean =>
+    (needle === "" || line.text.includes(needle)) && !hidden.includes(line.stream);
   const showEmpty = (): void => {
     if (empty !== null) {
       empty.hidden = pre.childNodes.length > 0;
@@ -627,7 +732,7 @@ function logView(pre: HTMLElement, cap: number, empty: HTMLElement | null): LogV
     waiting = [];
     for (const line of batch) {
       if (matches(line)) {
-        add(pre, line + "\n");
+        add(pre, line.text + "\n");
       }
     }
     while (pre.childNodes.length > cap && pre.firstChild !== null) {
@@ -637,12 +742,13 @@ function logView(pre: HTMLElement, cap: number, empty: HTMLElement | null): LogV
   };
   showEmpty();
   return {
-    push(line: string): void {
-      lines.push(line);
+    push(line: string, stream = ""): void {
+      const kept = { text: line, stream };
+      lines.push(kept);
       if (lines.length > cap) {
         lines.shift();
       }
-      waiting.push(line);
+      waiting.push(kept);
       if (waiting.length > cap) {
         waiting.splice(0, waiting.length - cap);
       }
@@ -651,10 +757,11 @@ function logView(pre: HTMLElement, cap: number, empty: HTMLElement | null): LogV
         window.requestAnimationFrame(flush);
       }
     },
-    filter(text: string): void {
+    filter(text: string, away: readonly string[] = []): void {
       needle = text;
+      hidden = away;
       waiting = [];
-      mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line + "\n"));
+      mount(pre, ...lines.filter(matches).slice(-cap).map((line) => line.text + "\n"));
       showEmpty();
     },
   };
@@ -670,6 +777,36 @@ function lineText(text: string): string {
 // processes of a space apart. The full id is kept in a `title`.
 function shortId(id: string): string {
   return visible(id.slice(0, 8));
+}
+
+// What one instance is, at the moment the screen opened: a picture, not
+// refreshed.
+function instanceHeader(i: InstanceRow): HTMLElement {
+  const rows: Kid[] = [
+    h("dt", null, "Instance"),
+    h("dd", null, bdi(i.id)),
+    h("dt", null, "Version"),
+    h("dd", null, String(i.version)),
+    h("dt", null, "State"),
+    h("dd", null, stateMark(i.state)),
+    h("dt", null, "Slots in use"),
+    h("dd", null, String(i.slots_in_use) + " of " + String(i.slots)),
+    h("dt", null, "Started"),
+    h("dd", null, when(i.started_at)),
+  ];
+  if (typeof i.spec_current === "boolean") {
+    rows.push(
+      h("dt", null, "Settings"),
+      h("dd", null, i.spec_current ? "Runs the current settings" : "Runs older settings; it is replaced when it ends"),
+    );
+  }
+  if (i.pod !== undefined) {
+    rows.push(h("dt", null, "Pod"), h("dd", null, bdi(visible(cut(i.pod.name, 120)))));
+    if (i.pod.node !== undefined) {
+      rows.push(h("dt", null, "Node"), h("dd", null, bdi(visible(cut(i.pod.node, 120)))));
+    }
+  }
+  return h("section", { "aria-label": "Instance " + shortId(i.id), class: "instance" }, h("dl", null, ...rows));
 }
 
 // The instances of a space, for the chooser; `null` if they cannot be read.
@@ -690,16 +827,34 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
   if (stale(mine)) {
     return;
   }
-  const log = h("pre", { class: "log", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
+  const log = h("pre", { class: "log", role: "region", tabindex: "0", "aria-label": instance === null ? "Log of all instances" : "Log of instance " + shortId(instance) });
   const note = h("p", { "aria-live": "polite" }, "Connecting.");
   const search = h("input", { type: "text", id: "search", placeholder: "Text to find", "aria-label": "Find in the loaded lines" });
-  const empty = h("p", null, "Nothing to show.");
+  const empty = emptyState("Nothing to show.", "Lines appear here when an instance writes them.");
   const lines = logView(log, MAX_LINES, empty);
-  on(search, {
-    input: () => {
-      lines.filter((search as HTMLInputElement).value);
-    },
-  });
+  // The lines of the Hub's own stream always show; the two of the instance can
+  // be put away. The search and the boxes act together on the lines loaded.
+  const box = (id: string, label: string): [HTMLInputElement, HTMLElement] => {
+    const input = h("input", { type: "checkbox", id }) as HTMLInputElement;
+    input.checked = true;
+    return [input, h("label", null, input, " " + label)];
+  };
+  const [outBox, outLabel] = box("stream-stdout", "Standard output");
+  const [errBox, errLabel] = box("stream-stderr", "Standard error");
+  const refilter = (): void => {
+    const away: string[] = [];
+    if (!outBox.checked) {
+      away.push("stdout");
+    }
+    if (!errBox.checked) {
+      away.push("stderr");
+    }
+    lines.filter((search as HTMLInputElement).value, away);
+  };
+  on(search, { input: refilter });
+  on(outBox, { click: refilter });
+  on(errBox, { click: refilter });
+  const streams = h("div", { role: "group", "aria-label": "Streams to show" }, outLabel, " ", errLabel);
   const controller = new AbortController();
   stopCurrent = () => controller.abort();
   const stop = on(h("button", { type: "button" }, "Stop following"), {
@@ -722,18 +877,27 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
     { "aria-label": "Instance to read the log of" },
     h("ul", null, choice(null, "All instances"), ...options),
   );
+  const shown = instance === null ? undefined : (rows ?? []).find((i) => i.id === instance);
+  const header = shown === undefined ? null : instanceHeader(shown);
   mount(
     body,
     h("h2", null, "Logs"),
     chooser,
+    header,
     h("p", null, h("label", null, "Find in the lines loaded ", search), " ", stop),
+    streams,
     note,
     empty,
     log,
   );
   const run = async (): Promise<void> => {
     try {
-      mount(note, "Following. The newest " + String(MAX_LINES) + " lines are kept.");
+      mount(
+        note,
+        instance === null
+          ? "Following. The newest " + String(MAX_LINES) + " lines are kept."
+          : "Following the log of instance " + shortId(instance) + ". The newest " + String(MAX_LINES) + " lines are kept.",
+      );
       const wanted = instance === null ? "" : "&instance=" + encodeURIComponent(instance);
       await follow(
         "/api/v1/spaces/" + encodeURIComponent(name) + "/logs?follow=true&limit=200" + wanted,
@@ -749,7 +913,7 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
             return;
           }
           const prefix = instance === null ? shortId(String(data.instance)) + " " : "";
-          lines.push(prefix + when(data.at) + " " + words(data.stream) + " " + lineText(data.text));
+          lines.push(prefix + when(data.at) + " " + words(data.stream) + " " + lineText(data.text), data.stream);
         },
       );
       if (instance === null) {
@@ -763,7 +927,7 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
       if (controller.signal.aborted) {
         mount(note, "Stopped following.");
       } else {
-        mount(note, failureText(e), " ", link(route("spaces", name, "logs"), "All instances"));
+        mount(note, ...failureParts(e), " ", link(route("spaces", name, "logs"), "All instances"));
       }
     }
   };
@@ -773,6 +937,7 @@ async function logsTab(mine: number, body: HTMLElement, name: string, instance: 
 // ---- the route -------------------------------------------------------------
 
 function notFound(): void {
+  setTitle("Not found");
   mount(root(), h("h1", null, "Not found"), h("p", null, "There is no such screen. "), link(route(), "All spaces"));
 }
 
@@ -784,17 +949,24 @@ async function show(): Promise<void> {
   if (note !== null) {
     mount(note);
   }
+  const alert = document.getElementById("alert");
+  if (alert !== null) {
+    mount(alert);
+  }
   if (stopCurrent !== null) {
     stopCurrent();
     stopCurrent = null;
   }
   const parts = routeParts();
-  if (parts === null) {
+  // An address the dashboard has no screen for is no screen. The first part
+  // is empty (the list), `spaces` or `admin`.
+  if (parts === null || (parts[0] !== undefined && !["", "spaces", "admin"].includes(parts[0]))) {
     notFound();
     focusHeading();
     return;
   }
   const [first, name, tab, id] = parts;
+  setTitle(...titleOf(parts));
   if (first === "admin") {
     await adminScreen(mine, name ?? "users");
   } else if (first === "spaces" && name !== undefined) {

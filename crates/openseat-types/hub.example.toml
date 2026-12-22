@@ -118,12 +118,16 @@ reserved_labels = ["www", "mail", "login", "auth", "sso", "api", "admin", "hub"]
 
 [dashboard]
 # The dashboard is a web application the Hub serves on a host name of its
-# own: beside the Hub's host, never the Hub's host and never the content
-# domain or a name under it. Its certificate is the Hub's (server.tls_cert),
-# which must cover the name. Off unless enabled is true and host is set.
-# See docs/configuration.md.
-enabled = false
-# host = "dashboard.example.com"
+# own, with the Hub's certificate (server.tls_cert), which must cover that
+# host name. This file is written for a new installation, so the dashboard
+# is on. Change the host together with server.hub_host: it needs a DNS record
+# of its own, and it must be in the certificate named in server.tls_cert. For
+# a Hub without the dashboard, set the key enabled to false. The host must
+# not be the Hub's host or the content domain or a host under it. A
+# configuration with no [dashboard] table keeps the dashboard off. See
+# docs/configuration.md.
+enabled = true
+host = "dashboard.hub.example.com"
 
 [isolation]
 # User ids the helper may give to spaces and builds: first and last.

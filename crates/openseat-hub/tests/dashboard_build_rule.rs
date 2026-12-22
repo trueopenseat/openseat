@@ -794,8 +794,297 @@ fn the_first_screen_fits_the_size_the_design_gives_it() {
     // compression, are the stricter count and are far below it.
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dashboard");
     let mut total = 0;
-    for name in ["app.js", "app.css", "index.html"] {
+    for name in ["app.js", "app.css", "tokens.css", "index.html"] {
         total += std::fs::metadata(dir.join(name)).unwrap().len();
     }
     assert!(total < 200 * 1024, "{total} bytes");
+}
+
+/// The theme's record, `dashboard/static/theme.toml`.
+fn theme_record() -> toml::Value {
+    let text = std::fs::read_to_string(dashboard_dir().join("static/theme.toml"))
+        .expect("dashboard/static/theme.toml");
+    toml::Value::Table(text.parse::<toml::Table>().expect("theme.toml is TOML"))
+}
+
+#[test]
+fn the_themes_tokens_are_the_release_the_record_names() {
+    use sha2::{Digest, Sha256};
+    let record = theme_record();
+    assert_eq!(record["name"].as_str(), Some("site-theme"));
+    let version = record["version"].as_str().expect("version");
+    let numbers: Vec<&str> = version.split('.').collect();
+    assert_eq!(numbers.len(), 3, "{version}");
+    assert!(
+        numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        "{version}"
+    );
+    let commit = record["commit"].as_str().expect("commit");
+    assert!(
+        commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{commit}"
+    );
+    let want = record["sha256"]["tokens.css"].as_str().expect("sha256");
+    assert!(
+        want.len() == 64 && want.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{want}"
+    );
+    let source = std::fs::read(dashboard_dir().join("static/tokens.css")).unwrap();
+    let hex = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    assert_eq!(hex(&source), want, "tokens.css is not the recorded release");
+    let served =
+        std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dashboard/tokens.css"))
+            .expect("the Hub's copy of tokens.css");
+    assert_eq!(source, served, "the Hub's copy differs: run the build");
+}
+
+#[test]
+fn the_style_sheet_takes_every_colour_from_the_theme() {
+    let css = std::fs::read_to_string(dashboard_dir().join("static/app.css")).unwrap();
+    let tokens = std::fs::read_to_string(dashboard_dir().join("static/tokens.css")).unwrap();
+    let bytes = css.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'#' {
+            let run = bytes[i + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .count();
+            assert!(
+                !(run == 3 || run == 6),
+                "a colour of its own at byte {i}: {}",
+                &css[i..i + 1 + run]
+            );
+        }
+    }
+    assert!(!css.contains("rgb("), "app.css holds rgb(");
+    assert!(
+        !css.replace("var(--", "").contains("--"),
+        "app.css declares a custom property"
+    );
+    let mut rest = css.as_str();
+    let mut used = 0;
+    while let Some(at) = rest.find("var(--") {
+        let name: String = rest[at + 4..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        assert!(
+            tokens.contains(&format!("{name}:")),
+            "{name} is not declared in tokens.css"
+        );
+        used += 1;
+        rest = &rest[at + 6..];
+    }
+    assert!(used > 20, "{used}");
+}
+
+/// The site's address as the README gives it, and the entry of a code in
+/// the page of the documentation that explains the codes.
+#[test]
+fn a_codes_link_is_its_entry_in_the_troubleshooting_page() {
+    use openseat_types::error::ErrorCode;
+    let readme =
+        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../README.md"))
+            .unwrap();
+    let site = readme
+        .split("The documentation website is at <")
+        .nth(1)
+        .and_then(|rest| rest.split('>').next())
+        .expect("the README gives the site's address");
+    assert!(
+        site.starts_with("https://") && site.ends_with('/'),
+        "{site}"
+    );
+    let text = std::fs::read_to_string(dashboard_dir().join("src/text.ts")).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("const TROUBLESHOOTING = \""))
+        .expect("text.ts has TROUBLESHOOTING");
+    let address = line.split('"').nth(1).unwrap();
+    assert_eq!(address, format!("{site}dev/reference/troubleshooting/#"));
+
+    let page = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/troubleshooting.md"),
+    )
+    .unwrap();
+    let form = |code: &str| {
+        let part = |p: &str| {
+            (1..=40).contains(&p.len())
+                && p.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        matches!(code.split_once('.'), Some((a, b)) if part(a) && part(b))
+    };
+    for code in ErrorCode::ALL {
+        let code = code.as_str();
+        assert!(form(code), "{code} does not have the form of a code");
+        // GitHub's and the site's anchor of the heading is the code without
+        // its dot.
+        assert!(
+            page.contains(&format!("### `{code}`\n")),
+            "docs/troubleshooting.md has no entry for {code}"
+        );
+        assert!(!code.replace('.', "").contains('.'));
+    }
+    // Every code a hint is for is a code of the Hub.
+    let start = text.find("function hintFor(").expect("hintFor");
+    let body = &text[start..];
+    let body = &body[..body.find("\n}\n").expect("hintFor ends")];
+    let mut named = 0;
+    for part in body.split('"').skip(1).step_by(2) {
+        if form(part) {
+            named += 1;
+            assert!(
+                ErrorCode::ALL.iter().any(|c| c.as_str() == part),
+                "hintFor names {part}, which is no code"
+            );
+        }
+    }
+    assert!(named >= 3, "{named}");
+}
+
+/// Whether docs/cli.md writes the command as a command: in a fenced block (a
+/// line that starts with it), in a heading, or in inline code. A word of
+/// ordinary text does not count.
+fn in_the_reference(cli: &str, command: &str) -> bool {
+    let ends = |rest: &str| {
+        rest.chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '-'))
+    };
+    let mut fenced = false;
+    for line in cli.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            if line.trim_start().strip_prefix(command).is_some_and(ends) {
+                return true;
+            }
+        } else if line.starts_with('#') {
+            if line.contains(&format!("`{command}")) {
+                return true;
+            }
+        } else {
+            // In inline code, with or without the program's name (a table of
+            // commands leaves it out).
+            let bare = command.strip_prefix("openseat ").unwrap_or(command);
+            for name in [command, bare] {
+                if line.contains(&format!("`{name}`")) || line.contains(&format!("`{name} ")) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Every command the dashboard names is a literal argument of `command(`, and
+/// the command reference knows it.
+#[test]
+fn every_command_the_dashboard_names_is_in_the_command_reference() {
+    let cli = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md"),
+    )
+    .unwrap();
+    let mut found = 0;
+    for (name, text) in sources() {
+        let tokens = lex(&text);
+        for (i, window) in tokens.windows(3).enumerate() {
+            let [call, open, arg] = window else { continue };
+            if call.kind != Kind::Ident || call.text != "command" || open.text != "(" {
+                continue;
+            }
+            // The definition in dom.ts has a name where a call has a literal.
+            if arg.kind != Kind::Str {
+                assert!(name == "dom.ts", "{name}: command( takes a literal");
+                continue;
+            }
+            let next = tokens.get(i + 3).map(|t| t.text.as_str());
+            assert_eq!(next, Some(")"), "{name}: command( takes one literal");
+            let literal = arg.text.trim_matches('"');
+            found += 1;
+            if literal.starts_with("openseat ") {
+                assert!(
+                    in_the_reference(&cli, literal),
+                    "{name}: `{literal}` is not written as a command in docs/cli.md"
+                );
+            } else {
+                assert!(literal.starts_with('['), "{name}: {literal}");
+            }
+        }
+    }
+    assert!(found >= 12, "{found} commands");
+}
+
+/// The first sentences of the empty lists, which the browser scripts wait for.
+const EMPTY_SENTENCES: &[&str] = &[
+    "You have no spaces.",
+    "No instance runs.",
+    "No version yet.",
+    "No deployment yet.",
+    "Nothing to show.",
+    "No run yet.",
+    "No schedule is set.",
+    "The active version declares no parameters.",
+    "This space has no variants.",
+    "The space has no address.",
+    "No rule gives a user or a group a role.",
+    "No integration is attached to the space.",
+    "The space has no Git source.",
+    "The space has no notification. When a run or a deployment of it ends, nobody is told.",
+    "No variable is set for the launch command.",
+    "The space has no secret.",
+    "There are no users.",
+    "There are no groups.",
+    "There are no integrations.",
+    "There are no backends.",
+    "There are no images.",
+    "There are no content types.",
+    "There are no nodes.",
+    "There are no events in this window.",
+];
+
+#[test]
+fn an_empty_list_is_drawn_by_the_constructor() {
+    let mut given: BTreeSet<String> = BTreeSet::new();
+    for (name, text) in sources() {
+        let tokens = lex(&text);
+        for w in tokens.windows(7) {
+            let literal = |t: &Tok| t.text.trim_matches('"').to_owned();
+            // `h("p", null, "<sentence>"`: a paragraph that is a sentence of a list.
+            if w[0].text == "h"
+                && w[1].text == "("
+                && w[2].text == "\"p\""
+                && w[3].text == ","
+                && w[4].text == "null"
+                && w[5].text == ","
+                && w[6].kind == Kind::Str
+            {
+                let sentence = literal(&w[6]);
+                assert!(
+                    name == "dom.ts" || !EMPTY_SENTENCES.contains(&sentence.as_str()),
+                    "{name}: `{sentence}` is a paragraph of its own: use emptyState"
+                );
+            }
+            if w[0].text == "emptyState" && w[1].text == "(" && w[2].kind == Kind::Str {
+                given.insert(literal(&w[2]));
+            }
+        }
+    }
+    // Each sentence is the first argument of one call of the constructor.
+    for sentence in EMPTY_SENTENCES {
+        assert!(
+            given.contains(*sentence),
+            "{sentence} is not given to emptyState"
+        );
+    }
 }

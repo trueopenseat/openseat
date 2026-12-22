@@ -6381,7 +6381,15 @@ path = "/usr/bin/python3.12"
     #[test]
     fn the_shipped_example_parses_to_the_documented_defaults() {
         let config = HubConfig::parse(EXAMPLE).unwrap();
-        assert_eq!(config, expected_defaults());
+        // The file written for a new installation turns the dashboard on (FE-37);
+        // a configuration with no `[dashboard]` table keeps it off.
+        let mut want = expected_defaults();
+        want.dashboard.enabled = true;
+        want.dashboard.host = Some("dashboard.hub.example.com".into());
+        assert_eq!(config, want);
+        // And a file with no `[dashboard]` table keeps it off.
+        let bare = HubConfig::parse(MINIMAL).unwrap();
+        assert!(bare.dashboard.is_default() && bare.dashboard.served_host().is_none());
 
         // The defaults, spelled out once against the table of the
         // specification.

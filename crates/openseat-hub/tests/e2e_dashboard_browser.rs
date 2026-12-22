@@ -33,6 +33,51 @@ const ON: &str = "[dashboard]\nenabled = true\nhost = \"dash.localhost\"\n";
 /// character that turns the text round.
 const TITLE: &str = "<img src=x onerror=\"window.__pwned=1\"><script>window.__pwned=2</script>\u{1b}[31m red \u{202e}gnp";
 
+/// What the browser objected to, sorted: the script keeps only what a test
+/// provoked on purpose, and each test names it.
+fn complaints(seen: &serde_json::Value) -> Vec<String> {
+    let mut all: Vec<String> = seen["console_errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap().to_owned())
+        .collect();
+    all.sort();
+    all
+}
+
+/// What the console of this run may hold, given what the test provoked.
+/// Chromium puts a refused request on its console, so its list is exact. The
+/// others print no such line (and word a blocked script in their own way), so
+/// they must only show nothing that was not provoked: no page error, and no
+/// other complaint.
+fn complaints_are(seen: &serde_json::Value, mut expected: Vec<String>) {
+    expected.sort();
+    let got = complaints(seen);
+    if reports_refusals(seen) {
+        assert_eq!(got, expected, "{seen}");
+    } else {
+        // A script the test blocked is worded per browser: net::ERR_FAILED
+        // is Chromium's.
+        let blocked = expected.iter().any(|e| e.contains("net::ERR_"));
+        assert!(
+            got.iter().all(|e| {
+                expected.contains(e)
+                    || e.starts_with("failed: /assets/app.js ")
+                    || (blocked
+                        && e.starts_with("Failed to load resource: ")
+                        && !e.contains("status of"))
+            }),
+            "{seen}"
+        );
+    }
+}
+
+/// The browser's words for a refusal of the Hub that a screen asked for.
+fn refused(status: &str) -> String {
+    format!("Failed to load resource: the server responded with a status of {status}")
+}
+
 #[test]
 fn the_dashboard_signs_in_by_the_exchange_and_shows_a_space_with_foreign_text_as_text() {
     if skipped() {
@@ -552,9 +597,8 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     assert_eq!(seen["final_storage"], "{}", "{seen}");
     // The only things the browser objected to are the Hub's refusals that
     // the screens asked for and showed, by status: a schedule not set (2
-    // x 404), a schedule that is not valid (1 x 400), and the reads of a
-    // space the person sees only through its visibility, which the Hub
-    // refuses (4 x 403: no role, no run list, no schedule, no parameters).
+    // x 404) and a schedule that is not valid (1 x 400). A space the person
+    // sees only through its visibility asks for nothing the Hub would refuse.
     let mut errors: Vec<String> = seen["console_errors"]
         .as_array()
         .unwrap()
@@ -567,11 +611,9 @@ fn the_dashboard_shows_runs_a_schedule_parameters_and_variants_and_changes_a_sch
     };
     let mut expected = vec![
         refused("400 (Bad Request)"),
-        // The space seen only through its visibility: its Status tab asks for
-        // the instances, which the Hub shows to collaborators only (DB-36
-        // leaves that read alone); its Schedule and Parameters tabs are not
-        // shown, so they ask nothing.
-        refused("403 (Forbidden)"),
+        // The space seen only through its visibility: its Status tab does not
+        // ask for the instances, which the Hub shows to collaborators only, and
+        // its Schedule and Parameters tabs are not shown, so they ask nothing.
         refused("404 (Not Found)"),
         refused("404 (Not Found)"),
     ];
@@ -1713,19 +1755,10 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
         "{seen}"
     );
     // The viewer opens the Status tab twice (the space, and the address of a
-    // Schedule tab that is not shown, which falls back to Status); each asks
-    // for the instances, which the Hub shows to collaborators only. Nothing
-    // else is refused.
-    let errors = seen["console_errors"].as_array().unwrap();
-    let forbidden =
-        "Failed to load resource: the server responded with a status of 403 (Forbidden)";
-    if reports_refusals(&seen) {
-        assert_eq!(errors.len(), 2, "{seen}");
-    }
-    assert!(
-        errors.iter().all(|e| e.as_str() == Some(forbidden)),
-        "{seen}"
-    );
+    // Schedule tab that is not shown, which falls back to Status). The Hub shows
+    // the instances to collaborators only, so the page does not ask for them,
+    // and nothing is refused.
+    assert_eq!(seen["console_errors"], json!([]), "{seen}");
 }
 
 /// Whether the browser of this run says on its console that the Hub refused
@@ -2050,4 +2083,621 @@ fn the_dashboard_counts_the_tokens_life_by_expires_in_and_assumes_five_minutes_w
         "{seen}"
     );
     assert_eq!(seen["assumed"]["renewals"], json!([]), "{seen}");
+}
+
+#[test]
+fn the_dashboard_has_its_name_its_wordmark_and_a_title_for_each_screen() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": "names",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "admin": hub.cookie_of("admin"),
+            "space": "report",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+
+    // The wordmark is a link to the first screen with three spans, as the
+    // theme makes them, and nothing else.
+    let wordmark = &seen["wordmark"];
+    assert_eq!(wordmark["href"], "#/", "{seen}");
+    assert_eq!(wordmark["text_nodes"], 0, "{seen}");
+    let kids = wordmark["children"].as_array().expect("the wordmark");
+    assert_eq!(kids.len(), 3, "{seen}");
+    let want = [
+        ("wordmark-name", None, None, "OpenSeat"),
+        (
+            "wordmark-ipa",
+            Some("img"),
+            Some("pronounced open seat"),
+            "/\u{259}u.p\u{259}n'si:t/",
+        ),
+        ("product", None, None, "Dashboard"),
+    ];
+    for (kid, (class, role, label, text)) in kids.iter().zip(want) {
+        assert_eq!(kid["tag"], "SPAN", "{kid}");
+        assert_eq!(kid["class"], class, "{kid}");
+        assert_eq!(kid["role"].as_str(), role, "{kid}");
+        assert_eq!(kid["label"].as_str(), label, "{kid}");
+        assert_eq!(kid["text"], text, "{kid}");
+    }
+
+    // A title for each screen.
+    let titles = &seen["titles"];
+    assert_eq!(titles["#/"], "Spaces \u{b7} OpenSeat dashboard", "{seen}");
+    assert_eq!(
+        titles["#/spaces/report/logs"], "Logs \u{b7} report \u{b7} OpenSeat dashboard",
+        "{seen}"
+    );
+    assert_eq!(
+        titles["#/admin/groups"], "Groups \u{b7} Administration \u{b7} OpenSeat dashboard",
+        "{seen}"
+    );
+    assert_eq!(
+        titles["#/nowhere/at/all"], "Not found \u{b7} OpenSeat dashboard",
+        "{seen}"
+    );
+    // Foreign text in a title is made visible: no control character.
+    let hostile = titles["#/spaces/%1b%5b31m"].as_str().unwrap();
+    assert!(
+        hostile.chars().all(|c| !c.is_control()) && hostile.contains('\u{241b}'),
+        "{hostile:?}"
+    );
+
+    // At 320 px the pronunciation is one pixel wide and still named, and the
+    // page does not scroll sideways.
+    let narrow = &seen["at_320"];
+    assert_eq!(narrow["ipa_width"], 1.0, "{seen}");
+    assert_eq!(narrow["ipa_label"], "pronounced open seat", "{seen}");
+    assert_eq!(narrow["product_width"], 1.0, "{seen}");
+    assert_eq!(narrow["overflow"], 0, "{seen}");
+    // The one thing the browser objected to: the Hub's 404 for the space whose
+    // name is a control character, which the page asked for and showed.
+    complaints_are(&seen, vec![refused("404 (Not Found)")]);
+}
+
+#[test]
+fn the_live_regions_are_there_from_the_first_paint_and_are_kept_across_screens() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": "regions",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "space": "report",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+
+    // Before the script runs the page has both regions and its heading.
+    let shell = &seen["shell_without_script"];
+    assert_eq!(shell["note_role"], "status", "{seen}");
+    assert_eq!(shell["alert_role"], "alert", "{seen}");
+    assert_eq!(shell["view_heading"], "OpenSeat dashboard", "{seen}");
+    // The same two nodes stay in the page across the screens.
+    assert_eq!(seen["kept"]["note"], true, "{seen}");
+    assert_eq!(seen["kept"]["alert"], true, "{seen}");
+
+    // A refusal is in the assertive region and once in the tab, which has no
+    // role of its own; the next screen clears both.
+    let said = &seen["refused"];
+    assert_eq!(
+        said["alert_text"], "The Hub is resting. (server.unavailable)",
+        "{seen}"
+    );
+    assert_eq!(said["alert_role"], "alert", "{seen}");
+    assert_eq!(said["tab_occurrences"], 1, "{seen}");
+    assert_eq!(said["tab_alerts"], 0, "{seen}");
+    assert_eq!(said["page_alerts"], 1, "{seen}");
+    let after = &seen["after_next_screen"];
+    assert_eq!(after["alert_text"], "", "{seen}");
+    assert_eq!(after["page_text"], false, "{seen}");
+
+    // Back from a review the outcome is in the status region and the keyboard
+    // is there.
+    let back = &seen["back_from_review"];
+    assert_eq!(back["active"], "note", "{seen}");
+    assert_eq!(back["note_tabindex"], "-1", "{seen}");
+    assert_eq!(back["note_text"], "The change was made.", "{seen}");
+    // What the test provoked: the blocked script (twice, as the request and as
+    // the console says it), the 404 of a space that is not there and the 503 it
+    // made the Hub give.
+    let expected = vec![
+        "failed: /assets/app.js net::ERR_FAILED".to_owned(),
+        "Failed to load resource: net::ERR_FAILED".to_owned(),
+        refused("404 (Not Found)"),
+        refused("503 (Service Unavailable)"),
+    ];
+    complaints_are(&seen, expected);
+}
+
+#[test]
+fn a_refusal_shows_the_hubs_message_its_code_and_a_link_to_its_entry() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": "errors",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "space": "report",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let entry = "https://trueopenseat.github.io/openseat/dev/reference/troubleshooting/#";
+
+    // A known code: the message, the code as a link to its entry, and nothing
+    // that leaks the page's address.
+    let known = &seen["forbidden"];
+    assert_eq!(
+        known["text"], "You may not do that. (auth.forbidden)",
+        "{seen}"
+    );
+    assert_eq!(known["links"].as_array().unwrap().len(), 1, "{seen}");
+    let link = &known["links"][0];
+    assert_eq!(link["text"], "auth.forbidden", "{seen}");
+    assert_eq!(link["href"], format!("{entry}authforbidden"), "{seen}");
+    assert_eq!(link["rel"], "noreferrer noopener", "{seen}");
+    // A code the dashboard does not know still has the form of a code: a link.
+    let unknown = &seen["unknown"]["links"][0];
+    assert_eq!(unknown["text"], "future.code", "{seen}");
+    assert_eq!(unknown["href"], format!("{entry}futurecode"), "{seen}");
+    // A code that is markup is text: no link, no element.
+    let hostile = &seen["hostile"];
+    assert_eq!(hostile["links"], json!([]), "{seen}");
+    assert_eq!(hostile["images"], 0, "{seen}");
+    assert!(
+        hostile["text"].as_str().unwrap().contains("<img src=x>"),
+        "{seen}"
+    );
+    // The refusal that asks for a new sign-in: the message, the hint, and the
+    // button.
+    let fresh = &seen["fresh"];
+    assert_eq!(
+        fresh["text"],
+        "Sign in first. (auth.fresh_signin_required) This needs a sign-in within the last 15 minutes. Sign in again, and you come back to this screen. Sign in again",
+        "{seen}"
+    );
+    assert_eq!(fresh["buttons"], json!(["Sign in again"]), "{seen}");
+    // The four refusals the script made the Hub give: two 403 and two 500.
+    let expected = vec![
+        refused("403 (Forbidden)"),
+        refused("403 (Forbidden)"),
+        refused("500 (Internal Server Error)"),
+        refused("500 (Internal Server Error)"),
+    ];
+    complaints_are(&seen, expected);
+}
+
+#[test]
+fn an_empty_list_says_why_and_what_to_do() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    let dave = hub.person("dave", "publisher");
+    let bob = hub.person("bob", "viewer");
+    let carol = hub.person("carol", "viewer");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    hub.add_space("shared", "alice", Visibility::AllUsers, None, "static", 1);
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": "empty",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "owner": alice.cookie,
+            "publisher": dave.cookie,
+            "viewer": bob.cookie,
+            "reader": carol.cookie,
+            "space": "report",
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let first = |key: &str| seen[key][0].clone();
+
+    // A publisher is told how to make a space, with the command in code.
+    let publisher = first("publisher_list");
+    assert_eq!(
+        publisher["text"],
+        "You have no spaces. | Deploy one with openseat deploy from the project's folder.",
+        "{seen}"
+    );
+    assert_eq!(publisher["commands"], json!(["openseat deploy"]), "{seen}");
+    // A viewer is told whom to ask, and no command.
+    let viewer = first("viewer_list");
+    assert_eq!(
+        viewer["text"], "You have no spaces. | Ask the owner of a space to give you access.",
+        "{seen}"
+    );
+    assert_eq!(viewer["commands"], json!([]), "{seen}");
+
+    // The owner's parts of a space with nothing in it.
+    let deploy = "Deploy one with openseat deploy from the project's folder.";
+    for (part, why) in [
+        ("tab_versions", "No version yet."),
+        ("tab_deployments", "No deployment yet."),
+    ] {
+        assert_eq!(
+            first(part)["text"],
+            format!("{why} | {deploy}"),
+            "{part}: {seen}"
+        );
+    }
+    assert_eq!(
+        first("tab_status")["text"],
+        format!("No instance runs. | {deploy}"),
+        "{seen}"
+    );
+    assert_eq!(
+        first("tab_access")["text"],
+        "No rule gives a user or a group a role. | Give one here, or with openseat access grant.",
+        "{seen}"
+    );
+    assert_eq!(
+        first("tab_secrets")["text"],
+        "The space has no secret. | Set one here, or with openseat secrets set.",
+        "{seen}"
+    );
+    assert_eq!(
+        first("tab_integrations")["text"],
+        "No integration is attached to the space. | Attach one here, or with openseat integrations attach.",
+        "{seen}"
+    );
+    assert_eq!(
+        first("tab_source")["text"],
+        "The space has no Git source. | Set one here, or with openseat source set.",
+        "{seen}"
+    );
+
+    // Someone who may only read a space is offered nothing to do in it: no
+    // command and no "here", whichever part they open. (The Hub gives them the
+    // facts of the space and nothing else of it, so the parts say so or show
+    // its refusal.)
+    for part in ["status", "versions", "deployments", "source"] {
+        let text = seen[format!("viewer_text_{part}")].as_str().unwrap();
+        assert!(
+            !text.contains("openseat ")
+                && !text.contains("here, or with")
+                && !text.contains("Deploy one"),
+            "{part}: {text}"
+        );
+        assert_eq!(seen[format!("viewer_{part}")], json!([]), "{part}: {seen}");
+    }
+    assert!(
+        seen["viewer_text_status"]
+            .as_str()
+            .unwrap()
+            .contains("Only a collaborator or the owner of the space sees its instances."),
+        "{seen}"
+    );
+
+    // The header names the state once.
+    let header = |state: &str| seen[format!("header_{state}")].as_str().unwrap().to_owned();
+    assert!(header("failed").starts_with("failed Open "), "{seen}");
+    assert!(
+        header("starting").starts_with("starting The first instance is starting. Open "),
+        "{seen}"
+    );
+    assert!(header("serving").starts_with("serving Open "), "{seen}");
+    // What the browser objected to is what the script made the Hub give: the
+    // 409 of a space with no source (the code the screen reads as empty), and
+    // the three parts a reader of a space may not open.
+    assert_eq!(
+        seen["refusals"],
+        json!([
+            "409 /api/v1/spaces/report/source",
+            "403 /api/v1/spaces/shared/versions",
+            "403 /api/v1/spaces/shared/deployments",
+            "403 /api/v1/spaces/shared/source"
+        ]),
+        "{seen}"
+    );
+    complaints_are(
+        &seen,
+        vec![
+            refused("409 (Conflict)"),
+            refused("403 (Forbidden)"),
+            refused("403 (Forbidden)"),
+            refused("403 (Forbidden)"),
+        ],
+    );
+}
+
+/// Starts a Hub with one space of the publisher's and drives one part of the
+/// shell script against it.
+fn shell(part: &str) -> serde_json::Value {
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_shell.cjs",
+        &json!({
+            "part": part,
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "cookie": alice.cookie,
+            "space": "report",
+        }),
+        String::new,
+    );
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    seen
+}
+
+#[test]
+fn the_skip_link_keeps_the_screen_and_moves_the_keyboard_to_main() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("skip");
+    let list = &seen["skip_list"];
+    assert_eq!(list["reached"], "skip", "{seen}");
+    assert_eq!(list["hash"], "#/", "{seen}");
+    assert_eq!(list["heading"], "Spaces", "{seen}");
+    assert_eq!(list["active"], "main", "{seen}");
+    let versions = &seen["skip_versions"];
+    assert_eq!(versions["hash"], "#/spaces/report/versions", "{seen}");
+    assert_eq!(versions["heading"], "report", "{seen}");
+    assert_eq!(versions["active"], "main", "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn a_problem_is_not_drawn_over_by_a_screen_that_is_still_loading() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("loading");
+    let after = &seen["after_problem"];
+    let view = after["view"].as_str().unwrap();
+    assert!(view.contains("Stopped for the test."), "{seen}");
+    assert!(!view.contains("Nothing is deployed"), "{seen}");
+    assert_eq!(after["title"], "OpenSeat dashboard", "{seen}");
+    assert_eq!(after["alert"], "Stopped for the test.", "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn a_review_outcome_is_said_and_one_that_comes_late_does_not_take_the_keyboard() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("review");
+    assert_eq!(seen["review_now"]["note"], "The change was made.", "{seen}");
+    assert_eq!(seen["review_now"]["active"], "note", "{seen}");
+    let late = &seen["review_late"];
+    assert_eq!(late["note"], "", "{seen}");
+    assert_eq!(late["heading"], "report", "{seen}");
+    assert_eq!(late["active"], "H1:", "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn every_refusal_of_a_screen_is_announced_and_two_in_one_screen_both() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("alerts");
+    assert_eq!(
+        seen["notify_alert"], "Notify is resting. (server.unavailable)",
+        "{seen}"
+    );
+    let both = seen["params_alert"].as_array().unwrap();
+    assert_eq!(both.len(), 2, "{seen}");
+    let all = both
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join("|");
+    assert!(
+        all.contains("Parameters are resting.") && all.contains("Variants are resting."),
+        "{seen}"
+    );
+    // Three refusals of the Hub, 503 each.
+    complaints_are(&seen, vec![refused("503 (Service Unavailable)"); 3]);
+}
+
+#[test]
+fn a_long_code_wraps_at_320_pixels() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("long");
+    assert_eq!(seen["long_code"]["links"], 1, "{seen}");
+    assert!(
+        seen["long_code"]["overflow"].as_i64().unwrap() <= 0,
+        "{seen}"
+    );
+    complaints_are(&seen, vec![refused("500 (Internal Server Error)")]);
+}
+
+#[test]
+fn a_part_a_space_does_not_show_is_titled_as_the_part_that_is() {
+    if skipped() {
+        return;
+    }
+    let seen = shell("title");
+    let runs = &seen["service_runs"];
+    assert_eq!(
+        runs["title"], "Status \u{b7} report \u{b7} OpenSeat dashboard",
+        "{seen}"
+    );
+    assert_eq!(runs["tab"], "Instances", "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn the_log_of_one_instance_says_which_instance_it_is() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_logs.cjs",
+        &json!({
+            "part": "header",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "owner": alice.cookie,
+            "admin": hub.cookie_of("admin"),
+            "space": "report",
+            "hostile": TITLE,
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+
+    // The seven facts of the first instance, for its owner.
+    let first = &seen["owner_first"];
+    assert_eq!(first["label"], "Instance 3f2a19c0", "{seen}");
+    let pairs = &first["pairs"];
+    assert_eq!(
+        pairs["Instance"], "3f2a19c0-1111-4222-8333-444455556666",
+        "{seen}"
+    );
+    assert_eq!(pairs["Version"], "2", "{seen}");
+    assert_eq!(pairs["State"], "serving", "{seen}");
+    assert_eq!(pairs["Slots in use"], "1 of 4", "{seen}");
+    assert_eq!(pairs["Started"], "2026-12-22 10:00:00 UTC", "{seen}");
+    assert_eq!(pairs["Settings"], "Runs the current settings", "{seen}");
+    // The pod's name is foreign text, shown as text; the owner is not given
+    // the node.
+    let pod = pairs["Pod"].as_str().expect("a pod");
+    assert!(
+        pod.contains("<img src=x") && !pod.contains('\u{1b}') && pod.contains('\u{241b}'),
+        "{pod:?}"
+    );
+    assert!(pairs["Node"].is_null(), "{seen}");
+    assert_eq!(first["images"], 0, "{seen}");
+    assert!(first["pwned"].is_null(), "{seen}");
+    assert_eq!(first["in_live_region"], false, "{seen}");
+    // The second runs older settings and has no pod.
+    let second = &seen["owner_second"]["pairs"];
+    assert_eq!(
+        second["Settings"], "Runs older settings; it is replaced when it ends",
+        "{seen}"
+    );
+    assert!(
+        second["Pod"].is_null() && second["Node"].is_null(),
+        "{seen}"
+    );
+    // The administrator is given the node, as text.
+    let node = seen["admin_first"]["pairs"]["Node"]
+        .as_str()
+        .expect("a node");
+    assert!(
+        node.contains("<img src=x") && node.contains('\u{241b}'),
+        "{node:?}"
+    );
+    assert!(seen["admin_first"]["pwned"].is_null(), "{seen}");
+    // The note names the instance, and is the one live text of the log.
+    assert_eq!(
+        seen["note"],
+        json!(["Following the log of instance 3f2a19c0. The newest 2000 lines are kept."]),
+        "{seen}"
+    );
+    // All instances has no header, and its note is as it was.
+    assert!(seen["owner_all"].is_null(), "{seen}");
+    assert_eq!(
+        seen["note_all"],
+        json!(["Following. The newest 2000 lines are kept."]),
+        "{seen}"
+    );
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
+}
+
+#[test]
+fn the_log_shows_the_streams_that_are_chosen() {
+    if skipped() {
+        return;
+    }
+    require_playwright();
+    let hub = PlainHub::start(ON);
+    let alice = hub.person("alice", "publisher");
+    hub.add_space("report", "alice", Visibility::Private, None, "static", 1);
+    let seen = drive(
+        "dashboard_logs.cjs",
+        &json!({
+            "part": "streams",
+            "hub": hub.origin(),
+            "dashboard": format!("http://dash.localhost:{}", hub.port),
+            "owner": alice.cookie,
+            "admin": hub.cookie_of("admin"),
+            "space": "report",
+            "hostile": TITLE,
+        }),
+        String::new,
+    );
+    eprintln!("browser: Chromium {}", seen["browser"]);
+    assert_eq!(seen["ok"], true, "{seen:#}");
+    let lines = |key: &str| seen[key]["lines"].clone();
+    let every = json!(["stdout alpha out", "stderr beta err", "hub gamma hub"]);
+    assert_eq!(lines("all"), every, "{seen}");
+    assert_eq!(seen["all"]["group"], true, "{seen}");
+    assert_eq!(seen["all"]["checked"], json!([true, true]), "{seen}");
+    // Without standard output the other two are left, in order.
+    assert_eq!(
+        lines("no_stdout"),
+        json!(["stderr beta err", "hub gamma hub"]),
+        "{seen}"
+    );
+    assert_eq!(seen["no_stdout"]["checked"], json!([false, true]), "{seen}");
+    // The search acts together with the boxes.
+    assert_eq!(
+        lines("no_stdout_beta"),
+        json!(["stderr beta err"]),
+        "{seen}"
+    );
+    // With both boxes off the Hub's own line is left.
+    assert_eq!(lines("neither"), json!(["hub gamma hub"]), "{seen}");
+    // A word of a line that is put away finds nothing.
+    assert_eq!(lines("neither_alpha"), json!([]), "{seen}");
+    assert_eq!(seen["neither_alpha"]["nothing"], true, "{seen}");
+    assert_eq!(seen["neither"]["nothing"], false, "{seen}");
+    // Both boxes on again: every line.
+    assert_eq!(lines("both_again"), every, "{seen}");
+    // The Hub was asked for the log once.
+    assert_eq!(seen["log_requests_seen"], 1, "{seen}");
+    assert_eq!(complaints(&seen), Vec::<String>::new(), "{seen}");
 }

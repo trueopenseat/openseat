@@ -115,9 +115,16 @@ async function sourceTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       return;
     }
     if ((e as Partial<ApiFailure>).code === "source.not_set") {
-      mount(holder, h("p", null, "The space has no Git source."), form);
+      mount(
+        holder,
+        emptyState(
+          "The space has no Git source.",
+          ...(form !== null ? ["Set one here, or with ", command("openseat source set"), "."] : []),
+        ),
+        form,
+      );
     } else {
-      mount(holder, failed(e));
+      stopped(holder, e);
     }
   }
 }

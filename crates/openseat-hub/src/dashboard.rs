@@ -50,6 +50,11 @@ const FILES: &[Source] = &[
         bytes: include_bytes!("../dashboard/app.js"),
     },
     Source {
+        name: "tokens.css",
+        content_type: "text/css; charset=utf-8",
+        bytes: include_bytes!("../dashboard/tokens.css"),
+    },
+    Source {
         name: "app.css",
         content_type: "text/css; charset=utf-8",
         bytes: include_bytes!("../dashboard/app.css"),

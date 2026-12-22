@@ -121,11 +121,14 @@ async function notifyTab(mine: number, body: HTMLElement, space: SpaceRow, name:
       mount(
         holder,
         offNote,
-        h("p", null, "The space has no notification. When a run or a deployment of it ends, nobody is told."),
+        emptyState(
+          "The space has no notification. When a run or a deployment of it ends, nobody is told.",
+          ...(isOwner(space) ? ["Set one with ", command("openseat notify"), "."] : []),
+        ),
         notifyCommands(name, false),
       );
     } else {
-      mount(holder, failed(shown.error));
+      stopped(holder, shown.error);
     }
     return;
   }

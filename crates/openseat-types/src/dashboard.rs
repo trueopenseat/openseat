@@ -99,13 +99,24 @@ impl DashboardConfig {
     /// What an operator is warned of at start.
     pub fn warnings(&self, config: &HubConfig) -> Vec<String> {
         let mut warnings = Vec::new();
-        if let Some(host) = self.served_host()
-            && is_under(host, &config.server.hub_host)
-        {
-            warnings.push(format!(
-                "dashboard.host `{host}` is a name under server.hub_host `{}`. The Hub's own host is then a parent of the dashboard's name; use a name beside the Hub's, for example \"dashboard.example.com\".",
-                config.server.hub_host
-            ));
+        let hub = config.server.hub_host.as_str();
+        if let Some(host) = self.served_host() {
+            // `dashboard.<hub host>` is the name a new installation is given.
+            // The cookies of both are `__Host-` cookies, which no name above
+            // them can set or read, so the pair is safe, unless cookies are
+            // set over plain HTTP (they then have no such prefix).
+            let chosen =
+                host == format!("dashboard.{hub}") && !config.server.allow_insecure_cookies;
+            if is_under(host, hub) && !chosen {
+                warnings.push(format!(
+                    "dashboard.host `{host}` is a name under server.hub_host `{hub}`. The Hub's own host is then a parent of the dashboard's name; use a name beside the Hub's, for example \"dashboard.example.com\"."
+                ));
+            }
+            if is_under(host, "example.com") && !is_under(hub, "example.com") {
+                warnings.push(format!(
+                    "dashboard.host is still the example's name. Give the dashboard a name of its own, for example `dashboard.{hub}`, or set dashboard.enabled = false."
+                ));
+            }
         }
         warnings
     }
@@ -228,5 +239,72 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("dashboard.host"))
         );
+    }
+
+    /// The configuration written for a new installation turns the dashboard on
+    /// beside a name of the Hub (FE-37).
+    #[test]
+    fn the_example_configuration_turns_the_dashboard_on_beside_a_name_of_the_hub() {
+        let config = HubConfig::parse(crate::config::EXAMPLE).expect("the example parses");
+        assert!(config.dashboard.enabled);
+        assert_eq!(
+            config.dashboard.served_host(),
+            Some(format!("dashboard.{}", config.server.hub_host).as_str())
+        );
+        assert!(
+            !config.warnings().iter().any(|w| w.contains("dashboard.")),
+            "{:?}",
+            config.warnings()
+        );
+    }
+
+    #[test]
+    fn the_name_dashboard_under_the_hub_is_warned_of_over_plain_http_only() {
+        let on = |name: &str| format!("[dashboard]\nenabled = true\nhost = \"{name}\"\n");
+        let warned = |config: &HubConfig| {
+            config
+                .warnings()
+                .iter()
+                .any(|w| w.contains("dashboard.host") && w.contains("under server.hub_host"))
+        };
+        let secure = parse(&on("dashboard.hub.example.com")).unwrap();
+        assert!(!warned(&secure), "{:?}", secure.warnings());
+        let other = parse(&on("dash.hub.example.com")).unwrap();
+        assert!(warned(&other));
+        let plain_base = BASE.replace(
+            "hub_host = \"hub.example.com\"\n",
+            "hub_host = \"hub.example.com\"\nallow_insecure_cookies = true\n",
+        );
+        let plain = |name: &str| HubConfig::parse(&format!("{plain_base}{}", on(name))).unwrap();
+        assert!(warned(&plain("dashboard.hub.example.com")));
+        assert!(warned(&plain("dash.hub.example.com")));
+    }
+
+    #[test]
+    fn the_examples_name_left_in_place_is_warned_of() {
+        let on = "[dashboard]\nenabled = true\nhost = \"dashboard.example.com\"\n";
+        let words = |config: &HubConfig| {
+            config
+                .warnings()
+                .into_iter()
+                .find(|w| w.contains("still the example's name"))
+        };
+        // A Hub under example.com is the example itself: nothing to say.
+        assert!(words(&parse(on).unwrap()).is_none());
+        // Any other Hub that kept the example's name is told to change it.
+        let other = BASE.replace("hub.example.com", "hub.corp.test");
+        let config = HubConfig::parse(&format!("{other}{on}")).unwrap();
+        let warning = words(&config).expect("a warning");
+        assert!(
+            warning.contains("dashboard.hub.corp.test")
+                && warning.contains("dashboard.enabled = false"),
+            "{warning}"
+        );
+        // A dashboard that is off says nothing.
+        let off = HubConfig::parse(&format!(
+            "{other}[dashboard]\nhost = \"dashboard.example.com\"\n"
+        ))
+        .unwrap();
+        assert!(words(&off).is_none());
     }
 }
