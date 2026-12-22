@@ -849,9 +849,7 @@ impl Ctx<'_> {
         let _slot = self
             .work
             .slots
-            .0
-            .clone()
-            .acquire_owned()
+            .take_owned()
             .await
             .map_err(|_| refused("the build slots are closed"))?;
         // The space's gate, shared: `remove_space` waits for this build,

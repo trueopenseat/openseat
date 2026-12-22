@@ -305,6 +305,41 @@ pub fn platform_changed(record: &EnvRecord, now: &Platform) -> bool {
                 .is_some_and(|libc| now.libc.as_ref() != Some(libc)))
 }
 
+/// What one Rust build may use: the keys of `[builds.rust]` with `memory`
+/// and `cpu` taken from `[builds]` where it does not set them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RustLimits {
+    /// One time limit for the fetch and the compile together.
+    pub timeout: Duration,
+    /// The processors the build may use; Cargo is told `--jobs` of its
+    /// ceiling.
+    pub cpu: f64,
+    /// Bytes of memory.
+    pub memory: u64,
+    /// Bytes of disk for the scratch directory and the environment together.
+    pub disk: u64,
+}
+
+impl Eq for RustLimits {}
+
+impl Default for RustLimits {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(60 * 60),
+            cpu: 4.0,
+            memory: 8 << 30,
+            disk: 20 << 30,
+        }
+    }
+}
+
+impl RustLimits {
+    /// The jobs of one Cargo: the ceiling of the processors, at least one.
+    pub fn jobs(&self) -> usize {
+        (self.cpu.ceil().clamp(1.0, 65_535.0)) as usize
+    }
+}
+
 /// Server settings that builds need.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildSettings {
@@ -328,6 +363,10 @@ pub struct BuildSettings {
     pub timeout: Duration,
     /// How many builds may run at once on this server.
     pub max_concurrent: usize,
+    /// How many of them may be Rust builds (`builds.rust.concurrent`).
+    pub max_rust_concurrent: usize,
+    /// What one Rust build may use (`[builds.rust]`).
+    pub rust_limits: RustLimits,
     /// The backend kind, which is part of every key.
     pub backend: String,
     /// Variables added to every build's environment by the operator, such
@@ -360,6 +399,8 @@ impl Default for BuildSettings {
             cargo_repository: openseat_types::config::DEFAULT_CARGO_REPOSITORY.to_owned(),
             timeout: Duration::from_secs(30 * 60),
             max_concurrent: 2,
+            max_rust_concurrent: 1,
+            rust_limits: RustLimits::default(),
             backend: "process".to_owned(),
             extra_env: BTreeMap::new(),
             python_scripts: Vec::new(),
@@ -407,6 +448,69 @@ pub struct BuildJob {
     /// disk. Set for a Rust build only; the `process` backend measures it
     /// (`builds.rust.disk`), and the helper's `watch-disk` does on `systemd`.
     pub disk_limit: Option<u64>,
+    /// What the `process` backend measures besides the scratch directory,
+    /// and where it leaves the largest figure it saw.
+    pub watch: Option<DiskWatch>,
+    /// What a sandbox that holds the commands needs of a Rust build: the
+    /// phase, the toolchain and the selection. `None` for every other kind.
+    pub rust: Option<openseat_types::helper_protocol::RustStart>,
+}
+
+/// The largest size a build's directories had at one of the measures.
+#[derive(Clone, Debug, Default)]
+pub struct Peak(pub Arc<AtomicU64>);
+
+impl PartialEq for Peak {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Peak {}
+
+/// The environment directory a build's disk measure counts with the scratch
+/// directory (`builds.rust.disk` is for both), and the peak it saw.
+#[derive(Clone, Debug)]
+pub struct DiskWatch {
+    pub environment: PathBuf,
+    pub peak: Peak,
+    /// Whether the disk a directory is on is too full; a test puts its own.
+    pub low: fn(&Path) -> bool,
+}
+
+impl PartialEq for DiskWatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.environment == other.environment && self.peak == other.peak
+    }
+}
+
+impl Eq for DiskWatch {}
+
+impl DiskWatch {
+    pub fn new(environment: PathBuf, peak: Peak) -> Self {
+        Self {
+            environment,
+            peak,
+            low: disk_is_low,
+        }
+    }
+}
+
+/// The free space below which a build is stopped: 1 GiB or 5 % of the
+/// disk, whichever is smaller (the helper's rule).
+pub fn reserve_for(total: u64) -> u64 {
+    (1u64 << 30).min(total / 20)
+}
+
+/// Whether the disk `dir` is on has less free than its reserve.
+#[allow(clippy::useless_conversion)] // the fields are not `u64` on every platform
+pub fn disk_is_low(dir: &Path) -> bool {
+    let Ok(stat) = rustix::fs::statvfs(dir) else {
+        return false;
+    };
+    let unit = u64::from(stat.f_frsize);
+    let free = stat.f_bavail.saturating_mul(unit);
+    free < reserve_for(stat.f_blocks.saturating_mul(unit))
 }
 
 /// Gives a planned environment the extra build steps of a plan.
@@ -491,6 +595,11 @@ pub enum BuildOutcome {
     DiskLimit {
         step: usize,
     },
+    /// The disk the build works on had less free than its reserve, and the
+    /// build was stopped (or not begun): the operator's to put right.
+    DiskLow {
+        step: usize,
+    },
     /// The build was ended for want of memory.
     OutOfMemory {
         step: usize,
@@ -498,13 +607,25 @@ pub enum BuildOutcome {
 }
 
 impl BuildOutcome {
+    /// The outcome of a phase of a two-phase build: a failure, a disk stop
+    /// or a memory stop of the phase is reported as that phase's number.
+    fn plain_to(self, phase: usize) -> Self {
+        match self {
+            BuildOutcome::Failed { code, .. } => BuildOutcome::Failed { step: phase, code },
+            BuildOutcome::DiskLimit { .. } => BuildOutcome::DiskLimit { step: phase },
+            BuildOutcome::DiskLow { .. } => BuildOutcome::DiskLow { step: phase },
+            BuildOutcome::OutOfMemory { .. } => BuildOutcome::OutOfMemory { step: phase },
+            other => other,
+        }
+    }
+
     /// A stop for disk or memory as the failure of its step with no code,
     /// for the callers that know no more about it.
     fn plain(self) -> Self {
         match self {
-            BuildOutcome::DiskLimit { step } | BuildOutcome::OutOfMemory { step } => {
-                BuildOutcome::Failed { step, code: None }
-            }
+            BuildOutcome::DiskLimit { step }
+            | BuildOutcome::DiskLow { step }
+            | BuildOutcome::OutOfMemory { step } => BuildOutcome::Failed { step, code: None },
             other => other,
         }
     }
@@ -525,44 +646,72 @@ fn disk_interval() -> Duration {
 /// A directory of the Hub's own user without the modes to read it is
 /// given `u+rwx` first.
 pub(crate) fn measure_tree(dir: &Path) -> u64 {
+    measure_with(dir, &mut || {})
+}
+
+/// [`measure_tree`], with `between` called after each directory entry is
+/// looked at and before it is opened, where a test changes it.
+///
+/// An entry that was a directory and is a link or a file when it is looked
+/// at again makes the measure unsettled: something swaps it while the walk
+/// runs. The whole tree is then walked once more at once. A swap that
+/// happened once passes; the measure that is unsettled twice is over the
+/// limit, as a swap in a loop is the only way to hide a tree from a walk.
+fn measure_with(dir: &Path, between: &mut dyn FnMut()) -> u64 {
     use rustix::fs::CWD;
     let me = rustix::process::geteuid().as_raw();
-    let root = match open_directory(CWD, dir.as_os_str(), me) {
-        Ok(Some(fd)) => fd,
-        Ok(None) => return 0,
-        Err(()) => return u64::MAX,
-    };
-    let Ok(stat) = rustix::fs::fstat(&root) else {
-        return u64::MAX;
-    };
-    let mut total = 0u64;
-    match walk(root, stat.st_dev, me, &mut total) {
-        Ok(()) => total,
-        Err(()) => u64::MAX,
+    for _ in 0..2 {
+        let root = match open_directory(CWD, dir.as_os_str(), me) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => return 0,
+            Err(_) => return u64::MAX,
+        };
+        let Ok(stat) = rustix::fs::fstat(&root) else {
+            return u64::MAX;
+        };
+        let mut total = 0u64;
+        let mut unsettled = false;
+        match walk(root, stat.st_dev, me, &mut total, &mut unsettled, between) {
+            Ok(()) if !unsettled => return total,
+            Ok(()) => {}
+            Err(()) => return u64::MAX,
+        }
     }
+    u64::MAX
+}
+
+/// Why a directory could not be opened.
+#[derive(Debug, PartialEq, Eq)]
+enum Open {
+    /// It is a link or a file now: it was a directory when its name was
+    /// read, and something changed it since. Looked at once more.
+    Swapped,
+    /// Anything else, even after its own owner's modes were widened.
+    Failed,
 }
 
 /// Opens a directory by name without following a link. `Ok(None)`: it is
-/// gone. `Err`: it cannot be opened, even after its own owner's modes were
-/// widened.
+/// gone.
 fn open_directory(
     parent: impl rustix::fd::AsFd,
     name: &std::ffi::OsStr,
     me: u32,
-) -> std::result::Result<Option<rustix::fd::OwnedFd>, ()> {
+) -> std::result::Result<Option<rustix::fd::OwnedFd>, Open> {
     use rustix::fs::{Mode, OFlags, openat};
     use rustix::io::Errno;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(&parent, name, flags, Mode::empty()) {
         Ok(fd) => Ok(Some(fd)),
         Err(Errno::NOENT) => Ok(None),
+        Err(Errno::LOOP | Errno::NOTDIR) => Err(Open::Swapped),
         Err(Errno::ACCESS) => {
             // Its owner may widen it: look at it without reading it.
             let path_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let held = openat(&parent, name, path_flags, Mode::empty()).map_err(|_| ())?;
-            let stat = rustix::fs::fstat(&held).map_err(|_| ())?;
+            let held =
+                openat(&parent, name, path_flags, Mode::empty()).map_err(|_| Open::Failed)?;
+            let stat = rustix::fs::fstat(&held).map_err(|_| Open::Failed)?;
             if stat.st_uid != me {
-                return Err(());
+                return Err(Open::Failed);
             }
             let through = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&held));
             let mode = Mode::from_raw_mode(stat.st_mode & 0o7777) | Mode::RWXU;
@@ -572,12 +721,12 @@ fn open_directory(
                 mode,
                 rustix::fs::AtFlags::empty(),
             )
-            .map_err(|_| ())?;
+            .map_err(|_| Open::Failed)?;
             openat(&parent, name, flags, Mode::empty())
                 .map(Some)
-                .map_err(|_| ())
+                .map_err(|_| Open::Failed)
         }
-        Err(_) => Err(()),
+        Err(_) => Err(Open::Failed),
     }
 }
 
@@ -587,6 +736,8 @@ fn walk(
     device: u64,
     me: u32,
     total: &mut u64,
+    unsettled: &mut bool,
+    between: &mut dyn FnMut(),
 ) -> std::result::Result<(), ()> {
     use rustix::fs::{AtFlags, Dir, FileType, Mode, fchmod, fstat, statat};
     use rustix::io::Errno;
@@ -610,23 +761,45 @@ fn walk(
         }
     }
     for name in names {
-        let stat = match statat(&fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(Errno::NOENT) => continue,
-            Err(_) => return Err(()),
-        };
-        if stat.st_dev != device {
-            continue;
-        }
-        *total = total.saturating_add(
-            u64::try_from(stat.st_blocks)
+        // An entry that turns into a link or a file between its name being
+        // read and its being opened is looked at once more, so that a build
+        // that swaps directories does not stop by chance.
+        for attempt in 0..2 {
+            let stat = match statat(&fd, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => break,
+                Err(_) => return Err(()),
+            };
+            if stat.st_dev != device {
+                break;
+            }
+            let size = u64::try_from(stat.st_blocks)
                 .unwrap_or(0)
-                .saturating_mul(512),
-        );
-        if FileType::from_raw_mode(stat.st_mode) == FileType::Directory
-            && let Some(child) = open_directory(&fd, name.as_os_str(), me)?
-        {
-            walk(child, device, me, total)?;
+                .saturating_mul(512);
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                if attempt == 1 {
+                    // A directory a moment ago.
+                    *unsettled = true;
+                } else {
+                    *total = total.saturating_add(size);
+                }
+                break;
+            }
+            between();
+            match open_directory(&fd, name.as_os_str(), me) {
+                Ok(Some(child)) => {
+                    *total = total.saturating_add(size);
+                    walk(child, device, me, total, unsettled, between)?;
+                    break;
+                }
+                Ok(None) => break,
+                Err(Open::Swapped) if attempt == 0 => {}
+                Err(Open::Swapped) => {
+                    *unsettled = true;
+                    break;
+                }
+                Err(_) => return Err(()),
+            }
         }
     }
     Ok(())
@@ -645,6 +818,14 @@ fn scratch_of(workdir: &Path) -> &Path {
 pub trait BuildRunner: Send + Sync {
     fn run(&self, job: &BuildJob) -> impl Future<Output = Result<BuildOutcome>> + Send;
 
+    /// Whether the build runs as a user of its own, in a scratch directory
+    /// that is not the Hub's to write: the Hub then cannot write the Cargo
+    /// configuration again between the two phases, and the runner's own
+    /// unit installs the program, which its `finish_build` hands over.
+    fn sandboxed(&self) -> bool {
+        false
+    }
+
     /// Where the build's proxy must listen for this runner: `None` for a
     /// loopback TCP port, which is all a runner without a sandbox can
     /// use; a path for a Unix socket, for a runner whose builds have no
@@ -662,6 +843,26 @@ pub trait BuildRunner: Send + Sync {
     fn discard(&self, key: &str, build: BuildId) -> BoxFuture<'static, Result<()>> {
         let _ = (key, build);
         Box::pin(async { Ok(()) })
+    }
+
+    /// Runs the two phases of a Rust build: `fetch` (when there is one),
+    /// then `close`, which ends the build's proxy, then `compile`. A failure
+    /// of `fetch` is `Failed { step: 0, .. }` and `compile` is not run; a
+    /// failure of `compile` is `Failed { step: 1, .. }`. A runner that does
+    /// not build Rust refuses.
+    fn run_two_phases(
+        &self,
+        fetch: Option<&BuildJob>,
+        compile: &BuildJob,
+        close: BoxFuture<'_, Result<()>>,
+    ) -> impl Future<Output = Result<BuildOutcome>> + Send {
+        let _ = (fetch, compile, close);
+        async {
+            Err(Error::new(
+                ErrorCode::PlanToolUnavailable,
+                "this backend does not build Rust environments",
+            ))
+        }
     }
 
     /// Runs the command of a resolution (stage 3b): `job.steps` is
@@ -754,6 +955,34 @@ impl BuildRunner for LocalRunner {
         self.resolve_local(job).await
     }
 
+    async fn run_two_phases(
+        &self,
+        fetch: Option<&BuildJob>,
+        compile: &BuildJob,
+        close: BoxFuture<'_, Result<()>>,
+    ) -> Result<BuildOutcome> {
+        // One deadline for both phases: the compile has what is left.
+        let deadline = Instant::now() + fetch.map_or(compile.timeout, |f| f.timeout);
+        if let Some(fetch) = fetch {
+            match self.run(fetch).await?.plain_to(0) {
+                BuildOutcome::Succeeded => {}
+                other => {
+                    // The proxy is stopped by the caller, which holds it.
+                    drop(close);
+                    return Ok(other);
+                }
+            }
+        }
+        close.await?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(BuildOutcome::TimedOut);
+        }
+        let mut compile = compile.clone();
+        compile.timeout = compile.timeout.min(left);
+        Ok(self.run(&compile).await?.plain_to(1))
+    }
+
     async fn run(&self, job: &BuildJob) -> Result<BuildOutcome> {
         let deadline = Instant::now() + job.timeout;
         // The procedure's commands, then the plan's own.
@@ -768,7 +997,17 @@ impl BuildRunner for LocalRunner {
         });
         let all: Vec<(BuildStep, Option<(usize, &PlanStep)>)> = own.chain(extra).collect();
         for (n, (step, plan_step)) in all.iter().enumerate() {
-            let shown = std::iter::once(step.program.display().to_string())
+            // A Rust build shows the program's name, not where the
+            // operator keeps the toolchain.
+            let program = if job.kind == EnvKind::RustCargo {
+                step.program.file_name().map_or_else(
+                    || step.program.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            } else {
+                step.program.display().to_string()
+            };
+            let shown = std::iter::once(program)
                 .chain(step.args.iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -830,12 +1069,34 @@ impl BuildRunner for LocalRunner {
                         _ = ticker.tick(), if job.disk_limit.is_some() => {
                             let limit = job.disk_limit.unwrap_or(u64::MAX);
                             let scratch = scratch_of(&job.workdir).to_path_buf();
-                            let size =
-                                tokio::task::spawn_blocking(move || measure_tree(&scratch))
-                                    .await
-                                    .unwrap_or(0);
+                            let watch = job.watch.clone();
+                            let (size, low) = tokio::task::spawn_blocking(move || {
+                                let mut size = measure_tree(&scratch);
+                                let mut low = disk_is_low(&scratch);
+                                if let Some(watch) = &watch {
+                                    size = size.saturating_add(measure_tree(&watch.environment));
+                                    low = (watch.low)(&scratch);
+                                    // The environment's disk too, which may be
+                                    // another one: its directory may not be
+                                    // made yet, so its parent is looked at.
+                                    let place = watch
+                                        .environment
+                                        .parent()
+                                        .unwrap_or(&watch.environment);
+                                    low = low || (watch.low)(place);
+                                }
+                                (size, low)
+                            })
+                            .await
+                            .unwrap_or((0, false));
+                            if let Some(watch) = &job.watch {
+                                watch.peak.0.fetch_max(size, Ordering::Relaxed);
+                            }
+                            if low {
+                                break Err(None);
+                            }
                             if size > limit {
-                                break Err(size);
+                                break Err(Some(size));
                             }
                         }
                     }
@@ -853,7 +1114,12 @@ impl BuildRunner for LocalRunner {
                     } else {
                         format!("{:.1}", limit as f64 / (1u64 << 30) as f64)
                     };
-                    let line = if size == u64::MAX {
+                    let low = size.is_none();
+                    let line = if size.is_none() {
+                        "openseat: the disk has too little free space (less than 1 GiB or \
+                         5 %); the build is stopped"
+                            .to_owned()
+                    } else if size == Some(u64::MAX) {
                         "openseat: a directory of the build could not be read, so its size is not \
                      known; it is stopped"
                             .to_owned()
@@ -864,6 +1130,9 @@ impl BuildRunner for LocalRunner {
                         )
                     };
                     let _ = logs::append_line(&job.log, &line);
+                    if low {
+                        return Ok(BuildOutcome::DiskLow { step: n });
+                    }
                     return Ok(BuildOutcome::DiskLimit { step: n });
                 }
             };
@@ -913,22 +1182,76 @@ impl LocalRunner {
 /// once. Clones share the turns, so that every backend's builder of a Hub
 /// can count against one `builds.concurrent`.
 #[derive(Clone, Debug)]
-pub struct BuildSlots(pub(crate) Arc<tokio::sync::Semaphore>);
+pub struct BuildSlots {
+    all: Arc<tokio::sync::Semaphore>,
+    rust: Arc<tokio::sync::Semaphore>,
+}
+
+/// A turn at building, held until the build has ended.
+pub(crate) struct Turn<'a> {
+    _rust: Option<tokio::sync::SemaphorePermit<'a>>,
+    _all: tokio::sync::SemaphorePermit<'a>,
+}
 
 impl BuildSlots {
-    /// `count` turns; at least one.
+    /// `count` turns; at least one. One of them at a time may be a Rust
+    /// build's.
     pub fn new(count: usize) -> Self {
-        Self(Arc::new(tokio::sync::Semaphore::new(count.max(1))))
+        Self::with_rust(count, 1)
+    }
+
+    /// `count` turns of all builds, of which `rust` at most go to Rust
+    /// builds; both at least one.
+    pub fn with_rust(count: usize, rust: usize) -> Self {
+        Self {
+            all: Arc::new(tokio::sync::Semaphore::new(count.max(1))),
+            rust: Arc::new(tokio::sync::Semaphore::new(rust.max(1))),
+        }
+    }
+
+    /// The turns `builds.concurrent` and `builds.rust.concurrent` give.
+    pub fn for_settings(settings: &BuildSettings) -> Self {
+        Self::with_rust(settings.max_concurrent, settings.max_rust_concurrent)
     }
 
     /// Whether the two share their turns.
     pub fn shared_with(&self, other: &BuildSlots) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.all, &other.all) && Arc::ptr_eq(&self.rust, &other.rust)
     }
 
     /// How many turns are free now.
     pub fn available(&self) -> usize {
-        self.0.available_permits()
+        self.all.available_permits()
+    }
+
+    /// How many turns of Rust builds are free now.
+    pub fn available_rust(&self) -> usize {
+        self.rust.available_permits()
+    }
+
+    /// Waits for a turn of a build that is not Rust, held by the permit.
+    /// The builds of the images, which do not build Rust, take theirs here.
+    pub(crate) async fn take_owned(
+        &self,
+    ) -> std::result::Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError> {
+        Arc::clone(&self.all).acquire_owned().await
+    }
+
+    /// Waits for a turn. A Rust build takes the Rust turn first, so that
+    /// one that waits for it does not hold a turn of the others.
+    pub(crate) async fn take(&self, rust: bool) -> Result<Turn<'_>> {
+        let shutting_down =
+            |_| Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down");
+        let first = if rust {
+            Some(self.rust.acquire().await.map_err(shutting_down)?)
+        } else {
+            None
+        };
+        let all = self.all.acquire().await.map_err(shutting_down)?;
+        Ok(Turn {
+            _rust: first,
+            _all: all,
+        })
     }
 }
 
@@ -1008,7 +1331,7 @@ impl EnvBuilder {
     }
 
     pub fn with_platform(layout: Layout, settings: BuildSettings, platform: Platform) -> Self {
-        let slots = BuildSlots::new(settings.max_concurrent);
+        let slots = BuildSlots::for_settings(&settings);
         Self::with_slots(layout, settings, platform, slots)
     }
 
@@ -1474,10 +1797,7 @@ impl EnvBuilder {
         if usable(&spec.key).await {
             return Ok(reused(&env_dir));
         }
-        let _slot =
-            self.slots.0.acquire().await.map_err(|_| {
-                Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
-            })?;
+        let _slot = self.slots.take(spec.kind == EnvKind::RustCargo).await?;
 
         // A finished environment for another platform: moved aside until
         // the new one is finished, once the caller has checked again,
@@ -1597,10 +1917,7 @@ impl EnvBuilder {
                 ),
             ));
         }
-        let _slot =
-            self.slots.0.acquire().await.map_err(|_| {
-                Error::new(ErrorCode::DeployInterrupted, "the Hub is shutting down")
-            })?;
+        let _slot = self.slots.take(false).await?;
         let key = resolve_key(request.id);
         let out_dir = self.layout.environment(&key);
         let build_dir = self.layout.build(request.id);
@@ -1696,6 +2013,8 @@ impl EnvBuilder {
             extra: Vec::new(),
             bundle: None,
             disk_limit: None,
+            watch: None,
+            rust: None,
         };
 
         let forwarded = Arc::new(AtomicU64::new(0));
@@ -1731,7 +2050,9 @@ impl EnvBuilder {
                     ),
                 ));
             }
-            BuildOutcome::DiskLimit { .. } | BuildOutcome::OutOfMemory { .. } => {
+            BuildOutcome::DiskLimit { .. }
+            | BuildOutcome::DiskLow { .. }
+            | BuildOutcome::OutOfMemory { .. } => {
                 unreachable!("`plain` turned them into a failure")
             }
             BuildOutcome::Failed { step, code } => {
@@ -1777,7 +2098,10 @@ impl EnvBuilder {
         lease: &Lease,
     ) -> Result<()> {
         if spec.kind == EnvKind::RustCargo {
-            return Err(rust_cargo::not_built_yet());
+            return rust_cargo::build(
+                self, spec, env_dir, build_dir, log_path, sink, runner, lease,
+            )
+            .await;
         }
         // The lockfile is read again: a spec may be older than the file, and
         // the checks must hold for what is built.
@@ -1901,7 +2225,9 @@ impl EnvBuilder {
                 let tail = log_tail(log_path, 4096);
                 return Err(classify_failure(step, code, &tail, &report));
             }
-            BuildOutcome::DiskLimit { .. } | BuildOutcome::OutOfMemory { .. } => {
+            BuildOutcome::DiskLimit { .. }
+            | BuildOutcome::DiskLow { .. }
+            | BuildOutcome::OutOfMemory { .. } => {
                 unreachable!("`plain` turned them into a failure")
             }
         }
@@ -3193,6 +3519,66 @@ mod tests {
         assert!(extra_steps(&spec, env_dir).is_err());
     }
 
+    /// A tree with the directory `d` (holding 1 MB) and the file `f`.
+    fn swappable() -> (tempfile::TempDir, impl Fn() + Send + 'static) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        std::fs::write(dir.path().join("d/big"), vec![1u8; 1_000_000]).unwrap();
+        std::fs::write(dir.path().join("f"), b"").unwrap();
+        let (a, b) = (dir.path().join("d"), dir.path().join("f"));
+        let swap = move || {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &a,
+                rustix::fs::CWD,
+                &b,
+                rustix::fs::RenameFlags::EXCHANGE,
+            )
+            .unwrap();
+        };
+        (dir, swap)
+    }
+
+    #[test]
+    fn a_swap_that_happens_once_passes_and_one_in_a_loop_stops_the_build() {
+        // Once: the walk is unsettled, walks again, and counts the tree.
+        let (dir, swap) = swappable();
+        let mut calls = 0;
+        let size = measure_with(dir.path(), &mut || {
+            calls += 1;
+            if calls == 1 {
+                swap();
+            }
+        });
+        assert!((1_000_000..u64::MAX).contains(&size), "{size}");
+        // At every look at an entry: over any limit.
+        let (dir, swap) = swappable();
+        assert_eq!(measure_with(dir.path(), &mut || swap()), u64::MAX);
+        // No swap: the plain figure.
+        let (dir, _) = swappable();
+        let size = measure_tree(dir.path());
+        assert!((1_000_000..u64::MAX).contains(&size), "{size}");
+    }
+
+    #[test]
+    fn a_tree_swapped_by_another_thread_in_a_loop_is_measured_without_hanging() {
+        let (dir, swap) = swappable();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let swapper = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                swap();
+            }
+        });
+        let started = Instant::now();
+        for _ in 0..200 {
+            measure_tree(dir.path());
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
     #[test]
     fn a_tree_deeper_than_the_longest_path_is_measured() {
         use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
@@ -3249,6 +3635,8 @@ mod tests {
             extra: Vec::new(),
             bundle: None,
             disk_limit: limit,
+            watch: None,
+            rust: None,
         };
         let script = "head -c 4000000 /dev/zero > big; sleep 5";
         let started = Instant::now();
@@ -3261,6 +3649,49 @@ mod tests {
         let outcome = LocalRunner.run(&job(None, quick)).await.unwrap();
         assert_eq!(outcome, BuildOutcome::Succeeded);
         assert!(measure_tree(dir.path()) >= 4_000_000);
+    }
+
+    #[tokio::test]
+    async fn the_environment_counts_with_the_scratch_and_the_peak_is_kept() {
+        DISK_MEASURE_MS.store(50, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("scratch/project");
+        let environment = dir.path().join("env");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(&environment).unwrap();
+        let log = dir.path().join("build.log");
+        std::fs::write(&log, "").unwrap();
+        let peak = Peak::default();
+        let job = BuildJob {
+            build_id: BuildId::new(),
+            kind: EnvKind::RustCargo,
+            environment_key: "a".repeat(64),
+            interpreter: "/usr/bin/cargo".into(),
+            proxy_port: 0,
+            steps: vec![BuildStep {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!(
+                        "head -c 800000 /dev/zero > big; head -c 800000 /dev/zero > {}/big; sleep 5",
+                        environment.display()
+                    ),
+                ],
+            }],
+            env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            workdir: project.clone(),
+            log,
+            timeout: Duration::from_secs(30),
+            extra: Vec::new(),
+            bundle: None,
+            // Each alone is under the limit; together they are over it.
+            disk_limit: Some(1_200_000),
+            watch: Some(DiskWatch::new(environment, peak.clone())),
+            rust: None,
+        };
+        let outcome = LocalRunner.run(&job).await.unwrap();
+        assert_eq!(outcome, BuildOutcome::DiskLimit { step: 0 });
+        assert!(peak.0.load(Ordering::Relaxed) >= 1_600_000);
     }
 
     #[tokio::test]
@@ -3288,6 +3719,8 @@ mod tests {
             extra,
             bundle: Some(dir.path().to_path_buf()),
             disk_limit: None,
+            watch: None,
+            rust: None,
         };
         let good = job(vec![
             step(
@@ -5400,5 +5833,86 @@ mod tests {
             assert!(builder.record(&key).is_none(), "a build's tree");
             assert_eq!(builder.platform_changed(&key), None);
         }
+    }
+
+    #[tokio::test]
+    async fn one_rust_build_runs_at_a_time_beside_other_builds() {
+        let slots = BuildSlots::with_rust(2, 1);
+        assert_eq!(slots.available(), 2);
+        assert_eq!(slots.available_rust(), 1);
+        let first = slots.take(true).await.unwrap();
+        // A second Rust build waits for the first, and holds no turn of the
+        // others while it waits.
+        let waiting = {
+            let slots = slots.clone();
+            tokio::spawn(async move {
+                let _turn = slots.take(true).await.unwrap();
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(slots.available(), 1, "the waiting build holds no turn");
+        // A build that is not Rust still runs.
+        let other = slots.take(false).await.unwrap();
+        assert_eq!(slots.available(), 0);
+        drop(other);
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(slots.available_rust(), 1);
+        // Turns are shared by the clones.
+        assert!(slots.shared_with(&slots.clone()));
+        assert!(!slots.shared_with(&BuildSlots::with_rust(2, 1)));
+    }
+
+    #[tokio::test]
+    async fn a_build_on_a_nearly_full_disk_is_stopped_as_disk_low() {
+        DISK_MEASURE_MS.store(50, Ordering::Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("scratch/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let log = dir.path().join("build.log");
+        std::fs::write(&log, "").unwrap();
+        let mut watch = DiskWatch::new(dir.path().join("env"), Peak::default());
+        // Only the environment's disk is full.
+        watch.low = |place| place.ends_with("tmp-env-disk") || place == Path::new("/nonesuch");
+        let envs = dir.path().join("tmp-env-disk");
+        watch.environment = envs.join("env");
+        let job = BuildJob {
+            build_id: BuildId::new(),
+            kind: EnvKind::RustCargo,
+            environment_key: "a".repeat(64),
+            interpreter: "/usr/bin/cargo".into(),
+            proxy_port: 0,
+            steps: vec![BuildStep {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "sleep 5".into()],
+            }],
+            env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            workdir: project,
+            log: log.clone(),
+            timeout: Duration::from_secs(30),
+            extra: Vec::new(),
+            bundle: None,
+            disk_limit: Some(1 << 30),
+            watch: Some(watch),
+            rust: None,
+        };
+        let started = Instant::now();
+        let outcome = LocalRunner.run(&job).await.unwrap();
+        assert_eq!(outcome, BuildOutcome::DiskLow { step: 0 });
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(said.contains("too little free space"), "{said}");
+    }
+
+    #[test]
+    fn the_reserve_is_a_gibibyte_or_a_twentieth_of_the_disk() {
+        assert_eq!(reserve_for(100 << 30), 1 << 30);
+        assert_eq!(reserve_for(10 << 30), (10 << 30) / 20);
+        assert_eq!(reserve_for(0), 0);
+        assert!(!disk_is_low(Path::new("/nonexistent-place")));
     }
 }

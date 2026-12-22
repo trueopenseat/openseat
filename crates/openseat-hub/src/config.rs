@@ -484,6 +484,16 @@ pub fn build_settings(config: &HubConfig) -> BuildSettings {
         cargo_repository: config.repositories.cargo.clone(),
         timeout: config.builds.timeout.as_std(),
         max_concurrent: config.builds.concurrent as usize,
+        max_rust_concurrent: config.builds.rust.concurrent as usize,
+        rust_limits: {
+            let rust = config.builds.rust.effective(&config.builds);
+            openseat_exec::env::RustLimits {
+                timeout: rust.timeout.as_std(),
+                cpu: rust.cpu,
+                memory: rust.memory.as_bytes(),
+                disk: rust.disk.as_bytes(),
+            }
+        },
         backend: backend.to_owned(),
         extra_env: build_env_from(&config.default_backend().kind, |name| {
             std::env::var(name).ok()
@@ -595,6 +605,32 @@ mod tests {
              path = \"/usr/bin/python3\"\n"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn rust_limits_fall_back_to_the_builds_table_and_use_their_own_when_set() {
+        let gib = |n: u64| n << 30;
+        let plain = build_settings(&access_text("", "[builds]\ncpu = 6\nmemory = \"12GiB\"\n"));
+        assert_eq!(plain.rust_limits.cpu, 6.0);
+        assert_eq!(plain.rust_limits.memory, gib(12));
+        assert_eq!(plain.rust_limits.jobs(), 6);
+        assert_eq!(plain.rust_limits.disk, gib(20));
+        assert_eq!(
+            plain.rust_limits.timeout,
+            std::time::Duration::from_secs(3600)
+        );
+        let own = build_settings(&access_text(
+            "",
+            "[builds]\ncpu = 6\n[builds.rust]\ncpu = 1.5\nmemory = \"2GiB\"\ndisk = \"3GiB\"\ntimeout = \"2h\"\n",
+        ));
+        assert_eq!(own.rust_limits.cpu, 1.5);
+        assert_eq!(own.rust_limits.jobs(), 2);
+        assert_eq!(own.rust_limits.memory, gib(2));
+        assert_eq!(own.rust_limits.disk, gib(3));
+        assert_eq!(
+            own.rust_limits.timeout,
+            std::time::Duration::from_secs(7200)
+        );
     }
 
     fn access_text(server: &str, tail: &str) -> HubConfig {

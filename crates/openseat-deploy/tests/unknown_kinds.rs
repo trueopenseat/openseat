@@ -1,6 +1,7 @@
 //! A version whose plan is of an environment kind this release does not
-//! know (the Rust kinds of the next release) is listed, never run and
-//! reported once (C13, RS-36).
+//! know is listed, never run and reported once (C13, RS-36). The kind
+//! `rust_cargo` is known since the Rust build exists; `prebuilt_binary` and
+//! a kind that nothing has named yet are not.
 
 mod common;
 
@@ -9,6 +10,7 @@ use openseat_dispatch::InstanceState;
 
 const RUST_ENVIRONMENT: &str =
     r#"{"kind":"rust_cargo","lockfile":"Cargo.lock","bin":"hello","profile":"release"}"#;
+const FUTURE_ENVIRONMENT: &str = r#"{"kind":"container_image","image":"example"}"#;
 const BINARY_ENVIRONMENT: &str = r#"{"kind":"prebuilt_binary","path":"dist/worker"}"#;
 
 /// Writes `environment` into the stored plan of the version, as the next
@@ -23,7 +25,7 @@ async fn write_environment(hub: &Hub, version: &openseat_store::model::Version, 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_version_with_a_rust_plan_is_listed_never_run_and_reported_once() {
+async fn a_version_with_a_plan_of_an_unknown_kind_is_listed_never_run_and_reported_once() {
     use openseat_store::repo::DeploymentRepo;
     let hub = Hub::new().await;
     let space = hub.space("sales").await;
@@ -33,7 +35,12 @@ async fn a_version_with_a_rust_plan_is_listed_never_run_and_reported_once() {
     let version = hub.active_version(space.id).await;
     let ready = hub.instances(space.id, InstanceState::Ready);
     assert_eq!(ready.len(), 1, "{ready:?}");
+    // `rust_cargo` is understood.
     write_environment(&hub, &version, RUST_ENVIRONMENT).await;
+    let all = hub.store.list_versions(space.id).await.unwrap();
+    let listed = all.iter().find(|v| v.id == version.id).unwrap();
+    assert_eq!(listed.not_understood, None);
+    write_environment(&hub, &version, FUTURE_ENVIRONMENT).await;
     let all = hub.store.list_versions(space.id).await.unwrap();
     let listed = all.iter().find(|v| v.id == version.id).unwrap();
     assert_eq!(listed.not_understood, Some("plan"));

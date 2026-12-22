@@ -452,8 +452,8 @@ this table does not set them.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `timeout` | duration | `"1h"` | How long each step of a build may take, the fetch and the compile each (for now they do not share one deadline); at least `"1m"`. |
-| `memory` | size | `[builds] memory` | Memory for one build. |
+| `timeout` | duration | `"1h"` | How long a build may take: one deadline for the fetch and the compile together, the compile getting what the fetch left; at least `"1m"`. |
+| `memory` | size | `[builds] memory` | Memory for one build; at least `"256MiB"`. |
 | `cpu` | number | `[builds] cpu` | CPUs for one build. Cargo runs that many jobs, rounded up. |
 | `disk` | size | `"20GiB"` | The most a build may write, in its scratch directory and its environment together; at least `"1GiB"`. |
 | `concurrent` | integer | `1` | How many Rust builds run at once; at least `1`, and not more than `[builds] concurrent`. |

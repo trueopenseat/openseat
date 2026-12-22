@@ -911,7 +911,7 @@ pub(crate) fn make_backends(
     // (R13).
     let run_log_limit = config::deploy_config(config).runs.log_limit;
     // One limit of concurrent builds for the whole Hub.
-    let slots = BuildSlots::new(builds.max_concurrent);
+    let slots = BuildSlots::for_settings(&builds);
     let mut given: HashMap<String, Arc<dyn KindBackend>> = given.into_iter().collect();
     let mut made = Vec::new();
     for entry in kinds::entries(config) {
