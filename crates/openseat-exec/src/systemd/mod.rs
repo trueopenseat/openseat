@@ -1410,6 +1410,10 @@ impl HelperRunner {
                             ))
                         {
                             BuildOutcome::DiskLimit { step }
+                        } else if info.exit_code
+                            == Some(i32::from(openseat_types::helper_protocol::DISK_LOW_STATUS))
+                        {
+                            BuildOutcome::DiskLow { step }
                         } else {
                             BuildOutcome::Failed {
                                 step,
@@ -3320,6 +3324,14 @@ mod tests {
             (
                 (UnitState::Failed, Some(i32::from(DISK_LIMIT_STATUS)), false),
                 BuildOutcome::DiskLimit { step: 1 },
+            ),
+            (
+                (
+                    UnitState::Failed,
+                    Some(i32::from(openseat_types::helper_protocol::DISK_LOW_STATUS)),
+                    false,
+                ),
+                BuildOutcome::DiskLow { step: 1 },
             ),
             (
                 (UnitState::Failed, Some(101), false),

@@ -560,3 +560,37 @@ async fn a_data_row_on_a_backend_not_configured_keeps_the_id_over_restarts_and_p
 fn silent() -> Error {
     Error::new(ErrorCode::InstanceLost, "the helper does not answer")
 }
+
+/// RS-36: a run of a version whose environment is of a kind a newer
+/// release wrote does not start, and says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_an_environment_of_an_unknown_kind_is_refused() {
+    let hub = Hub::new().await;
+    let space = script(&hub, "nightly").await;
+    let version = hub.active_version(space.id).await;
+    openseat_store::testing_roles::write_environment_kind(
+        &hub.store.inner,
+        version.environment_id.unwrap(),
+        "prebuilt_binary_future",
+    )
+    .await
+    .unwrap();
+    let run = hub
+        .deployer
+        .request_run(space.id, Some(hub.user))
+        .await
+        .unwrap();
+    let run = hub.run_ended(run.id).await;
+    assert!(
+        run.state.is_terminal() && run.state != RunState::Succeeded,
+        "{run:?}"
+    );
+    assert!(
+        run.message
+            .as_deref()
+            .unwrap_or("")
+            .contains("newer release"),
+        "{run:?}"
+    );
+    assert!(hub.fake.run_specs().is_empty());
+}

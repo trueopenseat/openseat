@@ -128,9 +128,10 @@ pub struct RustScan {
 /// [`toolchain::probe`] accepts it. Its version is the release (`1.97.0`),
 /// or `beta` or `nightly-YYYY-MM-DD` for a toolchain of that channel.
 ///
-/// A toolchain is run only when its `cargo`, its `rustc`, its `lib` and every
-/// directory above their real places are owned by root or by the user who runs this command, and
-/// none of them can be written by the group or others (a sticky directory
+/// A toolchain is run only when its `cargo`, its `rustc`, its `lib` (which
+/// must hold `rustlib`) and every directory above their real places are
+/// owned by root or by the user who runs this command, and none of them can
+/// be written by the group or others (a sticky directory
 /// such as `/tmp` is let through). So a user's toolchain is never run by
 /// root, and nobody else's files are run by anybody. The rest are listed in
 /// `skipped`, as are toolchains whose version `[[interpreters.rust]]` would
@@ -158,7 +159,7 @@ pub fn rust_toolchains_in(rustup_home: &Path) -> RustScan {
         let checked = real_toolchain(&cargo, &rustc).and_then(|(cargo, rustc, root)| {
             trusted(&cargo, me)?;
             trusted(&rustc, me)?;
-            trusted(&root.join("lib"), me)?;
+            trusted_library(&root, me)?;
             Ok(cargo)
         });
         let cargo = match checked {
@@ -206,6 +207,34 @@ fn real_toolchain(
     }
     let root = bin.parent().ok_or("`bin` has no directory")?.to_path_buf();
     Ok((cargo, rustc, root))
+}
+
+/// The checks on a toolchain's library, as the helper makes them: `<root>/lib`
+/// is a directory with `rustlib` in it, it is looked at by its real place, and
+/// so is each shared library in it (`*.so`, `*.so.*`): the compiler loads
+/// `librustc_driver`, `libstd`, `libLLVM` and others from there.
+fn trusted_library(root: &Path, me: u32) -> std::result::Result<(), String> {
+    let real = |path: &Path| {
+        std::fs::canonicalize(path).map_err(|e| format!("{}: {}", path.display(), e.kind()))
+    };
+    let lib = real(&root.join("lib"))?;
+    trusted(&lib, me)?;
+    let rustlib =
+        real(&lib.join("rustlib")).map_err(|_| format!("`{}` has no `rustlib`", lib.display()))?;
+    if !rustlib.is_dir() {
+        return Err(format!("`{}` is not a directory", rustlib.display()));
+    }
+    trusted(&rustlib, me)?;
+    let entries =
+        std::fs::read_dir(&lib).map_err(|e| format!("{}: {}", lib.display(), e.kind()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".so") || name.contains(".so.") {
+            trusted(&real(&entry.path())?, me)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether `real`, a real path, and every directory above it is owned by
@@ -550,7 +579,7 @@ mod tests {
     fn rust_toolchains_under_a_rustup_home_are_printed_by_their_own_cargo() {
         let home = tempfile::tempdir().unwrap();
         let fake = |name: &str, release: &str| {
-            mkdirs(home.path(), &["toolchains", name, "lib"]);
+            mkdirs(home.path(), &["toolchains", name, "lib", "rustlib"]);
             let bin = mkdirs(home.path(), &["toolchains", name, "bin"]);
             script(
                 &bin,
@@ -579,7 +608,7 @@ mod tests {
             std::fs::hard_link(proxy.join("rustup"), proxy.join(name)).unwrap();
         }
         // A toolchain directory whose proxy is linked in.
-        mkdirs(home.path(), &["toolchains", "broken", "lib"]);
+        mkdirs(home.path(), &["toolchains", "broken", "lib", "rustlib"]);
         let bad = mkdirs(home.path(), &["toolchains", "broken", "bin"]);
         for name in ["cargo", "rustc"] {
             std::fs::hard_link(proxy.join("rustup"), bad.join(name)).unwrap();
@@ -634,7 +663,7 @@ mod tests {
 
     /// A fake toolchain named `name` under `home`.
     fn fake_toolchain(home: &Path, name: &str, release: &str) -> PathBuf {
-        mkdirs(home, &["toolchains", name, "lib"]);
+        mkdirs(home, &["toolchains", name, "lib", "rustlib"]);
         let bin = mkdirs(home, &["toolchains", name, "bin"]);
         script(
             &bin,
@@ -745,6 +774,46 @@ mod tests {
         assert!(scan.found.is_empty(), "{scan:?}");
         assert!(scan.skipped[0].contains("lib"), "{scan:?}");
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_library_must_have_rustlib_and_trusted_driver_files() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = fake_toolchain(home.path(), "1.97.0-x", "1.97.0");
+        let lib = bin.parent().unwrap().join("lib");
+        assert_eq!(rust_toolchains_in(home.path()).found.len(), 1);
+        // A compiler library others can write.
+        let driver = lib.join("librustc_driver-abc.so");
+        std::fs::write(&driver, "x").unwrap();
+        std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let scan = rust_toolchains_in(home.path());
+        assert!(scan.found.is_empty(), "{scan:?}");
+        assert!(scan.skipped[0].contains("librustc_driver"), "{scan:?}");
+        std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(rust_toolchains_in(home.path()).found.len(), 1);
+        // A driver file that is a link is looked at where it points.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("target.so");
+        std::fs::write(&target, "x").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
+        std::fs::remove_file(&driver).unwrap();
+        std::os::unix::fs::symlink(&target, lib.join("librustc_driver-link.so")).unwrap();
+        let scan = rust_toolchains_in(home.path());
+        assert!(scan.found.is_empty(), "{scan:?}");
+        std::fs::remove_file(lib.join("librustc_driver-link.so")).unwrap();
+        // The libraries `rustc` loads besides its driver.
+        let llvm = lib.join("libLLVM-21.so.1");
+        std::fs::write(&llvm, "x").unwrap();
+        std::fs::set_permissions(&llvm, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let scan = rust_toolchains_in(home.path());
+        assert!(scan.found.is_empty(), "{scan:?}");
+        assert!(scan.skipped[0].contains("libLLVM"), "{scan:?}");
+        std::fs::remove_file(&llvm).unwrap();
+        // No `rustlib`: not a toolchain.
+        std::fs::remove_dir(lib.join("rustlib")).unwrap();
+        let scan = rust_toolchains_in(home.path());
+        assert!(scan.found.is_empty(), "{scan:?}");
+        assert!(scan.skipped[0].contains("rustlib"), "{scan:?}");
     }
 
     #[test]

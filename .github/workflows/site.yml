@@ -50,7 +50,8 @@ on:
       - "crates/openseat-types/hub.example.toml"
       - ".github/workflows/site.yml"
   schedule:
-    # Once a week: the pages again, and the check of external links.
+    # Once a week: the pages again, the accessibility checks, and the
+    # check of external links.
     - cron: "41 3 * * 1"
   workflow_dispatch:
 
@@ -259,11 +260,13 @@ jobs:
   # The accessibility checks of the theme, run in a browser over the built
   # `dev`: five kinds of check at 320, 375 and 1280 px, light and dark, with
   # and without scripts. Blocking on a release tag (and a tag's deploy needs
-  # it); on `main` it is reported: the job fails inside, which shows in its
-  # log and summary, but the run goes on and deploys.
+  # it). It does not run on a push to `main`: there it runs once a week and
+  # when the workflow is started by hand, and it is reported: the job fails
+  # inside, which shows in its log and summary, but the run goes on and
+  # deploys.
   a11y:
     needs: [versions, build]
-    if: ${{ !cancelled() && needs.versions.result == 'success' && needs.build.result != 'cancelled' }}
+    if: ${{ !cancelled() && needs.versions.result == 'success' && needs.build.result != 'cancelled' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/')) }}
     runs-on: ubuntu-24.04
     continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
     concurrency:

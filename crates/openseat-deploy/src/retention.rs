@@ -442,6 +442,11 @@ impl<S: Store + 'static> Deployer<S> {
         let cutoff = now.saturating_sub(millis(inner.config.retention.env_unused));
         let mut removed = 0;
         for environment in inner.store.list_environments_unused_since(cutoff).await? {
+            // A kind a newer release wrote: kept whatever its age (the store
+            // does not offer it here either).
+            if !environment.kind.is_known() {
+                continue;
+            }
             // An environment recorded on no backend (a row of an upgraded
             // installation) has a directory that nothing names: removing
             // nothing and deleting the row would leave it on disk for good.

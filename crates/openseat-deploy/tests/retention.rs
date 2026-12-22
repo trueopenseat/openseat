@@ -858,3 +858,44 @@ async fn a_deployment_that_finds_its_key_removed_stores_it_again() {
         Some(used)
     );
 }
+
+/// RS-36: an environment of a kind a newer release wrote is kept by the
+/// clean-up, however old it is, with its directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_environment_of_a_kind_this_release_does_not_know_is_never_removed() {
+    use openseat_store::model::{Environment, EnvironmentKind, EnvironmentState};
+    let hub = Hub::new().await;
+    let make = |key: &str| Environment {
+        id: openseat_types::id::EnvironmentId::new(),
+        created_at: hub.now(),
+        updated_at: hub.now(),
+        revision: 1,
+        key: key.to_owned(),
+        kind: EnvironmentKind::PythonUv,
+        private_space_id: None,
+        state: EnvironmentState::Ready,
+        size: None,
+        last_used_at: hub.now(),
+        backend: Some(DEFAULT.to_owned()),
+        image_id: None,
+    };
+    let (known, future) = (make(&"a".repeat(64)), make(&"b".repeat(64)));
+    for row in [&known, &future] {
+        hub.store.insert_environment(row).await.unwrap();
+        std::fs::create_dir_all(hub.layout.environment(&row.key)).unwrap();
+    }
+    openseat_store::testing_roles::write_environment_kind(
+        &hub.store.inner,
+        future.id,
+        "prebuilt_binary_future",
+    )
+    .await
+    .unwrap();
+    let report = hub.deployer.run_once(hub.now() + 60 * DAY).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.environments, 1);
+    assert!(hub.store.environment(known.id).await.unwrap().is_none());
+    let kept = hub.store.environment(future.id).await.unwrap().unwrap();
+    assert_eq!(kept.kind, EnvironmentKind::Unknown);
+    assert!(hub.layout.environment(&future.key).is_dir());
+}
