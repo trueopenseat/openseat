@@ -646,18 +646,23 @@ fn disk_interval() -> Duration {
 /// A directory of the Hub's own user without the modes to read it is
 /// given `u+rwx` first.
 pub(crate) fn measure_tree(dir: &Path) -> u64 {
-    measure_with(dir, &mut || {})
+    measure_with(dir, &mut || {}, &mut || {})
 }
 
 /// [`measure_tree`], with `between` called after each directory entry is
-/// looked at and before it is opened, where a test changes it.
+/// looked at and before it is opened, and `listed` called after a directory's
+/// names are read and before the first is looked at, where a test changes
+/// the tree.
 ///
 /// An entry that was a directory and is a link or a file when it is looked
 /// at again makes the measure unsettled: something swaps it while the walk
-/// runs. The whole tree is then walked once more at once. A swap that
+/// runs. So does an entry whose type differs between the directory's listing
+/// and its status. The inode is not held to the listing: a compiler replaces
+/// files by renaming over them all the time, and a changed inode says
+/// nothing of a directory hidden from the walk. The whole tree is then walked once more at once. A swap that
 /// happened once passes; the measure that is unsettled twice is over the
 /// limit, as a swap in a loop is the only way to hide a tree from a walk.
-fn measure_with(dir: &Path, between: &mut dyn FnMut()) -> u64 {
+fn measure_with(dir: &Path, between: &mut dyn FnMut(), listed: &mut dyn FnMut()) -> u64 {
     use rustix::fs::CWD;
     let me = rustix::process::geteuid().as_raw();
     for _ in 0..2 {
@@ -671,7 +676,14 @@ fn measure_with(dir: &Path, between: &mut dyn FnMut()) -> u64 {
         };
         let mut total = 0u64;
         let mut unsettled = false;
-        match walk(root, stat.st_dev, me, &mut total, &mut unsettled, between) {
+        match walk(
+            root,
+            stat.st_dev,
+            me,
+            &mut total,
+            &mut unsettled,
+            (&mut *between, &mut *listed),
+        ) {
             Ok(()) if !unsettled => return total,
             Ok(()) => {}
             Err(()) => return u64::MAX,
@@ -737,8 +749,9 @@ fn walk(
     me: u32,
     total: &mut u64,
     unsettled: &mut bool,
-    between: &mut dyn FnMut(),
+    hooks: (&mut dyn FnMut(), &mut dyn FnMut()),
 ) -> std::result::Result<(), ()> {
+    let (between, listed) = hooks;
     use rustix::fs::{AtFlags, Dir, FileType, Mode, fchmod, fstat, statat};
     use rustix::io::Errno;
     let stat = fstat(&fd).map_err(|_| ())?;
@@ -754,13 +767,19 @@ fn walk(
             let entry = entry.map_err(|_| ())?;
             let name = entry.file_name().to_bytes();
             if name != b"." && name != b".." {
-                names.push(std::ffi::OsString::from(
-                    <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name),
+                // What the listing says of the entry is kept, to be held
+                // against its status.
+                names.push((
+                    std::ffi::OsString::from(
+                        <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name),
+                    ),
+                    entry.file_type(),
                 ));
             }
         }
     }
-    for name in names {
+    listed();
+    for (name, listed_type) in names {
         // An entry that turns into a link or a file between its name being
         // read and its being opened is looked at once more, so that a build
         // that swaps directories does not stop by chance.
@@ -772,6 +791,13 @@ fn walk(
             };
             if stat.st_dev != device {
                 break;
+            }
+            // The listing and the status disagree: the entry was replaced
+            // between the two.
+            let now = FileType::from_raw_mode(stat.st_mode);
+            let kind_changed = listed_type != FileType::Unknown && listed_type != now;
+            if kind_changed && attempt == 0 {
+                *unsettled = true;
             }
             let size = u64::try_from(stat.st_blocks)
                 .unwrap_or(0)
@@ -789,7 +815,14 @@ fn walk(
             match open_directory(&fd, name.as_os_str(), me) {
                 Ok(Some(child)) => {
                     *total = total.saturating_add(size);
-                    walk(child, device, me, total, unsettled, between)?;
+                    walk(
+                        child,
+                        device,
+                        me,
+                        total,
+                        unsettled,
+                        (&mut *between, &mut *listed),
+                    )?;
                     break;
                 }
                 Ok(None) => break,
@@ -3544,20 +3577,61 @@ mod tests {
         // Once: the walk is unsettled, walks again, and counts the tree.
         let (dir, swap) = swappable();
         let mut calls = 0;
-        let size = measure_with(dir.path(), &mut || {
+        let size = measure_with(
+            dir.path(),
+            &mut || {
+                calls += 1;
+                if calls == 1 {
+                    swap();
+                }
+            },
+            &mut || {},
+        );
+        assert!((1_000_000..u64::MAX).contains(&size), "{size}");
+        // At every look at an entry: over any limit.
+        let (dir, swap) = swappable();
+        assert_eq!(
+            measure_with(dir.path(), &mut || swap(), &mut || {}),
+            u64::MAX
+        );
+        // No swap: the plain figure.
+        let (dir, _) = swappable();
+        let size = measure_tree(dir.path());
+        assert!((1_000_000..u64::MAX).contains(&size), "{size}");
+    }
+
+    #[test]
+    fn an_entry_replaced_between_the_listing_and_its_status_is_not_missed() {
+        // Once: the walk is unsettled, walks again, and counts the tree.
+        let (dir, swap) = swappable();
+        let mut calls = 0;
+        let size = measure_with(dir.path(), &mut || {}, &mut || {
             calls += 1;
             if calls == 1 {
                 swap();
             }
         });
         assert!((1_000_000..u64::MAX).contains(&size), "{size}");
-        // At every look at an entry: over any limit.
+        // After every listing: over any limit, and not a small figure that
+        // hides the directory.
         let (dir, swap) = swappable();
-        assert_eq!(measure_with(dir.path(), &mut || swap()), u64::MAX);
-        // No swap: the plain figure.
-        let (dir, _) = swappable();
-        let size = measure_tree(dir.path());
-        assert!((1_000_000..u64::MAX).contains(&size), "{size}");
+        assert_eq!(
+            measure_with(dir.path(), &mut || {}, &mut || swap()),
+            u64::MAX
+        );
+        // A file replaced by another file is not a swap of a directory.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), vec![1u8; 100_000]).unwrap();
+        std::fs::write(dir.path().join("spare"), vec![1u8; 100_000]).unwrap();
+        let (a, spare) = (dir.path().join("a"), dir.path().join("spare"));
+        let mut calls = 0;
+        let size = measure_with(dir.path(), &mut || {}, &mut || {
+            calls += 1;
+            if calls == 1 {
+                std::fs::rename(&spare, &a).unwrap();
+            }
+        });
+        assert!(size < u64::MAX, "{size}");
     }
 
     #[test]

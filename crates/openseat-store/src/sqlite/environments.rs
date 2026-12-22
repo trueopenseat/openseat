@@ -19,7 +19,7 @@ fn environment_from(row: &SqliteRow) -> StoreResult<Environment> {
         updated_at: get(row, "updated_at")?,
         revision: get(row, "revision")?,
         key: get(row, "key")?,
-        kind: word(row, "kind", EnvironmentKind::parse)?,
+        kind: EnvironmentKind::from_stored(&get::<String>(row, "kind")?),
         private_space_id: parsed_opt(row, "private_space_id")?,
         state: word(row, "state", EnvironmentState::parse)?,
         size: get(row, "size")?,
@@ -87,6 +87,10 @@ impl SqliteStore {
 
 impl EnvironmentRepo for SqliteStore {
     async fn insert_environment(&self, environment: &Environment) -> StoreResult<()> {
+        let kind = environment
+            .kind
+            .as_stored()
+            .ok_or(StoreError::Invalid(crate::model::UNKNOWN_KIND_NOT_WRITTEN))?;
         let changed = execute(
             sqlx::query(
                 "INSERT INTO environments (id, created_at, updated_at, revision, key, kind,
@@ -99,7 +103,7 @@ impl EnvironmentRepo for SqliteStore {
             .bind(environment.updated_at)
             .bind(environment.revision)
             .bind(&environment.key)
-            .bind(environment.kind.as_str())
+            .bind(kind)
             .bind(environment.private_space_id.map(|s| s.to_string()))
             .bind(environment.state.as_str())
             .bind(environment.size)
@@ -152,6 +156,7 @@ impl EnvironmentRepo for SqliteStore {
             sqlx::query(
                 "SELECT * FROM environments
                  WHERE last_used_at < ?
+                   AND kind IN ('python_uv', 'r_renv', 'rust_cargo')
                    AND NOT EXISTS
                        (SELECT 1 FROM versions WHERE versions.environment_id = environments.id)
                  ORDER BY last_used_at, id",

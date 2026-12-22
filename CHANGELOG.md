@@ -274,6 +274,21 @@ See the status and the known limitations in the [README](./README.md).
   directory in its environment, then `/usr/local/bin`, `/usr/bin` and `/bin`,
   and its spec names no interpreter. The spec hash still covers the toolchain
   the version was built with, so a new toolchain is a new hash.
+- The store reads an environment kind it does not know, one that a newer
+  release wrote, as `Unknown` and keeps it, as it does for roles. Such an
+  environment is listed, never built, run or deleted: the clean-up leaves it
+  alone however old it is, and a version that uses it is reported by
+  `node.version_unavailable`. Nothing is written to the database for this:
+  there is no migration, and `environments.kind` stays plain text.
+- `openseat-hub detect-interpreters` looks at a Rust toolchain's library as
+  the helper does: `lib` must hold `rustlib`, and `lib` and each
+  `librustc_driver-*.so` are checked at their real places. A probe that ran
+  too long is stopped before its process is reaped.
+- The disk measure of the `process` backend notices a directory that was
+  swapped for a file between its listing and its status.
+- On the `systemd` backend a Rust build stopped because the disk had too
+  little free space is reported as `restore.disk_low`, not as the size
+  limit. A helper older than this one still ends it as the size limit.
 
 ### Dashboard: the Kubernetes views
 

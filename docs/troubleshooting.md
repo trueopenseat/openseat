@@ -833,9 +833,9 @@ The disk a Rust build works on, or the one its environment is made on, had
 less free space than the reserve (1 GiB or 5 % of the disk, whichever is
 smaller). The build was not begun, or it was stopped. The detail `cause` is
 `low_free_space`. The operator frees space on the disk of the data directory
-and the deploy is tried again. On the `systemd` backend the helper stops a
-build for a low disk with the same status as for its size limit, so that
-case is told as `restore.disk_limit`; the build log says which it was.
+and the deploy is tried again. A helper older than this release stops a build
+for a low disk with the same status as for its size limit, so that case is
+told as `restore.disk_limit`; the build log says which it was.
 
 ### `restore.interpreter_unavailable`
 

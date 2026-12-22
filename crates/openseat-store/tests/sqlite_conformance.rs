@@ -3106,3 +3106,13 @@ async fn a_role_in_use_is_moved_to_its_replacement_in_one_step() {
     let store = hub_store(&dir).await;
     conformance::roles::a_role_in_use_is_moved_to_its_replacement_in_one_step(&store).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_environment_kind_this_release_does_not_know_is_read_listed_and_kept() {
+    let dir = TempDir::new().unwrap();
+    let store = hub_store(&dir).await;
+    conformance::crud::an_environment_kind_this_release_does_not_know_is_read_listed_and_kept(
+        &store,
+    )
+    .await;
+}

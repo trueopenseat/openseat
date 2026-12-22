@@ -159,6 +159,11 @@ pub fn toolchain_root(cargo: &Path) -> PathBuf {
 /// step's own.
 pub const DISK_LIMIT_STATUS: u8 = 89;
 
+/// The status a `watch-disk` ends with when the disk had less free space
+/// than its reserve. A helper before this one ended with
+/// [`DISK_LIMIT_STATUS`] for it too, which the Hub still reads as the limit.
+pub const DISK_LOW_STATUS: u8 = 88;
+
 /// The most features a Rust selection may name.
 pub const MAX_RUST_FEATURES: usize = 64;
 
