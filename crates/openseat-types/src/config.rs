@@ -777,6 +777,25 @@ pub struct RepositoriesConfig {
     /// Rust build to use it; that is checked when a build is planned.
     #[serde(skip_serializing_if = "is_default_cargo_repository")]
     pub cargo: String,
+    /// Further Cargo registries a Rust build may use, besides `cargo`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cargo_registries: Vec<CargoRegistryConfig>,
+}
+
+/// One entry of `[[repositories.cargo_registries]]`: a private Cargo
+/// registry and, if it asks for one, where its token is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CargoRegistryConfig {
+    /// The name `Cargo.lock` and `Cargo.toml` use for it; a Cargo name,
+    /// and not `crates-io`.
+    pub name: String,
+    /// `sparse+https://...` or `registry+https://...`.
+    pub index: String,
+    /// The file that holds the token: root's, mode 0600. Only the helper
+    /// reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<PathBuf>,
 }
 
 /// The Cargo registry a Rust build uses when none is named.
@@ -796,6 +815,7 @@ impl Default for RepositoriesConfig {
             r: None,
             r_platform: "noble".to_owned(),
             cargo: DEFAULT_CARGO_REPOSITORY.to_owned(),
+            cargo_registries: Vec::new(),
         }
     }
 }
@@ -4178,7 +4198,81 @@ impl HubConfig {
             cargo_registry_host(&self.repositories.cargo).is_some(),
             "repositories.cargo",
             "must be a URL that begins with sparse+https:// or registry+https://, with a host name, an optional port and no user name or password; a sparse+ URL ends in /",
-        )
+        )?;
+        self.validate_cargo_registries()
+    }
+
+    fn validate_cargo_registries(&self) -> Check {
+        let r = &self.repositories;
+        let mut seen: Vec<(&str, &str)> = Vec::new();
+        let with_token = r
+            .cargo_registries
+            .iter()
+            .filter(|e| e.token_file.is_some())
+            .count();
+        ensure(
+            with_token <= crate::helper_protocol::MAX_REGISTRY_CREDENTIALS,
+            "repositories.cargo_registries",
+            &format!(
+                "at most {} registries may have a `token_file`; {with_token} have one",
+                crate::helper_protocol::MAX_REGISTRY_CREDENTIALS
+            ),
+        )?;
+        for (n, entry) in r.cargo_registries.iter().enumerate() {
+            let key = format!("repositories.cargo_registries[{n}]");
+            if let Some(why) = crate::plan::rust_name_refused("name", &entry.name) {
+                return Err(fail(&format!("{key}.name"), why));
+            }
+            ensure(
+                entry.name != "crates-io",
+                &format!("{key}.name"),
+                "cannot be `crates-io`, which is `repositories.cargo`",
+            )?;
+            ensure(
+                cargo_registry_host(&entry.index).is_some(),
+                &format!("{key}.index"),
+                "must be a URL that begins with sparse+https:// or registry+https://, with a host name, an optional port and no user name or password; a sparse+ URL ends in /",
+            )?;
+            ensure(
+                entry.index != r.cargo,
+                &format!("{key}.index"),
+                "is the registry of `repositories.cargo`; list it there",
+            )?;
+            for (name, index) in &seen {
+                ensure(
+                    *name != entry.name,
+                    &format!("{key}.name"),
+                    &format!("`{}` is listed twice", entry.name),
+                )?;
+                ensure(
+                    *index != entry.index,
+                    &format!("{key}.index"),
+                    &format!("`{}` is listed twice", entry.index),
+                )?;
+            }
+            seen.push((&entry.name, &entry.index));
+            if let Some(file) = &entry.token_file {
+                ensure(
+                    entry.index.starts_with("sparse+"),
+                    &format!("{key}.token_file"),
+                    "needs a sparse index: Cargo gives a token to a `sparse+https://` registry only; a `registry+https://` (git) index cannot have one",
+                )?;
+                absolute(&format!("{key}.token_file"), file)?;
+                ensure(
+                    file.components().all(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::RootDir | std::path::Component::Normal(_)
+                        )
+                    }) && file
+                        .to_str()
+                        .is_some_and(|t| !t.chars().any(char::is_control) && !t.contains(':')),
+                    &format!("{key}.token_file"),
+                    "must be a plain absolute path: no `.` or `..` part, no `:` and no control character",
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn validate_interpreters(&self) -> Check {
@@ -7120,6 +7214,7 @@ path = "/usr/bin/python3.12"
             r#"{"python":[],"r":[]}"#
         );
         assert!(!text.contains("builds.rust"), "{text}");
+        assert!(!text.contains("cargo_registries"), "{text}");
         assert_eq!(config.repositories.cargo, DEFAULT_CARGO_REPOSITORY);
         // A named repository is written back.
         let named = HubConfig::parse(&with(
@@ -7218,6 +7313,115 @@ path = "/usr/bin/python3.12"
             Some("crates.example.test")
         );
         assert_eq!(cargo_registry_host("sparse+https://a@b.test/"), None);
+    }
+
+    #[test]
+    fn private_cargo_registries_are_listed_and_checked() {
+        let entry = |text: &str| {
+            format!(
+                "{MINIMAL}\n[[repositories.cargo_registries]]\nname = \"corp\"\n\
+                 index = \"sparse+https://crates.example.test/\"\n{text}"
+            )
+        };
+        let config =
+            HubConfig::parse(&entry("token_file = \"/etc/openseat/corp.token\"\n")).unwrap();
+        let [corp] = &config.repositories.cargo_registries[..] else {
+            panic!("one registry")
+        };
+        assert_eq!(corp.name, "corp");
+        assert_eq!(
+            corp.token_file.as_deref(),
+            Some(Path::new("/etc/openseat/corp.token"))
+        );
+        // Written back, and read again.
+        let written = toml::to_string(&config).unwrap();
+        assert_eq!(
+            HubConfig::parse(&written).unwrap().repositories,
+            config.repositories
+        );
+        // No token is allowed.
+        HubConfig::parse(&entry("")).unwrap();
+        let bad = |replace: (&str, &str), extra: &str| {
+            error_of(&entry(extra).replacen(replace.0, replace.1, 1))
+        };
+        for (replace, extra, key) in [
+            (("corp", "crates-io"), "", "name"),
+            (("corp", "-x"), "", "name"),
+            (("corp", "a b"), "", "name"),
+            (
+                (
+                    "sparse+https://crates.example.test/",
+                    "https://crates.example.test/",
+                ),
+                "",
+                "index",
+            ),
+            (
+                (
+                    "sparse+https://crates.example.test/",
+                    "sparse+https://u:p@crates.example.test/",
+                ),
+                "",
+                "index",
+            ),
+            (
+                (
+                    "sparse+https://crates.example.test/",
+                    DEFAULT_CARGO_REPOSITORY,
+                ),
+                "",
+                "index",
+            ),
+            (("x", "x"), "token_file = \"token\"\n", "token_file"),
+            (("x", "x"), "token_file = \"/etc/../token\"\n", "token_file"),
+            (("x", "x"), "token_file = \"/etc/a:b\"\n", "token_file"),
+        ] {
+            let error = bad(replace, extra);
+            assert!(
+                error.contains(&format!("cargo_registries[0].{key}")),
+                "{replace:?} {extra}: {error}"
+            );
+        }
+        // A git index cannot have a token: Cargo gives one to a sparse index only.
+        let git = entry("token_file = \"/etc/openseat/corp.token\"\n").replacen(
+            "sparse+https://crates.example.test/",
+            "registry+https://crates.example.test/index",
+            1,
+        );
+        let error = error_of(&git);
+        assert!(error.contains("cargo_registries[0].token_file"), "{error}");
+        assert!(error.contains("sparse"), "{error}");
+        HubConfig::parse(&git.replace("token_file = \"/etc/openseat/corp.token\"\n", "")).unwrap();
+        // At most 16 registries have a token.
+        let many = |n: usize| {
+            let mut text = MINIMAL.to_owned();
+            for i in 0..n {
+                text.push_str(&format!(
+                    "\n[[repositories.cargo_registries]]\nname = \"r{i}\"\n\
+                     index = \"sparse+https://r{i}.example.test/\"\n\
+                     token_file = \"/etc/openseat/r{i}.token\"\n"
+                ));
+            }
+            text
+        };
+        HubConfig::parse(&many(16)).unwrap();
+        let error = error_of(&many(17));
+        assert!(error.contains("at most 16"), "{error}");
+        // Two with one name, or one index.
+        let twice =
+            |second: &str| format!("{}\n[[repositories.cargo_registries]]\n{second}", entry(""));
+        let error = error_of(&twice(
+            "name = \"corp\"\nindex = \"sparse+https://other.example.test/\"\n",
+        ));
+        assert!(error.contains("listed twice"), "{error}");
+        let error = error_of(&twice(
+            "name = \"other\"\nindex = \"sparse+https://crates.example.test/\"\n",
+        ));
+        assert!(error.contains("listed twice"), "{error}");
+        HubConfig::parse(&twice(
+            "name = \"other\"\nindex = \"sparse+https://other.example.test/\"\n",
+        ))
+        .unwrap();
     }
 
     #[test]

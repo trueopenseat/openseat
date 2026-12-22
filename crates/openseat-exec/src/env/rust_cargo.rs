@@ -309,6 +309,9 @@ impl EnvBuilder {
             allowed_hosts: &self.settings.allowed_hosts,
         };
         let hosts = lock.check(&repos, vendor.is_some())?;
+        if vendor.is_none() && !self.secrets_kept {
+            refuse_private_registry(&lock, &self.settings.cargo_registries)?;
+        }
 
         let listed = super::interpreters::match_toolchain(rust.as_deref(), &self.settings.rust)?;
         let toolchain = self.probed_toolchain(&listed)?;
@@ -517,6 +520,10 @@ const VENDORED: &str = "vendored";
 pub struct CargoConfig<'a> {
     /// `repositories.cargo`.
     pub cargo_repository: &'a str,
+    /// The program a registry's token is asked of: the shim. `None` is
+    /// where the packages put it; only a test of the whole flow names
+    /// another.
+    pub shim: Option<&'a str>,
     /// The loopback port of the build's proxy, for the fetch phase.
     pub proxy_port: Option<u16>,
     /// A file of certificates the proxy's peers are checked against.
@@ -531,6 +538,21 @@ pub struct CargoConfig<'a> {
     /// The listed registries the lockfile uses. Each is named in
     /// `[registries]`; with `vendor` its source is replaced as well.
     pub registries: &'a [CargoRegistry],
+}
+
+/// Refuses a lockfile that uses a registry with a token, for a backend that
+/// cannot keep the token from the build's code.
+fn refuse_private_registry(lock: &cargo_lock::CargoLock, listed: &[CargoRegistry]) -> Result<()> {
+    match lock.used_registries(listed).iter().find(|r| r.token) {
+        Some(registry) => Err(Error::new(
+            ErrorCode::RestorePrivateRegistryUnsupported,
+            format!(
+                "the registry `{}` needs a token, and a `process` backend cannot keep it from the build's code; deploy on a `systemd` backend, or vendor the dependencies",
+                registry.name
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The text of `cargo-home/config.toml`. Cargo reads no other
@@ -592,10 +614,26 @@ pub fn cargo_config(c: &CargoConfig<'_>) -> String {
     if !c.registries.is_empty() {
         let mut registries = toml::Table::new();
         for registry in c.registries {
-            registries.insert(
-                registry.name.clone(),
-                Value::Table(table([("index", text(&registry.index))])),
-            );
+            let mut entry = table([("index", text(&registry.index))]);
+            // The token is the helper's, given to the fetch step alone; the
+            // provider is the shim, which prints it for Cargo. With vendored
+            // sources nothing is fetched and no token is asked for.
+            if registry.token && c.vendor.is_none() {
+                entry.insert(
+                    "credential-provider".into(),
+                    Value::Array(
+                        [
+                            "cargo:token-from-stdout",
+                            c.shim.unwrap_or(openseat_types::podman::SHIM_PATH),
+                            "cargo-credential",
+                            registry.name.as_str(),
+                        ]
+                        .map(text)
+                        .to_vec(),
+                    ),
+                );
+            }
+            registries.insert(registry.name.clone(), Value::Table(entry));
         }
         root.insert("registries".into(), Value::Table(registries));
     }
@@ -728,6 +766,7 @@ fn rust_start(
         features,
         default_features: selection.default_features,
         profile: selection.profile.clone(),
+        registry_credentials: Vec::new(),
     }
 }
 
@@ -1106,6 +1145,9 @@ pub(super) async fn build(
     let hosts = lock.check(&repos, rust.vendor.is_some())?;
     let git_sources = lock.git_sources();
     let used_registries = lock.used_registries(&settings.cargo_registries);
+    if rust.vendor.is_none() && !runner.keeps_secrets_from_builds() {
+        refuse_private_registry(&lock, &settings.cargo_registries)?;
+    }
 
     let (unfinished, old_build) = (env_dir.to_path_buf(), build_dir.to_path_buf());
     super::off_runtime(Some(lease), move || super::remove_tree(&unfinished))
@@ -1236,6 +1278,7 @@ pub(super) async fn build(
     let cainfo = settings.extra_env.get("SSL_CERT_FILE").cloned();
     let config = cargo_config(&CargoConfig {
         cargo_repository: &settings.cargo_repository,
+        shim: Some(&settings.credential_shim),
         proxy_port: proxy.as_ref().map(|_| proxy_port),
         cainfo: cainfo.as_deref(),
         vendor: vendor_dir.as_deref(),
@@ -1254,6 +1297,18 @@ pub(super) async fn build(
     let fetch = proxy
         .as_ref()
         .and_then(|_| fetch_job(spec, &dirs, proxy_port, settings, log_path));
+    // The fetch step alone is given the tokens, by name; the helper finds
+    // each file in its own configuration.
+    let fetch = fetch.map(|mut job| {
+        if let Some(start) = job.rust.as_mut() {
+            start.registry_credentials = used_registries
+                .iter()
+                .filter(|r| r.token)
+                .map(|r| r.name.clone())
+                .collect();
+        }
+        job
+    });
     let compile = compile_job(spec, &dirs, settings, log_path, jobs).ok_or_else(not_built_yet)?;
     // Where the Hub measures the build itself (`process`), it counts the
     // scratch directory and the environment together against
@@ -1297,10 +1352,11 @@ pub(super) async fn build(
             dirs.cargo_home.clone(),
             hosts.clone(),
         );
-        let (repository, cainfo, vendor_dir) = (
+        let (repository, cainfo, vendor_dir, shim) = (
             settings.cargo_repository.clone(),
             cainfo.clone(),
             vendor_dir.clone(),
+            settings.credential_shim.clone(),
         );
         let (git_sources, used_registries) = (git_sources.clone(), used_registries.clone());
         let vendored = rust.vendor.is_some();
@@ -1315,6 +1371,7 @@ pub(super) async fn build(
             // written again without the one and with the other closed.
             let again = cargo_config(&CargoConfig {
                 cargo_repository: &repository,
+                shim: Some(&shim),
                 proxy_port: None,
                 cainfo: cainfo.as_deref(),
                 vendor: vendor_dir.as_deref(),
@@ -2724,6 +2781,7 @@ mod tests {
         let listed = [CargoRegistry {
             name: "corp".into(),
             index: "https://cargo.example.test/index".into(),
+            token: false,
         }];
         let lock = cargo_lock::read(VENDOR_LOCK).unwrap();
         let used = lock.used_registries(&listed);
@@ -2745,7 +2803,92 @@ mod tests {
         vec![CargoRegistry {
             name: "corp".into(),
             index: "sparse+https://cargo.example.test/index/".into(),
+            token: false,
         }]
+    }
+
+    fn corp_with_token() -> Vec<CargoRegistry> {
+        let mut listed = corp();
+        listed[0].token = true;
+        listed
+    }
+
+    #[test]
+    fn a_private_registry_is_named_with_the_hubs_provider_and_no_token() {
+        let lock = cargo_lock::read(VENDOR_LOCK).unwrap();
+        let used = lock.used_registries(&corp_with_token());
+        assert!(used[0].token);
+        let text = cargo_config(&CargoConfig {
+            registries: &used,
+            ..CargoConfig::default()
+        });
+        let parsed: toml::Table = text.parse().unwrap();
+        let entry = &parsed["registries"]["corp"];
+        assert_eq!(
+            entry["index"].as_str(),
+            Some("sparse+https://cargo.example.test/index/")
+        );
+        let provider: Vec<&str> = entry["credential-provider"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            provider,
+            [
+                "cargo:token-from-stdout",
+                "/usr/lib/openseat/shim",
+                "cargo-credential",
+                "corp"
+            ]
+        );
+        assert!(
+            !text.contains("token_file") && !text.contains("secret"),
+            "{text}"
+        );
+        // A registry without a token has no provider, and a vendored build,
+        // which fetches nothing, has none either.
+        let plain = cargo_config(&CargoConfig {
+            registries: &lock.used_registries(&corp()),
+            ..CargoConfig::default()
+        });
+        assert!(!plain.contains("credential-provider"), "{plain}");
+        let vendored = cargo_config(&CargoConfig {
+            vendor: Some("/v"),
+            registries: &used,
+            ..CargoConfig::default()
+        });
+        assert!(!vendored.contains("credential-provider"), "{vendored}");
+    }
+
+    #[test]
+    fn a_process_backend_refuses_a_registry_with_a_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = bundle(tmp.path());
+        std::fs::write(root.join("Cargo.lock"), VENDOR_LOCK).unwrap();
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        let make = |secrets_kept: bool, token: bool| {
+            let mut b = builder(tmp.path(), &[("1.97.0", "1.97.0")], "2.39");
+            b.settings.cargo_registries = if token { corp_with_token() } else { corp() };
+            b.settings.allowed_hosts = vec![
+                "index.crates.io".into(),
+                "static.crates.io".into(),
+                "cargo.example.test".into(),
+                "git.example.test".into(),
+            ];
+            b.with_secrets_kept(secrets_kept)
+        };
+        let e = make(false, true).plan(&plan(), &root, space()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::RestorePrivateRegistryUnsupported);
+        assert!(e.message.contains("`corp`"), "{}", e.message);
+        assert!(e.message.contains("systemd"), "{}", e.message);
+        // With vendored sources, or a registry without a token, or a
+        // backend that keeps the token, it is planned.
+        let vendored = with(|p| set_vendor(p, "vendor"));
+        make(false, true).plan(&vendored, &root, space()).unwrap();
+        make(false, false).plan(&plan(), &root, space()).unwrap();
+        make(true, true).plan(&plan(), &root, space()).unwrap();
     }
 
     #[test]
@@ -2862,6 +3005,7 @@ mod tests {
         let registry = CargoRegistry {
             name: "c\"]\n[build]\nrustc-wrapper = \"/bin/sh\"\n[x".into(),
             index: injected.into(),
+            token: false,
         };
         let text = cargo_config(&CargoConfig {
             vendor: Some(injected),

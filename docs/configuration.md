@@ -489,6 +489,33 @@ inside it, where a relay carries each connection to the Unix socket of
 the build's proxy. So `allowed_hosts` is everything a build can reach,
 on port 443 only.
 
+### `[[repositories.cargo_registries]]`
+
+A private Cargo registry, besides `cargo`. One entry for each registry.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `name` | text | none, required | The name Cargo uses for it: 1 to 64 letters, digits, `_` or `-`, not starting with `-`. Not `crates-io`. Listed once. It must be the same name the project's `Cargo.toml` gives the registry (`registry = "<name>"`): the Hub writes the registry's name from this entry, and a project that uses another name for the same index is not given the token, and Cargo fails with "registry index was not found in any configuration". |
+| `index` | text | none, required | `sparse+https://` or `registry+https://`, with a host name and an optional port, and no user name or password (a `sparse+` URL ends in `/`). Listed once, and not the same as `cargo`. |
+| `token_file` | path | unset | The file that holds the registry's token. A plain absolute path. Leave it out for a registry that needs no token. Only a `sparse+` index can have one, and at most 16 entries may. |
+
+```toml
+[[repositories.cargo_registries]]
+name = "corp"
+index = "sparse+https://crates.example.test/index/"
+token_file = "/etc/openseat/corp.token"
+```
+
+The token file is root's, a regular file (not a link), with mode `0600`.
+Its directories, up to `/`, are root's, are not links, and cannot be
+written by the group or others. Only the helper reads it: it gives the
+token to the fetch step of a build as a systemd credential, never as an
+environment variable, and the compile step has none. The helper refuses a
+build whose token file is not like that, and says which file and what is
+wrong. The index host must be in `allowed_hosts`. A `process` backend
+cannot keep the token from the build, and refuses a build that needs one
+(from F13).
+
 ## `[[interpreters.python]]` and `[[interpreters.r]]`
 
 One entry for each installed interpreter. At least one entry in total is

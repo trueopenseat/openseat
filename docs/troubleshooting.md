@@ -845,6 +845,21 @@ and the deploy is tried again. On the `systemd` backend the helper stops a
 build for a low disk with the same status as for its size limit, so that
 case is told as `restore.disk_limit`; the build log says which it was.
 
+### `restore.private_registry_unsupported`
+
+HTTP none. Fault: operator.
+
+The project's dependencies come from a registry that needs a token, and this
+backend cannot keep the token from the build. Use a `systemd` backend, or
+vendor the dependencies with `cargo vendor` and set `[runtime] vendor`. The
+message names the registry.
+
+The registry's name in the project's `Cargo.toml` (`registry = "<name>"`)
+must be the `name` the operator gave it in `[[repositories.cargo_registries]]`.
+The Hub writes the registry under the operator's name, and the project cannot
+use the token under another one. With another name Cargo fails with
+"registry index was not found in any configuration".
+
 ### `restore.interpreter_unavailable`
 
 HTTP none. Fault: operator.

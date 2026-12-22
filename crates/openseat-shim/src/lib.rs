@@ -48,6 +48,7 @@
 //! `process` (C82); the library holds no `unsafe`.
 
 pub mod archive;
+pub mod cargo_credential;
 pub mod deadline;
 pub mod envfile;
 pub mod exec;

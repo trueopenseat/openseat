@@ -274,6 +274,13 @@ See the status and the known limitations in the [README](./README.md).
   directory in its environment, then `/usr/local/bin`, `/usr/bin` and `/bin`,
   and its spec names no interpreter. The spec hash still covers the toolchain
   the version was built with, so a new toolchain is a new hash.
+- A Rust build can use a private Cargo registry.
+  `[[repositories.cargo_registries]]` lists each one with its `name`, its
+  `index` and an optional `token_file` (root's, mode 0600, in directories
+  that only root can write, with no link on the way). The helper gives the
+  token to the fetch step only, as a systemd credential, and
+  `shim cargo-credential <name>` prints it for Cargo. The helper protocol
+  is version 8.
 - A Rust project can bring its dependencies in a vendor directory
   (`[runtime] vendor`). The build then uses no network at all: the Hub
   writes the Cargo configuration so that crates.io, every git source of the
@@ -299,6 +306,20 @@ See the status and the known limitations in the [README](./README.md).
   content, and a rollback to a version of it, is refused with the new code
   `plan.cluster_mixed` (HTTP 409), naming the nodes; finish the upgrade and
   deploy again.
+
+- Rust builds can fetch crates from the private registries listed in
+  `[[repositories.cargo_registries]]`. The Hub writes the registry's index
+  and, when it has a `token_file`, a Cargo credential provider that is
+  `shim cargo-credential <name>`; it never reads the token. On the
+  `systemd` backend the token reaches the fetch step only, as a systemd
+  credential, and the Hub first asks the helper whether it reads protocol
+  version 8. A `process` backend cannot keep a token from the build's code,
+  and refuses such a project at plan with the new code
+  `restore.private_registry_unsupported`; deploy on a `systemd` backend, or
+  vendor the dependencies.
+  A `token_file` needs a `sparse+` index, at most 16 registries may have
+  one, and the registry's name in the project's `Cargo.toml` must be the
+  name in `[[repositories.cargo_registries]]`.
 
 ### Dashboard: the Kubernetes views
 
