@@ -2114,6 +2114,10 @@ fn the_dashboard_has_its_name_its_wordmark_and_a_title_for_each_screen() {
     let wordmark = &seen["wordmark"];
     assert_eq!(wordmark["href"], "#/", "{seen}");
     assert_eq!(wordmark["text_nodes"], 0, "{seen}");
+    assert!(
+        seen["wordmark_gap"].as_f64().expect("the gap") >= 5.0,
+        "{seen}"
+    );
     let kids = wordmark["children"].as_array().expect("the wordmark");
     assert_eq!(kids.len(), 3, "{seen}");
     let want = [

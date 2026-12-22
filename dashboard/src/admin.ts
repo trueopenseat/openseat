@@ -204,8 +204,8 @@ function userActions(user: UserRow, at: string, message: HTMLElement): HTMLEleme
     button("Make " + roleWords(r), { kind: "user_role", name: user.name, role: r }),
   );
   return h(
-    "span",
-    null,
+    "div",
+    { class: "actions" },
     ...roles,
     user.disabled
       ? button("Enable", { kind: "user_enable", name: user.name })

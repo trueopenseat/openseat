@@ -2683,7 +2683,7 @@ function userActions(user, at, message) {
         },
     });
     const roles = ROLES.filter((r) => r !== user.role).map((r) => button("Make " + roleWords(r), { kind: "user_role", name: user.name, role: r }));
-    return h("span", null, ...roles, user.disabled
+    return h("div", { class: "actions" }, ...roles, user.disabled
         ? button("Enable", { kind: "user_enable", name: user.name })
         : button("Disable", { kind: "user_disable", name: user.name }), button("Reset password", { kind: "user_reset_password", name: user.name }));
 }
