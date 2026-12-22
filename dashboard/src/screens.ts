@@ -944,6 +944,7 @@ function notFound(): void {
 async function show(): Promise<void> {
   screenCount += 1;
   const mine = screenCount;
+  markSide();
   // A note about a review that ended belongs to the screen it came back to.
   const note = document.getElementById("note");
   if (note !== null) {

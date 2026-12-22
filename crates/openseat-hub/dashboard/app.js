@@ -5,7 +5,7 @@ const TAGS = [
     "summary", "table", "tbody", "td", "th", "thead", "tr", "ul",
 ];
 const ATTRIBUTES = [
-    "aria-busy", "aria-current", "aria-label", "aria-live", "aria-selected", "class", "disabled",
+    "aria-busy", "aria-current", "aria-hidden", "aria-label", "aria-live", "aria-selected", "class", "disabled",
     "hidden", "href", "id", "open", "placeholder", "rel", "role", "scope", "tabindex", "title",
     "type", "value", "data-state", "autocomplete", "data-1p-ignore", "data-lpignore",
 ];
@@ -126,6 +126,115 @@ function focusHeading() {
 function focusNode(el) {
     el.setAttribute("tabindex", "-1");
     el.focus();
+}
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const SVG_SHAPES = ["circle", "path", "rect"];
+const SVG_ATTRIBUTES = ["cx", "cy", "d", "height", "r", "rx", "width", "x", "y"];
+const ICONS = {
+    grid: [
+        ["rect", { x: 3, y: 3, width: 7, height: 7, rx: 1.5 }],
+        ["rect", { x: 14, y: 3, width: 7, height: 7, rx: 1.5 }],
+        ["rect", { x: 3, y: 14, width: 7, height: 7, rx: 1.5 }],
+        ["rect", { x: 14, y: 14, width: 7, height: 7, rx: 1.5 }],
+    ],
+    users: [
+        ["circle", { cx: 9, cy: 8, r: 3.5 }],
+        ["path", { d: "M2.5 20c.6-3.6 3-5.5 6.5-5.5s5.9 1.9 6.5 5.5M16 5a3.2 3.2 0 0 1 0 6M18.5 14.8c1.8.8 2.8 2.5 3 5" }],
+    ],
+    user: [
+        ["circle", { cx: 12, cy: 8, r: 4 }],
+        ["path", { d: "M4 21c.8-4 3.8-6 8-6s7.2 2 8 6" }],
+    ],
+    plug: [["path", { d: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4" }]],
+    server: [
+        ["rect", { x: 3, y: 4, width: 18, height: 7, rx: 2 }],
+        ["rect", { x: 3, y: 13, width: 18, height: 7, rx: 2 }],
+        ["path", { d: "M7 7.5h.01M7 16.5h.01" }],
+    ],
+    list: [["path", { d: "M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" }]],
+    find: [
+        ["circle", { cx: 11, cy: 11, r: 7 }],
+        ["path", { d: "m20 20-4-4" }],
+    ],
+    out: [["path", { d: "M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" }]],
+    back: [["path", { d: "m15 5-7 7 7 7" }]],
+    git: [
+        ["circle", { cx: 6, cy: 5, r: 2.5 }],
+        ["circle", { cx: 6, cy: 19, r: 2.5 }],
+        ["circle", { cx: 18, cy: 9, r: 2.5 }],
+        ["path", { d: "M6 7.5v9M18 11.5c0 3-6 2-11 5.5" }],
+    ],
+    up: [["path", { d: "M12 16V4M7 9l5-5 5 5M4 20h16" }]],
+    key: [
+        ["circle", { cx: 8, cy: 15, r: 4 }],
+        ["path", { d: "m11 12 9-9M16 7l3 3" }],
+    ],
+    gear: [
+        ["path", { d: "M4 7h10M18 7h2M4 17h2M10 17h10" }],
+        ["circle", { cx: 16, cy: 7, r: 2 }],
+        ["circle", { cx: 8, cy: 17, r: 2 }],
+    ],
+    bell: [["path", { d: "M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4" }]],
+    mail: [
+        ["rect", { x: 3, y: 5, width: 18, height: 14, rx: 2 }],
+        ["path", { d: "m4 7 8 6 8-6" }],
+    ],
+    link: [["path", { d: "M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1" }]],
+    layers: [["path", { d: "m12 3 9 5-9 5-9-5zM3 13l9 5 9-5" }]],
+    file: [["path", { d: "M6 3h8l4 4v14H6zM14 3v4h4M9 13h6M9 17h6" }]],
+    pulse: [["path", { d: "M3 12h4l3-7 4 14 3-7h4" }]],
+    play: [["path", { d: "M7 4v16l13-8z" }]],
+    clock: [
+        ["circle", { cx: 12, cy: 12, r: 9 }],
+        ["path", { d: "M12 7v5l3 2" }],
+    ],
+    group: [
+        ["circle", { cx: 8, cy: 9, r: 3 }],
+        ["circle", { cx: 17, cy: 10, r: 2.5 }],
+        ["path", { d: "M2.5 19c.5-3 2.7-4.5 5.5-4.5s5 1.5 5.5 4.5M15 15c2.8-.5 5.5.5 6.5 4" }],
+    ],
+};
+function icon(name) {
+    const drawing = ICONS[name];
+    const svg = document.createElementNS(SVG_NAMESPACE, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    for (const [shape, attrs] of drawing) {
+        if (!SVG_SHAPES.includes(shape)) {
+            throw new Error("a shape that is not on the list");
+        }
+        const part = document.createElementNS(SVG_NAMESPACE, shape);
+        for (const attribute of SVG_ATTRIBUTES) {
+            const value = attrs[attribute];
+            if (value !== undefined) {
+                part.setAttribute(attribute, String(value));
+            }
+        }
+        svg.appendChild(part);
+    }
+    return svg;
+}
+const TILE_CLASSES = 8;
+function initials(text) {
+    const words = Array.from(text.matchAll(/[\p{L}\p{N}]+/gu), (m) => m[0]);
+    const letters = words.slice(0, 2).map((w) => Array.from(w)[0] ?? "");
+    return letters.join("").toUpperCase();
+}
+function tile(title, name) {
+    let sum = 0;
+    for (const ch of name) {
+        sum = (sum * 31 + (ch.codePointAt(0) ?? 0)) % 997;
+    }
+    const label = initials(title === null || title === "" ? name : title);
+    return h("span", { class: "tile t" + String(sum % TILE_CLASSES), "aria-hidden": "true" }, label === "" ? "?" : label);
+}
+function markCurrent(el, current) {
+    if (current) {
+        el.setAttribute("aria-current", "page");
+    }
+    else {
+        el.removeAttribute("aria-current");
+    }
 }
 function whenTheRouteChanges(run) {
     window.addEventListener("hashchange", run);
@@ -1332,6 +1441,7 @@ function notFound() {
 async function show() {
     screenCount += 1;
     const mine = screenCount;
+    markSide();
     const note = document.getElementById("note");
     if (note !== null) {
         mount(note);
@@ -2586,9 +2696,6 @@ const ADMIN_PARTS = [
     ["events", "Event log"],
     ["status", "Server status"],
 ];
-function adminNav(current) {
-    return h("nav", { "aria-label": "Parts of the administration" }, h("ul", { class: "tabs" }, ...ADMIN_PARTS.map(([key, label]) => h("li", null, h("a", { href: route("admin", key), "aria-current": key === current ? "page" : false }, label)))));
-}
 async function adminScreen(mine, part) {
     const view = root();
     if (!mayAdminister()) {
@@ -2597,7 +2704,7 @@ async function adminScreen(mine, part) {
     }
     const body = h("div", null);
     const known = ADMIN_PARTS.some(([key]) => key === part) ? part : "users";
-    mount(view, h("h1", null, "Administration"), adminNav(known), body);
+    mount(view, h("h1", null, "Administration"), body);
     switch (known) {
         case "groups":
             await groupsScreen(mine, body);
@@ -3343,12 +3450,37 @@ function hubFromPage() {
 function wordmark() {
     return h("a", { href: route(), class: "wordmark" }, h("span", { class: "wordmark-name" }, "OpenSeat"), h("span", { class: "wordmark-ipa", role: "img", "aria-label": "pronounced open seat" }, "/əu.pən'si:t/"), h("span", { class: "product" }, "Dashboard"));
 }
+function sideLink(href, iconName, text) {
+    return h("a", { href, class: "n", "aria-label": text }, icon(iconName), h("span", null, text));
+}
+const SIDE_ADMIN = [
+    ["users", "user", "Users"],
+    ["groups", "group", "Groups"],
+    ["integrations", "plug", "Integrations"],
+    ["backends", "server", "Backends"],
+    ["nodes", "layers", "Nodes"],
+    ["images", "gear", "Images"],
+    ["types", "file", "Content types"],
+    ["events", "list", "Event log"],
+    ["status", "pulse", "Server status"],
+];
+function markSide() {
+    const parts = routeParts() ?? [];
+    const place = parts[0] === "admin" ? route("admin", parts[1] ?? "users") : route();
+    const links = document.querySelectorAll("#top a.n");
+    links.forEach((el) => {
+        if (el instanceof HTMLElement) {
+            const href = el.getAttribute("href");
+            markCurrent(el, href === place);
+        }
+    });
+}
 function frame(user, admin) {
     const top = document.getElementById("top");
     if (top === null) {
         return;
     }
-    mount(top, h("header", { class: "top" }, on(h("a", { href: "#main", class: "skip" }, "Skip to the content"), {
+    mount(top, on(h("a", { href: "#main", class: "skip" }, "Skip to the content"), {
         click: (event) => {
             event.preventDefault();
             const main = document.getElementById("main");
@@ -3356,7 +3488,8 @@ function frame(user, admin) {
                 focusNode(main);
             }
         },
-    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, h("ul", { class: "bar" }, h("li", null, "Signed in as ", bdi(user)), admin ? h("li", null, link(route("admin", "users"), "Administration")) : null, h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")), h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() }))))));
+    }), wordmark(), h("nav", { "aria-label": "The dashboard" }, sideLink(route(), "grid", "Spaces"), admin ? h("p", { class: "label" }, "Administration") : null, ...(admin ? SIDE_ADMIN.map(([key, name, text]) => sideLink(route("admin", key), name, text)) : [])), h("div", { class: "me" }, h("div", { class: "who" }, h("span", { class: "av", "aria-hidden": "true" }, initials(user).slice(0, 1) || "?"), h("span", { class: "name" }, "Signed in as ", bdi(user))), h("nav", { "aria-label": "Your account" }, sideLink(getHubOrigin() + "/auth/account", "user", "Account pages"), on(sideLink(getHubOrigin() + "/", "out", "Sign out at the Hub"), { click: () => forgetSession() }))));
+    markSide();
 }
 function problem(text, retry) {
     const view = document.getElementById("view");

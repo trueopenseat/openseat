@@ -32,6 +32,38 @@ function wordmark(): HTMLElement {
   );
 }
 
+// A link of the sidebar: an icon beside the word. The icon is for the eye; the
+// link's name is its word.
+function sideLink(href: string, iconName: IconName, text: string): HTMLElement {
+  return h("a", { href, class: "n", "aria-label": text }, icon(iconName), h("span", null, text));
+}
+
+// The links of the sidebar, in the order they are drawn.
+const SIDE_ADMIN: [string, IconName, string][] = [
+  ["users", "user", "Users"],
+  ["groups", "group", "Groups"],
+  ["integrations", "plug", "Integrations"],
+  ["backends", "server", "Backends"],
+  ["nodes", "layers", "Nodes"],
+  ["images", "gear", "Images"],
+  ["types", "file", "Content types"],
+  ["events", "list", "Event log"],
+  ["status", "pulse", "Server status"],
+];
+
+// Marks the link of the screen that is shown (`aria-current`).
+function markSide(): void {
+  const parts = routeParts() ?? [];
+  const place = parts[0] === "admin" ? route("admin", parts[1] ?? "users") : route();
+  const links = document.querySelectorAll("#top a.n");
+  links.forEach((el) => {
+    if (el instanceof HTMLElement) {
+      const href = el.getAttribute("href");
+      markCurrent(el, href === place);
+    }
+  });
+}
+
 function frame(user: string, admin: boolean): void {
   const top = document.getElementById("top");
   if (top === null) {
@@ -39,38 +71,41 @@ function frame(user: string, admin: boolean): void {
   }
   mount(
     top,
+    // The skip link moves the keyboard to the main part. It leaves the address
+    // alone: `#main` is no screen.
+    on(h("a", { href: "#main", class: "skip" }, "Skip to the content"), {
+      click: (event) => {
+        event.preventDefault();
+        const main = document.getElementById("main");
+        if (main !== null) {
+          focusNode(main);
+        }
+      },
+    }),
+    wordmark(),
     h(
-      "header",
-      { class: "top" },
-      // The skip link moves the keyboard to the main part. It leaves the address
-      // alone: `#main` is no screen.
-      on(h("a", { href: "#main", class: "skip" }, "Skip to the content"), {
-        click: (event) => {
-          event.preventDefault();
-          const main = document.getElementById("main");
-          if (main !== null) {
-            focusNode(main);
-          }
-        },
-      }),
-      wordmark(),
+      "nav",
+      { "aria-label": "The dashboard" },
+      sideLink(route(), "grid", "Spaces"),
+      // The administration is for an administrator: no link for anyone else.
+      admin ? h("p", { class: "label" }, "Administration") : null,
+      ...(admin ? SIDE_ADMIN.map(([key, name, text]) => sideLink(route("admin", key), name, text)) : []),
+    ),
+    h(
+      "div",
+      { class: "me" },
+      h("div", { class: "who" }, h("span", { class: "av", "aria-hidden": "true" }, initials(user).slice(0, 1) || "?"), h("span", { class: "name" }, "Signed in as ", bdi(user))),
       h(
         "nav",
-        { "aria-label": "The dashboard" },
-        h(
-          "ul",
-          { class: "bar" },
-          h("li", null, "Signed in as ", bdi(user)),
-          // The administration is for an administrator: no link for anyone else.
-          admin ? h("li", null, link(route("admin", "users"), "Administration")) : null,
-          h("li", null, link(getHubOrigin() + "/auth/account", "Account pages")),
-          // The Hub's sign-out is a form that posts to the Hub; its front page
-          // has the button. The token is forgotten on the way.
-          h("li", null, on(link(getHubOrigin() + "/", "Sign out at the Hub"), { click: () => forgetSession() })),
-        ),
+        { "aria-label": "Your account" },
+        sideLink(getHubOrigin() + "/auth/account", "user", "Account pages"),
+        // The Hub's sign-out is a form that posts to the Hub; its front page
+        // has the button. The token is forgotten on the way.
+        on(sideLink(getHubOrigin() + "/", "out", "Sign out at the Hub"), { click: () => forgetSession() }),
       ),
     ),
   );
+  markSide();
 }
 
 function problem(text: string, retry: boolean): void {

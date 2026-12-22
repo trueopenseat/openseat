@@ -40,7 +40,7 @@ async function names(browser, out, step) {
   await page.getByRole('heading', { name: 'Spaces' }).waitFor();
   // The wordmark: one link, three spans, in this order.
   out.wordmark = await page.evaluate(() => {
-    const link = document.querySelector('header a.wordmark');
+    const link = document.querySelector('#top a.wordmark');
     if (link === null) return null;
     return {
       href: link.getAttribute('href'),
@@ -58,7 +58,9 @@ async function names(browser, out, step) {
   // took the gap away).
   out.wordmark_gap = await page.evaluate(() => {
     const at = (c) => document.querySelector('.wordmark ' + c).getBoundingClientRect();
-    return at('.wordmark-ipa').left - at('.wordmark-name').right;
+    // Side by side, or one under the other (the sidebar): the larger gap.
+    const [name, ipa] = [at('.wordmark-name'), at('.wordmark-ipa')];
+    return Math.max(ipa.left - name.right, ipa.top - name.bottom);
   });
   step('the wordmark');
   const titles = {};

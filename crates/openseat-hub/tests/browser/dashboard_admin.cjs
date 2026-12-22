@@ -59,7 +59,7 @@ run([], async (browser, out, step) => {
 
   // ---- the fresh sign-in ---------------------------------------------------
   await enter(page, input.dashboard + '/');
-  await page.getByRole('link', { name: 'Administration', exact: true }).click();
+  await page.getByRole('link', { name: 'Users', exact: true }).first().click();
   await page.getByRole('heading', { name: 'Administration', level: 1 }).waitFor();
   await page.getByRole('button', { name: 'Sign in again', exact: true }).waitFor();
   out.stale_screen = await view();

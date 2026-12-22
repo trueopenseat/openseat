@@ -221,7 +221,6 @@ const WORDS: &[&str] = &[
     "setAttributeNode",
     "setAttributeNodeNS",
     "createAttribute",
-    "createElementNS",
     "insertAdjacentElement",
     "insertAdjacentText",
     "createContextualFragment",
@@ -288,6 +287,7 @@ const ONLY_IN: &[(&str, &[&str])] = &[
         "dom.ts",
         &[
             "createElement(",
+            "createElementNS(",
             "setAttribute(",
             "createTextNode(",
             "appendChild(",
@@ -435,8 +435,13 @@ fn common_violations(file: &str, tokens: &[Tok]) -> Vec<String> {
             continue;
         }
         for word in words_of(&t.text) {
-            let bad =
-                WORDS.contains(&word) || (word.contains("HTML") && !HTML_TYPES.contains(&word));
+            // The one place that makes SVG is dom.ts (`icon`), from fixed path
+            // data; the served file holds that code and no other.
+            let svg = word == "createElementNS" && (file == "dom.ts" || file == "app.js");
+            let bad = !svg
+                && (WORDS.contains(&word)
+                    || word == "createElementNS"
+                    || (word.contains("HTML") && !HTML_TYPES.contains(&word)));
             if bad && seen.insert(word.to_owned()) {
                 found.push(format!("{file}: the word `{word}`"));
             }
@@ -556,7 +561,12 @@ fn the_file_the_hub_serves_has_the_same_clean_code_and_one_constructor() {
     // The calls that make nodes are the ones of dom.ts, no more.
     let dom = sources().into_iter().find(|s| s.0 == "dom.ts").unwrap().1;
     let (code, dom_code) = (squashed(&tokens), squashed(&lex(&dom)));
-    for call in ["createElement(", "setAttribute(", "createTextNode("] {
+    for call in [
+        "createElement(",
+        "createElementNS(",
+        "setAttribute(",
+        "createTextNode(",
+    ] {
         assert_eq!(
             code.matches(call).count(),
             dom_code.matches(call).count(),
@@ -583,6 +593,7 @@ fn the_constructor_has_a_fixed_list_of_tags_and_attributes() {
     let allowed: BTreeSet<&str> = [
         "aria-busy",
         "aria-current",
+        "aria-hidden",
         "aria-label",
         "aria-live",
         "aria-selected",
@@ -622,6 +633,28 @@ fn the_constructor_has_a_fixed_list_of_tags_and_attributes() {
     }
     // A link is made through the check of its address, and only there.
     assert!(squashed(&lex(&dom)).contains("checkedHref(value)"));
+}
+
+/// The icons (FE-38) are the one place that makes SVG: the shapes and the
+/// attributes are fixed lists, the namespace is written once, in `dom.ts`, and
+/// an icon is chosen by a name from a table of drawings, never by text.
+#[test]
+fn the_icons_are_drawn_from_fixed_shapes() {
+    let dom = sources().into_iter().find(|s| s.0 == "dom.ts").unwrap().1;
+    let shapes: BTreeSet<String> = ["circle", "path", "rect"].map(String::from).into();
+    assert_eq!(list_of(&dom, "SVG_SHAPES"), shapes);
+    let attributes: BTreeSet<String> = ["cx", "cy", "d", "height", "r", "rx", "width", "x", "y"]
+        .map(String::from)
+        .into();
+    assert_eq!(list_of(&dom, "SVG_ATTRIBUTES"), attributes);
+    let flat = squashed(&lex(&dom));
+    assert!(flat.contains("document.createElementNS(SVG_NAMESPACE,\"svg\")"));
+    assert!(flat.contains("document.createElementNS(SVG_NAMESPACE,shape)"));
+    assert!(flat.contains("drawing:[SvgShape,SvgAttrs][]=ICONS[name]"));
+    for (name, text) in sources() {
+        let n = text.matches("http://www.w3.org/2000/svg").count();
+        assert_eq!(n, usize::from(name == "dom.ts"), "{name}");
+    }
 }
 
 /// Ways to make markup, code, an address or a handler from text, written to
