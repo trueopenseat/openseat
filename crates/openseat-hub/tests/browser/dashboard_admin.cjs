@@ -59,6 +59,8 @@ run([], async (browser, out, step) => {
 
   // ---- the fresh sign-in ---------------------------------------------------
   await enter(page, input.dashboard + '/');
+  // The frame is drawn once the person is known: wait for its first link.
+  await page.locator('#top a[href^="#/admin/"]').first().waitFor();
   out.admin_links = await page.locator('#top a[href^="#/admin/"]').count();
   await page.getByRole('link', { name: 'Users', exact: true }).first().click();
   await page.getByRole('heading', { name: 'Administration', level: 1 }).waitFor();

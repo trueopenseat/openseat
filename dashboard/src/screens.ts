@@ -434,25 +434,51 @@ function isDocument(space: SpaceRow): boolean {
 // read by collaborators and owners only, so a viewer is not shown a tab that
 // can only lead to a refusal; so is the notification of a space, whatever its
 // kind (a service has its deployments).
+// Every screen of a space and who the Hub answers it to (the route table and
+// the seeded permissions). A screen is listed here or it is not drawn: a new
+// screen must be decided.
+//   all    - anyone who may open the space (SpaceOpen, SpaceRunsRead)
+//   job    - anyone, for a job
+//   maker  - a collaborator or the owner (SpaceLogsRead, SpaceDeploymentsRead,
+//            SpaceSettingsRead)
+//   jobmaker - a maker, for a job
+//   owner  - the owner (SpaceAccessRead)
+type Reader = "all" | "job" | "maker" | "jobmaker" | "owner";
+const READERS: { [key: string]: Reader } = {
+  status: "all",
+  versions: "maker",
+  settings: "maker",
+  secrets: "maker",
+  access: "owner",
+  integrations: "maker",
+  deployments: "maker",
+  logs: "maker",
+  runs: "job",
+  schedule: "jobmaker",
+  params: "job",
+  addresses: "owner",
+  source: "maker",
+  mail: "maker",
+  notify: "maker",
+};
+
 function tabsOf(space: SpaceRow): [string, string][] {
   const job = space.kind === "job";
   const maker = mayRun(space);
   return TABS.filter(([key]) => {
-    switch (key) {
-      case "runs":
-      case "params":
+    switch (READERS[key]) {
+      case "all":
+        return true;
+      case "job":
         return job;
-      case "schedule":
-        return job && maker;
-      case "notify":
-      case "settings":
-      case "secrets":
-      case "integrations":
+      case "maker":
         return maker;
-      case "access":
+      case "jobmaker":
+        return job && maker;
+      case "owner":
         return isOwner(space);
       default:
-        return true;
+        return false;
     }
   });
 }
@@ -485,15 +511,12 @@ const PARTS: [string, string, string[]][] = [
   ["access", "Access", ["access", "addresses"]],
   ["settings", "Settings", ["settings", "params", "secrets", "integrations", "mail", "notify"]],
 ];
-// The screens the Hub refuses to a reader: their links are drawn for who may
-// open them. (An address typed by hand still shows the Hub's refusal.)
-const READ_BY_MAKERS = ["versions", "deployments", "source", "logs"];
-
 function partsOf(space: SpaceRow, name: string, tab: string): HTMLElement[] {
-  const maker = mayRun(space);
-  const drawn = tabsOf(space)
-    .map(([key]) => key)
-    .filter((key) => key === tab || ((maker || !READ_BY_MAKERS.includes(key))));
+  // A screen that is not drawn is still the one shown when its address is typed.
+  const drawn = tabsOf(space).map(([key]) => key);
+  if (!drawn.includes(tab)) {
+    drawn.push(tab);
+  }
   const labelOf = (key: string): string => TABS.find(([k]) => k === key)?.[1] ?? key;
   const links = PARTS.map(([key, label, keys]) => ({ key, label, tabs: keys.filter((k) => drawn.includes(k)) })).filter(
     (part) => part.tabs.length > 0,

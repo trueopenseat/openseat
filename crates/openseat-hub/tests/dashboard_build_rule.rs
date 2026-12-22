@@ -675,11 +675,14 @@ fn the_icons_are_drawn_from_fixed_shapes() {
     }
 }
 
-/// `aria-hidden` is for a tile or an avatar: a span, and `"true"`.
+/// `aria-hidden` is for a tile or an avatar: a span, and `"true"`. Every
+/// spelling of the name is counted in the raw text, so a single-quoted key or a
+/// computed one is one more than the uses checked here and fails.
 #[test]
 fn aria_hidden_is_true_and_on_a_span_only() {
     for (name, text) in sources() {
         let flat = squashed(&lex(&text));
+        let mut checked = 0;
         let mut from = 0;
         while let Some(at) = flat[from..].find("\"aria-hidden\":") {
             let at = from + at;
@@ -694,7 +697,21 @@ fn aria_hidden_is_true_and_on_a_span_only() {
                 flat[at..].starts_with("\"aria-hidden\":\"true\""),
                 "{name}: aria-hidden is not true"
             );
+            checked += 1;
         }
+        // In dom.ts (and the file built from it) the name is also in the list of
+        // attributes and in the one call that sets it on the svg.
+        let allowed = if name == "dom.ts" || name == "app.js" {
+            2
+        } else {
+            0
+        };
+        let all = text.matches("aria-hidden").count();
+        assert_eq!(
+            all,
+            checked + allowed,
+            "{name}: aria-hidden is spelled some other way"
+        );
     }
 }
 

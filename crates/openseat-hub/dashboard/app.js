@@ -1052,25 +1052,40 @@ const DOCUMENT_TYPES = ["quarto", "rmarkdown", "static"];
 function isDocument(space) {
     return space.kind === "job" && DOCUMENT_TYPES.includes(space.type);
 }
+const READERS = {
+    status: "all",
+    versions: "maker",
+    settings: "maker",
+    secrets: "maker",
+    access: "owner",
+    integrations: "maker",
+    deployments: "maker",
+    logs: "maker",
+    runs: "job",
+    schedule: "jobmaker",
+    params: "job",
+    addresses: "owner",
+    source: "maker",
+    mail: "maker",
+    notify: "maker",
+};
 function tabsOf(space) {
     const job = space.kind === "job";
     const maker = mayRun(space);
     return TABS.filter(([key]) => {
-        switch (key) {
-            case "runs":
-            case "params":
+        switch (READERS[key]) {
+            case "all":
+                return true;
+            case "job":
                 return job;
-            case "schedule":
-                return job && maker;
-            case "notify":
-            case "settings":
-            case "secrets":
-            case "integrations":
+            case "maker":
                 return maker;
-            case "access":
+            case "jobmaker":
+                return job && maker;
+            case "owner":
                 return isOwner(space);
             default:
-                return true;
+                return false;
         }
     });
 }
@@ -1094,12 +1109,11 @@ const PARTS = [
     ["access", "Access", ["access", "addresses"]],
     ["settings", "Settings", ["settings", "params", "secrets", "integrations", "mail", "notify"]],
 ];
-const READ_BY_MAKERS = ["versions", "deployments", "source", "logs"];
 function partsOf(space, name, tab) {
-    const maker = mayRun(space);
-    const drawn = tabsOf(space)
-        .map(([key]) => key)
-        .filter((key) => key === tab || ((maker || !READ_BY_MAKERS.includes(key))));
+    const drawn = tabsOf(space).map(([key]) => key);
+    if (!drawn.includes(tab)) {
+        drawn.push(tab);
+    }
     const labelOf = (key) => TABS.find(([k]) => k === key)?.[1] ?? key;
     const links = PARTS.map(([key, label, keys]) => ({ key, label, tabs: keys.filter((k) => drawn.includes(k)) })).filter((part) => part.tabs.length > 0);
     const current = links.find((part) => part.tabs.includes(tab));

@@ -117,6 +117,15 @@ async function enter(page, url) {
   }
 }
 
+// The first visit of a signed-in person to the dashboard: `enter`, then wait
+// until the sign-in return (`#code=...&state=...`) has landed and the dashboard
+// has put its own address (`#/...`) in its place, so that the next navigation
+// is not taken for the interruption of this one.
+async function signedInVisit(page, url) {
+  await enter(page, url);
+  await page.waitForFunction(() => window.location.hash.startsWith('#/'));
+}
+
 // The cookies as the browser holds them.
 async function cookies(context) {
   return (await context.cookies()).map((c) => ({
@@ -172,4 +181,4 @@ function screensOfSpace(page) {
   return page.evaluate(() => Array.from(document.querySelectorAll('nav.more a')).map((a) => a.textContent));
 }
 
-module.exports = { openTab, partsOfSpace, screensOfSpace, spaceLink, browserName, run, watchConsole, cookies, endedByThePage, enter };
+module.exports = { signedInVisit, openTab, partsOfSpace, screensOfSpace, spaceLink, browserName, run, watchConsole, cookies, endedByThePage, enter };

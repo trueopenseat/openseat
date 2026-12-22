@@ -1731,7 +1731,7 @@ fn the_dashboard_shows_a_space_the_tabs_of_its_kind_and_a_viewer_its_runs_and_lo
     };
     assert_eq!(
         parts(&seen["viewer_parts"]),
-        ["Overview", "Deploys", "Access", "Settings"],
+        ["Overview", "Deploys", "Settings"],
         "{seen}"
     );
     for kind in ["service", "document", "script"] {
@@ -2437,13 +2437,23 @@ fn an_empty_list_says_why_and_what_to_do() {
     );
 
     // The header names the state once.
-    let header = |state: &str| seen[format!("header_{state}")].as_str().unwrap().to_owned();
-    assert!(header("failed").starts_with("failed "), "{seen}");
-    assert!(
-        header("starting").starts_with("starting The first instance is starting. "),
-        "{seen}"
-    );
-    assert!(header("serving").starts_with("serving "), "{seen}");
+    for (state, said) in [
+        ("failed", ""),
+        ("starting", "The first instance is starting. "),
+        ("serving", ""),
+    ] {
+        let header = &seen[format!("header_{state}")];
+        let host = header["host"].as_str().unwrap();
+        assert_eq!(
+            header["line"],
+            format!("{state} {said}{host}"),
+            "{state}: {seen}"
+        );
+        // The address is text, with the host; the one link to the app is the
+        // button, whose address is the one the Hub gave.
+        assert_eq!(header["address"], host, "{state}: {seen}");
+        assert_eq!(header["open_href"], header["href"], "{state}: {seen}");
+    }
     // What the browser objected to is what the script made the Hub give: the
     // 409 of a space with no source (the code the screen reads as empty), and
     // the three parts a reader of a space may not open.

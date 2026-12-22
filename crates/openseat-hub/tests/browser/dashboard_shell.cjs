@@ -293,6 +293,7 @@ async function empty(browser, out, step) {
     const res = await route.fetch();
     const body = await res.json();
     body.state = states.current;
+    states.url = body.url;
     await route.fulfill({ response: res, json: body });
   });
   for (const state of ['failed', 'starting', 'serving']) {
@@ -302,7 +303,19 @@ async function empty(browser, out, step) {
     await page.evaluate(() => { window.location.hash = '#/spaces/report'; });
     await page.getByRole('heading', { name: input.space, level: 1 }).waitFor();
     await page.waitForFunction(() => document.querySelector('#view [aria-busy]') === null);
-    out['header_' + state] = await page.evaluate(() => document.querySelector('#view h1 + p').textContent.replace(/\s+/g, ' ').trim());
+    const header = await page.evaluate(() => {
+      const line = document.querySelector('#view h1 + p');
+      const open = document.querySelector('#view .top a.btn');
+      const address = line.querySelector('span.m:last-child');
+      return {
+        line: line.textContent.replace(/\s+/g, ' ').trim(),
+        address: address === null ? null : address.textContent,
+        open_href: open === null ? null : open.getAttribute('href'),
+      };
+    });
+    header.host = new URL(states.url).host;
+    header.href = new URL(states.url).href;
+    out['header_' + state] = header;
   }
   step('the header of a space');
   await context.close();
