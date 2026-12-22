@@ -443,6 +443,34 @@ Environment builds, which run during the `restore` phase.
 
 The `process` backend does not enforce `cpu` and `memory`.
 
+## `[builds.rust]`
+
+The limits of a Rust build, which has two steps: fetching the crates, and
+compiling them. A Rust build takes its limits from this table, not from
+`[builds]`, except `cpu` and `memory`, which are read from `[builds]` where
+this table does not set them.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `timeout` | duration | `"1h"` | How long a build may take; at least `"1m"`. |
+| `memory` | size | `[builds] memory` | Memory for one build. |
+| `cpu` | number | `[builds] cpu` | CPUs for one build. Cargo runs that many jobs, rounded up. |
+| `disk` | size | `"20GiB"` | The most a build may write, in its scratch directory and its environment together; at least `"1GiB"`. |
+| `concurrent` | integer | `1` | How many Rust builds run at once; at least `1`. |
+
+With every key at its default a build gets 1 hour, 8 GiB of memory, 4 CPUs,
+20 GiB of disk, and runs alone.
+
+`disk` is measured every 15 seconds. It is a soft limit: a build can write
+past it for a short time, and is stopped when the next measure finds it.
+Whatever the limit, the helper also stops a build when the disk it writes to
+has less free space than a reserve of 1 GiB or 5 % of the disk, whichever is
+smaller. A directory of the build that cannot be read is counted as over the
+limit.
+
+The helper reads this table when it starts, so a change takes effect when the
+helper is restarted.
+
 ## `[repositories]`
 
 | Key | Type | Default | Meaning |
