@@ -731,6 +731,14 @@ release. Deploy it on a `systemd` or `process` backend. On a backend that
 does build Rust, the same code says that this release does not build Rust
 environments yet, or that a Rust environment is not built in an image.
 
+### `plan.cluster_mixed`
+
+HTTP 409. Fault: operator.
+
+A node of the cluster runs a release that cannot build or start this
+content. Finish the rolling upgrade, so that every node runs the new
+release, and deploy again.
+
 ### `plan.mode_unsupported`
 
 HTTP none. Fault: operator.
