@@ -157,7 +157,7 @@ pub async fn put_noting(
                 rule.principal
             )));
         };
-        rules.push((principal, space_named(&app, &rule.role)?));
+        rules.push((principal, space_named(app, &rule.role)?));
     }
     let space = app
         .auth

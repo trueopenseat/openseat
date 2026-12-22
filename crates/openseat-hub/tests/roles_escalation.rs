@@ -38,10 +38,11 @@ fn config(dir: &std::path::Path, extra: &str) -> HubConfig {
          [content]\nmode = \"subdomain\"\ndomain = \"apps.test\"\n\
          [limits]\nbundle_size = \"64KiB\"\n\
          [dashboard]\nenabled = true\nhost = \"dash.test\"\n\
-         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n{1}{2}",
+         [[interpreters.python]]\nversion = \"3.13\"\npath = \"/usr/bin/python3\"\n{1}{2}{3}",
         dir.display(),
         backends,
-        format!("{database}{extra}"),
+        database,
+        extra,
     ))
     .unwrap()
 }
